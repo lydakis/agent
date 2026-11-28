@@ -236,12 +236,10 @@ impl View {
     }
 
     /// The `usage` request for what it shows, at `now`, and the window
-    /// it asks for. It asks by the hour whatever the period, so the
-    /// busiest hour is one rule for all three; the chart sums the hours
-    /// into its bars.
+    /// it asks for, by the chart's bars.
     pub fn query(&self, now: i64) -> (Value, (i64, i64, usize)) {
         let (since, bucket, buckets) = self.period.window(now);
-        let mut query = json!({"since_ms": since, "bucket_ms": HOUR, "limit": 256});
+        let mut query = json!({"since_ms": since, "bucket_ms": bucket, "limit": 256});
         if !self.all {
             query["name"] = json!(self.scope.glob);
         }
@@ -597,10 +595,16 @@ impl View {
                 .unwrap_or(0);
             // The names give way first, down to the longest, then the
             // columns from the right, each whole.
+            // The busiest bar of the chart, by the bar's width.
+            let busiest_bar = match read.bucket {
+                HOUR => "busiest hour".to_owned(),
+                DAY => "busiest day".to_owned(),
+                width => format!("busiest {} hours", width / HOUR),
+            };
             let columns = [
                 (13, "in the period"),
                 (14, "each hour"),
-                (16, "busiest hour"),
+                (16, busiest_bar.as_str()),
             ];
             let name = (width.saturating_sub(43)).clamp(15, NAME);
             let kept = (1..=3)
@@ -2685,10 +2689,10 @@ mod tests {
         view.key(KeyEvent::from(KeyCode::Right));
         view.key(KeyEvent::from(KeyCode::Right));
         let (query, window) = view.query(now);
-        // Read by the hour whatever the period, the chart's bars days.
+        // Read by the chart's bars, days for a month.
         assert_eq!(
             (query["bucket_ms"].as_i64(), window.1, window.2),
-            (Some(HOUR), DAY, 30)
+            (Some(DAY), DAY, 30)
         );
         // Enter opens nothing here and never closes it; Esc does.
         assert_eq!(view.key(KeyEvent::from(KeyCode::Enter)), Key::Stay);
@@ -2696,8 +2700,8 @@ mod tests {
     }
 
     /// A synthetic `usage` reply for the Daemon block: 9,214 turns in
-    /// the period, those that ended with their calls and time, by the
-    /// hour from `since`.
+    /// the period, those that ended with their calls and time, by six
+    /// hours from `since`.
     fn daemon_usage(since: i64) -> Value {
         json!({
             "turns": 9214, "input_tokens": 4000, "cached_input_tokens": 3000, "output_tokens": 300,
@@ -2709,8 +2713,8 @@ mod tests {
             },
             "series": [
                 {"at_ms": since, "turns": 40, "input_tokens": 10, "output_tokens": 1},
-                {"at_ms": since + 5 * HOUR, "turns": 212, "input_tokens": 10, "output_tokens": 1},
-                {"at_ms": since + 6 * HOUR, "turns": 90, "input_tokens": 10, "output_tokens": 1},
+                {"at_ms": since + 6 * HOUR, "turns": 212, "input_tokens": 10, "output_tokens": 1},
+                {"at_ms": since + 12 * HOUR, "turns": 90, "input_tokens": 10, "output_tokens": 1},
             ],
         })
     }
@@ -2740,11 +2744,11 @@ mod tests {
     #[test]
     fn the_daemon_block_says_what_it_did_and_where_a_turns_time_went() {
         let mut view = View::new(scope());
-        // A week: read by the hour, the busiest hour the most turns any
-        // hour had; the chart's bars sum six hours each.
+        // A week: read by the chart's six-hour bars, the busiest the
+        // most turns any bar had.
         view.key(KeyEvent::from(KeyCode::Right));
         let (query, window) = view.query(1_800_000_000_000);
-        assert_eq!(query["bucket_ms"], HOUR);
+        assert_eq!(query["bucket_ms"], 6 * HOUR);
         view.loaded(window, Ok(daemon_usage(window.0)), Vec::new());
         let read = view.read.as_mut().unwrap();
         read.now = read.since + 168 * HOUR;
@@ -2754,7 +2758,7 @@ mod tests {
             [
                 "Daemon  9,214 turns · 61,480 model calls · 148,300 tool calls",
                 "",
-                "What it did                     in the period     each hour    busiest hour",
+                "What it did                     in the period     each hour busiest 6 hours",
                 "  turns                                 9,214            55             212",
                 "  model calls                          61,480           366",
                 "  tool calls                          148,300           883",
@@ -2778,16 +2782,26 @@ mod tests {
             card.contains("  the rest                      ░░░░░░░░░░░░░░░░░░░░░░   <1%"),
             "{card}"
         );
-        // The chart's first bar sums its six hours, the first and the
-        // sixth (22 tokens), and reaches the top; the next holds one (11).
+        // Each six hours the daemon sent is one bar of the chart.
         let lines: Vec<&str> = card.lines().collect();
-        assert!(lines[4].starts_with("22 ┤██    "), "{card}");
-        assert!(lines[8].starts_with("   │██ ██ "), "{card}");
+        assert!(lines[4].starts_with("11 ┤██ ██ ██ "), "{card}");
         // Until `stats` lands, the card draws and its last table reads.
         assert!(
             card.ends_with("Right now  the whole daemon · reading…"),
             "{card}"
         );
+    }
+
+    #[test]
+    fn the_busiest_column_is_the_busiest_bar_of_the_chart() {
+        let mut view = View::new(scope());
+        for head in ["busiest hour", "busiest 6 hours", "busiest day"] {
+            let (query, window) = view.query(1_800_000_000_000);
+            assert_eq!(query["bucket_ms"], window.1);
+            view.loaded(window, Ok(daemon_usage(window.0)), Vec::new());
+            assert!(text(&view.card(90)).contains(head), "{head}");
+            view.key(KeyEvent::from(KeyCode::Right));
+        }
     }
 
     #[test]
