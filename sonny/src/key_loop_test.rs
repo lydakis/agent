@@ -906,6 +906,39 @@ async fn a_list_read_beside_the_window_opens_only_if_the_person_waits_for_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_while_going_to_another_agent_is_not_an_act_on_this_window() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.switching_to = Some(("calc.fix".into(), Instant::now()));
+    let acted = app.acted;
+    app.key(key(KeyCode::Char('x'))).await;
+    // Dropped, and the list `/switch NAME` may read still shows.
+    assert_eq!(app.acted, acted);
+    assert!(app.input.is_empty());
+    assert!(app.switching_to.is_some());
+    app.key(key(KeyCode::Esc)).await;
+    assert!(app.switching_to.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_pages_wait_for_the_conversation_read_again() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.older = Some(1);
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.repaint_read = Some((receive, Repainted::Attach));
+    // Nothing older is read, or drawn, while the conversation is.
+    app.older();
+    assert!(app.older_read.is_none());
+    drop(send);
+    app.repaint_came().await;
+    app.older();
+    assert!(app.older_read.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_side_chat_asked_for_is_sent_before_the_window_quits() {
     let (client, mut events, _tell, asked, socket) =
         held_daemon(Duration::from_secs(1), kept("A reply"), json!([])).await;

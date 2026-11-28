@@ -4227,7 +4227,9 @@ async fn run() -> Result<bool, String> {
         Ok((client, events)) => (client, events, Companions::Add),
         Err(error) => {
             // What starting the daemon says, and asks, is said on the
-            // terminal's own screen, as before the first window.
+            // terminal's own screen, as before the first window: the
+            // opening is not drawn over it.
+            opening = None;
             let_screen_go();
             // Starting replaces an older daemon, which takes a moment while
             // the new one opens the store; the screen is not up yet to say so.
@@ -4287,8 +4289,9 @@ async fn run() -> Result<bool, String> {
     }
     // The screen, the terminal asked what it draws, once: a window opened
     // in another's place keeps them. Up as soon as the agent is known, so
-    // the window says it is reading while the rest is read.
-    if !held {
+    // the window says it is reading while the rest is read. Let go above
+    // when the daemon had to be started, it is taken again.
+    if !SCREEN_HELD.load(std::sync::atomic::Ordering::Relaxed) {
         enable_raw_mode().map_err(|e| e.to_string())?;
         SCREEN_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
         term::detect();
@@ -10911,7 +10914,10 @@ impl App {
     /// and drawn once it comes ([`App::older_came`]): the conversation
     /// drawn so far scrolls meanwhile. One is read at a time.
     fn older(&mut self) {
-        let Some(from) = self.older.filter(|_| self.older_read.is_none()) else {
+        // Not while the conversation is read again: its pages go back
+        // above it first, and older ones are read after.
+        let idle = self.older_read.is_none() && self.repaint_read.is_none();
+        let Some(from) = self.older.filter(|_| idle) else {
             return;
         };
         // On the way up, as many nodes as a read gives, cut into pages.
@@ -10960,6 +10966,11 @@ impl App {
     /// over it are blank rows as tall as they may be, drawn once the view
     /// nears them. Whether one came.
     async fn older_came(&mut self) -> bool {
+        // A page that comes while the conversation is read again waits
+        // for it, so the pages kept go back above it first.
+        if self.repaint_read.is_some() {
+            return false;
+        }
         let Some(reading) = &mut self.older_read else {
             return false;
         };
@@ -19324,6 +19335,22 @@ impl App {
 
     async fn key(&mut self, mut event: Event) {
         self.lettered = false;
+        // Going to another agent, its opening shown: Esc stays here, and
+        // no other key reaches the window left behind, nor counts as acted
+        // on it (a list it reads for still shows).
+        if self.switching_to.is_some()
+            && matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_))
+        {
+            if let Event::Key(pressed) = &event
+                && pressed.code == KeyCode::Esc
+                && pressed.kind == event::KeyEventKind::Press
+            {
+                self.switching_to = None;
+                self.switch_reading = None;
+                self.stale = true;
+            }
+            return;
+        }
         if matches!(
             &event,
             Event::Key(event::KeyEvent {
@@ -19340,21 +19367,6 @@ impl App {
         // The terminal answering: its colors, or its light and dark.
         if let Event::Reply(reply) = &event {
             term::heard(reply);
-            return;
-        }
-        // Going to another agent, its opening shown: Esc stays here, and
-        // no other key reaches the window left behind.
-        if self.switching_to.is_some()
-            && matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_))
-        {
-            if let Event::Key(pressed) = &event
-                && pressed.code == KeyCode::Esc
-                && pressed.kind == event::KeyEventKind::Press
-            {
-                self.switching_to = None;
-                self.switch_reading = None;
-                self.stale = true;
-            }
             return;
         }
         self.heard = true;
