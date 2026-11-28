@@ -952,6 +952,23 @@ async fn an_event_taken_before_the_conversation_is_read_again_lands_after_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_way_up_and_a_jump_wait_for_the_conversation_read_again() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.repaint_read = Some((receive, Repainted::Attach));
+    // Home's way up to the first turn goes on once it lands.
+    assert!(app.rereading());
+    app.jump = Some((screen::Tag::End(7), 3));
+    app.jumped();
+    assert!(app.jump == Some((screen::Tag::End(7), 3)));
+    drop(send);
+    app.repaint_came().await;
+    assert!(!app.rereading());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn asked_again_while_read_again_the_first_read_draws_it() {
     let (client, _events, _tell, _asked, socket) =
         held_daemon(HELD, kept("A reply"), json!([])).await;

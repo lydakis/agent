@@ -10006,64 +10006,12 @@ impl App {
             for what in std::mem::take(&mut self.pressed) {
                 self.press(&what).await;
             }
-            changed |= self.older_came().await;
-            // Going to what this window's agent needs, a step each time
-            // round until it is in view.
-            if self.landing.is_some() {
-                self.land_tick();
-                changed |= self.landing.is_none();
+            // What goes by the conversation's rows (older pages, a landing,
+            // the way up, finding, a jump) waits while it is read again, as
+            // it did while the read was on the loop.
+            if self.repaint_read.is_none() {
+                changed |= self.by_rows().await;
             }
-            // On the way up to the first turn, a page each time round.
-            if self.to_first && self.older.is_some() && self.screen.near_top() {
-                self.older();
-            }
-            if self.to_first {
-                self.screen.scroll(isize::MAX);
-                self.to_first = self.repaint || self.older.is_some() && self.screen.near_top();
-                // The next page asked for once this one is drawn, not a
-                // tick on: one being read comes round when it comes.
-                if self.to_first && !self.repaint && self.older_read.is_none() {
-                    self.woken.notify_one();
-                }
-            }
-            let again = self.again_came().await;
-            changed |= again.is_some();
-            // A page read short is not drawn: a landing on it stops, as find does.
-            if again == Some(true) {
-                self.landing = None;
-            }
-            if let Some((older, looked)) = &mut self.find_step
-                && self.again.is_none()
-            {
-                let older = *older;
-                let gap = (self.screen.find_gap(older, looked)).filter(|_| self.finding.is_some());
-                match gap {
-                    // A read cut short steps over what it did not draw.
-                    _ if again == Some(true) => {
-                        self.find_step = None;
-                        self.screen.find_next(older);
-                    }
-                    // A page at a time, the screen drawn between.
-                    Some(page) => {
-                        looked.push(page);
-                        self.draw_again(page);
-                    }
-                    None => {
-                        self.find_step = None;
-                        self.screen.find_next(older);
-                    }
-                }
-            }
-            // A page let go drawn again before the view reaches it, or
-            // once the way up to the first turn, or a step finding, is
-            // done: never letting go a page found in before it is shown.
-            if !self.to_first
-                && self.find_step.is_none()
-                && let Some(page) = self.screen.wanted()
-            {
-                self.draw_again(page);
-            }
-            self.jumped();
             self.repaint |= term::switched();
             if self.repaint && self.running.is_none() {
                 self.repaint = false;
@@ -10072,6 +10020,72 @@ impl App {
                 changed = true;
             }
         }
+    }
+
+    /// One look round of what goes by the conversation's rows: older
+    /// pages drawn, a landing stepped, the way up to the first turn, a
+    /// find's next page, pages let go drawn again, a jump. Whether the
+    /// screen changed.
+    async fn by_rows(&mut self) -> bool {
+        let mut changed = self.older_came().await;
+        // Going to what this window's agent needs, a step each time
+        // round until it is in view.
+        if self.landing.is_some() {
+            self.land_tick();
+            changed |= self.landing.is_none();
+        }
+        // On the way up to the first turn, a page each time round.
+        if self.to_first && self.older.is_some() && self.screen.near_top() {
+            self.older();
+        }
+        if self.to_first {
+            self.screen.scroll(isize::MAX);
+            self.to_first = self.rereading() || self.older.is_some() && self.screen.near_top();
+            // The next page asked for once this one is drawn, not a
+            // tick on: one being read comes round when it comes.
+            if self.to_first && !self.rereading() && self.older_read.is_none() {
+                self.woken.notify_one();
+            }
+        }
+        let again = self.again_came().await;
+        changed |= again.is_some();
+        // A page read short is not drawn: a landing on it stops, as find does.
+        if again == Some(true) {
+            self.landing = None;
+        }
+        if let Some((older, looked)) = &mut self.find_step
+            && self.again.is_none()
+        {
+            let older = *older;
+            let gap = (self.screen.find_gap(older, looked)).filter(|_| self.finding.is_some());
+            match gap {
+                // A read cut short steps over what it did not draw.
+                _ if again == Some(true) => {
+                    self.find_step = None;
+                    self.screen.find_next(older);
+                }
+                // A page at a time, the screen drawn between.
+                Some(page) => {
+                    looked.push(page);
+                    self.draw_again(page);
+                }
+                None => {
+                    self.find_step = None;
+                    self.screen.find_next(older);
+                }
+            }
+        }
+        // A page let go drawn again before the view reaches it, or
+        // once the way up to the first turn, or a step finding, is
+        // done: never letting go a page found in before it is shown.
+        if !self.to_first
+            && self.find_step.is_none()
+            && let Some(page) = self.screen.wanted()
+        {
+            self.draw_again(page);
+        }
+        self.jumped();
+        changed
     }
 
     /// After a notch of the wheel, the notches that came while the last
@@ -10879,6 +10893,12 @@ impl App {
         self.repaint_read = Some((receive, then));
         self.repainting = Some(Instant::now());
         Ok(())
+    }
+
+    /// Whether the conversation is to be read again or being read again:
+    /// what goes by its rows (the way up, a jump) waits for it.
+    fn rereading(&self) -> bool {
+        self.repaint || self.repaint_read.is_some()
     }
 
     /// The conversation [`App::repaint`] read, once it came: drawn as on
@@ -19057,7 +19077,7 @@ impl App {
             return;
         };
         // A page still being read is waited for.
-        if self.repaint || self.older_read.is_some() {
+        if self.rereading() || self.older_read.is_some() {
             return;
         }
         if self.screen.show_tagged(pin, 2) {
