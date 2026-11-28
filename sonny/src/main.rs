@@ -389,21 +389,19 @@ struct Opening {
 
 impl Opening {
     /// The opening on agent `name`, read since `since`: drawn now, and
-    /// again each second once its sign carries its time.
+    /// again whenever its sign changes.
     fn start(name: &str, since: Instant) -> Self {
         let live = Arc::new(std::sync::Mutex::new(true));
         draw_opening(name, since);
         let (still, name) = (live.clone(), name.to_owned());
         tokio::spawn(async move {
-            let mut next = since + reading::CLOCK_AFTER;
             loop {
-                tokio::time::sleep_until(next.into()).await;
+                tokio::time::sleep_until(reading::changes_at(since).into()).await;
                 let still = still.lock().unwrap_or_else(|e| e.into_inner());
                 if !*still {
                     return;
                 }
                 draw_opening(&name, since);
-                next += Duration::from_secs(1);
             }
         });
         Self { live }
@@ -9711,6 +9709,9 @@ impl App {
         // and once a second for what else time changes, so an idle window
         // builds a frame a second, not ten.
         let mut changed = true;
+        // When a reading sign drawn on the window next changes: it shows
+        // half a second in, then counts its time, each change a frame.
+        let mut sign_due: Option<Instant> = None;
         // An event taken while gathering a burst of the wheel's notches
         // that was not one, handled first next time round.
         let mut held: Option<Event> = None;
@@ -9775,6 +9776,9 @@ impl App {
                 heard = Instant::now();
                 self.key(key).await;
                 continue;
+            }
+            if let Some(at) = reading::next_change() {
+                sign_due = Some(sign_due.map_or(at, |due| due.min(at)));
             }
             tokio::select! {
                 // Keys first: whatever else is ready waits for them.
@@ -9882,6 +9886,10 @@ impl App {
                     ticked = Instant::now();
                     changed |= tick_draws(self.moving(), lively, drawn.map(|at| at.elapsed()));
                 }
+                _ = tokio::time::sleep_until(sign_due.unwrap_or(next_tick).into()), if sign_due.is_some() => {
+                    sign_due = None;
+                    changed = true;
+                }
                 _ = self.woken.notified() => {
                     changed = true;
                     heard = Instant::now();
@@ -9926,11 +9934,13 @@ impl App {
                 }
             }
             keyed |= self.status_filled().await;
-            // A card's read is taken as soon as it is in, and another made
-            // once one is due.
+            // A card's read is taken as soon as it is in, and drawn at once
+            // as the answer to the key that opened it; another is made once
+            // one is due.
             let came = self.card_read.as_ref().is_some_and(|job| job.is_finished());
             if self.pane.as_ref().is_some_and(pane::Pane::is_card) && (came || self.card_due()) {
                 self.reread().await;
+                keyed |= came;
             }
             if self.retry.is_some_and(|at| at <= Instant::now()) {
                 self.reattach(events).await;

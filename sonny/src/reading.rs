@@ -1,13 +1,15 @@
 //! What a read the person waits on is before it has rows, drawn the one
-//! way everywhere (the Sonny Rulebook's **Reading**, 28 Nov): `reading…`
-//! while it is out, its time after two seconds (`reading… 3s`), the empty
-//! sentence once it read nothing, or the failure. Every view draws these
-//! three through here, and none writes the word itself.
+//! way everywhere (the Sonny Rulebook's **Reading**, 28 Nov): nothing for
+//! its first half second, then `reading…` while it is out, its time after
+//! two seconds (`reading… 3s`), the empty sentence once it read nothing,
+//! or the failure. Every view draws these three through here, and none
+//! writes the word itself.
 
 // The views' empty sentences and failures come here with the views' own
 // change; the window's signs use only the word so far.
 #![allow(dead_code)]
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ratatui::{
@@ -17,6 +19,10 @@ use ratatui::{
 
 /// The word, muted wherever it shows.
 pub const WORD: &str = "reading…";
+
+/// How long a read is out before its sign shows: a read that answers
+/// sooner shows none (George, 28 Nov: half a second).
+pub const SHOW_AFTER: Duration = Duration::from_millis(500);
 
 /// How long a read is out before its sign says for how long, as the
 /// running row counts a turn: a word that never changes cannot tell slow
@@ -41,13 +47,40 @@ pub enum Before<'a> {
     Failed(&'a str, &'a str),
 }
 
-/// The sign's words for a read out since `since`: the word, and past
-/// [`CLOCK_AFTER`] its time by the second.
-pub fn word(since: Instant) -> String {
+/// The soonest instant a sign drawn so far changes: the window draws a
+/// frame then, so a sign shows at half a second and its time counts on
+/// without anything else waking it.
+static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// When the sign of a read out since `since` next changes: it shows, it
+/// takes its time, or its time counts a second on.
+pub fn changes_at(since: Instant) -> Instant {
     let out = since.elapsed();
-    match out < CLOCK_AFTER {
-        true => WORD.to_owned(),
-        false => format!("{WORD} {}", crate::transcript::elapsed(out.as_secs())),
+    match out {
+        out if out < SHOW_AFTER => since + SHOW_AFTER,
+        out if out < CLOCK_AFTER => since + CLOCK_AFTER,
+        out => since + Duration::from_secs(out.as_secs() + 1),
+    }
+}
+
+/// The soonest instant a sign drawn since the last call changes, taken.
+pub fn next_change() -> Option<Instant> {
+    NEXT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// The sign's words for a read out since `since`: nothing before
+/// [`SHOW_AFTER`], then the word, and past [`CLOCK_AFTER`] its time by the
+/// second. Drawing it asks for a frame when it next changes.
+pub fn word(since: Instant) -> String {
+    let at = changes_at(since);
+    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    *next = Some(next.map_or(at, |next| next.min(at)));
+    drop(next);
+    let out = since.elapsed();
+    match out {
+        out if out < SHOW_AFTER => String::new(),
+        out if out < CLOCK_AFTER => WORD.to_owned(),
+        out => format!("{WORD} {}", crate::transcript::elapsed(out.as_secs())),
     }
 }
 
@@ -65,7 +98,11 @@ pub fn line(since: Instant) -> Line<'static> {
 /// The sign at the end of a head that keeps its answer while a key
 /// changes it: ` · reading…`.
 pub fn head(since: Instant) -> Span<'static> {
-    Span::raw(format!(" · {}", word(since))).dim()
+    let word = word(since);
+    match word.is_empty() {
+        true => Span::raw(""),
+        false => Span::raw(format!(" · {word}")).dim(),
+    }
 }
 
 /// A read that failed, in its place: a red `✗`, then what could not be
@@ -114,19 +151,32 @@ mod tests {
     }
 
     #[test]
-    fn the_sign_is_the_word_then_carries_its_time_after_two_seconds() {
+    fn the_sign_shows_after_half_a_second_then_carries_its_time_after_two() {
         let now = Instant::now();
-        assert_eq!(word(now), "reading…");
+        assert_eq!(word(now), "");
+        assert_eq!(text(&Line::from(head(now))), "");
+        assert_eq!(word(now - Duration::from_millis(500)), "reading…");
         assert_eq!(word(now - Duration::from_millis(1_999)), "reading…");
         assert_eq!(word(now - Duration::from_secs(2)), "reading… 2s");
         assert_eq!(word(now - Duration::from_secs(3)), "reading… 3s");
         assert_eq!(word(now - Duration::from_secs(75)), "reading… 1m 15s");
-        assert_eq!(text(&Line::from(head(now))), " · reading…");
+        let shown = now - SHOW_AFTER;
+        assert_eq!(text(&Line::from(head(shown))), " · reading…");
+    }
+
+    #[test]
+    fn a_sign_asks_for_the_frame_it_changes_in() {
+        let now = Instant::now();
+        assert_eq!(changes_at(now), now + SHOW_AFTER);
+        let shown = now - Duration::from_secs(1);
+        assert_eq!(changes_at(shown), shown + CLOCK_AFTER);
+        let timed = now - Duration::from_millis(3_200);
+        assert_eq!(changes_at(timed), timed + Duration::from_secs(4));
     }
 
     #[test]
     fn a_read_before_its_rows_is_reading_empty_or_failed() {
-        let reading = lines(Before::Reading(Instant::now()));
+        let reading = lines(Before::Reading(Instant::now() - SHOW_AFTER));
         assert_eq!(reading.iter().map(text).collect::<Vec<_>>(), ["reading…"]);
         let empty = lines(Before::Empty(
             "No tool calls yet.",
