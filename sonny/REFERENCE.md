@@ -965,7 +965,9 @@ joined the one running as a steer, or waits in line, the lead takes it as
 Sonny's window sends it. The work shows as the session's `state_update`:
 `running`, `requires_action` while a call of it waits for the person, then
 `idle` with its `stopReason` (`end_turn`, `cancelled`, `refusal`,
-`max_turn_requests`, or `error` with what failed). A prompt's
+`max_turn_requests`, or `error` with what failed). A turn that ends
+while a prompt of the session's waits in line for the next is not the
+end: the session stays `running` until that prompt's turn ends. A prompt's
 `idempotencyKey` makes a second send of it the same message. A call a
 message lifted out of its turn goes on as the session's `background` work,
 as does each task while it works. Messages the lead takes from others, as

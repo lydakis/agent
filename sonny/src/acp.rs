@@ -2618,9 +2618,16 @@ impl Session {
                 }
                 state.running = None;
                 let mut now = state.snapshot(&self.children());
-                now["stopReason"] = json!(reason);
-                if let Some(error) = error {
-                    now["error"] = error;
+                // A prompt of this session's still in line is work not
+                // done yet: the session runs on to it, and its turn's end
+                // is the one it reports.
+                if state.queued.is_empty() {
+                    now["stopReason"] = json!(reason);
+                    if let Some(error) = error {
+                        now["error"] = error;
+                    }
+                } else {
+                    now["state"] = json!("running");
                 }
                 self.say_state(agent, &mut state, now);
             }
@@ -4770,6 +4777,40 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_waiting_behind_a_turn_ends_with_its_own_turn() {
+        let agent = test_agent();
+        let client = crate::tests::daemon_answering(|_| json!({})).await;
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        let bot = "calc.lead";
+        session
+            .on(&agent, &event("accepted", bot, 7, json!({})))
+            .await;
+        // Sent while turn 7 ran, and in line for the next.
+        session.state.lock().await.queued.insert(8);
+        let ended = json!({"status": "completed"});
+        let ends = |agent: &Agent| -> Vec<Value> {
+            (updates(&written(agent)).into_iter())
+                .map(|(_, u)| u)
+                .filter(|u| u["sessionUpdate"] == "state_update" && u.get("stopReason").is_some())
+                .map(|u| json!([u["state"], u["stopReason"]]))
+                .collect()
+        };
+        written(&agent);
+        session
+            .on(&agent, &event("turn_finished", bot, 7, ended.clone()))
+            .await;
+        // Not done: it runs on to the prompt in line.
+        assert_eq!(ends(&agent), Vec::<Value>::new());
+        session
+            .on(&agent, &event("accepted", bot, 8, json!({})))
+            .await;
+        session
+            .on(&agent, &event("turn_finished", bot, 8, ended))
+            .await;
+        assert_eq!(ends(&agent), [json!(["idle", "end_turn"])]);
     }
 
     #[tokio::test]
