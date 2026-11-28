@@ -10812,6 +10812,11 @@ impl App {
     /// ([`App::repaint_came`]). The pages of older items above are drawn
     /// again only as the view nears them.
     fn repaint(&mut self, terminal: &mut Terminal<impl Drawn>) -> Result<(), String> {
+        // Already read again and not drawn since: that read draws it, in
+        // what is asked now, the pages kept above it as they were.
+        if self.repaint_read.is_some() {
+            return Ok(());
+        }
         // The pages of older items above stay, as blank rows drawn again
         // as the view nears them: only the newest rows are drawn now.
         let pages = self.screen.pages();
@@ -15101,6 +15106,11 @@ impl App {
     fn hear(&mut self) {
         // What the person sent lands before what the daemon says after it.
         if self.sending > 0 {
+            return;
+        }
+        // The conversation read again lands first: an event taken before
+        // goes after it, as when the read was on the loop.
+        if self.repaint_read.is_some() {
             return;
         }
         // The connection went: what it brought and what was read for it

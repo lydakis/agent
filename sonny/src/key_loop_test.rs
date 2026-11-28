@@ -939,6 +939,36 @@ async fn older_pages_wait_for_the_conversation_read_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_taken_before_the_conversation_is_read_again_lands_after_it() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.repaint_read = Some((receive, Repainted::Attach));
+    app.unheard = Some(json!({"event": "accepted", "bot": "b", "turn": 1, "data": {"node": 1}}));
+    app.hear();
+    assert!(app.unheard.is_some() && app.hearing.is_none());
+    drop(send);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asked_again_while_read_again_the_first_read_draws_it() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(80, 24),
+        frames: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.repaint_read = Some((receive, Repainted::Pages(Vec::new(), Vec::new())));
+    app.repaint(&mut terminal).unwrap();
+    assert!(matches!(app.repaint_read, Some((_, Repainted::Pages(..)))));
+    drop(send);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_side_chat_asked_for_is_sent_before_the_window_quits() {
     let (client, mut events, _tell, asked, socket) =
         held_daemon(Duration::from_secs(1), kept("A reply"), json!([])).await;
