@@ -13464,8 +13464,7 @@ than main's and idle RSS even.
 none), a steer carries it into the pending configure, the turn's shell gets
 `AGENT_SPEED` when it is faster than standard, and spawn_agent children
 take the turn's. A turn that names none reads the bot's own setting, as
-before; the call is shaped once per turn, as before, and sends a speed
-only to a model that serves it.
+before, and a call sends a speed only to a model that serves it.
 
 ### Matched screen (perf gate's benches against main 788f954, two alternating rounds, one container)
 
