@@ -1208,6 +1208,28 @@ class AnthropicRuntimeTests(unittest.TestCase):
         self.assertEqual(sorted((m['model'], m['speed'], m['turns']) for m in spent),
                          [('anthropic/synthetic-claude', 'fast', 1), ('anthropic/synthetic-claude', 'standard', 2)])
 
+    def test_a_turn_runs_at_the_speed_its_message_names(self):
+        # As at the effort it names: that turn alone, the bot's own kept.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       settings={'speeds': {'anthropic/synthetic-claude': ['fast']}})
+        def served(request_id, **speed):
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello', **speed)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            accepted = [m['data'] for m in client.saved if m.get('event') == 'accepted' and m.get('turn') == turn]
+            return model.requests.get(timeout=5).get('speed'), accepted[-1]['speed']
+        self.assertEqual(served('t1', speed='fast'), ('fast', 'fast'))
+        self.assertEqual(served('t2'), (None, 'standard'))
+        client.request('configure', bot='Bob', settings={'speed': 'fast'})
+        self.assertEqual(served('t3', speed='standard'), (None, 'standard'))
+        self.assertEqual(served('t4'), ('fast', 'fast'))
+        self.assertEqual(client.request('inspect', bot='Bob')['result']['settings']['speed'], 'fast')
+        # A name it does not know is refused; an attached message takes none.
+        self.assertEqual(client.request('submit', bot='Bob', request_id='t5', prompt='hi', speed='warp')['error'],
+                         'invalid_request')
+        refused = client.request('submit', bot='Bob', request_id='t6', prompt='hi', speed='fast', delivery='attach')
+        self.assertEqual(refused['error'], 'invalid_delivery')
+
     def test_a_bots_speeds_change_at_its_next_turn_with_no_restart(self):
         # As a client sends the person's [speeds] again once they change:
         # the same daemon, the bot's next turn.

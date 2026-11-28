@@ -190,6 +190,19 @@ class AgentToolsTests(ModelFixture):
             time.sleep(0.05)
         self.assertEqual(client.request('stats')['result']['sessions'], 1)
 
+    def test_an_agent_made_with_spawn_agent_takes_the_speed_of_the_turn_that_made_it(self):
+        # As it takes that turn's effort: the lead runs this turn at
+        # standard, so the agent it makes does too.
+        client = self.client(TOOLS)
+        client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead', speed='fast'))
+        turn = client.request('submit', bot='shop.lead', request_id='go', speed='standard',
+                              prompt=calls(('spawn_agent', {'name': 'review', 'message': 'look it over'})))
+        self.assertEqual(client.finished(turn['result']['message'])['data']['status'], 'completed')
+        review = client.request('inspect', bot='shop.review')['result']
+        self.assertEqual(review['settings']['speed'], 'standard', review['settings'])
+        # The lead's own is as it was.
+        self.assertEqual(client.request('inspect', bot='shop.lead')['result']['settings']['speed'], 'fast')
+
     def test_an_agent_made_with_spawn_agent_works_in_the_callers_project_folder_and_tools(self):
         client = self.client(TOOLS)
         client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead', speed='fast'))

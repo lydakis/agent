@@ -589,7 +589,8 @@ interrupted in line is `withdrawn`. Stored events take the same shapes,
 and the old per-steer `turn_finished` copies of `steered` are dropped.
 
 `turns` (protocol) and `agent turns --bot NAME` list a bot's turns as views
-with effective workspace, model and effort, delivery, cache hit, and a
+with effective workspace, model and effort, the `speed` the turn's message
+named (null when it ran at the bot's own), delivery, cache hit, and a
 prompt preview, oldest first and paged by `after` (`next_after`). With
 `newest: true` a page runs newest first from the end of the bot's turn index
 and is paged by `before` (`next_before`), so a bot's last few turns cost one
@@ -934,7 +935,11 @@ A turn may override the model within the same family (`submit` with `model`, or
 `run --model` on an existing bot); a different family is rejected with
 `provider_family_mismatch`. A turn may likewise run at another effort level
 (`submit` with `effort`, or `run --effort` on an existing bot); a level
-the family does not take is `invalid_effort`. Each override is recorded
+the family does not take is `invalid_effort`. It may run at another speed
+the same way (`submit` with `speed`, or `run --speed` on an existing bot),
+which reaches the turn's calls on its own model as the bot's `speed`
+setting does, and the agents it makes with `spawn_agent` and its commands'
+`AGENT_SPEED`. Each override is recorded
 on the turn and in its `accepted` event, and the bot's default is unchanged. A
 steer that names a level joins only a running turn at that level. Cross-family handoff of a
 conversation is not implemented; it would be an explicit lossy fork that
@@ -2297,15 +2302,15 @@ the message's number and handle at once, and `wait`, `messages`, and
   ordinary turn when its place in the line comes, as does a steer on an idle
   bot. Waiting on a steer's handle resolves at absorption; wait on its `turn`
   for the answer. Rounds spent on steers count toward the turn's round limit.
-  A steer joins whatever workspace, model or effort it names, as Codex
+  A steer joins whatever workspace, model, effort or speed it names, as Codex
   steers any input into its running turn: the turn goes on with its own,
   and each message records the effort it ran at. What the steer named
   becomes the bot's own for its next turn, as Codex keeps a turn's
   settings. Its workspace moves the bot at once, as any submission's does;
   its model and effort are kept as a `configure` sent while the turn runs
   is (`configure_pending`), whichever of the two it does not name staying
-  as the bot, or a `configure` kept before, has it, and the daemon takes
-  them when the turn ends. The steer's `queued` event says so with
+  as the bot, or a `configure` kept before, has it, and its speed as that
+  `configure`'s `speed` setting; the daemon takes them when the turn ends. The steer's `queued` event says so with
   `carried: true`. A steer that starts a turn of its own, on a bot
   at rest, runs with what it names as any turn does and keeps nothing. The
   snapshot is drained in batches of
