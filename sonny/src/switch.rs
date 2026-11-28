@@ -72,6 +72,11 @@ pub struct Picker {
     list: crate::list::Picker,
     /// The agent this window is.
     pub current: String,
+    /// Still read since the key that opened it: what shows is what came
+    /// so far, and the sign under it ([`crate::reading`]).
+    pub reading: Option<std::time::Instant>,
+    /// Why its read failed, shown where the sign was.
+    pub failed: Option<String>,
 }
 
 /// The agents in `bots` (the daemon's `bots` rows), ordered for a window
@@ -177,6 +182,35 @@ impl Picker {
             list: crate::list::Picker::new(names(&agents), pick).weighed(picks),
             agents,
             current: current.to_owned(),
+            reading: None,
+            failed: None,
+        }
+    }
+
+    /// The list open before anything of it is read, read since `since`.
+    pub fn reading(current: &str, since: std::time::Instant) -> Self {
+        Self {
+            reading: Some(since),
+            ..Self::of(Vec::new(), 0, Picks::default(), current)
+        }
+    }
+
+    /// `agents` in place of those listed, as the list is read in parts:
+    /// what was typed still narrows it, and the agent the person picked
+    /// stays picked where it is still listed. `whole` once the last part
+    /// came; `picks` once read.
+    pub fn refill(&mut self, agents: Vec<Agent>, pick: usize, picks: Option<Picks>, whole: bool) {
+        if let Some(picks) = picks {
+            self.list.weigh(picks);
+        }
+        let kept = self.list.refill(names(&agents), pick);
+        self.agents = agents;
+        if whole {
+            self.reading = None;
+        }
+        let filter = self.list.filter().to_owned();
+        if !kept && !filter.is_empty() {
+            self.narrow(filter);
         }
     }
 
@@ -475,5 +509,51 @@ mod tests {
         let (rows, first, _) = picker.drawn(30);
         assert_eq!(first, 20 + 1 - crate::list::ROWS);
         assert_eq!(rows.last().unwrap().0.name, "shop.t020");
+    }
+
+    #[test]
+    fn a_list_read_in_parts_fills_in_under_what_the_person_did() {
+        let every = bots();
+        let shop: Vec<Value> = (every.iter())
+            .filter(|bot| bot["name"].as_str().unwrap().starts_with("shop."))
+            .cloned()
+            .collect();
+        let since = std::time::Instant::now();
+        // Open before anything is read; the project's own come first.
+        let mut picker = Picker::reading("shop.lead", since);
+        assert!(picker.reading.is_some() && picker.rows().is_empty());
+        assert!(picker.chosen().is_none());
+        let (agents, pick) = part(&shop);
+        picker.refill(agents, pick, None, false);
+        assert_eq!(picker.reading, Some(since));
+        assert_eq!(picker.chosen().as_deref(), Some("shop.lead.ok"));
+        // Untouched, the whole list picks as a list read at once does.
+        let (agents, pick) = part(&every);
+        let whole = Picker::of(agents, pick, Picks::default(), "shop.lead");
+        let (agents, pick) = part(&every);
+        picker.refill(agents, pick, None, true);
+        assert!(picker.reading.is_none());
+        assert_eq!(names(&picker), names(&whole));
+        assert_eq!(picker.chosen(), whole.chosen());
+        // Moved by the person, their pick stays where it was, and what
+        // they typed still narrows.
+        let mut picker = Picker::reading("shop.lead", since);
+        let (agents, pick) = part(&shop);
+        picker.refill(agents, pick, None, false);
+        picker.narrow("web".into());
+        assert_eq!(picker.chosen().as_deref(), Some("shop.lead.web"));
+        let (agents, pick) = part(&every);
+        picker.refill(agents, pick, None, true);
+        assert_eq!(picker.filter(), "web");
+        assert_eq!(picker.chosen().as_deref(), Some("shop.lead.web"));
+        // Typed for one not read yet: the best row once it is.
+        let mut picker = Picker::reading("shop.lead", since);
+        let (agents, pick) = part(&shop);
+        picker.refill(agents, pick, None, false);
+        picker.narrow("notes".into());
+        assert_eq!(picker.chosen(), None);
+        let (agents, pick) = part(&every);
+        picker.refill(agents, pick, None, true);
+        assert_eq!(picker.chosen().as_deref(), Some("notes"));
     }
 }

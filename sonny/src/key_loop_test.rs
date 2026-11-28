@@ -853,6 +853,17 @@ async fn commands_that_read_the_daemon_never_hold_the_window() {
         }
         at_once(at.elapsed(), HELD);
         assert!(app.input.is_empty(), "{command}");
+        // `/switch` alone opens its list at once, reading: the person
+        // closes it and goes on.
+        if command == "/switch" {
+            assert!(
+                app.agents
+                    .as_ref()
+                    .is_some_and(|agents| agents.reading.is_some())
+            );
+            app.key(key(KeyCode::Esc)).await;
+            assert!(app.agents.is_none());
+        }
         // The window showing the agent named while it reads which one is
         // left with Esc, as the person would.
         if app.switching_to.is_some() {
@@ -883,7 +894,7 @@ async fn commands_that_read_the_daemon_never_hold_the_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_list_read_beside_the_window_opens_only_if_the_person_waits_for_it() {
+async fn the_switch_list_opens_at_once_and_fills_in_as_it_is_read() {
     async fn type_in(app: &mut App, line: &str) {
         for c in line.chars() {
             app.key(key(KeyCode::Char(c))).await;
@@ -891,20 +902,96 @@ async fn a_list_read_beside_the_window_opens_only_if_the_person_waits_for_it() {
     }
     let (client, _events, _tell, _asked, socket) =
         held_daemon(Duration::from_millis(300), kept("A reply"), json!([])).await;
-    // Waited for: the list opens.
+    // Every agent: the list opens at once, reading from the key, and
+    // typing narrows it while it fills in; once read, it reads no more.
     let mut app = window(client.clone(), socket.clone());
     type_in(&mut app, "/switch").await;
+    let at = Instant::now();
     app.key(key(KeyCode::Enter)).await;
+    let since = (app.agents.as_ref()).and_then(|agents| agents.reading);
+    assert!(since.is_some_and(|since| since >= at));
+    type_in(&mut app, "zz").await;
+    assert!(app.input.is_empty());
     app.beside_done().await;
-    assert!(app.agents.is_some());
-    // Typed on meanwhile: what was typed stays where it was typed.
+    let agents = app.agents.as_ref().expect("the list stays open");
+    assert!(agents.reading.is_none() && agents.failed.is_none());
+    assert_eq!(agents.filter(), "zz");
+    // Closed before it was read: it opens no more.
     let mut app = window(client, socket);
     type_in(&mut app, "/switch").await;
     app.key(key(KeyCode::Enter)).await;
-    type_in(&mut app, "hi").await;
+    app.key(key(KeyCode::Esc)).await;
     app.beside_done().await;
     assert!(app.agents.is_none());
-    assert_eq!(app.input.trim(), "hi");
+}
+
+/// The `/switch` list read in parts (the Rulebook's Reading): `/switch
+/// NAME` found in none opens the list it narrows to, reading from the
+/// key; the sign stands under the rows once half a second is out, and a
+/// read that fails says why in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_switch_list_reads_from_the_key_and_a_failure_shows_in_its_place() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let bots = [
+        json!({"name": "calc.lead", "workspace": "/w"}),
+        json!({"name": "calc.fix", "workspace": "/w"}),
+    ];
+    let me = app.bot.clone();
+    let part = |whole| {
+        let (agents, pick) =
+            switch::listed(&bots, |_| false, |_| None, &me, Some("calc"), "/w", None);
+        Switching::List {
+            typed: "fix".into(),
+            agents,
+            pick,
+            closed: Default::default(),
+            picks: None,
+            whole,
+        }
+    };
+    let (first, second) = (part(false), part(false));
+    // Named, found in none: the list opens narrowed, reading since the key.
+    let key = Instant::now() - reading::SHOW_AFTER * 2;
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    app.switch_reading = Some((app.acted, false, told));
+    app.switching_to = Some(("fix".into(), key));
+    tell.send(first).unwrap();
+    app.switch_came();
+    assert!(app.switching_to.is_none());
+    let agents = app.agents.as_ref().expect("the list opens");
+    assert_eq!(agents.reading, Some(key));
+    assert_eq!(agents.chosen().as_deref(), Some("calc.fix"));
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    app.draw(&mut terminal).unwrap();
+    let shown = screen_now(&frames);
+    let fix = shown.find("calc.fix").expect("the row drawn");
+    let sign = shown.find(reading::WORD).expect("the sign drawn");
+    assert!(sign > fix, "under the rows:\n{shown}");
+    // Another part fills in; then the read fails: why, where the sign was.
+    tell.send(second).unwrap();
+    tell.send(Switching::Failed("the daemon went away".into()))
+        .unwrap();
+    app.switch_came();
+    assert!(app.switch_reading.is_none() && app.notice.is_none());
+    let agents = app.agents.as_ref().expect("the list stays");
+    assert_eq!(
+        (agents.reading, agents.failed.as_deref()),
+        (None, Some("the daemon went away"))
+    );
+    app.draw(&mut terminal).unwrap();
+    let shown = screen_now(&frames);
+    assert!(
+        shown.contains("could not read the agents: the daemon went away"),
+        "{shown}"
+    );
+    assert!(!shown.contains(reading::WORD), "{shown}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1022,9 +1109,8 @@ async fn a_side_chat_asked_for_is_sent_before_the_window_quits() {
 
 /// The places the Rulebook's Reading has not reached yet (28 Nov): each
 /// is taken off as its change lands, and the walk below then holds it.
-/// `/side` and `/context` open their views in the views' change, and the
-/// `/switch` list says it reads in `/switch`'s own.
-const READING_NOT_BUILT: &[&str] = &["/side", "/context", "/switch"];
+/// `/side` and `/context` open their views in the views' change.
+const READING_NOT_BUILT: &[&str] = &["/side", "/context"];
 
 /// The views that still write the word themselves, at once (Projects by
 /// command or ←): the views' change draws theirs through `reading.rs`,
