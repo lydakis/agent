@@ -1024,6 +1024,11 @@ async fn a_side_chat_asked_for_is_sent_before_the_window_quits() {
 /// `/switch` list says it reads in `/switch`'s own.
 const READING_NOT_BUILT: &[&str] = &["/side", "/context", "/switch"];
 
+/// The views that still write the word themselves, at once (Projects by
+/// command or ←): the views' change draws theirs through `reading.rs`,
+/// half a second in, and takes each off.
+const WORD_NOT_ON_THE_FUNCTION: &[&str] = &["/projects", "← enter", "/memory", "/usage", "/audit"];
+
 /// Writes are not in the rule (the Rulebook's Reading): a pause, a stop or
 /// a resume says what it did when the daemon answers.
 const WRITES: &[&str] = &["/resume"];
@@ -1133,6 +1138,14 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
         }
         if reading::empties() != empties {
             wrong.push("said none before its read".to_owned());
+        }
+        // A read that lands inside half a second shows no sign: none is
+        // drawn before then (the Rulebook's Reading, v86).
+        let early = (frames.lock().unwrap().iter())
+            .filter(|(drawn, ..)| *drawn >= at && *drawn < at + reading::SHOW_AFTER)
+            .any(|(_, _, whole)| whole.contains(reading::WORD));
+        if early && !WORD_NOT_ON_THE_FUNCTION.contains(&name.as_str()) {
+            wrong.push("drew the sign inside half a second".to_owned());
         }
         if !wrong.is_empty() {
             failed.push(format!(
