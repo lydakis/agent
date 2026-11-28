@@ -1001,6 +1001,9 @@ struct State {
     /// Messages a turn took in while prompts were being sent, shown
     /// then: the prompt whose answer names one does not show it again.
     early: HashSet<i64>,
+    /// Messages that ended in line while prompts were being sent, with
+    /// how: the prompt whose answer names one ends its work so.
+    ended_early: HashMap<i64, Value>,
     /// The state last reported, as `state_update` has it.
     reported: Option<Value>,
     /// The model and effort the person picked, which the bot takes when
@@ -1968,13 +1971,18 @@ impl Session {
         let inserted = user_id(&bot, message);
         // Shown already when its turn took it before the daemon answered.
         let fresh = message.is_none_or(|message| !state.early.remove(&message));
+        // Ended in line before the daemon answered, as when another client
+        // withdrew it.
+        let ended = message.and_then(|message| state.ended_early.remove(&message));
         if state.sending == 0 {
             // No prompt in flight is left to name the others.
             state.early.clear();
+            state.ended_early.clear();
         }
         let duplicate = reply["duplicate"] == true;
         if fresh
             && !duplicate
+            && ended.is_none()
             && let Some(message) = message
         {
             state.queued.insert(message);
@@ -1985,6 +1993,15 @@ impl Session {
                 &self.id,
                 json!({"sessionUpdate": "user_message", "messageId": inserted, "content": shown}),
             );
+        }
+        let mut now = state.snapshot(&self.children());
+        match ended {
+            Some(data) if now["state"] == "idle" => {
+                ended_in_line(&mut now, &data);
+                self.say_state(agent, &mut state, now);
+            }
+            // In line, it is the session's work from now.
+            _ => self.report(agent, &mut state),
         }
         Ok(json!({"messageId": inserted}))
     }
@@ -2645,21 +2662,17 @@ impl Session {
                 let ended = event["message"].as_i64();
                 if let Some(ended) = ended {
                     state.queued.remove(&ended);
+                    // Perhaps one of the prompts still being sent: its
+                    // answer ends its work so.
+                    if !state.sent.contains(&ended) && state.sending > 0 {
+                        state.ended_early.insert(ended, data.clone());
+                    }
                 }
                 if ended.is_some_and(|ended| state.sent.remove(&ended)) && state.running.is_none() {
                     let mut now = state.snapshot(&self.children());
-                    if now["state"] != "idle" {
-                        // Another of its prompts is still in line.
-                        self.say_state(agent, &mut state, now);
-                        return;
-                    }
-                    match data["status"].as_str() {
-                        Some("withdrawn") => now["stopReason"] = json!("cancelled"),
-                        _ => {
-                            now["stopReason"] = json!("error");
-                            now["error"] = json!({"code": FAILED,
-                                "message": data["error"].as_str().unwrap_or("the message failed")});
-                        }
+                    // Unless another of its prompts is still in line.
+                    if now["state"] == "idle" {
+                        ended_in_line(&mut now, data);
                     }
                     self.say_state(agent, &mut state, now);
                 }
@@ -3233,6 +3246,19 @@ async fn submit_again(
         }
     }
     client.request("submit", asked).await
+}
+
+/// How work a message was to start ended when the message ended in line
+/// (`message_ended`'s `data`): withdrawn, or failed.
+fn ended_in_line(now: &mut Value, data: &Value) {
+    match data["status"].as_str() {
+        Some("withdrawn") => now["stopReason"] = json!("cancelled"),
+        _ => {
+            now["stopReason"] = json!("error");
+            now["error"] = json!({"code": FAILED,
+                "message": data["error"].as_str().unwrap_or("the message failed")});
+        }
+    }
 }
 
 /// The message `event` takes out of line: one a turn took in, as its
@@ -4799,6 +4825,44 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_in_line_is_the_sessions_work_until_it_ends() {
+        let agent = test_agent();
+        let client = crate::tests::daemon_answering(|asked| match asked["op"].as_str() {
+            Some("submit") => json!({"message": 9, "duplicate": false}),
+            _ => json!({}),
+        })
+        .await;
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        let states = |agent: &Agent| -> Vec<Value> {
+            (updates(&written(agent)).into_iter())
+                .map(|(_, u)| u)
+                .filter(|u| u["sessionUpdate"] == "state_update")
+                .map(|u| json!([u["state"], u.get("stopReason")]))
+                .collect()
+        };
+        let params = json!({"sessionId": "s1", "prompt": [{"type": "text", "text": "go"}]});
+        // The lead idle but unable to take it yet, as while paused.
+        session.prompt(&agent, &params).await.unwrap();
+        assert_eq!(states(&agent), [json!(["running", null])]);
+        // Withdrawn elsewhere while another prompt's answer was on its way,
+        // before this one's came: its answer ends its work so.
+        let other = test_agent();
+        let client = crate::tests::daemon_answering(|asked| match asked["op"].as_str() {
+            Some("submit") => json!({"message": 12, "duplicate": false}),
+            _ => json!({}),
+        })
+        .await;
+        let session = bound_session(&other, "s2", client, "calc.lead", None);
+        session.state.lock().await.sending = 1;
+        let withdrawn = json!({"event": "message_ended", "bot": "calc.lead", "turn": null,
+            "message": 12, "data": {"status": "withdrawn"}});
+        session.on(&other, &withdrawn).await;
+        session.prompt(&other, &params).await.unwrap();
+        assert_eq!(states(&other), [json!(["idle", "cancelled"])]);
+        assert!(session.state.lock().await.queued.is_empty());
     }
 
     #[tokio::test]
