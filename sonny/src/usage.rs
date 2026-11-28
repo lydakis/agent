@@ -604,9 +604,9 @@ impl View {
             let columns = [
                 (13, "in the period"),
                 (14, "each hour"),
-                (16, busiest_bar.as_str()),
+                (18, busiest_bar.as_str()),
             ];
-            let name = (width.saturating_sub(43)).clamp(15, NAME);
+            let name = (width.saturating_sub(45)).clamp(15, NAME);
             let kept = (1..=3)
                 .rev()
                 .find(|n| name + columns[..*n].iter().map(|(w, _)| w).sum::<usize>() <= width)
@@ -2758,8 +2758,8 @@ mod tests {
             [
                 "Daemon  9,214 turns · 61,480 model calls · 148,300 tool calls",
                 "",
-                "What it did                     in the period     each hour busiest 6 hours",
-                "  turns                                 9,214            55             212",
+                "What it did                     in the period     each hour   busiest 6 hours",
+                "  turns                                 9,214            55               212",
                 "  model calls                          61,480           366",
                 "  tool calls                          148,300           883",
                 "  calls are counted in the 9,180 turns that ended",
