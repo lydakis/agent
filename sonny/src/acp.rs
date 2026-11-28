@@ -2101,7 +2101,11 @@ impl Session {
         }
         // The turn running, and the session's messages waiting in line,
         // each stopped by its number, which a turn takes from its opener.
-        let stopping: Vec<i64> = running.into_iter().chain(state.queued.drain()).collect();
+        // They leave the line as they end, which reports the work so.
+        let stopping: Vec<i64> = running
+            .into_iter()
+            .chain(state.queued.iter().copied())
+            .collect();
         if let Some(bound) = &state.bound {
             for turn in stopping {
                 let _ = (bound.client)
@@ -2285,6 +2289,12 @@ impl Session {
                 state.running = turn;
                 if let Some(turn) = turn {
                     state.queued.remove(&turn);
+                }
+                // The folder this turn runs in, which its calls' paths are
+                // in: a lead moves with the turn that takes it there.
+                if let (Some(bound), Some(folder)) = (&mut state.bound, data["workspace"].as_str())
+                {
+                    bound.workspace = folder.to_owned();
                 }
                 self.report(agent, &mut state);
                 // A turn the bot took on its own, as one the lookout woke
@@ -2660,15 +2670,20 @@ impl Session {
                 // to start ended so. One queued behind a running turn is
                 // that turn's to end.
                 let ended = event["message"].as_i64();
+                let mut was_work = false;
                 if let Some(ended) = ended {
-                    state.queued.remove(&ended);
+                    // In line, whoever sent it: a task's follow-up the
+                    // session found waiting is its work as much as its own
+                    // prompts.
+                    was_work |= state.queued.remove(&ended);
                     // Perhaps one of the prompts still being sent: its
                     // answer ends its work so.
                     if !state.sent.contains(&ended) && state.sending > 0 {
                         state.ended_early.insert(ended, data.clone());
                     }
+                    was_work |= state.sent.remove(&ended);
                 }
-                if ended.is_some_and(|ended| state.sent.remove(&ended)) && state.running.is_none() {
+                if was_work && state.running.is_none() {
                     let mut now = state.snapshot(&self.children());
                     // Unless another of its prompts is still in line.
                     if now["state"] == "idle" {
@@ -4880,6 +4895,72 @@ mod tests {
         session.prompt(&other, &params).await.unwrap();
         assert_eq!(states(&other), [json!(["idle", "cancelled"])]);
         assert!(session.state.lock().await.queued.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_found_in_line_ends_the_work_when_withdrawn() {
+        let agent = test_agent();
+        let client = crate::tests::daemon_answering(|_| json!({})).await;
+        let session = bound_session(&agent, "s1", client, "calc.fix", None);
+        // A follow-up the session found waiting when it adopted the task,
+        // not one it sent.
+        session.state.lock().await.queued.insert(6);
+        written(&agent);
+        let withdrawn = json!({"event": "message_ended", "bot": "calc.fix", "turn": null,
+            "message": 6, "data": {"status": "withdrawn"}});
+        session.on(&agent, &withdrawn).await;
+        let states: Vec<Value> = (updates(&written(&agent)).into_iter())
+            .map(|(_, u)| u)
+            .filter(|u| u["sessionUpdate"] == "state_update")
+            .map(|u| json!([u["state"], u.get("stopReason")]))
+            .collect();
+        assert_eq!(states, [json!(["idle", "cancelled"])]);
+    }
+
+    #[tokio::test]
+    async fn a_live_call_ran_in_its_turns_folder() {
+        let agent = test_agent();
+        let shell = json!({"stdout": "a\n", "stderr": "", "exit_code": 0, "success": true});
+        let history = vec![(
+            6,
+            7,
+            json!({"type": "function_call_output", "call_id": "c1", "output": shell.to_string()}),
+        )];
+        let client = crate::tests::daemon_answering(move |asked| {
+            crate::tests::history_read(&history, asked).unwrap_or(json!({}))
+        })
+        .await;
+        // Bound in /w, and moved to /new by the turn that takes it there.
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        let bot = "calc.lead";
+        session
+            .on(
+                &agent,
+                &event("accepted", bot, 7, json!({"workspace": "/new"})),
+            )
+            .await;
+        let arguments = json!({"command": "ls"}).to_string();
+        let started = json!({"call_id": "c1", "name": "shell", "arguments": arguments});
+        session
+            .on(&agent, &event("tool_started", bot, 7, started))
+            .await;
+        session
+            .on(
+                &agent,
+                &event(
+                    "tool_completed",
+                    bot,
+                    7,
+                    json!({"call_id": "c1", "node": 6}),
+                ),
+            )
+            .await;
+        let cwds: Vec<Value> = (updates(&written(&agent)).into_iter())
+            .map(|(_, u)| u)
+            .filter(|u| u["sessionUpdate"] == "terminal_update")
+            .map(|u| u["cwd"].clone())
+            .collect();
+        assert_eq!(cwds, [json!("/new/")]);
     }
 
     #[tokio::test]
