@@ -7376,6 +7376,10 @@ struct App {
     /// The pane a side chat opens in, by its title, while it is made,
     /// asked at that instant: it says it reads until the chat is there.
     side_waiting: Option<(String, Instant)>,
+    /// What the side chat's pane opened over that it goes back to, as
+    /// [`App::embed`] keeps it: `/status` with its view, or another
+    /// agent's pane.
+    side_behind: Option<(pane::Pane, Option<Watch>)>,
     /// A reply's first line read beside the window, and what waits on it.
     reading_first: std::collections::VecDeque<FirstRead>,
     /// `/react`'s list of the replies, open over the composer, with the
@@ -9649,6 +9653,7 @@ impl App {
             switch_reading: None,
             siding: Vec::new(),
             side_waiting: None,
+            side_behind: None,
             quote_reading: None,
             picking: None,
             reading_first: std::collections::VecDeque::new(),
@@ -23305,7 +23310,20 @@ impl App {
         let since = Instant::now();
         let mut pane = pane::Pane::card(&title, "esc close");
         pane.set_card(side_reading(since), "esc close");
-        self.watch = None;
+        // What it opens over is kept for the chat to go back to.
+        let watch = self.watch.take();
+        self.side_behind = match self.pane.take() {
+            Some(shown)
+                if (shown.is_card() && watch.is_some())
+                    || (shown.program.is_some() && shown.agent.is_some()) =>
+            {
+                Some((shown, watch))
+            }
+            shown => {
+                self.pane = shown;
+                None
+            }
+        };
         self.open_pane(pane);
         // The keys stay with the composer until the chat takes the pane:
         // what is typed meanwhile is the person's, not dropped.
@@ -23340,8 +23358,12 @@ impl App {
     fn side_open(&mut self, made: Result<(String, i64, Option<String>), String>) {
         // The pane that said it reads goes: the chat takes its place, or
         // what went wrong is said.
+        let behind = self.side_behind.take();
         if self.side_waits() {
-            self.pane = None;
+            // What it opened over is back under it, for the chat to go
+            // back to.
+            (self.pane, self.watch) =
+                behind.map_or((None, None), |(pane, watch)| (Some(pane), watch));
             self.pane_keys = false;
         }
         self.side_waiting = None;
@@ -29059,6 +29081,47 @@ mod tests {
         assert!(app.step_pane(false));
         assert_eq!(shown(&app).as_deref(), Some("shop.docs"));
         assert!(app.pane.as_ref().unwrap().program.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_side_chat_opened_over_an_agent_beside_goes_back_to_it() {
+        let client = daemon_answering(|request| match request["op"].as_str() {
+            Some("bots") => json!({"bots": [{"name": "b", "bot_id": 1}], "next_after": null}),
+            Some("fork") => json!({"bot_id": 2, "head": 1}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        let command = portable_pty::CommandBuilder::new("sleep");
+        let program = embed::Embedded::spawn(command, 5, 20, || {}).unwrap();
+        let mut pane = pane::Pane::program("fix", program);
+        pane.as_agent("shop.fix", false);
+        app.open_pane(pane);
+        app.side(String::new(), &[]);
+        // Made beside the window: its pane says it reads meanwhile.
+        let title = format!("side chat with {}", spoken(&app.bot));
+        assert_eq!(
+            app.pane.as_ref().map(pane::Pane::title),
+            Some(title.as_str())
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.pane.as_ref().is_none_or(|pane| pane.program.is_none())
+            && std::time::Instant::now() < deadline
+        {
+            app.side_came();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let pane = app.pane.as_ref().unwrap();
+        assert_eq!(
+            (pane.title(), pane.can_go(true)),
+            (title.as_str(), true),
+            "{:?}",
+            app.notice
+        );
+        // Back: the agent it opened over.
+        assert!(app.step_pane(true));
+        let shown = app.pane.as_ref().and_then(|pane| pane.agent.clone());
+        assert_eq!(shown.as_deref(), Some("shop.fix"));
     }
 
     #[tokio::test]
