@@ -847,15 +847,17 @@ async fn commands_that_read_the_daemon_never_hold_the_window() {
             app.key(key(KeyCode::Char(c))).await;
         }
         app.key(key(KeyCode::Enter)).await;
-        // A card's first read is one look round away.
-        if app.pane.as_ref().is_some_and(pane::Pane::is_card) {
+        // A card's first read is one look round away, as the loop reads a
+        // card that has a view to read.
+        if app.pane.as_ref().is_some_and(pane::Pane::is_card) && app.watch.is_some() {
             app.reread().await;
         }
         at_once(at.elapsed(), HELD);
         assert!(app.input.is_empty(), "{command}");
-        // The window showing the agent named while it reads which one is
-        // left with Esc, as the person would.
-        if app.switching_to.is_some() {
+        // The window showing the agent named while it reads which one, or
+        // a view opened at once with the keys, is left with Esc, as the
+        // person would.
+        if app.switching_to.is_some() || app.pane_keys {
             app.key(key(KeyCode::Esc)).await;
         }
     }
@@ -1022,14 +1024,8 @@ async fn a_side_chat_asked_for_is_sent_before_the_window_quits() {
 
 /// The places the Rulebook's Reading has not reached yet (28 Nov): each
 /// is taken off as its change lands, and the walk below then holds it.
-/// `/side` and `/context` open their views in the views' change, and the
-/// `/switch` list says it reads in `/switch`'s own.
-const READING_NOT_BUILT: &[&str] = &["/side", "/context", "/switch"];
-
-/// The views that still write the word themselves, at once (Projects by
-/// command or ←): the views' change draws theirs through `reading.rs`,
-/// half a second in, and takes each off.
-const WORD_NOT_ON_THE_FUNCTION: &[&str] = &["/projects", "← enter", "/memory", "/usage", "/audit"];
+/// The `/switch` list says it reads in `/switch`'s own change.
+const READING_NOT_BUILT: &[&str] = &["/switch"];
 
 /// Writes are not in the rule (the Rulebook's Reading): a pause, a stop or
 /// a resume says what it did when the daemon answers.
@@ -1146,7 +1142,7 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
         let early = (frames.lock().unwrap().iter())
             .filter(|(drawn, ..)| *drawn >= at && *drawn < at + reading::SHOW_AFTER)
             .any(|(_, _, whole)| whole.contains(reading::WORD));
-        if early && !WORD_NOT_ON_THE_FUNCTION.contains(&name.as_str()) {
+        if early {
             wrong.push("drew the sign inside half a second".to_owned());
         }
         if !wrong.is_empty() {

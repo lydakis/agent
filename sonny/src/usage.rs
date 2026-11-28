@@ -17,6 +17,7 @@
 //! priced here from the sheet as it stands at each read; the daemon counts
 //! tokens only.
 use crate::background::Scope;
+use crate::reading::{self, Before};
 use agent_client::config::Prices;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -193,6 +194,9 @@ pub struct View {
     error: Option<String>,
     /// When it was read last; none until it is, or once it must be again.
     at: Option<Instant>,
+    /// When the person last asked for a read: the view opened, or a key
+    /// changed what it shows. The sign's clock counts from it.
+    asked: Instant,
     /// The price sheet as it was at the last read; none, no costs.
     prices: Vec<(String, Prices)>,
     /// Rows scrolled past on its own screen, inline; the pane scrolls
@@ -224,6 +228,7 @@ impl View {
             read: None,
             error: None,
             at: None,
+            asked: Instant::now(),
             prices: Vec::new(),
             scroll: 0,
             daemon: Arc::default(),
@@ -320,6 +325,7 @@ impl View {
             KeyCode::Char('a') => {
                 self.all = !self.all;
                 self.at = None;
+                self.asked = Instant::now();
                 return Key::Stay;
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -351,6 +357,7 @@ impl View {
         if period != self.period {
             self.period = period;
             self.at = None;
+            self.asked = Instant::now();
         }
         Key::Stay
     }
@@ -404,37 +411,27 @@ impl View {
         ])];
         if let Some(error) = &self.error {
             out.push(Line::default());
-            out.push(Line::from(vec![
-                Span::raw("✗ ").fg(Color::Red),
-                Span::raw(format!("could not read usage: {error}")),
-            ]));
+            out.extend(reading::lines(Before::Failed("usage", error)));
         }
         let Some(read) = &self.read else {
             if self.error.is_none() {
-                out.push(Line::from("reading…").dim());
+                out.extend(reading::lines(Before::Reading(self.asked)));
             }
             return out;
         };
         // Until the read for a new choice lands, the last one says what
         // it shows.
         if read.all != self.all || read.period != self.period {
-            out[0] = Line::from(vec![
-                Span::raw(whose).bold(),
-                Span::raw(" · reading…").dim(),
-            ]);
+            out[0] = Line::from(vec![Span::raw(whose).bold(), reading::head(self.asked)]);
         }
         let usage = &read.usage;
         let total = Spent::of(usage);
         out.push(Line::default());
         if total.turns == 0 {
-            out.push(Line::from(format!(
-                "No turns in the {}.",
-                read.period.label()
+            out.extend(reading::lines(Before::Empty(
+                &format!("No turns in the {}.", read.period.label()),
+                &["Each turn an agent takes counts here, in the project it started in."],
             )));
-            out.push(
-                Line::from("Each turn an agent takes counts here, in the project it started in.")
-                    .dim(),
-            );
             // A task can still work, or have ended, on a turn started
             // before the period.
             if let Some(tasks) = Tasks::of(&usage["tasks"]) {

@@ -21,6 +21,11 @@ pub struct Picker {
     pub on_speed: bool,
     /// Why a provider listed nothing.
     pub refused: Vec<String>,
+    /// Opened before the listing came, asked at that instant: the model
+    /// in use alone, and `reading…` under it until the rest land.
+    pub reading: Option<std::time::Instant>,
+    /// Why the listing could not be read.
+    pub failed: Option<String>,
 }
 
 /// A spot on `/model`'s footer a click acts on.
@@ -110,6 +115,8 @@ impl Picker {
             speed: "standard",
             on_speed: false,
             refused,
+            reading: None,
+            failed: None,
         }
     }
 

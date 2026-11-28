@@ -2156,6 +2156,15 @@ the failure (`✗ could not read usage: why`) that can take its place.
   it says `reading…` until they come; it never covers a written row. Older
   pages are read ahead, so Page Up held at 30 a second to the top of 400
   messages never shows it.
+- A view opens at once and, half a second in, says `reading…` on the row
+  under its head until its first read lands: `/status`, `/context`,
+  `/background` (and a command's output on its page), `/usage`, `/audit`,
+  `/memory`, Projects, a side chat's pane while the chat is made, and a live
+  note in the margin. A key that
+  changes what a view shows (`a`, a period) keeps its rows and adds
+  ` · reading…` to its head. `/model` opens on the model in use with
+  `reading…` under it; a message `/reply` quotes says it in its quote's row,
+  and a reply `/react` picks in the composer's hint.
 
 Reads the person did not ask for (a card's refresh, the reads repeated every
 few seconds) show nothing. A test walks every command and every key that goes
@@ -2165,6 +2174,8 @@ draws nothing new or says none before its read.
 ![Before and after, dark, light and NO_COLOR: a window starting with every reply held 4 s, past two seconds](sonny/reading-start-3s.png)
 
 ![Before and after: Page Up to the first row read while the older page is out](sonny/reading-scroll.png)
+
+![Before and after: /usage opened with every reply held 4 s, past two seconds](sonny/reading-view-usage-3s.png)
 
 ## Checks
 
