@@ -723,7 +723,7 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
             if 'thinking' in request:
                 assert request['thinking']['block_binding'] == {'prefix_mismatch_behavior': 'drop_block'}
             assert request['model'] in ('synthetic-claude', 'synthetic-claude-2', 'synthetic-claude-3',
-                                        'claude-opus-5-5') and request['stream']
+                                        'claude-opus-5-5', 'claude-opus-4-8') and request['stream']
             # The API refuses blank text wherever a message holds it.
             if any(b['type'] == 'text' and not b['text'].strip()
                    for m in request['messages'] for b in m['content']):
@@ -1229,6 +1229,23 @@ class AnthropicRuntimeTests(unittest.TestCase):
                          'invalid_request')
         refused = client.request('submit', bot='Bob', request_id='t6', prompt='hi', speed='fast', delivery='attach')
         self.assertEqual(refused['error'], 'invalid_delivery')
+
+    def test_opus_4_8_runs_at_standard_however_fast_it_is_asked(self):
+        # Anthropic retires Opus 4.8's fast mode on 2026-11-30, so the
+        # daemon's list leaves it out: a fast bot, and a turn that asks for
+        # fast as a steer carries it, both send no speed.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       model='anthropic/claude-opus-4-8', settings={'speed': 'fast'})
+        def served(request_id, **speed):
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello', **speed)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            return model.requests.get(timeout=5).get('speed'), usage[-1]['speed']
+        self.assertEqual(served('o1'), (None, 'standard'))
+        self.assertEqual(served('o2', speed='fast'), (None, 'standard'))
+        self.assertNotIn('claude-opus-4-8', client.ready['providers']['anthropic']['speeds'])
+        self.assertEqual(client.ready['providers']['anthropic']['speeds']['claude-opus-5-5'], ['fast'])
 
     def test_a_bots_speeds_change_at_its_next_turn_with_no_restart(self):
         # As a client sends the person's [speeds] again once they change:

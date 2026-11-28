@@ -269,9 +269,11 @@ impl Tiers {
 /// standard only until a bot's `speeds` names it. Each list claims
 /// only what its endpoint and sign-in are documented to serve.
 /// - The Claude API's fast mode: Fable 5.2, Mythos 5.2 and Opus 5.5, and
-///   Opus 5 and Opus 4.8 in research preview, under the beta every Claude
-///   API request names (platform.claude.com fast-mode guide, read
-///   2026-11-10). Bedrock serves Claude at standard speed only.
+///   Opus 5 in research preview, under the beta every Claude API request
+///   names (platform.claude.com fast-mode guide, read 2026-11-10). Opus
+///   4.8's fast mode is left out: Anthropic retires it on 2026-11-30, after
+///   which a fast call to it errors. Bedrock serves Claude at standard
+///   speed only.
 /// - OpenAI on an API key: priority on every model Codex's bundled catalog
 ///   gives it (openai/codex 551fc71, models.json), ultrafast on GPT-6.1 Sol
 ///   and GPT-6 Astra (OpenAI's pricing page), and both on GPT-6.2 Astra and
@@ -286,12 +288,11 @@ impl Tiers {
 ///   catalog.rs), and under their bare ids on Mantle in us-east-1 only,
 ///   the one region Bedrock documents ultrafast in, though Codex's Mantle
 ///   catalog claims them in every Mantle region.
-const CLAUDE_API: [(&str, Tiers); 5] = [
+const CLAUDE_API: [(&str, Tiers); 4] = [
     ("claude-fable-5-2", Tiers::FAST),
     ("claude-mythos-5-2", Tiers::FAST),
     ("claude-opus-5-5", Tiers::FAST),
     ("claude-opus-5", Tiers::FAST),
-    ("claude-opus-4-8", Tiers::FAST),
 ];
 const OPENAI: [(&str, Tiers); 11] = [
     ("gpt-6.2-astra", Tiers::BOTH),
@@ -5289,6 +5290,13 @@ mod tests {
         assert!(encoded(&fast, haiku).get("speed").is_none());
         assert_eq!(fast.pool_key(haiku), Family::Anthropic.pool_key(haiku));
         assert_eq!(fast.speed_for(haiku), None);
+        // Nor does Opus 4.8, whose fast mode Anthropic retires on
+        // 2026-11-30: its calls go at standard, in the standard pool.
+        let retired = "claude-opus-4-8";
+        assert!(encoded(&fast, retired).get("speed").is_none());
+        assert_eq!(fast.pool_key(retired), Family::Anthropic.pool_key(retired));
+        assert_eq!(fast.speed_for(retired), None);
+        assert!(fast.speeds().get(retired).is_none());
         let standard = at(Family::Anthropic, claude, Some(Speed::Standard));
         assert!(encoded(&standard, opus).get("speed").is_none());
         assert_eq!(standard.pool_key(opus), Family::Anthropic.pool_key(opus));
