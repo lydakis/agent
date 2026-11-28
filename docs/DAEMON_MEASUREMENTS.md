@@ -13819,3 +13819,36 @@ others.
   3 of 8 base runs and 4 of 8 head runs, the same tick noise. Disk written
   per turn overlaps whole (0.10.8 41.4 to 48.3 KiB, 0.10.9 42.7 to 48.6), as
   does RSS after a turn each (30.6 to 34.0 MiB against 28.7 to 34.6).
+
+## A faster tier falls back to standard on capacity errors
+
+Measured 2026-11-28 in a 4-CPU cloud container, as the Perf workflow runs
+it (`bench/perf_gate.py`): main at 98d7abc against this branch, two
+alternating rounds each of `bench.admission_burst` (5 runs),
+`bench.completion_burst` (5), `bench.footprint` (2) and `bench.lifecycle`
+(32-bot socket echo). The Sonny screen was left out: the change is the
+daemon's alone. Both binaries were built from one target folder and
+checked to differ.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 37.768 | 38.667 | +2.4% |
+| admission | burst submit p99, ms | 5.521 | 5.427 | -1.7% |
+| completion | release to terminal p99, ms | 12.962 | 13.343 | +2.9% |
+| footprint | idle RSS, MiB | 17.91 | 17.992 | +0.5% |
+| footprint | per idle bot, KiB | 2.08 | 1.97 | -5.3% |
+| footprint | RSS after a turn each, MiB | 34.115 | 33.336 | -2.3% |
+| footprint | CPU per turn, ms | 0.968 | 0.918 | -5.2% |
+| footprint | written to disk per turn, KiB | 45.22 | 46.2 | +2.2% |
+| lifecycle | CPU, s | 0.625 | 0.585 | -6.4% |
+| lifecycle | p95 turn, ms | 596.684 | 586.147 | -1.8% |
+| lifecycle | peak RSS, MiB | 27.668 | 27.744 | +0.3% |
+
+- **Store work per turn is the same** (the gate counts it: no failure), and
+  nothing is past the gate's 15%; every change is within run-to-run noise.
+- A call at standard, as every bench bot's, adds one check of the bot's
+  speed per attempt and takes no lock. A call at a faster tier takes one
+  uncontended lock per attempt to read its tier's cooldown, and one when it
+  is served, to start the ladder over; the cooldowns are a map by model,
+  kept in memory and shared by the provider's clones, holding only models
+  whose tier capacity refused.
