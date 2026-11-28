@@ -11102,7 +11102,10 @@ impl App {
                 let mut picker = self.model_picker(&listing);
                 // What was typed meanwhile still narrows it.
                 picker.on_speed = on_speed;
-                picker.narrow(filter);
+                // Nothing typed: it stays on the model in use.
+                if !filter.is_empty() {
+                    picker.narrow(filter);
+                }
                 self.picker = Some(picker);
             }
             Err(error) => {
@@ -16650,28 +16653,41 @@ impl App {
             Err(_) => Err("the read was dropped".into()),
         };
         self.context_reading = None;
-        // Closed meanwhile, or another view took its place: what the
-        // person did since stands.
-        if !self.context_waits() {
+        // The card open, or put aside for Ctrl+] to open again, takes
+        // it. Another view in its place: what the person did since
+        // stands.
+        let context = |pane: &pane::Pane| pane.is_card() && pane.title() == "context";
+        let open = self.context_waits();
+        let aside = !open
+            && self.context_read.is_none()
+            && (self.closed.as_ref()).is_some_and(|(pane, _)| context(pane));
+        if !open && !aside {
             return;
         }
         let name = spoken(&self.bot);
-        let mut parts = match read {
-            Ok(parts) => parts,
-            Err(error) => {
-                let failed = context::before(&name, reading::Before::Failed(&self.bot, &error));
-                if let Some(pane) = &mut self.pane {
-                    pane.set_card(failed, "esc close");
-                }
-                return;
+        let card = match &read {
+            Ok(_) => None,
+            Err(error) => Some(context::before(
+                &name,
+                reading::Before::Failed(&self.bot, error),
+            )),
+        };
+        let pane = match open {
+            true => self.pane.as_mut(),
+            false => self.closed.as_mut().map(|(pane, _)| pane),
+        };
+        let Ok(mut parts) = read else {
+            if let (Some(pane), Some(card)) = (pane, card) {
+                pane.set_card(card, "esc close");
             }
+            return;
         };
         (parts.used, parts.window) = (self.context, self.window);
         // Laid now as the pane lays a card, and again by a frame that
         // finds the pane another width.
         let wide = pane::width(self.full_width, kept(self.full_width));
         let width = card_width(wide);
-        if let Some(pane) = &mut self.pane {
+        if let Some(pane) = pane {
             pane.set_card(context::card(&name, &parts, width), "esc close");
         }
         self.context_read = Some((parts, Some(width)));
@@ -37466,6 +37482,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_opens_on_the_model_in_use_once_its_listing_is_in() {
+        let client = daemon_serving(json!({}), move |request| match request["op"].as_str() {
+            Some("provider_models") => json!({"providers": {"anthropic": {"family": "anthropic",
+                "models": [{"id": "claude-opus-5-5"}, {"id": "claude-sonnet-5-5"}]}}}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.model = "anthropic/claude-sonnet-5-5".into();
+        model_picker(&mut app).await;
+        let chosen = app.picker.as_ref().and_then(models::Picker::chosen);
+        assert_eq!(
+            chosen.map(|(model, _)| model).as_deref(),
+            Some("anthropic/claude-sonnet-5-5")
+        );
+    }
+
+    #[tokio::test]
     async fn model_speed_follows_the_picked_model_and_a_click_moves_or_steps_it() {
         let providers = json!({"anthropic": {"family": "anthropic",
             "speeds": {"claude-opus-5-5": ["fast"]}}});
@@ -38843,6 +38877,30 @@ mod tests {
         let card = app.pane.as_ref().unwrap().card_text();
         assert!(
             card.iter().any(|row| row.contains("turns 1 to 3")),
+            "{card:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_put_aside_while_it_reads_opens_again_with_the_read() {
+        let client = daemon_answering(|request| match request["op"].as_str() {
+            Some("inspect") => json!({"name": "b", "instructions": "be brief",
+                "tools": ["shell"], "declared": []}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.input.set("/context");
+        app.submit().await;
+        // Esc before the read is in: the card is put aside.
+        app.close_pane(true);
+        assert!(app.pane.is_none());
+        app.beside_done().await;
+        assert!(app.step_pane(false));
+        assert_eq!(app.pane.as_ref().map(|pane| pane.title()), Some("context"));
+        let card = app.pane.as_ref().unwrap().card_text();
+        assert!(
+            card.iter().any(|row| row.contains("Instructions")),
             "{card:?}"
         );
     }
