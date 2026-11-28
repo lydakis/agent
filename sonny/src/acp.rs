@@ -1344,9 +1344,14 @@ impl Session {
         // That turn's calls so far, as the live follow counts them: each
         // ends a reply. An ended turn's are not kept.
         let mut parts: HashSet<String> = HashSet::new();
+        // The messages it holds as still in line that left the line in
+        // the events before the cursor: taken in, or ended.
+        let waiting = self.state.lock().await.queued.clone();
+        let mut left = HashSet::new();
         let cursor = live(&mut events, |event| {
             let data = &event["data"];
             written = written.max(data["node"].as_i64());
+            left.extend(out_of_line(&event).filter(|message| waiting.contains(message)));
             let was = open;
             open = turn_open(open, &event);
             if open != was {
@@ -1459,6 +1464,7 @@ impl Session {
                 state.agent = None;
             }
             state.running = running;
+            state.queued.retain(|message| !left.contains(message));
             state.parted = match running == open {
                 true => parts,
                 false => HashSet::new(),
@@ -3222,6 +3228,17 @@ async fn submit_again(
         }
     }
     client.request("submit", asked).await
+}
+
+/// The message `event` takes out of line: one a turn took in, as its
+/// own or a steer, or one that ended before any did.
+fn out_of_line(event: &Value) -> Option<i64> {
+    match event["event"].as_str() {
+        Some("accepted") => event["turn"].as_i64(),
+        Some("steered") => event["data"]["message"].as_i64(),
+        Some("message_ended") => event["message"].as_i64(),
+        _ => None,
+    }
 }
 
 /// The turn running after `event`, a bot's, when `open` ran before it.
@@ -5142,6 +5159,23 @@ mod tests {
         };
         // What waits in line is the subagent's to take back on cancel.
         assert!(child.state.lock().await.queued.contains(&6));
+    }
+
+    #[test]
+    fn a_message_leaves_the_line_once_taken_in_or_ended() {
+        let saw = |kind: &str, turn: Value, data: Value, message: Value| {
+            out_of_line(&json!({"event": kind, "turn": turn, "data": data, "message": message}))
+        };
+        assert_eq!(saw("accepted", json!(8), json!({}), Value::Null), Some(8));
+        assert_eq!(
+            saw("steered", json!(7), json!({"message": 8}), Value::Null),
+            Some(8)
+        );
+        assert_eq!(
+            saw("message_ended", Value::Null, json!({}), json!(8)),
+            Some(8)
+        );
+        assert_eq!(saw("queued", Value::Null, json!({}), json!(8)), None);
     }
 
     #[test]
