@@ -2463,12 +2463,14 @@ impl Session {
                     true if !state.lifted.remove(&key) => return,
                     _ => {}
                 }
-                // One denied at its gate never started: it ends here, as a
-                // replay or a client that saw it ask shows it.
+                // One denied at its gate, or whose turn stopped while it
+                // waited there, never started: it ends here, as a replay or
+                // a client that saw it ask shows it.
                 let unstarted = !lifted && !state.calls.contains_key(&key);
+                let stopped = data["denied"] == true || data["cancelled"] == true;
                 let ended = match (state.calls.remove(&key), gated) {
                     (Some(known), _) => Some(known),
-                    (None, Some(node)) if unstarted && data["denied"] == true => {
+                    (None, Some(node)) if unstarted && stopped => {
                         planned_call(&client, &bot, node, &call)
                             .await
                             .filter(|(name, _)| name != reactions::TOOL && name != plan::TOOL)
@@ -2505,7 +2507,7 @@ impl Session {
                     failed |= data["failed"] == true;
                     result = Some(item);
                 }
-                if data["denied"] == true {
+                if stopped {
                     failed = true;
                 }
                 let status = if failed { "failed" } else { "completed" };
@@ -2739,7 +2741,9 @@ impl Session {
         if reactions::is_reaction(&text) {
             return;
         }
-        let content = json!([{"type": "text", "text": text}]);
+        let Some(content) = said(&item, text) else {
+            return;
+        };
         let messaged = user_id(bot, Some(message));
         let update = match &self.parent {
             Some((parent, lead)) if data["from"]["bot"] == lead.as_str() => {
@@ -3094,6 +3098,25 @@ impl Session {
     }
 }
 
+/// A message's content as the client is shown it: its words or, for one
+/// of pictures alone, the pictures as the composer names them
+/// (`[Image #1]`), since history keeps no picture's bytes. None for one
+/// with neither.
+fn said(item: &Value, text: String) -> Option<Value> {
+    let pictures = (item["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "input_image")
+        .count();
+    let text = match text.is_empty() {
+        false => text,
+        true if pictures > 0 => (1..=pictures)
+            .map(|n| format!("[Image #{n}]"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        true => return None,
+    };
+    Some(json!([{"type": "text", "text": text}]))
+}
+
 /// A task's session bound to its task, behind a box: a lead's session
 /// that binds adopts its tasks, whose sessions bind.
 fn bind_task(
@@ -3181,15 +3204,17 @@ impl History<'_> {
             }
             _ if item["role"] == "user" => {
                 let text = crate::text(item);
-                if text.is_empty() || reactions::is_reaction(&text) {
+                if reactions::is_reaction(&text) {
                     return;
                 }
+                let Some(content) = said(item, text) else {
+                    return;
+                };
                 let Some(message) = message else { return };
                 self.out.replayed(
                     self.session,
                     json!({"sessionUpdate": "user_message",
-                    "messageId": message,
-                    "content": [{"type": "text", "text": text}]}),
+                    "messageId": message, "content": content}),
                 );
             }
             _ if item["role"] == "assistant" => {
@@ -4089,7 +4114,9 @@ fn edit_diff(name: &str, arguments: &Value, workspace: &str, now: bool) -> Optio
             let path = whole(arguments["path"].as_str()?);
             let mut diff = json!({"type": "diff",
                 "changes": [{"operation": "modify", "path": path, "fileType": "text"}]});
-            if now {
+            // One that replaced every match changed lines the preview
+            // does not place: only which file it changed.
+            if now && arguments["replace_all"] != true {
                 let edit = crate::transcript::edit_lines(arguments, workspace);
                 if let Some(start) = edit.start {
                     let (old, new): (Vec<&str>, Vec<&str>) =
@@ -5448,6 +5475,34 @@ mod tests {
     }
 
     #[test]
+    fn a_message_of_pictures_alone_is_shown_by_their_names() {
+        let item = json!({"type": "message", "role": "user", "content": [
+            {"type": "input_image", "image_url": "data:image/png;base64,", "omitted_bytes": 9},
+            {"type": "input_image", "image_url": "data:image/png;base64,", "omitted_bytes": 9}]});
+        assert_eq!(
+            said(&item, crate::text(&item)),
+            Some(json!([{"type": "text", "text": "[Image #1] [Image #2]"}]))
+        );
+        let empty = json!({"type": "message", "role": "user", "content": []});
+        assert_eq!(said(&empty, String::new()), None);
+    }
+
+    #[test]
+    fn an_edit_of_every_match_shows_no_lines_it_cannot_place() {
+        let dir = std::env::temp_dir().join(format!("acp-all-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "y\nz\ny\n").unwrap();
+        let workspace = dir.display().to_string();
+        let all = json!({"path": "a.txt", "old": "x", "new": "y", "replace_all": true});
+        let diff = edit_diff("edit", &all, &workspace, true).unwrap();
+        assert_eq!(diff.get("patch"), None);
+        let one = json!({"path": "a.txt", "old": "x", "new": "z"});
+        let diff = edit_diff("edit", &one, &workspace, true).unwrap();
+        assert!(diff["patch"]["text"].as_str().unwrap().contains("+z"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_glob_matches_a_name_alone() {
         assert_eq!(glob_literal("a*b?[c]"), "a[*]b[?][[]c]");
     }
@@ -5498,6 +5553,21 @@ mod tests {
         assert_eq!(ended["title"], "rm -rf build");
         // Its words after it are its next reply, as a replay counts them.
         assert_eq!(session.state.lock().await.part, 1);
+        // One whose turn stopped while it waited at its gate ends so too.
+        {
+            let mut state = session.state.lock().await;
+            state.running = Some(8);
+            state.gated.insert((Some(8), "c1".into()), 4);
+        }
+        let stopped = json!({"call_id": "c1", "node": 5, "cancelled": true});
+        session
+            .on(&agent, &event("tool_completed", "calc.lead", 8, stopped))
+            .await;
+        let ended = (updates(&written(&agent)).into_iter())
+            .map(|(_, u)| u)
+            .find(|u| u["toolCallId"] == "8/c1")
+            .expect("the stopped call ends");
+        assert_eq!(ended["status"], "failed");
     }
 
     #[test]
