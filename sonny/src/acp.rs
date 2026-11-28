@@ -1980,8 +1980,11 @@ impl Session {
             state.ended_early.clear();
         }
         let duplicate = reply["duplicate"] == true;
+        // A prompt sent again, as after a resume, is in line still when
+        // the daemon says so: the session's work, shown already.
+        let waiting = matches!(reply["status"].as_str(), Some("queued" | "ready"));
         if fresh
-            && !duplicate
+            && (!duplicate || waiting)
             && ended.is_none()
             && let Some(message) = message
         {
@@ -4895,6 +4898,35 @@ mod tests {
         session.prompt(&other, &params).await.unwrap();
         assert_eq!(states(&other), [json!(["idle", "cancelled"])]);
         assert!(session.state.lock().await.queued.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_prompt_sent_again_still_in_line_is_the_sessions_work() {
+        let agent = test_agent();
+        let client = crate::tests::daemon_answering(|asked| match asked["op"].as_str() {
+            Some("submit") => json!({"message": 9, "duplicate": true, "status": "queued"}),
+            _ => json!({}),
+        })
+        .await;
+        // Resumed: nothing known of the line yet.
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        let params = json!({"sessionId": "s1", "idempotencyKey": "k1",
+            "prompt": [{"type": "text", "text": "go"}]});
+        session.prompt(&agent, &params).await.unwrap();
+        let shown: Vec<Value> = (updates(&written(&agent)).into_iter())
+            .map(|(_, u)| u)
+            .filter(|u| {
+                matches!(
+                    u["sessionUpdate"].as_str(),
+                    Some("state_update" | "user_message")
+                )
+            })
+            .map(|u| json!([u["sessionUpdate"], u.get("state")]))
+            .collect();
+        // Shown once already, before the connection was lost.
+        assert_eq!(shown, [json!(["state_update", "running"])]);
+        let state = session.state.lock().await;
+        assert!(state.queued.contains(&9) && state.sent.contains(&9));
     }
 
     #[tokio::test]
