@@ -38,6 +38,11 @@ pub const CHANGING: [&str; 9] = [
 /// keeps none of them.
 pub const PAUSED: [&str; 3] = ["paused_by", "paused_at", "paused_why"];
 
+/// What every pause's answer says under `note`, the same each time: the
+/// board reopens nothing, so its pauser sees to hearing when it can.
+pub const PAUSE_NOTE: &str = "Nothing reopens this for you. Follow what it waits on, or add a \
+    one-off automation for a date, and open it when that comes.";
+
 /// Names a label never takes: what Sonny writes of work.
 pub const PROTECTED: [&str; 7] = ["state", "holder", "board", "by", "project", "at", "do"];
 
@@ -1133,6 +1138,9 @@ pub fn reply(
     }
     if !ask_for.is_empty() {
         said[ASK_FOR] = json!(ask_for);
+    }
+    if action == Some("pause") {
+        said["note"] = json!(PAUSE_NOTE);
     }
     Ok(said)
 }
@@ -2736,6 +2744,7 @@ mod tests {
         let why = "Waits on PR #12 merging";
         let pause = json!({"reply": {"thread": "store", "do": "pause", "text": why}});
         let paused = lead(pause.clone()).unwrap();
+        assert_eq!(paused["note"], PAUSE_NOTE, "{paused}");
         assert_eq!(paused["work"]["paused_by"], "shop.lead", "{paused}");
         assert_eq!(paused["work"]["paused_why"], why, "{paused}");
         let at = paused["work"]["paused_at"].as_i64().unwrap();
@@ -2759,13 +2768,15 @@ mod tests {
         assert_eq!(work["labels"]["area"], "store", "{listing}");
         let read = w1(json!({"read": "store"})).unwrap();
         assert_eq!(read["work"]["paused_why"], why, "{read}");
-        // Opened again, it waits on nothing.
+        // Opened again, it waits on nothing, and only a pause says the note.
         let opened = lead(act("store", "open")).unwrap();
+        assert!(opened["note"].is_null(), "{opened}");
         for key in PAUSED {
             assert!(opened["work"][key].is_null(), "{key}: {opened}");
         }
         // A pause with no words keeps who and when alone.
-        lead(json!({"reply": {"thread": "store", "do": "pause"}})).unwrap();
+        let bare = lead(json!({"reply": {"thread": "store", "do": "pause"}})).unwrap();
+        assert_eq!(bare["note"], PAUSE_NOTE, "{bare}");
         let read = w1(json!({"read": "store"})).unwrap();
         assert_eq!(read["work"]["paused_by"], "shop.lead", "{read}");
         assert!(read["work"]["paused_why"].is_null(), "{read}");
