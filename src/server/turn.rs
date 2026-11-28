@@ -4445,6 +4445,9 @@ impl Turn {
         let mut tool_calls = tool_calls;
         // A budget a failed attempt spent, said once its retry goes.
         let mut announce = None;
+        // The call's provider at standard speed, once a faster tier it asks
+        // for cools down.
+        let mut standard = None;
         loop {
             // This attempt's own time runs from here: its notices, its
             // items (a summary's read the store) and its send.
@@ -4488,6 +4491,14 @@ impl Turn {
                 Some((to, model)) => (to.as_ref(), model.as_str()),
                 None => (provider, model),
             };
+            // A faster tier capacity refused lately is left alone until it
+            // cools down: the call goes at standard, the bot's speed kept.
+            let provider = match provider.cooling(model) {
+                Some(_) => &*standard.get_or_insert_with(|| provider.at_standard()),
+                None => provider,
+            };
+            // The faster tier this attempt asks for, if any.
+            let faster = provider.speed_for(model);
             // A model that takes a change of effort inside the conversation
             // keeps the bot's own on the request, and its cache with it;
             // each turn at another effort says so where it starts.
@@ -4590,6 +4601,9 @@ impl Turn {
                 .saturating_sub(std::time::Duration::from_millis(accounting.report.paced_ms));
             let error = match result {
                 Ok(mut completion) => {
+                    if faster.is_some() {
+                        provider.served_at_speed(model);
+                    }
                     if let Some(to) = &fallback {
                         completion.usage = (completion.usage.take())
                             .map(|usage| priced_at(usage, &to.name, &to.model));
@@ -4748,6 +4762,22 @@ impl Turn {
                 to.credit = None;
                 resend = true;
                 retry = json!({"fallback_credit":false});
+            } else if let Some(speed) = faster.filter(|_| capacity(&error.code))
+                && let Some(cooldown) = provider.cool(
+                    model,
+                    (agent_runtime::provider::paced(&error.code))
+                        .then(|| provider.blocked_for(model))
+                        .flatten()
+                        .or_else(|| asked(&error)),
+                    |streak| backoff(streak, turn as u64),
+                )
+            {
+                // Capacity refused the faster tier: the call goes again at
+                // standard at once, and the tier cools down for the
+                // provider's delay, else the ladder's.
+                resend = true;
+                retry = json!({"speed":"standard","cooled":speed.name(),
+                    "cooldown_ms":cooldown.as_millis() as u64});
             } else if let Body::Window(context) = body
                 && withheld.is_none()
                 && let Some(strip) = withhold_thinking(context, &error)
@@ -8079,6 +8109,14 @@ fn retryable(code: &str) -> bool {
             | "provider_socket_expired"
     ) || code.starts_with("provider_connection_")
         || code.starts_with("provider_http_5")
+}
+
+/// Failures for the provider's capacity, which a faster tier's call goes
+/// again at standard after: refusals for pace or overload, and a response
+/// it failed for a cause of its own. Never a refusal of the tier itself
+/// (`provider_speed_refused`), nor any other client error.
+fn capacity(code: &str) -> bool {
+    agent_runtime::provider::paced(code) || code == "provider_response_failed"
 }
 
 /// Causes a person can fix that refuse a turn's start, which hold it in

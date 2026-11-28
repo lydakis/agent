@@ -482,6 +482,82 @@ pub struct Provider {
     /// The tiers a bot's `speeds` setting says models serve, over the
     /// catalog's, by model path: a bot's own, as its settings shape it.
     speeds: Option<Speeds>,
+    /// The faster tiers capacity refused lately, by model, shared by every
+    /// clone: calls go at standard until each cools down.
+    cooling: Arc<Cooling>,
+}
+
+/// Faster tiers cooling down after the provider refused them for capacity,
+/// by model: until when, and how many refusals in a row climbed the ladder
+/// its cooldown is read from. Kept in memory only, as the pools are.
+#[derive(Default)]
+pub struct Cooling(std::sync::Mutex<std::collections::HashMap<String, [Cool; 2]>>);
+
+#[derive(Clone, Copy, Default)]
+struct Cool {
+    until: Option<tokio::time::Instant>,
+    /// Refusals since the tier last served a call.
+    streak: u32,
+}
+
+impl Cooling {
+    fn slot(speed: Speed) -> Option<usize> {
+        match speed {
+            Speed::Standard => None,
+            Speed::Fast => Some(0),
+            Speed::Ultrafast => Some(1),
+        }
+    }
+    /// How much longer `speed` cools down for `model`, if it does.
+    fn left(&self, model: &str, speed: Speed) -> Option<Duration> {
+        let slot = Self::slot(speed)?;
+        let map = self.0.lock().unwrap();
+        let until = map.get(model)?[slot].until?;
+        Some(until.saturating_duration_since(tokio::time::Instant::now()))
+            .filter(|left| !left.is_zero())
+    }
+    /// Capacity refused `speed` for `model`: it cools down for `named`, the
+    /// delay the provider gave, else for the ladder's delay at the
+    /// refusal's place in the run. A refusal that arrives while the tier
+    /// already cools, of a call sent before, is the same shortage: it
+    /// extends the cooldown to its own delay and climbs no rung. Returns
+    /// how long the tier now cools.
+    fn cool(
+        &self,
+        model: &str,
+        speed: Speed,
+        named: Option<Duration>,
+        ladder: impl FnOnce(u32) -> Duration,
+    ) -> Duration {
+        let Some(slot) = Self::slot(speed) else {
+            return Duration::ZERO;
+        };
+        let now = tokio::time::Instant::now();
+        let mut map = self.0.lock().unwrap();
+        let cool = &mut map.entry(model.to_owned()).or_default()[slot];
+        if cool.until.is_none_or(|until| until <= now) {
+            cool.streak = cool.streak.saturating_add(1);
+        }
+        let until = now + named.unwrap_or_else(|| ladder(cool.streak));
+        let until = cool.until.map_or(until, |was| was.max(until));
+        cool.until = Some(until);
+        until - now
+    }
+    /// `speed` served a call to `model`: its next refusal starts the ladder
+    /// again.
+    fn served(&self, model: &str, speed: Speed) {
+        let Some(slot) = Self::slot(speed) else {
+            return;
+        };
+        let mut map = self.0.lock().unwrap();
+        let Some(cools) = map.get_mut(model) else {
+            return;
+        };
+        cools[slot] = Cool::default();
+        if cools.iter().all(|cool| cool.streak == 0) {
+            map.remove(model);
+        }
+    }
 }
 
 /// Who asks for a call.
@@ -904,6 +980,7 @@ impl Provider {
             listing: Arc::default(),
             name: None,
             speeds: None,
+            cooling: Arc::default(),
         })
     }
     /// The name this provider is bound to, which the model paths a bot's
@@ -1029,6 +1106,40 @@ impl Provider {
     /// model serves it; standard, which sends none, otherwise.
     pub fn speed_for(&self, model: &str) -> Option<Speed> {
         self.speed.filter(|speed| self.tiers(model).serves(*speed))
+    }
+
+    /// How much longer the tier a call to `model` would ask for cools down
+    /// after capacity refused it, if it does: until then its calls go at
+    /// standard.
+    pub fn cooling(&self, model: &str) -> Option<Duration> {
+        self.cooling.left(model, self.speed_for(model)?)
+    }
+
+    /// Capacity refused the tier a call to `model` asked for: it cools down
+    /// for `named`, else for `ladder`'s delay at its refusals in a row, for
+    /// every clone of this provider. How long, or none at standard.
+    pub fn cool(
+        &self,
+        model: &str,
+        named: Option<Duration>,
+        ladder: impl FnOnce(u32) -> Duration,
+    ) -> Option<Duration> {
+        let speed = self.speed_for(model)?;
+        Some(self.cooling.cool(model, speed, named, ladder))
+    }
+
+    /// The tier a call to `model` asked for served it: its ladder starts
+    /// over.
+    pub fn served_at_speed(&self, model: &str) {
+        if let Some(speed) = self.speed_for(model) {
+            self.cooling.served(model, speed);
+        }
+    }
+
+    /// This provider at standard speed, for the calls a cooling tier's
+    /// would have been; its pools and cooldowns are this one's.
+    pub fn at_standard(&self) -> Self {
+        self.clone().with_speed(None)
     }
 
     /// The value `speed` is sent as: Claude's `speed`, or OpenAI's
@@ -5231,6 +5342,73 @@ mod tests {
             .collect()
             .await;
         assert_eq!(chunks, [Bytes::from_static(b"]}")]);
+    }
+
+    /// A faster tier capacity refused cools down for the provider's delay,
+    /// else the ladder's at its refusals in a row, for every clone of the
+    /// provider: its calls go at standard meanwhile, the bot's speed kept.
+    /// A refusal during the cooldown climbs no rung; one after it does; a
+    /// call the tier serves starts the ladder over.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_tier_cools_down_and_comes_back() {
+        let transport = Transport::new(64, 1).unwrap();
+        let provider = Provider::new(
+            transport,
+            Family::Anthropic,
+            "https://api.example.test",
+            None,
+        )
+        .unwrap();
+        let fast = provider.clone().with_speed(Some(Speed::Fast));
+        let opus = "claude-opus-5-5";
+        let ladder = |streak: u32| Duration::from_secs(u64::from(streak) * 10);
+        assert_eq!(fast.cooling(opus), None);
+        // Standard has no tier to cool, nor a model with no faster tier.
+        assert_eq!(provider.cool(opus, None, ladder), None);
+        assert_eq!(fast.cool("claude-haiku-4-5", None, ladder), None);
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(10)));
+        // Another bot's clone sees it; at standard it asks for no tier.
+        let other = provider.clone().with_speed(Some(Speed::Fast));
+        assert_eq!(other.cooling(opus), Some(Duration::from_secs(10)));
+        assert_eq!(fast.at_standard().speed_for(opus), None);
+        assert_eq!(fast.at_standard().cooling(opus), None);
+        assert_eq!(fast.speed_for(opus), Some(Speed::Fast));
+        // A refusal of a call sent before is the same shortage: it climbs
+        // no rung, and extends the cooldown to its own delay, never less.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(10)));
+        assert_eq!(
+            fast.cool(opus, Some(Duration::from_secs(2)), ladder),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            fast.cool(opus, Some(Duration::from_secs(12)), ladder),
+            Some(Duration::from_secs(12))
+        );
+        tokio::time::advance(Duration::from_secs(12)).await;
+        assert_eq!(fast.cooling(opus), None);
+        // Refused again after it came back: the next rung.
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(20)));
+        tokio::time::advance(Duration::from_secs(20)).await;
+        // Served, the ladder starts over.
+        fast.served_at_speed(opus);
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(10)));
+        // Each tier cools apart.
+        let sol = "gpt-6.1-sol";
+        let responses = Provider::new(
+            Transport::new(64, 1).unwrap(),
+            Family::Responses,
+            "https://api.openai.example.test/v1",
+            None,
+        )
+        .unwrap();
+        let (fast, ultra) = (
+            responses.clone().with_speed(Some(Speed::Fast)),
+            responses.clone().with_speed(Some(Speed::Ultrafast)),
+        );
+        assert!(ultra.cool(sol, None, ladder).is_some());
+        assert_eq!(fast.cooling(sol), None);
+        assert!(ultra.cooling(sol).is_some());
     }
 
     /// A bot's speed is sent in its family's field to the models that
