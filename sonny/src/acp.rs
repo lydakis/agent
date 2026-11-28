@@ -1352,12 +1352,21 @@ impl Session {
         let mut parts: HashSet<String> = HashSet::new();
         // The messages it holds as still in line that left the line in
         // the events before the cursor: taken in, or ended.
+        // And those that came into line there, from whoever sent them.
         let waiting = self.state.lock().await.queued.clone();
-        let mut left = HashSet::new();
+        let (mut joined, mut left) = (HashSet::new(), HashSet::new());
         let cursor = live(&mut events, |event| {
             let data = &event["data"];
             written = written.max(data["node"].as_i64());
-            left.extend(out_of_line(&event).filter(|message| waiting.contains(message)));
+            if event["event"] == "queued"
+                && let Some(message) = event["message"].as_i64()
+            {
+                joined.insert(message);
+            }
+            left.extend(
+                out_of_line(&event)
+                    .filter(|message| waiting.contains(message) || joined.contains(message)),
+            );
             let was = open;
             open = turn_open(open, &event);
             if open != was {
@@ -1470,6 +1479,7 @@ impl Session {
                 state.agent = None;
             }
             state.running = running;
+            state.queued.extend(joined);
             state.queued.retain(|message| !left.contains(message));
             state.parted = match running == open {
                 true => parts,
@@ -2312,6 +2322,14 @@ impl Session {
                         .await;
                 }
             }
+            // In line, whoever sent it: work the session has until it is
+            // taken in or ends.
+            "queued" => {
+                if let Some(message) = event["message"].as_i64() {
+                    state.queued.insert(message);
+                    self.report(agent, &mut state);
+                }
+            }
             "steered" => {
                 if let Some(message) = data["message"].as_i64() {
                     state.queued.remove(&message);
@@ -2682,9 +2700,10 @@ impl Session {
                     // prompts.
                     was_work |= state.queued.remove(&ended);
                     // Perhaps one of the prompts still being sent: its
-                    // answer ends its work so.
+                    // answer ends its work so, and reports it.
                     if !state.sent.contains(&ended) && state.sending > 0 {
                         state.ended_early.insert(ended, data.clone());
+                        was_work = false;
                     }
                     was_work |= state.sent.remove(&ended);
                 }
@@ -4954,6 +4973,38 @@ mod tests {
         assert_eq!(shown, [json!(["state_update", "running"])]);
         let state = session.state.lock().await;
         assert!(state.queued.contains(&9) && state.sent.contains(&9));
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_that_comes_into_line_is_the_sessions_work() {
+        let agent = test_agent();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            seen.lock().unwrap().push(request.clone());
+            json!({})
+        })
+        .await;
+        // A task's session, idle, whose lead sends it more while no turn
+        // can start.
+        let session = bound_session(&agent, "s1", client, "calc.fix", None);
+        written(&agent);
+        let queued = json!({"event": "queued", "bot": "calc.fix", "turn": null,
+            "message": 6, "data": {"status": "queued"}});
+        session.on(&agent, &queued).await;
+        let states: Vec<Value> = (updates(&written(&agent)).into_iter())
+            .map(|(_, u)| u)
+            .filter(|u| u["sessionUpdate"] == "state_update")
+            .map(|u| u["state"].clone())
+            .collect();
+        assert_eq!(states, [json!("running")]);
+        // Stopped, it is stopped too.
+        session.cancel(&agent.out).await;
+        let interrupted: Vec<Value> = (asked.lock().unwrap().iter())
+            .filter(|request| request["op"] == "interrupt")
+            .map(|request| request["turn"].clone())
+            .collect();
+        assert_eq!(interrupted, [json!(6)]);
     }
 
     #[tokio::test]
