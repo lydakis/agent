@@ -237,6 +237,8 @@ fn window(client: Arc<Client>, socket: PathBuf) -> App {
         draft: None,
         reopened: false,
         land: false,
+        before: None,
+        by_setting: false,
     };
     App::new(client, "b", &json!({"name": "b"}), options)
 }

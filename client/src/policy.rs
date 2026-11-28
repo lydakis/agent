@@ -879,9 +879,7 @@ fn fit(kind: Kind, entries: Vec<Entry>, room: usize) -> (String, Vec<Entry>) {
     for entry in &mut kept {
         entry.summary.clear();
     }
-    let note = |left: usize| {
-        format!("\n- {left} more not listed, for room; list the folders above to see them all.")
-    };
+    let note = |left: usize| format!("\n- {left}{NOT_LISTED}");
     let mut listed = block(&kept, 0);
     while !kept.is_empty() && listed.len() + note(total - kept.len()).len() > room {
         let gone = kept.pop().expect("an entry");
@@ -893,6 +891,10 @@ fn fit(kind: Kind, entries: Vec<Entry>, room: usize) -> (String, Vec<Entry>) {
     listed.push_str(&note(total - kept.len()));
     (listed, kept)
 }
+
+/// How a list's last row, after the entries it names, says how many it
+/// leaves out.
+const NOT_LISTED: &str = " more not listed, for room; list the folders above to see them all.";
 
 fn search(workspace: &Path, kind: Kind) -> Vec<PathBuf> {
     // Visit the winning directory first, so a later directory can only add
@@ -1468,18 +1470,11 @@ fn append(
     push(text, path, header, &body, reserve)
 }
 
-/// Append a memory index's head ([`crate::memory::head`]): an index holds
-/// every fact, and a new bot starts with the most needed and searches for
-/// the rest, each live fact's description filled from `workspace` as it is
-/// now. Reads at most [`MEMORY_READ`] of it, enough for thousands of
-/// facts; past that, only those count toward the facts it leaves out.
-fn append_memory(
-    text: &mut String,
-    path: PathBuf,
-    workspace: &Path,
-    reserve: usize,
-) -> Result<Option<Source>, Failure> {
-    let mut bytes = read_head(&path, MEMORY_READ)?;
+/// A memory index as composing reads it: at most [`MEMORY_READ`], enough
+/// for thousands of facts; past that, only those count toward the facts
+/// its head leaves out.
+fn read_index(path: &Path) -> Result<String, Failure> {
+    let mut bytes = read_head(path, MEMORY_READ)?;
     if bytes.len() > MEMORY_READ {
         let end = bytes
             .iter()
@@ -1487,18 +1482,93 @@ fn append_memory(
             .map_or(0, |at| at + 1);
         bytes.truncate(end);
     }
-    let index = String::from_utf8(bytes).map_err(|e| Failure::Unreadable {
-        path: path.clone(),
+    String::from_utf8(bytes).map_err(|e| Failure::Unreadable {
+        path: path.to_path_buf(),
         reason: e.utf8_error().to_string(),
-    })?;
-    push(
-        text,
-        path,
-        "\n\n",
-        &crate::memory::head(&index, workspace),
-        reserve,
-    )
+    })
 }
+
+/// Append the memory indexes' heads ([`crate::memory::head`]): an index
+/// holds every fact, and a new bot starts with the most needed and
+/// searches for the rest, each live fact's description filled from
+/// `workspace` as it is now. Each head takes at most [`HEAD`], and
+/// together they take at most the room `text` has beside `reserve`: when
+/// they do not fit, the indexes share that room evenly, the smaller head
+/// whole when it fits its share and what it leaves going to the other, and
+/// a head past its share shortens by [`crate::memory::head`]'s steps, as
+/// Codex cuts an AGENTS.md to its budget rather than dropping it. Only an
+/// index whose head fits no room at all, not even the line saying how
+/// many facts it leaves out, is left out.
+///
+/// [`HEAD`]: crate::memory::HEAD
+fn append_memory(
+    text: &mut String,
+    memory: &[PathBuf],
+    workspace: &Path,
+    reserve: usize,
+    leave: &mut Leave,
+) -> Result<Vec<Source>, Failure> {
+    // Each index there is, read, with its head at full size.
+    let mut heads = Vec::new();
+    for path in memory {
+        let read = match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                not_dangling(path).map(|()| None)
+            }
+            _ => read_index(path).map(Some),
+        };
+        match read {
+            Ok(Some(index)) => {
+                let head = crate::memory::head(&index, workspace);
+                heads.push((path.clone(), index, head));
+            }
+            Ok(None) => {}
+            Err(failure) => leave.out(failure)?,
+        }
+    }
+    // What one takes in the instructions, its separator included.
+    let taken = |head: &str| match head.trim() {
+        "" => 0,
+        body => MEMORY_HEADER.len() + body.len(),
+    };
+    let room = MAX_INSTRUCTIONS.saturating_sub(text.len() + reserve);
+    if heads.iter().map(|(_, _, head)| taken(head)).sum::<usize>() > room {
+        // Smallest first: each takes an even share of what is left.
+        let mut order: Vec<usize> = (0..heads.len()).collect();
+        order.sort_by_key(|&at| taken(&heads[at].2));
+        let mut left = room;
+        for (done, &at) in order.iter().enumerate() {
+            let share = left / (order.len() - done);
+            let (path, index, head) = &mut heads[at];
+            if taken(head) > share {
+                let fits = share.saturating_sub(MEMORY_HEADER.len());
+                match crate::memory::head_within(index, workspace, fits) {
+                    Some(shorter) => *head = shorter,
+                    // Not even its closing line fits: left out whole.
+                    None => {
+                        leave.out(Failure::TooLong {
+                            path: path.clone(),
+                            total: text.len() + taken(head) + reserve,
+                        })?;
+                        head.clear();
+                        continue;
+                    }
+                }
+            }
+            left -= taken(head);
+        }
+    }
+    let mut sources = Vec::new();
+    for (path, _, head) in heads {
+        // Each fits now, so only one left out above is empty.
+        sources.extend(push(text, path, MEMORY_HEADER, &head, reserve)?);
+    }
+    Ok(sources)
+}
+
+/// What comes before each memory index's head: an index carries its own
+/// heading.
+const MEMORY_HEADER: &str = "\n\n";
 
 /// How much of a memory index composing reads.
 const MEMORY_READ: usize = 4 * 1024 * 1024;
@@ -1640,25 +1710,18 @@ fn compose(
             Err(failure) => leave.out(failure)?,
         }
     }
-    // Memory and the role go whole, so they are composed first, and the
-    // skill and profile lists take the room they leave: shortened, then
-    // cut, rather than failing, as Codex and Claude Code size their skill
-    // lists. The text keeps its order: files, lists, memory, role.
+    // Memory and the role are composed first, and the skill and profile
+    // lists take the room they leave: shortened, then cut, rather than
+    // failing, as Codex and Claude Code size their skill lists. The text
+    // keeps its order: files, lists, memory, role.
     let mut after = text.clone();
     // Memory follows: what earlier agents saved, as it stands when the bot
     // is made. An index carries its own heading, so its head goes in as it
-    // is; one not written yet is none.
-    let mut indexes = Vec::new();
-    for path in memory {
-        let appended = match std::fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => not_dangling(path),
-            _ => append_memory(&mut after, path.clone(), workspace, reserve)
-                .map(|index| indexes.extend(index)),
-        };
-        if let Err(failure) = appended {
-            leave.out(failure)?;
-        }
-    }
+    // is; one not written yet is none. Heads shorten to the room left
+    // beside the role, whether or not a caller refuses, so memory never
+    // costs a bot its role.
+    let role_room = role_block.as_ref().map_or(0, String::len);
+    let indexes = append_memory(&mut after, memory, workspace, role_room, &mut leave)?;
     // The role comes last: the most specific text a bot is given.
     if let (Some(role), Some(block)) = (role, role_block) {
         if after.len() + block.len() > MAX_INSTRUCTIONS {
@@ -1696,6 +1759,109 @@ fn compose(
         profiles,
         left_out,
     })
+}
+
+/// A part of a bot's instructions as [`instructions`] composes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Section {
+    /// [`PREAMBLE`].
+    Preamble,
+    /// An AGENTS.md file, by the path its heading names.
+    Agents(PathBuf),
+    /// The skills list, with how many skills it names.
+    Skills(usize),
+    /// The profiles list, with how many roles it names.
+    Profiles(usize),
+    /// A memory index's head, by the folder its heading names.
+    Memory(PathBuf),
+    /// The role, by its name.
+    Role(String),
+    /// The text of the caller's `ends` at this index, which the client
+    /// put after what composing wrote.
+    End(usize),
+    /// Instructions composing did not write: given whole.
+    Given,
+}
+
+/// The heading a memory index starts with ([`crate::memory`]'s
+/// `render_index`), after the blank line [`append_memory`] puts first.
+const MEMORY_HEADING: &str = "\n\n# Memory in ";
+
+/// `text`, a bot's instructions, in the parts composing wrote, each with
+/// its bytes, heading and the blank line before it included, so they add
+/// up to the whole: read back by the headings composing writes, in the
+/// order it writes them, so a heading out of that order is the text of
+/// the part it is in. `ends` are what the client may have put after
+/// what composing wrote, after a blank line, as Sonny's leads are given
+/// their project's task rule. Instructions that do not start with
+/// [`PREAMBLE`] are one [`Section::Given`].
+pub fn sections(text: &str, ends: &[&str]) -> Vec<(Section, usize)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if !text.starts_with(PREAMBLE) {
+        return vec![(Section::Given, text.len())];
+    }
+    // The first of `ends` the text closes with, after a blank line.
+    let end = ends.iter().enumerate().find_map(|(at, end)| {
+        let end = end.trim();
+        let before = text.strip_suffix(end)?.strip_suffix("\n\n")?;
+        (!end.is_empty() && before.len() >= PREAMBLE.len()).then_some((at, before.len()))
+    });
+    let composed = &text[..end.map_or(text.len(), |(_, len)| len)];
+    let line = |from: usize| {
+        let rest = &composed[from..];
+        rest[..rest.find('\n').unwrap_or(rest.len())].to_owned()
+    };
+    let lists = [Kind::Skills.header(), Kind::Profiles.header()];
+    // Each part's start and what it is, in the order composing writes them.
+    let mut starts = vec![(0, Section::Preamble)];
+    let mut order = 0;
+    for (at, _) in composed.match_indices("\n\n# ") {
+        let rest = &composed[at..];
+        let (rank, section) = if rest.starts_with(AGENTS_HEADING) {
+            (1, Section::Agents(line(at + AGENTS_HEADING.len()).into()))
+        } else if rest.starts_with(lists[0].as_str()) {
+            (2, Section::Skills(0))
+        } else if rest.starts_with(lists[1].as_str()) {
+            (3, Section::Profiles(0))
+        } else if rest.starts_with(MEMORY_HEADING) {
+            (4, Section::Memory(line(at + MEMORY_HEADING.len()).into()))
+        } else if rest.starts_with(ROLE_HEADING) {
+            (5, Section::Role(line(at + ROLE_HEADING.len())))
+        } else {
+            continue;
+        };
+        // AGENTS.md files and memory indexes come one after another; each
+        // list and the role once.
+        let again = matches!(rank, 1 | 4);
+        if rank < order || (rank == order && !again) {
+            continue;
+        }
+        order = rank;
+        starts.push((at, section));
+    }
+    let mut parts = Vec::with_capacity(starts.len() + 1);
+    for (at, (start, section)) in starts.iter().enumerate() {
+        let stop = starts.get(at + 1).map_or(composed.len(), |next| next.0);
+        let body = &composed[*start..stop];
+        // A list's entries, each a row, the note of those left out not one.
+        let listed = || {
+            (body.lines())
+                .filter(|row| row.starts_with("- ") && !row.ends_with(NOT_LISTED))
+                .count()
+        };
+        let section = match section {
+            Section::Skills(_) => Section::Skills(listed()),
+            Section::Profiles(_) => Section::Profiles(listed()),
+            other => other.clone(),
+        };
+        parts.push((section, stop - start));
+    }
+    if let Some((at, len)) = end {
+        parts.push((Section::End(at), text.len() - len));
+    }
+    parts
 }
 
 #[cfg(test)]
@@ -2265,6 +2431,93 @@ mod tests {
         assert_eq!(composed.sources, Vec::new());
         assert!(composed.skills.is_empty() && !composed.text.contains("# Skills"));
         assert!(composed.text.starts_with(PREAMBLE));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instructions_read_back_in_the_parts_composing_wrote_adding_up_to_the_whole() {
+        let root = temp("sections");
+        let agents = root.join(".agents");
+        for dir in ["skills/deploy", "skills/review", "agents"] {
+            std::fs::create_dir_all(agents.join(dir)).unwrap();
+        }
+        let rules = "Be brief.\n\n# Style\n\nShort lines.";
+        std::fs::write(root.join("AGENTS.md"), rules).unwrap();
+        std::fs::write(agents.join("AGENTS.md"), "Also this.").unwrap();
+        for name in ["deploy", "review"] {
+            std::fs::write(
+                agents.join(format!("skills/{name}/SKILL.md")),
+                format!("---\nname: {name}\ndescription: How to {name}\n---\nSteps."),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            agents.join("agents/reviewer.md"),
+            "---\ndescription: Reviews\n---\nYou review.",
+        )
+        .unwrap();
+        let person = root.join("person.md");
+        // A heading of an earlier part inside a later one is its text.
+        let saved =
+            "# Memory in /m\n\n- a (user, verified 2026-11-28): x\n\n# Instructions from /x\n\ny\n";
+        std::fs::write(&person, saved).unwrap();
+        let project = root.join("project.md");
+        let index = "# Memory in /m/projects/shop\n\n- b (work, verified 2026-11-28)\n";
+        std::fs::write(&project, index).unwrap();
+        // An earlier part's heading in the role is the role's.
+        let role = Profile::parse(
+            "lead",
+            None,
+            "Lead.\n\n# Skills\n\nRead a skill file with the read tool when its subject comes up.\n",
+        );
+        let composed = instructions(&root, Some(&role), &[person, project]).unwrap();
+        let rule = "Every task works in this folder.";
+        let text = format!("{}\n\n{rule}", composed.text);
+        let parts = sections(&text, &["Another end.", rule]);
+        let named: Vec<&Section> = parts.iter().map(|(section, _)| section).collect();
+        assert_eq!(
+            named,
+            [
+                &Section::Preamble,
+                &Section::Agents(root.join("AGENTS.md")),
+                &Section::Agents(root.join(".agents/AGENTS.md")),
+                &Section::Skills(2),
+                &Section::Profiles(1),
+                &Section::Memory("/m".into()),
+                &Section::Memory("/m/projects/shop".into()),
+                &Section::Role("lead".into()),
+                &Section::End(1),
+            ]
+        );
+        let bytes: Vec<usize> = parts.iter().map(|(_, bytes)| *bytes).collect();
+        assert_eq!(bytes.iter().sum::<usize>(), text.len());
+        assert_eq!(bytes[0], PREAMBLE.len());
+        assert_eq!(
+            bytes[1],
+            agents_header(&root.join("AGENTS.md")).len() + rules.len()
+        );
+        assert_eq!(bytes[6], 2 + index.trim().len());
+        assert_eq!(bytes[8], 2 + rule.len());
+        // No end of theirs: the role runs to the end.
+        let parts = sections(&composed.text, &["Another end."]);
+        assert_eq!(parts.last().unwrap().0, Section::Role("lead".into()));
+        let sum: usize = parts.iter().map(|(_, bytes)| bytes).sum();
+        assert_eq!(sum, composed.text.len());
+        // A list cut for room counts the entries it names, not its note.
+        let first = Entry {
+            summary: String::new(),
+            ..composed.skills[0].clone()
+        };
+        let room = Kind::Skills.header().len()
+            + entry_row(&first).len()
+            + format!("\n- 1{NOT_LISTED}").len();
+        let (list, kept) = fit(Kind::Skills, composed.skills.clone(), room);
+        assert_eq!(kept.len(), 1, "{list}");
+        let cut = format!("{PREAMBLE}{list}");
+        assert_eq!(sections(&cut, &[])[1], (Section::Skills(1), list.len()));
+        // Instructions given whole are one part; none, none.
+        assert_eq!(sections("You review.", &[]), [(Section::Given, 11)]);
+        assert_eq!(sections("", &[]), []);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2936,6 +3189,136 @@ mod tests {
         ));
         assert!(composed.text.contains("# Role: lead"));
         assert!(composed.text.len() <= MAX_INSTRUCTIONS);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A synthetic index of `facts` facts, each description `long` bytes.
+    fn synthetic_index(scope: &str, facts: usize, long: usize) -> String {
+        let mut index = format!("# Memory in {scope}\n\n");
+        for n in 0..facts {
+            let words = "a fact of some length ".repeat(long / 22 + 1);
+            index += &format!(
+                "- {scope}-fact-{n:02} (project, verified 2026-11-05): {}\n",
+                &words[..long]
+            );
+        }
+        index
+    }
+
+    /// An AGENTS.md that leaves `room` bytes beside `role` for memory.
+    fn agents_leaving(root: &Path, role: &Profile, room: usize) {
+        let role_block = format!("{ROLE_HEADING}{}\n\n{}", role.name, role.body);
+        let fill = MAX_INSTRUCTIONS
+            - PREAMBLE.len()
+            - agents_header(&root.join("AGENTS.md")).len()
+            - role_block.len()
+            - room;
+        std::fs::write(root.join("AGENTS.md"), "x".repeat(fill)).unwrap();
+    }
+
+    #[test]
+    fn a_memory_index_past_the_room_left_shortens_rather_than_being_left_out() {
+        let root = temp("memory-room");
+        let role = Profile::parse("lead", None, &"You lead. ".repeat(100));
+        // A project index of 33 facts, about 10 KiB, as the lead's was.
+        let index = synthetic_index("p", 33, 280);
+        assert!(index.len() > 10_000 && index.len() < crate::memory::HEAD);
+        let project = root.join("MEMORY.md");
+        std::fs::write(&project, &index).unwrap();
+        let memory = std::slice::from_ref(&project);
+        // With 85 bytes less than it takes, it was left out whole.
+        agents_leaving(&root, &role, "\n\n".len() + index.trim().len() - 85);
+        let composed = instructions_leaving_out(&root, Some(&role), memory).unwrap();
+        assert!(composed.left_out.is_empty(), "{:?}", composed.left_out);
+        assert!(composed.text.len() <= MAX_INSTRUCTIONS);
+        assert!(composed.text.ends_with("You lead."));
+        assert_eq!(composed.memory.len(), 1);
+        // Shortened by the head's steps: every fact still named, the
+        // descriptions cut alike.
+        assert!(composed.memory[0].bytes < index.trim().len());
+        for n in 0..33 {
+            assert!(composed.text.contains(&format!("- p-fact-{n:02} (")));
+        }
+        assert!(composed.text.contains("…\n"));
+        // A caller that refuses gets the same, rather than failing on the
+        // role.
+        assert_eq!(
+            instructions(&root, Some(&role), memory).unwrap().text,
+            composed.text
+        );
+        // Far less room: names alone from the top, and how many are left.
+        agents_leaving(&root, &role, 600);
+        let composed = instructions_leaving_out(&root, Some(&role), memory).unwrap();
+        assert!(composed.left_out.is_empty(), "{:?}", composed.left_out);
+        assert!(composed.text.len() <= MAX_INSTRUCTIONS);
+        assert!(
+            composed
+                .text
+                .contains("- p-fact-00 (project, verified 2026-11-05)\n")
+        );
+        assert!(composed.text.contains(
+            "more facts are in this folder's MEMORY.md, not shown here; the memory tool's search finds them."
+        ));
+        assert!(composed.text.ends_with("You lead."));
+        // No room even for that line: left out whole, as before.
+        agents_leaving(&root, &role, 40);
+        let composed = instructions_leaving_out(&root, Some(&role), memory).unwrap();
+        assert!(matches!(
+            &composed.left_out[..],
+            [Failure::TooLong { path, .. }] if *path == project
+        ));
+        assert!(composed.memory.is_empty());
+        assert!(composed.text.len() <= MAX_INSTRUCTIONS);
+        assert!(composed.text.ends_with("You lead."));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_memory_indexes_share_the_room_left_and_the_smaller_stays_whole() {
+        let root = temp("memory-share");
+        let role = Profile::parse("lead", None, "You lead.");
+        let user_index = synthetic_index("u", 12, 200);
+        let project_index = synthetic_index("p", 33, 280);
+        let user = root.join("user.md");
+        let project = root.join("project.md");
+        std::fs::write(&user, &user_index).unwrap();
+        std::fs::write(&project, &project_index).unwrap();
+        let memory = [user.clone(), project.clone()];
+        let whole = |index: &str| "\n\n".len() + index.trim().len();
+        // Everything fits: both whole, in order, as before.
+        agents_leaving(&root, &role, whole(&user_index) + whole(&project_index));
+        let composed = instructions_leaving_out(&root, Some(&role), &memory).unwrap();
+        assert!(composed.left_out.is_empty());
+        assert!(composed.text.ends_with(&format!(
+            "\n\n{}\n\n{}\n\n# Role: lead\n\nYou lead.",
+            user_index.trim(),
+            project_index.trim()
+        )));
+        // A little less: the person's, smaller than half, stays whole and
+        // the project's takes the rest.
+        let room = whole(&user_index) + whole(&project_index) - 1000;
+        agents_leaving(&root, &role, room);
+        let composed = instructions_leaving_out(&root, Some(&role), &memory).unwrap();
+        assert!(composed.left_out.is_empty(), "{:?}", composed.left_out);
+        assert!(composed.text.len() <= MAX_INSTRUCTIONS);
+        assert!(composed.text.contains(user_index.trim()));
+        assert_eq!(composed.memory.len(), 2);
+        assert!(composed.memory[1].bytes < project_index.trim().len());
+        assert!(whole(&user_index) + "\n\n".len() + composed.memory[1].bytes <= room);
+        assert!(composed.text.contains("- p-fact-32 ("));
+        // Room for half of the smaller: each gets half, both shortened,
+        // neither left out.
+        agents_leaving(&root, &role, whole(&user_index));
+        let composed = instructions_leaving_out(&root, Some(&role), &memory).unwrap();
+        assert!(composed.left_out.is_empty(), "{:?}", composed.left_out);
+        assert!(composed.text.len() <= MAX_INSTRUCTIONS);
+        assert_eq!(composed.memory.len(), 2);
+        assert!(composed.memory[0].bytes <= whole(&user_index) / 2);
+        assert!(composed.memory[1].bytes <= whole(&user_index) / 2 + 1);
+        assert!(composed.text.contains("- u-fact-00 (") && composed.text.contains("- p-fact-00 ("));
+        let user_at = composed.text.find("# Memory in u").unwrap();
+        assert!(user_at < composed.text.find("# Memory in p").unwrap());
+        assert!(composed.text.ends_with("You lead."));
         let _ = std::fs::remove_dir_all(&root);
     }
 
