@@ -1097,6 +1097,9 @@ impl State {
     /// message lifted, shown, and the subagents at work.
     fn snapshot(&self, children: &HashMap<String, Value>) -> Value {
         let phase = match self.running {
+            // A prompt of the session's still in line is work not done
+            // yet: the session runs on to it.
+            None if !self.queued.is_empty() => "running",
             None => "idle",
             Some(turn) if self.asking.values().any(|w| w.holds == Some(turn)) => "requires_action",
             Some(_) => "running",
@@ -2624,16 +2627,13 @@ impl Session {
                 }
                 state.running = None;
                 let mut now = state.snapshot(&self.children());
-                // A prompt of this session's still in line is work not
-                // done yet: the session runs on to it, and its turn's end
-                // is the one it reports.
-                if state.queued.is_empty() {
+                // With a prompt in line it runs on: that prompt's turn's
+                // end is the one it reports.
+                if now["state"] == "idle" {
                     now["stopReason"] = json!(reason);
                     if let Some(error) = error {
                         now["error"] = error;
                     }
-                } else {
-                    now["state"] = json!("running");
                 }
                 self.say_state(agent, &mut state, now);
             }
@@ -2648,6 +2648,11 @@ impl Session {
                 }
                 if ended.is_some_and(|ended| state.sent.remove(&ended)) && state.running.is_none() {
                     let mut now = state.snapshot(&self.children());
+                    if now["state"] != "idle" {
+                        // Another of its prompts is still in line.
+                        self.say_state(agent, &mut state, now);
+                        return;
+                    }
                     match data["status"].as_str() {
                         Some("withdrawn") => now["stopReason"] = json!("cancelled"),
                         _ => {
@@ -4819,8 +4824,10 @@ mod tests {
         session
             .on(&agent, &event("turn_finished", bot, 7, ended.clone()))
             .await;
-        // Not done: it runs on to the prompt in line.
+        // Not done: it runs on to the prompt in line, however it is asked.
         assert_eq!(ends(&agent), Vec::<Value>::new());
+        let now = session.state.lock().await.snapshot(&HashMap::new());
+        assert_eq!(now["state"], "running");
         session
             .on(&agent, &event("accepted", bot, 8, json!({})))
             .await;
