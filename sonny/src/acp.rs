@@ -2984,6 +2984,9 @@ impl Session {
         // are read a page at a time, oldest first.
         let upto = self.state.lock().await.upto;
         let mut nodes: Vec<(i64, i64)> = Vec::new();
+        // The folder each turn ran in: a lead that moved, or a fork's
+        // inherited turns, ran elsewhere than the bot is now.
+        let mut folders: HashMap<i64, String> = HashMap::new();
         let mut from = Value::Null;
         loop {
             let page = client
@@ -2998,6 +3001,16 @@ impl Session {
                     .filter_map(|n| Some((n["node"].as_i64()?, n["turn"].as_i64()?)))
                     .filter(|(node, _)| upto.is_none_or(|upto| *node <= upto)),
             );
+            for listed in page["workspaces"].as_array().into_iter().flatten() {
+                let Some(folder) = listed["folder"].as_str() else {
+                    continue;
+                };
+                for turn in listed["turns"].as_array().into_iter().flatten() {
+                    if let Some(turn) = turn.as_i64() {
+                        folders.insert(turn, folder.to_owned());
+                    }
+                }
+            }
             from = page["next_from"].clone();
             if from.is_null() {
                 break;
@@ -3013,6 +3026,7 @@ impl Session {
             session: &self.id,
             bot: &bot,
             workspace: &workspace,
+            folders: &folders,
             calls: HashMap::new(),
             parts: HashMap::new(),
             replies: VecDeque::new(),
@@ -3078,7 +3092,10 @@ struct History<'a> {
     out: &'a Out,
     session: &'a str,
     bot: &'a str,
+    /// The bot's folder now, for a turn whose own is not known.
     workspace: &'a str,
+    /// The folder each turn ran in.
+    folders: &'a HashMap<i64, String>,
     calls: HashMap<String, (i64, String, Value)>,
     parts: HashMap<i64, u32>,
     /// The bot's latest replies shown, at most [`REPLIES`], oldest first,
@@ -3132,7 +3149,7 @@ impl History<'_> {
                     shown: &shown,
                     result: Some(item),
                     failed,
-                    workspace: self.workspace,
+                    workspace: (self.folders.get(&turn)).map_or(self.workspace, String::as_str),
                 };
                 // The file as it is now is not the one the call left: an
                 // edit replays as what it said.
@@ -5272,6 +5289,7 @@ mod tests {
             session: "s1",
             bot: "calc.lead",
             workspace: "",
+            folders: &HashMap::new(),
             calls: HashMap::new(),
             parts: HashMap::new(),
             replies: VecDeque::new(),
@@ -5283,6 +5301,37 @@ mod tests {
         }
         assert_eq!(history.replies.len(), REPLIES);
         assert_eq!(history.replies.front().map(|r| r.1), Some(5));
+    }
+
+    #[tokio::test]
+    async fn a_replayed_call_ran_in_its_own_turns_folder() {
+        let agent = test_agent();
+        let shell = json!({"stdout": "a\n", "stderr": "", "exit_code": 0, "success": true});
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => {
+                json!({"nodes": [{"node": 2, "turn": 1}, {"node": 1, "turn": 1}],
+                "next_from": null, "workspaces": [{"folder": "/old", "turns": [1]}]})
+            }
+            _ => {
+                let item = match asked["nodes"][0].as_i64() {
+                    Some(1) => json!({"type": "function_call", "call_id": "c1", "name": "shell",
+                        "arguments": "{\"command\":\"ls\"}"}),
+                    _ => json!({"type": "function_call_output", "call_id": "c1",
+                        "output": shell.to_string()}),
+                };
+                json!({"items": [{"node": asked["nodes"][0], "item": item}]})
+            }
+        })
+        .await;
+        // The bot is in /w now.
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        session.replay(&agent.out).await.unwrap();
+        let cwds: Vec<Value> = updates(&written(&agent))
+            .into_iter()
+            .filter(|(_, u)| u["sessionUpdate"] == "terminal_update")
+            .map(|(_, u)| u["cwd"].clone())
+            .collect();
+        assert_eq!(cwds, [json!("/old/")]);
     }
 
     #[test]
