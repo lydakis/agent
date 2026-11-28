@@ -2139,10 +2139,11 @@ and the person types on while the reply streams:
 
 ### What a read shows
 
-Whatever waits on a read says so where its answer will appear, from the key
-until the answer lands: one muted word, `reading…`, and after two seconds its
-time, `reading… 3s`, counted by the second as the running row counts a turn.
-No spinner. One function, `reading.rs`, draws it, and the empty sentence and
+Whatever waits on a read says so where its answer will appear, once the read
+has been out half a second and until the answer lands: one muted word,
+`reading…`, and after two seconds its time, `reading… 3s`, counted by the
+second as the running row counts a turn. A read that answers sooner shows
+nothing, so at normal speed the sign is rare (George, 28 Nov). No spinner. One function, `reading.rs`, draws it, and the empty sentence and
 the failure (`✗ could not read usage: why`) that can take its place.
 
 - Going to another agent (`/switch NAME`, Projects, alt+arrows, ctrl+g) and a
@@ -2151,8 +2152,10 @@ the failure (`✗ could not read usage: why`) that can take its place.
   the agent, and Esc there stays on this one.
 - `/verbose` and a theme draw the cleared window with `reading…` on its first
   row, and read the conversation beside the loop.
-- Read back to the first row while older rows are read, the top row says
-  `reading…` until they come.
+- Read back to the first row while older rows are read, a blank row above
+  it says `reading…` until they come; it never covers a written row. Older
+  pages are read ahead, so Page Up held at 30 a second to the top of 400
+  messages never shows it.
 
 Reads the person did not ask for (a card's refresh, the reads repeated every
 few seconds) show nothing. A test walks every command and every key that goes
