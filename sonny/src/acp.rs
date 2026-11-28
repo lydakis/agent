@@ -1358,15 +1358,7 @@ impl Session {
         let cursor = live(&mut events, |event| {
             let data = &event["data"];
             written = written.max(data["node"].as_i64());
-            if event["event"] == "queued"
-                && let Some(message) = event["message"].as_i64()
-            {
-                joined.insert(message);
-            }
-            left.extend(
-                out_of_line(&event)
-                    .filter(|message| waiting.contains(message) || joined.contains(message)),
-            );
+            line_seen(&event, &waiting, &mut joined, &mut left);
             let was = open;
             open = turn_open(open, &event);
             if open != was {
@@ -3348,6 +3340,29 @@ fn out_of_line(event: &Value) -> Option<i64> {
         Some("steered") => event["data"]["message"].as_i64(),
         Some("message_ended") => event["message"].as_i64(),
         _ => None,
+    }
+}
+
+/// The line as `event` leaves it, from the events before the live
+/// cursor: what came into it there and is in it still (`joined`), and
+/// which of the messages known `waiting` left it (`left`). Only what is
+/// in line is kept, however many came and went before.
+fn line_seen(
+    event: &Value,
+    waiting: &HashSet<i64>,
+    joined: &mut HashSet<i64>,
+    left: &mut HashSet<i64>,
+) {
+    if event["event"] == "queued"
+        && let Some(message) = event["message"].as_i64()
+    {
+        joined.insert(message);
+    }
+    if let Some(message) = out_of_line(event) {
+        joined.remove(&message);
+        if waiting.contains(&message) {
+            left.insert(message);
+        }
     }
 }
 
@@ -5455,6 +5470,28 @@ mod tests {
             Some(8)
         );
         assert_eq!(saw("queued", Value::Null, json!({}), json!(8)), None);
+    }
+
+    #[test]
+    fn the_line_at_the_cursor_keeps_only_what_is_in_it() {
+        let waiting = HashSet::from([1]);
+        let (mut joined, mut left) = (HashSet::new(), HashSet::new());
+        let mut see = |kind: &str, message: i64| {
+            let event = match kind {
+                "accepted" => json!({"event": kind, "turn": message}),
+                _ => json!({"event": kind, "message": message}),
+            };
+            line_seen(&event, &waiting, &mut joined, &mut left);
+        };
+        // Many that came and went leave nothing behind.
+        for message in 2..1000 {
+            see("queued", message);
+            see("accepted", message);
+        }
+        see("queued", 1000);
+        see("message_ended", 1);
+        assert_eq!(joined, HashSet::from([1000]));
+        assert_eq!(left, HashSet::from([1]));
     }
 
     #[test]
