@@ -11089,22 +11089,14 @@ impl App {
         };
         self.listing = None;
         // Closed while it read: what the person did since stands.
-        let Some(open) = self
-            .picker
-            .as_ref()
-            .filter(|picker| picker.reading.is_some())
-        else {
+        if !(self.picker.as_ref()).is_some_and(|picker| picker.reading.is_some()) {
             return;
-        };
-        let (filter, on_speed) = (open.filter.clone(), open.on_speed);
+        }
         match answer {
             Ok(listing) => {
                 let mut picker = self.model_picker(&listing);
-                // What was typed meanwhile still narrows it.
-                picker.on_speed = on_speed;
-                // Nothing typed: it stays on the model in use.
-                if !filter.is_empty() {
-                    picker.narrow(filter);
+                if let Some(open) = &self.picker {
+                    picker.keep(open);
                 }
                 self.picker = Some(picker);
             }

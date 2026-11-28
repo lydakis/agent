@@ -181,6 +181,22 @@ impl Picker {
         self.pick = 0;
     }
 
+    /// What the person did on the picker opened before the listing came:
+    /// what they typed still narrows it, and the effort and speed they
+    /// set stand while the pick is on the same model.
+    pub fn keep(&mut self, open: &Picker) {
+        self.on_speed = open.on_speed;
+        // Nothing typed: it stays on the model in use.
+        if !open.filter.is_empty() {
+            self.narrow(open.filter.clone());
+        }
+        let model = |picker: &Picker| picker.chosen().map(|(model, _)| model);
+        if model(self).is_some() && model(self) == model(open) {
+            self.effort = open.effort.clone();
+            self.speed = open.speed;
+        }
+    }
+
     pub fn less(&mut self) {
         let at = self.effort_at().saturating_sub(1);
         self.effort = self.levels()[at].clone();
@@ -392,6 +408,48 @@ mod tests {
         assert_eq!(provider("/gpt-6"), None);
     }
     use serde_json::json;
+
+    #[test]
+    fn what_was_set_before_the_listing_came_stands_on_the_same_model() {
+        let providers = json!({
+            "openai": {"family": "responses", "efforts": ["low", "medium", "high", "xhigh"]},
+            "anthropic": {"family": "anthropic", "efforts": ["low", "max"]},
+        });
+        let listing = json!({"providers": {
+            "anthropic": {"models": [{"id": "claude-opus-5-5"}]},
+            "openai": {"models": [{"id": "gpt-6"}, {"id": "gpt-6-luna"}]},
+        }});
+        let picker = |listing: &Value| {
+            Picker::new(
+                listing,
+                &providers,
+                &Default::default(),
+                "openai/gpt-6-luna",
+                Some("high"),
+            )
+        };
+        // Opened on the model in use alone; effort and speed set meanwhile.
+        let mut open = picker(&json!({}));
+        open.more();
+        open.speed = "fast";
+        let mut listed = picker(&listing);
+        listed.keep(&open);
+        assert_eq!(
+            listed.chosen(),
+            Some(("openai/gpt-6-luna".into(), Some("xhigh".into())))
+        );
+        assert_eq!(listed.speed, "fast");
+        // Typed meanwhile: the pick moves, and nothing set for the model
+        // in use goes with it.
+        open.narrow("opus".into());
+        let mut listed = picker(&listing);
+        listed.keep(&open);
+        assert_eq!(
+            listed.chosen(),
+            Some(("anthropic/claude-opus-5-5".into(), None))
+        );
+        assert_eq!(listed.speed, "standard");
+    }
 
     #[test]
     fn every_family_is_offered_and_the_current_choice_picked() {
