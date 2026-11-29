@@ -2118,6 +2118,8 @@ Renders every agent on the daemon as a live constellation (you at the center, le
 
   ![/sky folded at 10,000 agents](../docs/sonny/sky-10000.png)
 
+  ![/sky at rest: the agents that worked this hour plain, today's muted, the rest faint](../docs/sonny/sky-rest.png)
+
   ![/sky replaying, the web of who had talked there from the start and the haiku up then](../docs/sonny/sky-replay.gif)
 
   ![/sky centred on the shop lead](../docs/sonny/sky-centre.png)
