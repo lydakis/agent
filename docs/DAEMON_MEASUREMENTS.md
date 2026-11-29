@@ -13877,13 +13877,31 @@ rounds each side (p50 ms, peak RSS MiB, reply bytes):
 | 3 MB, outputs folder | 81.0 to 81.4 | 79.5 to 81.4 | 26.4 | 26.3 | 65,950 | 372 |
 
 - **A step that now carries 5 to 10 times the bytes takes about 5 to 7 ms
-  more,** about 1 ms per 100 KB delivered: escaping it twice in the
-  daemon, the socket, and the client's parse (Python's `json.loads` of
-  the 700 KB reply alone is 1.5 ms). That is the delivery asked for; a
-  first version measured the reply by serializing it each time, and
-  counting the double escape without a copy (`escaped_twice`) changed
-  little, so the cost is the bytes. Peak memory is up 1 to 2 MiB while
-  one runs: the whole copy taken before the store packs it.
+  more through this Python harness,** whose stdio client parses and
+  queues every line. Peak memory is up 1 to 2 MiB while one runs: the
+  whole copy taken before the store packs it.
+- **Where the time goes,** timed on a bare socket (send to first byte,
+  first to last byte, the client's `json.loads`, `bench.step_stages`; medians of six
+  alternating rounds, 30 steps each, after the two changes below):
+
+  | Step | Daemon, main to head | Transfer, added | Client parse, main to head |
+  | --- | ---: | ---: | ---: |
+  | 349 KB stdout (`seq`) | 6.96 to 8.88 ms (+1.92) | +0.23 | 0.39 to 2.00 (+1.62) |
+  | 700 KB stdout | 6.94 to 8.61 ms (+1.67) | +0.47 | 0.14 to 1.52 (+1.39) |
+  | 10 KB stdout | 4.42 to 4.19 ms (-0.23) | 0 | 0 |
+
+  What the daemon adds is copying and escaping the bytes: the whole copy
+  taken before the store packs it (0.04 to 0.15 ms for 470 KB), the
+  output's JSON text (0.5 ms), and that text escaped into the reply line
+  (0.6 ms), since the protocol carries a tool's output as a string.
+- **Two changes made it faster** (George, 11-29: "if we can do faster,
+  let's do faster"). The reply's size is counted from a byte table
+  (`escaped_twice`, 0.33 to 0.06 ms for 470 KB). The reply line is written
+  off the runtime thread in one pass (`framed`: the output serialized
+  straight into the line's escaping writer) and sent as a ready frame,
+  where before it was a value the session copied twice and encoded on
+  the runtime thread every bot shares. Together they took the daemon's
+  share from about +3 ms to about +1.8 ms.
 - **Past the reply, no cost:** a 3 MB stream replies in a few hundred
   bytes, naming its file or its store copy, as fast as main.
 - **Echo steps are unchanged.** `bench.steps_fleet` at 1,000 bots, 5

@@ -193,9 +193,16 @@ pub(super) enum Done {
     Attached(Waiter),
     /// Its end recorded, with its call's time running again when it was
     /// the last step that stopped it.
-    Closed(Result<Value>, Option<Resumed>),
+    Closed(Result<Answer>, Option<Resumed>),
     /// The line's waiter got a process slot, or none, the semaphore closed.
     Slot(Option<Slot>),
+}
+
+/// A step's reply: a value the session encodes, or a line already
+/// encoded off the runtime thread.
+pub(super) enum Answer {
+    Value(Value),
+    Line(output::Frame),
 }
 
 /// The key the line's waiter brings its slot back under: no call's.
@@ -313,6 +320,29 @@ fn reply(steps: &mut Steps, flight: &Flight, result: Result<Value>) {
             steps.bytes += bytes;
             steps.sending.spawn(async move {
                 let _ = output.respond(request, result).await;
+                bytes
+            });
+        }
+        _ => {}
+    }
+}
+
+/// A step's reply already encoded as its line, sent as `reply` sends one.
+fn send_line(steps: &mut Steps, flight: &Flight, frame: output::Frame) {
+    if flight.stopped.is_some_and(|(_, gone)| gone) {
+        return;
+    }
+    let output = flight.output.clone();
+    match output.try_send_frame(&frame) {
+        Err(error) if error.code == "output_lagged" => {
+            let bytes = frame.len() + STEP_OVERHEAD;
+            if steps.bytes + bytes > MAX_STEP_BYTES {
+                output.close();
+                return;
+            }
+            steps.bytes += bytes;
+            steps.sending.spawn(async move {
+                let _ = output.send_frame(&frame).await;
                 bytes
             });
         }
@@ -494,7 +524,11 @@ impl Service {
                     _ => closed,
                 };
                 self.steps.ran += 1;
-                reply(&mut self.steps, &flight, closed);
+                match closed {
+                    Ok(Answer::Line(frame)) => send_line(&mut self.steps, &flight, frame),
+                    Ok(Answer::Value(value)) => reply(&mut self.steps, &flight, Ok(value)),
+                    Err(error) => reply(&mut self.steps, &flight, Err(error)),
+                }
                 self.pump_steps();
             }
             // Taken up above, under no call's key.
@@ -901,6 +935,7 @@ impl Service {
         let envelope = ENVELOPE
             + agent_runtime::output::encoded_len(&flight.request).unwrap_or(usize::MAX / 2);
         let shell = flight.ask.tool == "shell";
+        let request = flight.request.clone();
         let capture = self.steps.captured.get(&key).cloned();
         let outputs = capture.as_ref().and_then(|capture| {
             let root = PathBuf::from(capture.workspace.as_deref().unwrap_or_default());
@@ -955,33 +990,38 @@ impl Service {
                 _ => outcome,
             };
             let outcome = turn::packed(turn::annotate(outcome, turn, &id)).await;
-            let (outcome, read) = match kept {
+            // A command step's reply is written whole as its line here, off
+            // the runtime thread: escaped once into the output's text and
+            // again into the line, in one pass.
+            let (outcome, framed) = match kept {
                 true => {
                     let room = output::MAX_EVENT.saturating_sub(envelope);
                     let id = id.clone();
                     match tokio::task::spawn_blocking(move || {
                         let read = scripted(&outcome, whole, turn, &id, room);
-                        (outcome, Some(read))
+                        let framed = framed(&request, &id, outcome.failed, &read).ok();
+                        (outcome, framed)
                     })
                     .await
                     {
-                        Ok(scripted) => scripted,
+                        Ok(framed) => framed,
                         Err(_) => return (key, serial, Done::Closed(Err(failed_task()), None)),
                     }
                 }
                 false => (outcome, None),
             };
             let built = |outcome: Outcome, id: String| {
-                let output = read.unwrap_or_else(|| outcome.output.clone());
-                let mut reply = json!({"call_id":id,"failed":outcome.failed});
-                // Moved in, not copied: a script's may be a mebibyte.
-                reply["output"] = Value::String(output);
+                if let Some(frame) = framed {
+                    return (outcome, id, Answer::Line(frame));
+                }
+                let mut reply =
+                    json!({"call_id":id,"output":outcome.output,"failed":outcome.failed});
                 // A picture read goes back as one, in the parts `tool_result`
                 // takes, so the script can hand it on to the model.
                 if !outcome.parts.is_empty() {
                     reply["parts"] = json!(outcome.parts);
                 }
-                (outcome, id, reply)
+                (outcome, id, Answer::Value(reply))
             };
             let built = if pictured {
                 tokio::task::spawn_blocking(move || built(outcome, id))
@@ -1680,12 +1720,12 @@ fn scripted(
     turn: i64,
     id: &str,
     room: usize,
-) -> String {
+) -> Value {
     let Ok(mut value) = serde_json::from_str::<Value>(&outcome.output) else {
-        return outcome.output.clone();
+        return Value::String(outcome.output.clone());
     };
     if !value.is_object() {
-        return outcome.output.clone();
+        return Value::String(outcome.output.clone());
     }
     let file = |stream: &str| (outcome.files.iter()).find(|(name, _)| *name == stream);
     let stored = |stream: &str| (outcome.artifacts.iter()).any(|(name, _)| *name == stream);
@@ -1733,21 +1773,80 @@ fn scripted(
     for (stream, text) in carried {
         value[stream] = Value::String(text);
     }
-    value.to_string()
+    value
+}
+
+/// A step's reply as its line, `{"id":…,"result":{"call_id":…,"failed":…,
+/// "output":"…"}}`: `output` written as JSON text and that text as the
+/// line's string in one pass, as `Output::respond` would send it.
+fn framed(request: &Value, id: &str, failed: bool, output: &Value) -> Result<output::Frame> {
+    use std::io::Write;
+    /// Escapes what it is written as a JSON string's body: what JSON text
+    /// holds of what needs it are quotes and backslashes, and any byte
+    /// below 0x20, which JSON text never holds bare, is escaped too.
+    struct Body<'a>(&'a mut Vec<u8>);
+    impl Write for Body<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut from = 0;
+            for (at, &byte) in bytes.iter().enumerate() {
+                if byte != b'"' && byte != b'\\' && byte >= 0x20 {
+                    continue;
+                }
+                self.0.extend_from_slice(&bytes[from..at]);
+                match byte {
+                    b'"' => self.0.extend_from_slice(b"\\\""),
+                    b'\\' => self.0.extend_from_slice(b"\\\\"),
+                    _ => write!(self.0, "\\u{byte:04x}")?,
+                }
+                from = at + 1;
+            }
+            self.0.extend_from_slice(&bytes[from..]);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut line = Vec::with_capacity(output::MAX_EVENT / 4);
+    line.extend_from_slice(b"{\"id\":");
+    serde_json::to_writer(&mut line, request)?;
+    line.extend_from_slice(b",\"result\":{\"call_id\":");
+    serde_json::to_writer(&mut line, id)?;
+    line.extend_from_slice(if failed {
+        b",\"failed\":true"
+    } else {
+        b",\"failed\":false"
+    });
+    line.extend_from_slice(b",\"output\":\"");
+    serde_json::to_writer(Body(&mut line), output)?;
+    line.extend_from_slice(b"\"}}\n");
+    output::Frame::line(line)
 }
 
 /// The bytes `text` takes as a JSON string's body inside another JSON
 /// string's: escaped as `serde_json` escapes, then each escape's
 /// backslash and quote again.
 fn escaped_twice(text: &str) -> usize {
-    text.chars()
-        .map(|c| match c {
-            '"' | '\\' => 4,
-            '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 3,
-            '\0'..='\u{1f}' => 7,
-            c => c.len_utf8(),
-        })
-        .sum()
+    // By bytes, which escaping never splits: every byte of a character
+    // past ASCII is itself once each time. A table, so the sum vectorizes.
+    const WIDTH: [u8; 256] = {
+        let mut width = [1u8; 256];
+        let mut byte = 0;
+        while byte < 0x20 {
+            width[byte] = 7;
+            byte += 1;
+        }
+        let mut short = 0;
+        let shorts = [0x08, 0x0c, b'\n', b'\r', b'\t'];
+        while short < shorts.len() {
+            width[shorts[short] as usize] = 3;
+            short += 1;
+        }
+        width[b'"' as usize] = 4;
+        width[b'\\' as usize] = 4;
+        width
+    };
+    text.bytes().map(|byte| WIDTH[byte as usize] as usize).sum()
 }
 
 /// The streams a step's pictures too large for its reply are kept under.
@@ -2025,7 +2124,7 @@ mod tests {
             Phase::Running => service.step_done(key, serial, Done::Ran(Ok(ran()))),
             Phase::Ending => {
                 let reply = json!({"call_id":"c/s","output":"hi","failed":false});
-                service.step_done(key, serial, Done::Closed(Ok(reply), None));
+                service.step_done(key, serial, Done::Closed(Ok(Answer::Value(reply)), None));
             }
         }
     }
@@ -2139,15 +2238,22 @@ mod tests {
         let read = |outcome: &Outcome| -> Value {
             let whole = whole_streams(outcome);
             let output = scripted(outcome, whole, 7, "c/1", room);
-            let reply = json!({"call_id":"c/1","output":&output,"failed":false});
+            let reply = json!({"call_id":"c/1","output":output.to_string(),"failed":false});
             assert!(output::encoded_len(&reply).unwrap() <= room);
-            serde_json::from_str(&output).unwrap()
+            // Its line is the one the session would encode.
+            let request = json!(12);
+            let line = framed(&request, "c/1", false, &output).unwrap();
+            let sent: Value = serde_json::from_slice(line.bytes()).unwrap();
+            assert_eq!(sent, json!({"id":12,"result":reply}));
+            assert!(line.len() <= room + ENVELOPE);
+            output
         };
         // Counted as `serde_json` escapes it, twice.
         let tricky = "a\"\\\n\r\t\u{8}\u{c}\u{1}\u{1f}\u{7f}é🙂";
         let once = serde_json::to_string(tricky).unwrap();
         let twice = serde_json::to_string(&once).unwrap();
         assert_eq!(escaped_twice(tricky), twice.len() - 6);
+        assert_eq!(read(&long(tricky, None))["stdout"], tricky);
         let text = "a".repeat(400_000);
         let output = read(&long(&text, None));
         assert_eq!(output["stdout"], text);
