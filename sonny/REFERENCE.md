@@ -1007,6 +1007,10 @@ questions that names someone goes to the lead as their words: it reads
 them, but only your own pick answers the question in Sonny's windows.
 Questions come as forms only to a client that says it fills them in
 (`elicitation.form`); one without forms still shows each as the `ask` call.
+A thread that comes, new or resumed, is put the questions the lead's newest
+turn put and still has open, as Codex puts again on a resume only the
+requests its turn waits on; one an older turn put stays open in Sonny's
+windows, where a pick still answers it, but is not put to each new thread.
 A task's questions come in its subagent session, and a pick answers in that
 task, the same answer its own window sends, so it takes it once. T3 Code
 shows a task's questions in that task's own thread.
