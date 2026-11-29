@@ -195,6 +195,7 @@ A key `table.key` goes under `[table]`; a bare key goes at the top.
 | --- | --- | --- |
 | `model` | the lead's model | `model` |
 | `effort` | a new lead's effort | `sonny.lead_effort` |
+| `speed` | a new lead's speed: `standard`, `fast` or `ultrafast` | `sonny.lead_speed` |
 | `task_model` | each new task's model | the lead's |
 | `task_effort` | each new task's effort | `sonny.task_effort` |
 | `task_speed` | each new task's speed: `standard`, `fast` or `ultrafast` | `sonny.task_speed` |

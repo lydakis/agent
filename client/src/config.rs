@@ -37,6 +37,7 @@
 //! [reviewer]
 //! model = "openai/gpt-6-luna"   # the model that reviews calls in auto, `sonny reviewer`
 //! effort = "low"                # the reviewer's effort
+//! speed = "fast"                # the reviewer's speed where its model serves it; standard by default
 //! timeout_ms = 90000            # how long a round waits for its verdict, every attempt included; 0 for as long as it takes
 //!
 //! [shell_environment_policy]    # what tool shells leave out, as in Codex
@@ -45,6 +46,7 @@
 //!
 //! [sonny]
 //! lead_effort = "medium"        # a new lead's effort
+//! lead_speed = "fast"           # a new lead's speed where its model serves it
 //! task_effort = "high"          # each new task's
 //! task_speed = "fast"          # each new task's speed where its model serves it; else its starter's on the same model
 //! lead_profile = "my-lead"      # the role a new lead starts in, not lead
@@ -643,6 +645,8 @@ pub struct ReviewerModel {
     /// `provider/model`; unset, the reviewed bot's own model.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// `standard`, `fast` or `ultrafast`; unset, standard.
+    pub speed: Option<String>,
     /// How long a round may wait for its verdict; unset, 90 s; 0, as long
     /// as it takes.
     pub timeout_ms: Option<u64>,
@@ -652,6 +656,8 @@ pub struct ReviewerModel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sonny {
     pub lead_effort: Option<String>,
+    /// `standard`, `fast` or `ultrafast`: a new lead's speed.
+    pub lead_speed: Option<String>,
     pub task_effort: Option<String>,
     /// `standard`, `fast` or `ultrafast`: each new task's speed, in place
     /// of its starter's.
@@ -1044,6 +1050,7 @@ impl Default for Sonny {
     fn default() -> Self {
         Sonny {
             lead_effort: None,
+            lead_speed: None,
             task_effort: None,
             task_speed: None,
             lead_profile: None,
@@ -1960,10 +1967,11 @@ fn parse(text: &str) -> Result<Config, String> {
             continue;
         }
         let keys: &[&str] = match name.as_str() {
-            "reviewer" => &["model", "effort", "timeout_ms"],
+            "reviewer" => &["model", "effort", "speed", "timeout_ms"],
             "shell_environment_policy" => &["ignore_default_excludes", "exclude"],
             "sonny" => &[
                 "lead_effort",
+                "lead_speed",
                 "task_effort",
                 "task_speed",
                 "lead_profile",
@@ -2215,13 +2223,19 @@ fn parse(text: &str) -> Result<Config, String> {
                 };
                 continue;
             }
-            if key == "task_speed" {
+            let speed = match (name.as_str(), key.as_str()) {
+                ("reviewer", "speed") => Some(&mut config.reviewer.speed),
+                ("sonny", "lead_speed") => Some(&mut config.sonny.lead_speed),
+                ("sonny", "task_speed") => Some(&mut config.sonny.task_speed),
+                _ => None,
+            };
+            if let Some(speed) = speed {
                 if !SPEEDS.contains(&value.as_str()) {
                     return Err(format!(
-                        "sonny.task_speed is standard, fast or ultrafast, not {value}"
+                        "{name}.{key} is standard, fast or ultrafast, not {value}"
                     ));
                 }
-                config.sonny.task_speed = Some(value);
+                *speed = Some(value);
                 continue;
             }
             if key == "task_tabs" {
@@ -3141,6 +3155,28 @@ mod tests {
         assert_eq!(config.reviewer.timeout_ms, None);
         let timed = parse("[reviewer]\ntimeout_ms = 0\n").unwrap();
         assert_eq!(timed.reviewer.timeout_ms, Some(0));
+        // A speed wherever an effort goes, one of the tiers.
+        let fast = parse(
+            "[reviewer]\nspeed = \"fast\"\n\n[sonny]\nlead_speed = \"ultrafast\"\ntask_speed = \"standard\"\n",
+        )
+        .unwrap();
+        assert_eq!(fast.reviewer.speed.as_deref(), Some("fast"));
+        assert_eq!(fast.sonny.lead_speed.as_deref(), Some("ultrafast"));
+        assert_eq!(fast.sonny.task_speed.as_deref(), Some("standard"));
+        assert_eq!(
+            (config.reviewer.speed, config.sonny.lead_speed),
+            (None, None)
+        );
+        for refused in [
+            "[reviewer]\nspeed = \"warp\"",
+            "[sonny]\nlead_speed = \"warp\"",
+        ] {
+            let error = parse(refused).unwrap_err();
+            assert!(
+                error.contains("is standard, fast or ultrafast, not warp"),
+                "{error}"
+            );
+        }
         assert_eq!(config.sonny.lead_effort.as_deref(), Some("medium"));
         assert_eq!(config.sonny.task_effort.as_deref(), Some("high"));
         assert_eq!(config.sonny.lead_profile, None);

@@ -13886,6 +13886,89 @@ checked to differ.
   kept in memory and shared by the provider's clones, holding only models
   whose tier capacity refused.
 
+## A command step hands its script each stream whole
+
+2026-11-29, Linux container, release builds of main 98d7abc and this
+branch, alternating. A foreground `shell` step's reply now carries each
+stream whole, up to what one reply line carries, where main's carried the
+model's 64 KiB start and end; past that a stream is `null` and named.
+Objective: a script reads a command's output as data, whole. Guardrails:
+echo steps and fleet step throughput unchanged; the store unchanged (2.0
+store jobs a step, as before); memory bounded by the 1 MiB reply.
+
+`bench.big_steps` (new), one bot, 30 steps a case after 3 warm-ups, two
+rounds each side (p50 ms, peak RSS MiB, reply bytes):
+
+| Case | main p50 | head p50 | main peak | head peak | main reply | head reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| echo | 0.87 to 0.93 | 1.03 to 1.26 | 20.5 | 20.7 | 81 | 81 |
+| `seq 1 60000` (349 KB) | 6.8 to 8.0 | 12.5 to 14.5 | 24.0 | 25.6 | 90,342 | 469,099 |
+| 700 KB stdout | 6.4 to 7.1 | 12.8 to 14.7 | 22.7 | 24.5 | 65,868 | 700,205 |
+| 700 KB each stream | 10.5 to 11.2 | 17.7 to 20.1 | 24.0 | 25.6 | 131,556 | 700,275 |
+| 3 MB stdout, no outputs folder | 74.0 to 76.6 | 76.8 to 77.8 | 30.5 | 27.7 | 65,929 | 278 |
+| 349 KB, outputs folder | 6.6 | 11.9 to 12.9 | 21.6 | 22.9 | 90,423 | 469,180 |
+| 3 MB, outputs folder | 81.0 to 81.4 | 79.5 to 81.4 | 26.4 | 26.3 | 65,950 | 372 |
+
+- **A step that now carries 5 to 10 times the bytes takes about 5 to 7 ms
+  more through this Python harness,** whose stdio client parses and
+  queues every line. Peak memory is up 1 to 2 MiB while one runs: the
+  whole copy taken before the store packs it.
+- **Where the time goes,** timed on a bare socket (send to first byte,
+  first to last byte, the client's `json.loads`, `bench.step_stages`; medians of six
+  alternating rounds, 30 steps each, after the two changes below):
+
+  | Step | Daemon, main to head | Transfer, added | Client parse, main to head |
+  | --- | ---: | ---: | ---: |
+  | 349 KB stdout (`seq`) | 6.96 to 8.88 ms (+1.92) | +0.23 | 0.39 to 2.00 (+1.62) |
+  | 700 KB stdout | 6.94 to 8.61 ms (+1.67) | +0.47 | 0.14 to 1.52 (+1.39) |
+  | 10 KB stdout | 4.42 to 4.19 ms (-0.23) | 0 | 0 |
+
+  What the daemon adds is copying and escaping the bytes: the whole copy
+  taken before the store packs it (0.04 to 0.15 ms for 470 KB), the
+  output's JSON text (0.5 ms), and that text escaped into the reply line
+  (0.6 ms), since the protocol carries a tool's output as a string.
+- **Two changes made it faster** (George, 11-29: "if we can do faster,
+  let's do faster"). The reply's size is counted from a byte table
+  (`escaped_twice`, 0.33 to 0.06 ms for 470 KB). The reply line is written
+  off the runtime thread in one pass (`framed`: the output serialized
+  straight into the line's escaping writer) and sent as a ready frame,
+  where before it was a value the session copied twice and encoded on
+  the runtime thread every bot shares. Together they took the daemon's
+  share from about +3 ms to about +1.8 ms.
+- **Past the reply, no cost:** a 3 MB stream replies in a few hundred
+  bytes, naming its file or its store copy, as fast as main.
+- **Echo steps are unchanged.** `bench.steps_fleet` at 1,000 bots, 5
+  steps each, six rounds each side: step p50 145 to 172 ms (main) against
+  141 to 177 (head), p99 170 to 203 against 171 to 213, peak RSS 88 to 93
+  MiB against 87 to 92, daemon thread CPU share 0.38 to 0.52 against 0.40
+  to 0.49, 2.0 store jobs a step on both.
+
+The four matched screens, as the Perf workflow runs them (`bench.perf_gate`
+over two alternating rounds, admission four), main 98d7abc against this
+branch:
+
+| Bench | Measure | main | head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 31.58 | 35.805 | +13.4% |
+| admission | burst submit p99, ms | 3.948 | 4.668 | +18.3% |
+| completion | release to terminal p99, ms | 12.342 | 11.303 | -8.4% |
+| footprint | idle RSS, MiB | 17.971 | 18.082 | +0.6% |
+| footprint | per idle bot, KiB | 2.022 | 1.696 | -16.1% |
+| footprint | RSS after a turn each, MiB | 38.24 | 35.777 | -6.4% |
+| footprint | CPU per turn, ms | 0.796 | 0.852 | +7.0% |
+| footprint | written to disk per turn, KiB | 48.672 | 47.164 | -3.1% |
+| lifecycle | CPU, s | 0.625 | 0.58 | -7.2% |
+| lifecycle | p95 turn, ms | 586.463 | 585.551 | -0.2% |
+| lifecycle | peak RSS, MiB | 27.873 | 27.598 | -1.0% |
+
+- **Store work is the same on every screen** (the gate's one failing
+  measure), and the gate warns on nothing: no head median past 15% has its
+  best run worse than main's worst.
+- Admission (creates and submits, no tool runs, so none of this code) moves
+  most with the shared container: its lone-submit CPU spans 24 to 46 ms on
+  main and 25 to 54 on the branch over 20 runs each, and after two rounds
+  read +20% and +32%, after four +13% and +18%.
+
 ## Blank text left out inside tool results
 
 The request filter from #1147 now also leaves whitespace-only text blocks

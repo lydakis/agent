@@ -1,6 +1,6 @@
 //! A project is a folder, its lead bot `NAME.lead`, and
 //! `.agents/project.toml` in that folder, which holds mechanics only: the
-//! name, its title (what the person calls it), the lead's model and effort level, and its tasks' model,
+//! name, its title (what the person calls it), the lead's model, effort level and speed, and its tasks' model,
 //! effort and speed and whether they work in their own worktrees or the project
 //! folder, the profiles its lead and its tasks run as, and whether
 //! the folders below it are the project's too. Clients
@@ -14,12 +14,13 @@ pub const FILE: &str = ".agents/project.toml";
 /// The largest project file the reader takes.
 pub const LIMIT: u64 = 64 * 1024;
 /// Every key the file may hold; anything else is a mistake, not ignored.
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 13] = [
     "name",
     "title",
     "lead",
     "model",
     "effort",
+    "speed",
     "profile",
     "task_model",
     "task_effort",
@@ -186,7 +187,7 @@ pub fn read(dir: &Path) -> Result<Value, String> {
         let name = default_name(dir);
         return Ok(json!({
             "dir": dir, "name": name, "title": null, "lead": format!("{name}.lead"),
-            "model": null, "effort": null, "profile": null, "task_model": null,
+            "model": null, "effort": null, "speed": null, "profile": null, "task_model": null,
             "task_effort": null, "task_speed": null, "task_profile": null,
             "task_in": "worktree",
             "subfolders": "own", "file": false,
@@ -232,15 +233,16 @@ pub fn read(dir: &Path) -> Result<Value, String> {
     };
     let (effort, task_model, task_effort) =
         (said("effort")?, said("task_model")?, said("task_effort")?);
-    let task_speed = said("task_speed")?;
-    if task_speed
-        .as_deref()
-        .is_some_and(|speed| !crate::config::SPEEDS.contains(&speed))
-    {
-        return Err(invalid(
-            "task_speed must be \"standard\", \"fast\" or \"ultrafast\"",
-        ));
-    }
+    let tier = |key: &str| {
+        let speed = said(key)?;
+        if (speed.as_deref()).is_some_and(|speed| !crate::config::SPEEDS.contains(&speed)) {
+            return Err(invalid(&format!(
+                "{key} must be \"standard\", \"fast\" or \"ultrafast\""
+            )));
+        }
+        Ok(speed)
+    };
+    let (speed, task_speed) = (tier("speed")?, tier("task_speed")?);
     // Profiles are looked up when the agents are made.
     let named = |key: &str| {
         let value = field(key)?;
@@ -265,7 +267,7 @@ pub fn read(dir: &Path) -> Result<Value, String> {
     }
     Ok(json!({
         "dir": dir, "name": name, "title": title, "lead": lead, "model": model,
-        "effort": effort, "profile": profile, "task_model": task_model,
+        "effort": effort, "speed": speed, "profile": profile, "task_model": task_model,
         "task_effort": task_effort, "task_speed": task_speed,
         "task_profile": task_profile, "task_in": task_in,
         "subfolders": subfolders, "file": true,
@@ -294,6 +296,7 @@ pub fn rule(info: &Value) -> String {
 pub struct Tasks<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
+    pub speed: Option<&'a str>,
     pub in_project: bool,
 }
 
@@ -305,6 +308,7 @@ pub fn write(
     title: Option<&str>,
     model: &str,
     effort: Option<&str>,
+    speed: Option<&str>,
     tasks: &Tasks,
 ) -> Result<(), String> {
     if !valid_name(name) {
@@ -327,11 +331,17 @@ pub fn write(
     if let Some(level) = some(effort) {
         text.push_str(&format!("effort = {}\n", quote(level)));
     }
+    if let Some(speed) = some(speed) {
+        text.push_str(&format!("speed = {}\n", quote(speed)));
+    }
     if let Some(model) = some(tasks.model) {
         text.push_str(&format!("task_model = {}\n", quote(model)));
     }
     if let Some(level) = some(tasks.effort) {
         text.push_str(&format!("task_effort = {}\n", quote(level)));
+    }
+    if let Some(speed) = some(tasks.speed) {
+        text.push_str(&format!("task_speed = {}\n", quote(speed)));
     }
     text.push_str(&format!(
         "task_in = {}\n",
@@ -388,11 +398,11 @@ fn place_new(
     }
 }
 
-/// What a project's creator asked for: its title, the coordinator's model
-/// and effort, and its tasks' picks (none: they run as the client starting them
+/// What a project's creator asked for: its title, the coordinator's model,
+/// effort and speed, and its tasks' picks (none: they run as the client starting them
 /// says, in worktrees). A folder whose file names a model keeps the file's
-/// settings instead, and the picks are not used, except an effort the file
-/// does not name.
+/// settings instead, and the picks are not used, except an effort or a
+/// speed the file does not name.
 #[derive(Debug, Default)]
 pub struct Picks {
     /// What the person calls the project, written to a new file; a folder
@@ -400,6 +410,7 @@ pub struct Picks {
     pub title: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     pub tasks: Option<TaskPicks>,
     /// The person's `web_search`, for a coordinator its role gives no tools.
     pub web_search: crate::config::WebSearch,
@@ -411,6 +422,7 @@ pub struct Picks {
 pub struct TaskPicks {
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     pub in_project: bool,
 }
 
@@ -487,10 +499,14 @@ pub async fn create(
         picks.model.as_deref().or(policy["model"].as_str())
     }
     .ok_or("model_required: choose a model")?;
-    // A kept file that names no effort takes the picked one.
+    // A kept file that names no effort or speed takes the picked one.
     let effort = match kept {
         true => info["effort"].as_str().or(picks.effort.as_deref()),
         false => picks.effort.as_deref(),
+    };
+    let speed = match kept {
+        true => info["speed"].as_str().or(picks.speed.as_deref()),
+        false => picks.speed.as_deref(),
     };
     let rule = match file {
         true => rule(&info),
@@ -517,6 +533,9 @@ pub async fn create(
     let mut settings = policy["settings"].as_object().cloned().unwrap_or_default();
     if let Some(ttl) = crate::policy::cache_ttl(model) {
         settings.insert("cache_ttl".into(), json!(ttl));
+    }
+    if let Some(speed) = speed {
+        settings.insert("speed".into(), json!(speed));
     }
     // The agents it lists and makes are its project's: named as it is up to
     // the first dot.
@@ -581,9 +600,11 @@ pub async fn create(
             picks.title.as_deref(),
             model,
             effort,
+            speed,
             &Tasks {
                 model: t.and_then(|t| t.model.as_deref()),
                 effort: t.and_then(|t| t.effort.as_deref()),
+                speed: t.and_then(|t| t.speed.as_deref()),
                 in_project: t.is_some_and(|t| t.in_project),
             },
         )?;
@@ -677,9 +698,11 @@ mod tests {
             title: Some("Synthetic \"shop\" repo".into()),
             model: Some("alpha/one".into()),
             effort: Some("high".into()),
+            speed: Some("fast".into()),
             tasks: Some(TaskPicks {
                 model: Some("beta/it's".into()),
                 effort: Some("low".into()),
+                speed: Some("ultrafast".into()),
                 in_project: true,
             }),
             web_search: Default::default(),
@@ -714,6 +737,7 @@ mod tests {
                 &json!("high")
             )
         );
+        assert_eq!(create["settings"]["speed"], "fast");
         // No fallback of its own: the daemon gives the person's.
         assert!(create.get("fallback").is_none());
         assert_eq!(
@@ -757,6 +781,10 @@ mod tests {
                 &json!("low"),
                 &json!("project")
             )
+        );
+        assert_eq!(
+            (&file["speed"], &file["task_speed"]),
+            (&json!("fast"), &json!("ultrafast"))
         );
         assert_eq!(file["title"], "Synthetic \"shop\" repo");
         // Asked again, it is there: nothing is made or written, the title
@@ -927,9 +955,11 @@ mod tests {
             None,
             "alpha/one",
             Some("low"),
+            Some("fast"),
             &Tasks {
                 model: Some("beta/two"),
                 effort: None,
+                speed: None,
                 in_project: false,
             },
         )
@@ -939,6 +969,7 @@ mod tests {
             title: Some("Picked title".into()),
             model: Some("gamma/three".into()),
             effort: Some("max".into()),
+            speed: Some("ultrafast".into()),
             tasks: None,
             web_search: Default::default(),
             web_search_off: Vec::new(),
@@ -956,9 +987,19 @@ mod tests {
             (&create["bot"], &create["model"], &create["effort"]),
             (&json!("demo.lead"), &json!("alpha/one"), &json!("low"))
         );
-        // A kept file that names no effort takes the picked one.
+        assert_eq!(create["settings"]["speed"], "fast");
+        // A kept file that names no effort or speed takes the picked one.
         let dir = root("kept-effort");
-        write(&dir, "plain", None, "alpha/one", None, &Tasks::default()).unwrap();
+        write(
+            &dir,
+            "plain",
+            None,
+            "alpha/one",
+            None,
+            None,
+            &Tasks::default(),
+        )
+        .unwrap();
         let daemon = Fake::default();
         make(&daemon, &dir, &json!({"instructions": "rules"}), &picks).unwrap();
         let calls = daemon.calls.lock().unwrap().clone();
@@ -966,6 +1007,7 @@ mod tests {
             (&calls[1].1["model"], &calls[1].1["effort"]),
             (&json!("alpha/one"), &json!("max"))
         );
+        assert_eq!(calls[1].1["settings"]["speed"], "ultrafast");
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
@@ -985,11 +1027,21 @@ mod tests {
         let tasks = Tasks {
             model: Some("beta/two"),
             effort: Some("low"),
+            speed: None,
             in_project: true,
         };
-        write(&dir, "demo", None, "alpha/one", Some("high"), &tasks).unwrap();
+        write(&dir, "demo", None, "alpha/one", Some("high"), None, &tasks).unwrap();
         // One that appeared since the folder was read is kept and reported.
-        let refused = write(&dir, "other", None, "beta/two", None, &Tasks::default()).unwrap_err();
+        let refused = write(
+            &dir,
+            "other",
+            None,
+            "beta/two",
+            None,
+            None,
+            &Tasks::default(),
+        )
+        .unwrap_err();
         assert!(refused.starts_with("project_changed: "), "{refused}");
         let project = read(&dir).unwrap();
         assert_eq!(project["name"], "demo");
@@ -1007,7 +1059,18 @@ mod tests {
         assert_eq!(project["file"], true);
         // A file with no title gives none: the project shows its name.
         assert_eq!(project["title"], json!(null));
-        assert!(write(&dir, "bad name", None, "alpha/one", None, &Tasks::default()).is_err());
+        assert!(
+            write(
+                &dir,
+                "bad name",
+                None,
+                "alpha/one",
+                None,
+                None,
+                &Tasks::default()
+            )
+            .is_err()
+        );
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
@@ -1028,7 +1091,7 @@ mod tests {
             effort: Some("high"),
             ..Tasks::default()
         };
-        write(&dir, "demo", None, "alpha/one", None, &alone).unwrap();
+        write(&dir, "demo", None, "alpha/one", None, None, &alone).unwrap();
         let project = read(&dir).unwrap();
         assert_eq!(
             (
@@ -1104,6 +1167,8 @@ mod tests {
             "name = 7",
             "name = \"demo\"\nlead = \"other.lead\"",
             "name = \"demo\"\ntask_in = \"elsewhere\"",
+            "name = \"demo\"\nspeed = \"warp\"",
+            "name = \"demo\"\ntask_speed = \"warp\"",
             "name = \"demo\"\ntask_effort = \"\"",
             "name = \"demo\"\nsubfolders = \"mine\"",
             "name = \"demo\"\ntask_model = \"\"",

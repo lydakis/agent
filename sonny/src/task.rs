@@ -57,6 +57,7 @@ pub struct Start {
     pub setup: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     /// An empty folder of the task's own, rather than a worktree or, outside
     /// git, the lead's folder itself.
     pub own_folder: bool,
@@ -74,7 +75,7 @@ pub struct Start {
     /// What the agent commands run with beyond Sonny's own environment,
     /// when a window of Sonny's starts the task rather than an agent's
     /// shell, which has them already: the daemon it starts the task on,
-    /// and the lead's model and effort, which it inherits.
+    /// and the lead's model, effort and speed, which it inherits.
     pub env: Vec<(String, String)>,
     /// The lead a window of Sonny's starts the task for, which makes it
     /// that lead's task while its brief stays the person's words; an
@@ -147,6 +148,9 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     }
     if let Some(effort) = start.effort.clone().filter(|e| !e.is_empty()) {
         flags.extend(["--effort".to_owned(), effort]);
+    }
+    if let Some(speed) = start.speed.clone().filter(|s| !s.is_empty()) {
+        flags.extend(["--speed".to_owned(), speed]);
     }
     // A helper works in the repository inside the lead's folder that its
     // task works in, unless told another.
@@ -404,14 +408,10 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
             ));
         }
     }
-    // The starter's speed is a setting of its own, which its record holds.
-    let speed = (lead.as_ref())
-        .and_then(|lead| lead["settings"]["speed"].as_str())
-        .map(str::to_owned);
     let lead_picks = Picks {
         model: env_of(start, "AGENT_MODEL"),
         effort: env_of(start, "AGENT_EFFORT"),
-        speed,
+        speed: env_of(start, "AGENT_SPEED"),
     };
     let task_picks = Picks {
         model: None,
@@ -878,7 +878,7 @@ fn approved(
 /// The run flags with the task's model, effort and speed, unless they
 /// name their own, as the call or its role (--profile, which `told`
 /// names first) does: the project's `task_model`, else the lead's (`lead`,
-/// its AGENT_MODEL and AGENT_EFFORT, and the speed its record holds); the
+/// its AGENT_MODEL, AGENT_EFFORT and AGENT_SPEED); the
 /// project's `task_effort`, else
 /// the config's `[sonny] task_effort` (`task`), else the lead's own when
 /// the task runs its model; and the speed the same way, from
@@ -3668,6 +3668,7 @@ mod tests {
             setup: false,
             model: None,
             effort: None,
+            speed: None,
             own_folder: false,
             here: false,
             folder: None,

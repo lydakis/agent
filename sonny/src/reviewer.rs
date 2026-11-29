@@ -39,6 +39,8 @@ pub struct Settings {
     pub caller: Option<String>,
     /// The reviewer's effort.
     pub effort: Option<String>,
+    /// The reviewer's speed; none is standard.
+    pub speed: Option<String>,
     /// The environment note the reviewer always sees.
     pub note: Option<String>,
     /// `[reviewer] timeout_ms`: how long a round may wait for its verdict,
@@ -101,7 +103,7 @@ fn epoch_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-const USAGE: &str = "usage: sonny reviewer [--tag TAG] [--model PROVIDER/MODEL] [--effort LEVEL] [--note FILE] [--store PATH] [--socket PATH]";
+const USAGE: &str = "usage: sonny reviewer [--tag TAG] [--model PROVIDER/MODEL] [--effort LEVEL] [--speed SPEED] [--note FILE] [--store PATH] [--socket PATH]";
 
 /// `sonny reviewer`: the flags over the person's `[reviewer]` in
 /// ~/.agent/config.toml, then `AGENT_MODEL` for the model, and
@@ -109,6 +111,7 @@ const USAGE: &str = "usage: sonny reviewer [--tag TAG] [--model PROVIDER/MODEL] 
 pub fn run(args: &[String]) -> std::result::Result<(), String> {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let (mut store, mut socket, mut tag, mut model, mut effort) = (None, None, None, None, None);
+    let mut speed = None;
     let mut note = env("AGENT_REVIEWER_NOTE").map(PathBuf::from);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -123,6 +126,7 @@ pub fn run(args: &[String]) -> std::result::Result<(), String> {
             "--tag" => tag = Some(value()?),
             "--model" => model = Some(value()?),
             "--effort" => effort = Some(value()?),
+            "--speed" => speed = Some(value()?),
             "--note" => note = Some(PathBuf::from(value()?)),
             _ => return Err(USAGE.into()),
         }
@@ -136,6 +140,7 @@ pub fn run(args: &[String]) -> std::result::Result<(), String> {
         model: model.or(config.reviewer.model),
         caller: env("AGENT_MODEL"),
         effort: effort.or(config.reviewer.effort),
+        speed: speed.or(config.reviewer.speed),
         note,
         timeout_ms: config.reviewer.timeout_ms,
         windows: config.context_windows,
@@ -429,6 +434,7 @@ async fn ready(
             &name,
             named,
             settings.effort.as_deref(),
+            settings.speed.as_deref(),
             policy::JUDGE_INSTRUCTIONS,
             tools,
             &windows,
