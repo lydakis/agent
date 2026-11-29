@@ -2087,10 +2087,19 @@ second as the running row counts a turn. A read that answers sooner shows
 nothing, so at normal speed the sign is rare (George, 28 Nov). No spinner. One function, `reading.rs`, draws it, and the empty sentence and
 the failure (`✗ could not read usage: why`) that can take its place.
 
-- Going to another agent (`/switch NAME`, Projects, alt+arrows, ctrl+g) and a
-  window's start draw the new window at once: its composer, and `reading…`
-  where the conversation will be. `/switch NAME` draws it while it asks for
-  the agent, and Esc there stays on this one.
+- Going to another agent (`/switch NAME`, Projects, alt+arrows, alt+n,
+  ctrl+g, ctrl+6) leaves the screen as it is, cell for cell, until
+  the new one draws whole over it in one update (the Rulebook's Reading, A
+  chat that loads). While `/switch NAME` asks which agent it names, the
+  window stays on and live, drawing what comes as it would, and Esc there
+  stays on this one. What is typed meanwhile is typed in the
+  new window, in order; after Esc it is dropped, and where `/switch NAME`
+  finds no such agent it is typed here. In a pane the agent opens in the
+  window the pane is drawn in, and what was typed meanwhile is dropped. A switch that takes past half a
+  second says nothing yet: the new window drawn early, with a sign above
+  its composer, is still to be built.
+- A window's start draws at once: its composer, and `reading…` where the
+  conversation will be.
 - `/verbose` and a theme draw the cleared window with `reading…` on its first
   row, and read the conversation beside the loop.
 - Read back to the first row while older rows are read, a blank row above
@@ -2109,8 +2118,15 @@ the failure (`✗ could not read usage: why`) that can take its place.
 
 Reads the person did not ask for (a card's refresh, the reads repeated every
 few seconds) show nothing. A test walks every command and every key that goes
-to another agent with the daemon's every reply held, and fails on a key that
-draws nothing new or says none before its read.
+to another agent with the daemon's every reply held, and fails on a command
+that draws nothing new, a key that goes to another agent and changes a cell
+of the window it leaves, or anything that says none before its read.
+
+![Before and after, dark: /switch p1.lead with every reply held 1.5 s, at 0.3 s, at 0.8 s and once p1.lead draws](sonny/reading-switch.png)
+
+![Before and after, light: the same](sonny/reading-switch-light.png)
+
+![Before and after, NO_COLOR: the same](sonny/reading-switch-nocolor.png)
 
 ![Before and after, dark, light and NO_COLOR: a window starting with every reply held 4 s, past two seconds](sonny/reading-start-3s.png)
 

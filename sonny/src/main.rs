@@ -344,9 +344,9 @@ static ARGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// What **Projects** read in the window `/switch` left, for the window it
 /// opened in its place: its page opens on them.
 static PROJECTS_LEFT: std::sync::Mutex<Option<Box<ProjectsKept>>> = std::sync::Mutex::new(None);
-/// When the key that took the window to another agent was pressed, for
-/// the window opened in its place: its sign counts from then.
-static OPENED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// The keys typed while the window went to another agent, for the window
+/// opened in its place: they are its first keys, as if typed there.
+static KEYS_LEFT: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
 
 /// [`ARGS`]: the process's own until a window opened in another's place.
 fn args() -> Vec<String> {
@@ -380,11 +380,12 @@ fn let_screen_go() {
     term::restore();
     let _ = disable_raw_mode();
 }
-/// A window's first frame, drawn as soon as its agent is known and until
-/// the window draws whole: the composer on that agent, and the sign on the
-/// conversation's first row, its time counted past two seconds (the
-/// Rulebook's Reading). It covers whatever the screen held, a window left
-/// by going to another agent included.
+/// A window's first frame at its start, drawn as soon as its agent is
+/// known and until the window draws whole: the composer on that agent,
+/// and the sign on the conversation's first row, its time counted past two
+/// seconds (the Rulebook's Reading). A window opened in another's place
+/// draws none: the window left stays whole until this one's first frame
+/// replaces it (the Rulebook's Reading, A chat that loads).
 struct Opening {
     /// Cleared once the window draws: nothing draws the opening after.
     live: Arc<std::sync::Mutex<bool>>,
@@ -4380,16 +4381,12 @@ async fn run() -> Result<bool, String> {
     let held = SCREEN_HELD.load(std::sync::atomic::Ordering::Relaxed);
     let options = parse()?;
     SIDE.store(options.side.is_some(), std::sync::atomic::Ordering::Relaxed);
-    // From the key that went to another agent, else from now.
-    let since =
-        (OPENED_AT.lock().unwrap_or_else(|e| e.into_inner()).take()).unwrap_or_else(Instant::now);
-    // Opened in another's place, on an agent named: the window becomes its
-    // at once, reading (the Rulebook's Reading). A side chat opens on its
-    // window's alternate screen and an agent in another's pane draws there.
+    let since = Instant::now();
+    // A window's start says it is reading (the Rulebook's Reading); one
+    // opened in another's place leaves that one whole until its own first
+    // frame (A chat that loads). A side chat opens on its window's
+    // alternate screen and an agent in another's pane draws there.
     let ours = options.side.is_none() && !options.embedded;
-    let mut opening = (options.bot.as_deref())
-        .filter(|_| held && ours)
-        .map(|bot| Opening::start(bot, since));
     // What Sonny does as it starts, done once.
     if !held {
         // The program this window runs, so one installed over it later is
@@ -4411,9 +4408,7 @@ async fn run() -> Result<bool, String> {
         Ok((client, events)) => (client, events, Companions::Add),
         Err(error) => {
             // What starting the daemon says, and asks, is said on the
-            // terminal's own screen, as before the first window: the
-            // opening is not drawn over it.
-            opening = None;
+            // terminal's own screen, as before the first window.
             let_screen_go();
             // Starting replaces an older daemon, which takes a moment while
             // the new one opens the store; the screen is not up yet to say so.
@@ -4486,9 +4481,7 @@ async fn run() -> Result<bool, String> {
         keys_apart(true);
         own_screen(true);
     }
-    if ours && opening.is_none() {
-        opening = Some(Opening::start(&name, since));
-    }
+    let opening = (ours && !held).then(|| Opening::start(&name, since));
     // The daemon's `stats` names this window's connections by its agent.
     let _ = client.label(&name).await;
     // Everything after now arrives live; history is read from the bot's
@@ -7432,9 +7425,13 @@ struct App {
     stale: bool,
     /// The window's opening, drawn until this window's first frame.
     opening: Option<Opening>,
-    /// `/switch NAME` reading which agent it names: the window shows that
-    /// agent's opening meanwhile, from the key (the Rulebook's Reading).
+    /// `/switch NAME` reading which agent it names, since the key: the
+    /// window stays as it is meanwhile (the Rulebook's Reading, A chat
+    /// that loads), and a list it opens instead reads from the key.
     switching_to: Option<(String, Instant)>,
+    /// Keys typed while `/switch NAME` reads: the next window's first keys
+    /// once it goes, this one's once it stays, none after Esc.
+    typed_ahead: Vec<Event>,
     /// When the conversation, cleared to be drawn again, was asked for:
     /// its first row says it is reading until it comes.
     repainting: Option<Instant>,
@@ -9670,6 +9667,7 @@ impl App {
             stale: false,
             opening: None,
             switching_to: None,
+            typed_ahead: Vec::new(),
             repainting: None,
             links_written: screen::Written::default(),
             first_node: None,
@@ -9960,6 +9958,11 @@ impl App {
             self.landing = Some(Landing::Needs { wait: true });
         }
         let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
+        // What was typed while the window before went to this agent comes
+        // first, as if typed here.
+        for event in std::mem::take(&mut *KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner())) {
+            let _ = keys_tx.send(event);
+        }
         tokio::spawn(read_keys(keys_tx));
         self.run(terminal, events, keys).await
     }
@@ -10047,6 +10050,16 @@ impl App {
                 }
                 // And the pins it answered: the next window reads them.
                 self.pins.flush().await;
+                // Going to another agent, what was typed since the key and
+                // not taken yet is the next window's.
+                if self.switch_to.is_some() {
+                    let mut left = KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner());
+                    while let Ok(event) = keys.try_recv() {
+                        if matches!(event, Event::Key(_) | Event::Paste(_)) {
+                            left.push(event);
+                        }
+                    }
+                }
                 return Ok(());
             }
             let every = tick_every(self.moving(), heard.elapsed());
@@ -10055,6 +10068,15 @@ impl App {
             // The event the last burst of the wheel's notches stopped at,
             // before any newer.
             if let Some(key) = held.take() {
+                keyed = true;
+                heard = Instant::now();
+                self.key(key).await;
+                continue;
+            }
+            // What was typed while `/switch NAME` read, the window staying:
+            // taken here, in the order typed, before any key typed after.
+            if self.switching_to.is_none() && !self.typed_ahead.is_empty() {
+                let key = self.typed_ahead.remove(0);
                 keyed = true;
                 heard = Instant::now();
                 self.key(key).await;
@@ -19785,19 +19807,24 @@ impl App {
 
     async fn key(&mut self, mut event: Event) {
         self.lettered = false;
-        // Going to another agent, its opening shown: Esc stays here, and
-        // no other key reaches the window left behind, nor counts as acted
-        // on it (a list it reads for still shows).
+        // Going to another agent: Esc stays here, and no other key reaches
+        // the window left behind, nor counts as acted on it (a list it
+        // reads for still shows). What is typed is kept for where the
+        // window goes; a click is dropped.
         if self.switching_to.is_some()
             && matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_))
         {
-            if let Event::Key(pressed) = &event
-                && pressed.code == KeyCode::Esc
-                && pressed.kind == event::KeyEventKind::Press
-            {
-                self.switching_to = None;
-                self.switch_reading = None;
-                self.stale = true;
+            match &event {
+                Event::Key(pressed)
+                    if pressed.code == KeyCode::Esc
+                        && pressed.kind == event::KeyEventKind::Press =>
+                {
+                    self.switching_to = None;
+                    self.switch_reading = None;
+                    self.typed_ahead.clear();
+                }
+                Event::Key(_) | Event::Paste(_) => self.typed_ahead.push(event),
+                _ => {}
             }
             return;
         }
@@ -23757,11 +23784,11 @@ impl App {
         let at_once = shown_name.is_none();
         self.switch_reading = Some((self.acted, at_once, told));
         match shown_name {
-            // An agent named: the window is its at once, reading which one.
+            // An agent named: the window stays as it is while it reads
+            // which one, then goes in one update.
             Some(name) => self.switching_to = Some((name, Instant::now())),
             None => self.agents = Some(switch::Picker::reading(&self.bot, Instant::now())),
         }
-        self.stale |= !at_once;
     }
 
     /// What `/switch` read, as it comes: the window goes to the agent
@@ -23777,15 +23804,10 @@ impl App {
                     Switching::Failed("the read stopped".into())
                 }
             };
-            // The window shown again, drawn whole, unless it goes.
             let named = self.switching_to.take().map(|(_, since)| since);
-            if named.is_some() {
-                self.stale = true;
-            }
             let (typed, agents, pick, closed, picks, whole) = match read {
                 Switching::To(bot) => {
                     self.switch_reading = None;
-                    *OPENED_AT.lock().unwrap_or_else(|e| e.into_inner()) = named;
                     self.switch_window(bot);
                     return;
                 }
@@ -23989,13 +24011,16 @@ impl App {
         if self.options.embedded {
             crate::away::here(Some(&bot));
             embed::open_here(&bot, std::mem::take(&mut self.land_after));
+            // The window it opens in is another program's, the one this is
+            // drawn in: what was typed meanwhile reaches neither agent.
+            self.typed_ahead.clear();
             return;
         }
-        // The window opened in its place counts its sign from the key.
-        OPENED_AT
+        // What was typed while it went is the next window's first keys.
+        KEYS_LEFT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(Instant::now);
+            .append(&mut self.typed_ahead);
         self.switch_to = Some(bot);
         self.quit = true;
     }
@@ -24597,17 +24622,11 @@ impl App {
         if let Some(opening) = self.opening.take() {
             opening.end();
         }
-        // Going to another agent: its opening, until the window goes or
-        // comes back, then drawn whole.
-        if let Some((name, since)) = &self.switching_to {
-            let stale = std::mem::take(&mut self.stale);
-            return frames::frame(|| {
-                if stale {
-                    wipe(terminal)?;
-                }
-                terminal.draw(|frame| opening(frame, name, *since))?;
-                Ok(())
-            });
+        // Gone to another agent: the screen stays as the key found it
+        // until that agent's window replaces it in one update (the
+        // Rulebook's Reading, A chat that loads).
+        if self.switch_to.is_some() {
+            return Ok(());
         }
         let stale = std::mem::take(&mut self.stale);
         frames::frame(|| {

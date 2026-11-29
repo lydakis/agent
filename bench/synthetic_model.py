@@ -97,6 +97,13 @@ class Model(http.server.BaseHTTPRequestHandler):
                 {'id': id, 'risk_level': 'low', 'user_authorization': 'unknown', 'outcome': 'allow',
                  'rationale': ''} for id in json.loads(user)['assess']]})
             output = [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': text}]}]
+        elif user.startswith('md:'):
+            # `md:N WORDS` replies as a lead writes: N sections of Markdown
+            # (a heading, prose, a list, a fenced code block, a table),
+            # ending with WORDS, so a window draws what a real one does.
+            count, _, said = user[3:].partition(' ')
+            text = markdown(int(count or 1), said)
+            output = [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': text}]}]
         else:
             # `text:N` replies with N bytes, so histories grow from both sides.
             text = 'x' * int(user[5:].split()[0]) if user.startswith('text:') else 'done'
@@ -129,6 +136,44 @@ class Model(http.server.BaseHTTPRequestHandler):
     def chunk(self, data):
         self.wfile.write(f'{len(data):x}\r\n'.encode() + data + b'\r\n')
         self.wfile.flush()
+
+
+def markdown(sections, last):
+    """A reply of `sections` Markdown sections, as a lead writes one, its
+    last line `last`."""
+    out = []
+    for n in range(sections):
+        out += [
+            f'## Step {n + 1}: what changed',
+            '',
+            'The window reads the newest page of the conversation, draws it, and then reads '
+            'older pages beside the loop while the person scrolls. Each **row** is laid out '
+            'once, wrapped to the width, and kept; a `resize` lays them out again.',
+            '',
+            '- The reader keeps its place when a page comes in above it.',
+            '- A fold of calls stays one row until it is opened.',
+            '- Links are written once and kept while nothing under them moves.',
+            '',
+            '```rust',
+            'fn lay_out(rows: &[Row], width: usize) -> Vec<Line> {',
+            '    let mut out = Vec::with_capacity(rows.len());',
+            '    for row in rows {',
+            '        for line in row.wrap(width) {',
+            '            out.push(line.styled(row.style()));',
+            '        }',
+            '    }',
+            '    out',
+            '}',
+            '```',
+            '',
+            '| Size | Before | After |',
+            '| ---- | -----: | ----: |',
+            '| 50 | 31 ms | 29 ms |',
+            '| 5,000 | 41 ms | 33 ms |',
+            '',
+        ]
+    out.append(last)
+    return '\n'.join(out)
 
 
 def start():

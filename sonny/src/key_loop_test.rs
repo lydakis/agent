@@ -1004,12 +1004,117 @@ async fn a_key_while_going_to_another_agent_is_not_an_act_on_this_window() {
     app.switching_to = Some(("calc.fix".into(), Instant::now()));
     let acted = app.acted;
     app.key(key(KeyCode::Char('x'))).await;
-    // Dropped, and the list `/switch NAME` may read still shows.
+    // Kept for where the window goes, not typed here, and the list
+    // `/switch NAME` may read still shows.
     assert_eq!(app.acted, acted);
     assert!(app.input.is_empty());
+    assert_eq!(app.typed_ahead.len(), 1);
     assert!(app.switching_to.is_some());
+    // Esc stays here, and what was typed for the other agent goes.
     app.key(key(KeyCode::Esc)).await;
-    assert!(app.switching_to.is_none());
+    assert!(app.switching_to.is_none() && app.typed_ahead.is_empty());
+}
+
+/// What is typed while `/switch NAME` reads which agent is the next
+/// window's first keys once it goes (A chat that loads: "what is typed
+/// meanwhile is kept").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_typed_while_going_to_another_agent_go_with_the_window() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    app.switch_reading = Some((app.acted, false, told));
+    app.switching_to = Some(("calc.fix".into(), Instant::now()));
+    for c in "ⓚⓔⓟⓣ".chars() {
+        app.key(key(KeyCode::Char(c))).await;
+    }
+    tell.send(Switching::To("calc.fix".into())).unwrap();
+    app.switch_came();
+    assert_eq!(app.switch_to.as_deref(), Some("calc.fix"));
+    assert!(app.quit && app.typed_ahead.is_empty());
+    // Other tests share the hand-over: only these keys are taken.
+    let mut left = KEYS_LEFT.lock().unwrap();
+    let ours: String = (left.iter())
+        .filter_map(|event| match event {
+            Event::Key(pressed) => match pressed.code {
+                KeyCode::Char(c) if "ⓚⓔⓟⓣ".contains(c) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    left.retain(|event| !matches!(event, Event::Key(pressed) if matches!(pressed.code, KeyCode::Char(c) if "ⓚⓔⓟⓣ".contains(c))));
+    assert_eq!(ours, "ⓚⓔⓟⓣ");
+}
+
+/// In a pane, the agent `/switch NAME` finds opens in another program's
+/// window: what was typed meanwhile is not typed here, on the agent left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_typed_while_a_pane_goes_to_another_agent_stay_off_the_one_left() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.options.embedded = true;
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    app.switch_reading = Some((app.acted, false, told));
+    app.switching_to = Some(("calc.fix".into(), Instant::now()));
+    for c in "hi".chars() {
+        app.key(key(KeyCode::Char(c))).await;
+    }
+    app.key(key(KeyCode::Enter)).await;
+    tell.send(Switching::To("calc.fix".into())).unwrap();
+    app.switch_came();
+    assert!(app.switching_to.is_none() && app.switch_to.is_none());
+    assert!(
+        app.typed_ahead.is_empty(),
+        "nothing left to type on the agent left"
+    );
+    embed::OPENED_HERE
+        .lock()
+        .unwrap()
+        .retain(|asked| asked != "calc.fix");
+}
+
+/// `/switch NAME` that finds no such agent leaves the window where it was,
+/// and what was typed meanwhile is typed here, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_typed_while_a_switch_fails_are_typed_here() {
+    let (client, mut events, _tell, asked, socket) =
+        held_daemon(Duration::from_millis(50), kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    let mut terminal = Terminal::new(Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: Arc::new(Mutex::new(Vec::new())),
+    })
+    .unwrap();
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    app.switch_reading = Some((app.acted, false, told));
+    app.switching_to = Some(("calc.gone".into(), Instant::now()));
+    for c in "ok".chars() {
+        app.key(key(KeyCode::Char(c))).await;
+    }
+    app.key(key(KeyCode::Enter)).await;
+    tell.send(Switching::Failed("calc.gone is not there".into()))
+        .unwrap();
+    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+    let drive = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for c in "/quit".chars() {
+            keys.send(key(KeyCode::Char(c))).unwrap();
+        }
+        keys.send(key(KeyCode::Enter)).unwrap();
+    };
+    let (ran, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+    })
+    .await
+    .expect("the window quit");
+    ran.unwrap();
+    let submitted = (asked.lock().unwrap().iter())
+        .find(|(_, asked)| asked["op"] == "submit")
+        .map(|(_, asked)| asked["prompt"].clone());
+    assert_eq!(submitted, Some(json!("ok")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1133,11 +1238,45 @@ fn screen_now(frames: &Mutex<Vec<(Instant, String, String)>>) -> String {
         .unwrap_or_default()
 }
 
+/// The keys that take the window to another agent: the window stays cell
+/// for cell as it was until the next one replaces it (the Rulebook's
+/// Reading, A chat that loads). A click on an agent's name opens it in the
+/// pane or its tab, never in this window, so it is not one of them.
+const GOES: &[&str] = &[
+    "/switch other",
+    "alt+→",
+    "alt+←",
+    "alt+n",
+    "ctrl+g",
+    "ctrl+6",
+    "← enter",
+];
+
+/// The command typed in the composer that goes to another agent: its row
+/// clears as the command is taken, and is the only row that may change.
+const TYPED: &str = "/switch other";
+
+/// Whether every cell of `was`, style and all, is in `now`, but on a row
+/// that held the command typed.
+fn kept_whole(was: &ratatui::buffer::Buffer, now: &ratatui::buffer::Buffer) -> bool {
+    let area = was.area;
+    was.area == now.area
+        && (0..area.height).all(|y| {
+            let row = |buffer: &ratatui::buffer::Buffer| -> Vec<ratatui::buffer::Cell> {
+                (0..area.width).map(|x| buffer[(x, y)].clone()).collect()
+            };
+            let typed: String = row(was).iter().map(|cell| cell.symbol()).collect();
+            typed.contains(TYPED) || row(was) == row(now)
+        })
+}
+
 /// Every command in the commands' table and every key that takes the
 /// window to another agent, with every reply the daemon gives held back
-/// (the Rulebook's Reading): the key is taken at once, a new frame shows
-/// at once, and no empty sentence is drawn before a read lands. A command
-/// added to the table is walked here with nothing added to this test.
+/// (the Rulebook's Reading): the key is taken at once, a command's view
+/// draws a new frame at once, a key that goes to another agent leaves the
+/// window as it was, and no empty sentence is drawn before a read lands.
+/// A command added to the table is walked here with nothing added to
+/// this test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
     let mut keys: Vec<(String, Vec<Event>)> = (COMMANDS.iter())
@@ -1163,6 +1302,7 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
     keys.push(("alt+←".into(), vec![alt(KeyCode::Left)]));
     keys.push(("alt+n".into(), vec![alt(KeyCode::Char('n'))]));
     keys.push(("ctrl+g".into(), vec![ctrl('g')]));
+    keys.push(("ctrl+6".into(), vec![ctrl('6')]));
     keys.push((
         "← enter".into(),
         vec![key(KeyCode::Left), key(KeyCode::Enter)],
@@ -1187,11 +1327,21 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
         };
         let rows = [
             row("lead", status::Group::Idle),
-            row("fix", status::Group::Working),
+            // alt+n goes to the agent that needs the person.
+            row(
+                "fix",
+                match name.as_str() {
+                    "alt+n" => status::Group::NeedsYou,
+                    _ => status::Group::Working,
+                },
+            ),
         ];
         if name.starts_with("alt+") {
             app.margin
                 .set_agents(status::agents("calc", &rows), &app.bot);
+        }
+        if name == "ctrl+6" {
+            app.options.before = Some("calc.fix".into());
         }
         if name == "ctrl+g" {
             let mut pane = pane::Pane::card("calc.fix", STATUS_KEYS);
@@ -1208,7 +1358,38 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
         let before = screen_now(&frames);
         let empties = reading::empties();
         let at = Instant::now();
-        for event in pressed {
+        // The screen as the key that goes finds it, every cell and its
+        // style, and the frames since.
+        let goes = GOES.contains(&name.as_str());
+        let (mut found, mut since) = (before.clone(), 0);
+        let mut cells = terminal.backend().screen.buffer().clone();
+        let mut restyled = false;
+        let last = pressed.len() - 1;
+        for (n, event) in pressed.into_iter().enumerate() {
+            // Projects, open on its key and reading: another project's
+            // row read in, for enter to go to its lead.
+            if n == last && name == "← enter" {
+                let open = app.projects.as_mut().expect("Projects open");
+                let calc = projects::Project {
+                    lead: "calc.lead".into(),
+                    name: "calc".into(),
+                    counts: status::Counts {
+                        working: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut view = projects::View::new("calc.lead").showing(&app.bot);
+                view.set(vec![calc], now_ms());
+                open.view = view;
+                open.whole = true;
+                app.draw(&mut terminal).unwrap();
+            }
+            if n == last {
+                found = screen_now(&frames);
+                since = frames.lock().unwrap().len();
+                cells = terminal.backend().screen.buffer().clone();
+            }
             app.key(event).await;
             // A card's first read is one look round away, as the loop
             // reads a card that has a view to read.
@@ -1216,17 +1397,46 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
                 app.reread().await;
             }
             app.draw(&mut terminal).unwrap();
+            restyled |=
+                goes && n == last && !kept_whole(&cells, terminal.backend().screen.buffer());
         }
         let took = at.elapsed();
+        // Past the half second a sign waits for, the window it left still
+        // stands as it was.
+        if goes {
+            tokio::time::sleep(reading::SHOW_AFTER + Duration::from_millis(100)).await;
+            app.draw(&mut terminal).unwrap();
+            restyled |= !kept_whole(&cells, terminal.backend().screen.buffer());
+        }
         let after = screen_now(&frames);
-        // The window goes at once (to the agent, whose window draws its
-        // opening the moment it starts, or for good).
         let went = app.quit;
         let mut wrong = Vec::new();
         if took >= HELD / 2 {
             wrong.push(format!("waited {took:?}"));
         }
-        if !went && after == before {
+        if goes {
+            // Taken: gone, or asking where to.
+            if !went && app.switching_to.is_none() && app.switch_reading.is_none() {
+                wrong.push("did not go".to_owned());
+            }
+            // Every frame since the key is the window it found, whole, but
+            // for the command typed, which is taken.
+            let drawn = frames.lock().unwrap()[since..].to_vec();
+            let same = |whole: &str| {
+                let (was, now): (Vec<&str>, Vec<&str>) =
+                    (found.lines().collect(), whole.lines().collect());
+                was.len() == now.len()
+                    && was
+                        .iter()
+                        .zip(&now)
+                        .all(|(was, now)| was == now || was.contains(TYPED))
+            };
+            if let Some((_, _, whole)) = drawn.iter().find(|(_, _, whole)| !same(whole)) {
+                wrong.push(format!("changed the window it left:\n{whole}"));
+            } else if restyled {
+                wrong.push("changed a cell's style in the window it left".to_owned());
+            }
+        } else if !went && after == before {
             wrong.push("drew nothing new".to_owned());
         }
         if reading::empties() != empties && !READ_HERE.contains(&name.as_str()) {
