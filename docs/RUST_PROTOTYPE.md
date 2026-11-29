@@ -2843,7 +2843,10 @@ it, as email holds mail for a host that is down and a workflow engine
 retries an activity until it is fixed, since the person who would see the
 error is often not the one who sent the message. Held on its call: a login
 refused or expired (`provider_login_rejected`, `provider_login_expired`,
-`provider_login_unavailable`), a key the daemon started without
+`provider_login_unavailable`), AWS keys expired or the AWS CLI unable to
+give any (`provider_aws_credentials_expired`,
+`provider_aws_credentials_unavailable`; each try asks the CLI again, so
+`aws sso login` lets the next one through), a key the daemon started without
 (`provider_key_unavailable`), a key or account the provider refuses
 (`provider_http_401`, `provider_http_403`), a provider quota spent
 (`provider_quota_exhausted`), or a transient failure still failing past the

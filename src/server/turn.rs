@@ -8150,15 +8150,19 @@ pub fn held_at_start(code: &str) -> bool {
 }
 
 /// Causes a person can fix, which hold the turn until they are: a login
-/// refused or expired, a key the daemon started without, a key or account
-/// the provider refuses, a provider quota spent. The bot's and the turn's own token caps are limits their
-/// makers set, and end it.
+/// refused or expired, AWS keys expired or the AWS CLI unable to give any
+/// (an SSO session to sign in again; the next try asks the CLI again), a
+/// key the daemon started without, a key or account the provider refuses,
+/// a provider quota spent. The bot's and the turn's own token caps are
+/// limits their makers set, and end it.
 fn held(code: &str) -> bool {
     matches!(
         code,
         "provider_login_rejected"
             | "provider_login_expired"
             | "provider_login_unavailable"
+            | "provider_aws_credentials_expired"
+            | "provider_aws_credentials_unavailable"
             | "provider_quota_exhausted"
             | "provider_key_unavailable"
             | "provider_http_401"
@@ -9882,6 +9886,168 @@ mod tests {
         assert_eq!(paced["data"], json!({"resume_at_ms":null,"stopped":true}));
         drop(store);
         let _ = tokio::time::timeout(Duration::from_secs(2), publisher).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// AWS keys that expired, or that the AWS CLI cannot give (no CLI, an
+    /// SSO session to sign in again), hold the turn as an expired login
+    /// does: it parks with the cause shown and is tried again after the
+    /// hold's wait, when the signer asks the CLI again.
+    #[tokio::test]
+    async fn a_turn_whose_aws_keys_cannot_be_had_is_held_not_failed() {
+        use agent_client::aws::{Aws, Keys};
+        use agent_runtime::{
+            codec::Family,
+            provider::Transport,
+            store::{Binding, TurnOptions},
+        };
+        let dir = std::env::temp_dir().join(format!("agent-aws-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let url = "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1";
+        let mut expired = Keys::new("SYNTHETIC".into(), "synthetic".into(), Some("t".into()));
+        expired.expires = Some(std::time::UNIX_EPOCH);
+        // No environment keys and no `aws` on PATH: the CLI cannot be run.
+        let without_cli = Aws::new(
+            "us-east-1".into(),
+            "bedrock",
+            None,
+            vec![
+                ("AWS_ACCESS_KEY_ID".into(), String::new()),
+                ("AWS_SECRET_ACCESS_KEY".into(), String::new()),
+                ("PATH".into(), dir.join("bin").display().to_string()),
+            ],
+        );
+        for (name, signer, code) in [
+            (
+                "Expired",
+                Aws::fixed("us-east-1", "bedrock", expired),
+                "provider_aws_credentials_expired",
+            ),
+            (
+                "Unresolved",
+                without_cli,
+                "provider_aws_credentials_unavailable",
+            ),
+        ] {
+            assert!(super::held(code), "{code}");
+            let (store, publications) = Store::open(&dir.join(format!("{name}.sqlite")))
+                .await
+                .unwrap();
+            let turn = store
+                .op("create", move |db| {
+                    db.create(
+                        name,
+                        Some("/synthetic"),
+                        Binding {
+                            provider: "bedrock",
+                            family: Family::Anthropic,
+                            model: "anthropic.claude-sonnet-5",
+                            instructions: "",
+                            effort: None,
+                            budget_tokens: None,
+                            budget_counts: Default::default(),
+                            tools: &[],
+                            created_by: None,
+                            created_by_id: None,
+                            compaction_instructions: None,
+                            compaction_model: None,
+                            fallback: None,
+                            gate: None,
+                            settings: Default::default(),
+                            declared: None,
+                            request_id: None,
+                            starts_line: false,
+                            profile: None,
+                        },
+                    )?;
+                    Ok(db
+                        .begin(
+                            name,
+                            "first",
+                            "work",
+                            true,
+                            &TurnOptions::default(),
+                            |_, _| Ok(()),
+                        )?
+                        .turn)
+                })
+                .await
+                .unwrap();
+            let handles = Handles::new(mpsc::unbounded_channel().0);
+            let publisher = tokio::spawn(crate::server::publish(
+                publications,
+                Hub::default(),
+                handles.clone(),
+            ));
+            let provider =
+                Provider::new(Transport::new(1, 1).unwrap(), Family::Anthropic, url, None)
+                    .unwrap()
+                    .with_aws(Arc::new(signer))
+                    .unwrap();
+            let (_cancel, cancelled) = watch::channel(None);
+            let task = Turn {
+                aheads: Default::default(),
+                ahead: None,
+                after: Default::default(),
+                tailing: Default::default(),
+                failed: Default::default(),
+                identity: 0,
+                bot: name.into(),
+                turn,
+                store: store.clone(),
+                fallbacks: Default::default(),
+                providers: Arc::new(HashMap::from([("bedrock".into(), provider)])),
+                registry: Registry::new("echo").unwrap(),
+                hub: Hub::default(),
+                handles,
+                background_failures: mpsc::unbounded_channel().0,
+                settings: Default::default(),
+                rules: Default::default(),
+                given_rules: Default::default(),
+                ruled: Default::default(),
+                window: Default::default(),
+                marking: Default::default(),
+                resumed: None,
+                steers: Arc::default(),
+                compact: Arc::default(),
+                lift: Arc::default(),
+                tokens: Arc::default(),
+                read_results: Default::default(),
+                side: Default::default(),
+                stopping: Arc::new(AtomicBool::new(false)),
+            };
+            let began = now_ms();
+            let exit = tokio::time::timeout(Duration::from_secs(10), task.execute(cancelled))
+                .await
+                .unwrap();
+            // Tried again after the first hold's wait, a minute: by then the
+            // signer may ask the CLI again, so a login made meanwhile is used.
+            let Exit::Paced(resume_at) = exit else {
+                panic!("{name}: the turn did not park on its hold");
+            };
+            assert!(resume_at >= began + 60_000, "{name}");
+            let status = store
+                .op("status", move |db| db.turn_status(name, turn))
+                .await
+                .unwrap();
+            assert_eq!(status, "paced", "{name}");
+            let events = store
+                .op("events", move |db| db.events(name, 0, 64))
+                .await
+                .unwrap();
+            let paced = events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["event"] == "turn_paced")
+                .unwrap()
+                .clone();
+            assert_eq!(paced["data"]["blocked"]["code"], code, "{name}");
+            assert_eq!(paced["data"]["resume_at_ms"], resume_at, "{name}");
+            drop(store);
+            let _ = tokio::time::timeout(Duration::from_secs(2), publisher).await;
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
