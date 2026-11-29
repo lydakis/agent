@@ -873,7 +873,7 @@ left open closes with its window.
 - Each new thread creates a peer lead in the folder (named after your first prompt), or binds/creates explicitly if your first message is `/switch NAME` or `/new [NAME]`.
 - Approvals appear inline (Allow / Deny); `ask` questions render as interactive forms; autonomous lookout turns appear between your turns.
 - Tasks started during your turn open as nested child threads (`delegate_task`); tasks started during autonomous lookout turns launch as top-level threads (`t3_thread_launch`) in their worktree.
-- T3 Code's model and effort pickers list models within the bot's provider family. Thread-to-bot identity mappings live in `~/.agent/sonny/t3` and refuse recycled names or mismatched stores.
+- T3 Code's model, effort and speed pickers list models within the bot's provider family, its efforts, and the tiers its model serves. Thread-to-bot identity mappings live in `~/.agent/sonny/t3` and refuse recycled names or mismatched stores.
 
 <details>
 <summary><strong>Full details: T3 Code</strong></summary>
@@ -925,7 +925,9 @@ does, each by the name its provider lists (else the name Sonny gives it, as
 people say it) beside the provider, as "Global Claude Opus 5.5 · bedrock", with the full id and
 the model list's notes, and the models only that list names, after
 "Default", the model the lead or task runs; its effort picker lists the
-family's efforts after "Default" too. A pick made before the first prompt is
+family's efforts after "Default" too, and its speed picker (category
+`speed`) standard and the tiers the model serves, every tier before there is
+a lead. A pick made before the first prompt is
 for a lead Sonny makes: a lead the thread binds to with `/switch NAME` keeps its
 own, since T3 Code puts its last pick to every new thread. One made later is
 the lead's from its next turn. A thread offers only its bot's provider family,

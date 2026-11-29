@@ -52,8 +52,8 @@ const REQUEST_CANCELLED: i64 = -32800;
 /// the bot's replies, and is told when the bot reacts.
 const REACT: &str = "_sonny/react";
 
-/// The model and effort pickers' first choice: what the thread's bot
-/// runs, or what Sonny gives a new lead.
+/// The model, effort and speed pickers' first choice: what the thread's
+/// bot runs, or what Sonny gives a new lead.
 const DEFAULT: &str = "default";
 
 /// The option that picks the lead behind a thread.
@@ -482,11 +482,20 @@ impl Agent {
 
     /// A thread's options: its model, picked from what the providers list
     /// as `/model` lists it, with the model list's notes and the models
-    /// only it names, and its effort. Sonny's own choice is first in both.
-    /// A bot's thread offers only its family's models, since a bot changes
-    /// model only within it, and its family's efforts; `bound` is the
-    /// model the bot runs and the daemon's providers.
-    fn options(&self, model: &str, effort: &str, bound: Option<(&str, &Value)>) -> Value {
+    /// only it names, its effort and its speed. Sonny's own choice is first
+    /// in each. A bot's thread offers only its family's models, since a bot
+    /// changes model only within it, and its family's efforts; `bound` is
+    /// the model the bot runs and the daemon's providers. `tiers` are the
+    /// speeds faster than standard the picked model serves, or every one
+    /// before there is a bot.
+    fn options(
+        &self,
+        model: &str,
+        effort: &str,
+        speed: &str,
+        tiers: Option<Vec<String>>,
+        bound: Option<(&str, &Value)>,
+    ) -> Value {
         let offer = self
             .offer
             .lock()
@@ -523,10 +532,26 @@ impl Agent {
         if !efforts.iter().any(|choice| choice["value"] == effort) {
             efforts.push(json!({"value": effort, "name": effort}));
         }
+        let mut speeds = vec![json!({"value": DEFAULT, "name": "Default",
+            "description": "The speed the lead or task runs at, or the one Sonny gives a new lead"})];
+        let tiers = tiers.unwrap_or_else(|| {
+            (agent_client::config::SPEEDS.iter())
+                .filter(|tier| **tier != "standard")
+                .map(|tier| (*tier).to_owned())
+                .collect()
+        });
+        for tier in std::iter::once("standard").chain(tiers.iter().map(String::as_str)) {
+            speeds.push(json!({"value": tier, "name": tier}));
+        }
+        if !speeds.iter().any(|choice| choice["value"] == speed) {
+            speeds.push(json!({"value": speed, "name": speed}));
+        }
         json!([{"configId": "model", "name": "Model", "category": "model",
             "type": "select", "currentValue": model, "options": models},
         {"configId": "effort", "name": "Effort", "category": "thought_level",
-            "type": "select", "currentValue": effort, "options": efforts}])
+            "type": "select", "currentValue": effort, "options": efforts},
+        {"configId": "speed", "name": "Speed", "category": "speed",
+            "type": "select", "currentValue": speed, "options": speeds}])
     }
 
     /// What the providers list now, as `/model` asks them, with what
@@ -1010,10 +1035,11 @@ struct State {
     ended_early: HashMap<i64, Value>,
     /// The state last reported, as `state_update` has it.
     reported: Option<Value>,
-    /// The model and effort the person picked, which the bot takes when
-    /// it is next idle; a new lead starts on the model.
+    /// The model, effort and speed the person picked, which the bot takes
+    /// when it is next idle; a new lead starts on the model.
     picked: Option<String>,
     effort: Option<String>,
+    speed: Option<String>,
     /// The lead the client picked for a thread that is no bot yet, which
     /// its first prompt opens.
     agent: Option<String>,
@@ -1146,9 +1172,12 @@ struct Bound {
     workspace: String,
     /// The folder a moved lead comes back to with its next turn.
     moving: Option<String>,
-    /// `provider/model`, as the daemon names it, and its effort.
+    /// `provider/model`, as the daemon names it, its effort and speed,
+    /// and the tiers its `speeds` setting gives models.
     model: String,
     effort: Option<String>,
+    speed: Option<String>,
+    speeds: Vec<(String, Vec<String>)>,
 }
 
 /// What a thread may pick from: the models listed, and the daemon's
@@ -1435,6 +1464,8 @@ impl Session {
             record["model"].as_str().unwrap_or("")
         );
         let effort = record["effort"].as_str().map(str::to_owned);
+        let speed = record["settings"]["speed"].as_str().map(str::to_owned);
+        let speeds = agent_client::speeds_set(&record["settings"]);
         let mut calls = HashMap::new();
         for (key, data) in started {
             if (running.is_some() && key.0 == running) || lifted.contains(&key) {
@@ -1494,6 +1525,9 @@ impl Session {
             if !made || state.effort == effort {
                 state.effort = None;
             }
+            if !made || state.speed == speed {
+                state.speed = None;
+            }
             state.bound = Some(Bound {
                 bot,
                 bot_id,
@@ -1503,6 +1537,8 @@ impl Session {
                 moving,
                 model,
                 effort,
+                speed,
+                speeds,
             });
         }
         // A task's model is its lead's to pick: its session offers none.
@@ -1555,9 +1591,15 @@ impl Session {
         let effort = (state.effort.as_deref())
             .or(bound.and_then(|bound| bound.effort.as_deref()))
             .unwrap_or(DEFAULT);
+        let speed = (state.speed.as_deref())
+            .or(bound.and_then(|bound| bound.speed.as_deref()))
+            .unwrap_or(DEFAULT);
+        let tiers = bound.map(|bound| bound.client.speeds(&bound.speeds, model));
         let mut options = agent.options(
             model,
             effort,
+            speed,
+            tiers,
             bound.map(|bound| (bound.model.as_str(), bound.client.providers())),
         );
         // T3 Code carries a thread's option picks over to the next thread
@@ -1651,7 +1693,7 @@ impl Session {
         Ok(json!({}))
     }
 
-    /// The person picks a model or an effort. A bot's thread takes a
+    /// The person picks a model, an effort or a speed. A bot's thread takes a
     /// model of its family only, at once when the bot is idle and with its
     /// next turn when it is not; a thread that is no bot yet keeps it for
     /// the lead it makes.
@@ -1678,6 +1720,23 @@ impl Session {
                     let of = state.picked.as_deref().unwrap_or(&bound.model);
                     if !levels(bound.client.providers(), Some(of)).contains(&value) {
                         return Err((INVALID_PARAMS, format!("{of} has no effort {value}")));
+                    }
+                    Some(value.to_owned())
+                }
+                Some(_) => None,
+                None => (value != DEFAULT).then(|| value.to_owned()),
+            };
+        } else if option == "speed" {
+            if value != DEFAULT && !agent_client::config::SPEEDS.contains(&value) {
+                return Err((INVALID_PARAMS, format!("Sonny has no speed {value}")));
+            }
+            let mut state = self.state.lock().await;
+            state.speed = match &state.bound {
+                Some(bound) if value != DEFAULT && Some(value) != bound.speed.as_deref() => {
+                    let of = state.picked.as_deref().unwrap_or(&bound.model);
+                    let tiers = bound.client.speeds(&bound.speeds, of);
+                    if value != "standard" && !tiers.iter().any(|tier| tier == value) {
+                        return Err((INVALID_PARAMS, format!("{of} serves no {value} speed")));
                     }
                     Some(value.to_owned())
                 }
@@ -1783,14 +1842,22 @@ impl Session {
             record["model"].as_str().unwrap_or("")
         );
         let effort = record["effort"].as_str().map(str::to_owned);
+        let speed = record["settings"]["speed"].as_str().map(str::to_owned);
+        let speeds = agent_client::speeds_set(&record["settings"]);
         let changed = {
             let mut state = self.state.lock().await;
             match &mut state.bound {
                 Some(bound)
-                    if bound.bot == bot && (bound.model != model || bound.effort != effort) =>
+                    if bound.bot == bot
+                        && (bound.model != model
+                            || bound.effort != effort
+                            || bound.speed != speed
+                            || bound.speeds != speeds) =>
                 {
                     bound.model = model;
                     bound.effort = effort;
+                    bound.speed = speed;
+                    bound.speeds = speeds;
                     true
                 }
                 _ => false,
@@ -1801,21 +1868,35 @@ impl Session {
         }
     }
 
-    /// Give an idle bot the model and effort the person picked. The
-    /// caller holds `switching`.
+    /// Give an idle bot the model, effort and speed the person picked.
+    /// The caller holds `switching`.
     async fn switch(&self, agent: &Agent) -> Result<(), String> {
-        let (client, asked, model, effort) = {
+        let (client, asked, moved, speed) = {
             let state = self.state.lock().await;
             let (Some(bound), None) = (&state.bound, state.running) else {
                 return Ok(());
             };
-            if state.picked.is_none() && state.effort.is_none() {
+            if state.picked.is_none() && state.effort.is_none() && state.speed.is_none() {
                 return Ok(());
             }
-            let model = state.picked.clone().unwrap_or_else(|| bound.model.clone());
-            let effort = state.effort.clone().or_else(|| bound.effort.clone());
-            let asked = json!({"bot": bound.bot, "model": model, "effort": effort});
-            (bound.client.clone(), asked, model, effort)
+            // Only what was picked here is sent, so what another client
+            // set since stays: a model and effort go together, as the
+            // daemon takes an effort only with its model, and a speed alone.
+            let moved = (state.picked.is_some() || state.effort.is_some()).then(|| {
+                let model = state.picked.clone().unwrap_or_else(|| bound.model.clone());
+                let effort = state.effort.clone().or_else(|| bound.effort.clone());
+                (model, effort)
+            });
+            let speed = state.speed.clone();
+            let mut asked = json!({"bot": bound.bot});
+            if let Some((model, effort)) = &moved {
+                asked["model"] = json!(model);
+                asked["effort"] = json!(effort);
+            }
+            if let Some(speed) = &speed {
+                asked["settings"] = json!({"speed": speed});
+            }
+            (bound.client.clone(), asked, moved, speed)
         };
         let answer = client.request("configure", asked).await;
         let mut state = self.state.lock().await;
@@ -1823,9 +1904,15 @@ impl Session {
             Ok(_) => {
                 state.picked = None;
                 state.effort = None;
+                state.speed = None;
                 if let Some(bound) = &mut state.bound {
-                    bound.model = model;
-                    bound.effort = effort;
+                    if let Some((model, effort)) = moved {
+                        bound.model = model;
+                        bound.effort = effort;
+                    }
+                    if speed.is_some() {
+                        bound.speed = speed;
+                    }
                 }
                 drop(state);
                 self.show_options(agent).await;
@@ -1836,6 +1923,7 @@ impl Session {
             Err(error) => {
                 state.picked = None;
                 state.effort = None;
+                state.speed = None;
                 drop(state);
                 self.show_options(agent).await;
                 Err(error.to_string())
@@ -1905,7 +1993,7 @@ impl Session {
                 ));
             }
         }
-        // A model or effort picked while the bot worked: the bot takes it
+        // A model, effort or speed picked while the bot worked: the bot takes it
         // before this turn.
         self.settle(agent).await;
         let mut state = self.state.lock().await;
@@ -4830,6 +4918,8 @@ mod tests {
                     moving: None,
                     model: "openai/gpt-6".into(),
                     effort: None,
+                    speed: None,
+                    speeds: Vec::new(),
                 }),
                 ..State::default()
             }),
