@@ -1881,7 +1881,8 @@ impl Session {
             }
             let model = state.picked.clone().unwrap_or_else(|| bound.model.clone());
             let effort = state.effort.clone().or_else(|| bound.effort.clone());
-            let speed = state.speed.clone().or_else(|| bound.speed.clone());
+            // Only a speed picked here: one another client set since stays.
+            let speed = state.speed.clone();
             let mut asked = json!({"bot": bound.bot, "model": model, "effort": effort});
             if let Some(speed) = &speed {
                 asked["settings"] = json!({"speed": speed});
@@ -1898,7 +1899,9 @@ impl Session {
                 if let Some(bound) = &mut state.bound {
                     bound.model = model;
                     bound.effort = effort;
-                    bound.speed = speed;
+                    if speed.is_some() {
+                        bound.speed = speed;
+                    }
                 }
                 drop(state);
                 self.show_options(agent).await;
