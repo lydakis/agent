@@ -3132,7 +3132,7 @@ impl Registry {
                 // Both go before the output is redacted, so a result
                 // waiting for that holds no process budget.
                 let mut hold = crate::sandbox::hold_for(sandbox.as_deref()).await;
-                let _slot = match held {
+                let slot = match held {
                     Some(slot) => slot,
                     None => registry
                         .slots
@@ -3153,6 +3153,7 @@ impl Registry {
                     hold.as_mut(),
                     spill.as_ref(),
                     Some(&place.peek),
+                    slot,
                 )
                 .await?
             };
@@ -3209,7 +3210,7 @@ impl Registry {
                 // The slot and the sandbox's hold go once the command is
                 // done, before its output is redacted.
                 let (mut stdout, mut stderr, exit, elapsed) = {
-                    let _slot = slot.map_err(|_| Error::new("tool_scheduler_closed"))?;
+                    let slot = slot.map_err(|_| Error::new("tool_scheduler_closed"))?;
                     let mut held = crate::sandbox::hold_for(sandbox.as_deref()).await;
                     shell(
                         &command,
@@ -3221,6 +3222,7 @@ impl Registry {
                         held.as_mut(),
                         spill.as_ref(),
                         Some(&peek),
+                        slot,
                     )
                     .await?
                 };
@@ -5243,6 +5245,9 @@ struct ProcessGroup {
     sandboxed: bool,
     /// Whether a drop gives it the grace, or kills it at once.
     grace: bool,
+    /// Its process slot, given back once its group is killed, after a
+    /// stop's grace too: a command that outlives its call still counts.
+    slot: Option<Slot>,
 }
 
 #[cfg(unix)]
@@ -5294,6 +5299,7 @@ impl Drop for ProcessGroup {
                 group: std::mem::take(&mut self.group),
                 sandboxed: self.sandboxed,
                 grace: false,
+                slot: self.slot.take(),
             };
             drop(runtime.spawn(stopping.stop()));
             return;
@@ -5323,6 +5329,7 @@ async fn shell(
     held: Option<&mut crate::sandbox::Hold>,
     spill: Option<&Spill>,
     peek: Option<&Peek>,
+    slot: Slot,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
     use std::process::Stdio;
     if let Some(peek) = peek {
@@ -5353,6 +5360,7 @@ async fn shell(
         group,
         sandboxed: sandbox.is_some(),
         grace: true,
+        slot: Some(slot),
     };
     let stdout = (owned.stdout.as_mut()).ok_or(Error::new("shell_pipe_failed"))?;
     let stderr = (owned.stderr.as_mut()).ok_or(Error::new("shell_pipe_failed"))?;
@@ -5435,6 +5443,7 @@ async fn shell(
     _: Option<&mut crate::sandbox::Hold>,
     _: Option<&Spill>,
     _: Option<&Peek>,
+    _: Slot,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
     fail("shell_platform_unsupported")
 }

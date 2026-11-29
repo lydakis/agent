@@ -2380,8 +2380,9 @@ async fn a_stopped_command_gets_sigterm_before_sigkill() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     stopped_commands_get_sigterm_first(&dir, None).await;
-    // Outside a sandbox the one that ignores SIGTERM can be seen to go.
-    let tools = Registry::new("shell").unwrap();
+    // Outside a sandbox the one that ignores SIGTERM can be seen to go,
+    // holding its process slot until it has.
+    let tools = Registry::new("shell").unwrap().with_process_budget(1);
     let (done, ended) = tokio::sync::oneshot::channel();
     tools.background(
         tools.cord(),
@@ -2411,6 +2412,7 @@ async fn a_stopped_command_gets_sigterm_before_sigkill() {
     let pid = pid.expect("it never started");
     assert!(tools.stop(1));
     ended.await.unwrap().unwrap_err();
+    assert!(tools.try_slot().is_none(), "its slot went before it did");
     let mut gone = false;
     for _ in 0..500 {
         let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
@@ -2424,6 +2426,15 @@ async fn a_stopped_command_gets_sigterm_before_sigkill() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(gone, "a command that ignores SIGTERM outlived its stop");
+    let mut freed = false;
+    for _ in 0..500 {
+        if tools.try_slot().is_some() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(freed, "its slot was not given back once it ended");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
