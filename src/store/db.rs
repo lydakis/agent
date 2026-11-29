@@ -1989,6 +1989,10 @@ pub struct Waiting {
     /// view as past the model's window: a second refusal ends the turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refilled: bool,
+    /// The unfinished call fell back to standard speed after capacity
+    /// refused its faster tier: its later attempts go at standard too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standard: bool,
     /// The provider refused the unfinished call's view as past the model's
     /// window, with the refusal's detail, and no summary has made room
     /// yet: the turn summarizes first as it resumes.
@@ -11596,6 +11600,7 @@ impl Database {
             poll: false,
             load: false,
             refilled: false,
+            standard: false,
             refused: None,
             rulings: BTreeMap::new(),
         };
@@ -11667,6 +11672,7 @@ impl Database {
             poll: false,
             load: true,
             refilled: false,
+            standard: false,
             refused: None,
             rulings: BTreeMap::new(),
         };
@@ -11881,6 +11887,7 @@ impl Database {
             poll: false,
             load: false,
             refilled: false,
+            standard: false,
             refused: None,
             rulings: BTreeMap::new(),
         };
@@ -15197,6 +15204,7 @@ impl Database {
             poll,
             load: false,
             refilled: false,
+            standard: false,
             refused: None,
             rulings: BTreeMap::new(),
         };
@@ -15238,6 +15246,7 @@ impl Database {
         retrying: Option<String>,
         held_since_ms: Option<u64>,
         (refilled, refused): (bool, Option<String>),
+        standard: bool,
     ) -> Result<Value> {
         let bot = self.active(turn)?;
         if bot.status != "running" {
@@ -15277,6 +15286,7 @@ impl Database {
             poll: false,
             load: false,
             refilled,
+            standard,
             refused,
             rulings: BTreeMap::new(),
         };
@@ -15368,6 +15378,7 @@ impl Database {
             poll: false,
             load: false,
             refilled,
+            standard: false,
             refused,
             rulings: BTreeMap::new(),
         };
@@ -15660,6 +15671,7 @@ impl Database {
             since_ms: None,
             served: Vec::new(),
             refilled: false,
+            standard: false,
             refused: None,
             answer: None,
             copied: None,
@@ -20439,6 +20451,7 @@ fn kept_answer(
         poll: false,
         load: false,
         refilled: false,
+        standard: false,
         refused: None,
         rulings: BTreeMap::new(),
     };

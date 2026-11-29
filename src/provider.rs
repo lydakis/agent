@@ -544,17 +544,24 @@ impl Cooling {
         until - now
     }
     /// `speed` served a call to `model`: its next refusal starts the ladder
-    /// again.
+    /// again. A cooldown that a refusal began while the call ran still
+    /// holds.
     fn served(&self, model: &str, speed: Speed) {
         let Some(slot) = Self::slot(speed) else {
             return;
         };
+        let now = tokio::time::Instant::now();
         let mut map = self.0.lock().unwrap();
         let Some(cools) = map.get_mut(model) else {
             return;
         };
-        cools[slot] = Cool::default();
-        if cools.iter().all(|cool| cool.streak == 0) {
+        let cool = &mut cools[slot];
+        cool.streak = 0;
+        cool.until = cool.until.filter(|until| *until > now);
+        if cools
+            .iter()
+            .all(|cool| cool.streak == 0 && cool.until.is_none())
+        {
             map.remove(model);
         }
     }
@@ -5389,8 +5396,18 @@ mod tests {
         assert_eq!(fast.cooling(opus), None);
         // Refused again after it came back: the next rung.
         assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(20)));
+        // A call sent before that the tier still served leaves the
+        // cooldown as it is, and starts the ladder over.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        fast.served_at_speed(opus);
+        assert_eq!(fast.cooling(opus), Some(Duration::from_secs(15)));
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert_eq!(fast.cooling(opus), None);
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(10)));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        // Served after it cools, the ladder starts over too.
+        assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(20)));
         tokio::time::advance(Duration::from_secs(20)).await;
-        // Served, the ladder starts over.
         fast.served_at_speed(opus);
         assert_eq!(fast.cool(opus, None, ladder), Some(Duration::from_secs(10)));
         // Each tier cools apart.

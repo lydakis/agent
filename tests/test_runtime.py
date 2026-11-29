@@ -4254,6 +4254,24 @@ class RuntimeTests(ModelFixture):
         usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
         self.assertEqual(usage[-1]['speed'], 'standard')
 
+    def test_a_fallen_back_call_stays_at_standard_across_its_park(self):
+        # OpenAI counts every tier against the model's one pool: a 429 at
+        # ultrafast closes it, so the standard retry parks on it, and goes
+        # at standard when the pool opens, though the tier's cooldown,
+        # the same wait, has run out by then.
+        client = self.client()
+        client.request('create', bot='Bob', workspace=str(self.path),
+                       settings={'speeds': {'openai/synthetic-model': ['ultrafast']}, 'speed': 'ultrafast'})
+        self.model.pace = lambda request, user: request.get('service_tier') == 'ultrafast'
+        turn = client.request('submit', bot='Bob', request_id='p1', prompt='hello')['result']['turn']
+        finished = client.receive(lambda m: m.get('event') == 'turn_finished' and m.get('turn') == turn)
+        self.assertEqual(finished['data']['status'], 'completed', finished)
+        tiers = []
+        while not self.model.requests.empty():
+            tiers.append(self.model.requests.get().get('service_tier'))
+        self.assertEqual(tiers, ['ultrafast', None])
+        self.assertTrue([m for m in client.saved if m.get('event') == 'turn_paced' and m.get('turn') == turn])
+
     def test_transient_failures_are_retried_and_rate_limits_pace_the_pool(self):
         client = self.client()
         client.request('create', bot='Bob', workspace=str(self.path))

@@ -2734,7 +2734,11 @@ attempt and time limits. The tier then cools down for that model on the
 provider, for every bot on it: for the delay the provider named (the pool's
 closing or `retry-after-ms`), else for the backoff ladder's at the tier's
 refusals in a row since it last served a call; a refusal of a call sent
-before the cooldown began extends it but climbs no rung. Meanwhile the
+before the cooldown began extends it but climbs no rung, and one the tier
+served starts the ladder over but leaves a running cooldown as it is. The
+call that fell back keeps standard for its later attempts, through a park
+too (OpenAI counts every tier against the model's one pool, so the standard
+retry after a 429 waits for it to open). Meanwhile the
 model's calls go at standard, billed and reported as standard, and once it
 cools they go back to the tier on their own; the bot's `speed` never
 changes. Its `retry` event says `speed: "standard"`, the tier `cooled`, and
