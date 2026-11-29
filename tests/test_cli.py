@@ -644,6 +644,33 @@ class SocketAndCliTests(ModelFixture):
         listed = {b['name']: b['effort'] for b in json.loads(self.agent('ls', '--store', str(self.store)).stdout)}
         self.assertEqual(listed['Bob'], 'xhigh')
 
+    def test_a_peer_on_its_creators_model_takes_its_speed(self):
+        # As its effort: Bob's shell sees his speed; Alice, on his model,
+        # takes it; Carol, given a model, and Dan, given his own, do not.
+        spawn = ' && '.join(f'"$AGENT_BIN" run --detach --no-spawn --new --bot {name} {flags} -- shell:true'
+                            for name, flags in (('Alice', ''), ('Carol', '--model openai/synthetic-model'),
+                                                ('Dan', '--speed standard')))
+        bob = self.agent('run', *self.common, '--speed', 'fast', '--new', '--bot', 'Bob',
+                         f'shell:printf "$AGENT_SPEED" > speed && {spawn}')
+        self.assertEqual(bob.returncode, 0, bob.stderr)
+        self.assertEqual((self.path / 'speed').read_text(), 'fast')
+        def speeds():
+            return {name: json.loads(self.agent('inspect', '--store', str(self.store), '--bot', name).stdout)
+                    ['settings']['speed'] for name in ('Bob', 'Alice', 'Carol', 'Dan')}
+        self.assertEqual(speeds(), {'Bob': 'fast', 'Alice': 'fast', 'Carol': 'standard', 'Dan': 'standard'})
+        for name in ('Alice', 'Carol', 'Dan'):
+            turn = json.loads(self.agent('turns', '--store', str(self.store), '--bot', name).stdout)[-1]['turn']
+            self.agent('wait', '--store', str(self.store), f'{name}/{turn}')
+        # On an existing bot a speed is that turn's alone, as --effort is:
+        # standard here, so its shell names none.
+        again = self.agent('run', '--store', str(self.store), '--bot', 'Bob', '--speed', 'standard',
+                           'shell:printf "${AGENT_SPEED:-none}" > speed')
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual((self.path / 'speed').read_text(), 'none')
+        self.assertEqual(speeds()['Bob'], 'fast')
+        refused = self.agent('run', '--store', str(self.store), '--bot', 'Bob', '--speed', 'warp', 'hi', check=False)
+        self.assertEqual((refused.returncode, json.loads(refused.stderr)['error']), (2, 'usage'))
+
     def test_new_bots_get_the_cli_compaction_text_unless_declined(self):
         env = dict(clean_env(), AGENT_MODEL='openai/synthetic-model')
         for bot, extra in (('Default', ()), ('Declined', ('--no-compaction',)), ('Own', ('--compaction-instructions', 'Keep it short.'))):
