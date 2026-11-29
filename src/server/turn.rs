@@ -3234,8 +3234,15 @@ impl Turn {
         if record.fallback.is_none() {
             record.fallback = self.fallbacks.get(&context.model).map(str::to_owned);
         }
-        self.settings
-            .get_or_init(|| self.with_one_lifetime(&record, &context.model));
+        self.settings.get_or_init(|| {
+            let mut settings = self.with_one_lifetime(&record, &context.model);
+            // A turn may run at its own speed, as at its own effort; what
+            // it makes or runs takes this turn's too.
+            if let Some(speed) = context.speed {
+                settings.speed = Some(speed);
+            }
+            settings
+        });
         {
             let mut rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
             if rules.is_none() {
@@ -3302,7 +3309,7 @@ impl Turn {
             &context.model,
             (&context.bot, context.bot_id),
             turn,
-            record.effort.as_deref(),
+            (record.effort.as_deref(), self.settings().speed()),
             context.created_by.as_deref().zip(context.created_by_id),
         );
         let mut resume_window = false;
@@ -7453,6 +7460,7 @@ impl Lifts {
             workspace,
             model,
             effort,
+            speed,
             ruling,
             confined,
         } = run;
@@ -7476,7 +7484,7 @@ impl Lifts {
             &model,
             (&bot.name, bot.bot_id),
             turn,
-            effort.as_deref(),
+            (effort.as_deref(), speed),
             bot.created_by.as_deref().zip(bot.created_by_id),
         );
         let root = workspace.clone();
@@ -9130,7 +9138,7 @@ pub(super) fn commands_environment(
     model: &str,
     (bot, bot_id): (&str, i64),
     turn: i64,
-    effort: Option<&str>,
+    (effort, speed): (Option<&str>, Option<agent_runtime::provider::Speed>),
     parent: Option<(&str, i64)>,
 ) -> Vec<(String, String)> {
     let mut environment: Vec<(String, String)> = (record.settings.env.iter())
@@ -9144,6 +9152,10 @@ pub(super) fn commands_environment(
     ]);
     if let Some(level) = effort {
         environment.push(("AGENT_EFFORT".to_owned(), level.to_owned()));
+    }
+    // Standard is every bot's unless it says otherwise.
+    if let Some(speed) = speed.filter(|speed| *speed != agent_runtime::provider::Speed::Standard) {
+        environment.push(("AGENT_SPEED".to_owned(), speed.name().to_owned()));
     }
     if let Some((parent, id)) = parent {
         environment.push(("AGENT_PARENT".to_owned(), parent.to_owned()));

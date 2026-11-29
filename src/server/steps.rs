@@ -1234,7 +1234,7 @@ async fn run(
         &capture.model,
         (&bot.name, bot.bot_id),
         turn,
-        capture.effort.as_deref(),
+        (capture.effort.as_deref(), capture.speed),
         bot.created_by.as_deref().zip(bot.created_by_id),
     );
     let held = cord.clone();
@@ -1743,6 +1743,7 @@ mod tests {
             workspace: None,
             model: "synthetic".into(),
             effort: None,
+            speed: None,
         });
         let mut service = bare_service(&store);
         let (output, lines) = Output::in_process();

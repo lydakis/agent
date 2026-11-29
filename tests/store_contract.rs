@@ -206,6 +206,7 @@ fn historical_fork_and_exact_resume_preserve_independent_lineage() {
         workspace: Some("/synthetic/alternative".into()),
         model: None,
         effort: None,
+        speed: None,
         delivery: Delivery::Reject,
         expected_turn: None,
         from: None,
@@ -6905,6 +6906,7 @@ fn turn_options_are_recorded_and_part_of_idempotency() {
         workspace: Some("/synthetic/elsewhere".into()),
         model: Some("openai/other-model".into()),
         effort: None,
+        speed: None,
         delivery: Delivery::Reject,
         expected_turn: None,
         from: None,
@@ -7042,6 +7044,7 @@ fn a_bot_without_a_default_workspace_needs_one_per_submission() {
         workspace: Some("/synthetic/today".into()),
         model: None,
         effort: None,
+        speed: None,
         delivery: Delivery::Reject,
         expected_turn: None,
         from: None,
@@ -9348,6 +9351,7 @@ fn forks_start_at_any_answered_message_and_default_to_the_head() {
                 workspace: Some("/synthetic/b".into()),
                 model: None,
                 effort: None,
+                speed: None,
                 delivery: Delivery::Reject,
                 expected_turn: None,
                 from: None,
@@ -26525,4 +26529,178 @@ fn schema_114_keeps_texts_once() {
     drop(db);
     drop(conn);
     let _ = std::fs::remove_file(&path);
+}
+
+/// A message may name the speed its turn runs at, as it names its effort:
+/// the turn runs at it and its events say it, a resend with another is
+/// another request, and a steer joining a running turn keeps it for the
+/// bot's next turn as a `configure`'s `speed` setting.
+#[test]
+fn a_turn_runs_at_the_speed_its_message_names_and_a_steer_keeps_it() {
+    use agent_runtime::provider::Speed;
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let at = |speed, delivery| TurnOptions {
+        speed: Some(speed),
+        delivery,
+        ..TurnOptions::default()
+    };
+    let running = db
+        .begin(
+            "Bob",
+            "r0",
+            "work",
+            true,
+            &at(Speed::Ultrafast, Delivery::Queue),
+            allow_provider,
+        )
+        .unwrap();
+    assert_eq!(running.entry.unwrap()["data"]["speed"], "ultrafast");
+    assert_eq!(
+        db.context(running.turn).unwrap().speed,
+        Some(Speed::Ultrafast)
+    );
+    let error = db
+        .begin(
+            "Bob",
+            "r0",
+            "work",
+            true,
+            &at(Speed::Fast, Delivery::Queue),
+            allow_provider,
+        )
+        .unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.facts.unwrap()["field"].clone()),
+        ("idempotency_conflict", json!("speed"))
+    );
+    // Queued behind it at standard, and at the bot's own with none named.
+    let queued = db
+        .begin(
+            "Bob",
+            "q1",
+            "later",
+            true,
+            &at(Speed::Standard, Delivery::Queue),
+            allow_provider,
+        )
+        .unwrap();
+    assert_eq!(queued.entry.unwrap()["data"]["speed"], "standard");
+    // A steer's speed is the bot's own from its next turn.
+    let steered = db
+        .begin(
+            "Bob",
+            "s1",
+            "faster",
+            true,
+            &at(Speed::Fast, Delivery::Steer),
+            allow_provider,
+        )
+        .unwrap();
+    assert!(steered.carried);
+    let kept = |db: &Database| db.inspect("Bob").unwrap().configure_pending;
+    assert_eq!(kept(&db), Some(json!({"settings": {"speed": "fast"}})));
+    // An effort after it keeps the speed kept before.
+    db.begin(
+        "Bob",
+        "s2",
+        "harder",
+        true,
+        &TurnOptions {
+            effort: Some("xhigh".into()),
+            delivery: Delivery::Steer,
+            ..TurnOptions::default()
+        },
+        allow_provider,
+    )
+    .unwrap();
+    assert_eq!(
+        kept(&db),
+        Some(
+            json!({"settings": {"speed": "fast"}, "model": "openai/synthetic-model",
+            "effort": "xhigh"})
+        )
+    );
+    db.finish(running.turn, None).unwrap();
+    let (accepted, _) = db.start(queued.turn, allow_provider).unwrap();
+    assert_eq!(accepted["data"]["speed"], "standard");
+    assert_eq!(
+        db.context(queued.turn).unwrap().speed,
+        Some(Speed::Standard)
+    );
+    // Each run lists the speed its message named.
+    let turns = db.turns("Bob", 0, None, 8, false).unwrap()["turns"].clone();
+    let named: Vec<&Value> = (turns.as_array().unwrap().iter())
+        .map(|turn| &turn["speed"])
+        .collect();
+    assert_eq!(named, [&json!("ultrafast"), &json!("standard")]);
+    // One that names none runs at the bot's own.
+    db.create("Ann", Some("/synthetic"), binding()).unwrap();
+    let plain = db
+        .begin(
+            "Ann",
+            "r0",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap();
+    assert_eq!(plain.entry.unwrap()["data"]["speed"], "standard");
+    assert_eq!(db.context(plain.turn).unwrap().speed, None);
+}
+
+/// Schema 116 keeps the speed a message names, and the turn it opens: a
+/// store from 115 opens with both, its earlier turns at their bots' own.
+#[test]
+fn schema_116_keeps_each_messages_speed() {
+    let path = std::env::temp_dir().join(format!("agent-schema116-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let earlier = {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        db.begin(
+            "Bob",
+            "r0",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn
+    };
+    // As 115 had them: no `speed` on either.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE messages DROP COLUMN speed; ALTER TABLE turns DROP COLUMN speed;
+             PRAGMA user_version=115;",
+        )
+        .unwrap();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert_eq!(db.context(earlier).unwrap().speed, None);
+    db.finish(earlier, None).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "work",
+            true,
+            &TurnOptions {
+                speed: Some(agent_runtime::provider::Speed::Fast),
+                ..TurnOptions::default()
+            },
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    assert_eq!(
+        db.context(turn).unwrap().speed,
+        Some(agent_runtime::provider::Speed::Fast)
+    );
+    drop(db);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
 }
