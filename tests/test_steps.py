@@ -597,10 +597,10 @@ class DaemonStepTests(ModelFixture):
         done = self.ended(client, turn, 'script-0/1')
         self.assertEqual((done['failed'], done['error']), (True, 'step_stopped'))
         self.assertEqual(self.step(client, turn, step='2')['error'], 'daemon_paused')
-        # The step and the call it was a step of were both cut off.
+        # The step was cut off; the call its client answers waits on, open.
         rows = client.request('audit', bot='Lead')['result']['rows']
         self.assertEqual(sorted((r['step'] or '', r['outcome']) for r in rows),
-                         [('', 'interrupted'), ('1', 'interrupted')])
+                         [('', 'unknown'), ('1', 'interrupted')])
         client.request('resume')
 
     def test_a_step_goes_with_the_session_that_asked(self):
