@@ -21,12 +21,8 @@ impl From<agent_client::aws::Error> for Error {
     }
 }
 
-/// The runtime's redaction: every key the signer installs stays out of the
-/// tools' output, and the names it reads stay out of their shells.
-impl agent_client::aws::Redact for Credentials {
-    fn set(&self, name: &str, value: &str) {
-        Credentials::set(self, name, value);
-    }
+/// The names the signer reads stay out of the tools' shells.
+impl agent_client::aws::Withhold for Credentials {
     fn withhold(&self, name: &str) {
         Credentials::withhold(self, name);
     }
@@ -59,15 +55,15 @@ pub fn endpoint(url: &reqwest::Url) -> Option<(String, &'static str)> {
 /// call resolves again, so `aws sso login` fixes it in place.
 pub async fn open(
     url: &reqwest::Url,
-    redaction: Option<Credentials>,
+    withheld: Option<Credentials>,
     start: &Start,
 ) -> Result<(Aws, Option<Error>)> {
     let (region, service) = endpoint(url).ok_or(Error::with(
         "invalid_provider_url",
         "a signed provider's host is bedrock-runtime.REGION.amazonaws.com or bedrock-mantle.REGION.api.aws",
     ))?;
-    let redaction = redaction.map(|credentials| Box::new(credentials) as Box<_>);
-    let (aws, unresolved) = Aws::open(region, service, redaction, start).await;
+    let withheld = withheld.as_ref().map(|credentials| credentials as &_);
+    let (aws, unresolved) = Aws::open(region, service, withheld, start).await;
     Ok((aws, unresolved.map(Error::from)))
 }
 
@@ -130,30 +126,16 @@ mod tests {
         }
     }
 
-    /// The key id, secret and token are all redacted from tool output, and
-    /// the environment names that carried them are kept out of shells.
+    /// The environment names a key set and its choice of profile come
+    /// from are kept out of shells.
     #[test]
-    fn every_part_of_the_keys_stays_out_of_tools() {
-        use agent_client::aws::Redact;
+    fn the_names_the_keys_come_from_stay_out_of_shells() {
+        use agent_client::aws::Withhold;
         let credentials = Credentials::default();
-        let redaction: &dyn Redact = &credentials;
-        redaction.set("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE");
-        redaction.set("AWS_SECRET_ACCESS_KEY", "s3cr3t");
-        redaction.set("AWS_SESSION_TOKEN", "t0k3n");
-        redaction.withhold("AWS_PROFILE");
-        assert_eq!(
-            credentials.names(),
-            [
-                "AWS_ACCESS_KEY_ID",
-                "AWS_SECRET_ACCESS_KEY",
-                "AWS_SESSION_TOKEN",
-                "AWS_PROFILE"
-            ]
-        );
-        let text = credentials.redact("AKIDEXAMPLE s3cr3t t0k3n".into());
-        for value in ["AKIDEXAMPLE", "s3cr3t", "t0k3n"] {
-            assert!(!text.contains(value), "{text}");
-        }
+        let withheld: &dyn Withhold = &credentials;
+        withheld.withhold("AWS_ACCESS_KEY_ID");
+        withheld.withhold("AWS_PROFILE");
+        assert_eq!(credentials.names(), ["AWS_ACCESS_KEY_ID", "AWS_PROFILE"]);
     }
 
     /// A refusal to resolve keeps its code and the CLI's reason.

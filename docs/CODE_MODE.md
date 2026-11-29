@@ -553,7 +553,7 @@ call's end, a pause, its asker leaving).
 **The decision is the direct call's.** A step is validated, ruled, gated
 and confined exactly as the same call from the model would be: the bot's
 rules, the gates that name the step's own tool, `approval_policy`, its
-sandbox and the way out of it, its workspace and environment, redaction.
+sandbox and the way out of it, its workspace and environment.
 
 - **One decision, every caller.** Today that logic is written three
   times in the turn's code: for a call alone, for calls together, and for

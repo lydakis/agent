@@ -616,7 +616,7 @@ mod tests {
         let dir = crate::provider::login::tests::temp("models-login");
         let path = dir.join("chatgpt.json");
         crate::provider::login::tests::save(&path, "synthetic-token");
-        let login = std::sync::Arc::new(crate::provider::login::Login::open(&path, None).unwrap());
+        let login = std::sync::Arc::new(crate::provider::login::Login::open(&path).unwrap());
         let chatgpt = Provider::new(
             transport.clone(),
             Family::Responses,

@@ -281,7 +281,7 @@ The daemon raises its soft limit on open files to the hard one as it starts (on 
 
 ### Environment boundaries
 
-- **Shell environment filtering:** A bot's shell gets the daemon's environment without the keys its providers use, whose values are also replaced with `[redacted by agent]` in what tools return. Nothing else in tool output is redacted, as in Codex: what a program prints of its own secrets reaches the model as it printed it.
+- **Shell environment filtering:** A bot's shell gets the daemon's environment without the keys its providers use. Tool output reaches the model as it was printed, as in Codex; see [SECURITY.md](../SECURITY.md).
   - `serve --shell-exclude PATTERN`, repeatable, leaves out more: every variable whose name matches, with `*` for any run and `?` for any one character, in any case. A client that starts a daemon passes it Codex's `[shell_environment_policy]` from `~/.agent/config.toml`: each name in `exclude`, and `*KEY*`, `*SECRET*`, and `*TOKEN*` too with `ignore_default_excludes = false`. As in Codex, those three are kept by default.
   - It also leaves out the variables that name the terminal it was started in (`TMUX`, `TMUX_PANE`, Rex's, Herdr's, and cmux's places, `agent_client::TERMINAL_PLACES`), so a bot's command never lands in that terminal.
   - A running daemon keeps the excludes it started with, and a variable a bot or caller sets with `--env` is still set.
