@@ -290,6 +290,13 @@ pub const MIGRATIONS: &[Migration] = &[
         id: crate::cleanup::MOVED,
         retire: "0.12.0",
     },
+    // An automation that started an agent of its own messages the agent
+    // it started, and the flags automations no longer take go (after
+    // 0.10.9).
+    Migration {
+        id: crate::trigger::START_GONE,
+        retire: "0.12.0",
+    },
 ];
 
 /// The migrations of Sonny's own files beside `store` and in this HOME,
@@ -304,6 +311,7 @@ pub fn at_start(store: &Path) {
         crate::board::steps_renamed(&home);
         crate::board::work_follows_close(store, &home);
         crate::board::plain_follows_plain(store, &home);
+        crate::trigger::start_gone(&home);
     }
 }
 

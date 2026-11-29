@@ -2527,6 +2527,128 @@ pub fn restamp_at_start(identity: Option<&str>, lineage: Option<&str>) {
     std::thread::spawn(move || restamp(&places, &identity, &lineage));
 }
 
+/// Upgrade migration (after 0.10.9): an automation that started an agent
+/// of its own (`--start`) messages the agent it started, and the flags
+/// automations no longer take go from every definition.
+pub const START_GONE: &str = "start-gone";
+
+/// [`START_GONE`] in the HOME `home`, once.
+pub fn start_gone(home: &Path) {
+    let places = Places::under(home);
+    let record = home.join(".agent/sonny/migrated");
+    crate::upgrade::once(&record, START_GONE, || to_agents(&places));
+}
+
+/// Each definition written with a flag automations no longer take, written
+/// again without it, under the same name and generation, so what its fires
+/// kept stays its own. One that started an agent (`--start`) messages the
+/// agent it last messaged, by id: the one it started, or with `--fresh`
+/// its latest run's. Its model, effort, speed and `--fresh` go with it,
+/// and so do `--live` and the token cap (`--turn-budget-tokens`,
+/// `--budget-counts`) from any. One whose agent never started has none to
+/// message, and stays as it is, its row naming `--start`. What it writes
+/// is a definition every earlier Sonny reads too. Sonny's own nightly
+/// cleanup is the cleanup's to move ([`crate::cleanup`]). Whether every
+/// one it could write was written.
+fn to_agents(places: &Places) -> bool {
+    let names: Vec<String> = read_all(places)
+        .filter(|(_, read)| read.is_err())
+        .map(|(name, _)| name)
+        .collect();
+    let mut done = true;
+    let mut changed = false;
+    for name in names {
+        let Ok(_lock) = Lock::take(places) else {
+            return false;
+        };
+        let path = places.job(&name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(program) = program(&text).filter(|p| parse_program(p).is_err()) else {
+            continue;
+        };
+        if name == agent_client::memory::AGENT
+            && program
+                .iter()
+                .any(|arg| arg == agent_client::memory::CLEANUP_ASK)
+        {
+            continue;
+        }
+        let state = read_json(&places.last(&name)).unwrap_or(Value::Null);
+        let Some(want) = without_gone_flags(&program, &state)
+            .filter(|want| parse_program(want).is_ok())
+            .and_then(|want| with_program(&text, |p| *p = want.iter().map(|a| json!(a)).collect()))
+        else {
+            continue;
+        };
+        match replace(&path, &want) {
+            Ok(()) => changed = true,
+            Err(error) => {
+                eprintln!("{}", error_json(&error));
+                done = false;
+            }
+        }
+    }
+    if changed {
+        poke(places);
+    }
+    done
+}
+
+/// A fire's `program` without the flags automations no longer take, its
+/// `--start` the agent it started as `--bot` and `--bot-id`, as `state`,
+/// its fires' file, names it; none when it is no fire's, or started no
+/// agent yet.
+fn without_gone_flags(program: &[String], state: &Value) -> Option<Vec<String>> {
+    const GONE: [&str; 7] = [
+        "--model",
+        "--effort",
+        "--speed",
+        "--fresh",
+        "--live",
+        "--turn-budget-tokens",
+        "--budget-counts",
+    ];
+    let (app, rest) = program.split_first()?;
+    let args = rest.strip_prefix(&[FIRE_FLAG.to_owned()])?;
+    let end = args.iter().position(|arg| arg == "--")?;
+    let (flags, message) = args.split_at(end);
+    if flags.len() % 2 == 1 {
+        return None;
+    }
+    let generation = flags
+        .chunks(2)
+        .find(|pair| pair[0] == "--generation")
+        .map(|pair| &pair[1]);
+    let kept = state.get("generation").and_then(Value::as_str) == generation.map(String::as_str);
+    let fresh = flags.chunks(2).any(|pair| pair[0] == "--fresh");
+    let mut out = vec![app.clone(), FIRE_FLAG.to_owned()];
+    for pair in flags.chunks(2) {
+        match pair[0].as_str() {
+            "--start" => {
+                let started = if fresh {
+                    ["running", "finished", "failed"]
+                        .iter()
+                        .map(|key| &state["run"][key])
+                        .find(|run| run["id"].is_i64())
+                        .and_then(|run| {
+                            Some((run["bot"].as_str()?.to_owned(), run["id"].as_i64()?))
+                        })
+                } else {
+                    state["started_id"].as_i64().map(|id| (pair[1].clone(), id))
+                };
+                let (bot, id) = started.filter(|_| kept)?;
+                out.extend(["--bot".into(), bot, "--bot-id".into(), id.to_string()]);
+            }
+            flag if GONE.contains(&flag) => {}
+            _ => out.extend(pair.iter().cloned()),
+        }
+    }
+    out.extend(message.iter().cloned());
+    Some(out)
+}
+
 /// What `trigger add` was asked.
 #[derive(Debug, PartialEq)]
 struct Add {
@@ -6087,6 +6209,94 @@ pub(crate) mod tests {
         assert_eq!(listed["automations"][0]["name"], "p.watch", "{listed}");
         // No trigger reads them: none fires.
         assert!(triggers(&w.places).is_empty());
+    }
+
+    #[test]
+    fn an_old_definition_that_started_its_agent_messages_that_agent_after_the_upgrade() {
+        let w = World::new("start-gone");
+        std::fs::create_dir_all(&w.places.jobs).unwrap();
+        let write = |name: &str, flags: &[&str], kept: Value| {
+            let t = Trigger {
+                name: name.into(),
+                ..trigger()
+            };
+            let text = definition(Path::new("/A/app"), &t, &fired(), &[]);
+            let old = with_program(&text, |program| {
+                let at = program.iter().position(|arg| arg == "--bot").unwrap();
+                program.drain(at..at + 4);
+                for (i, flag) in flags.iter().enumerate() {
+                    program.insert(at + i, json!(flag));
+                }
+            })
+            .unwrap();
+            std::fs::write(w.places.job(name), old).unwrap();
+            if !kept.is_null() {
+                std::fs::write(w.places.last(name), kept.to_string()).unwrap();
+            }
+        };
+        let by = ["--by", "p.lead", "--by-id", "1"];
+        let start = |name: &'static str, fresh: bool| {
+            let mut flags = vec!["--start", name, "--model", "m", "--speed", "fast"];
+            flags.extend(by);
+            if fresh {
+                flags.extend(["--fresh", "1"]);
+            }
+            flags
+        };
+        // Started its agent at its first fire, as every fire after messaged.
+        write(
+            "p.watch",
+            &start("p.watch", false),
+            json!({"generation": "test-1", "sent": 3, "started_id": 9}),
+        );
+        // Started one of its own each run: its latest run's.
+        write(
+            "p.digest",
+            &start("p.digest", true),
+            json!({"generation": "test-1", "run": {"next": 4,
+                "finished": {"n": 3, "bot": "p.digest-3", "id": 12}}}),
+        );
+        // Not fired yet, or what was kept is an earlier one's of its name.
+        write("p.never", &start("p.never", false), Value::Null);
+        write(
+            "p.earlier",
+            &start("p.earlier", false),
+            json!({"generation": "test-0", "started_id": 5}),
+        );
+        // Each turn of the agent it wakes capped, its message a template.
+        let mut capped = vec!["--bot", "p.fix", "--bot-id", "42", "--live", "1"];
+        capped.extend(["--turn-budget-tokens", "9000", "--budget-counts", "work"]);
+        write("p.capped", &capped, Value::Null);
+        assert!(to_agents(&w.places));
+        let read: HashMap<String, Trigger> = (triggers(&w.places).into_iter())
+            .map(|(t, _)| (t.name.clone(), t))
+            .collect();
+        let target = |name: &str| {
+            let t = &read[name];
+            (t.bot.as_str(), t.bot_id, t.by.clone())
+        };
+        let lead = Some(("p.lead".to_owned(), 1));
+        assert_eq!(target("p.watch"), ("p.watch", 9, lead.clone()));
+        assert_eq!(target("p.digest"), ("p.digest-3", 12, lead));
+        assert_eq!(target("p.capped"), ("p.fix", 42, None));
+        assert_eq!(read["p.watch"].generation, "test-1");
+        assert_eq!(Kept::of(&state(&w.places, &read["p.watch"])).sent, 3);
+        // With no agent to message, each stays as it was, its row naming
+        // the flag.
+        assert_eq!(read.len(), 3, "{:?}", read.keys());
+        let rows = w.rows();
+        for name in ["p.never", "p.earlier"] {
+            let row = rows.iter().find(|r| r["name"] == name).unwrap();
+            assert_eq!(row["problem"], "invalid_automation: --start", "{row}");
+        }
+        // What it wrote, an earlier Sonny reads too: only flags it takes.
+        let text = std::fs::read_to_string(w.places.job("p.watch")).unwrap();
+        let program = program(&text).unwrap();
+        assert!(
+            !program
+                .iter()
+                .any(|arg| ["--model", "--speed", "--start"].contains(&arg.as_str()))
+        );
     }
 
     #[test]
