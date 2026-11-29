@@ -1103,8 +1103,6 @@ pub fn served(
              reminder. Meanwhile do work that does not depend on the answer, or end your turn."
             .to_owned(),
     };
-    // Their words elsewhere answer it only once you close it.
-    let next = format!("{next} {CLOSE_ON_WORDS}");
     Ok(
         json!({"id": ask.id, "if_unanswered": plan.name(), "deadline_s": deadline,
         "deadline": when, "deadline_error": unset, "next": next})
@@ -1224,8 +1222,7 @@ pub(crate) fn fire(
     let question = crate::transcript::cut(first, QUOTED);
     let label = crate::transcript::cut(label.lines().next().unwrap_or_default(), QUOTED);
     let tail = "This is Sonny, not the person: it is no answer of theirs, and it allows nothing \
-        that needs their own words. If their words answered it already, close it with close_ask \
-        and follow them instead.";
+        that needs their own words.";
     match (plan, pick) {
         (Unanswered::Later, Some(pick)) => format!(
             "{LATER}{question}{LATER_GOES}{} \"{label}\", the option you recommended, as you said \
@@ -1243,11 +1240,6 @@ pub(crate) fn fire(
         ),
     }
 }
-
-/// What the agent is told when it asks: words of the person's that answer
-/// a question outside its card leave it open until the agent closes it.
-const CLOSE_ON_WORDS: &str =
-    "If their words answer it outside its card, close it with close_ask, naming the option.";
 
 /// How a fire's message opens and goes on past its question, for each
 /// plan: [`fire`] writes them and [`reminder`] reads them.
