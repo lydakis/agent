@@ -1454,7 +1454,8 @@ impl Margin {
     /// leaves out: a note never folds away that it is no longer filled.
     fn filled_lines(&self, key: &str, width: usize, folder: &Path) -> (Vec<Line<'static>>, usize) {
         let filled = self.watch.get(key);
-        let mut rows = crate::live::lines(filled, width, folder, usize::MAX, BODY);
+        let shown = self.watch.shown(key);
+        let mut rows = crate::live::lines(shown, width, folder, usize::MAX, BODY);
         let follows = crate::live::follows_rows(filled, width, BODY);
         let failed = crate::live::failed_rows(filled, width, BODY);
         // Why it failed under what it follows, over what it filled to

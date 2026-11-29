@@ -905,10 +905,7 @@ pub fn card() -> Vec<ratatui::text::Line<'static>> {
         Ok(servers) => servers,
         Err(error) => {
             lines.push(Line::default());
-            lines.push(Line::from(vec![
-                Span::raw("✗ ").red(),
-                Span::raw(format!("could not read MCP servers: {error}")),
-            ]));
+            lines.push(crate::reading::failed("MCP servers", &error));
             return lines;
         }
     };
