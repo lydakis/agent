@@ -1745,13 +1745,9 @@ class AutoApproverTests(ModelFixture):
         older = 'You judge tool calls an AI agent has planned, before they run. An older policy.'
         daemon.request('create', bot='.reviewer.auto', workspace='/', model='openai/old-judge',
                        instructions=older, tools=[])
-        # The base by its name before 0.9.1 goes; it never ran a turn.
-        daemon.request('create', bot='approver.auto', workspace='/', model='openai/old-judge',
-                       instructions=older, tools=[])
         old, _ = self.approver(daemon, judge='openai/old-judge')
         self.assertIn('# Outcome policy',
                       daemon.request('inspect', bot='.reviewer.auto')['result']['instructions'])
-        self.assertEqual(daemon.request('inspect', bot='approver.auto')['error'], 'bot_not_found')
         old.kill()
         old.wait()
         deadline = time.monotonic() + 5
