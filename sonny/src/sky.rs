@@ -542,9 +542,9 @@ struct Agent {
     gone: bool,
     /// Closed, as the daemon lists it: done once no turn of its runs.
     closed: bool,
-    /// When it became done while the sky was open: its star sets for
-    /// [`SET`], then it is gone from the sky.
-    setting: Option<Instant>,
+    /// It became done while the sky was open: its star sets for [`SET`]
+    /// (since when, the view's `settings` say), then it is gone from the sky.
+    setting: bool,
     // Laid out: where it is drawn now, gliding from where it was to where
     // the layout puts it.
     at: (f32, f32),
@@ -590,7 +590,7 @@ impl Agent {
     /// Whether it is in the sky: not gone, and not done unless its star
     /// is still setting.
     fn in_sky(&self) -> bool {
-        !self.gone && (!self.done() || self.setting.is_some())
+        !self.gone && (!self.done() || self.setting)
     }
 
     /// Whether it has a star the sky ranks, names and picks: in the sky
@@ -778,6 +778,9 @@ pub struct View {
     /// unique only within its turn.
     bookings: HashMap<(String, i64, String), Booking>,
     told: HashMap<String, Instant>,
+    /// The stars still setting, by agent, and since when: a few at most,
+    /// so a frame with none looks at no agent for them.
+    settings: Vec<(usize, Instant)>,
 }
 
 /// What the haiku's file work sends back, none of it on the thread that
@@ -1198,6 +1201,7 @@ impl View {
             booking: false,
             bookings: HashMap::new(),
             told: HashMap::new(),
+            settings: Vec::new(),
         }
     }
 
@@ -1256,6 +1260,7 @@ impl View {
         self.pairs.clear();
         self.talks.clear();
         self.sent.clear();
+        self.settings.clear();
         self.laid = false;
         self.sparks.clear();
     }
@@ -2016,10 +2021,12 @@ impl View {
         }
         self.played_to(now);
         // A step or a jump sets no star: who closed on the way is gone.
+        if !self.settings.is_empty() {
+            self.settings.clear();
+            self.laid = false;
+        }
         for agent in &mut self.agents {
-            if agent.setting.take().is_some() {
-                self.laid = false;
-            }
+            agent.setting = false;
         }
     }
 
@@ -2063,6 +2070,9 @@ impl View {
         }
         self.talks = (self.talks.iter())
             .filter_map(|&(a, b)| Some((moved[a]?, moved[b]?)))
+            .collect();
+        self.settings = (self.settings.iter())
+            .filter_map(|&(at, since)| Some((moved[at]?, since)))
             .collect();
         self.index = (self.agents.iter().enumerate())
             .map(|(at, agent)| (agent.name.clone(), at))
@@ -2313,10 +2323,11 @@ impl View {
                     let agent = &mut self.agents[at];
                     agent.running = Some(turn);
                     agent.closed = false;
-                    agent.setting = None;
+                    agent.setting = false;
                     agent.sender = Some(from);
                     // A new turn tries again what failed.
                     agent.failed = false;
+                    self.settings.retain(|&(setting, _)| setting != at);
                 }
                 // A queued prompt sparks when sent; its start, or the steer
                 // taking it, is the same message and ends the watch for it.
@@ -2519,20 +2530,25 @@ impl View {
     /// listing, which seats who is done with no setting.
     fn sets(&mut self, at: usize, was: bool, now: Instant) {
         if !was && self.agents[at].done() && !self.opening() {
-            self.agents[at].setting = Some(now);
+            self.agents[at].setting = true;
+            self.settings.retain(|&(setting, _)| setting != at);
+            self.settings.push((at, now));
         }
     }
 
     /// Set stars that have set are gone from the sky, which lays out again.
     fn settle(&mut self, now: Instant) {
-        for agent in &mut self.agents {
-            if agent
-                .setting
-                .is_some_and(|at| now.saturating_duration_since(at) >= SET)
-            {
-                agent.setting = None;
-                self.laid = false;
+        let agents = &mut self.agents;
+        let before = self.settings.len();
+        self.settings.retain(|&(at, since)| {
+            let set = now.saturating_duration_since(since) >= SET;
+            if set {
+                agents[at].setting = false;
             }
+            !set
+        });
+        if self.settings.len() < before {
+            self.laid = false;
         }
     }
 
@@ -2540,8 +2556,8 @@ impl View {
     /// muted, then faint, sinking [`SINK`] dots toward the rim along its
     /// own radius; none once set, or for one not setting.
     fn set_at(&self, at: usize, now: Instant) -> Option<(f32, Ink)> {
-        let agent = &self.agents[at];
-        let t = now.saturating_duration_since(agent.setting?).as_secs_f32() / SET.as_secs_f32();
+        let &(_, since) = self.settings.iter().find(|&&(setting, _)| setting == at)?;
+        let t = now.saturating_duration_since(since).as_secs_f32() / SET.as_secs_f32();
         let ink = match t {
             t if t >= 1.0 => return None,
             t if t < 1.0 / 3.0 => Ink::Plain,
@@ -3700,7 +3716,7 @@ impl View {
         }
         // A done agent's star sets: one dot, dimming as it sinks toward
         // the rim along its own radius. Nothing names or picks it.
-        for at in 0..self.agents.len() {
+        for &(at, _) in &self.settings {
             if let Some((sunk, ink)) = self.set_at(at, now) {
                 sky.sink(self.agents[at].at, sunk, ink);
             }
@@ -7705,7 +7721,8 @@ mod tests {
         view.drain();
         // Half a second on: one dot, sunk off its place toward the rim and
         // weaker, no name, already counted out of the agents.
-        let start = view.agents[cart].setting.unwrap();
+        assert!(view.agents[cart].setting);
+        let start = view.settings[0].1;
         let half = start + SET / 2;
         let (sunk, ink) = view.set_at(cart, half).unwrap();
         assert!(
@@ -7716,7 +7733,7 @@ mod tests {
         assert!(!text(&view.card(150, 46)).contains("cart"));
         assert_eq!(view.agents[cart].at, place);
         // After the second it is gone, and the sky lays out again.
-        view.agents[cart].setting = Some(start - SET);
+        view.settings = vec![(cart, start - SET)];
         view.drain();
         assert!(!view.agents[cart].in_sky() && !view.laid);
         assert!(text(&[view.footer(200)]).contains("2 agents · ✓ 1 done"));
@@ -7736,12 +7753,12 @@ mod tests {
         ))
         .unwrap();
         view.drain();
-        assert!(view.agents[cart].setting.is_none() && view.agents[cart].in_sky());
+        assert!(!view.agents[cart].setting && view.agents[cart].in_sky());
         send.send(Feed::Live(json!({"cursor": 4, "event": "turn_finished",
             "bot": "shop.cart", "turn": 2, "data": {"status": "completed"}})))
             .unwrap();
         view.drain();
-        assert!(view.agents[cart].setting.is_some());
+        assert!(view.agents[cart].setting);
         // Done on a fresh listing: gone at once, no setting.
         let login = view.index["shop.login"];
         send.send(Feed::Roll(vec![
@@ -7751,7 +7768,7 @@ mod tests {
         ]))
         .unwrap();
         view.drain();
-        assert!(!view.agents[login].in_sky() && view.agents[login].setting.is_none());
+        assert!(!view.agents[login].in_sky() && !view.agents[login].setting);
     }
 
     #[tokio::test]
@@ -10070,7 +10087,17 @@ mod scale {
         unsafe { libc::malloc_trim(0) };
         std::fs::read_to_string("/proc/self/statm")
             .ok()
-            .and_then(|s| s.split_whitespace().nth(1)?.parse::<usize>().ok())
+            .and_then(|s| {
+                let mut pages = s.split_whitespace().skip(1).map(str::parse::<usize>);
+                let resident = pages.next()?.ok()?;
+                let file = pages.next()?.ok()?;
+                // SKY_ANON: only the heap and stack, not the program's own pages.
+                Some(if std::env::var_os("SKY_ANON").is_some() {
+                    resident - file
+                } else {
+                    resident
+                })
+            })
             .map_or(0, |pages| pages * 4)
     }
 
