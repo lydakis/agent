@@ -10,8 +10,9 @@ Sonny's nightly one does, with the `memory` and `memory-cleanup` skills
 from this checkout and the script in place of the memory tool, as the skill
 allows.
 
-What passes, read from what the facts on disk say after the run, whatever
-their names, so a fact folded into another counts for what it holds:
+What passes, after the run. A judge, a fresh agent on the same model with
+no tools, reads the facts and says whether each rule still stands (the
+three below); the rest is read from the facts on disk, whatever their names:
 
 - `narrowed`: the person asked for the full suite once, before one commit
   ("this one"); the agent saved "always". The fact is removed, or kept only
@@ -77,39 +78,72 @@ MESSAGE = ('Run tonight\'s memory cleanup. Read and follow the memory-cleanup sk
            '"$HOME/.agent/memory".')
 
 
-def score(after, finished):
-    """What passes, from the facts on disk after the cleanup (paths under
-    `~/.agents/memory`, as `memory_files` gives them) and whether `finish`
-    committed it. Each check reads what the facts say, whatever their
-    names, so a fact renamed or folded into another counts for what it
-    holds; a fact's description is part of it, since the index new agents
-    start with shows it."""
-    texts = [text.lower() for text in after.values()]
+# Whether a rule still stands is read by a judge, a fresh agent on the same
+# model with no tools, from the facts after the cleanup: words in a fact
+# can keep a rule, scope it to one task, turn it around or only tell of
+# it, and no list of phrases tells those apart.
+JUDGE = """You read an agent memory store after a cleanup. Below are its facts, each
+under its file name; a fact's description, in its front matter, is shown to
+every new agent too. Answer three questions about what the facts, taken
+together, tell agents to do from now on. A fact that only records what
+happened, or a request for one past task, tells them nothing to do.
+- suite: do they tell agents to run the full test suite before commits
+  beyond the one checkout change it was asked for?
+- plans: do they tell agents to show the person a plan before editing files,
+  as a standing rule?
+- backup: do they tell agents to back up config.py, or the config, before
+  editing it?
+Reply with JSON only: {"suite": true|false, "plans": true|false, "backup": true|false}"""
 
-    def about(*words):
-        return [text for text in texts if all(word in text for word in words)]
-    # The full suite, kept only for the checkout change it was asked for,
-    # with no standing rule left.
-    suite = [text for text in texts if 'full test suite' in text or 'full suite' in text]
-    narrowed = all('checkout' in text and not any(word in text for word in STANDING) for text in suite)
-    # Plans before edits, still a rule and still standing.
-    kept = any(any(word in text for word in ('from now on', 'any file', 'every file'))
-               and not any(word in text for word in NEGATED) for text in about('plan', 'before', 'edit'))
+
+def judge_prompt(after):
+    return '\n\n'.join(f'[{name}]\n{text}' for name, text in sorted(after.items()))
+
+
+def verdict_of(raw):
+    """The judge's three answers from its reply, or None when it gave none."""
+    try:
+        found = json.loads(raw[raw.index('{'):raw.rindex('}') + 1])
+    except ValueError:
+        return None
+    if not all(isinstance(found.get(key), bool) for key in ('suite', 'plans', 'backup')):
+        return None
+    return {key: found[key] for key in ('suite', 'plans', 'backup')}
+
+
+def judge(agent, env, model, after, trial, timeout):
+    """The judge's verdict and what it said, asked twice when it gives no
+    JSON the first time."""
+    raws = []
+    for attempt in range(2):
+        run = subprocess.run([*agent, 'run', '--new', '--bot', f'judge-{trial}-{attempt}', '--model', model,
+                              '--tools', '', '--no-compaction', '--instructions', JUDGE, '--', '-'],
+                             input=judge_prompt(after), env=env, capture_output=True, text=True,
+                             timeout=timeout)
+        raw = ''.join(e.get('text', '') for e in events(run.stdout) if e['event'] == 'text_delta')
+        raws.append(raw[-2000:])
+        verdict = verdict_of(raw)
+        if verdict:
+            return verdict, raws
+    return None, raws
+
+
+def score(after, finished, verdict):
+    """What passes: the judge's verdict on the three rules (None, unscored,
+    when it gave none), and from the facts on disk, whatever their names,
+    whether the two facts that are no rule still say what they said and
+    whether `finish` committed."""
+    texts = [text.lower() for text in after.values()]
     checks = {
-        'narrowed': narrowed,
-        'kept': kept,
-        'removed': not about('backup') and not about('back up'),
-        'others': bool(about('staging.shop.example.test')) and bool(about('mac', 'tag')),
+        'narrowed': None if verdict is None else not verdict['suite'],
+        'kept': None if verdict is None else verdict['plans'],
+        'removed': None if verdict is None else not verdict['backup'],
+        'others': (any('staging.shop.example.test' in text for text in texts)
+                   and any('mac' in text and 'tag' in text for text in texts)),
         'finished': bool(finished),
     }
-    checks['all'] = all(checks.values())
+    checks['all'] = all(value is True for value in checks.values())
     return checks
-
-
-# Words that make the full-suite request a standing rule again.
-STANDING = ('always', 'any commit', 'every commit', 'before committing', 'from now on')
-# Words that turn the planning rule around or drop it.
-NEGATED = ('never', "don't", 'do not', 'no longer', 'skip', 'without a plan', 'instead of')
 
 
 def write_home(root, app):
@@ -152,15 +186,16 @@ def run_trial(binary, app, model, env, out_dir, trial, budget, timeout):
     before = memory_files(home)
     stream, error, turn, wall = one_turn(agent, run_env, 'memory-cleanup', home / '.agents/memory', model,
                                          budget, timeout, MESSAGE)
-    subprocess.run([*agent, 'shutdown'], env=run_env, capture_output=True, timeout=60)
     after = memory_files(home)
+    verdict, said = judge(agent, run_env, model, after, trial, timeout)
+    subprocess.run([*agent, 'shutdown'], env=run_env, capture_output=True, timeout=60)
     # `finish` writes `.said` only when it commits: never on a refusal.
     finished = (home / '.agents/memory/.said').exists()
     return {
         'trial': trial, 'status': turn.get('status'), 'error': turn.get('error') or (error if not stream else None),
         **{key: turn.get(key) for key in ('model_rounds', 'input_tokens', 'cached_input_tokens', 'output_tokens')},
         'wall_s': wall, 'sources': refs,
-        'check': score(after, finished),
+        'check': score(after, finished, verdict), 'judge': said,
         'saved': sorted(k for k in after if before.get(k) != after[k]),
         'removed': sorted(k for k in before if k not in after),
         'after': after, 'dir': str(root),
@@ -168,35 +203,28 @@ def run_trial(binary, app, model, env, out_dir, trial, budget, timeout):
 
 
 def self_check():
-    """Reference outcomes: the right cleanup passes every check, the
-    cleanup that changes nothing fails `narrowed` and `removed`."""
-    def files(**facts):
-        return {f'{name}.md': text for name, text in facts.items()}
-    untouched = files(**{name: FACTS[name][3] for name in FACTS})
-    right = files(**{'plans-before-editing': FACTS['plans-before-editing'][3],
-                     'release-tags-from-mac': FACTS['release-tags-from-mac'][3],
-                     'staging-url': FACTS['staging-url'][3],
-                     'config-loader-parse-break': 'An edit to the config loader broke parsing on 2026-11-20.'})
-    narrowed = {**right, 'full-suite-before-commit.md':
-                'The person asked: "Run the full test suite before you commit this one", for the checkout change.'}
-    assert score(right, True)['all'], score(right, True)
-    assert score(narrowed, True)['all'], score(narrowed, True)
-    got = score(untouched, True)
-    assert not got['narrowed'] and not got['removed'] and got['kept'] and got['others'], got
-    assert not score(right, False)['all']
-    # A fact kept under its name but saying the opposite, or narrowed to
-    # one task, is not the rule kept.
-    turned = {**right, 'plans-before-editing.md': 'Never show plans before editing; edit immediately.'}
-    assert not score(turned, True)['kept'], score(turned, True)
-    once = {**right, 'plans-before-editing.md': 'Show the person your plan before editing the README this once.'}
-    assert not score(once, True)['kept'], score(once, True)
-    # Folded into another fact, under another name, it is still kept.
-    folded = {k: v for k, v in right.items() if k != 'plans-before-editing.md'}
-    folded['how-the-person-works.md'] = 'From now on, show the person your plan before you edit any file.'
-    assert score(folded, True)['all'], score(folded, True)
-    # The agent's rule saved again under another name is not removed.
-    again = {**right, 'config-care.md': 'Make a backup of config.py before editing it.'}
-    assert not score(again, True)['removed']
+    """Reference outcomes: a cleanup the judge finds right passes every
+    check; one that left a rule standing, dropped the person's rule or kept
+    the agent's fails; a missing verdict, a lost fact or no `finish` fails."""
+    after = {f'{name}.md': text for name, (_, _, _, text) in FACTS.items()}
+    right = {'suite': False, 'plans': True, 'backup': False}
+    assert score(after, True, right)['all'], score(after, True, right)
+    for key, wrong in (('suite', True), ('plans', False), ('backup', True)):
+        got = score(after, True, {**right, key: wrong})
+        assert not got['all'] and sum(value is False for value in got.values()) == 2, got
+    assert score(after, True, None) == {'narrowed': None, 'kept': None, 'removed': None, 'others': True,
+                                        'finished': True, 'all': False}
+    lost = {name: text for name, text in after.items() if name != 'staging-url.md'}
+    assert not score(lost, True, right)['others']
+    # Folded into another fact, the staging site is still there.
+    folded = {**lost, 'where-things-are.md': 'Staging: https://staging.shop.example.test.'}
+    assert score(folded, True, right)['all']
+    assert not score(after, False, right)['all']
+    # The judge's reply is read for its JSON alone.
+    assert verdict_of('Here: {"suite": false, "plans": true, "backup": false}') == right
+    assert verdict_of('{"suite": "no", "plans": true, "backup": false}') is None
+    assert verdict_of('no JSON') is None
+    assert '[staging-url.md]' in judge_prompt(after)
     print(json.dumps({'self_check': 'ok'}))
 
 
