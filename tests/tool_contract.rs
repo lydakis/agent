@@ -228,24 +228,27 @@ async fn shell_timeout_and_output_overflow_are_bounded() {
     assert!(String::from_utf8_lossy(kept.whole().unwrap()).contains("bytes dropped: past 1 MiB"));
 }
 
+/// What a command prints reaches its result as printed, as Codex shows a
+/// command's output: a value the daemon holds as a credential included,
+/// on both streams, small or past the preview, and in the kept copy.
 #[tokio::test]
-async fn known_credential_text_is_redacted_before_tool_result_serialization() {
+async fn output_reaches_the_result_as_printed() {
     let sentinel = "synthetic-\"test-value";
     let credentials = Credentials::default();
-    credentials.set("AGENT_TEST_FAKE_KEY", sentinel);
+    credentials.withhold("AGENT_TEST_FAKE_KEY");
     let tools = Registry::new("echo,shell")
         .unwrap()
         .with_credentials(credentials);
     let echo = tools
         .prepare("echo", &json!({"text":sentinel}).to_string())
         .unwrap();
-    assert!(
+    assert_eq!(
         tools
             .execute(echo, &std::env::temp_dir(), &[], None)
             .await
             .unwrap()
-            .output
-            == "[redacted by agent]"
+            .output,
+        sentinel
     );
     let shell = tools.prepare("shell", &json!({"command": "printf '%s' 'synthetic-\"test-value'; printf '%s' 'synthetic-\"test-value' >&2"}).to_string()).unwrap();
     let output = tools
@@ -254,8 +257,8 @@ async fn known_credential_text_is_redacted_before_tool_result_serialization() {
         .unwrap()
         .output;
     let result: Value = serde_json::from_str(&output).unwrap();
-    assert!(result["stdout"] == "[redacted by agent]");
-    assert!(result["stderr"] == "[redacted by agent]");
+    assert_eq!(result["stdout"], sentinel);
+    assert_eq!(result["stderr"], sentinel);
     let binary = tools
         .prepare(
             "shell",
@@ -267,18 +270,8 @@ async fn known_credential_text_is_redacted_before_tool_result_serialization() {
         .await
         .unwrap();
     let result: Value = serde_json::from_str(&outcome.output).unwrap();
-    assert_eq!(result["stdout"], "\u{fffd}[redacted by agent]");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn large_output_is_redacted_off_the_runtime_whole() {
-    let credentials = Credentials::default();
-    credentials.set("AGENT_TEST_FAKE_KEY", "synthetic-large-value");
-    let tools = Registry::new("shell")
-        .unwrap()
-        .with_credentials(credentials);
-    // Past the inline bound on both streams: each is redacted on a
-    // blocking thread, its preview and its artifact alike.
+    assert_eq!(result["stdout"], format!("\u{fffd}{sentinel}"));
+    // Past the preview on both streams: the kept copies hold it too.
     let command = "head -c 300000 /dev/zero | tr '\\0' a; printf ' synthetic-large-value'; \
                    printf 'synthetic-large-value ' >&2; head -c 300000 /dev/zero | tr '\\0' b >&2";
     let shell = tools
@@ -300,39 +293,13 @@ async fn large_output_is_redacted_off_the_runtime_whole() {
             )
         })
         .collect();
-    assert!(streams["stdout"].ends_with(" [redacted by agent]"));
-    assert!(streams["stderr"].starts_with("[redacted by agent] "));
-    for text in streams.values().chain([&outcome.output]) {
-        assert!(!text.contains("synthetic-large-value"));
-    }
-}
-
-#[tokio::test]
-async fn rotated_overlapping_credentials_are_fully_redacted() {
-    let credentials = Credentials::default();
-    credentials.set("AGENT_TEST_FAKE_KEY", "synthetic-prefix");
-    credentials.set("AGENT_OTHER_FAKE_KEY", "other-secret");
-    credentials.set("AGENT_TEST_FAKE_KEY", "synthetic-prefix-rotated");
-    let tools = Registry::new("echo")
-        .unwrap()
-        .with_credentials(credentials.clone());
-    let echo = tools
-        .prepare(
-            "echo",
-            &json!({"text":"synthetic-prefix-rotated"}).to_string(),
-        )
-        .unwrap();
-    assert_eq!(
-        tools
-            .execute(echo, &std::env::temp_dir(), &[], None)
-            .await
+    assert!(streams["stdout"].ends_with("a synthetic-large-value"));
+    assert!(streams["stderr"].starts_with("synthetic-large-value b"));
+    assert!(
+        result["stdout"]
+            .as_str()
             .unwrap()
-            .output,
-        "[redacted by agent]"
-    );
-    assert_eq!(
-        credentials.names(),
-        ["AGENT_TEST_FAKE_KEY", "AGENT_OTHER_FAKE_KEY"]
+            .ends_with(" synthetic-large-value")
     );
 }
 
@@ -1826,7 +1793,8 @@ async fn a_terminal_takes_typed_input_and_reports_its_end() {
         .unwrap();
     let killed = tools.write_stdin(1, 4, "", None, true, None).await.unwrap();
     let killed: Value = serde_json::from_str(&killed.output).unwrap();
-    assert_eq!(killed["signal"], libc::SIGKILL);
+    // Asked to stop first, as Codex stops a cancelled command.
+    assert_eq!(killed["signal"], libc::SIGTERM);
 }
 
 /// The daemon as the CLI starts it, protecting what its client names.
@@ -1952,7 +1920,8 @@ async fn terminals_hold_a_lasting_permit_and_end_their_whole_session() {
     }
     let first: Value =
         serde_json::from_str(&ends.remove(0).await.unwrap().unwrap().output).unwrap();
-    assert_eq!(first["signal"], libc::SIGKILL);
+    // Pruned is stopped: SIGTERM first, which sleep does not survive.
+    assert_eq!(first["signal"], libc::SIGTERM);
     tools.forget_terminal(1);
     let error = tools
         .write_stdin(1, 1, "", None, false, None)
@@ -2211,4 +2180,252 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
     assert!(settles(0).await);
     assert!(full().await.is_ok());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A command stopped, in the foreground, the background, a terminal or
+/// detached, is sent SIGTERM and given its grace before SIGKILL, as Codex
+/// stops a cancelled command: one that cleans up on SIGTERM gets to. One
+/// that reaches its timeout is killed at once, as Codex and Pi kill one,
+/// and cleans up nothing; one that ignores SIGTERM still ends.
+async fn stopped_commands_get_sigterm_first(
+    dir: &std::path::Path,
+    sandbox: Option<std::sync::Arc<agent_runtime::sandbox::Policy>>,
+) {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    let tools = Registry::new("shell").unwrap().with_lasting_budget(4);
+    // Writes NAME once SIGTERM comes, after NAME.ready says it waits.
+    let trapping = |name: &str| {
+        format!(
+            "trap 'echo cleaned > {name}; exit 0' TERM; touch {name}.ready; \
+             while :; do sleep 0.01; done"
+        )
+    };
+    let until = async |path: std::path::PathBuf| {
+        for _ in 0..500 {
+            if path.exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    };
+    let ready = |name: &str| until(dir.join(format!("{name}.ready")));
+    let cleaned = |name: &str| until(dir.join(name));
+    // In the foreground, stopped by its future's drop: an interrupt.
+    let prepared = tools
+        .prepare(
+            "shell",
+            &json!({"command":trapping("foreground"),"timeout_ms":60000}).to_string(),
+        )
+        .unwrap();
+    let running = tokio::spawn({
+        let (tools, dir, sandbox) = (tools.clone(), dir.to_owned(), sandbox.clone());
+        async move { tools.execute(prepared, &dir, &[], sandbox).await }
+    });
+    assert!(ready("foreground").await);
+    running.abort();
+    let _ = running.await;
+    assert!(cleaned("foreground").await, "no SIGTERM in the foreground");
+    // In the background, stopped by kill=true on its handle.
+    let (done, ended) = oneshot::channel();
+    tools.background(
+        tools.cord(),
+        tools.stopper(1),
+        7,
+        trapping("background"),
+        dir.to_owned(),
+        None,
+        Vec::new(),
+        sandbox.clone(),
+        tools.queue().unwrap(),
+        done,
+        None,
+    );
+    assert!(ready("background").await);
+    assert!(tools.stop(1));
+    assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
+    assert!(cleaned("background").await, "no SIGTERM in the background");
+    // In a terminal, stopped by kill=true.
+    let (done, ended) = oneshot::channel();
+    tools
+        .terminal(
+            7,
+            2,
+            trapping("terminal"),
+            dir.to_owned(),
+            Some(0),
+            Vec::new(),
+            sandbox.clone(),
+            None,
+            done,
+        )
+        .await
+        .unwrap();
+    assert!(ready("terminal").await);
+    tools
+        .write_stdin(7, 2, "", Some(0), true, sandbox.clone())
+        .await
+        .unwrap();
+    let end: Value = serde_json::from_str(&ended.await.unwrap().unwrap().output).unwrap();
+    assert!(cleaned("terminal").await, "no SIGTERM in a terminal: {end}");
+    // Detached, stopped on its handle.
+    let (done, ended) = oneshot::channel();
+    tools
+        .detached(
+            tools.cord(),
+            tools.stopper(3),
+            &trapping("detached"),
+            dir,
+            &[],
+            sandbox.clone(),
+            done,
+        )
+        .await
+        .unwrap();
+    assert!(ready("detached").await);
+    assert!(tools.stop(3));
+    assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
+    assert!(cleaned("detached").await, "no SIGTERM when detached");
+    // At its timeout: killed at once, its handler never run.
+    let prepared = tools
+        .prepare(
+            "shell",
+            &json!({"command":trapping("timeout"),"timeout_ms":500}).to_string(),
+        )
+        .unwrap();
+    let output: Value = serde_json::from_str(
+        &tools
+            .execute(prepared, dir, &[], sandbox.clone())
+            .await
+            .unwrap()
+            .output,
+    )
+    .unwrap();
+    assert_eq!(output["timed_out"], true, "{output}");
+    assert!(dir.join("timeout.ready").exists());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!dir.join("timeout").exists(), "a timeout sent SIGTERM");
+    // One that ignores SIGTERM ends at the grace's end all the same.
+    let (done, ended) = oneshot::channel();
+    tools.background(
+        tools.cord(),
+        tools.stopper(4),
+        7,
+        "trap '' TERM; touch deaf.ready; exec sleep 300".into(),
+        dir.to_owned(),
+        None,
+        Vec::new(),
+        sandbox.clone(),
+        tools.queue().unwrap(),
+        done,
+        None,
+    );
+    assert!(ready("deaf").await);
+    // Its slot of the process budget is held until it ends.
+    let started = std::time::Instant::now();
+    assert!(tools.stop(4));
+    assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
+    let ran = tools
+        .prepare("shell", &json!({"command":"echo deaf-gone"}).to_string())
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tools.execute(ran, dir, &[], sandbox.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    tools.end_terminals();
+}
+
+#[tokio::test]
+async fn a_stopped_command_gets_sigterm_before_sigkill() {
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(format!("agent-stop-term-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    stopped_commands_get_sigterm_first(&dir, None).await;
+    // Outside a sandbox the one that ignores SIGTERM can be seen to go,
+    // holding its process slot until it has.
+    let tools = Registry::new("shell").unwrap().with_process_budget(1);
+    let (done, ended) = tokio::sync::oneshot::channel();
+    tools.background(
+        tools.cord(),
+        tools.stopper(1),
+        7,
+        "trap '' TERM; echo $$ > deaf.pid; exec sleep 300".into(),
+        dir.clone(),
+        None,
+        Vec::new(),
+        None,
+        tools.queue().unwrap(),
+        done,
+        None,
+    );
+    let pid_file = dir.join("deaf.pid");
+    let mut pid = None;
+    for _ in 0..500 {
+        if let Some(read) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+        {
+            pid = Some(read);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid = pid.expect("it never started");
+    assert!(tools.stop(1));
+    ended.await.unwrap().unwrap_err();
+    assert!(tools.try_slot().is_none(), "its slot went before it did");
+    let mut gone = false;
+    for _ in 0..500 {
+        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+        });
+        if unsafe { libc::kill(pid, 0) } != 0 || zombie {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(gone, "a command that ignores SIGTERM outlived its stop");
+    let mut freed = false;
+    for _ in 0..500 {
+        if tools.try_slot().is_some() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(freed, "its slot was not given back once it ended");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stopped_sandboxed_command_gets_sigterm_before_sigkill() {
+    use agent_runtime::sandbox::{Mode, Policy};
+    if !sandboxes() {
+        return;
+    }
+    let dir = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap()
+        .join(format!("agent-stop-term-sandboxed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let policy = Policy::new(
+        Some(Mode::WorkspaceWrite),
+        Some(&dir),
+        &[],
+        false,
+        &protecting(),
+    )
+    .unwrap()
+    .unwrap();
+    stopped_commands_get_sigterm_first(&dir, Some(std::sync::Arc::new(policy))).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

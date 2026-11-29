@@ -826,7 +826,8 @@ enum Command {
     /// Run one step of a declared call this client answers with the bot's
     /// own tool: a script's call of `shell`, say. The daemon decides it as
     /// the same call from the model, runs it in the bot's sandbox and
-    /// folder, records it, and answers with what the model would have read.
+    /// folder, records it, and answers with what the model would have read,
+    /// a foreground command's streams whole (`steps::scripted`).
     /// `step` is the client's id for it within the call.
     RunStep {
         bot: String,
@@ -988,8 +989,8 @@ enum Command {
     },
     /// The last lines `bot`'s command `handle` (`proc:N`) wrote, while it
     /// runs: a background command's or a terminal's newest output, kept
-    /// beside what its result keeps, redacted, taking nothing from what
-    /// its agent reads.
+    /// beside what its result keeps, taking nothing from what its agent
+    /// reads.
     ProcessOutput {
         bot: String,
         handle: String,
@@ -2589,14 +2590,10 @@ impl Binder {
     ) -> Result<(Provider, Value)> {
         let (transport, credentials) = (&self.transport, &self.credentials);
         let (key, login) = if spec.chatgpt_login {
-            // No variable carries the tokens; the shared set redacts them,
-            // and every pair a refresh brings later.
             // Read off the run loop: a reload binds while bots run.
-            let redaction = credentials.clone();
             let login = tokio::task::spawn_blocking(move || {
                 agent_runtime::provider::login::Login::open(
                     &agent_runtime::provider::login::default_path()?,
-                    Some(redaction),
                 )
             })
             .await
@@ -2607,8 +2604,8 @@ impl Binder {
             let key = (spec.key_env.as_ref())
                 .and_then(|env| std::env::var(env).ok())
                 .filter(|value| !value.trim().is_empty());
-            if let (Some(env), Some(value)) = (&spec.key_env, &key) {
-                credentials.set(env, value);
+            if let (Some(env), Some(_)) = (&spec.key_env, &key) {
+                credentials.withhold(env);
             }
             (key, None)
         };
@@ -4993,14 +4990,11 @@ impl Service {
     /// Check the calls a message lifted, by their commands: see
     /// [`turn::Lifts::check`].
     /// A client's output for a call it answers, as the model reads it:
-    /// its pictures checked, its words redacted and, past the preview, cut
-    /// to a head and tail.
+    /// its pictures checked, its words as the client sent them.
     async fn answer_output(&self, output: ToolOutput) -> Result<Outcome> {
         use agent_runtime::codec::Part;
         Ok(match output {
-            ToolOutput::Text(output) => {
-                Outcome::text(self.registry.answered(vec![output]).await?.remove(0))
-            }
+            ToolOutput::Text(output) => Outcome::text(output),
             ToolOutput::Parts(parts) => {
                 let mut parts = images_checked(
                     parts,
@@ -5018,19 +5012,6 @@ impl Service {
                     }
                     _ => String::new(),
                 };
-                let texts = std::iter::once(output)
-                    .chain(parts.iter_mut().filter_map(|part| match part {
-                        Part::Text { text } => Some(std::mem::take(text)),
-                        Part::Image(_) => None,
-                    }))
-                    .collect();
-                let mut shown = self.registry.answered(texts).await?.into_iter();
-                let output = shown.next().unwrap_or_default();
-                for part in &mut parts {
-                    if let Part::Text { text } = part {
-                        *text = shown.next().unwrap_or_default();
-                    }
-                }
                 Outcome {
                     parts,
                     ..Outcome::text(output)
@@ -7437,18 +7418,13 @@ impl Service {
                                 "an error's code is 1 to 64 lowercase letters, digits or _",
                             );
                         }
-                        let detail = match detail {
-                            Some(detail) => {
-                                Some(self.registry.answered(vec![detail]).await?.remove(0))
-                            }
-                            None => None,
-                        };
                         Outcome {
                             output: json!({"error":code,"detail":detail}).to_string(),
                             artifacts: Vec::new(),
                             files: Default::default(),
                             parts: Vec::new(),
                             failed: true,
+                            dropped: Vec::new(),
                         }
                     }
                     _ => {
@@ -11007,6 +10983,7 @@ mod tests {
                     None,
                     None,
                     (false, None),
+                    false,
                 )
                 .map(|_| ())
             })
@@ -11086,6 +11063,7 @@ mod tests {
                     None,
                     None,
                     (false, None),
+                    false,
                 )
                 .map(|_| ())
             })
@@ -11141,6 +11119,7 @@ mod tests {
                     None,
                     None,
                     (false, None),
+                    false,
                 )
                 .map(|_| ())
             })

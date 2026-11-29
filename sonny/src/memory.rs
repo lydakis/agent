@@ -11,6 +11,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crate::reading::{self, Before};
 
 use agent_client::memory::{Listed, Peeked};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -156,6 +159,8 @@ struct Page {
     name: String,
     /// The fact as read, or why it could not be; nothing while it is read.
     read: Option<Result<Peeked, String>>,
+    /// When it was opened, which its sign counts from.
+    asked: Instant,
     /// The link picked, by its place among those drawn.
     pick: Option<usize>,
     /// Where each link was last drawn: its row, its columns on that row,
@@ -199,6 +204,8 @@ pub struct View {
     listing: Option<Listing>,
     /// A read under way, which lists nothing new until it is done.
     reading: bool,
+    /// When the last read was asked for: the sign's clock counts from it.
+    asked: Instant,
     done: Arc<Mutex<Vec<Done>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     /// Sections opened or folded by hand, by key; the rest as they start.
@@ -211,8 +218,9 @@ pub struct View {
     /// Bumped on every change, so a frame that changes nothing draws
     /// nothing anew.
     changed: u64,
-    /// The width, change and minute last drawn at.
-    drawn: Option<(usize, u64, u64)>,
+    /// The width, change and minute last drawn at; the second, while a
+    /// read the sign counts is out.
+    drawn: Option<(usize, u64, u64, bool)>,
     /// `ctrl+f`: what is typed narrows the facts to those whose name or
     /// description says it, and the pick and the folds as they were when
     /// the find began, which `esc` puts back.
@@ -244,6 +252,7 @@ impl View {
             every: false,
             listing: None,
             reading: false,
+            asked: Instant::now(),
             done: Arc::new(Mutex::new(Vec::new())),
             wake,
             folds: HashMap::new(),
@@ -258,9 +267,15 @@ impl View {
     }
 
     /// Whether the card at `width` differs from the one last drawn: on a
-    /// change, a new width, or a new minute for the work rows' ages.
+    /// change, a new width, or a new minute for the work rows' ages; a
+    /// new second while the sign counts a read.
     pub fn fresh(&mut self, width: usize) -> bool {
-        let now = (width, self.changed, now_ms() / 60_000);
+        let waiting = self.reading || self.pages.last().is_some_and(|page| page.read.is_none());
+        let tick = match waiting {
+            true => now_ms() / 1_000,
+            false => now_ms() / 60_000,
+        };
+        let now = (width, self.changed, tick, waiting);
         let fresh = self.drawn != Some(now);
         self.drawn = Some(now);
         fresh
@@ -270,6 +285,7 @@ impl View {
     /// `remove` when asked.
     fn read(&mut self, remove: Option<(Option<String>, String)>) {
         self.reading = true;
+        self.asked = Instant::now();
         let (places, every) = (self.places.clone(), self.every);
         let (done, wake) = (self.done.clone(), self.wake.clone());
         std::thread::spawn(move || {
@@ -293,6 +309,7 @@ impl View {
             scope: scope.clone(),
             name: name.clone(),
             read: None,
+            asked: Instant::now(),
             pick: None,
             links: Vec::new(),
         });
@@ -791,6 +808,11 @@ impl View {
             }
             spans.push(Span::raw(facts).dim());
         }
+        // `a` changed what it lists: the listing read before stays, and
+        // the head says it reads.
+        if self.reading && self.listing.is_some() {
+            spans.push(reading::head(self.asked));
+        }
         Line::from(spans)
     }
 
@@ -802,7 +824,7 @@ impl View {
         let mut marks = Vec::new();
         let Some(listing) = self.listing.clone() else {
             out.push(Line::default());
-            out.push(Line::from("reading…").dim());
+            out.extend(reading::lines(Before::Reading(self.asked)));
             return (out, 0, marks);
         };
         let sections = self.sections();
@@ -813,11 +835,10 @@ impl View {
         }
         if sections.is_empty() {
             out.push(Line::default());
-            out.push(Line::from("No facts saved yet."));
-            out.push(
-                Line::from("Agents save what a later agent would otherwise have to ask you again.")
-                    .dim(),
-            );
+            out.extend(reading::lines(Before::Empty(
+                "No facts saved yet.",
+                &["Agents save what a later agent would otherwise have to ask you again."],
+            )));
             return (out, 0, marks);
         }
         let now = now_ms();
@@ -844,11 +865,9 @@ impl View {
             // A folder that could not be read says so in its place.
             let scope = (listing.scopes.iter()).find(|s| key == scope_key(s.project.as_deref()));
             if let Some(error) = scope.and_then(|s| s.error.as_ref()) {
-                out.push(Line::from(vec![
-                    Span::raw(" "),
-                    Span::raw("✗ ").fg(Color::Red),
-                    Span::raw(format!("could not read memory: {error}")),
-                ]));
+                let mut failed = reading::failed("memory", error);
+                failed.spans.insert(0, Span::raw(" "));
+                out.push(failed);
             }
             if !open {
                 continue;
@@ -922,15 +941,12 @@ impl View {
         let peeked = match &page.read {
             None => {
                 out.push(Line::default());
-                out.push(Line::from("reading…").dim());
+                out.extend(reading::lines(Before::Reading(page.asked)));
                 return (out, 0, marks);
             }
             Some(Err(error)) => {
                 out.push(Line::default());
-                out.push(Line::from(vec![
-                    Span::raw("✗ ").fg(Color::Red),
-                    Span::raw(format!("could not read {name}: {error}")),
-                ]));
+                out.extend(reading::lines(Before::Failed(&name, error)));
                 return (out, 0, marks);
             }
             Some(Ok(peeked)) => peeked.clone(),
@@ -1545,6 +1561,9 @@ pub(crate) mod tests {
     fn empty_and_unreadable_memory_say_so() {
         let places = places("empty");
         let mut view = View::empty(places.clone(), Arc::new(|| {}));
+        // Its place empty for half a second, then the sign.
+        assert_eq!(text(&view.card(80).0)[2], "");
+        view.asked -= crate::reading::SHOW_AFTER;
         assert_eq!(text(&view.card(80).0)[2], "reading…");
         // ← with nothing listed yet, or nothing at all, does nothing.
         assert!(matches!(view.key(key(KeyCode::Left), 0..0), Key::Stay));

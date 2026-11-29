@@ -5,10 +5,6 @@
 //! or the failure. Every view draws these three through here, and none
 //! writes the word itself.
 
-// The views' empty sentences and failures come here with the views' own
-// change; the window's signs use only the word so far.
-#![allow(dead_code)]
-
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -41,8 +37,8 @@ pub enum Before<'a> {
     /// Still out, asked at that instant.
     Reading(Instant),
     /// Read, and nothing in it: the sentence that says so, and the muted
-    /// line that says how the place fills, if any.
-    Empty(&'a str, Option<&'a str>),
+    /// lines that say how the place fills.
+    Empty(&'a str, &'a [&'a str]),
     /// It failed: what was read (`usage`), and why.
     Failed(&'a str, &'a str),
 }
@@ -114,13 +110,17 @@ pub fn failed(what: &str, why: &str) -> Line<'static> {
     ])
 }
 
-/// A read that found nothing: one plain sentence, then one muted line
-/// that says how the place fills.
-pub fn empty(said: &str, fills: Option<&str>) -> Vec<Line<'static>> {
+/// A read that found nothing: one plain sentence, then the muted lines
+/// that say how the place fills.
+pub fn empty(said: &str, fills: &[&str]) -> Vec<Line<'static>> {
     #[cfg(test)]
     EMPTIES.with(|drawn| drawn.set(drawn.get() + 1));
     let mut out = vec![Line::from(said.to_owned())];
-    out.extend(fills.map(|fills| Line::from(fills.to_owned()).dim()));
+    out.extend(
+        fills
+            .iter()
+            .map(|fills| Line::from((*fills).to_owned()).dim()),
+    );
     out
 }
 
@@ -180,7 +180,7 @@ mod tests {
         assert_eq!(reading.iter().map(text).collect::<Vec<_>>(), ["reading…"]);
         let empty = lines(Before::Empty(
             "No tool calls yet.",
-            Some("Each tool call shows here as it ends."),
+            &["Each tool call shows here as it ends."],
         ));
         assert_eq!(
             empty.iter().map(text).collect::<Vec<_>>(),

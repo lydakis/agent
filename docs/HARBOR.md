@@ -286,9 +286,8 @@ user, points `AGENT_CHATGPT_LOGIN` at it, and adds `--provider chatgpt`. The
 refresh and ID tokens stay on the host: a container's refresh would spend the
 host's single-use refresh token. Nothing is uploaded when a `provider` spec
 points `chatgpt` at another endpoint, since the daemon then never reads the
-login. The model's tools can still read the access token file; the daemon
-redacts the token from tool output, but a task that reads the file holds a
-login to the plan, so run only tasks you trust on your own account. The token
+login. The model's tools can still read the access token file, and a task
+that reads it holds a login to the plan, so run only tasks you trust on your own account. The token
 is not refreshed during a run, so the adapter refuses one that expires within
 45 minutes, enough for the 2,400-second agent timeout above. An access token
 lasts an hour, so sign in with `agent login chatgpt` just before a run; a

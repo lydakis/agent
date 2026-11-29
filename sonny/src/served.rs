@@ -211,6 +211,9 @@ fn start() -> Value {
                         without one, its profile's model, else the project's task_model, else yours.{}", noted_models())},
                 "effort": {"type": "string", "minLength": 1,
                     "description": "The task's effort level, when the work calls for one."},
+                "speed": {"type": "string", "enum": agent_client::config::SPEEDS,
+                    "description": "The task's speed where its model serves it, when the work calls for one; \
+                        without one, the project's task_speed, else yours on your model."},
                 "reason": {"type": "string", "minLength": 1,
                     "description": "Why none of your tasks still there should take this work, since a task \
                         given more keeps what it learned; without it, a start while you have tasks is refused, listing them."}
@@ -229,10 +232,11 @@ fn start() -> Value {
                 "model": {"type": "string", "minLength": 1},
                 "profile": {"type": "string", "minLength": 1},
                 "effort": {"type": "string", "minLength": 1},
+                "speed": {"type": "string", "enum": agent_client::config::SPEEDS},
                 "count": {"type": "integer", "minimum": 1}},
                 "additionalProperties": false},
             "description": "Several agents, a mix: each entry count agents (default 1) with its own \
-                model, profile and effort, else the call's; a profile's model applies when none is named. \
+                model, profile, effort and speed, else the call's; a profile's model applies when none is named. \
                 They are NAME.1 on. With the name of a task on a board, they join it as its next numbers."});
         start["parameters"]["properties"]["board"] = json!({"type": "string", "minLength": 1,
             "description": "A board of this project whose work its agents take."});
@@ -240,13 +244,14 @@ fn start() -> Value {
     start
 }
 
-/// One agent a start makes: the profile it is made as, and the model
-/// and effort it runs with, each none for the start's default.
+/// One agent a start makes: the profile it is made as, and the model,
+/// effort and speed it runs with, each none for the start's default.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Made {
     profile: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    speed: Option<String>,
 }
 
 /// The agents a start makes, one entry an agent: one as the call names
@@ -254,7 +259,7 @@ struct Made {
 /// out the call's own `call` gives.
 fn agents_of(agents: &Value, call: Made) -> Result<Vec<Made>, String> {
     let refused = || {
-        "agents is a list of {model, profile, effort, count}, count 1 or more, each value a \
+        "agents is a list of {model, profile, effort, speed, count}, count 1 or more, each value a \
          non-empty string"
             .to_owned()
     };
@@ -268,10 +273,12 @@ fn agents_of(agents: &Value, call: Made) -> Result<Vec<Made>, String> {
         let Some(entry) = entry.as_object() else {
             return Err(refused());
         };
-        if entry
-            .keys()
-            .any(|key| !matches!(key.as_str(), "model" | "profile" | "effort" | "count"))
-        {
+        if entry.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "model" | "profile" | "effort" | "speed" | "count"
+            )
+        }) {
             return Err(refused());
         }
         let field = |key: &str, own: &Option<String>| match entry.get(key) {
@@ -290,6 +297,7 @@ fn agents_of(agents: &Value, call: Made) -> Result<Vec<Made>, String> {
                 _ => field("model", &call.model)?,
             },
             effort: field("effort", &call.effort)?,
+            speed: field("speed", &call.speed)?,
         };
         let count = match entry.get("count") {
             None => 1,
@@ -371,10 +379,14 @@ fn project() -> Value {
                 "model": {"type": "string", "minLength": 1,
                     "description": "The lead's PROVIDER/MODEL, as the person picked; else yours."},
                 "effort": {"type": "string", "minLength": 1, "description": "The lead's effort level."},
+                "speed": {"type": "string", "enum": agent_client::config::SPEEDS,
+                    "description": "The lead's speed, where its model serves it."},
                 "task_model": {"type": "string", "minLength": 1,
                     "description": "PROVIDER/MODEL for the project's tasks, when the person picked one."},
                 "task_effort": {"type": "string", "minLength": 1,
                     "description": "The tasks' effort level."},
+                "task_speed": {"type": "string", "enum": agent_client::config::SPEEDS,
+                    "description": "The tasks' speed, where their model serves it."},
                 "task_in": {"type": "string", "enum": ["worktree", "project"],
                     "description": "project when the person wants every task to work in the project's \
                         folder itself."}
@@ -495,7 +507,8 @@ fn automations() -> Value {
                             "properties": {
                                 "name": {"type": "string", "minLength": 1},
                                 "model": {"type": "string", "minLength": 1, "description": "PROVIDER/MODEL."},
-                                "effort": {"type": "string", "minLength": 1}
+                                "effort": {"type": "string", "minLength": 1},
+                                "speed": {"type": "string", "enum": agent_client::config::SPEEDS}
                             },
                             "required": ["name", "model"],
                             "additionalProperties": false,
@@ -744,9 +757,11 @@ pub struct Invocation {
     pub pwd: PathBuf,
     /// That folder, as it is.
     pub folder: PathBuf,
-    /// The model and effort the calling turn runs.
+    /// The model, effort and speed the calling turn runs; no speed is
+    /// standard.
     pub model: String,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     /// The automation a memory call works for, when a run of one made it.
     pub automation: Option<String>,
     /// The commons threads a task's brief shares words with, as the host
@@ -777,6 +792,7 @@ impl Invocation {
             ("AGENT_SOCKET", path(&self.socket)),
             ("AGENT_MODEL", given(&self.model)),
             ("AGENT_EFFORT", self.effort.clone()),
+            ("AGENT_SPEED", self.speed.clone()),
             ("AGENT_AUTOMATION", self.automation.clone()),
             (crate::commons::POINTER_ENV, self.pointer.clone()),
             ("PWD", given(&pwd)),
@@ -788,7 +804,7 @@ impl Invocation {
 
     /// Every variable [`Invocation::env`] may set: one it leaves out is not
     /// inherited from the host's.
-    const ALL: [&str; 13] = [
+    const ALL: [&str; 14] = [
         "AGENT_BOT",
         "AGENT_BOT_ID",
         "AGENT_TURN",
@@ -799,6 +815,7 @@ impl Invocation {
         "AGENT_SOCKET",
         "AGENT_MODEL",
         "AGENT_EFFORT",
+        "AGENT_SPEED",
         "AGENT_AUTOMATION",
         crate::commons::POINTER_ENV,
         "PWD",
@@ -998,6 +1015,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 profile: text("profile"),
                 model: text("model"),
                 effort: text("effort"),
+                speed: text("speed"),
             };
             let made =
                 agents_of(&arguments["agents"], call).map_err(|e| ("invalid_arguments", e))?;
@@ -1052,6 +1070,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                     setup: arguments["setup"] == true,
                     model: made.model,
                     effort: made.effort,
+                    speed: made.speed,
                     own_folder: arguments["own_folder"] == true,
                     here: false,
                     folder: text("folder"),
@@ -2863,10 +2882,14 @@ pub async fn running_turn(client: &Client, bot: &str, turn: i64) -> Result<Value
         .unwrap_or(Value::Null))
 }
 
-/// The folder, model and effort the turn `running` runs with: as it
-/// started, which a bot's own change for a later turn, or the turn's own
-/// choice, makes other than `record`'s. Without the turn, `record`'s.
-pub fn as_running(running: &Value, record: &Value) -> (String, String, Option<String>) {
+/// The folder, model, effort and speed the turn `running` runs with: as
+/// it started, which a bot's own change for a later turn, or the turn's
+/// own choice, makes other than `record`'s. Without the turn, `record`'s.
+/// No speed is standard, as the turn's shell has no AGENT_SPEED then.
+pub fn as_running(
+    running: &Value,
+    record: &Value,
+) -> (String, String, Option<String>, Option<String>) {
     let workspace = (running["workspace"].as_str())
         .or(record["workspace"].as_str())
         .unwrap_or("/");
@@ -2882,7 +2905,16 @@ pub fn as_running(running: &Value, record: &Value) -> (String, String, Option<St
         false => running["effort"].as_str(),
         true => record["effort"].as_str(),
     };
-    (workspace.to_owned(), model, effort.map(str::to_owned))
+    // A turn's own speed, else the bot's own.
+    let speed = (running["speed"].as_str())
+        .or(record["settings"]["speed"].as_str())
+        .filter(|speed| *speed != "standard");
+    (
+        workspace.to_owned(),
+        model,
+        effort.map(str::to_owned),
+        speed.map(str::to_owned),
+    )
 }
 
 /// In `place`, a process's taken before the call was, or one waited for
@@ -2937,7 +2969,7 @@ async fn answer(
     let running = running_turn(client, bot, turn)
         .await
         .map_err(|e| ("caller_unknown", e))?;
-    let (workspace, model, effort) = as_running(&running, record);
+    let (workspace, model, effort, speed) = as_running(&running, record);
     // Its folder, made again when it is a task's worktree removed with its
     // branch kept; gone, the call runs in the agent's state folder, and
     // its answer says so.
@@ -3015,6 +3047,7 @@ async fn answer(
         pwd: ran_in.clone(),
         model,
         effort,
+        speed,
         automation,
         pointer,
         store: Some(store.to_owned()),
@@ -4453,6 +4486,7 @@ mod tests {
             name: "check".into(),
             model: "openai/gpt".into(),
             effort: None,
+            speed: None,
             by: Some(("watch".into(), 7)),
             fresh: false,
         };
@@ -4643,6 +4677,7 @@ mod tests {
             profile: profile.map(str::to_owned),
             model: model.map(str::to_owned),
             effort: effort.map(str::to_owned),
+            speed: None,
         };
         let call = made(Some("worker"), Some("a/one"), Some("high"));
         let one = agents_of(&Value::Null, call.clone()).unwrap();
@@ -4662,6 +4697,25 @@ mod tests {
                 // Its own profile, with that profile's model.
                 made(Some("reviewer"), None, Some("high")),
                 made(Some("reviewer"), Some("c/sol"), Some("low")),
+            ]
+        );
+        // A speed, as an effort: the entry's own, else the call's.
+        let fast = Made {
+            speed: Some("fast".to_owned()),
+            ..call.clone()
+        };
+        let mix = json!([{"speed": "ultrafast"}, {"model": "b/astra"}]);
+        assert_eq!(
+            agents_of(&mix, fast.clone()).unwrap(),
+            [
+                Made {
+                    speed: Some("ultrafast".to_owned()),
+                    ..call.clone()
+                },
+                Made {
+                    model: Some("b/astra".to_owned()),
+                    ..fast
+                },
             ]
         );
         for bad in [

@@ -806,6 +806,27 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 self.wfile.flush()
                 return
+            if request.get('speed') == 'fast' and getattr(self.server, 'fast_limits', 0):
+                # Fast mode's own rate limit, with the wait it names.
+                self.server.fast_limits -= 1
+                body = b'{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}'
+                self.send_response(429)
+                self.send_header('Retry-After', self.server.fast_retry_after)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
+            if request.get('speed') == 'fast' and getattr(self.server, 'fast_refused', False):
+                # The tier itself refused: the person's to change.
+                body = (b'{"type":"error","error":{"type":"invalid_request_error",'
+                        b'"message":"speed: fast mode is not available for this model"}}')
+                self.send_response(400)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
             if getattr(self.server, 'rate_limits', 0):
                 self.server.rate_limits -= 1
                 body = b'{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}'
@@ -1207,6 +1228,71 @@ class AnthropicRuntimeTests(unittest.TestCase):
         spent = client.request('usage', since_ms=0)['result']['models']
         self.assertEqual(sorted((m['model'], m['speed'], m['turns']) for m in spent),
                          [('anthropic/synthetic-claude', 'fast', 1), ('anthropic/synthetic-claude', 'standard', 2)])
+
+    def test_a_fast_call_capacity_refuses_goes_again_at_standard(self):
+        # As Claude Code's fast mode: the call goes again at standard at
+        # once, the tier cools down for the wait the provider names, and
+        # then calls go back to it. The bot's speed is kept.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       settings={'speeds': {'anthropic/synthetic-claude': ['fast']}, 'speed': 'fast'})
+        model.fast_limits, model.fast_retry_after = 1, '1.5'
+        def served(request_id):
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            sent = []
+            while not model.requests.empty():
+                sent.append(model.requests.get().get('speed'))
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            retried = [m['data'] for m in client.saved if m.get('event') == 'retry' and m.get('turn') == turn]
+            return sent, [u['speed'] for u in usage], retried
+        started = time.monotonic()
+        sent, speeds, retried = served('f1')
+        self.assertEqual(sent, ['fast', None])
+        self.assertEqual(speeds, ['standard'])
+        self.assertEqual(len(retried), 1, retried)
+        self.assertEqual({k: retried[0][k] for k in ('error', 'delay_ms', 'parked', 'speed', 'cooled')},
+                         {'error': 'provider_http_429', 'delay_ms': 0, 'parked': False,
+                          'speed': 'standard', 'cooled': 'fast'})
+        self.assertTrue(1000 <= retried[0]['cooldown_ms'] <= 1500, retried[0])
+        # While it cools, the bot's calls go at standard with no refusal.
+        self.assertEqual(served('f2'), ([None], ['standard'], []))
+        self.assertEqual(client.request('inspect', bot='Bob')['result']['settings']['speed'], 'fast')
+        # Then back to fast on their own.
+        time.sleep(max(0, 1.6 - (time.monotonic() - started)))
+        self.assertEqual(served('f3'), (['fast'], ['fast'], []))
+        # The fallback bills at standard, the rest at fast.
+        spent = client.request('usage', since_ms=0)['result']['models']
+        self.assertEqual(sorted((m['speed'], m['turns']) for m in spent), [('fast', 1), ('standard', 2)])
+
+    def test_an_overload_at_fast_falls_back_and_the_ladder_cools_it(self):
+        # An overload names no wait: the tier cools for the retry ladder's.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       settings={'speeds': {'anthropic/synthetic-claude': ['fast']}, 'speed': 'fast'})
+        model.overloads = 1
+        turn = client.request('submit', bot='Bob', request_id='o1', prompt='hello')['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        self.assertEqual([model.requests.get(timeout=1).get('speed') for _ in range(2)], ['fast', None])
+        retried = [m['data'] for m in client.saved if m.get('event') == 'retry']
+        self.assertEqual([(r['error'], r['delay_ms'], r['speed']) for r in retried],
+                         [('provider_http_529', 0, 'standard')])
+        self.assertTrue(200 <= retried[0]['cooldown_ms'] <= 300, retried[0])
+        # What the refused attempt billed is fast's; the answer standard's.
+        usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+        self.assertEqual([u['speed'] for u in usage], ['fast', 'standard'])
+
+    def test_a_refused_tier_still_fails_and_never_runs_at_standard(self):
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       settings={'speeds': {'anthropic/synthetic-claude': ['fast']}, 'speed': 'fast'})
+        model.fast_refused = True
+        turn = client.request('submit', bot='Bob', request_id='r1', prompt='hello')['result']['message']
+        end = client.finished(turn)['data']
+        self.assertEqual((end['status'], end['error']), ('failed', 'provider_speed_refused'), end)
+        self.assertEqual(model.requests.get(timeout=1).get('speed'), 'fast')
+        self.assertTrue(model.requests.empty())
+        self.assertFalse([m for m in client.saved if m.get('event') == 'retry'])
 
     def test_a_turn_runs_at_the_speed_its_message_names(self):
         # As at the effort it names: that turn alone, the bot's own kept.
@@ -3529,6 +3615,32 @@ class RuntimeTests(ModelFixture):
         outputs = {i['call_id']: i['output'] for i in history if i.get('type') == 'function_call_output'}
         self.assertIn('process_interrupted', outputs['script-0'])
         self.assertIn('after the crash', outputs['script-0.1'])
+        # The trail says the cut-off call was interrupted, the next one ran.
+        rows = client.request('audit', bot='Bob')['result']['rows']
+        ends = {r['call_id']: r['outcome'] for r in rows if r['turn'] == turn}
+        self.assertEqual(ends, {'script-0': 'interrupted', 'script-0.1': 'completed'})
+        [cut] = [r for r in rows if r['call_id'] == 'script-0']
+        self.assertGreaterEqual(cut['ms'], 0)
+
+    def test_an_interrupted_shell_call_is_interrupted_in_the_trail_with_the_time_it_ran(self):
+        self.model.call_script = [('shell', {'command': 'echo started > marker; sleep 30'})]
+        client = self.client('echo,shell')
+        client.request('create', bot='Bob', workspace=str(self.path))
+        turn = client.request('submit', bot='Bob', request_id='cut', prompt='script')['result']['message']
+        deadline = time.monotonic() + 3
+        while not (self.path / 'marker').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue((self.path / 'marker').exists())
+        # Running, its row is the only one still unknown.
+        running = client.request('audit', bot='Bob', outcome='unknown')['result']['rows']
+        self.assertEqual([r['call_id'] for r in running], ['script-0'])
+        time.sleep(.05)
+        client.request('interrupt', bot='Bob', turn=turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'interrupted')
+        [row] = client.request('audit', bot='Bob', outcome='interrupted')['result']['rows']
+        self.assertEqual((row['call_id'], row['tool']), ('script-0', 'shell'))
+        self.assertGreaterEqual(row['ms'], 50)
+        self.assertEqual(client.request('audit', bot='Bob', outcome='unknown')['result']['rows'], [])
 
     def test_each_call_takes_effect_once_whichever_side_of_it_the_daemon_dies(self):
         # Two kills in one turn, each call appending its receipt: one while
@@ -3751,17 +3863,17 @@ class RuntimeTests(ModelFixture):
         # Assert booleans so even a failed test never prints the credential value.
         self.assertTrue(json.loads(output)['stdout'] == 'unset:preserved')
         self.assertFalse(sentinel in output)
-        # A synthetic fixture also exercises exact-value redaction independently
-        # of environment filtering. No actual provider secret is used.
+        # What a command prints of it reaches the result as printed, as in
+        # Codex: the environment keeps it out, not a mask on the output. A
+        # synthetic fixture; no actual provider secret is used.
         (self.path / 'synthetic-value.txt').write_text(sentinel)
-        turn = client.request('submit', bot='Bob', request_id='redaction',
+        turn = client.request('submit', bot='Bob', request_id='printed',
             prompt='shell:cat synthetic-value.txt')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        for event in events:
-            if 'node' in event['data']:
-                item = node_item(client, 'Bob', event['data']['node'])['result']
-                self.assertFalse(sentinel in json.dumps(item))
+        node = [e['data']['node'] for e in events if e['event'] == 'tool_completed'][-1]
+        output = node_item(client, 'Bob', node)['result']['output']
+        self.assertTrue(json.loads(output)['stdout'] == sentinel)
         self.assertEqual(len(self.model.auth_checks), 4)
         self.assertTrue(all(self.model.auth_checks))
 
@@ -4189,6 +4301,41 @@ class RuntimeTests(ModelFixture):
         retried = [m['data'] for m in client.saved if m.get('event') == 'retry']
         # Its Retry-After, not the 250 ms backoff, as the providers' SDKs take it.
         self.assertEqual([(r['error'], r['delay_ms']) for r in retried], [('provider_http_503', 700)])
+
+    def test_an_ultrafast_response_the_provider_fails_goes_again_at_standard(self):
+        # A response failed for a cause of the provider's own is capacity:
+        # the call goes again at standard at once, the tier cooling down.
+        client = self.client()
+        client.request('create', bot='Bob', workspace=str(self.path),
+                       settings={'speeds': {'openai/synthetic-model': ['ultrafast']}, 'speed': 'ultrafast'})
+        turn = client.request('submit', bot='Bob', request_id='u1', prompt='streamfailed:1')['result']['turn']
+        finished = client.receive(lambda m: m.get('event') == 'turn_finished' and m.get('turn') == turn)
+        self.assertEqual(finished['data']['status'], 'completed', finished)
+        tiers = [self.model.requests.get(timeout=1).get('service_tier') for _ in range(2)]
+        self.assertEqual(tiers, ['ultrafast', None])
+        retried = [m['data'] for m in client.saved if m.get('event') == 'retry' and m.get('turn') == turn]
+        self.assertEqual([(r['error'], r['delay_ms'], r['speed'], r['cooled']) for r in retried],
+                         [('provider_response_failed', 0, 'standard', 'ultrafast')])
+        usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+        self.assertEqual(usage[-1]['speed'], 'standard')
+
+    def test_a_fallen_back_call_stays_at_standard_across_its_park(self):
+        # OpenAI counts every tier against the model's one pool: a 429 at
+        # ultrafast closes it, so the standard retry parks on it, and goes
+        # at standard when the pool opens, though the tier's cooldown,
+        # the same wait, has run out by then.
+        client = self.client()
+        client.request('create', bot='Bob', workspace=str(self.path),
+                       settings={'speeds': {'openai/synthetic-model': ['ultrafast']}, 'speed': 'ultrafast'})
+        self.model.pace = lambda request, user: request.get('service_tier') == 'ultrafast'
+        turn = client.request('submit', bot='Bob', request_id='p1', prompt='hello')['result']['turn']
+        finished = client.receive(lambda m: m.get('event') == 'turn_finished' and m.get('turn') == turn)
+        self.assertEqual(finished['data']['status'], 'completed', finished)
+        tiers = []
+        while not self.model.requests.empty():
+            tiers.append(self.model.requests.get().get('service_tier'))
+        self.assertEqual(tiers, ['ultrafast', None])
+        self.assertTrue([m for m in client.saved if m.get('event') == 'turn_paced' and m.get('turn') == turn])
 
     def test_transient_failures_are_retried_and_rate_limits_pace_the_pool(self):
         client = self.client()

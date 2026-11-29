@@ -533,8 +533,7 @@ fn tool(args: &[String]) -> Result<i32> {
 
 /// What no command `agent tool` runs is given, as a daemon this CLI starts
 /// gives none: the variables `[shell_environment_policy] exclude` names,
-/// the keys of `~/.agent/keys/env` and its providers' keys, whose values
-/// are cut from what it prints too.
+/// the keys of `~/.agent/keys/env` and its providers' keys.
 fn withheld() -> Result<agent_runtime::tools::Credentials> {
     let credentials = agent_runtime::tools::Credentials::default();
     let file =
@@ -547,9 +546,8 @@ fn withheld() -> Result<agent_runtime::tools::Credentials> {
             credentials.withhold(name);
         }
     }
-    for (name, value) in agent_client::env_file::for_daemon().unwrap_or_default() {
+    for (name, _) in agent_client::env_file::for_daemon().unwrap_or_default() {
         credentials.withhold(&name);
-        credentials.set(&name, &value);
     }
     // And each provider's key here, as a daemon withholds its providers':
     // the ones it knows by name, and those the person names.
@@ -569,9 +567,8 @@ fn withheld() -> Result<agent_runtime::tools::Credentials> {
             .map(String::from),
         );
     for name in keys {
-        if let Ok(value) = std::env::var(&name) {
+        if std::env::var(&name).is_ok() {
             credentials.withhold(&name);
-            credentials.set(&name, &value);
         }
     }
     Ok(credentials)

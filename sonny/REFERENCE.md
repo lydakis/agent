@@ -644,10 +644,11 @@ Settings live in `~/.agent/config.toml` (editable via `/config`) and can be over
 | Setting | `~/.agent/config.toml` | `.agents/project.toml` | Default / values |
 | --- | --- | --- | --- |
 | Lead effort | `[sonny] lead_effort` | `effort` | Model default (`low`, `medium`, `high`, `xhigh`, `max`) |
+| Lead speed tier | `[sonny] lead_speed` | `speed` | `standard` (`fast`, `ultrafast`) |
 | Task model | *(lead's model)* | `task_model` | Lead's model |
 | Task effort | `[sonny] task_effort` | `task_effort` | Lead's effort (same model) or model default |
 | Task speed tier | `[sonny] task_speed` | `task_speed` | `standard`, `fast`, or `ultrafast` |
-| Reviewer model & effort | `[reviewer] model`, `effort` | — | Agent's own model ([REVIEWER.md](REVIEWER.md)) |
+| Reviewer model, effort & speed | `[reviewer] model`, `effort`, `speed` | — | Agent's own model ([REVIEWER.md](REVIEWER.md)); `standard` |
 | Reviewer timeout | `[reviewer] timeout_ms` | — | `90000` ms (`0` = unlimited) |
 | Default permissions row | `[sonny] default_permissions` | — | `"auto"` (or custom `[sonny.permissions.NAME]`) |
 | Code mode | `[sonny] code_mode` | — | `true` |
@@ -681,10 +682,11 @@ at its model's own effort (`AGENT_EFFORT` when its model is
 | What | `~/.agent/config.toml` | `.agents/project.toml` |
 | --- | --- | --- |
 | A new lead's effort | `[sonny] lead_effort` | `effort` |
+| A new lead's speed (`standard`, `fast` or `ultrafast`) | `[sonny] lead_speed` | `speed` |
 | Each new task's model | (the lead's) | `task_model` |
 | Each new task's effort | `[sonny] task_effort` | `task_effort` |
 | Each new task's speed (`standard`, `fast` or `ultrafast`) | `[sonny] task_speed` | `task_speed` |
-| The reviewer's model, for agents in Auto ([REVIEWER.md](REVIEWER.md)) | `[reviewer] model`, `effort` | |
+| The reviewer's model, for agents in Auto ([REVIEWER.md](REVIEWER.md)) | `[reviewer] model`, `effort`, `speed` | |
 | How long a call in Auto waits for the reviewer's verdict before it is denied as not reviewed | `[reviewer] timeout_ms` (90000 by default, as Codex's; 0 for as long as it takes) | |
 | What `/side`'s copy may do | `[sonny] side_chat` (`work`, the default, or `answer`) | |
 | The chime, and what the conversation shows | `[sonny] chime` (true or false), `view` (`words`, the default, `steps` or `verbose`) | |
@@ -706,10 +708,10 @@ at its model's own effort (`AGENT_EFFORT` when its model is
 | What ends every lookout note | `[sonny] lookout_trailer` (by default when to reply: only with what is worth interrupting the person, and otherwise with an empty reply; `""` for none, typed as `none` in `/config`) | |
 
 `start_task` applies them in code, so the lead's prompt says nothing about
-effort; the lead names a `model` or `effort` only for one the person asks
-for. A task on its lead's model with neither set takes the lead's effort,
-as before; one on another model takes that model's own. `/model` changes a
-lead's effort after it is made.
+effort; the lead names a `model`, `effort` or `speed` only for one the person asks
+for. A task on its lead's model with neither set takes the lead's effort
+and speed, as its turn runs them; one on another model takes that model's own. `/model` changes a
+lead's effort and speed after it is made, and keeps both in its project file.
 
 </details>
 
@@ -1479,7 +1481,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 - `/model` picks the lead's model, from every model its provider family
   lists, each by its name and provider (`Opus 5.5 · bedrock`) with its id
   muted after them, found by either, its effort and its speed, and writes
-  the model and effort to the project's `.agents/project.toml` when the
+  the model, effort and speed to the project's `.agents/project.toml` when the
   folder has one. It always opens with ←/→ on the effort; Tab moves them
   to the speed and back: standard, then each faster tier the picked model
   serves, `fast` (Claude's fast mode, OpenAI's priority tier) and
@@ -1490,8 +1492,9 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   `speed` moves ←/→ there, and a click on `‹` or `›` steps it. The footer
   names the speed after the effort. A pick made while a turn runs shows in the footer and applies
   when the lead is idle; one that another client overtakes is dropped.
-  The tasks an agent starts on its own model run at its speed, as its
-  helpers do at theirs, unless the project file's `task_speed` or
+  The tasks an agent starts on its own model run at the speed of the turn
+  that starts them, as its helpers and workflow agents do, unless
+  `start_task`'s `speed`, the project file's `task_speed` or
   `[sonny] task_speed` names one; a task whose provider does not serve that speed starts at
   standard, and the start says so.
 
@@ -2040,8 +2043,16 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   its thread reaches (everyone who read it or posted in it; a post to an
   empty board stays small), and a tool call twinkles in cyan in a shape for
   its kind (a shell's streak across, a file's up and down, the web's
-  corners, any other tool's star). An agent at rest is a single dot; a
-  working one is a block that breathes, slowly, from muted to bright. A name
+  corners, any other tool's star). An agent at rest is a single dot,
+  plain for the hour after it last did anything (its last turn's end, or
+  its making if it never ran), muted for the rest of that day and faint
+  after, as a dot folded into a cloud is, so what worked this hour stands
+  out; it never leaves the sky, and a lead, a star a message just lit and
+  what needs you or failed keep their look. A replay goes by the tape's
+  time. A working one is a block that breathes, slowly, from muted to bright,
+  four dots, two by two; once its turn has run an hour, counted from its
+  start, waits included, it is sixteen, four by four, two whole cells side
+  by side, breathing the same way. A name
   that needs you carries a yellow `?`, one that failed a red `✗`; the footer
   counts them the same way. A `?` just raised, here and in the footer, beats
   reversed three times and then holds still. Beside the sky,
@@ -2121,6 +2132,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   ![/sky with each agent in its model's colour](../docs/sonny/sky-models.png)
 
   ![/sky folded at 10,000 agents](../docs/sonny/sky-10000.png)
+
+  ![/sky at rest: the agents that worked this hour plain, today's muted, the rest faint](../docs/sonny/sky-rest.png)
 
   ![/sky replaying, the web of who had talked there from the start and the haiku up then](../docs/sonny/sky-replay.gif)
 

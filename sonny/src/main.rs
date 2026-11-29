@@ -1168,7 +1168,7 @@ impl App {
             return;
         };
         let (client, woken) = (self.client.clone(), self.woken.clone());
-        let (send, receive) = tokio::sync::oneshot::channel();
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             let read = match client.request("inspect", json!({"bot": before})).await {
                 Ok(_) => Switching::Back(before),
@@ -1180,7 +1180,7 @@ impl App {
             let _ = send.send(read);
             woken.notify_one();
         });
-        self.switch_reading = Some((self.acted, receive));
+        self.switch_reading = Some((self.acted, false, receive));
     }
 
     /// While **Projects** is open, every project read again once its
@@ -1803,7 +1803,7 @@ async fn read_status(
 ) -> Result<StatusRead, String> {
     let listed = standing::list(client, &scope.glob)
         .await
-        .map_err(|_| "could not list the agents".to_owned())?;
+        .map_err(|_| "could not read the agents".to_owned())?;
     read_status_of(
         client,
         options_store,
@@ -6565,15 +6565,17 @@ enum Switching {
     /// The agent this window showed before, there still: gone back to
     /// with what is typed, as `alt+n` goes ([`App::go_back`]).
     Back(String),
-    /// Every agent, to list, narrowed by what was typed: ordered and
-    /// titled beside the window, the agents listed closed, and the picks
-    /// kept.
+    /// Agents to list, narrowed by what was typed: ordered and titled
+    /// beside the window, the agents listed closed, and the picks kept
+    /// with the first part. The window's project's come first, then
+    /// every one, `whole`.
     List {
         typed: String,
         agents: Vec<switch::Agent>,
         pick: usize,
         closed: std::collections::HashSet<String>,
-        picks: Box<fuzzy::Picks>,
+        picks: Option<Box<fuzzy::Picks>>,
+        whole: bool,
     },
     /// What the window says instead.
     Failed(String),
@@ -6898,6 +6900,7 @@ type Card = (Vec<Line<'static>>, bool, Vec<(usize, screen::Mark)>);
 #[derive(Clone, PartialEq)]
 struct CardFrom {
     read: Instant,
+    listed: bool,
     since: u64,
     width: usize,
     project: String,
@@ -7362,11 +7365,18 @@ struct App {
     /// The bot's latest replies, by node, with their first lines: what
     /// `/react` offers, newest last.
     replies: Vec<(i64, String)>,
-    /// `/switch`'s reads, beside the window ([`App::switch_came`]).
-    switch_reading: Option<(u64, tokio::sync::oneshot::Receiver<Switching>)>,
+    /// `/switch`'s reads as they come, beside the window: the key it was
+    /// asked at, whether its list opened yet, and what comes
+    /// ([`App::switch_came`]).
+    switch_reading: Option<(u64, bool, tokio::sync::mpsc::UnboundedReceiver<Switching>)>,
     /// A side chat being made beside the window: its name, its head, and
     /// the question's refusal, if any ([`App::side_came`]).
     siding: Vec<tokio::sync::oneshot::Receiver<Sided>>,
+    /// When a message to quote was asked for, until it is read.
+    quote_reading: Option<Instant>,
+    /// When a reply to react to was picked whose first line is still
+    /// read: the composer's hint says it reads until it comes.
+    picking: Option<Instant>,
     /// A reply's first line read beside the window, and what waits on it.
     reading_first: std::collections::VecDeque<FirstRead>,
     /// `/react`'s list of the replies, open over the composer, with the
@@ -7723,9 +7733,9 @@ struct App {
     /// The model listing `/model` waits on.
     listing: Option<tokio::sync::oneshot::Receiver<Result<Value, String>>>,
     /// `/context`'s read of the agent's record, and of the compaction it
-    /// names, beside the window: the card opens once it comes
-    /// ([`App::context_came`]).
-    context_reading: Option<(u64, tokio::sync::oneshot::Receiver<ContextRead>)>,
+    /// names, beside the window, asked at that instant: the card opens
+    /// at once and fills once it comes ([`App::context_came`]).
+    context_reading: Option<(Instant, tokio::sync::oneshot::Receiver<ContextRead>)>,
     /// Counts the person's keys, pastes and clicks: what a read beside
     /// the window would open over the composer opens only if none came
     /// since it was asked, as the person has moved on.
@@ -9639,6 +9649,8 @@ impl App {
             replies: Vec::new(),
             switch_reading: None,
             siding: Vec::new(),
+            quote_reading: None,
+            picking: None,
             reading_first: std::collections::VecDeque::new(),
             quoting: false,
             quotes: Vec::new(),
@@ -10660,7 +10672,13 @@ impl App {
                     (self.screen).put_under_with(screen::Tag::End(node), tag, row, buttons);
                 }
                 Wrote::Reacted(_, _, None) => {}
-                Wrote::Quoted(said) => self.quote(&said),
+                Wrote::Quoted(said) => {
+                    self.quote_reading = None;
+                    match said {
+                        Ok(said) => self.quote(&said),
+                        Err(error) => self.notice = Some(error),
+                    }
+                }
                 // Taken away once the agent will hear of it; kept to close
                 // again when it could not be told.
                 Wrote::NoteClosed(id, None) => {
@@ -10866,6 +10884,13 @@ impl App {
                     self.boost = None;
                 }
                 if let Some(speed) = pace {
+                    // A lead's project file says it too, as its model.
+                    if self.project.is_some()
+                        && let Err(error) =
+                            project::keep_speed(std::path::Path::new(&self.workspace), speed)
+                    {
+                        self.notice = Some(format!("the project file: {error}"));
+                    }
                     self.speed = Some(speed)
                         .filter(|speed| *speed != "standard")
                         .map(str::to_owned);
@@ -11067,34 +11092,51 @@ impl App {
         let answer = match listing.try_recv() {
             Ok(answer) => answer,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
-            Err(_) => Err("the listing was dropped".into()),
+            Err(_) => Err("the read was dropped".into()),
         };
         self.listing = None;
+        // Closed while it read: what the person did since stands.
+        if !(self.picker.as_ref()).is_some_and(|picker| picker.reading.is_some()) {
+            return;
+        }
         match answer {
             Ok(listing) => {
-                self.notice = None;
-                let (model, effort) = match &self.switch {
-                    Some((model, effort)) => (model.as_str(), effort.as_deref()),
-                    None => (self.model.as_str(), self.effort.as_deref()),
-                };
-                // Read as the picker opens, never while the window idles.
-                let hidden = agent_client::models::path()
-                    .map(|path| agent_client::models::hidden(&path))
-                    .unwrap_or_default();
-                let mut picker =
-                    models::Picker::new(&listing, self.client.providers(), &hidden, model, effort);
-                // On the pick still waiting for the turn to end, if any.
-                picker.speed = (self.pace).unwrap_or(match self.speed_shown() {
-                    Some(speed) => SPEEDS
-                        .into_iter()
-                        .find(|s| *s == speed)
-                        .unwrap_or("standard"),
-                    None => "standard",
-                });
+                let mut picker = self.model_picker(&listing);
+                if let Some(open) = &self.picker {
+                    picker.keep(open);
+                }
                 self.picker = Some(picker);
             }
-            Err(error) => self.notice = Some(error),
+            Err(error) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.reading = None;
+                    picker.failed = Some(error);
+                }
+            }
         }
+    }
+
+    /// `/model`'s list from the daemon's `listing`, on the model in use.
+    fn model_picker(&self, listing: &Value) -> models::Picker {
+        let (model, effort) = match &self.switch {
+            Some((model, effort)) => (model.as_str(), effort.as_deref()),
+            None => (self.model.as_str(), self.effort.as_deref()),
+        };
+        // Read as the picker opens, never while the window idles.
+        let hidden = agent_client::models::path()
+            .map(|path| agent_client::models::hidden(&path))
+            .unwrap_or_default();
+        let mut picker =
+            models::Picker::new(listing, self.client.providers(), &hidden, model, effort);
+        // On the pick still waiting for the turn to end, if any.
+        picker.speed = (self.pace).unwrap_or(match self.speed_shown() {
+            Some(speed) => SPEEDS
+                .into_iter()
+                .find(|s| *s == speed)
+                .unwrap_or("standard"),
+            None => "standard",
+        });
+        picker
     }
 
     /// The conversation drawn again in the background's new colours, or
@@ -12926,7 +12968,7 @@ impl App {
         let key = at.to_string();
         self.read_sources();
         (self.live_watch).fill(&key, (template, &folder), &self.blanks, None);
-        let lines = live::block(self.live_watch.get(&key), self.prose(), &folder);
+        let lines = live::block(self.live_watch.shown(&key), self.prose(), &folder);
         let from = self.pending.len() + usize::from(self.any_history);
         let rows = lines.len();
         self.commit(lines);
@@ -12967,7 +13009,7 @@ impl App {
                 continue;
             }
             if (self.live_watch).fill(&key, (template, &folder), &self.blanks, None) {
-                let lines = live::block(self.live_watch.get(&key), width, &folder);
+                let lines = live::block(self.live_watch.shown(&key), width, &folder);
                 self.screen.replace_tagged(tag, lines, Vec::new());
             }
         }
@@ -16539,8 +16581,9 @@ impl App {
     }
 
     /// What fills this agent's context, read-only: `/context` in the
-    /// pane, as `/mcp` is, until Esc. Its record is read once, beside the
-    /// window, and the card opens once it comes ([`App::context_came`]).
+    /// pane, as `/mcp` is, until Esc. It opens at once, its head the
+    /// agent's and `reading…` under it; its record is read once, beside
+    /// the window, and fills it once it comes ([`App::context_came`]).
     fn context_card(&mut self) {
         let (send, receive) = tokio::sync::oneshot::channel();
         let (client, woken, bot) = (self.client.clone(), self.woken.clone(), self.bot.clone());
@@ -16548,7 +16591,7 @@ impl App {
         tokio::spawn(async move {
             let read = async {
                 let record = (client.request("inspect", json!({"bot": bot})).await)
-                    .map_err(|error| format!("could not read {bot}: {error}"))?;
+                    .map_err(|error| error.to_string())?;
                 // The compaction the record names: the one this window
                 // saw, or, in a fork (a side chat too), its source's, made
                 // before the fork and so in no event of this agent's.
@@ -16582,45 +16625,71 @@ impl App {
             let _ = send.send(read.await);
             woken.notify_one();
         });
-        self.context_reading = Some((self.acted, receive));
+        let since = Instant::now();
+        self.context_reading = Some((since, receive));
+        self.context_read = None;
+        let mut pane = pane::Pane::card("context", "esc close");
+        let before = context::before(&spoken(&self.bot), reading::Before::Reading(since));
+        pane.set_card(before, "esc close");
+        self.watch = None;
+        self.open_pane(pane);
+    }
+
+    /// Whether `/context`'s card shows, its read not in yet.
+    fn context_waits(&self) -> bool {
+        self.context_read.is_none()
+            && (self.pane.as_ref()).is_some_and(|pane| pane.is_card() && pane.title() == "context")
     }
 
     /// `/context`'s card, once its read came.
     fn context_came(&mut self) {
-        let Some((asked, reading)) = &mut self.context_reading else {
+        let Some((_, reading)) = &mut self.context_reading else {
             return;
         };
-        let asked = *asked;
         let read = match reading.try_recv() {
             Ok(read) => read,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
             Err(_) => Err("the read was dropped".into()),
         };
         self.context_reading = None;
-        // The person moved on meanwhile: what they did since stands.
-        if asked != self.acted {
+        // The card open, or put aside for Ctrl+] to open again, takes
+        // it. Another view in its place: what the person did since
+        // stands.
+        let context = |pane: &pane::Pane| pane.is_card() && pane.title() == "context";
+        let open = self.context_waits();
+        let aside = !open
+            && self.context_read.is_none()
+            && (self.closed.as_ref()).is_some_and(|(pane, _)| context(pane));
+        if !open && !aside {
             return;
         }
-        let mut parts = match read {
-            Ok(parts) => parts,
-            Err(error) => {
-                self.notice = Some(error);
-                return;
+        let name = spoken(&self.bot);
+        let card = match &read {
+            Ok(_) => None,
+            Err(error) => Some(context::before(
+                &name,
+                reading::Before::Failed(&self.bot, error),
+            )),
+        };
+        let pane = match open {
+            true => self.pane.as_mut(),
+            false => self.closed.as_mut().map(|(pane, _)| pane),
+        };
+        let Ok(mut parts) = read else {
+            if let (Some(pane), Some(card)) = (pane, card) {
+                pane.set_card(card, "esc close");
             }
+            return;
         };
         (parts.used, parts.window) = (self.context, self.window);
         // Laid now as the pane lays a card, and again by a frame that
         // finds the pane another width.
         let wide = pane::width(self.full_width, kept(self.full_width));
         let width = card_width(wide);
-        let mut pane = pane::Pane::card("context", "esc close");
-        pane.set_card(
-            context::card(&spoken(&self.bot), &parts, width),
-            "esc close",
-        );
+        if let Some(pane) = pane {
+            pane.set_card(context::card(&name, &parts, width), "esc close");
+        }
         self.context_read = Some((parts, Some(width)));
-        self.watch = None;
-        self.open_pane(pane);
     }
 
     /// The tokens the project's agents spent, or every agent's, over
@@ -17078,7 +17147,7 @@ impl App {
                 None if self.watch.as_ref().is_some_and(|watch| !watch.listed) => {
                     self.close_pane(false);
                     self.closed = None;
-                    self.notice = Some("could not list the agents".into());
+                    self.notice = Some("could not read the agents".into());
                 }
                 None => {}
             }
@@ -19338,11 +19407,14 @@ impl App {
                     self.client.clone(),
                     json!({"bot": self.bot, "nodes": [node]}),
                 );
+                // Its quote's row says it reads until the message comes.
+                self.quote_reading = Some(Instant::now());
                 self.write(async move {
-                    match client.request("history_items", asked).await {
-                        Ok(read) => Wrote::Quoted(text(&read["items"][0]["item"])),
-                        Err(error) => Wrote::Said(Some(error.to_string())),
-                    }
+                    let read = client.request("history_items", asked).await;
+                    Wrote::Quoted(
+                        (read.map(|read| text(&read["items"][0]["item"])))
+                            .map_err(|error| error.to_string()),
+                    )
                 });
             }
             "close" => {
@@ -20732,7 +20804,11 @@ impl App {
                 let _ = send.send(listing.map_err(|error| error.to_string()));
             });
             self.listing = Some(receive);
-            self.notice = Some("listing models…".into());
+            // The list opens at once on the model in use, and reads the
+            // rest.
+            let mut picker = self.model_picker(&json!({}));
+            picker.reading = Some(Instant::now());
+            self.picker = Some(picker);
             return;
         }
         if prompt == "/resume" {
@@ -23020,6 +23096,9 @@ impl App {
             let _ = send.send(first);
             woken.notify_one();
         });
+        if matches!(then, AfterFirst::Pick) {
+            self.picking = Some(Instant::now());
+        }
         self.reading_first
             .push_back((node, then, self.acted, receive));
     }
@@ -23039,6 +23118,12 @@ impl App {
             let Some((_, then, ..)) = self.reading_first.pop_front() else {
                 return;
             };
+            if matches!(then, AfterFirst::Pick)
+                && !(self.reading_first.iter())
+                    .any(|(_, then, ..)| matches!(then, AfterFirst::Pick))
+            {
+                self.picking = None;
+            }
             if matches!(then, AfterFirst::Pick) && asked != self.acted {
                 continue;
             }
@@ -23433,9 +23518,9 @@ impl App {
             Some(name) => name.clone(),
             None => new::task_name(&brief, taken),
         };
-        // This lead's task, on this window's daemon, on the lead's model
-        // and effort unless the project says the tasks' own, as a task
-        // the lead starts from its shell has them.
+        // This lead's task, on this window's daemon, on the lead's model,
+        // effort and speed unless the project says the tasks' own, as a
+        // task the lead starts from its shell has them.
         let mut env = vec![
             (
                 "AGENT_SOCKET".to_owned(),
@@ -23452,6 +23537,10 @@ impl App {
         if let Some(effort) = &self.effort {
             env.push(("AGENT_EFFORT".to_owned(), effort.clone()));
         }
+        // Named even at standard, so a speed Sonny was started with does
+        // not stand in for the lead's own.
+        let speed = self.speed.as_deref().unwrap_or("standard");
+        env.push(("AGENT_SPEED".to_owned(), speed.to_owned()));
         let start = task::Start {
             name: short.clone(),
             // No title: one the person starts shows its name.
@@ -23464,6 +23553,7 @@ impl App {
             setup: false,
             model: None,
             effort: None,
+            speed: None,
             own_folder: place == new::Place::Empty,
             here: place == new::Place::Here,
             folder: None,
@@ -23526,7 +23616,10 @@ impl App {
     /// `/switch`'s reads, beside the window, which answers meanwhile: the
     /// first of `names` that is an agent, else every agent, to list
     /// narrowed by `typed` ([`App::switch_came`]), ordered and titled
-    /// beside the window too.
+    /// beside the window too. With nothing named the list opens at once;
+    /// the window's project's agents, which lead it, are read first, then
+    /// every one, and until then the list says it is reading, under what
+    /// came, from the key (the Rulebook's Reading).
     fn switching(&mut self, typed: &str, names: Vec<String>) {
         let shown_name = names.first().cloned();
         let (client, woken, me) = (self.client.clone(), self.woken.clone(), self.bot.clone());
@@ -23537,127 +23630,224 @@ impl App {
             .unwrap_or_default();
         let (project, workspace, beside) =
             (self.project.clone(), self.workspace.clone(), self.beside());
-        let (send, receive) = tokio::sync::oneshot::channel();
+        let (tell, told) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
-            let read = async {
-                for bot in names {
-                    if bot == me {
-                        return Switching::Failed(format!("this window is {bot}'s already"));
+            // Told, the window wakes; a list closed since reads no more.
+            let say = |read: Switching| {
+                let gone = tell.send(read).is_err();
+                woken.notify_one();
+                !gone
+            };
+            for bot in names {
+                if bot == me {
+                    say(Switching::Failed(format!("this window is {bot}'s already")));
+                    return;
+                }
+                match client.request("inspect", json!({"bot": bot})).await {
+                    Ok(_) => {
+                        say(Switching::To(bot));
+                        return;
                     }
-                    match client.request("inspect", json!({"bot": bot})).await {
-                        Ok(_) => return Switching::To(bot),
-                        Err(error) if error.code == "bot_not_found" => continue,
-                        Err(error) => return Switching::Failed(error.to_string()),
+                    Err(error) if error.code == "bot_not_found" => continue,
+                    Err(error) => {
+                        say(Switching::Failed(error.to_string()));
+                        return;
                     }
                 }
-                let bots = match every_row(&client, json!({})).await {
-                    Ok(bots) => bots,
-                    Err(error) => return Switching::Failed(error.to_string()),
-                };
-                // What waits on the person, as `/status` says it: a call on
-                // their approval, read now, or a question this window follows.
-                let mut held: std::collections::HashSet<String> = (needs::listing(&client, None)
-                    .await)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|held| held.bot)
-                    .collect();
-                held.extend(waiting);
-                // Thousands of rows are ordered and titled off the window's
-                // keys.
-                let built = tokio::task::spawn_blocking(move || {
-                    let picks = match picks_kept {
-                        true => fuzzy::Picks::load("agents"),
-                        false => fuzzy::Picks::default(),
-                    };
-                    let mut titles = crate::title::Titles::read(&store);
+            }
+            // What waits on the person, as `/status` says it: a call on
+            // their approval, read now, or a question this window follows.
+            let mut held: std::collections::HashSet<String> = (needs::listing(&client, None).await)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|held| held.bot)
+                .collect();
+            held.extend(waiting);
+            let held = Arc::new(held);
+            let listing = Arc::new((me, project.clone(), workspace, beside));
+            // Each part's rows, ordered and titled off the window's keys.
+            let built = |bots: Vec<Value>, titles: crate::title::Titles| {
+                let (held, listing) = (held.clone(), listing.clone());
+                tokio::task::spawn_blocking(move || {
+                    let mut titles = titles;
+                    let (me, project, workspace, beside) = &*listing;
                     let (agents, pick) = switch::listed(
                         &bots,
                         |bot| held.contains(bot),
                         |bot| titles.of(bot),
-                        &me,
+                        me,
                         project.as_deref(),
-                        &workspace,
+                        workspace,
                         beside.as_deref(),
                     );
                     let closed = (bots.iter())
                         .filter(|bot| !bot["closed_ms"].is_null())
                         .filter_map(|bot| bot["name"].as_str().map(str::to_owned))
                         .collect();
-                    Switching::List {
-                        typed,
-                        agents,
-                        pick,
-                        closed,
-                        picks: Box::new(picks),
-                    }
-                });
-                built
-                    .await
-                    .unwrap_or_else(|_| Switching::Failed("the list was dropped".into()))
+                    (agents, pick, closed, titles)
+                })
             };
-            let _ = send.send(read.await);
-            woken.notify_one();
-        });
-        self.switch_reading = Some((self.acted, receive));
-        // An agent named: the window is its at once, reading which one.
-        if let Some(name) = shown_name {
-            self.switching_to = Some((name, Instant::now()));
-            self.stale = true;
-        }
-    }
-
-    /// What `/switch` read, once it came: the window goes to the agent
-    /// found, or lists them all.
-    fn switch_came(&mut self) {
-        let Some((asked, reading)) = &mut self.switch_reading else {
-            return;
-        };
-        let asked = *asked;
-        let read = match reading.try_recv() {
-            Ok(read) => read,
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
-            Err(_) => Switching::Failed("the list was dropped".into()),
-        };
-        self.switch_reading = None;
-        // The window shown again, drawn whole, unless it goes.
-        let opened = self.switching_to.take().map(|(_, since)| since);
-        if opened.is_some() {
-            self.stale = true;
-        }
-        // The list opens over the composer: not once the person moved on.
-        if matches!(read, Switching::List { .. }) && asked != self.acted {
-            return;
-        }
-        let (typed, agents, pick, closed, picks) = match read {
-            Switching::To(bot) => {
-                *OPENED_AT.lock().unwrap_or_else(|e| e.into_inner()) = opened;
-                self.switch_window(bot);
+            let kept = tokio::task::spawn_blocking(move || {
+                let picks = match picks_kept {
+                    true => fuzzy::Picks::load("agents"),
+                    false => fuzzy::Picks::default(),
+                };
+                (crate::title::Titles::read(&store), picks)
+            });
+            let Ok((mut titles, picks)) = kept.await else {
+                say(Switching::Failed("the list was dropped".into()));
                 return;
+            };
+            let mut picks = Some(Box::new(picks));
+            // The project's own, which lead the list: shown while the
+            // rest is read.
+            if let Some(project) = &project {
+                let bots = match every_row(&client, json!({"name": format!("{project}.*")})).await {
+                    Ok(bots) => bots,
+                    Err(error) => {
+                        say(Switching::Failed(error.to_string()));
+                        return;
+                    }
+                };
+                let Ok((agents, pick, closed, read)) = built(bots, titles).await else {
+                    say(Switching::Failed("the list was dropped".into()));
+                    return;
+                };
+                titles = read;
+                let part = Switching::List {
+                    typed: typed.clone(),
+                    agents,
+                    pick,
+                    closed,
+                    picks: picks.take(),
+                    whole: false,
+                };
+                if !say(part) {
+                    return;
+                }
             }
-            Switching::Back(bot) => {
-                self.carry_draft = true;
-                self.switch_window(bot);
+            let bots = match every_row(&client, json!({})).await {
+                Ok(bots) => bots,
+                Err(error) => {
+                    say(Switching::Failed(error.to_string()));
+                    return;
+                }
+            };
+            let Ok((agents, pick, closed, _)) = built(bots, titles).await else {
+                say(Switching::Failed("the list was dropped".into()));
                 return;
-            }
-            Switching::Failed(said) => {
-                self.notice = Some(said);
-                return;
-            }
-            Switching::List {
+            };
+            say(Switching::List {
                 typed,
                 agents,
                 pick,
                 closed,
                 picks,
-            } => (typed, agents, pick, closed, *picks),
-        };
-        let mut picker = switch::Picker::of(agents, pick, picks, &self.bot);
-        if !typed.is_empty() {
-            picker.narrow(typed);
+                whole: true,
+            });
+        });
+        let at_once = shown_name.is_none();
+        self.switch_reading = Some((self.acted, at_once, told));
+        match shown_name {
+            // An agent named: the window is its at once, reading which one.
+            Some(name) => self.switching_to = Some((name, Instant::now())),
+            None => self.agents = Some(switch::Picker::reading(&self.bot, Instant::now())),
         }
-        self.switch_asks(&mut picker, &closed);
-        self.agents = Some(picker);
+        self.stale |= !at_once;
+    }
+
+    /// What `/switch` read, as it comes: the window goes to the agent
+    /// found, or lists them, each part read filling in the list.
+    fn switch_came(&mut self) {
+        while let Some((asked, opened, reading)) = &mut self.switch_reading {
+            let (asked, opened) = (*asked, *opened);
+            let read = match reading.try_recv() {
+                Ok(read) => read,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return,
+                // Nothing more comes: a list still reading says so.
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    Switching::Failed("the read stopped".into())
+                }
+            };
+            // The window shown again, drawn whole, unless it goes.
+            let named = self.switching_to.take().map(|(_, since)| since);
+            if named.is_some() {
+                self.stale = true;
+            }
+            let (typed, agents, pick, closed, picks, whole) = match read {
+                Switching::To(bot) => {
+                    self.switch_reading = None;
+                    *OPENED_AT.lock().unwrap_or_else(|e| e.into_inner()) = named;
+                    self.switch_window(bot);
+                    return;
+                }
+                Switching::Back(bot) => {
+                    self.switch_reading = None;
+                    self.carry_draft = true;
+                    self.switch_window(bot);
+                    return;
+                }
+                Switching::Failed(said) => {
+                    self.switch_reading = None;
+                    match self.agents.as_mut() {
+                        // In place of the sign, under what came.
+                        Some(picker) if picker.reading.is_some() => {
+                            picker.reading = None;
+                            picker.failed = Some(said);
+                        }
+                        _ => self.notice = Some(said),
+                    }
+                    return;
+                }
+                Switching::List {
+                    typed,
+                    agents,
+                    pick,
+                    closed,
+                    picks,
+                    whole,
+                } => (typed, agents, pick, closed, picks, whole),
+            };
+            if whole {
+                self.switch_reading = None;
+            }
+            let picks = picks.map(|picks| *picks);
+            match &mut self.agents {
+                // Open already: what came fills it in.
+                Some(picker) if picker.reading.is_some() => {
+                    picker.refill(agents, pick, picks, whole)
+                }
+                // Closed since it opened, or another list over it.
+                Some(_) => {
+                    self.switch_reading = None;
+                    return;
+                }
+                // The list opens over the composer: not once the person
+                // moved on, nor again once they closed it.
+                None if asked != self.acted || opened => {
+                    self.switch_reading = None;
+                    return;
+                }
+                // A name found in none: the list it narrows to, reading
+                // from the key still.
+                None => {
+                    let mut picker =
+                        switch::Picker::of(agents, pick, picks.unwrap_or_default(), &self.bot);
+                    picker.reading = named.filter(|_| !whole);
+                    if !typed.is_empty() {
+                        picker.narrow(typed);
+                    }
+                    self.agents = Some(picker);
+                }
+            }
+            if let Some((_, opened, _)) = &mut self.switch_reading {
+                *opened = true;
+            }
+            if let Some(mut picker) = self.agents.take() {
+                self.switch_asks(&mut picker, &closed, whole);
+                self.agents = Some(picker);
+            }
+        }
     }
 
     /// The questions open of the agents `picker` lists, as `/status` and
@@ -23668,11 +23858,13 @@ impl App {
     /// or sky read it, or, where none did, read now beside the open list,
     /// each marked as its read comes back ([`App::switch_asked`]) and kept
     /// for the next. An agent nobody looked at in another project may well
-    /// be the one asking. `closed` are the agents listed closed.
+    /// be the one asking. `closed` are the agents listed closed. A part of
+    /// the list, not `read_now`, is marked from what is known only.
     fn switch_asks(
         &mut self,
         picker: &mut switch::Picker,
         closed: &std::collections::HashSet<String>,
+        read_now: bool,
     ) {
         let store = self.store();
         let identity = self.client.identity().map(str::to_owned);
@@ -23715,6 +23907,11 @@ impl App {
         }
         for (name, turn) in open {
             picker.asks(&name, turn);
+        }
+        // A part of the list marks what is known; the whole list reads
+        // the rest.
+        if !read_now {
+            return;
         }
         if unread.is_empty() {
             self.agents_asked = None;
@@ -24797,6 +24994,15 @@ impl App {
                 }
             }
         }
+        // `/context`'s card while its read is out: its sign's clock.
+        if let Some((since, _)) = &self.context_reading
+            && self.context_waits()
+        {
+            let before = context::before(&spoken(&self.bot), reading::Before::Reading(*since));
+            if let Some(pane) = &mut self.pane {
+                pane.set_card(before, "esc close");
+            }
+        }
         // `/context`'s card, laid again only when the pane's width moved,
         // so its grid and the list beside it never wrap into pieces.
         if let (Some((parts, laid)), Some(pane)) = (&mut self.context_read, &mut self.pane)
@@ -25242,7 +25448,20 @@ impl App {
                 return;
             }
             if let Some(agents) = &self.agents {
-                let room = composer.y as usize;
+                // Until every agent is read, the list says so under what
+                // came, or why it could not read them, from the key (the
+                // Rulebook's Reading).
+                let under = match (&agents.failed, agents.reading) {
+                    (Some(why), _) => Some(reading::failed("the agents", why).spans),
+                    (None, Some(since)) => Some(reading::sign(since))
+                        .filter(|sign| !sign.content.is_empty())
+                        .map(|sign| vec![sign]),
+                    (None, None) => None,
+                };
+                let under = under.map(|spans| {
+                    Line::from([vec![Span::raw(" ".repeat(list::INDENT))], spans].concat())
+                });
+                let room = (composer.y as usize).saturating_sub(usize::from(under.is_some()));
                 // Only the rows drawn are built, of a list of thousands.
                 let (drawn, first, wide) = agents.drawn(room);
                 let items: Vec<list::Item> = (drawn.into_iter())
@@ -25255,11 +25474,9 @@ impl App {
                     })
                     .collect();
                 let signed = !items.is_empty();
-                over(
-                    frame,
-                    list::lines_of(&items, first, agents.at(), (wide, signed), width),
-                    composer,
-                );
+                let mut rows = list::lines_of(&items, first, agents.at(), (wide, signed), width);
+                rows.extend(under);
+                over(frame, rows, composer);
                 let (line, cursor) = agents.line("type to narrow");
                 frame.render_widget(Paragraph::new(line), composer);
                 frame.set_cursor_position((composer.x + cursor, composer.y));
@@ -25283,6 +25500,21 @@ impl App {
                     .collect();
                 let room = composer.y as usize;
                 let mut rows = list::lines(&items, at, width, room);
+                // The rest of the models, still read, or why they could
+                // not be.
+                let before = match (picker.reading, &picker.failed) {
+                    (Some(since), _) => Some(reading::Before::Reading(since)),
+                    (None, Some(why)) => Some(reading::Before::Failed("the models", why)),
+                    (None, None) => None,
+                };
+                if let Some(before) = before
+                    && rows.len() < (list::ROWS + 1).min(room)
+                {
+                    rows.extend(reading::lines(before).into_iter().map(|mut line| {
+                        line.spans.insert(0, Span::raw(" ".repeat(list::INDENT)));
+                        line
+                    }));
+                }
                 // Why the list is short, in the rows it leaves: muted
                 // beside models to pick, in ink when it is the whole answer.
                 let alone = items.is_empty();
@@ -25605,6 +25837,8 @@ impl App {
                         .esc(hint::Esc::Back)
                         .text(),
                 ),
+                // A reply picked to react to, its first line still read.
+                _ if let Some(since) = self.picking => vec![reading::sign(since)],
                 _ if self.react_to.is_some() => said(
                     "An emoji for that reply",
                     &hint::Keys::new().esc(hint::Esc::Cancel).text(),
@@ -25958,12 +26192,17 @@ impl App {
     /// its first line, muted as the question an answer answers is.
     fn quoting_over(&self, width: usize) -> Vec<Line<'static>> {
         let room = width.saturating_sub("  quoting “”".width());
-        (self.quotes.iter())
+        let mut rows: Vec<Line<'static>> = (self.quotes.iter())
             .map(|quote| {
                 let first = quote.said.lines().next().unwrap_or_default().trim();
                 Line::from(format!("  quoting “{}”", transcript::cut(first, room))).dim()
             })
-            .collect()
+            .collect();
+        // A message to quote still read: its row, where it will go.
+        if let Some(since) = self.quote_reading {
+            rows.push(Line::from(vec![Span::raw("  "), reading::sign(since)]));
+        }
+        rows
     }
 
     /// The profile the agent runs as, when it isn't its seat's own: a
@@ -26361,6 +26600,7 @@ fn watch_card(watch: &Watch, width: usize) -> Card {
     let since = watch.read.elapsed().as_secs();
     let from = CardFrom {
         read: watch.read,
+        listed: watch.listed,
         since,
         width,
         project: watch.project.clone(),
@@ -26465,6 +26705,12 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
             card.push(Line::default());
             card.push(Line::from(format!("nothing here matches {query}")).dim());
         }
+    }
+    // Until its agents are listed the card says it reads them, under the
+    // head and what is broken.
+    if !watch.listed && rows.is_empty() {
+        card.push(Line::default());
+        card.extend(reading::lines(reading::Before::Reading(watch.read)));
     }
     // Each agent a row names, a row waits on or a window sits beside,
     // opens it as its name does anywhere.
@@ -27270,8 +27516,9 @@ enum Wrote {
     /// An answer to a call that waits on the person, what the daemon said
     /// of it, and the calls of this bot's round still waiting.
     Answered(Box<Answering>, agent_client::Result<Value>, Option<Value>),
-    /// A message read to quote where the person writes.
-    Quoted(String),
+    /// A message read to quote where the person writes, or why it could
+    /// not be read.
+    Quoted(Result<String, String>),
     /// A margin note the agent was told was taken away, and why the
     /// daemon refused to tell it.
     NoteClosed(String, Option<String>),
@@ -37197,7 +37444,11 @@ mod tests {
         app.beside_done().await;
         for _ in 0..400 {
             app.listed();
-            if app.picker.is_some() {
+            if app
+                .picker
+                .as_ref()
+                .is_some_and(|picker| picker.reading.is_none())
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -37312,6 +37563,24 @@ mod tests {
         assert_eq!(
             said(model_values("high", None, false, 10)),
             "effort ‹ high ›"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_opens_on_the_model_in_use_once_its_listing_is_in() {
+        let client = daemon_serving(json!({}), move |request| match request["op"].as_str() {
+            Some("provider_models") => json!({"providers": {"anthropic": {"family": "anthropic",
+                "models": [{"id": "claude-opus-5-5"}, {"id": "claude-sonnet-5-5"}]}}}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.model = "anthropic/claude-sonnet-5-5".into();
+        model_picker(&mut app).await;
+        let chosen = app.picker.as_ref().and_then(models::Picker::chosen);
+        assert_eq!(
+            chosen.map(|(model, _)| model).as_deref(),
+            Some("anthropic/claude-sonnet-5-5")
         );
     }
 
@@ -38693,6 +38962,30 @@ mod tests {
         let card = app.pane.as_ref().unwrap().card_text();
         assert!(
             card.iter().any(|row| row.contains("turns 1 to 3")),
+            "{card:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_put_aside_while_it_reads_opens_again_with_the_read() {
+        let client = daemon_answering(|request| match request["op"].as_str() {
+            Some("inspect") => json!({"name": "b", "instructions": "be brief",
+                "tools": ["shell"], "declared": []}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.input.set("/context");
+        app.submit().await;
+        // Esc before the read is in: the card is put aside.
+        app.close_pane(true);
+        assert!(app.pane.is_none());
+        app.beside_done().await;
+        assert!(app.step_pane(false));
+        assert_eq!(app.pane.as_ref().map(|pane| pane.title()), Some("context"));
+        let card = app.pane.as_ref().unwrap().card_text();
+        assert!(
+            card.iter().any(|row| row.contains("Instructions")),
             "{card:?}"
         );
     }
