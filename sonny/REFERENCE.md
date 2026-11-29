@@ -2033,7 +2033,10 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   empty board stays small), and a tool call twinkles in cyan in a shape for
   its kind (a shell's streak across, a file's up and down, the web's
   corners, any other tool's star). An agent at rest is a single dot; a
-  working one is a block that breathes, slowly, from muted to bright. A name
+  working one is a block that breathes, slowly, from muted to bright,
+  four dots, two by two; once its turn has run an hour, counted from its
+  start, waits included, it is sixteen, four by four, two whole cells side
+  by side, breathing the same way. A name
   that needs you carries a yellow `?`, one that failed a red `✗`; the footer
   counts them the same way. A `?` just raised, here and in the footer, beats
   reversed three times and then holds still. Beside the sky,
