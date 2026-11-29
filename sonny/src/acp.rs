@@ -910,6 +910,7 @@ impl Session {
             follower.abort();
         }
         let withdraw = |state: &mut State| {
+            state.stopped = true;
             for (request, _) in state.asking.drain() {
                 out.withdraw(request);
             }
@@ -926,6 +927,7 @@ impl Session {
                     let (session, out) = (self.clone(), out.clone());
                     runtime.spawn(async move {
                         let mut state = session.state.lock().await;
+                        state.stopped = true;
                         for (request, _) in state.asking.drain() {
                             out.withdraw(request);
                         }
@@ -980,6 +982,8 @@ struct State {
     asked: HashSet<String>,
     /// The person's choices asked for and not made, by request.
     asking: HashMap<i64, Waiting>,
+    /// Stopped: closed or replaced, it asks the person nothing more.
+    stopped: bool,
     /// This session's messages no turn has taken in yet: a cancel takes
     /// them back.
     queued: HashSet<i64>,
@@ -3586,19 +3590,26 @@ async fn ask(agent: &Arc<Agent>, session: &Arc<Session>, client: &Client, bot: &
         }
     }
     let holds = (!call["handle"].is_string()).then_some(turn).flatten();
-    let (request, answer) = agent.out.reserve();
-    {
+    let (request, answer) = {
+        // Asked and kept under the lock its stop takes, so a session
+        // stopped meanwhile asks nothing, and one stopped after takes
+        // back what it asked.
         let mut state = session.state.lock().await;
+        if state.stopped {
+            return;
+        }
+        let (request, answer) = agent.out.reserve();
         let call = (turn, id.to_owned());
         state.asking.insert(request, Waiting { holds, call });
         session.report(agent, &mut state);
-    }
-    agent.out.request(
-        request,
-        "session/request_permission",
-        json!({"sessionId": session.id, "title": title,
-            "subject": {"type": "tool_call", "toolCall": update}, "options": options}),
-    );
+        agent.out.request(
+            request,
+            "session/request_permission",
+            json!({"sessionId": session.id, "title": title,
+                "subject": {"type": "tool_call", "toolCall": update}, "options": options}),
+        );
+        (request, answer)
+    };
     let answer = Out::answer_to(answer).await;
     {
         let mut state = session.state.lock().await;
@@ -5402,6 +5413,26 @@ mod tests {
         let said = written(&agent);
         assert!(said.iter().any(|m| m["method"] == "$/cancel_request"));
         assert!(session.state.lock().await.forms.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_session_asks_nothing_more() {
+        let agent = test_agent();
+        let client = crate::tests::daemon_answering(|_| json!({})).await;
+        let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
+        session.stop(&agent.out);
+        written(&agent);
+        // A call whose arguments were still being read when it closed.
+        let call = json!({"call_id": "c1", "name": "shell", "turn": 7,
+            "arguments": {"command": "ls"}});
+        ask(&agent, &session, &client, "calc.lead", &call).await;
+        let said = written(&agent);
+        assert!(
+            !said
+                .iter()
+                .any(|m| m["method"] == "session/request_permission")
+        );
+        assert!(session.state.lock().await.asking.is_empty());
     }
 
     #[tokio::test]
