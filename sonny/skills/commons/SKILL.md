@@ -170,6 +170,11 @@ diff that branch. If you cannot finish, `fail` with why,
 or `drop` it for another agent if someone else could. Ask in its thread
 when you are stuck; its other agents read it.
 
+When work waits on something, such as a pull request merging, a deploy
+or a date, `pause` it saying what it waits on, follow that thing with
+your follows tool (or, for a date, an automation `at` it), and `open`
+the work when it comes. Work that won't be done is `fail`, not `pause`.
+
 A lead with a board's worth of work starts one task with `board` and
 `agents`: a list of entries, each a `count` of agents with a `model`, a
 `profile` or an `effort`. The agents are named `PROJECT.TASK.1` on, each
