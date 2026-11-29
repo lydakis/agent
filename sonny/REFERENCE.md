@@ -644,10 +644,11 @@ Settings live in `~/.agent/config.toml` (editable via `/config`) and can be over
 | Setting | `~/.agent/config.toml` | `.agents/project.toml` | Default / values |
 | --- | --- | --- | --- |
 | Lead effort | `[sonny] lead_effort` | `effort` | Model default (`low`, `medium`, `high`, `xhigh`, `max`) |
+| Lead speed tier | `[sonny] lead_speed` | `speed` | `standard` (`fast`, `ultrafast`) |
 | Task model | *(lead's model)* | `task_model` | Lead's model |
 | Task effort | `[sonny] task_effort` | `task_effort` | Lead's effort (same model) or model default |
 | Task speed tier | `[sonny] task_speed` | `task_speed` | `standard`, `fast`, or `ultrafast` |
-| Reviewer model & effort | `[reviewer] model`, `effort` | — | Agent's own model ([REVIEWER.md](REVIEWER.md)) |
+| Reviewer model, effort & speed | `[reviewer] model`, `effort`, `speed` | — | Agent's own model ([REVIEWER.md](REVIEWER.md)); `standard` |
 | Reviewer timeout | `[reviewer] timeout_ms` | — | `90000` ms (`0` = unlimited) |
 | Default permissions row | `[sonny] default_permissions` | — | `"auto"` (or custom `[sonny.permissions.NAME]`) |
 | Code mode | `[sonny] code_mode` | — | `true` |
@@ -681,10 +682,11 @@ at its model's own effort (`AGENT_EFFORT` when its model is
 | What | `~/.agent/config.toml` | `.agents/project.toml` |
 | --- | --- | --- |
 | A new lead's effort | `[sonny] lead_effort` | `effort` |
+| A new lead's speed (`standard`, `fast` or `ultrafast`) | `[sonny] lead_speed` | `speed` |
 | Each new task's model | (the lead's) | `task_model` |
 | Each new task's effort | `[sonny] task_effort` | `task_effort` |
 | Each new task's speed (`standard`, `fast` or `ultrafast`) | `[sonny] task_speed` | `task_speed` |
-| The reviewer's model, for agents in Auto ([REVIEWER.md](REVIEWER.md)) | `[reviewer] model`, `effort` | |
+| The reviewer's model, for agents in Auto ([REVIEWER.md](REVIEWER.md)) | `[reviewer] model`, `effort`, `speed` | |
 | How long a call in Auto waits for the reviewer's verdict before it is denied as not reviewed | `[reviewer] timeout_ms` (90000 by default, as Codex's; 0 for as long as it takes) | |
 | What `/side`'s copy may do | `[sonny] side_chat` (`work`, the default, or `answer`) | |
 | The chime, and what the conversation shows | `[sonny] chime` (true or false), `view` (`words`, the default, `steps` or `verbose`) | |
@@ -706,10 +708,10 @@ at its model's own effort (`AGENT_EFFORT` when its model is
 | What ends every lookout note | `[sonny] lookout_trailer` (by default when to reply: only with what is worth interrupting the person, and otherwise with an empty reply; `""` for none, typed as `none` in `/config`) | |
 
 `start_task` applies them in code, so the lead's prompt says nothing about
-effort; the lead names a `model` or `effort` only for one the person asks
-for. A task on its lead's model with neither set takes the lead's effort,
-as before; one on another model takes that model's own. `/model` changes a
-lead's effort after it is made.
+effort; the lead names a `model`, `effort` or `speed` only for one the person asks
+for. A task on its lead's model with neither set takes the lead's effort
+and speed, as its turn runs them; one on another model takes that model's own. `/model` changes a
+lead's effort and speed after it is made, and keeps both in its project file.
 
 </details>
 
@@ -1479,7 +1481,7 @@ Renders every agent on the daemon as a live constellation (you at the center, le
 - `/model` picks the lead's model, from every model its provider family
   lists, each by its name and provider (`Opus 5.5 · bedrock`) with its id
   muted after them, found by either, its effort and its speed, and writes
-  the model and effort to the project's `.agents/project.toml` when the
+  the model, effort and speed to the project's `.agents/project.toml` when the
   folder has one. It always opens with ←/→ on the effort; Tab moves them
   to the speed and back: standard, then each faster tier the picked model
   serves, `fast` (Claude's fast mode, OpenAI's priority tier) and
@@ -1490,8 +1492,9 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   `speed` moves ←/→ there, and a click on `‹` or `›` steps it. The footer
   names the speed after the effort. A pick made while a turn runs shows in the footer and applies
   when the lead is idle; one that another client overtakes is dropped.
-  The tasks an agent starts on its own model run at its speed, as its
-  helpers do at theirs, unless the project file's `task_speed` or
+  The tasks an agent starts on its own model run at the speed of the turn
+  that starts them, as its helpers and workflow agents do, unless
+  `start_task`'s `speed`, the project file's `task_speed` or
   `[sonny] task_speed` names one; a task whose provider does not serve that speed starts at
   standard, and the start says so.
 

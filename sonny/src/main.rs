@@ -10884,6 +10884,13 @@ impl App {
                     self.boost = None;
                 }
                 if let Some(speed) = pace {
+                    // A lead's project file says it too, as its model.
+                    if self.project.is_some()
+                        && let Err(error) =
+                            project::keep_speed(std::path::Path::new(&self.workspace), speed)
+                    {
+                        self.notice = Some(format!("the project file: {error}"));
+                    }
                     self.speed = Some(speed)
                         .filter(|speed| *speed != "standard")
                         .map(str::to_owned);
@@ -23511,9 +23518,9 @@ impl App {
             Some(name) => name.clone(),
             None => new::task_name(&brief, taken),
         };
-        // This lead's task, on this window's daemon, on the lead's model
-        // and effort unless the project says the tasks' own, as a task
-        // the lead starts from its shell has them.
+        // This lead's task, on this window's daemon, on the lead's model,
+        // effort and speed unless the project says the tasks' own, as a
+        // task the lead starts from its shell has them.
         let mut env = vec![
             (
                 "AGENT_SOCKET".to_owned(),
@@ -23530,6 +23537,10 @@ impl App {
         if let Some(effort) = &self.effort {
             env.push(("AGENT_EFFORT".to_owned(), effort.clone()));
         }
+        // Named even at standard, so a speed Sonny was started with does
+        // not stand in for the lead's own.
+        let speed = self.speed.as_deref().unwrap_or("standard");
+        env.push(("AGENT_SPEED".to_owned(), speed.to_owned()));
         let start = task::Start {
             name: short.clone(),
             // No title: one the person starts shows its name.
@@ -23542,6 +23553,7 @@ impl App {
             setup: false,
             model: None,
             effort: None,
+            speed: None,
             own_folder: place == new::Place::Empty,
             here: place == new::Place::Here,
             folder: None,

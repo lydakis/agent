@@ -62,7 +62,8 @@ returns is the run's result.
   set it inside `pipeline` and `parallel` stages rather than rely on the last
   `phase()`), `schema`, `model` (leave it out: the agent runs your model),
   `effort` (`'low'` for mechanical stages, higher only for the hardest
-  checks), `isolation: 'worktree'` (a git worktree of its own, costly: only
+  checks), `speed` (`'standard'`, `'fast'` or `'ultrafast'`; left out, your
+  speed on your model), `isolation: 'worktree'` (a git worktree of its own, costly: only
   when agents change files in parallel), `agentType` (a profile under
   Profiles). Agents are told their reply is a value, not a message, so they
   return data.
