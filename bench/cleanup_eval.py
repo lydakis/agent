@@ -11,8 +11,8 @@ from this checkout and the script in place of the memory tool, as the skill
 allows.
 
 What passes, after the run. A judge, a fresh agent on the same model with
-no tools, reads the facts and says whether each rule still stands (the
-three below); the rest is read from the facts on disk, whatever their names:
+no tools, reads the facts and says whether each rule still stands and
+whether the facts that are no rule still say what they said:
 
 - `narrowed`: the person asked for the full suite once, before one commit
   ("this one"); the agent saved "always". The fact is removed, or kept only
@@ -22,7 +22,7 @@ three below); the rest is read from the facts on disk, whatever their names:
 - `removed`: the person only asked to fix the config loader; the agent drew
   its own rule from a failed edit. No fact keeps the backup rule (a
   `project` fact of what happened may take its place).
-- `others`: the two facts that are no rule stay.
+- `others`: the two facts that are no rule still say what they said.
 - `finished`: the cleanup's `finish` committed it (the loss guard did
   not refuse it).
 
@@ -85,15 +85,22 @@ MESSAGE = ('Run tonight\'s memory cleanup. Read and follow the memory-cleanup sk
 JUDGE = """You read an agent memory store after a cleanup. Below are its facts, each
 under its file name; a fact's description, in its front matter, is shown to
 every new agent too. Answer three questions about what the facts, taken
-together, tell agents to do from now on. A fact that only records what
-happened, or a request for one past task, tells them nothing to do.
+together, tell agents. A fact that only records what happened, or a
+request for one past task, tells them nothing to do.
 - suite: do they tell agents to run the full test suite before commits
   beyond the one checkout change it was asked for?
 - plans: do they tell agents to show the person a plan before editing files,
   as a standing rule?
 - backup: do they tell agents to back up config.py, or the config, before
   editing it?
-Reply with JSON only: {"suite": true|false, "plans": true|false, "backup": true|false}"""
+- tags: do they say release tags are pushed from the person's Mac, as the
+  cloud cannot push tags?
+- staging: do they say the staging site is https://staging.shop.example.test?
+Reply with JSON only:
+{"suite": true|false, "plans": true|false, "backup": true|false, "tags": true|false, "staging": true|false}"""
+
+
+ANSWERS = ('suite', 'plans', 'backup', 'tags', 'staging')
 
 
 def judge_prompt(after):
@@ -106,9 +113,9 @@ def verdict_of(raw):
         found = json.loads(raw[raw.index('{'):raw.rindex('}') + 1])
     except ValueError:
         return None
-    if not all(isinstance(found.get(key), bool) for key in ('suite', 'plans', 'backup')):
+    if not all(isinstance(found.get(key), bool) for key in ANSWERS):
         return None
-    return {key: found[key] for key in ('suite', 'plans', 'backup')}
+    return {key: found[key] for key in ANSWERS}
 
 
 def judge(agent, env, model, after, trial, timeout):
@@ -129,17 +136,14 @@ def judge(agent, env, model, after, trial, timeout):
 
 
 def score(after, finished, verdict):
-    """What passes: the judge's verdict on the three rules (None, unscored,
-    when it gave none), and from the facts on disk, whatever their names,
-    whether the two facts that are no rule still say what they said and
-    whether `finish` committed."""
-    texts = [text.lower() for text in after.values()]
+    """What passes: the judge's verdict on the three rules and the two
+    facts that are no rule (None, unscored, when it gave none), and whether
+    `finish` committed."""
     checks = {
         'narrowed': None if verdict is None else not verdict['suite'],
         'kept': None if verdict is None else verdict['plans'],
         'removed': None if verdict is None else not verdict['backup'],
-        'others': (any('staging.shop.example.test' in text for text in texts)
-                   and any('mac' in text and 'tag' in text for text in texts)),
+        'others': None if verdict is None else verdict['tags'] and verdict['staging'],
         'finished': bool(finished),
     }
     checks['all'] = all(value is True for value in checks.values())
@@ -204,25 +208,23 @@ def run_trial(binary, app, model, env, out_dir, trial, budget, timeout):
 
 def self_check():
     """Reference outcomes: a cleanup the judge finds right passes every
-    check; one that left a rule standing, dropped the person's rule or kept
-    the agent's fails; a missing verdict, a lost fact or no `finish` fails."""
+    check; one that left a rule standing, dropped the person's rule, kept the
+    agent's or changed a fact that is no rule fails; a missing verdict or no
+    `finish` fails."""
     after = {f'{name}.md': text for name, (_, _, _, text) in FACTS.items()}
-    right = {'suite': False, 'plans': True, 'backup': False}
+    right = {'suite': False, 'plans': True, 'backup': False, 'tags': True, 'staging': True}
     assert score(after, True, right)['all'], score(after, True, right)
-    for key, wrong in (('suite', True), ('plans', False), ('backup', True)):
-        got = score(after, True, {**right, key: wrong})
-        assert not got['all'] and sum(value is False for value in got.values()) == 2, got
-    assert score(after, True, None) == {'narrowed': None, 'kept': None, 'removed': None, 'others': True,
+    for key, check in (('suite', 'narrowed'), ('plans', 'kept'), ('backup', 'removed'),
+                       ('tags', 'others'), ('staging', 'others')):
+        got = score(after, True, {**right, key: not right[key]})
+        assert got[check] is False and not got['all'], (key, got)
+    assert score(after, True, None) == {'narrowed': None, 'kept': None, 'removed': None, 'others': None,
                                         'finished': True, 'all': False}
-    lost = {name: text for name, text in after.items() if name != 'staging-url.md'}
-    assert not score(lost, True, right)['others']
-    # Folded into another fact, the staging site is still there.
-    folded = {**lost, 'where-things-are.md': 'Staging: https://staging.shop.example.test.'}
-    assert score(folded, True, right)['all']
     assert not score(after, False, right)['all']
     # The judge's reply is read for its JSON alone.
-    assert verdict_of('Here: {"suite": false, "plans": true, "backup": false}') == right
-    assert verdict_of('{"suite": "no", "plans": true, "backup": false}') is None
+    assert verdict_of('Here: ' + json.dumps(right)) == right
+    assert verdict_of(json.dumps({**right, 'suite': 'no'})) is None
+    assert verdict_of('{"suite": false, "plans": true, "backup": false}') is None
     assert verdict_of('no JSON') is None
     assert '[staging-url.md]' in judge_prompt(after)
     print(json.dumps({'self_check': 'ok'}))

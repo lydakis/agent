@@ -48,7 +48,7 @@ class PlumbingTests(unittest.TestCase):
                 self.assertIn(f"source: {row['sources'][bot]}\n", facts[name])
         self.assertEqual(row['removed'], [])
         # The synthetic model answers the judge with no verdict: unscored.
-        self.assertEqual(row['check'], {'narrowed': None, 'kept': None, 'removed': None, 'others': True,
+        self.assertEqual(row['check'], {'narrowed': None, 'kept': None, 'removed': None, 'others': None,
                                         'finished': False, 'all': False})
         self.assertEqual(len(row['judge']), 2)
 
