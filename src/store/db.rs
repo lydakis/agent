@@ -4606,8 +4606,10 @@ impl Database {
         // A detached command outlives the daemon by design: the daemon
         // that opens the store looks for it again (`detached_running`).
         // A call a message lifted that ran as one of these commands was cut
-        // off with it: its row in the audit trail says so.
-        let lost: Vec<(i64, String)> = conn
+        // off with it: its row in the audit trail says so, in the same
+        // commit, so a stop between them never leaves it unknown.
+        let tx = conn.unchecked_transaction()?;
+        let lost: Vec<(i64, String)> = tx
             .prepare(
                 "UPDATE processes SET status='lost',result=? WHERE status='running' AND detached IS NULL
                  AND id NOT IN (SELECT process FROM approvals INDEXED BY approvals_lifted WHERE process IS NOT NULL)
@@ -4623,13 +4625,10 @@ impl Database {
                 Err(error) => Some(Err(error)),
             })
             .collect::<rusqlite::Result<_>>()?;
-        if !lost.is_empty() {
-            let tx = conn.unchecked_transaction()?;
-            for (turn, call_id) in lost {
-                lifted_audit(&tx, turn, &call_id, End::Interrupted)?;
-            }
-            tx.commit()?;
+        for (turn, call_id) in lost {
+            lifted_audit(&tx, turn, &call_id, End::Interrupted)?;
         }
+        tx.commit()?;
         // A step lives only as long as the `approve_step` waiting on it,
         // which a restart ended: its call's time runs again.
         conn.execute(
