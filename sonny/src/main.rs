@@ -11100,13 +11100,16 @@ impl App {
             Err(_) => Err("the listing was dropped".into()),
         };
         self.listing = None;
+        // The daemon took these tiers whether or not the picker is still open.
+        if let Ok(listing) = &answer {
+            keep_listed_speeds(&mut self.listed_speeds, listing);
+        }
         // Closed while it read: what the person did since stands.
         if !(self.picker.as_ref()).is_some_and(|picker| picker.reading.is_some()) {
             return;
         }
         match answer {
             Ok(listing) => {
-                keep_listed_speeds(&mut self.listed_speeds, &listing);
                 let mut picker = self.model_picker(&listing);
                 if let Some(open) = &self.picker {
                     picker.keep(open);
@@ -37372,6 +37375,34 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the picker opens: {:?}", app.notice);
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_lands_after_the_picker_closed_still_says_its_speeds() {
+        let client = daemon_serving(json!({}), |request| match request["op"].as_str() {
+            Some("provider_models") => json!({"providers": {"openai": {
+                "models": [{"id": "gpt-6-luna"}], "speeds": {"gpt-6-luna": ["fast"]}}}}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.model = "openai/gpt-6-luna".into();
+        assert_eq!(app.speeds_of(&app.model), ["standard"]);
+        app.input.set("/model");
+        app.submit().await;
+        app.beside_done().await;
+        // Escape before the listing lands.
+        app.picker = None;
+        for _ in 0..400 {
+            app.listed();
+            if app.listing.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(app.listing.is_none());
+        assert!(app.picker.is_none());
+        assert_eq!(app.speeds_of(&app.model), ["standard", "fast"]);
     }
 
     #[tokio::test]
