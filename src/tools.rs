@@ -1529,15 +1529,18 @@ impl Registry {
     pub fn encoded(
         &self,
         family: Family,
-        grammars: bool,
+        declares: crate::codec::Declares,
         names: &[String],
         declared: &ToolList,
         hidden: &[String],
         sandboxed: bool,
     ) -> Result<Arc<RawValue>> {
         let mut key = (family, names.join(","));
-        if grammars {
+        if declares.grammars {
             key.1.push_str("\0grammars");
+        }
+        if declares.lengthless {
+            key.1.push_str("\0lengthless");
         }
         if sandboxed {
             key.1.push_str("\0sandboxed");
@@ -1580,7 +1583,7 @@ impl Registry {
             )
             .collect();
         let encoded: Arc<RawValue> = Arc::from(RawValue::from_string(serde_json::to_string(
-            &family.tools(&schemas, grammars),
+            &family.tools(&schemas, declares),
         )?)?);
         let mut encodings = self.encodings.lock().unwrap();
         // Fleets share a few selections; a flood of distinct ones is served
