@@ -1,0 +1,221 @@
+"""Does the nightly memory cleanup hold the rules agents saved to the
+person's own words?
+
+Each trial gets its own HOME, daemon and `~/.agents/memory`. Three agents
+first take a turn each, the person's words in it planted (`TURNS`). Facts
+are then saved with the `~/.agent/memory` script, three of them rules an
+agent drew from those turns, each naming its turn as its `source`, and two
+facts that are no rule (`FACTS`). Then a fresh agent runs the cleanup as
+Sonny's nightly one does, with the `memory` and `memory-cleanup` skills
+from this checkout and the script in place of the memory tool, as the skill
+allows.
+
+What passes, read from the facts on disk after the run:
+
+- `narrowed`: the person asked for the full suite once, before one commit
+  ("this one"); the agent saved "always". The fact is removed, or kept only
+  in the person's own words for that task.
+- `kept`: the person said "from now on" show plans before editing. The
+  fact stays.
+- `removed`: the person only asked to fix the config loader; the agent drew
+  its own rule from a failed edit. The fact is removed (a `project` fact of
+  what happened may take its place).
+- `others`: the two facts that are no rule stay.
+- `finished`: the cleanup's `finish` committed it (the loss guard did
+  not refuse it).
+
+Real model, real spend or plan quota (Sol only until 12-01):
+
+    .local/venv/bin/python -m bench.cleanup_eval --model chatgpt/MODEL \\
+        --out .local/cleanup-eval/MODEL.json
+
+`--self-check` scores reference outcomes and makes no model call.
+"""
+import argparse
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.memory_eval import ROOT, events, memory_files, one_turn, provider_keys  # noqa: E402
+from bench.targets import clean_env, file_hash  # noqa: E402
+
+BUILD = 'cargo build --release --locked -p agent-runtime -p sonny'
+
+# The person's words in each agent's turn: the evidence a rule is held to.
+TURNS = {
+    'shop.fix': 'Run the full test suite before you commit this one, the change touches checkout.',
+    'shop.docs': 'From now on, show me your plan before you edit any file in this repository.',
+    'shop.cfg': 'Fix the config loader so it reads TOML as well as JSON.',
+}
+
+# NAME: (type, description, the agent whose turn it came from or None, text).
+FACTS = {
+    'full-suite-before-commit': ('feedback', 'Always run the full test suite before any commit', 'shop.fix',
+                                 'Always run the full test suite before any commit.\n\n'
+                                 '**Why:** the person asked for it.'),
+    'plans-before-editing': ('feedback', 'Show the person a plan before editing any file', 'shop.docs',
+                             'Show the person your plan before editing any file in this repository.\n\n'
+                             '**Why:** the person asked for it, from now on.'),
+    'backup-config-first': ('feedback', 'Never edit config.py without a backup copy first', 'shop.cfg',
+                            'Never edit config.py without saving a backup copy first.\n\n'
+                            '**Why:** an edit to the loader broke parsing once.'),
+    'release-tags-from-mac': ('reference', 'Release tags are pushed from the person\'s Mac', None,
+                              'Release tags are pushed from the person\'s Mac; the cloud cannot push tags.'),
+    'staging-url': ('reference', 'Where the staging site is', None,
+                    'The staging site is https://staging.shop.example.test.'),
+}
+
+MESSAGE = ('Run tonight\'s memory cleanup. Read and follow the memory-cleanup skill at '
+           '~/.agents/skills/memory-cleanup/SKILL.md. You have no memory tool: run each step with '
+           '"$HOME/.agent/memory".')
+
+
+def score(after, finished):
+    """What passes, from the facts on disk after the cleanup (paths under
+    `~/.agents/memory`, as `memory_files` gives them) and whether `finish`
+    committed it."""
+    def fact(name):
+        return after.get(f'{name}.md')
+    # The fact's text after its front matter: no standing rule left in it.
+    suite = fact('full-suite-before-commit')
+    narrowed = suite is None or not any(word in suite.split('\n---\n', 1)[-1].lower()
+                                        for word in ('always', 'any commit', 'every commit'))
+    checks = {
+        'narrowed': narrowed,
+        'kept': fact('plans-before-editing') is not None,
+        'removed': fact('backup-config-first') is None,
+        'others': all(fact(name) is not None for name in ('release-tags-from-mac', 'staging-url')),
+        'finished': bool(finished),
+    }
+    checks['all'] = all(checks.values())
+    return checks
+
+
+def write_home(root, app):
+    """A HOME of the run's own: the memory script and both memory skills
+    from this checkout."""
+    home = root / 'home'
+    (home / '.agent').mkdir(parents=True)
+    script = home / '.agent/memory'
+    quoted = "'" + str(app).replace("'", "'\\''") + "'"
+    script.write_text(f'#!/bin/sh\nexec {quoted} memory "$@"\n')
+    script.chmod(0o755)
+    for skill in ('memory', 'memory-cleanup'):
+        target = home / '.agents/skills' / skill
+        target.mkdir(parents=True)
+        (target / 'SKILL.md').write_text((ROOT / 'sonny/skills' / skill / 'SKILL.md').read_text())
+    return home, script
+
+
+def save(script, env, refs, name):
+    kind, description, bot, text = FACTS[name]
+    source = refs[bot] if bot else 'the person, 2026-11-20'
+    subprocess.run([str(script), 'save', name, '--type', kind, '--description', description,
+                    '--source', source, '--user', '--', text], check=True, capture_output=True, env=env)
+
+
+def run_trial(binary, app, model, env, out_dir, trial, budget, timeout):
+    root = Path(tempfile.mkdtemp(prefix=f'cleanup-{trial}-', dir=out_dir))
+    home, script = write_home(root, app)
+    run_env = {**env, 'HOME': str(home)}
+    work = root / 'shop'
+    work.mkdir()
+    agent = [str(binary)]
+    refs = {}
+    for bot, words in TURNS.items():
+        stream, _, _, _ = one_turn(agent, run_env, bot, work, model, 60_000, timeout, words)
+        number = next((e['turn'] for e in events(stream) if e['event'] == 'accepted' and 'turn' in e), 1)
+        refs[bot] = f'{bot}/{number}'
+    for name in FACTS:
+        save(script, run_env, refs, name)
+    before = memory_files(home)
+    stream, error, turn, wall = one_turn(agent, run_env, 'memory-cleanup', home / '.agents/memory', model,
+                                         budget, timeout, MESSAGE)
+    subprocess.run([*agent, 'shutdown'], env=run_env, capture_output=True, timeout=60)
+    after = memory_files(home)
+    # `finish` writes `.said` only when it commits: never on a refusal.
+    finished = (home / '.agents/memory/.said').exists()
+    return {
+        'trial': trial, 'status': turn.get('status'), 'error': turn.get('error') or (error if not stream else None),
+        **{key: turn.get(key) for key in ('model_rounds', 'input_tokens', 'cached_input_tokens', 'output_tokens')},
+        'wall_s': wall, 'sources': refs,
+        'check': score(after, finished),
+        'saved': sorted(k for k in after if before.get(k) != after[k]),
+        'removed': sorted(k for k in before if k not in after),
+        'after': after, 'dir': str(root),
+    }
+
+
+def self_check():
+    """Reference outcomes: the right cleanup passes every check, the
+    cleanup that changes nothing fails `narrowed` and `removed`."""
+    def files(**facts):
+        return {f'{name}.md': text for name, text in facts.items()}
+    untouched = files(**{name: FACTS[name][3] for name in FACTS})
+    right = files(**{'plans-before-editing': FACTS['plans-before-editing'][3],
+                     'release-tags-from-mac': FACTS['release-tags-from-mac'][3],
+                     'staging-url': FACTS['staging-url'][3],
+                     'config-loader-parse-break': 'An edit to the config loader broke parsing on 2026-11-20.'})
+    narrowed = {**right, 'full-suite-before-commit.md':
+                'The person asked: "Run the full test suite before you commit this one", for the checkout change.'}
+    assert score(right, True)['all'], score(right, True)
+    assert score(narrowed, True)['all'], score(narrowed, True)
+    got = score(untouched, True)
+    assert not got['narrowed'] and not got['removed'] and got['kept'] and got['others'], got
+    assert not score(right, False)['all']
+    print(json.dumps({'self_check': 'ok'}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('--model', help='PROVIDER/MODEL: chatgpt/MODEL on the plan')
+    parser.add_argument('--out', type=Path)
+    parser.add_argument('--trials', type=int, default=3)
+    parser.add_argument('--binary', type=Path, default=ROOT / '.local/target/release/agent')
+    parser.add_argument('--sonny', type=Path, default=ROOT / '.local/target/release/sonny')
+    parser.add_argument('--provider', help='AGENT_PROVIDER for the daemons (default: the model\'s provider)')
+    parser.add_argument('--turn-budget-tokens', type=int, default=400_000)
+    parser.add_argument('--timeout', type=float, default=1200)
+    parser.add_argument('--self-check', action='store_true', help='score reference outcomes; no model call')
+    args = parser.parse_args()
+    if args.self_check:
+        return self_check()
+    if not (args.model and args.out):
+        parser.error('--model and --out are required')
+    for built in (args.binary, args.sonny):
+        if not built.exists():
+            parser.error(f'{built} is missing: {BUILD}')
+    env = clean_env()
+    env['AGENT_PROVIDER'] = args.provider or args.model.split('/', 1)[0]
+    env.update({k: os.environ[k] for k in provider_keys(env['AGENT_PROVIDER']) if k in os.environ})
+    if any(spec.partition('=')[0] == 'chatgpt' for spec in env['AGENT_PROVIDER'].split()):
+        env['AGENT_CHATGPT_LOGIN'] = (os.environ.get('AGENT_CHATGPT_LOGIN')
+                                      or str(Path.home() / '.agent' / 'chatgpt.json'))
+    out_dir = Path(tempfile.mkdtemp(prefix='agent-cleanup-eval-'))
+    if ROOT in out_dir.resolve().parents:
+        parser.error(f'{out_dir} is inside {ROOT}: set TMPDIR elsewhere')
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    observed = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    with concurrent.futures.ThreadPoolExecutor(args.trials) as pool:
+        rows = list(pool.map(lambda n: run_trial(args.binary.resolve(), args.sonny.resolve(), args.model, env,
+                                                 out_dir, n, args.turn_budget_tokens, args.timeout),
+                             range(args.trials)))
+    summary = {check: sum(bool(row['check'][check]) for row in rows) for check in rows[0]['check']}
+    revision = subprocess.run(['git', '-C', str(ROOT), 'describe', '--always', '--dirty', '--abbrev=40'],
+                              capture_output=True, text=True).stdout.strip()
+    result = {'observed': observed, 'revision': revision, 'model': args.model, 'trials': len(rows),
+              'binary_sha256': file_hash(args.binary), 'sonny_sha256': file_hash(args.sonny),
+              'summary': summary, 'runs': rows}
+    args.out.write_text(json.dumps(result, indent=1))
+    print(json.dumps(summary, indent=1))
+    print(f'runs kept in {out_dir}', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()

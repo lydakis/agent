@@ -28,10 +28,6 @@ for a fact the person confirmed or pushed back on that many times. A fact
 confirmed again and again weighs more than one said once. The fact itself
 is `NAME.md` in the same folder.
 
-An index lists every fact, the most needed first: work under way, by name
-and date alone, newest first, then the person's own facts (`user`, `feedback`), then the
-rest, each group the most confirmed and most recently verified first.
-
 ## Reading
 
 An agent made with its folder's instructions starts with the head of both
@@ -131,9 +127,8 @@ it. `check` reports any file that is not a valid fact and an index
 that is out of date; `index` rewrites the index from the facts.
 
 Each night an agent merges duplicates, drops superseded facts and retires
-finished work, following the `memory-cleanup` skill: Sonny schedules it
-when it first opens a lead, and it stays off once the person removes it.
-`~/.agents/memory` is then a local git repository
+finished work, following the `memory-cleanup` skill.
+`~/.agents/memory` is a local git repository
 whose history keeps memory as it was before and after each cleanup. Leave the `cleanup` and `changed`
 commands to that agent.
 
@@ -185,6 +180,11 @@ the fact that holds it and raise its `confirmed` count, or its
 `pushed_back` count when they push back on what it says; one already listed
 there was counted, so it counts nothing again. A save that leaves a count
 out keeps the one the fact had.
+
+A rule for how agents work is the person's: save it in their words and
+with the scope they gave it. One request in one task is no standing rule,
+and neither is a lesson you drew from one case; save what happened as a
+`project` fact instead.
 
 Do not save:
 
