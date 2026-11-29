@@ -861,6 +861,9 @@ pub struct Registry {
     daemon: Arc<Daemon>,
     /// Request encodings per (family, selection); see `encoded`.
     encodings: Encodings,
+    /// Bytes of tool output being made into results off the runtime at
+    /// once; see `off_runtime`.
+    heavy: Arc<Semaphore>,
     /// How a bot's own tools reach the daemon, as that bot ([`Agents`]).
     requests: Option<Requests>,
 }
@@ -1498,6 +1501,7 @@ impl Registry {
             environment: Arc::new(Vec::new()),
             daemon: Arc::default(),
             encodings: Arc::default(),
+            heavy: Arc::new(Semaphore::new(heavy_bytes())),
             requests: None,
             spawn_models: Arc::from(""),
         })
@@ -2643,7 +2647,8 @@ impl Registry {
                 let none = Default::default();
                 let domains = sandbox.as_deref().map_or(&none, |policy| &policy.domains);
                 let page = fetch::fetch(url, domains).await?;
-                Ok(self.fetched(page))
+                self.off_runtime(page.text.len(), move |registry| registry.fetched(page))
+                    .await
             }
             Prepared::Shell {
                 command,
@@ -3000,7 +3005,12 @@ impl Registry {
             };
             // The streams' files are finished with no process slot held.
             tokio::join!(stdout.settle(), stderr.settle());
-            Ok(registry.shell_outcome(stdout, stderr, exit, elapsed))
+            let bytes = stdout.len() + stderr.len();
+            registry
+                .off_runtime(bytes, move |registry| {
+                    registry.shell_outcome(stdout, stderr, exit, elapsed)
+                })
+                .await
         }
     }
 
@@ -3064,7 +3074,12 @@ impl Registry {
                 };
                 // The streams' files are finished with no process slot held.
                 tokio::join!(stdout.settle(), stderr.settle());
-                Ok(registry.shell_outcome(stdout, stderr, exit, elapsed))
+                let bytes = stdout.len() + stderr.len();
+                registry
+                    .off_runtime(bytes, move |registry| {
+                        registry.shell_outcome(stdout, stderr, exit, elapsed)
+                    })
+                    .await
             };
             // Its agent killed it: dropped, which kills its group. A kill
             // that came before it began wins, so it never starts.
@@ -3941,6 +3956,48 @@ fn load_average() -> Option<f64> {
     // SAFETY: getloadavg writes at most the one sample asked for.
     let read = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) };
     (read == 1).then_some(load[0])
+}
+
+/// Output up to this many bytes becomes a result on the runtime's thread.
+/// Past it, decoding and copying the streams runs on a blocking thread: a
+/// MiB of invalid UTF-8 takes most of a millisecond to decode.
+const INLINE_BYTES: usize = 64 * 1024;
+
+/// Bytes of output worked on by blocking threads at once: a few of the
+/// largest results for each logical CPU, so a burst of large outputs waits
+/// its turn rather than taking every blocking thread.
+fn heavy_bytes() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (cpus * 2 * (ARTIFACT_BYTES + PREVIEW_BYTES)).min(u32::MAX as usize)
+}
+
+impl Registry {
+    /// Run `work` over `bytes` of output: here when they are few, or else on
+    /// a blocking thread once the bytes being worked on there leave room,
+    /// as Tokio's `spawn_blocking` is meant for CPU-bound work.
+    async fn off_runtime<T: Send + 'static>(
+        &self,
+        bytes: usize,
+        work: impl FnOnce(&Registry) -> T + Send + 'static,
+    ) -> Result<T> {
+        if bytes <= INLINE_BYTES {
+            return Ok(work(self));
+        }
+        let wanted = bytes.min(heavy_bytes()) as u32;
+        let permit = self
+            .heavy
+            .clone()
+            .acquire_many_owned(wanted)
+            .await
+            .map_err(|_| Error::new("tool_scheduler_closed"))?;
+        let registry = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work(&registry)
+        })
+        .await
+        .map_err(|_| Error::new("tool_outcome_failed"))
+    }
 }
 
 /// What a stream wrote, bounded: all of it up to `ARTIFACT_BYTES`, past
