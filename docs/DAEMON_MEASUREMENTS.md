@@ -13968,3 +13968,51 @@ branch:
   most with the shared container: its lone-submit CPU spans 24 to 46 ms on
   main and 25 to 54 on the branch over 20 runs each, and after two rounds
   read +20% and +32%, after four +13% and +18%.
+
+## Blank text left out inside tool results
+
+The request filter from #1147 now also leaves whitespace-only text blocks
+out of a `tool_result` block's content array, where a tool's words sit
+beside its pictures. A result left with nothing goes as `""`. The quick
+search for text that could be blank now runs on each block too, so a
+picture is never parsed. Microbenchmark of `without_blank_text` per item,
+release build, main (98d7abc) against the head in the same binary, median
+of 5 runs of 20,000 calls, Linux x86_64, 2026-11-29:
+
+| Item | Bytes | Main | Head |
+| --- | ---: | ---: | ---: |
+| Text, nothing that could be blank | 4,058 | 3,268 ns | 3,260 ns |
+| Tool result as a string | 4,081 | 3,268 ns | 3,247 ns |
+| Text starting with a space, and a tool call | 4,115 | 1,642 ns | 1,613 ns |
+| Tool result: words starting with a space, a 40 KB picture | 44,186 | 12,698 ns | 15,720 ns |
+| Tool result: blank words, a 40 KB picture | 40,186 | 11,751 ns (sent, refused) | 18,327 ns (left out) |
+
+Only a tool result with pictures and words that could be blank pays for
+the extra read, about 3 µs per item. A result whose words are blank costs
+more because it is rewritten, and main sent it as it was, which the API
+refused.
+
+The matched screen from the CI Perf job (`bench/perf_gate.py`), base main
+(98d7abc) against the head (1c01189, the same code as here), release build,
+synthetic model, the CI runner, 2026-11-29:
+
+| Screen | Row | Main | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| `bench.admission_burst` | Lone submit CPU | 26.371 ms | 26.490 ms | +0.5% |
+| `bench.admission_burst` | Burst submit p99 | 2.907 ms | 2.917 ms | +0.3% |
+| `bench.completion_burst` | Release to terminal p99 | 7.000 ms | 7.120 ms | +1.7% |
+| `bench.footprint` | Idle RSS | 17.949 MiB | 18.076 MiB | +0.7% |
+| `bench.footprint` | Per idle bot | 1.998 KiB | 2.064 KiB | +3.3% |
+| `bench.footprint` | RSS after a turn each | 43.215 MiB | 50.520 MiB | +16.9% |
+| `bench.footprint` | CPU per turn | 0.640 ms | 0.671 ms | +4.9% |
+| `bench.lifecycle` | Daemon CPU | 0.365 s | 0.370 s | +1.4% |
+| `bench.lifecycle` | Turn p95 | 573.013 ms | 574.558 ms | +0.3% |
+| `bench.lifecycle` | Peak RSS | 27.527 MiB | 27.738 MiB | +0.8% |
+
+Store jobs per turn are unchanged on every screen, and the gate passed with
+no warning. The gate warns only when the head's median is 15% past the
+base's and its best run is worse than the base's worst. "RSS after a turn
+each" moved +16.9% with no warning, so its runs overlap the base's. The same
+row moved -10.2% on #1147's screen. None of these screens' requests holds a
+tool result with pictures, so the filter takes its quick search and copies
+every item as before.

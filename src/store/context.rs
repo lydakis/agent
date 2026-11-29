@@ -311,31 +311,19 @@ pub fn without_thinking(item: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Whether `c` is whitespace to JavaScript's `String.prototype.trim`, the
-/// test Pi leaves blank text out by: a zero-width space (U+200B) is not.
-fn trimmed(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
-
 /// A Messages item without its blank text blocks, whose text is only
-/// whitespace: the API refuses them ("text content blocks must contain
-/// non-whitespace text"), so Pi leaves them out of each request it builds,
-/// and an emptied message with them (pi-mono
+/// whitespace ([`agent_client::blank_text`]): the API refuses them ("text
+/// content blocks must contain non-whitespace text"), so Pi leaves them out
+/// of each request it builds, and an emptied message with them (pi-mono
 /// packages/ai/src/api/anthropic-messages.ts `convertMessages`, read
-/// 2026-11-18). The stored item keeps them. `None` when it holds none;
-/// empty when they are all it holds; otherwise the item with spaces after
-/// its content in their place, as long as it is stored, so a request sends
-/// the length the store counted.
+/// 2026-11-18). Inside a tool result's content they go too, as Pi's Bedrock
+/// requests leave them out (bedrock-converse-stream.ts
+/// `convertToolResultContent`, read 2026-11-29); a result they emptied goes
+/// as no words, `""`, as a result with neither words nor pictures is
+/// stored. The stored item keeps them. `None` when it holds none; empty
+/// when they are all it holds; otherwise the item with spaces after its
+/// content in their place, as long as it is stored, so a request sends the
+/// length the store counted.
 pub(crate) fn without_blank_text(item: &[u8]) -> Option<Vec<u8>> {
     #[derive(serde::Deserialize)]
     struct Message<'a> {
@@ -344,40 +332,14 @@ pub(crate) fn without_blank_text(item: &[u8]) -> Option<Vec<u8>> {
         #[serde(borrow)]
         content: &'a serde_json::value::RawValue,
     }
-    #[derive(serde::Deserialize)]
-    struct Block<'a> {
-        #[serde(rename = "type", borrow)]
-        kind: std::borrow::Cow<'a, str>,
-        #[serde(borrow)]
-        text: Option<std::borrow::Cow<'a, str>>,
-    }
     let encoded = std::str::from_utf8(item).ok()?;
-    // Most items have no text that could be blank: one starts with a quote
-    // (empty), an escape, a space or a character past ASCII. The search
-    // skips parsing the rest.
-    const TEXT: &str = r#""text":""#;
-    if !encoded.match_indices(TEXT).any(|(at, _)| {
-        matches!(
-            item.get(at + TEXT.len()),
-            Some(b'"' | b'\\' | b' ' | 0x80..)
-        )
-    }) {
+    if !may_be_blank(encoded) {
         return None;
     }
     let message: Message<'_> = serde_json::from_str(encoded).ok()?;
     let blocks: Vec<&serde_json::value::RawValue> =
         serde_json::from_str(message.content.get()).ok()?;
-    let kept: Vec<_> = blocks
-        .iter()
-        .filter(|block| {
-            !serde_json::from_str::<Block<'_>>(block.get()).is_ok_and(|block| {
-                block.kind == "text" && block.text.is_some_and(|text| text.chars().all(trimmed))
-            })
-        })
-        .collect();
-    if kept.len() == blocks.len() {
-        return None;
-    }
+    let kept = without_blank_blocks(&blocks)?;
     if kept.is_empty() {
         return Some(Vec::new());
     }
@@ -386,17 +348,175 @@ pub(crate) fn without_blank_text(item: &[u8]) -> Option<Vec<u8>> {
     let end = start + message.content.get().len();
     let mut out = Vec::with_capacity(item.len());
     out.extend_from_slice(&item[..start]);
-    out.push(b'[');
-    for (index, block) in kept.iter().enumerate() {
-        if index != 0 {
-            out.push(b',');
-        }
-        out.extend_from_slice(block.get().as_bytes());
-    }
-    out.push(b']');
+    joined(&mut out, &kept);
     out.resize(end, b' ');
     out.extend_from_slice(&item[end..]);
     Some(out)
+}
+
+/// Whether `encoded` may hold blank text. Most items and blocks have no
+/// text that could be: one starts with a quote (empty), an escape, a space
+/// or a character past ASCII. The search skips parsing the rest, pictures
+/// among them.
+fn may_be_blank(encoded: &str) -> bool {
+    const TEXT: &str = r#""text":""#;
+    encoded.match_indices(TEXT).any(|(at, _)| {
+        matches!(
+            encoded.as_bytes().get(at + TEXT.len()),
+            Some(b'"' | b'\\' | b' ' | 0x80..)
+        )
+    })
+}
+
+/// `blocks`, a content array's, without their blank text and with each
+/// tool result's own content without its blank text; `None` when that
+/// leaves them as they are.
+fn without_blank_blocks<'a>(
+    blocks: &[&'a serde_json::value::RawValue],
+) -> Option<Vec<std::borrow::Cow<'a, str>>> {
+    use std::borrow::Cow;
+    #[derive(serde::Deserialize)]
+    struct Block<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: Cow<'a, str>,
+        #[serde(borrow)]
+        text: Option<Cow<'a, str>>,
+        #[serde(borrow, default)]
+        content: Blocks<'a>,
+    }
+    let mut changed = false;
+    let mut kept = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let raw = block.get();
+        if !may_be_blank(raw) {
+            kept.push(Cow::Borrowed(raw));
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Block<'a>>(raw) else {
+            kept.push(Cow::Borrowed(raw));
+            continue;
+        };
+        if parsed.kind == "text"
+            && parsed
+                .text
+                .is_some_and(|text| agent_client::blank_text(&text))
+        {
+            changed = true;
+            continue;
+        }
+        let inner = &parsed.content.0;
+        let (Some(first), Some(last)) = (inner.first(), inner.last()) else {
+            kept.push(Cow::Borrowed(raw));
+            continue;
+        };
+        let Some(inner_kept) = (parsed.kind == "tool_result")
+            .then(|| without_blank_blocks(inner))
+            .flatten()
+        else {
+            kept.push(Cow::Borrowed(raw));
+            continue;
+        };
+        changed = true;
+        // The result as stored, its content array in place: from the `[`
+        // before its first block to the `]` after its last, only
+        // whitespace between.
+        let at = |value: &serde_json::value::RawValue| {
+            value.get().as_ptr() as usize - raw.as_ptr() as usize
+        };
+        let start = raw[..at(first)].rfind('[')?;
+        let end = at(last) + last.get().len();
+        let end = end + raw[end..].find(']')? + 1;
+        let mut out = String::with_capacity(raw.len());
+        out.push_str(&raw[..start]);
+        match inner_kept.is_empty() {
+            true => out.push_str("\"\""),
+            false => {
+                // Whole blocks of valid JSON, so valid UTF-8.
+                let mut bytes = Vec::new();
+                joined(&mut bytes, &inner_kept);
+                out.push_str(std::str::from_utf8(&bytes).ok()?);
+            }
+        }
+        out.push_str(&raw[end..]);
+        kept.push(Cow::Owned(out));
+    }
+    changed.then_some(kept)
+}
+
+/// A block's `content` when it is an array: its blocks, read once with
+/// the block. Anything else is none.
+#[derive(Default)]
+struct Blocks<'a>(Vec<&'a serde_json::value::RawValue>);
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Blocks<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Blocks<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a block's content")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut blocks = Vec::new();
+                while let Some(block) = seq.next_element::<&'de serde_json::value::RawValue>()? {
+                    blocks.push(block);
+                }
+                Ok(Blocks(blocks))
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(Blocks::default())
+            }
+            fn visit_borrowed_str<E>(self, _: &'de str) -> std::result::Result<Self::Value, E> {
+                Ok(Blocks::default())
+            }
+            fn visit_string<E>(self, _: String) -> std::result::Result<Self::Value, E> {
+                Ok(Blocks::default())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(Blocks::default())
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(Blocks::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(Blocks::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(Blocks::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(Blocks::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(Blocks::default())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// `blocks` written as a JSON array.
+fn joined(out: &mut Vec<u8>, blocks: &[std::borrow::Cow<'_, str>]) {
+    out.push(b'[');
+    for (index, block) in blocks.iter().enumerate() {
+        if index != 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(block.as_bytes());
+    }
+    out.push(b']');
 }
 
 /// Whether `item` is a Responses reasoning item, which a request leaves
@@ -972,11 +1092,91 @@ mod tests {
         // Items without blank text, and a Responses item, go as stored.
         for item in [
             &br#"{"content":[{"type":"text","text":"hi"}],"role":"assistant"}"#[..],
-            br#"{"content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":" "}]}],"role":"user"}"#,
+            br#"{"content":[{"type":"tool_result","tool_use_id":"t","content":" "}],"role":"user"}"#,
+            br#"{"content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"\u200b"}]}],"role":"user"}"#,
             br#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":" "}]}"#,
             br#"{"type":"function_call_output","call_id":"c","output":" "}"#,
         ] {
             assert_eq!(without_blank_text(item), None, "{}", String::from_utf8_lossy(item));
         }
+    }
+    #[test]
+    fn blank_text_inside_a_tool_result_is_left_out_and_the_result_stays() {
+        let sent = |item: &[u8]| {
+            let sent = without_blank_text(item).unwrap();
+            assert_eq!(sent.len(), item.len());
+            serde_json::from_slice::<serde_json::Value>(&sent).unwrap()
+        };
+        let picture = Image {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        };
+        let png = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}});
+        // A whitespace lead and a whitespace part beside a picture, as a
+        // tool's result is stored with them.
+        let item = Family::Anthropic
+            .tool_result_item_with(
+                "t",
+                false,
+                " \n",
+                &[
+                    crate::codec::Part::Image(picture.clone()),
+                    crate::codec::Part::Text {
+                        text: "\t\n ".into(),
+                    },
+                    crate::codec::Part::Text {
+                        text: "kept".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            sent(&item),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t",
+                "content":[png, {"type":"text","text":"kept"}]}]})
+        );
+        // Its other fields and the blocks beside it stay as stored.
+        let item = br#"{"content":[{"type":"text","text":" "},{"type":"tool_result","tool_use_id":"t","is_error":true,"content":[{"type":"text","text":"\u3000"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]},{"type":"text","text":"after"}],"role":"user"}"#;
+        assert_eq!(
+            sent(item),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t","is_error":true,
+                "content":[png]},{"type":"text","text":"after"}]})
+        );
+        // A result of blank text alone goes as no words.
+        let item = br#"{"content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":" "},{"type":"text","text":"\n"}]}],"role":"user"}"#;
+        assert_eq!(
+            sent(item),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":""}]})
+        );
+        // A Responses result translated for an Anthropic model, whose
+        // words between pictures are blank.
+        let responses = Family::Responses
+            .tool_result_item_with(
+                "c",
+                false,
+                "lead",
+                &[
+                    crate::codec::Part::Image(picture),
+                    crate::codec::Part::Text { text: " ".into() },
+                ],
+            )
+            .unwrap();
+        let mut translator = crate::translate::Translator::new(
+            Family::Responses,
+            Family::Anthropic,
+            Default::default(),
+        );
+        translator
+            .item(br#"{"type":"function_call","call_id":"c","name":"exec","arguments":"{}"}"#)
+            .unwrap();
+        let translated = translator.item(&responses).unwrap();
+        let [translated] = translated.as_slice() else {
+            panic!("{translated:?}")
+        };
+        let sent = sent(translated);
+        assert_eq!(
+            sent["content"][0]["content"],
+            json!([{"type":"text","text":"lead"}, png])
+        );
     }
 }
