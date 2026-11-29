@@ -519,8 +519,11 @@ async fn tonight(
                 night.n = n;
                 night.bot = format!("{AGENT}-{n}");
             }
+            // Any other failure keeps the night: the daemon may have made
+            // the agent and lost the answer, and the next run asks again
+            // under the same request, getting that agent.
             Err(error) => {
-                state.running = None;
+                state.running = Some(night.clone());
                 keep(home, state)?;
                 return Err(error);
             }
@@ -1037,6 +1040,58 @@ mod tests {
         );
         assert!(!night_of(&home, Some("00ab"), "memory-cleanup", 30));
         assert!(!night_of(&home, Some("00ab"), "p.lead", 30));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_create_that_failed_keeps_its_night_so_the_next_run_asks_again_the_same() {
+        let home = home("create-lost");
+        std::fs::create_dir_all(memory_root(&home)).unwrap();
+        let schedule = Schedule {
+            cron: NIGHTLY.into(),
+            model: "openai/mini".into(),
+            effort: None,
+            speed: None,
+        };
+        let mut state = State {
+            next: 5,
+            ..State::default()
+        };
+        let failing = crate::tests::daemon_answering(|request| match request["op"].as_str() {
+            Some("create") => json!({"error": "internal", "detail": "lost"}),
+            other => panic!("asked {other:?}"),
+        })
+        .await;
+        assert!(
+            tonight(&failing, &home, &schedule, &mut state)
+                .await
+                .is_err()
+        );
+        let kept = read_state(&home).running.unwrap();
+        assert_eq!((kept.n, kept.id), (5, None));
+        // The next run asks under the same request.
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            seen.lock().unwrap().push(request.clone());
+            match request["op"].as_str() {
+                Some("create") => json!({"bot_id": 50}),
+                Some("submit") => json!({"message": 1, "turn": 1}),
+                Some("wait") => {
+                    let handle = request["handles"][0].as_str().unwrap().to_owned();
+                    json!({"results": {handle: {"status": "completed", "error": null}}})
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        let mut state = read_state(&home);
+        tonight(&client, &home, &schedule, &mut state)
+            .await
+            .unwrap();
+        let log = asked.lock().unwrap().clone();
+        assert_eq!(log[0]["request_id"], "memory-cleanup-night-5");
+        assert_eq!(state.last.as_ref().unwrap().n, 5);
         std::fs::remove_dir_all(home).unwrap();
     }
 
