@@ -1638,7 +1638,9 @@ fn parts(text: String, pictures: Vec<Picture>) -> Value {
     let said = |words: &mut String, parts: &mut Vec<Value>| {
         words.retain(|c| c != CLOSE);
         let kept = words.trim_matches('\n');
-        if !kept.is_empty() {
+        // Blank words, as the daemon leaves them out of a request, are
+        // not sent: the API refuses a text block of only whitespace.
+        if !agent_client::blank_text(kept) {
             parts.push(json!({"type": "text", "text": kept}));
         }
         words.clear();
@@ -4688,6 +4690,23 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
             json!([{"type": "text", "text": "a\n0\n…cut…\n\nb"},
                 {"type": "image", "media_type": "image/png", "data": "1"},
                 {"type": "text", "text": "c"}])
+        );
+    }
+
+    #[test]
+    fn blank_words_between_pictures_are_not_sent() {
+        let picture = |n: u8| Picture {
+            media_type: "image/png",
+            data: n.to_string(),
+            bytes: 1,
+        };
+        let text = format!(" \t\n{OPEN}0{CLOSE}\u{3000}\n{OPEN}1{CLOSE}\u{200b}");
+        let shown = parts(text, vec![picture(0), picture(1)]);
+        assert_eq!(
+            shown,
+            json!([{"type": "image", "media_type": "image/png", "data": "0"},
+                {"type": "image", "media_type": "image/png", "data": "1"},
+                {"type": "text", "text": "\u{200b}"}])
         );
     }
 

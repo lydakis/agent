@@ -1655,7 +1655,7 @@ async fn run(
                     .map_err(|_| Error::new("storage_error"))??
                     .ok_or(Error::new("artifact_not_found"))?,
                 };
-                Ok(Outcome::text(registry.redact_text(page)))
+                Ok(Outcome::text(page))
             }
             prepared @ (Prepared::Echo(_)
             | Prepared::Read { .. }

@@ -4529,7 +4529,7 @@ mod tests {
         let dir = login::tests::temp("login-headers");
         let path = dir.join("chatgpt.json");
         login::tests::save(&path, "synthetic-token");
-        let login = Arc::new(login::Login::open(&path, None).unwrap());
+        let login = Arc::new(login::Login::open(&path).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (seen, head) = tokio::sync::oneshot::channel();
@@ -4711,7 +4711,7 @@ mod tests {
         )])
         .await;
         let login = Arc::new(
-            login::Login::open(&path, None)
+            login::Login::open(&path)
                 .unwrap()
                 .with_token_url(&token_url)
                 .unwrap(),
@@ -4797,7 +4797,7 @@ mod tests {
         let dir = login::tests::temp("socket-relogin");
         let path = dir.join("chatgpt.json");
         login::tests::save(&path, "first");
-        let login = Arc::new(login::Login::open(&path, None).unwrap());
+        let login = Arc::new(login::Login::open(&path).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (seen, mut upgrades) = tokio::sync::mpsc::unbounded_channel();
@@ -4883,7 +4883,7 @@ mod tests {
         let dir = login::tests::temp("socket-long");
         let path = dir.join("chatgpt.json");
         login::tests::save(&path, "token");
-        let login = Arc::new(login::Login::open(&path, None).unwrap());
+        let login = Arc::new(login::Login::open(&path).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let piece = "x".repeat(1024 * 1024);
@@ -5024,9 +5024,8 @@ mod tests {
         login::tests::save(&path, "stale");
         let (token_url, _bodies) =
             login::tests::token_server(vec![(400, r#"{"error":"invalid_grant"}"#.into())]).await;
-        let credentials = crate::tools::Credentials::default();
         let login = Arc::new(
-            login::Login::open(&path, Some(credentials.clone()))
+            login::Login::open(&path)
                 .unwrap()
                 .with_token_url(&token_url)
                 .unwrap(),
@@ -5068,7 +5067,7 @@ mod tests {
         );
         assert!(!detail.contains("stale"));
         // Signed in again: the refusal becomes a retryable error, and the
-        // retry carries the new token, which is redacted from then on.
+        // retry carries the new token.
         login::tests::save(&path, "fresh");
         let error = provider
             .complete(request(), |_| async { Ok(()) })
@@ -5081,14 +5080,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(completion.items.len(), 1);
-        assert_eq!(
-            credentials.redact("stale fresh".into()),
-            "[redacted by agent] [redacted by agent]"
-        );
         assert!(
             Provider::new(Transport::new(0, 1).unwrap(), Family::Anthropic, &url, None)
                 .unwrap()
-                .with_login(Arc::new(login::Login::open(&path, None).unwrap()))
+                .with_login(Arc::new(login::Login::open(&path).unwrap()))
                 .is_err()
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -5099,7 +5094,7 @@ mod tests {
         let dir = login::tests::temp("admission-login");
         let path = dir.join("chatgpt.json");
         login::tests::save(&path, "stale");
-        let login = Arc::new(login::Login::open(&path, None).unwrap());
+        let login = Arc::new(login::Login::open(&path).unwrap());
         let transport = Transport::new(1, 1).unwrap();
         let admission = transport.starting.acquire().await.unwrap();
         let url = gated("fresh").await;
@@ -5644,7 +5639,7 @@ mod tests {
         let key = tiers(url, "gpt-6.1-sol");
         let chatgpt = Provider::new(transport.clone(), Family::Responses, url, None)
             .unwrap()
-            .with_login(Arc::new(login::Login::open(&path, None).unwrap()))
+            .with_login(Arc::new(login::Login::open(&path).unwrap()))
             .unwrap();
         assert_eq!(key, Tiers::BOTH);
         assert_eq!(chatgpt.tiers("gpt-6.1-sol"), Tiers::FAST);

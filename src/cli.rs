@@ -698,7 +698,7 @@ fn print_flags(flags: &str) {
             ),
             "--outcome" => (
                 "OUTCOME",
-                "Only calls that ended so: completed, failed, denied or unknown",
+                "Only calls that ended so: completed, failed, denied, interrupted or unknown",
             ),
             "--tool" => ("NAME", "Only calls of this tool, or steps of this name"),
             "--before" => (

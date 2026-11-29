@@ -2035,8 +2035,13 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   its thread reaches (everyone who read it or posted in it; a post to an
   empty board stays small), and a tool call twinkles in cyan in a shape for
   its kind (a shell's streak across, a file's up and down, the web's
-  corners, any other tool's star). An agent at rest is a single dot; a
-  working one is a block that breathes, slowly, from muted to bright,
+  corners, any other tool's star). An agent at rest is a single dot,
+  plain for the hour after it last did anything (its last turn's end, or
+  its making if it never ran), muted for the rest of that day and faint
+  after, as a dot folded into a cloud is, so what worked this hour stands
+  out; it never leaves the sky, and a lead, a star a message just lit and
+  what needs you or failed keep their look. A replay goes by the tape's
+  time. A working one is a block that breathes, slowly, from muted to bright,
   four dots, two by two; once its turn has run an hour, counted from its
   start, waits included, it is sixteen, four by four, two whole cells side
   by side, breathing the same way. A name
@@ -2118,6 +2123,8 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   ![/sky with each agent in its model's colour](../docs/sonny/sky-models.png)
 
   ![/sky folded at 10,000 agents](../docs/sonny/sky-10000.png)
+
+  ![/sky at rest: the agents that worked this hour plain, today's muted, the rest faint](../docs/sonny/sky-rest.png)
 
   ![/sky replaying, the web of who had talked there from the start and the haiku up then](../docs/sonny/sky-replay.gif)
 

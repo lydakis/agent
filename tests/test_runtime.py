@@ -3640,6 +3640,32 @@ class RuntimeTests(ModelFixture):
         outputs = {i['call_id']: i['output'] for i in history if i.get('type') == 'function_call_output'}
         self.assertIn('process_interrupted', outputs['script-0'])
         self.assertIn('after the crash', outputs['script-0.1'])
+        # The trail says the cut-off call was interrupted, the next one ran.
+        rows = client.request('audit', bot='Bob')['result']['rows']
+        ends = {r['call_id']: r['outcome'] for r in rows if r['turn'] == turn}
+        self.assertEqual(ends, {'script-0': 'interrupted', 'script-0.1': 'completed'})
+        [cut] = [r for r in rows if r['call_id'] == 'script-0']
+        self.assertGreaterEqual(cut['ms'], 0)
+
+    def test_an_interrupted_shell_call_is_interrupted_in_the_trail_with_the_time_it_ran(self):
+        self.model.call_script = [('shell', {'command': 'echo started > marker; sleep 30'})]
+        client = self.client('echo,shell')
+        client.request('create', bot='Bob', workspace=str(self.path))
+        turn = client.request('submit', bot='Bob', request_id='cut', prompt='script')['result']['message']
+        deadline = time.monotonic() + 3
+        while not (self.path / 'marker').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue((self.path / 'marker').exists())
+        # Running, its row is the only one still unknown.
+        running = client.request('audit', bot='Bob', outcome='unknown')['result']['rows']
+        self.assertEqual([r['call_id'] for r in running], ['script-0'])
+        time.sleep(.05)
+        client.request('interrupt', bot='Bob', turn=turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'interrupted')
+        [row] = client.request('audit', bot='Bob', outcome='interrupted')['result']['rows']
+        self.assertEqual((row['call_id'], row['tool']), ('script-0', 'shell'))
+        self.assertGreaterEqual(row['ms'], 50)
+        self.assertEqual(client.request('audit', bot='Bob', outcome='unknown')['result']['rows'], [])
 
     def test_each_call_takes_effect_once_whichever_side_of_it_the_daemon_dies(self):
         # Two kills in one turn, each call appending its receipt: one while
@@ -3862,17 +3888,17 @@ class RuntimeTests(ModelFixture):
         # Assert booleans so even a failed test never prints the credential value.
         self.assertTrue(json.loads(output)['stdout'] == 'unset:preserved')
         self.assertFalse(sentinel in output)
-        # A synthetic fixture also exercises exact-value redaction independently
-        # of environment filtering. No actual provider secret is used.
+        # What a command prints of it reaches the result as printed, as in
+        # Codex: the environment keeps it out, not a mask on the output. A
+        # synthetic fixture; no actual provider secret is used.
         (self.path / 'synthetic-value.txt').write_text(sentinel)
-        turn = client.request('submit', bot='Bob', request_id='redaction',
+        turn = client.request('submit', bot='Bob', request_id='printed',
             prompt='shell:cat synthetic-value.txt')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        for event in events:
-            if 'node' in event['data']:
-                item = node_item(client, 'Bob', event['data']['node'])['result']
-                self.assertFalse(sentinel in json.dumps(item))
+        node = [e['data']['node'] for e in events if e['event'] == 'tool_completed'][-1]
+        output = node_item(client, 'Bob', node)['result']['output']
+        self.assertTrue(json.loads(output)['stdout'] == sentinel)
         self.assertEqual(len(self.model.auth_checks), 4)
         self.assertTrue(all(self.model.auth_checks))
 

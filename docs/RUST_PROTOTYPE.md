@@ -619,8 +619,8 @@ shown. Its pieces go through a short line to a writer that writes them in
 batches on blocking workers, so the runtime's thread never waits on the disk
 and a quiet stream holds no worker; a full line makes the command wait, and a
 command that has ended is waited for while its streams wait on the disk. The
-writer redacts as it goes, exactly as the whole would be redacted however the
-stream is cut, holding only the end that may begin a credential. A stream stops being written at
+writer writes the stream as it was printed, as text: a character cut across
+reads waits for the rest of it. A stream stops being written at
 1 GiB, and its result says how many bytes the file holds and how many it does
 not. A stream within 1 MiB never reaches the writer: its file is written once,
 after the command, as below.
@@ -821,9 +821,8 @@ a request signed before the machine slept, retries at once as
 `provider_signature_expired`, signed again with the time now. So does any
 other 401 or 403 whose `Date` header is more than four minutes from when
 the request was signed, the AWS SDK for Java's skew rule.
-Bedrock URLs must be https; the key id, secret and session token are
-redacted from tool output and, from the environment, kept out of shells, as
-are the `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_REGION` and
+Bedrock URLs must be https; the environment variables that carry the key
+id, secret and session token are kept out of shells, as are the `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_REGION` and
 `AWS_DEFAULT_REGION` that picked them: a bot's AWS commands choose their
 own. Mantle takes
 the body unsigned; runtime signs its SHA-256, so a runtime call reads its
@@ -870,8 +869,7 @@ refused refresh answers `provider_login_expired`, naming the file and
 `agent login chatgpt` (for `invalid_client`, to delete the file and register
 again); a 5xx or 429 from the token endpoint keeps the token
 set and is retried with backoff (a 429 as `provider_login_throttled`). A
-sign-in takes the same lock before writing. Every token in the file is
-redacted from tool output. Requests on the plan group the bot's tools in one namespace, `agent`, since
+sign-in takes the same lock before writing. Requests on the plan group the bot's tools in one namespace, `agent`, since
 the route takes function tools only grouped or as `additional_tools`; a call
 comes back naming it and is replayed as it came. They carry no
 `max_output_tokens`, which it refuses,
@@ -2135,7 +2133,7 @@ next steer (`refused`, each `{name, arguments}`, `arguments_truncated`
 when cut; one refused after words left out is left out with them), so a reader can tell a go-ahead that followed a refusal from
 one that came before it. This turn's prompt and steers carry `reply`,
 the end of the bot's last message before them within 2 KiB
-(`{text, truncated?}`), with secrets redacted before the end is kept: its
+(`{text, truncated?}`), as it was said: its
 last of the turn before for the prompt, and one since the previous words
 for a steer; absent when there is none. It is the question a bare "yes"
 answers. Refused calls and
@@ -2909,8 +2907,7 @@ bot's still running answers `process_not_running`.
 runs and the last lines it wrote, `{handle, folder, lines}`, while it
 runs: `lines` (default 10, at most 200) of its newest 16 KiB of output,
 both streams as they came, escape sequences and control characters left
-out, a line a carriage return rewrote as it ended, redacted as its result
-is. A line cut where older output was let go is left out. Nothing is taken
+out, a line a carriage return rewrote as it ended. A line cut where older output was let go is left out. Nothing is taken
 from what its agent reads. The daemon keeps that 16 KiB beside what the
 command's result keeps, for each such command while it runs, a command
 that yielded to the background included. A detached command's output goes
@@ -3397,14 +3394,10 @@ retained up to 1 MiB, past that their first and last 512 KiB; beyond 64 KiB the
 model receives a head and tail with the omission stated and the retained stream
 is stored as an artifact retrievable through the `artifact` operation. A bot with
 an `outputs` folder keeps the whole stream there instead, written as the command
-runs, up to 1 GiB (see [retained outputs](#retained-outputs)). Output is redacted before it is stored or sent,
-artifacts included, as every tool's result is: each credential the daemon
-holds, wherever it appears, becomes `[redacted by agent]`. Nothing else is:
-as in Codex, no field name or key block is guessed at, so a value a program
-masked itself is the program's own masking. A command's or a fetched page's output
-over 64 KiB is redacted on a blocking thread rather than the runtime's (a
-MiB takes under 1 ms), and those threads work on at most two of the largest
-results per logical CPU at once. Results include separate output, exit code, and
+runs, up to 1 GiB (see [retained outputs](#retained-outputs)). Output is
+stored and sent as the command printed it, artifacts included, as every
+tool's result is and as Codex sends a command's output: nothing in it is
+masked (see [SECURITY.md](../SECURITY.md)). Results include separate output, exit code, and
 success status. Nonzero exit is a recorded tool result. A command's return,
 the timeout of a background command or a step, or overflow kills its owned process group, so a process it started
 with `&` does not outlive it; the tool description tells the model so. A
@@ -3425,8 +3418,7 @@ a stop's grace has. `detach: true` is the way to leave a service running: the
 command starts in a new session with stdin, stdout and stderr on
 `/dev/null`, and the call returns `{handle, detached: true, pid}` at once,
 a `proc:N` handle like a background command's. The daemon writes no log
-for it, since such a file would hold output that never passed credential
-redaction; a command that wants its output redirects it to a file itself. No process slot, timeout, or
+for it; a command that wants its output redirects it to a file itself. No process slot, timeout, or
 group kill at the call's end applies to it, so it outlives the turn and the daemon and is outside
 `--max-processes`. Its handle is tracked as a background command's is
 (protocol 72, schema 97), as Codex tracks every command it leaves
@@ -3472,11 +3464,9 @@ the command's process group. A read that waits longer than the bot's
 until the command ends or the read's time runs out, and the read's result is
 what the command wrote meanwhile. A steer waiting for the boundary keeps the
 read live. Output merges stdout and stderr, as a terminal
-does, keeps its last 64 KiB unread, counting what it drops, and is redacted
-as one stream across its reads, exactly as the whole would be however the
-reads cut it, as a [retained output's](#retained-outputs) file is: what may
-still be redacted (the end that may begin a credential) waits for the next
-read. A
+does, keeps its last 64 KiB unread, counting what it drops, and reads as
+it was printed however the reads cut it: a character cut at a read's end
+waits for the next read. A
 terminal takes no process slot and no timeout: it runs until
 it exits or is killed, across turns, and `wait` on its handle reports how it
 ended, with what no write read. It takes a `--max-lasting` slot before it
@@ -4035,12 +4025,12 @@ turn's end, at most
 reads, or with `"error":{"code","detail"?}` in place of `output`, a refusal
 the model reads as `{"error":CODE,"detail":DETAIL}` (a code is 1 to 64
 lowercase letters, digits or `_`; output and detail are bounded only by
-the request line, redacted as command output is, and the model reads them
+the request line, and the model reads them as the client sent them,
 whole: what to keep is the client's to decide; anything else is
 `invalid_tool_result`). `output` may instead be a list of parts the model
 reads in that order, as providers' own tool results and MCP's take them:
 `{"type":"text","text"}` and `{"type":"image","media_type","data"}`. Each
-text is redacted the same way and taken whole, and its pictures
+text is taken whole, and its pictures
 are a prompt's: up to 20 of PNG, JPEG, GIF or WebP, 5 MiB together once
 decoded, else `invalid_image` or `image_limit`. A picture counts at its
 token cost, and a result with pictures elides to its text as a read
@@ -4615,7 +4605,7 @@ sees and only that; nothing is guessed. A row holds:
 | `place` | `sandbox` (a shell or file call the bot's sandbox confined), `outside` (one it didn't), `external` (the web, or a remote MCP server), or `null` when the call says nothing of where it ran |
 | `approved` | `nobody` (no gate named it), `rule` (a command rule allowed it), `person` (a verdict given without a session's lease) or `reviewer` (every verdict under one) |
 | `access` | `read` or `write` only where the tool declares which (the daemon's file, web and agents tools; a client's step); `unknown` otherwise, and always for a shell command |
-| `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, or `unknown` while it runs or when it never said |
+| `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, `interrupted` (an interrupt, a pause, a park, a daemon stop or a crash closed it before its end, so it may have had effects; `ms` runs to the close), or `unknown` while it runs, or for a client's step its client never told |
 | `preview` | The first 256 characters of its arguments |
 
 A call's row is written in the commit that starts it (or denies it), and
@@ -5220,10 +5210,9 @@ result failed. Unlike search, it is gated like any other tool, and `auto`
 judges it, since the URL it is given leaves the machine.
 
 Shell children inherit the service environment except the provider key
-variables, plus the CLI location/context variables described above. Exact occurrences of provider key
-values in tool results are replaced with `[redacted by agent]` before serialization and
-persistence. This handles known tool output text, not arbitrary encodings or
-credentials elsewhere on the host. A command that escapes its process group, or
+variables, plus the CLI location/context variables described above. Tool
+results carry output as it was printed, as in Codex (see
+[SECURITY.md](../SECURITY.md)). A command that escapes its process group, or
 a hard kill of the whole service, needs external process isolation/cleanup. A
 workspace snapshot is not a sandbox. MCP, dynamic external tool registration,
 and a richer permission policy remain unimplemented.
