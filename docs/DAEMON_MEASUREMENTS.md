@@ -13457,6 +13457,39 @@ daemon's text had grown 680 KB, the built-in tools' argument reader
 inlined at each new caller. Kept out of line, the text is 31 KB larger
 than main's and idle RSS even.
 
+## Speed per turn, as effort (#1440)
+
+2026-11-28. A message may name a speed for its turn, as it names an effort:
+`messages.speed` and `turns.speed` keep it (null when the message names
+none), a steer carries it into the pending configure, the turn's shell gets
+`AGENT_SPEED` when it is faster than standard, and spawn_agent children
+take the turn's. A turn that names none reads the bot's own setting, as
+before, and a call sends a speed only to a model that serves it.
+
+### Matched screen (perf gate's benches against main 788f954, two alternating rounds, one container)
+
+| Bench | Measure | Main | This change | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 38.842 | 40.792 | +5.0% |
+| admission | burst submit p99, ms | 6.066 | 6.394 | +5.4% |
+| completion | release to terminal p99, ms | 12.815 | 13.77 | +7.5% |
+| footprint | idle RSS, MiB | 17.953 | 18.133 | +1.0% |
+| footprint | per idle bot, KiB | 2.04 | 1.91 | -6.4% |
+| footprint | RSS after a turn each, MiB | 34.207 | 34.18 | -0.1% |
+| footprint | CPU per turn, ms | 0.92 | 0.944 | +2.6% |
+| footprint | written to disk per turn, KiB | 44.996 | 45.856 | +1.9% |
+| lifecycle | CPU, s | 0.695 | 0.605 | -12.9% |
+| lifecycle | p95 turn, ms | 594.001 | 588.257 | -1.0% |
+| lifecycle | peak RSS, MiB | 27.156 | 27.352 | +0.7% |
+
+Store work per turn is unchanged: 6.01 jobs a turn on both. The two new
+columns are null at standard, so a turn writes no more rows and little
+more text. Lone submit CPU and completion p99 are noise: their runs overlap
+whole (lone submit main 35.5 to 46.2 ms, this change 38.1 to 47.4;
+completion main 11.9 to 17.2 ms, this change 10.6 to 23.7). The pull
+request's own CI screen read RSS after a turn +17.5% with overlapping runs;
+matched here it is even (-0.1%).
+
 ## A background call's steps wait past its turn (#1407)
 
 2026-11-26. At turn end the daemon no longer denies the waiting steps of a

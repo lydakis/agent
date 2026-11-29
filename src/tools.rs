@@ -4606,8 +4606,16 @@ pub fn shell_environment<'a>(
     let mut removed = registry.credentials.names();
     // A set AGENT_PARENT names this bot's creator and nothing else; a root
     // bot must not pass on one the daemon itself was started with. Likewise
-    // a set AGENT_EFFORT is this bot's own level.
-    removed.extend(["AGENT_PARENT", "AGENT_PARENT_ID", "AGENT_EFFORT"].map(String::from));
+    // a set AGENT_EFFORT or AGENT_SPEED is this bot's own.
+    removed.extend(
+        [
+            "AGENT_PARENT",
+            "AGENT_PARENT_ID",
+            "AGENT_EFFORT",
+            "AGENT_SPEED",
+        ]
+        .map(String::from),
+    );
     // No command has a terminal: plain output and no pager, as other
     // harnesses run commands. AI_AGENT tells tools an agent runs them, as
     // fx sets it. What the caller or bot sets still wins.

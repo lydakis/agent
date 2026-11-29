@@ -1640,6 +1640,9 @@ pub struct TurnOptions {
     pub model: Option<String>,
     /// The effort level this turn runs at; none is the bot's own.
     pub effort: Option<String>,
+    /// The speed this turn's calls on its own model are served at; none
+    /// is the bot's own.
+    pub speed: Option<crate::provider::Speed>,
     pub delivery: Delivery,
     /// A strict steer: for this running turn or nobody. Never absorbed by
     /// another turn, never started as new work; `stale_turn` instead.
@@ -2370,6 +2373,8 @@ pub struct Capture {
     pub workspace: Option<String>,
     pub model: String,
     pub effort: Option<String>,
+    /// The turn's own speed, else the bot's.
+    pub speed: Option<crate::provider::Speed>,
 }
 /// A daemon step a client asked for: step `step` of call `call_id`, of
 /// the daemon's tool `tool`.
@@ -2467,6 +2472,8 @@ pub struct LiftedRun {
     pub workspace: Option<String>,
     pub model: String,
     pub effort: Option<String>,
+    /// The turn's own speed, else the bot's now.
+    pub speed: Option<crate::provider::Speed>,
     /// What the command rules made of it as its round was announced.
     pub ruling: Option<String>,
     /// Whether it runs in its bot's sandbox.
@@ -2810,6 +2817,8 @@ pub struct TurnContext {
     pub model: String,
     /// The effort level this turn runs at: its own, else the bot's.
     pub effort: Option<String>,
+    /// The speed this turn asked for; none runs at the bot's own.
+    pub speed: Option<crate::provider::Speed>,
     /// The token cap it was submitted with.
     pub budget: Option<TurnBudget>,
     /// The JSON Schema its reply follows, as JSON text, when it was
@@ -4089,7 +4098,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 115;
+    pub const SCHEMA: i32 = 116;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -4471,7 +4480,7 @@ impl Database {
                 origin TEXT, person TEXT, expected_turn INTEGER,
                 workspace TEXT, model TEXT, reasoning TEXT, budget_tokens INTEGER, budget_counts TEXT,
                 output_schema TEXT, wait_ms INTEGER, due_ms INTEGER, held TEXT,
-                sent_ms INTEGER, taken_ms INTEGER,
+                sent_ms INTEGER, taken_ms INTEGER, speed TEXT,
                 UNIQUE(bot,request_id));
             CREATE INDEX IF NOT EXISTS messages_bot_id ON messages(bot,id);
             CREATE INDEX IF NOT EXISTS messages_turn ON messages(turn) WHERE turn IS NOT NULL;
@@ -4505,7 +4514,7 @@ impl Database {
                 tools_until_ms INTEGER, timed_rounds INTEGER NOT NULL DEFAULT 0,
                 timed_output_tokens INTEGER NOT NULL DEFAULT 0, model_ms INTEGER NOT NULL DEFAULT 0,
                 first_token_ms INTEGER NOT NULL DEFAULT 0,
-                restarts INTEGER NOT NULL DEFAULT 0, restart_head INTEGER);
+                restarts INTEGER NOT NULL DEFAULT 0, restart_head INTEGER, speed TEXT);
             CREATE INDEX IF NOT EXISTS turns_bot_id ON turns(bot,id);
             CREATE INDEX IF NOT EXISTS turns_started_ms ON turns(started_ms);
             CREATE TABLE IF NOT EXISTS turn_models(turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
@@ -9515,7 +9524,7 @@ impl Database {
             .prepare_cached(
                 "SELECT m.id,m.text,COALESCE(t.status,m.status),m.workspace,m.model,m.delivery,m.expected_turn,
                     m.node,m.from_bot,m.from_turn,m.origin,m.reasoning,m.budget_tokens,m.images,
-                    m.person,m.quotes,m.wait_ms,m.budget_counts,m.output_schema,t.id IS NOT NULL
+                    m.person,m.quotes,m.wait_ms,m.budget_counts,m.output_schema,t.id IS NOT NULL,m.speed
                  FROM messages m LEFT JOIN turns t ON t.id=m.id WHERE m.bot=? AND m.request_id=?",
             )?
             .query_row(
@@ -9529,6 +9538,7 @@ impl Database {
                             workspace: r.get(3)?,
                             model: r.get(4)?,
                             effort: r.get(11)?,
+                            speed: stored_speed(r.get(20)?),
                             // One whose wait ran out is a steer now, and
                             // was sent as an attach: only an attach waits.
                             delivery: match r.get::<_, Option<i64>>(16)? {
@@ -9606,6 +9616,7 @@ impl Database {
                 workspace,
                 model,
                 effort,
+                speed,
                 delivery,
                 expected_turn,
                 from,
@@ -9628,6 +9639,7 @@ impl Database {
                 ("workspace", *workspace != same.workspace),
                 ("model", *model != same.model),
                 ("effort", *effort != same.effort),
+                ("speed", *speed != same.speed),
                 ("delivery", *delivery != same.delivery),
                 ("expected_turn", *expected_turn != same.expected_turn),
                 ("from", *from != same.from),
@@ -9830,9 +9842,9 @@ impl Database {
         // range of numbers (`first_sent`), as the audit trail's are.
         tx.prepare_cached(
             "INSERT INTO messages(id,bot,request_id,text,status,workspace,model,delivery,expected_turn,from_bot,from_turn,from_id,origin,reasoning,budget_tokens,images,person,quotes,
-                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms)
+                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms,speed)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?)",
+                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?,?)",
         )?.execute(
             // Queued work keeps the folder it was sent to even if the bot
             // moves before it starts; a steer without one joins any turn.
@@ -9847,7 +9859,8 @@ impl Database {
                 options.wait_ms.map(|n| n as i64),
                 options.wait_ms.map(|n| now.saturating_add(n as i64)),
                 options.budget_counts.stored(), options.output_schema, now,
-                (status == "running").then_some(turn), (status == "running").then_some(now)],
+                (status == "running").then_some(turn), (status == "running").then_some(now),
+                options.speed.map(crate::provider::Speed::name)],
         )?;
         if moved {
             // A running turn that named no folder keeps the one it began in.
@@ -9863,15 +9876,16 @@ impl Database {
             .clone()
             .unwrap_or_else(|| format!("{}/{}", bot.provider, bot.model));
         let effort = options.effort.as_ref().or(bot.effort.as_ref());
+        let speed = turn_speed(options.speed, &bot);
         let (kind, mut data) = if status == "running" {
             let mut data = json!({"request_id":request_id,"workspace":workspace,"model":model,
-                "effort":effort});
+                "effort":effort,"speed":speed});
             start_locked(&tx, &bot, turn, prompt, &mut data, true)?;
             ("accepted", data)
         } else {
             let mut data = json!({"request_id":request_id,"status":status,
                 "delivery":options.delivery.name(),"workspace":workspace,"model":model,
-                "effort":effort});
+                "effort":effort,"speed":speed});
             sender_fields(
                 &mut data,
                 options
@@ -9886,8 +9900,8 @@ impl Database {
             );
             (if attach { "attached" } else { "queued" }, data)
         };
-        // A steer that joins a running turn on another model or effort
-        // makes them the bot's own, as Codex keeps a turn's settings:
+        // A steer that joins a running turn on another model, effort or
+        // speed makes them the bot's own, as Codex keeps a turn's settings:
         // kept as a `configure` sent now would be, so the turn running
         // goes on with its own and the next one takes them. Whichever it
         // does not name stays as the bot has it, or as a `configure` kept
@@ -9896,27 +9910,38 @@ impl Database {
         let carried = options.delivery == Delivery::Steer
             && status == "queued"
             && bot.running_turn.is_some()
-            && (options.model.is_some() || options.effort.is_some());
+            && (options.model.is_some() || options.effort.is_some() || options.speed.is_some());
         if carried {
             let mut pending = bot.configure_pending.clone().unwrap_or_else(|| json!({}));
-            let effort = match (&options.effort, pending.get("model")) {
-                (Some(effort), _) => Some(json!(effort)),
-                (None, Some(_)) => pending.get("effort").cloned(),
-                (None, None) => bot.effort.as_ref().map(|effort| json!(effort)),
-            };
-            if let Some(model) = &options.model {
-                pending["model"] = json!(model);
-            } else if pending.get("model").is_none() {
-                pending["model"] = json!(format!("{}/{}", bot.provider, bot.model));
+            if options.model.is_some() || options.effort.is_some() {
+                let effort = match (&options.effort, pending.get("model")) {
+                    (Some(effort), _) => Some(json!(effort)),
+                    (None, Some(_)) => pending.get("effort").cloned(),
+                    (None, None) => bot.effort.as_ref().map(|effort| json!(effort)),
+                };
+                if let Some(model) = &options.model {
+                    pending["model"] = json!(model);
+                } else if pending.get("model").is_none() {
+                    pending["model"] = json!(format!("{}/{}", bot.provider, bot.model));
+                }
+                match (effort, pending.as_object_mut()) {
+                    (Some(effort), Some(fields)) => {
+                        fields.insert("effort".into(), effort);
+                    }
+                    (None, Some(fields)) => {
+                        fields.remove("effort");
+                    }
+                    _ => {}
+                }
             }
-            match (effort, pending.as_object_mut()) {
-                (Some(effort), Some(fields)) => {
-                    fields.insert("effort".into(), effort);
+            // Its speed is a setting of the bot's, as `configure` names it.
+            if let Some(speed) = options.speed {
+                match pending.get_mut("settings").and_then(Value::as_object_mut) {
+                    Some(settings) => {
+                        settings.insert("speed".into(), json!(speed.name()));
+                    }
+                    None => pending["settings"] = json!({"speed": speed.name()}),
                 }
-                (None, Some(fields)) => {
-                    fields.remove("effort");
-                }
-                _ => {}
             }
             tx.prepare_cached("UPDATE bots SET configure_pending=? WHERE id=?")?
                 .execute(params![pending.to_string(), bot.bot_id])?;
@@ -9961,7 +9986,7 @@ impl Database {
         validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<(Value, bool)> {
         // Bot, request, prompt, status, folder, model, strict, effort,
-        // waiting bytes.
+        // waiting bytes, speed.
         type Queued = (
             String,
             String,
@@ -9972,12 +9997,14 @@ impl Database {
             bool,
             Option<String>,
             i64,
+            Option<crate::provider::Speed>,
         );
-        let (name, request_id, prompt, status, workspace, model, strict, reasoning, waiting): Queued = self
+        let (name, request_id, prompt, status, workspace, model, strict, reasoning, waiting, speed): Queued = self
             .conn
             .query_row(
                 "SELECT bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
-                    length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0) FROM messages WHERE id=?",
+                    length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed
+                 FROM messages WHERE id=?",
                 [turn],
                 |r| {
                     Ok((
@@ -9990,6 +10017,7 @@ impl Database {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        stored_speed(r.get(9)?),
                     ))
                 },
             )
@@ -10029,7 +10057,7 @@ impl Database {
         let effort = reasoning.or(bot.effort.clone());
         let tx = self.conn.savepoint()?;
         let mut data = json!({"request_id":request_id,"workspace":workspace,"model":model,
-            "effort":effort});
+            "effort":effort,"speed":turn_speed(speed, &bot)});
         start_locked(&tx, &bot, turn, &prompt, &mut data, false)?;
         let cursor = message_event(&tx, &name, Some(turn), Some(turn), "accepted", data.clone())?;
         tx.commit()?;
@@ -12884,20 +12912,28 @@ impl Database {
     /// the turn ran, else the bot's now, as a lifted call reads them.
     fn capture(&self, turn: i64, call_id: &str) -> Result<Capture> {
         let bot = self.call_bot(turn, call_id)?;
-        let (workspace, model, effort): (Option<String>, String, Option<String>) = self
+        type Row = (
+            Option<String>,
+            String,
+            Option<String>,
+            Option<crate::provider::Speed>,
+        );
+        let (workspace, model, effort, speed): Row = self
             .conn
             .prepare_cached(
                 "SELECT t.workspace,COALESCE(t.model,t.bot_model,?2),
-                        COALESCE(t.reasoning,CASE WHEN t.bot_model IS NULL THEN ?3 ELSE t.bot_reasoning END)
+                        COALESCE(t.reasoning,CASE WHEN t.bot_model IS NULL THEN ?3 ELSE t.bot_reasoning END),
+                        t.speed
                  FROM turns t WHERE t.id=?1",
             )?
             .query_row(
                 params![turn, format!("{}/{}", bot.provider, bot.model), bot.effort],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, stored_speed(r.get(3)?))),
             )?;
         let rules = Arc::new(Rules::new(bot.settings.rules.clone().unwrap_or_default()));
         Ok(Capture {
             workspace: workspace.or_else(|| bot.workspace.clone()),
+            speed: speed.or(bot.settings.speed),
             bot,
             rules,
             model,
@@ -14512,6 +14548,7 @@ impl Database {
             Counts,
             Option<String>,
             usize,
+            Option<crate::provider::Speed>,
         );
         let (
             workspace,
@@ -14524,11 +14561,12 @@ impl Database {
             counts,
             output_schema,
             drops,
+            speed,
         ): Row = self
             .conn
             .prepare_cached(
                 "SELECT workspace,model,model_rounds,view_sent,reasoning,budget_tokens,
-                        input_tokens+output_tokens,work,budget_counts,output_schema,drops
+                        input_tokens+output_tokens,work,budget_counts,output_schema,drops,speed
                FROM turns WHERE id=?1 AND bot=?2",
             )?
             .query_row(params![turn, bot.name], |r| {
@@ -14546,6 +14584,7 @@ impl Database {
                     Counts::from_stored(r.get::<_, Option<String>>(8)?.as_deref()),
                     r.get(9)?,
                     r.get::<_, u32>(10)? as usize,
+                    stored_speed(r.get(11)?),
                 ))
             })?;
         let spent_now = bot.spent();
@@ -14581,6 +14620,7 @@ impl Database {
                 .ok_or(Error::new("workspace_required"))?,
             model: model.unwrap_or(default),
             effort: reasoning.or_else(|| bot.effort.clone()),
+            speed,
             // Every token the turn counts counts toward the bot's too, so
             // the cap is where the bot's count will stand once the turn
             // spent it.
@@ -15054,11 +15094,12 @@ impl Database {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<crate::provider::Speed>,
         );
-        let (effort, from, from_turn, from_id, origin, person, quotes): Row = self
+        let (effort, from, from_turn, from_id, origin, person, quotes, speed): Row = self
             .conn
             .prepare_cached(
-                "SELECT reasoning,from_bot,from_turn,from_id,origin,person,quotes FROM messages WHERE id=?",
+                "SELECT reasoning,from_bot,from_turn,from_id,origin,person,quotes,speed FROM messages WHERE id=?",
             )?
             .query_row([steer], |r| {
                 Ok((
@@ -15069,6 +15110,7 @@ impl Database {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    stored_speed(r.get(7)?),
                 ))
             })?;
         // The messages it quoted, as a retry names them, with the words it
@@ -15094,6 +15136,7 @@ impl Database {
             prompt,
             TurnOptions {
                 effort,
+                speed,
                 delivery: Delivery::Queue,
                 from: from.zip(from_turn),
                 origin,
@@ -16972,12 +17015,19 @@ impl Database {
             // The turn's own model and effort, else the bot's as it was
             // while the turn ran (kept when the bot's changed since), else
             // the bot's now, as `turns` reads them.
-            let context: (Option<String>, String, Option<String>, Option<String>) = self
+            type Context = (
+                Option<String>,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<crate::provider::Speed>,
+            );
+            let context: Context = self
                 .conn
                 .prepare_cached(
                     "SELECT t.workspace,COALESCE(t.model,t.bot_model,?3),
                             COALESCE(t.reasoning,CASE WHEN t.bot_model IS NULL THEN ?4 ELSE t.bot_reasoning END),
-                            l.ruling
+                            l.ruling,t.speed
                      FROM turns t LEFT JOIN tools l ON l.turn=t.id AND l.call_id=?1 WHERE t.id=?2",
                 )?
                 .query_row(
@@ -16987,9 +17037,18 @@ impl Database {
                         format!("{}/{}", bot.provider, bot.model),
                         bot.effort
                     ],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            stored_speed(r.get(4)?),
+                        ))
+                    },
                 )?;
-            let (workspace, model, effort, ruling) = context;
+            let (workspace, model, effort, ruling, speed) = context;
+            let speed = speed.or(bot.settings.speed);
             let workspace = workspace.or_else(|| bot.workspace.clone());
             let ruled = ruling.as_deref().map(Ruling::read);
             // Where its row in the audit trail says it runs, as a turn
@@ -17048,6 +17107,7 @@ impl Database {
                 workspace,
                 model,
                 effort,
+                speed,
                 ruling,
                 confined,
             })));
@@ -17839,7 +17899,7 @@ impl Database {
             let model = model.unwrap_or_else(|| format!("{}/{}", bot.provider, bot.model));
             let mut data = json!({"request_id":request_id,"status":status,"delivery":"steer",
                 "lapsed":true,"workspace":workspace.or(bot.workspace.clone()),"model":model,
-                "effort":effort.or(bot.effort.clone())});
+                "effort":effort.or(bot.effort.clone()),"speed":turn_speed(None, bot)});
             sender_fields(
                 &mut data,
                 from_bot.as_deref().zip(from_turn),
@@ -18736,7 +18796,7 @@ impl Database {
                     COALESCE(t.model,t.bot_model,b.provider||'/'||b.model),
                     {PREVIEW},m.delivery,
                     COALESCE(t.reasoning,CASE WHEN t.bot_model IS NULL THEN b.reasoning ELSE t.bot_reasoning END),
-                    t.summary_ms,t.budget_tokens,t.budget_counts
+                    t.summary_ms,t.budget_tokens,t.budget_counts,t.speed
              FROM turns t JOIN messages m ON m.id=t.id JOIN bots b ON b.name=t.bot {PREVIEW_NODE}
              WHERE t.bot=?1 AND t.id>?2 AND t.id<?3 ORDER BY t.id {order} LIMIT ?4"
         ))?;
@@ -18759,6 +18819,8 @@ impl Database {
             turn["delivery"] = json!(r.get::<_, String>(at + 4)?);
             turn["effort"] = json!(r.get::<_, Option<String>>(at + 5)?);
             turn["summary_ms"] = json!(r.get::<_, i64>(at + 6)?);
+            // The speed its message named; none ran at the bot's own.
+            turn["speed"] = json!(r.get::<_, Option<String>>(at + 9)?);
             let budget = r.get::<_, Option<i64>>(at + 7)?;
             turn["budget_tokens"] = json!(budget);
             if budget.is_some() {
@@ -21095,6 +21157,16 @@ fn quoted(conn: &Connection, quotes: Option<&str>, cap: usize) -> Result<Vec<Val
     }
     Ok(quotes)
 }
+/// A message's `speed` column: the speed it names, none for its bot's own.
+fn stored_speed(name: Option<String>) -> Option<crate::provider::Speed> {
+    name.as_deref().and_then(crate::provider::Speed::named)
+}
+/// The speed a turn runs at, as its events name it: its own, else its
+/// bot's, `standard` when neither names a faster one.
+fn turn_speed(own: Option<crate::provider::Speed>, bot: &Bot) -> &'static str {
+    own.or(bot.settings.speed)
+        .map_or("standard", crate::provider::Speed::name)
+}
 /// Put a turn's user item on the lineage and mark the bot busy with it,
 /// adding who sent it to `data`, the turn's `accepted` event.
 fn start_locked(
@@ -21137,9 +21209,9 @@ fn start_locked(
     // The run it opens, named by its number, with what the message asked.
     tx.prepare_cached(
         "INSERT INTO turns(id,bot,status,workspace,model,reasoning,budget_tokens,budget_counts,
-            output_schema,started_ms)
+            output_schema,started_ms,speed)
          SELECT id,bot,'running',workspace,model,reasoning,budget_tokens,budget_counts,
-            output_schema,?2 FROM messages WHERE id=?1",
+            output_schema,?2,speed FROM messages WHERE id=?1",
     )?
     .execute(params![turn, now])?;
     tx.prepare_cached("INSERT INTO retained_turns(turn,bot) VALUES (?,?)")?
@@ -22999,6 +23071,23 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS stop_notes(node INTEGER PRIMARY KEY REFERENCES nodes(id));",
         )?;
+    }
+    // 115 -> 116: a message, and the turn it opens, may name the speed its
+    // turn runs at, as they name its effort. None before did: each runs at
+    // its bot's own. release/store_down.py takes it back.
+    if from < 116 {
+        for table in ["messages", "turns"] {
+            let has: bool = conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='speed')"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN speed TEXT;"))?;
+            }
+        }
     }
 
     Ok(())

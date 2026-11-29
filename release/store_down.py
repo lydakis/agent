@@ -7,6 +7,8 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    116 -> 115  messages and turns no longer name the speed they asked for;
+                each runs at its agent's own
     115 -> 114  the notes stopped turns left stay in history, no longer
                 marked as such
     114 -> 113  packed messages unpacked; instructions, and the texts the
@@ -48,7 +50,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 115
+NEWEST = 116
 OLDEST = 106
 
 
@@ -85,6 +87,12 @@ def unpacker():
         return None
     unpack = zstandard.ZstdDecompressor()
     return lambda packed, size: unpack.decompress(packed, max_output_size=size)
+
+
+def back_116(conn):
+    """A message waiting in line runs at its agent's own speed, as every
+    turn before did; the speed each turn asked for goes."""
+    run(conn, "ALTER TABLE messages DROP COLUMN speed; ALTER TABLE turns DROP COLUMN speed")
 
 
 def back_115(conn):
@@ -209,7 +217,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):

@@ -631,6 +631,9 @@ enum Command {
         model: Option<String>,
         /// This turn's effort level; absent is the bot's own.
         effort: Option<String>,
+        /// The speed this turn's calls on its own model are served at;
+        /// absent is the bot's own.
+        speed: Option<agent_runtime::provider::Speed>,
         /// Required: `reject`, `queue`, `steer` or `attach`.
         delivery: Option<String>,
         /// With `steer`: the running turn this message is for, or `stale_turn`.
@@ -8192,6 +8195,7 @@ impl Service {
             workspace: path,
             model,
             effort,
+            speed,
             delivery,
             expected_turn,
             from,
@@ -8288,11 +8292,15 @@ impl Service {
         }
         // An attached message joins whatever call the bot makes next.
         if delivery == Delivery::Attach
-            && (budget_tokens.is_some() || path.is_some() || model.is_some() || effort.is_some())
+            && (budget_tokens.is_some()
+                || path.is_some()
+                || model.is_some()
+                || effort.is_some()
+                || speed.is_some())
         {
             return fail_with(
                 "invalid_delivery",
-                "attach joins the bot's next model call, so it takes no workspace, model, effort or budget_tokens",
+                "attach joins the bot's next model call, so it takes no workspace, model, effort, speed or budget_tokens",
             );
         }
         // A steer or an attached message joins a turn whose reply
@@ -8343,11 +8351,11 @@ impl Service {
             );
         }
         let budget_counts = counts(budget_tokens, budget_counts)?;
-        // A steer that may keep its model or effort for the turn's
-        // end is noted before its commit, so an end reaped before
+        // A steer that may keep its model, effort or speed for the
+        // turn's end is noted before its commit, so an end reaped before
         // its answer still looks for what it kept.
         if delivery == Delivery::Steer
-            && (model.is_some() || effort.is_some())
+            && (model.is_some() || effort.is_some() || speed.is_some())
             && self.active.contains_key(&bot)
         {
             self.kept.insert(bot.clone());
@@ -8358,6 +8366,7 @@ impl Service {
             workspace: workspace_error.map_or(Ok(path), Err)?,
             model,
             effort,
+            speed,
             delivery,
             expected_turn,
             from: from.map(|author| (author.bot, author.turn)),
@@ -10043,6 +10052,7 @@ mod tests {
             workspace: None,
             model: None,
             effort: None,
+            speed: None,
             delivery: Some("reject".into()),
             expected_turn: None,
             from: None,
