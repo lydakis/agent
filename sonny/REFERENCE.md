@@ -2032,8 +2032,13 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   its thread reaches (everyone who read it or posted in it; a post to an
   empty board stays small), and a tool call twinkles in cyan in a shape for
   its kind (a shell's streak across, a file's up and down, the web's
-  corners, any other tool's star). An agent at rest is a single dot; a
-  working one is a block that breathes, slowly, from muted to bright. A name
+  corners, any other tool's star). An agent at rest is a single dot,
+  plain for the hour after it last did anything (its last turn's end, or
+  its making if it never ran), muted for the rest of that day and faint
+  after, as a dot folded into a cloud is, so what worked this hour stands
+  out; it never leaves the sky, and a lead, a star a message just lit and
+  what needs you or failed keep their look. A replay goes by the tape's
+  time. A working one is a block that breathes, slowly, from muted to bright. A name
   that needs you carries a yellow `?`, one that failed a red `✗`; the footer
   counts them the same way. A `?` just raised, here and in the footer, beats
   reversed three times and then holds still. Beside the sky,

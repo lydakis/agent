@@ -6,7 +6,8 @@
 //! from the rim), a commons post ripples out, a tool call twinkles, and
 //! whoever is lit fades like a firefly. It is a calm window, kept open to
 //! watch: every pair that has talked keeps a faint curve, as in 0.7.0, an
-//! agent at rest is a dot, a working star breathes, and only what a glance
+//! agent at rest is a dot, plain the hour after it last did anything,
+//! muted that day and faint after, a working star breathes, and only what a glance
 //! can act on has a hue, yellow `?` for what needs you and red `✗` for
 //! what failed, with cyan for a tool call's moment. Beside it,
 //! where there is room, the chat log of who talked to whom, newest at the
@@ -106,6 +107,9 @@ const TALKS: usize = 96;
 const TICK_FLASH: Duration = Duration::from_millis(1500);
 /// What was said and called, kept an hour for the counts.
 const HOUR: Duration = Duration::from_secs(3600);
+/// An agent at rest this long is drawn muted, and this long faint.
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
 /// The haiku's first row under the key hints: twice the blank that keeps
 /// its name from its lines, so it reads as a poem of its own, not a
 /// line under the hints.
@@ -503,6 +507,9 @@ struct Agent {
     running: Option<i64>,
     /// The last turn it ended.
     ended: Option<i64>,
+    /// When it last did anything, in Unix ms: its last turn's end, or its
+    /// making if it never ran; none when not known.
+    rested: Option<i64>,
     /// When it was last lit.
     lit: Option<Instant>,
     twinkle: Option<(Instant, Color, Work)>,
@@ -583,6 +590,29 @@ impl Agent {
         } else {
             None
         }
+    }
+
+    /// How its dot is drawn at rest, by how long since it last did
+    /// anything as of `clock` (Unix ms): plain this hour, muted today,
+    /// faint, as a dot in a cloud is, longer or when not known. None when
+    /// it is not at rest so: a lead, what needs the person, failed or
+    /// works, and a star a message has lit while its glow lasts are drawn
+    /// as they are.
+    fn rest(&self, now: Instant, clock: i64) -> Option<Ink> {
+        if self.root || self.state().is_some() || self.glow(now) > 0.08 {
+            return None;
+        }
+        Some(match self.rested.map(|at| clock.saturating_sub(at)) {
+            Some(ago) if ago < HOUR_MS => Ink::Plain,
+            Some(ago) if ago < DAY_MS => Ink::Muted,
+            _ => Ink::Faint,
+        })
+    }
+
+    /// It did something at `at` (Unix ms), if that is later than it last
+    /// did.
+    fn did(&mut self, at: Option<i64>) {
+        self.rested = self.rested.max(at);
     }
 
     /// Its heat now.
@@ -1957,15 +1987,20 @@ impl View {
                 .cloned()
                 .collect();
             replay.at = at;
+            let from = replay.from;
             let prior: Vec<Value> = replay.prior.told.values().cloned().collect();
             self.forget();
             self.ticker.clear();
             self.recent.clear();
             self.calls.clear();
             for bot in &cast {
-                // All idle: what they did then plays from the tape.
+                // All idle: what they did then plays from the tape, and
+                // what the listing says they did after its start is not
+                // known yet.
                 if let Some(at) = self.seat(bot) {
-                    self.agents[at].running = None;
+                    let agent = &mut self.agents[at];
+                    agent.running = None;
+                    agent.rested = agent.rested.filter(|&rested| rested <= from);
                 }
             }
             // Who had talked before, as live reads past turns: the whole
@@ -2132,6 +2167,7 @@ impl View {
         agent.made_by_id = bot["created_by_id"].as_i64();
         agent.running = bot["running_turn"].as_i64();
         agent.ended = bot["last"]["turn"].as_i64();
+        agent.did(bot["last"]["finished_ms"].as_i64());
         agent.closed = crate::resolved::closed(bot);
         agent.set_model(bot["model"].as_str().unwrap_or_default());
         Some(at)
@@ -2196,7 +2232,13 @@ impl View {
         let data = &event["data"];
         match event["event"].as_str().unwrap_or("") {
             "created" | "forked" => {
+                let when = event["written_ms"]
+                    .as_i64()
+                    .unwrap_or_else(|| self.story_ms());
                 if let Some(at) = self.seat(&made(name, data)) {
+                    // Made, it has done something: it rests from then
+                    // until it runs.
+                    self.agents[at].did(Some(when));
                     self.agents[at].lit = Some(now);
                 }
                 return;
@@ -2289,7 +2331,7 @@ impl View {
                     // A past turn of the last hour counts toward its pair's
                     // weight, at the time the daemon wrote it.
                     // In a replay, the hour before the replay's time.
-                    let clock = self.replay.as_ref().map_or(wall_ms(), |r| r.at as i64);
+                    let clock = self.story_ms();
                     if !live
                         && let Some(written) = event["written_ms"].as_i64()
                         && let Some(ago) = clock.checked_sub(written)
@@ -2425,9 +2467,13 @@ impl View {
                     .running
                     .is_none_or(|running| running == turn) =>
             {
+                // It rests from when the turn ended: as the daemon wrote it,
+                // or, live, now.
+                let when = (event["written_ms"].as_i64()).or_else(|| live.then(|| self.story_ms()));
                 let agent = &mut self.agents[at];
                 agent.running = None;
                 agent.ended = Some(turn);
+                agent.did(when);
                 // Its last turn's end, past or live, says whether it failed;
                 // one that ended with nothing to say ended as it should.
                 agent.failed = data["status"] == "failed" && data["error"] != "empty_completion";
@@ -2848,6 +2894,14 @@ impl View {
         let tool = data["name"].as_str().unwrap_or("call");
         let said = format!("✗ {reviewer} denied {}'s {tool}", self.short(at));
         self.say(now, said, Some(FAILED), &[at]);
+    }
+
+    /// Now, in Unix ms, on the sky's clock: the wall's live, the tape's
+    /// in a replay.
+    fn story_ms(&self) -> i64 {
+        self.replay
+            .as_ref()
+            .map_or_else(wall_ms, |replay| replay.at as i64)
     }
 
     /// When what happens at `now` happened, for the hour's counts: `now`
@@ -3554,14 +3608,19 @@ impl View {
             true => self.hues().into_iter().collect(),
             false => HashMap::new(),
         };
-        // The folded: a faint dot each, so a cloud's density says its size,
-        // and a count on each arm.
+        // An agent at rest is drawn by how long since it last did
+        // anything, on the sky's clock: the tape's in a replay.
+        let clock = self.story_ms();
+        // The folded: a dot each, so a cloud's density says its size, and
+        // a count on each arm. One at rest takes its weight from how long
+        // it has rested, so what worked this hour stands out in its cloud;
+        // the rest are faint.
         let mut folded: HashMap<usize, (usize, (f32, f32))> = HashMap::new();
         for (at, agent) in self.agents.iter().enumerate() {
             if agent.gone || shown[at] {
                 continue;
             }
-            sky.dot(agent.at, Ink::Faint);
+            sky.dot(agent.at, agent.rest(now, clock).unwrap_or(Ink::Faint));
             let cloud = folded.entry(agent.arm).or_insert((0, (0.0, 0.0)));
             cloud.0 += 1;
             cloud.1 = (cloud.1.0 + agent.at.0, cloud.1.1 + agent.at.1);
@@ -3583,17 +3642,26 @@ impl View {
                 .then(|| hues.get(agent.model_or_unknown()).copied())
                 .flatten();
             let stilled = Self::stilled(cord.as_ref(), &sky, agent.at);
+            // At rest, its dot weighs as long as it has rested.
+            let rest = agent.rest(now, clock);
             let (ink, big) = match (hue, agent.state()) {
                 // Who pulled the cord, in its colour while it hangs.
                 _ if puller == Some(End::Agent(index)) => (Ink::Color(NEEDS, true), true),
-                // The stop holds the rest still, as it reaches them; what
-                // needs the person or failed keeps its colour.
-                (_, None | Some(State::Working)) if stilled => (Ink::Muted, false),
+                // The stop holds the rest still, as it reaches them, none
+                // stronger than it was; what needs the person or failed
+                // keeps its colour.
+                (_, None | Some(State::Working)) if stilled => match rest {
+                    Some(Ink::Faint) => (Ink::Faint, false),
+                    _ => (Ink::Muted, false),
+                },
                 (Some(hue), _) => (Ink::Color(hue, true), true),
                 (None, Some(State::Working)) => {
                     (shade.breathe(agent.breath(now, self.opened)), true)
                 }
-                (None, _) => (Ink::Plain, agent.glow(now) > 0.4),
+                (None, _) => match rest {
+                    Some(ink) => (ink, false),
+                    None => (Ink::Plain, agent.glow(now) > 0.4),
+                },
             };
             sky.star(agent.at, ink, big);
             // Every row it paints: a blob across a row's edge takes two.
@@ -7439,6 +7507,174 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The style of the cell `name`'s dot is drawn in on `lines`, a zen
+    /// card `cols` by `rows`, whose sky is the whole card.
+    fn dot_style(view: &View, lines: &[Line], name: &str, (cols, rows): (usize, usize)) -> Style {
+        let (x, y) = Sky::new(cols, rows).spot(view.agents[view.index[name]].at);
+        let (row, col) = (y as usize / 4, x as usize / 2);
+        let mut from = 0;
+        for span in &lines[row].spans {
+            let to = from + span.content.chars().count();
+            if (from..to).contains(&col) {
+                return span.style;
+            }
+            from = to;
+        }
+        panic!("{name} is drawn nowhere")
+    }
+
+    /// When a turn ended `minutes` ago, as the listing says it.
+    fn ended_ago(minutes: i64) -> Value {
+        json!({"turn": 1, "status": "completed", "finished_ms": wall_ms() - minutes * 60_000})
+    }
+
+    #[tokio::test]
+    async fn an_agent_at_rest_dims_with_how_long_since_it_last_did_anything() {
+        let rested = [("hour", 10), ("today", 5 * 60), ("long", 3 * 24 * 60)];
+        // Seated first, each has a star; after a crowd, each is folded.
+        for crowd in [0, 400] {
+            let (mut view, send) = view();
+            let mut bots = vec![json!({"name": "shop.lead"})];
+            for n in 0..crowd {
+                bots.push(json!({"name": format!("shop.t{n}"), "created_by": "shop.lead"}));
+            }
+            for (name, minutes) in rested {
+                bots.push(
+                    json!({"name": format!("shop.{name}"), "created_by": "shop.lead",
+                    "last": ended_ago(minutes)}),
+                );
+            }
+            bots.push(json!({"name": "shop.never", "created_by": "shop.lead"}));
+            send.send(Feed::Roll(bots)).unwrap();
+            send.send(Feed::Ready).unwrap();
+            while !view.feed.is_empty() {
+                view.drain();
+            }
+            view.zen = true;
+            let size = (80, 40);
+            let lines = view.card(size.0, size.1);
+            let shown = view.shown(Instant::now(), size.0 * size.1 / 24, &[]);
+            assert_eq!(shown[view.index["shop.hour"]], crowd == 0);
+            // This hour plain, today muted, longer or never faint, as a
+            // dot in a cloud is.
+            let (now, clock) = (Instant::now(), wall_ms());
+            let rest = |name: &str| view.agents[view.index[name]].rest(now, clock);
+            assert_eq!(rest("shop.hour"), Some(Ink::Plain));
+            assert_eq!(rest("shop.today"), Some(Ink::Muted));
+            assert_eq!(rest("shop.long"), Some(Ink::Faint));
+            assert_eq!(rest("shop.never"), Some(Ink::Faint));
+            assert_eq!(
+                dot_style(&view, &lines, "shop.hour", size),
+                Style::default()
+            );
+            for name in ["shop.today", "shop.long", "shop.never"] {
+                let style = dot_style(&view, &lines, name, size);
+                assert!(
+                    style.add_modifier.contains(Modifier::DIM),
+                    "{name}: {style:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lead_what_needs_you_and_what_failed_keep_their_look_however_long_ago() {
+        let (mut view, send) = view();
+        let long = 3 * 24 * 60;
+        let mut broke = ended_ago(long);
+        (broke["status"], broke["error"]) = (json!("failed"), json!("provider"));
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead", "last": ended_ago(long)}),
+            json!({"name": "shop.asks", "created_by": "shop.lead", "last": ended_ago(long)}),
+            json!({"name": "shop.broke", "created_by": "shop.lead", "last": broke}),
+        ]))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        send.send(Feed::Live(
+            json!({"cursor": 1, "event": "tool_started", "bot": "shop.asks",
+            "turn": 1, "data": {"name": "ask"}}),
+        ))
+        .unwrap();
+        view.drain();
+        view.zen = true;
+        let lines = view.card(80, 40);
+        let (now, clock) = (Instant::now(), wall_ms());
+        for name in ["shop.lead", "shop.asks", "shop.broke"] {
+            assert_eq!(
+                view.agents[view.index[name]].rest(now, clock),
+                None,
+                "{name}"
+            );
+            // Not dimmed: the asker still twinkles for its `ask`.
+            let style = dot_style(&view, &lines, name, (80, 40));
+            assert!(
+                !style.add_modifier.contains(Modifier::DIM),
+                "{name}: {style:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_s_end_or_a_making_brightens_an_agent_and_the_clock_dims_it() {
+        // Live, its turn's end, or its making, is this hour's.
+        let (mut view, send) = view();
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead"}),
+            json!({"name": "shop.cart", "created_by": "shop.lead", "running_turn": 2,
+                "last": ended_ago(3 * 24 * 60)}),
+        ]))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        send.send(Feed::Live(
+            json!({"cursor": 1, "event": "turn_finished", "bot": "shop.cart", "turn": 2,
+            "written_ms": wall_ms(), "data": {"status": "completed"}}),
+        ))
+        .unwrap();
+        send.send(Feed::Live(
+            json!({"cursor": 2, "event": "created", "bot": "shop.new", "written_ms": wall_ms(),
+            "data": {"bot_id": 3, "created_by": "shop.lead"}}),
+        ))
+        .unwrap();
+        view.drain();
+        let (now, clock) = (Instant::now() + Duration::from_secs(60), wall_ms());
+        for name in ["shop.cart", "shop.new"] {
+            assert_eq!(
+                view.agents[view.index[name]].rest(now, clock),
+                Some(Ink::Plain)
+            );
+        }
+        // With no event, the clock takes it to muted an hour on and to
+        // faint a day on: in a replay, the tape's clock, not now's, and
+        // what the listing says came after the tape's start is not known
+        // at its start.
+        let (mut view, send) = self::view();
+        let from = wall_ms() - 2 * DAY_MS;
+        view.replay = Some(Replay::new(from, &view.socket));
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead"}),
+            json!({"name": "shop.cart", "created_by": "shop.lead", "last": ended_ago(1)}),
+        ]))
+        .unwrap();
+        send.send(Feed::Tape(
+            json!({"cursor": 1, "event": "turn_finished", "bot": "shop.cart", "turn": 1,
+            "written_ms": from + 60_000, "data": {"status": "completed"}}),
+        ))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let mut at = |minutes: i64| {
+            let now = Instant::now() + Duration::from_secs(60);
+            view.seek((from + minutes * 60_000) as f64, now);
+            view.agents[view.index["shop.cart"]].rest(now, view.story_ms())
+        };
+        assert_eq!(at(0), Some(Ink::Faint));
+        assert_eq!(at(30), Some(Ink::Plain));
+        assert_eq!(at(2 * 60), Some(Ink::Muted));
+        assert_eq!(at(25 * 60), Some(Ink::Faint));
+        // A step back plays it again.
+        assert_eq!(at(30), Some(Ink::Plain));
     }
 
     #[tokio::test]
