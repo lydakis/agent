@@ -77,6 +77,8 @@ struct Options {
     model: Option<String>,
     instructions: Option<String>,
     effort: Option<String>,
+    /// `--speed`: a new bot's own, or this turn's on an existing bot.
+    speed: Option<String>,
     workspace: Option<PathBuf>,
     bot: Option<String>,
     source: Option<String>,
@@ -189,6 +191,7 @@ fn parse(args: &[String]) -> Result<Options> {
         model: None,
         instructions: None,
         effort: None,
+        speed: None,
         workspace: None,
         bot: None,
         source: None,
@@ -572,8 +575,7 @@ fn parse(args: &[String]) -> Result<Options> {
                         if !matches!(value.as_str(), "standard" | "fast" | "ultrafast") {
                             return fail_with("usage", "--speed needs standard, fast or ultrafast");
                         }
-                        options.settings.insert("speed".to_owned(), json!(value));
-                        options.settings_flags.push(flag.to_owned());
+                        options.speed = Some(value);
                     }
                     "--budget-tokens" => {
                         options.budget_tokens = Some(value.parse().map_err(|_| {
@@ -2208,6 +2210,15 @@ fn run(options: &Options) -> Result<i32> {
                 .flatten()
                 .filter(|level| !level.is_empty())
         });
+        // Its speed the same way: --speed, else on its creator's model its
+        // creator's, which a turn's shell has as AGENT_SPEED.
+        let speed = options.speed.clone().or_else(|| {
+            chosen
+                .is_none()
+                .then(|| std::env::var("AGENT_SPEED").ok())
+                .flatten()
+                .filter(|speed| !speed.is_empty())
+        });
         let model = match chosen.or_else(|| std::env::var("AGENT_MODEL").ok()) {
             Some(model) => model,
             None => config()?.model.ok_or(Error::with(
@@ -2255,6 +2266,9 @@ fn run(options: &Options) -> Result<i32> {
             _ => (tools, None),
         };
         let mut settings = options.settings.clone();
+        if let Some(speed) = speed {
+            settings.insert("speed".to_owned(), json!(speed));
+        }
         // The role's sandbox, unless --sandbox names one; the daemon keeps
         // it no looser than its creator's.
         if let Some(sandbox) = role.as_ref().and_then(|r| r.sandbox.as_deref())
@@ -2360,9 +2374,10 @@ fn run(options: &Options) -> Result<i32> {
             }
         }
     }
-    // Existing bots keep their model and effort unless --model or
-    // --effort overrides them for this turn. AGENT_MODEL and
-    // AGENT_EFFORT are only creation defaults, including in a peer's shell.
+    // Existing bots keep their model, effort and speed unless --model,
+    // --effort or --speed overrides them for this turn. AGENT_MODEL,
+    // AGENT_EFFORT and AGENT_SPEED are only creation defaults, including
+    // in a peer's shell.
     let images = options
         .images
         .iter()
@@ -2403,6 +2418,7 @@ fn run(options: &Options) -> Result<i32> {
                 "workspace":options.workspace.as_ref().and(workspace.as_ref()),
                 "model":if created { Value::Null } else { json!(options.model) },
                 "effort":if created { Value::Null } else { json!(options.effort) },
+                "speed":if created { Value::Null } else { json!(options.speed) },
                 "delivery":delivery,"expected_turn":options.turn,"from":from,
                 "quotes":(!options.quotes.is_empty()).then_some(&options.quotes),
                 "replaces":replaces,
