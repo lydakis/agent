@@ -9106,6 +9106,7 @@ fn failure(error: Error) -> Outcome {
         files: Files::default(),
         parts: Vec::new(),
         failed: true,
+        dropped: Vec::new(),
     }
 }
 

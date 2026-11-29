@@ -13819,3 +13819,42 @@ others.
   3 of 8 base runs and 4 of 8 head runs, the same tick noise. Disk written
   per turn overlaps whole (0.10.8 41.4 to 48.3 KiB, 0.10.9 42.7 to 48.6), as
   does RSS after a turn each (30.6 to 34.0 MiB against 28.7 to 34.6).
+
+## A command step hands its script each stream whole
+
+2026-11-29, Linux container, release builds of main 98d7abc and this
+branch, alternating. A foreground `shell` step's reply now carries each
+stream whole, up to what one reply line carries, where main's carried the
+model's 64 KiB start and end; past that a stream is `null` and named.
+Objective: a script reads a command's output as data, whole. Guardrails:
+echo steps and fleet step throughput unchanged; the store unchanged (2.0
+store jobs a step, as before); memory bounded by the 1 MiB reply.
+
+`bench.big_steps` (new), one bot, 30 steps a case after 3 warm-ups, two
+rounds each side (p50 ms, peak RSS MiB, reply bytes):
+
+| Case | main p50 | head p50 | main peak | head peak | main reply | head reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| echo | 0.87 to 0.93 | 1.03 to 1.26 | 20.5 | 20.7 | 81 | 81 |
+| `seq 1 60000` (349 KB) | 6.8 to 8.0 | 12.5 to 14.5 | 24.0 | 25.6 | 90,342 | 469,099 |
+| 700 KB stdout | 6.4 to 7.1 | 12.8 to 14.7 | 22.7 | 24.5 | 65,868 | 700,205 |
+| 700 KB each stream | 10.5 to 11.2 | 17.7 to 20.1 | 24.0 | 25.6 | 131,556 | 700,275 |
+| 3 MB stdout, no outputs folder | 74.0 to 76.6 | 76.8 to 77.8 | 30.5 | 27.7 | 65,929 | 278 |
+| 349 KB, outputs folder | 6.6 | 11.9 to 12.9 | 21.6 | 22.9 | 90,423 | 469,180 |
+| 3 MB, outputs folder | 81.0 to 81.4 | 79.5 to 81.4 | 26.4 | 26.3 | 65,950 | 372 |
+
+- **A step that now carries 5 to 10 times the bytes takes about 5 to 7 ms
+  more,** about 1 ms per 100 KB delivered: escaping it twice in the
+  daemon, the socket, and the client's parse (Python's `json.loads` of
+  the 700 KB reply alone is 1.5 ms). That is the delivery asked for; a
+  first version measured the reply by serializing it each time, and
+  counting the double escape without a copy (`escaped_twice`) changed
+  little, so the cost is the bytes. Peak memory is up 1 to 2 MiB while
+  one runs: the whole copy taken before the store packs it.
+- **Past the reply, no cost:** a 3 MB stream replies in a few hundred
+  bytes, naming its file or its store copy, as fast as main.
+- **Echo steps are unchanged.** `bench.steps_fleet` at 1,000 bots, 5
+  steps each, six rounds each side: step p50 145 to 172 ms (main) against
+  141 to 177 (head), p99 170 to 203 against 171 to 213, peak RSS 88 to 93
+  MiB against 87 to 92, daemon thread CPU share 0.38 to 0.52 against 0.40
+  to 0.49, 2.0 store jobs a step on both.

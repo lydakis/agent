@@ -96,6 +96,7 @@ fn result(output: &str) -> Outcome {
         parts: Vec::new(),
         failed: false,
         files: Default::default(),
+        dropped: Vec::new(),
     }
 }
 
@@ -6521,6 +6522,7 @@ fn artifacts_are_scoped_to_the_owning_bot_and_lineage_checks_use_depth() {
         parts: Vec::new(),
         failed: false,
         files: Default::default(),
+        dropped: Vec::new(),
     };
     let (_, entry) = db.tool_finish(turn, "c1", &outcome).unwrap();
     assert_eq!(entry["data"]["artifacts"][0], "stdout");

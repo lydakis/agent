@@ -1546,6 +1546,10 @@ pub struct Outcome {
     /// The call failed: an error, or a command that did not succeed. Set by
     /// whoever ran it, never read back from the output's text.
     pub failed: bool,
+    /// Retained streams that no copy holds whole: each one's name and how
+    /// many of its bytes none holds. Not recorded: what it says is for the
+    /// call's own reply.
+    pub dropped: Vec<(&'static str, u64)>,
 }
 impl Outcome {
     /// The pictures among its parts.
@@ -1573,6 +1577,7 @@ impl Outcome {
             files: Files::default(),
             parts: Vec::new(),
             failed: false,
+            dropped: Vec::new(),
         }
     }
 }
@@ -2974,6 +2979,7 @@ impl Registry {
             files: Files::default(),
             parts: Vec::new(),
             failed: !success,
+            dropped: Vec::new(),
         }
     }
 
@@ -3000,10 +3006,18 @@ impl Registry {
     ) -> Outcome {
         let mut artifacts = Vec::new();
         let mut files = Files::default();
+        let mut lost = Vec::new();
         let mut preview = |name: &'static str, mut captured: Captured| {
             let spilled = captured.spilled.take();
             let total = captured.len() as u64 + captured.dropped;
             let (bytes, dropped) = captured.finish(spilled.is_some());
+            let unkept = match &spilled {
+                Some(spilled) => total.saturating_sub(spilled.saved),
+                None => dropped,
+            };
+            if unkept > 0 {
+                lost.push((name, unkept));
+            }
             // Reuse the pipe buffer for ordinary UTF-8 output. Invalid
             // bytes still get the same lossy decoding as before.
             let text = String::from_utf8(bytes)
@@ -3054,6 +3068,7 @@ impl Registry {
             files,
             parts: Vec::new(),
             failed: !success,
+            dropped: lost,
         }
     }
 

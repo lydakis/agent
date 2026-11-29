@@ -2085,6 +2085,7 @@ pub fn unserved(detail: String) -> Outcome {
         files: Default::default(),
         parts: Vec::new(),
         failed: true,
+        dropped: Vec::new(),
     }
 }
 /// The tools a gate may hold back: the daemon's a bot has and those its
@@ -11759,6 +11760,7 @@ impl Database {
                     .transpose()?
                     .unwrap_or_default(),
                 failed,
+                dropped: Vec::new(),
             }),
             None if expires_ms.is_some_and(|at| now_ms >= at) => {
                 CallAnswer::Given(unserved(format!("no answer from {tag} in time")))
