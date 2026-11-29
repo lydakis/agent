@@ -1048,6 +1048,34 @@ async fn keys_typed_while_going_to_another_agent_go_with_the_window() {
     assert_eq!(ours, "ⓚⓔⓟⓣ");
 }
 
+/// In a pane, the agent `/switch NAME` finds opens in another program's
+/// window: what was typed meanwhile is not typed here, on the agent left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_typed_while_a_pane_goes_to_another_agent_stay_off_the_one_left() {
+    let (client, _events, _tell, _asked, socket) =
+        held_daemon(HELD, kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.options.embedded = true;
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    app.switch_reading = Some((app.acted, false, told));
+    app.switching_to = Some(("calc.fix".into(), Instant::now()));
+    for c in "hi".chars() {
+        app.key(key(KeyCode::Char(c))).await;
+    }
+    app.key(key(KeyCode::Enter)).await;
+    tell.send(Switching::To("calc.fix".into())).unwrap();
+    app.switch_came();
+    assert!(app.switching_to.is_none() && app.switch_to.is_none());
+    assert!(
+        app.typed_ahead.is_empty(),
+        "nothing left to type on the agent left"
+    );
+    embed::OPENED_HERE
+        .lock()
+        .unwrap()
+        .retain(|asked| asked != "calc.fix");
+}
+
 /// `/switch NAME` that finds no such agent leaves the window where it was,
 /// and what was typed meanwhile is typed here, in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

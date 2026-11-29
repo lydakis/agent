@@ -24011,6 +24011,9 @@ impl App {
         if self.options.embedded {
             crate::away::here(Some(&bot));
             embed::open_here(&bot, std::mem::take(&mut self.land_after));
+            // The window it opens in is another program's, the one this is
+            // drawn in: what was typed meanwhile reaches neither agent.
+            self.typed_ahead.clear();
             return;
         }
         // What was typed while it went is the next window's first keys.
