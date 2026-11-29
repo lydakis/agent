@@ -4569,7 +4569,7 @@ sees and only that; nothing is guessed. A row holds:
 | `place` | `sandbox` (a shell or file call the bot's sandbox confined), `outside` (one it didn't), `external` (the web, or a remote MCP server), or `null` when the call says nothing of where it ran |
 | `approved` | `nobody` (no gate named it), `rule` (a command rule allowed it), `person` (a verdict given without a session's lease) or `reviewer` (every verdict under one) |
 | `access` | `read` or `write` only where the tool declares which (the daemon's file, web and agents tools; a client's step); `unknown` otherwise, and always for a shell command |
-| `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, or `unknown` while it runs or when it never said |
+| `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, `interrupted` (an interrupt, a pause, a park, a daemon stop or a crash closed it before its end, so it may have had effects; `ms` runs to the close), or `unknown` while it runs, or for a client's step its client never told |
 | `preview` | The first 256 characters of its arguments |
 
 A call's row is written in the commit that starts it (or denies it), and
