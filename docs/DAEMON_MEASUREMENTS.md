@@ -13819,3 +13819,26 @@ others.
   3 of 8 base runs and 4 of 8 head runs, the same tick noise. Disk written
   per turn overlaps whole (0.10.8 41.4 to 48.3 KiB, 0.10.9 42.7 to 48.6), as
   does RSS after a turn each (30.6 to 34.0 MiB against 28.7 to 34.6).
+
+## Blank text left out inside tool results
+
+The request filter from #1147 now also leaves whitespace-only text blocks
+out of a `tool_result` block's content array, where a tool's words sit
+beside its pictures. A result left with nothing goes as `""`. The quick
+search for text that could be blank now runs on each block too, so a
+picture is never parsed. Microbenchmark of `without_blank_text` per item,
+release build, main (98d7abc) against the head in the same binary, median
+of 5 runs of 20,000 calls, Linux x86_64, 2026-11-29:
+
+| Item | Bytes | Main | Head |
+| --- | ---: | ---: | ---: |
+| Text, nothing that could be blank | 4,058 | 3,268 ns | 3,260 ns |
+| Tool result as a string | 4,081 | 3,268 ns | 3,247 ns |
+| Text starting with a space, and a tool call | 4,115 | 1,642 ns | 1,613 ns |
+| Tool result: words starting with a space, a 40 KB picture | 44,186 | 12,698 ns | 15,720 ns |
+| Tool result: blank words, a 40 KB picture | 40,186 | 11,751 ns (sent, refused) | 18,327 ns (left out) |
+
+Only a tool result with pictures and words that could be blank pays for
+the extra read, about 3 µs per item. A result whose words are blank costs
+more because it is rewritten, and main sent it as it was, which the API
+refused.

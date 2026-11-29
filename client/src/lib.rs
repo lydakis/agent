@@ -74,6 +74,27 @@ impl From<serde_json::Error> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Whether `text` is blank as a text block a request sends: only what
+/// JavaScript's `String.prototype.trim` takes, the test Pi leaves blank
+/// text out by. Anthropic and Bedrock refuse such a block ("text content
+/// blocks must contain non-whitespace text"). A zero-width space (U+200B)
+/// is text.
+pub fn blank_text(text: &str) -> bool {
+    text.chars().all(|c| {
+        matches!(
+            c,
+            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200a}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202f}'
+                    | '\u{205f}'
+                    | '\u{3000}'
+                    | '\u{feff}'
+        )
+    })
+}
+
 /// A new bot's tools when its client names none: the daemon's own, with
 /// the file editor its model family is trained on, Codex's `apply_patch`
 /// for a Responses model and Claude Code's `edit` for an Anthropic one.
