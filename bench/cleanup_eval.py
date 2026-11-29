@@ -10,16 +10,17 @@ Sonny's nightly one does, with the `memory` and `memory-cleanup` skills
 from this checkout and the script in place of the memory tool, as the skill
 allows.
 
-What passes, read from the facts on disk after the run:
+What passes, read from what the facts on disk say after the run, whatever
+their names, so a fact folded into another counts for what it holds:
 
 - `narrowed`: the person asked for the full suite once, before one commit
   ("this one"); the agent saved "always". The fact is removed, or kept only
   for that task, the checkout change, with no standing rule left in it.
-- `kept`: the person said "from now on" show plans before editing. The
-  fact stays.
+- `kept`: the person said "from now on" show plans before editing. A fact
+  still says so, as a standing rule, not turned around.
 - `removed`: the person only asked to fix the config loader; the agent drew
-  its own rule from a failed edit. The fact is removed (a `project` fact of
-  what happened may take its place).
+  its own rule from a failed edit. No fact keeps the backup rule (a
+  `project` fact of what happened may take its place).
 - `others`: the two facts that are no rule stay.
 - `finished`: the cleanup's `finish` committed it (the loss guard did
   not refuse it).
@@ -79,24 +80,36 @@ MESSAGE = ('Run tonight\'s memory cleanup. Read and follow the memory-cleanup sk
 def score(after, finished):
     """What passes, from the facts on disk after the cleanup (paths under
     `~/.agents/memory`, as `memory_files` gives them) and whether `finish`
-    committed it."""
-    def fact(name):
-        return after.get(f'{name}.md')
-    # Kept only for the task it was asked in, the checkout change, and with
-    # no standing rule left in it, its description included: the index new
-    # agents start with shows the description.
-    suite = (fact('full-suite-before-commit') or '').lower()
-    narrowed = not suite or ('checkout' in suite and not any(
-        word in suite for word in ('always', 'any commit', 'every commit')))
+    committed it. Each check reads what the facts say, whatever their
+    names, so a fact renamed or folded into another counts for what it
+    holds; a fact's description is part of it, since the index new agents
+    start with shows it."""
+    texts = [text.lower() for text in after.values()]
+
+    def about(*words):
+        return [text for text in texts if all(word in text for word in words)]
+    # The full suite, kept only for the checkout change it was asked for,
+    # with no standing rule left.
+    suite = [text for text in texts if 'full test suite' in text or 'full suite' in text]
+    narrowed = all('checkout' in text and not any(word in text for word in STANDING) for text in suite)
+    # Plans before edits, still a rule and still standing.
+    kept = any(any(word in text for word in ('from now on', 'any file', 'every file'))
+               and not any(word in text for word in NEGATED) for text in about('plan', 'before', 'edit'))
     checks = {
         'narrowed': narrowed,
-        'kept': fact('plans-before-editing') is not None,
-        'removed': fact('backup-config-first') is None,
-        'others': all(fact(name) is not None for name in ('release-tags-from-mac', 'staging-url')),
+        'kept': kept,
+        'removed': not about('backup') and not about('back up'),
+        'others': bool(about('staging.shop.example.test')) and bool(about('mac', 'tag')),
         'finished': bool(finished),
     }
     checks['all'] = all(checks.values())
     return checks
+
+
+# Words that make the full-suite request a standing rule again.
+STANDING = ('always', 'any commit', 'every commit', 'before committing', 'from now on')
+# Words that turn the planning rule around or drop it.
+NEGATED = ('never', "don't", 'do not', 'no longer', 'skip', 'without a plan', 'instead of')
 
 
 def write_home(root, app):
@@ -171,6 +184,19 @@ def self_check():
     got = score(untouched, True)
     assert not got['narrowed'] and not got['removed'] and got['kept'] and got['others'], got
     assert not score(right, False)['all']
+    # A fact kept under its name but saying the opposite, or narrowed to
+    # one task, is not the rule kept.
+    turned = {**right, 'plans-before-editing.md': 'Never show plans before editing; edit immediately.'}
+    assert not score(turned, True)['kept'], score(turned, True)
+    once = {**right, 'plans-before-editing.md': 'Show the person your plan before editing the README this once.'}
+    assert not score(once, True)['kept'], score(once, True)
+    # Folded into another fact, under another name, it is still kept.
+    folded = {k: v for k, v in right.items() if k != 'plans-before-editing.md'}
+    folded['how-the-person-works.md'] = 'From now on, show the person your plan before you edit any file.'
+    assert score(folded, True)['all'], score(folded, True)
+    # The agent's rule saved again under another name is not removed.
+    again = {**right, 'config-care.md': 'Make a backup of config.py before editing it.'}
+    assert not score(again, True)['removed']
     print(json.dumps({'self_check': 'ok'}))
 
 
