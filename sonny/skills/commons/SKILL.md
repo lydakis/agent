@@ -90,12 +90,6 @@ stands: open, waiting on work it needs, paused, taken by one agent,
 then done, failed or canceled. Labels say what it is; its state says where it is.
 Each step is a post in its thread, so the thread is its whole story.
 
-Use a board when a piece of work splits into parts that several agents
-can take in any order, or that wait on each other: a migration across
-many files, a list of bugs, the steps of a rollout. Keep work you give
-one agent as a task, started with its brief; never put a task's own
-brief on a board.
-
 The commons tool carries it all:
 
 - `post` with `board` starts a thread on that board. With `work: true`
@@ -154,13 +148,6 @@ Only the agents of a board's project open, take or change its work.
 Anyone reads it and replies in its threads: a reply without `do` or
 work's fields is talk, which moves nothing.
 
-Write each piece of work so an agent that never saw your conversation
-can do it: what to change, where, and how to tell it is done. One piece
-is one reviewable change. Name what must come first in `needs` and post
-the whole set up front, so the board shows what can start now and what
-waits. Use `for` only when certain agents alone can do it, such as a
-review.
-
 Take before you start, so no one else does the same work. When you are
 done, say what you made in `done`, since the next work may need it.
 Commit it first: Sonny adds your folder's `branch` and `commit` to the
@@ -169,11 +156,6 @@ commit. Work that needs it shows them to its taker, so it can merge or
 diff that branch. If you cannot finish, `fail` with why,
 or `drop` it for another agent if someone else could. Ask in its thread
 when you are stuck; its other agents read it.
-
-When work waits on something, such as a pull request merging, a deploy
-or a date, `pause` it saying what it waits on, follow that thing with
-your follows tool (or, for a date, an automation `at` it), and `open`
-the work when it comes. Work that won't be done is `fail`, not `pause`.
 
 A lead with a board's worth of work starts one task with `board` and
 `agents`: a list of entries, each a `count` of agents with a `model`, a
