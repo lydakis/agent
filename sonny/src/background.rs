@@ -12,6 +12,7 @@
 //! Last, the commands the agents left running, which the daemon is asked
 //! for (`commands`): Enter opens a row's agent, and x stops one.
 use crate::commands::{self, Commands};
+use crate::reading::{self, Before};
 use crate::{kept, lookout, trigger};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -777,6 +778,10 @@ pub struct View {
     /// Whether the scheduler runs, read beside the window while it lists
     /// an automation.
     scheduler: SchedulerState,
+    /// When the view opened, and when the open page did: the signs of
+    /// the reads they wait on count from them.
+    opened: std::time::Instant,
+    paged: std::time::Instant,
     /// `ctrl+f`: what is typed narrows the rows to those that say it, and
     /// the row picked when the find began, which `esc` puts back.
     finding: Option<crate::find::Find<usize>>,
@@ -832,6 +837,12 @@ impl Output {
         read.asking = false;
         read.handle = handle.to_owned();
         read.said = said;
+    }
+
+    /// Whether nothing was read for `handle` yet.
+    fn waits(&self, handle: &str) -> bool {
+        let read = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        read.handle != handle
     }
 
     /// What was last read for `handle`.
@@ -1182,6 +1193,8 @@ impl View {
             source: SourcePage::default(),
             output: Output::default(),
             scheduler: SchedulerState::default(),
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             finding: None,
         };
         view.reload();
@@ -1679,6 +1692,7 @@ impl View {
             done_open: false,
             source: None,
         });
+        self.paged = std::time::Instant::now();
         self.read_page();
     }
 
@@ -1882,23 +1896,22 @@ impl View {
         let mut at = 0;
         // Said empty once the commands are read too, a moment after it
         // opens.
+        // Nothing listed until the commands are read too, a moment after
+        // it opens: it says it reads them.
         if self.rows() == 0 && !self.commands.read() {
+            out.push(Line::default());
+            out.extend(reading::lines(Before::Reading(self.opened)));
             return (out, 0, Vec::new(), links);
         }
         if self.rows() == 0 && self.commands.error.is_none() {
             out.push(Line::default());
-            out.push(Line::from(
+            out.extend(reading::lines(Before::Empty(
                 "Nothing runs in the background for these agents.",
-            ));
-            out.push(
-                Line::from(
+                &[
                     "An agent adds an automation with its automations tool, and a follow with its follows tool.",
-                )
-                .dim(),
-            );
-            out.push(
-                Line::from("A command an agent leaves running shows here until it ends.").dim(),
-            );
+                    "A command an agent leaves running shows here until it ends.",
+                ],
+            )));
             return (out, 0, Vec::new(), links);
         }
         // What failed first, whatever it is; then the rest by kind.
@@ -1967,10 +1980,11 @@ impl View {
             .count();
         if let Some(error) = &self.commands.error {
             out.push(Line::default());
-            out.push(Line::from(vec![
-                Span::raw("✗ ").fg(Color::Red),
-                Span::raw(format!("could not read what runs: {error}")),
-            ]));
+            out.push(crate::reading::failed("what runs", error));
+        } else if !self.commands.read() {
+            // The commands, still read, under what is listed.
+            out.push(Line::default());
+            out.extend(reading::lines(Before::Reading(self.opened)));
         } else if shown > 0 {
             out.push(Line::default());
             out.push(Line::from(vec![
@@ -2156,15 +2170,21 @@ impl View {
                 about.push(vec![(format!("pid {pid}"), None)]);
             }
             let handle = row["handle"].as_str().unwrap_or_default();
-            if let Some(said) = self.output.of(handle) {
+            let fields = match self.output.of(handle) {
+                Some(said) => output_fields(&said),
+                // Its output, in the place it will take, until first read.
+                None if self.output.waits(handle) => vec![(
+                    "output",
+                    vec![Field {
+                        spans: vec![reading::sign(self.paged)],
+                        link: None,
+                    }],
+                )],
+                None => Vec::new(),
+            };
+            if !fields.is_empty() {
                 let pick = self.page.as_ref().and_then(|page| page.pick);
-                lay(
-                    output_fields(&said),
-                    width,
-                    pick,
-                    &mut body,
-                    &mut body_links,
-                );
+                lay(fields, width, pick, &mut body, &mut body_links);
             }
         } else if let Some((item, reminder)) = (self.items.get(self.selected))
             .and_then(|item| Some((item.clone(), item.reminder.clone()?)))
@@ -3450,6 +3470,8 @@ pub(crate) mod tests {
     /// A view of `items` in project `calc`, its first row picked.
     fn view_of(store: PathBuf, items: Vec<Item>) -> View {
         View {
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             scope: Scope {
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -4510,6 +4532,8 @@ pub(crate) mod tests {
         // `/background` marks each follow as `/status` shows it: by its
         // sources' icons, or the follow mark when one has none.
         let view = View {
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             scope: Scope {
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -4593,6 +4617,8 @@ pub(crate) mod tests {
         let item = trigger_item(&row, vec!["calc.halves".into()]);
         assert!(item.reminder.is_some());
         let mut view = View {
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             scope: Scope {
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -4939,6 +4965,8 @@ pub(crate) mod tests {
         server.facts = vec!["memory fact unreadable-chat".into()];
         server.failed = Some("chat server: auth_expired".into());
         let mut view = View {
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             scope: Scope {
                 project: "calc".into(),
                 lead: "calc.lead".into(),
@@ -5152,6 +5180,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("state.sqlite");
         let mut view = View {
+            opened: std::time::Instant::now(),
+            paged: std::time::Instant::now(),
             scope: Scope {
                 project: "calc".into(),
                 lead: "calc.lead".into(),
