@@ -14064,3 +14064,33 @@ each):
   id: about 10 to 25 ns more per lookup, timed on `speed_for` in a release
   build. The listing keeps one tier set per offered model, replaced whole
   when a listing answers, and nothing reaches the store.
+
+## Bedrock GPT is asked for a reply without maxLength (#1470)
+
+The Perf workflow's matched screen on d7fb03c against its base 3845c7b
+(2026-11-29, GitHub `ubuntu-24.04`, two alternating rounds per side) passed:
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 39.706 | 39.241 | -1.2% |
+| admission | burst submit p99, ms | 4.756 | 4.831 | +1.6% |
+| completion | release to terminal p99, ms | 12.243 | 11.96 | -2.3% |
+| footprint | idle RSS, MiB | 17.76 | 18.07 | +1.7% |
+| footprint | per idle bot, KiB | 1.994 | 1.958 | -1.8% |
+| footprint | RSS after a turn each, MiB | 42.436 | 39.297 | -7.4% |
+| footprint | CPU per turn, ms | 1.054 | 1.03 | -2.2% |
+| footprint | written to disk per turn, KiB | 53.482 | 46.518 | -13.0% |
+| lifecycle | CPU, s | 0.6 | 0.595 | -0.8% |
+| lifecycle | p95 turn, ms | 581.282 | 579.804 | -0.3% |
+| lifecycle | peak RSS, MiB | 27.84 | 27.656 | -0.7% |
+
+(The Sonny rows are within 3%, apart from quiet-window CPU, the 10 ms tick,
+lower on head.)
+
+- None of these workloads goes to a Bedrock endpoint or asks for an output
+  schema, so on them `prefix()` reads one bool more per round. The footprint
+  rows that moved lower are runner noise, as the screens above found.
+- On Bedrock's OpenAI routes a round whose turn has an output schema parses
+  that schema (at most `MAX_OUTPUT_SCHEMA_BYTES`) and walks it once, copying
+  only nodes it changes. It is the request's own schema, which the same
+  round already copies into the body, and nothing reaches the store.
