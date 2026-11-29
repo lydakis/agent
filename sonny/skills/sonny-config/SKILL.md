@@ -14,8 +14,7 @@ each setting is; what to set is the person's call.
 - `~/.agent/config.toml`: the settings below, for every project. `/config`
   in Sonny lists and changes those a person changes, under its groups by
   the plain names the table's last column gives; those that only tune are
-  set in the file alone. A key set back to its default has its line taken
-  out. Edit it by hand too: the person's comments and order
+  set in the file alone. Edit it by hand too: the person's comments and order
   stay. A setting is read when its time comes (a new agent, a new turn);
   one marked "read when it starts" waits for the daemon or Sonny to start
   again (`sonny agent shutdown` stops the daemon; Sonny starts it).
@@ -168,8 +167,7 @@ key `profile`:
   (below), which `sonny setup --json` lists under `links_differ` where it
   is not the profile a session here starts from. It is copied once into a
   profile kept for the link, which its agents share in one Chrome, a tab
-  each: a sign-in or an extension's sync there stays. Each time that
-  Chrome starts, the person's native messaging hosts are linked in. With
+  each: a sign-in or an extension's sync there stays. With
   `browser_signins = "own"` its sign-ins are its own: the person signs in
   with `sonny link browser [URL]` on that machine, as Chrome otherwise
   reads no cookie copied from their profile. By default (`"copied"`)

@@ -17,8 +17,7 @@ turns those start, are not shown.
 What follows `/zen` is the person's note, maybe a few hurried words. Read
 it with all you know of the work, and decide what the focus takes in:
 which tasks, files, agents and questions belong to it, and which don't. Then run `sonny zen READING`, your reading in a few
-words they would recognise, in place of what they typed. Sonny shows it at
-the bottom of their window once your turn ends.
+words they would recognise, in place of what they typed.
 Start your reply by saying in one line what you take the focus to be, so
 they can correct it. If it could mean very different things, ask instead.
 
@@ -28,7 +27,7 @@ The person may ask for zen without the command, such as "let's go into zen
 on the receipts" or "focus on the release with me, hold everything else".
 Turn it on yourself with `sonny zen READING`, then carry on as if they had
 written `/zen FOCUS`. When they ask in words to leave zen, run `sonny zen
-off` and give your digest (see Ending). Sonny's windows take the change when your turn ends.
+off` and give your digest (see Ending).
 Do this only on the person's own word, never on your own or another
 agent's.
 

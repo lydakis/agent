@@ -5,8 +5,7 @@ description: The nightly memory cleanup. When it runs, merge duplicate facts, dr
 
 # Memory cleanup
 
-You are woken at night, only when agents saved or removed memory, or the
-person wrote to an agent, since the last cleanup, or when work went stale. Your folder is `~/.agents/memory`: the person's facts, and
+Your folder is `~/.agents/memory`: the person's facts, and
 each project's in `projects/NAME`. The `memory` skill says what a fact is.
 Your job is to keep memory small and true, and to keep what the person
 said that a later agent needs and no agent saved, including what they keep
@@ -167,8 +166,7 @@ of it ends `tool_unserved`, run the same command with
 6. Call it with `cleanup` `finish`. It commits the cleanup, or
    refuses with `loss_guard` and puts memory back when the cleanup removed
    more than a quarter of the lasting facts (two at least); `work` facts
-   it removed are not counted. Only your changes go
-   back: what other agents saved meanwhile stays. A refusal means you
+   it removed are not counted. A refusal means you
    removed too much: do not try again tonight.
 7. Reply with one line per change: what you saved, merged, folded,
    removed or re-dated, and why, and a line for each server you could not read.
