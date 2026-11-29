@@ -511,9 +511,11 @@ async fn tonight(
     while night.id.is_none() {
         match start(client, &root, schedule, &night).await {
             Ok(id) => night.id = Some(id),
-            // A name an agent the cleanup did not make holds: the next
-            // number. Each try takes one, so this ends past the names taken.
-            Err(error) if error.starts_with("bot_exists") => {
+            // A name an agent the cleanup did not make holds, or the agent
+            // this night's request made was deleted before its id was
+            // kept: the next number. Each try takes one, so this ends past
+            // the names taken.
+            Err(error) if error.starts_with("bot_exists") || error.starts_with("bot_deleted") => {
                 let n = state.next.max(night.n + 1);
                 state.next = n + 1;
                 night.n = n;
@@ -1092,6 +1094,54 @@ mod tests {
         let log = asked.lock().unwrap().clone();
         assert_eq!(log[0]["request_id"], "memory-cleanup-night-5");
         assert_eq!(state.last.as_ref().unwrap().n, 5);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_night_whose_made_agent_was_deleted_before_its_id_was_kept_takes_the_next_number() {
+        let home = home("create-deleted");
+        std::fs::create_dir_all(memory_root(&home)).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            seen.lock().unwrap().push(request.clone());
+            match (request["op"].as_str(), request["request_id"].as_str()) {
+                (Some("create"), Some("memory-cleanup-night-5")) => {
+                    json!({"error": "bot_deleted", "detail": "the agent this request made"})
+                }
+                (Some("create"), _) => json!({"bot_id": 60}),
+                (Some("submit"), _) => json!({"message": 1, "turn": 1}),
+                (Some("wait"), _) => {
+                    let handle = request["handles"][0].as_str().unwrap().to_owned();
+                    json!({"results": {handle: {"status": "completed", "error": null}}})
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        let schedule = Schedule {
+            cron: NIGHTLY.into(),
+            model: "openai/mini".into(),
+            effort: None,
+            speed: None,
+        };
+        // A night kept before its agent's id was.
+        let mut state = State {
+            next: 6,
+            running: Some(Night {
+                n: 5,
+                bot: "memory-cleanup-5".into(),
+                ..Night::default()
+            }),
+            ..State::default()
+        };
+        tonight(&client, &home, &schedule, &mut state)
+            .await
+            .unwrap();
+        let log = asked.lock().unwrap().clone();
+        assert_eq!(log[1]["request_id"], "memory-cleanup-night-6");
+        let last = state.last.as_ref().unwrap();
+        assert_eq!((last.n, last.id), (6, Some(60)));
         std::fs::remove_dir_all(home).unwrap();
     }
 
