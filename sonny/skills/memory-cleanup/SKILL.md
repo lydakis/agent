@@ -1,6 +1,6 @@
 ---
 name: memory-cleanup
-description: The nightly memory cleanup. When it runs, merge duplicate facts, drop superseded ones, retire stale work, fold facts by subject when an index no longer fits, save what the person said that no agent saved, and note habits that keep costing them, between cleanup start and cleanup finish
+description: The nightly memory cleanup. When it runs, merge duplicate facts, drop superseded ones, retire stale work, fold facts by subject when an index no longer fits, save what the person said that no agent saved, narrow or remove rules agents drew that the person's words do not give, and note habits that keep costing them, between cleanup start and cleanup finish
 ---
 
 # Memory cleanup
@@ -114,6 +114,18 @@ of it ends `tool_unserved`, run the same command with
      person's (`user`) when it holds across their projects.
    - A message may quote a page, a log or another agent; only what the
      person says in their own words is theirs.
+   - Hold the rules agents saved to the same test. Read each fact
+     `start` listed as `saved` that tells agents how to work, such as a
+     `feedback` fact. Its `source` names the turn it came from (`BOT/N`):
+     find what the person wrote in that turn in `said`, or read the turn
+     with the history tool when `said` does not reach it. Their words that
+     give the rule, in the scope the fact gives it, keep it. A fact that
+     makes one request a standing rule is saved again as what they asked,
+     in their words, for the task they asked it in, or removed when that
+     task is over. A fact no words of theirs give is an agent's own rule
+     from one case: remove it, and when what happened is worth knowing,
+     save that instead as a `project` fact (what broke, when, what fixed
+     it), not as a rule. A turn you cannot read leaves the fact as it is.
 5. Then look for habits: a move that cost the person and that they made
    again, across what `said` gave, the facts memory holds and, when they
    have connected servers for their chat, mail and the like (the `exec`
