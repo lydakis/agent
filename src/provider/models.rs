@@ -93,15 +93,23 @@ impl Provider {
                         ))
                     })
                     .collect();
-                // Answered only if one reply could carry it, and its tiers
-                // kept only then: they are told in a reply beside it.
+                // Answered only if one reply could carry it. Its tiers are
+                // told beside it, as `speeds`, so they are taken only if one
+                // reply carries both; else the last that did stand.
                 let text = serde_json::to_string(&models)?;
                 let fits = text.len() <= crate::output::MAX_EVENT;
-                let tiers = if fits { tiers } else { Tiered::new() };
-                let tiered = !tiers.is_empty();
-                *self.listing.1.write().unwrap_or_else(|e| e.into_inner()) =
-                    Said { windows, tiers };
-                self.listing.2.store(tiered, Ordering::Relaxed);
+                let told = self.speeds_over(tiers.iter().map(|(id, t)| (id.clone(), *t)));
+                let told = fits
+                    && text.len() + crate::output::encoded_len(&told)? + 32
+                        <= crate::output::MAX_EVENT;
+                let mut said = self.listing.1.write().unwrap_or_else(|e| e.into_inner());
+                said.windows = windows;
+                if told {
+                    let tiered = !tiers.is_empty();
+                    said.tiers = tiers;
+                    self.listing.2.store(tiered, Ordering::Relaxed);
+                }
+                drop(said);
                 match fits {
                     true => Ok(text.into()),
                     false => Err(Error::with(
@@ -658,6 +666,18 @@ mod tests {
             provider.models().await.unwrap_err().code,
             "provider_http_503"
         );
+        assert_eq!(provider.tiers("gpt-6-luna"), both);
+        // A listing one reply carries, but not beside its tiers as
+        // `speeds`, is answered, and the tiers told last stand.
+        let id = |n: usize| format!("synthetic-model-with-a-long-name-{n:06}");
+        let entries: Vec<_> = (0..15_000)
+            .map(|n| json!({"slug": id(n), "visibility": "list", "service_tiers": [{"id": "priority"}]}))
+            .collect();
+        *body.lock().unwrap() = Some(json!({"models": entries}).to_string());
+        provider.listing.0.lock().await.take();
+        let listed = provider.models().await.unwrap();
+        assert!(listed.len() <= crate::output::MAX_EVENT);
+        assert_eq!(provider.tiers(&id(0)), Tiers::NONE);
         assert_eq!(provider.tiers("gpt-6-luna"), both);
     }
 

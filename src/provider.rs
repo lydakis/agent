@@ -1028,10 +1028,15 @@ impl Provider {
     /// the catalog's, with what the provider's listing says over them; a
     /// bot's `speeds` go over both.
     pub fn speeds(&self) -> Value {
+        self.speeds_over(self.listed_speeds())
+    }
+
+    /// The catalog's models with `listed` tiers over them.
+    fn speeds_over(&self, listed: impl IntoIterator<Item = (String, Tiers)>) -> Value {
         let mut speeds: serde_json::Map<String, Value> = (self.catalog.iter())
             .map(|(model, tiers)| ((*model).to_owned(), json!(tiers.names())))
             .collect();
-        for (model, tiers) in self.listed_speeds() {
+        for (model, tiers) in listed {
             speeds.insert(model, json!(tiers.names()));
         }
         Value::Object(speeds)

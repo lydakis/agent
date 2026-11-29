@@ -1693,8 +1693,8 @@ does not, and each is one op:
   `providers.NAME.speeds`: `ready`'s, with what the listing says of the
   tiers of the models it offers over them (an entry's `service_tiers`, as
   Codex's catalog and the ChatGPT plan's listing shape them, `priority` as
-  `fast` and `ultrafast` as `ultrafast`; kept only from a listing one reply
-  carries, and sized with it) (a
+  `fast` and `ultrafast` as `ultrafast`; taken only from a listing one reply
+  carries together with them, else the last so told stand, and sized with it) (a
   provider a config reload added after the client connected included). It runs off the dispatch path, only when asked, under the same
   connection admission as a turn, and each provider keeps its answer, a
   refusal included, five minutes, while the listings (kept as their JSON
