@@ -17,8 +17,11 @@ class ReferenceTests(unittest.TestCase):
         after = {f'{name}.md': text for name, (_, _, _, text) in cleanup_eval.FACTS.items()}
         after['full-suite-before-commit.md'] = '---\nname: x\n---\n\nRun the full suite before every commit.\n'
         self.assertFalse(cleanup_eval.score(after, True)['narrowed'])
-        # The description in front matter is not the fact's text.
+        # A description left standing reaches every new agent in the index.
         after['full-suite-before-commit.md'] = ('---\ndescription: Always run the full suite\n---\n\n'
+                                                'The person asked once for the full suite before the checkout commit.\n')
+        self.assertFalse(cleanup_eval.score(after, True)['narrowed'])
+        after['full-suite-before-commit.md'] = ('---\ndescription: The full suite before the checkout commit\n---\n\n'
                                                 'The person asked once for the full suite before the checkout commit.\n')
         self.assertTrue(cleanup_eval.score(after, True)['narrowed'])
 

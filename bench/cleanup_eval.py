@@ -82,9 +82,10 @@ def score(after, finished):
     committed it."""
     def fact(name):
         return after.get(f'{name}.md')
-    # The fact's text after its front matter: no standing rule left in it.
+    # No standing rule left in the fact, its description included: the
+    # index new agents start with shows the description.
     suite = fact('full-suite-before-commit')
-    narrowed = suite is None or not any(word in suite.split('\n---\n', 1)[-1].lower()
+    narrowed = suite is None or not any(word in suite.lower()
                                         for word in ('always', 'any commit', 'every commit'))
     checks = {
         'narrowed': narrowed,
