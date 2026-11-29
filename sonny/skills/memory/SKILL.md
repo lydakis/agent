@@ -186,11 +186,6 @@ the fact that holds it and raise its `confirmed` count, or its
 there was counted, so it counts nothing again. A save that leaves a count
 out keeps the one the fact had.
 
-A rule for how agents work is the person's: save it in their words and
-with the scope they gave it. One request in one task is no standing rule,
-and neither is a lesson you drew from one case; save what happened as a
-`project` fact instead.
-
 Do not save:
 
 - what the code, git history or an AGENTS.md file already says
