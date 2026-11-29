@@ -713,8 +713,8 @@ pub fn keep_model(dir: &Path, model: &str, effort: Option<&str>) -> Result<(), S
 }
 
 /// Keep a lead's speed in its project's file, when the folder has one, as
-/// [`keep_model`] keeps its model: only the `speed` line changes, and
-/// standard takes it out, as the default.
+/// [`keep_model`] keeps its model: only the `speed` line changes. Standard
+/// is written too, so it stands over `[sonny] lead_speed`.
 pub fn keep_speed(dir: &Path, speed: &str) -> Result<(), String> {
     let path = dir.join(agent_client::project::FILE);
     let text = match std::fs::read_to_string(&path) {
@@ -722,14 +722,13 @@ pub fn keep_speed(dir: &Path, speed: &str) -> Result<(), String> {
         Err(error) => return Err(format!("{}: {error}", path.display())),
         Ok(text) => text,
     };
-    let speed = Some(speed).filter(|speed| *speed != "standard");
     let edited = with_speed(&text, speed);
     if edited == text {
         return Ok(());
     }
     let read: Option<toml::Table> = edited.parse().ok();
     let said = (read.as_ref()).map(|read| read.get("speed").and_then(toml::Value::as_str));
-    if said != Some(speed) {
+    if said != Some(Some(speed)) {
         return Err(format!(
             "{} could not be edited; set the speed there",
             path.display()
@@ -769,16 +768,16 @@ fn key(line: &str) -> Option<&str> {
 }
 
 /// `text` with its top-level `speed` set in place when there, else added
-/// after `model` and `effort`, else at the end; none takes it out.
-fn with_speed(text: &str, speed: Option<&str>) -> String {
-    let line = speed.map(|speed| format!("speed = {}", Value::from(speed)));
+/// after `model` and `effort`, else at the end.
+fn with_speed(text: &str, speed: &str) -> String {
+    let line = format!("speed = {}", Value::from(speed));
     let mut lines: Vec<String> = Vec::new();
     let (mut after, mut placed) = (None, false);
     for text in text.lines() {
         match key(text) {
             Some("speed") => {
                 placed = true;
-                lines.extend(line.clone());
+                lines.push(line.clone());
             }
             Some("model" | "effort") => {
                 lines.push(text.to_owned());
@@ -787,7 +786,7 @@ fn with_speed(text: &str, speed: Option<&str>) -> String {
             _ => lines.push(text.to_owned()),
         }
     }
-    if let (Some(line), false) = (line, placed) {
+    if !placed {
         lines.insert(after.unwrap_or(lines.len()), line);
     }
     let mut out = lines.join("\n");
@@ -2102,17 +2101,16 @@ mod tests {
     #[test]
     fn the_project_file_keeps_its_other_lines_when_the_speed_moves() {
         let file = "# mine\nname = \"shop\"\nmodel = \"openai/a\"\neffort = \"low\"\ntask_in = \"project\"\n";
-        let fast = with_speed(file, Some("fast"));
+        let fast = with_speed(file, "fast");
         assert_eq!(
             fast,
             "# mine\nname = \"shop\"\nmodel = \"openai/a\"\neffort = \"low\"\nspeed = \"fast\"\ntask_in = \"project\"\n"
         );
-        // In place when there; standard, the default, takes it out.
+        // In place when there.
         assert_eq!(
-            with_speed(&fast, Some("ultrafast")),
+            with_speed(&fast, "ultrafast"),
             fast.replace("\"fast\"", "\"ultrafast\"")
         );
-        assert_eq!(with_speed(&fast, None), file);
         // A file of the lead's, kept in agreement with it.
         let dir = std::env::temp_dir().join(format!("sonny-keep-speed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2120,8 +2118,9 @@ mod tests {
         std::fs::write(dir.join(agent_client::project::FILE), file).unwrap();
         keep_speed(&dir, "fast").unwrap();
         assert_eq!(read(&dir).unwrap()["speed"], "fast");
+        // Standard is kept as said, over a configured lead_speed.
         keep_speed(&dir, "standard").unwrap();
-        assert_eq!(read(&dir).unwrap()["speed"], Value::Null);
+        assert_eq!(read(&dir).unwrap()["speed"], "standard");
         let _ = std::fs::remove_dir_all(&dir);
         // No file, nothing to keep.
         assert_eq!(keep_speed(&dir, "fast"), Ok(()));
