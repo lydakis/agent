@@ -13885,3 +13885,51 @@ checked to differ.
   is served, to start the ladder over; the cooldowns are a map by model,
   kept in memory and shared by the provider's clones, holding only models
   whose tier capacity refused.
+
+## OpenAI's speed tiers from the provider's listing (#1445)
+
+The Perf workflow's screen on e818263 (main at 9674986 against this
+branch, on a GitHub runner, as `bench/perf_gate.py` runs it), which passed:
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 32.07 | 31.189 | -2.7% |
+| admission | burst submit p99, ms | 3.361 | 3.382 | +0.6% |
+| completion | release to terminal p99, ms | 9.011 | 8.888 | -1.4% |
+| footprint | idle RSS, MiB | 18.299 | 18.164 | -0.7% |
+| footprint | per idle bot, KiB | 1.94 | 2.006 | +3.4% |
+| footprint | RSS after a turn each, MiB | 38.322 | 52.539 | +37.1% |
+| footprint | CPU per turn, ms | 0.762 | 0.816 | +7.1% |
+| footprint | written to disk per turn, KiB | 49.328 | 54.844 | +11.2% |
+| sonny | quiet window CPU, ms/s | 0.2 | 0.585 | +192.5% |
+| lifecycle | CPU, s | 0.475 | 0.455 | -4.2% |
+| lifecycle | p95 turn, ms | 577.262 | 577.824 | +0.1% |
+| lifecycle | peak RSS, MiB | 27.646 | 27.986 | +1.2% |
+
+(The Sonny rows not shown are within 10%, most of them lower.)
+
+The footprint rows were measured again, 2026-11-29 in a 4-CPU cloud
+container: the same two commits, built from one target folder and checked
+to differ, three alternating rounds of `bench.footprint --repeat 2` (6 runs
+each):
+
+| Measure | Base median (range) | Head median (range) | Change |
+| --- | ---: | ---: | ---: |
+| idle RSS, MiB | 18.10 (16.62 to 18.21) | 18.11 (17.86 to 18.22) | +0.1% |
+| RSS after a turn each, MiB | 34.31 (32.64 to 51.11) | 34.64 (32.43 to 38.35) | +1.0% |
+| CPU per turn, ms | 0.944 (0.881 to 1.027) | 0.953 (0.883 to 1.076) | +1.0% |
+| written to disk per turn, KiB | 48.13 (44.06 to 64.20) | 47.06 (45.03 to 51.01) | -2.2% |
+
+- **The footprint rows are runner noise.** Head's whole range lies inside
+  base's, and one base run read 51.1 MiB after its turns and 64.2 KiB a
+  turn, the size of the runner's head read. Main's own screens on other pull
+  requests the same night read 37.4 to 57.5 MiB after a turn and 49.5 to
+  71.6 KiB a turn. Store work per turn is the same (the gate counts it).
+- **Quiet window CPU is the 10 ms tick.** Other screens that night read
+  0.195, 0.385, 0.39, 0.58 and 0.6 ms/s on either side.
+- A turn that asks a model's tiers with no listing that named any reads one
+  relaxed atomic before the daemon's list, as before. Once a listing has
+  named tiers, it takes an uncontended read lock and a map lookup by model
+  id: about 10 to 25 ns more per lookup, timed on `speed_for` in a release
+  build. The listing keeps one tier set per offered model, replaced whole
+  when a listing answers, and nothing reaches the store.
