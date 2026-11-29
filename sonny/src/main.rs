@@ -20421,6 +20421,9 @@ impl App {
                             making.back();
                         }
                     }
+                    // The side chat's pane, while the chat is made, closes
+                    // first, as its hint says, and stops nothing.
+                    KeyCode::Esc if self.side_waits() => self.side_back(),
                     // As Codex's bottom pane does, Esc closes what is open
                     // over the composer before it stops anything: the calls
                     // waiting on the person are set aside first, the keys
@@ -23329,6 +23332,18 @@ impl App {
         // what is typed meanwhile is the person's, not dropped.
         self.pane_keys = false;
         self.side_waiting = Some((title, since));
+    }
+
+    /// Esc on the side chat's pane while the chat is made: what it opened
+    /// over is back, as it was, for the chat to open over once made.
+    fn side_back(&mut self) {
+        match self.side_behind.take() {
+            Some((pane, watch)) => {
+                (self.pane, self.watch) = (Some(pane), watch);
+                self.pane_keys = false;
+            }
+            None => self.close_pane(false),
+        }
     }
 
     /// Whether the pane a side chat is being made in still shows.
@@ -29097,6 +29112,31 @@ mod tests {
         let mut pane = pane::Pane::program("fix", program);
         pane.as_agent("shop.fix", false);
         app.open_pane(pane);
+        app.pane_keys = false;
+        // Esc on its pane while it is made closes that, back on the agent,
+        // and stops no turn of this one's.
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Working".into(),
+            note: false,
+            effort: None,
+            acted: false,
+        });
+        app.side(String::new(), &[]);
+        app.key(Event::Key(KeyCode::Esc.into())).await;
+        let shown = app.pane.as_ref().and_then(|pane| pane.agent.clone());
+        assert_eq!(shown.as_deref(), Some("shop.fix"));
+        assert!(app.writes.is_empty(), "no interrupt is sent");
+        app.running = None;
+        for _ in 0..400 {
+            app.side_came();
+            if app.siding.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.step_pane(true);
         app.side(String::new(), &[]);
         // Made beside the window: its pane says it reads meanwhile.
         let title = format!("side chat with {}", spoken(&app.bot));
