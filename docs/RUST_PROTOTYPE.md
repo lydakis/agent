@@ -709,7 +709,7 @@ when it sets either.
 | `approval_hold_ms` (`--approval-hold`) | Milliseconds a gated call waits live for its verdict before its turn parks (see [tool approval](#tool-approval)), and a terminal read waits live for its output before its turn parks. 0 parks at once; at most 3,600,000. | 2,000 |
 | `max_output_tokens` (`--max-output-tokens`) | Generated tokens per model call, including reasoning, summaries included. Anthropic calls use the model's full output limit (read inside Bedrock ids) unless this is set; set, it is sent as `max_tokens`, at least 2,048 so a legacy thinking budget of 1,024 or more fits beside the answer. Bedrock holds input plus this bound against quota from a call's start, on both endpoints (the model's maximum when it is unset), so a bound near real output buys throughput there. | none |
 | `cache_ttl` (`--cache-ttl`) | Prompt-cache lifetime, `5m`, `1h` or `12h`. On Claude, `1h` goes on every cache marker of a request: the instructions', the request's own, and the pinned compaction summary's and note's, since the API refuses a longer lifetime after a shorter one; it bills each write at twice the input rate instead of 1.25 times. On OpenAI's API with a key, `12h` asks GPT-5.6 and later for `prompt_cache_options.ttl` `12h` (writes at 2.5 times the input rate instead of 1.25 times, OpenAI's default being thirty minutes); Bedrock caches OpenAI models for thirty minutes only and the ChatGPT plan is not documented to take it, so neither is sent it. Each value applies only where it is offered: `1h` leaves OpenAI at its default and `12h` leaves Claude at five minutes. Bedrock takes `1h` for Claude 4.5 and later and may refuse it for older Claude (its prompt-caching guide, read 2026-10-28), so calls to older Claude there keep five minutes whatever this says, also after `configure` switches a bot to one. A bot whose summarizer or fallback is such a model keeps five minutes on every call, since those calls carry the same pinned blocks. `inspect` reports a lifetime never set as `null`, so a client's own default can tell it from `5m` someone chose. | unset (`5m`) |
-| `speed` (`--speed`) | The tier the bot's own model's calls are served at: `standard`, `fast` or `ultrafast`, each faster one at a higher price per token. A call sends it only to a model that serves it, and runs at standard on any other, as Codex sends a service tier only where its model catalog lists it; the setting is kept as asked, so a bot moved to a model that serves it gets it back. Which model serves which tier is the daemon's list of exact model ids (never read from a name), announced in `ready`, or the bot's `speeds` (see [providers](#providers-and-models)). The Claude API serves `fast`, its fast mode (sent as `speed` with the `fast-mode-2026-02-01` beta) on Fable 5.2, Mythos 5.2 and Opus 5.5, and on Opus 5 in research preview (not on Opus 4.8, whose fast mode Anthropic retires on 2026-11-30): twice the price or more, its own rate limit, so its own pool, which learns `anthropic-fast-input-tokens-*` and `anthropic-fast-output-tokens-*`; Bedrock serves Claude at standard only (Claude's fast-mode guide, read 2026-11-10). Each list claims only what its endpoint, region and sign-in are documented to serve. OpenAI's API on a key serves `fast` (sent as `service_tier: priority`) on the models Codex's bundled catalog gives priority, and `ultrafast` on GPT-6.1 Sol and GPT-6 Astra; the ChatGPT sign-in serves what Codex's bundled catalog lists for it, `fast` on those models and no `ultrafast`. Bedrock serves those two `ultrafast` alone, through their `us.` and `global.` profiles in any region, and under their bare `openai.` ids on Mantle in us-east-1 only (Codex's Bedrock catalogs, and Bedrock's model cards). Each call's `usage` event says the tier that served it. A call the provider refuses for its tier (a 400 that names the field or the value sent) fails as `provider_speed_refused`, its detail and facts naming the provider, model, region (Bedrock's, else null) and speed; it is never retried at standard nor run there in its place. Switching it misses the prompt cache once. Calls on another model (a `compaction_model`, a fallback) go at standard. `inspect` reports the setting, `standard` when unset. | `standard` |
+| `speed` (`--speed`) | The tier the bot's own model's calls are served at: `standard`, `fast` or `ultrafast`, each faster one at a higher price per token. A call sends it only to a model that serves it, and runs at standard on any other, as Codex sends a service tier only where its model catalog lists it; the setting is kept as asked, so a bot moved to a model that serves it gets it back. Which model serves which tier is the daemon's list of exact model ids (never read from a name), announced in `ready`, or the bot's `speeds` (see [providers](#providers-and-models)). The Claude API serves `fast`, its fast mode (sent as `speed` with the `fast-mode-2026-02-01` beta) on Fable 5.2, Mythos 5.2 and Opus 5.5, and on Opus 5 in research preview (not on Opus 4.8, whose fast mode Anthropic retires on 2026-11-30): twice the price or more, its own rate limit, so its own pool, which learns `anthropic-fast-input-tokens-*` and `anthropic-fast-output-tokens-*`; Bedrock serves Claude at standard only (Claude's fast-mode guide, read 2026-11-10). Each list claims only what its endpoint, region and sign-in are documented to serve. OpenAI's API on a key serves `fast` (sent as `service_tier: priority`) on the models Codex's bundled catalog gives priority, and `ultrafast` on GPT-6.1 Sol and GPT-6 Astra; the ChatGPT sign-in serves what Codex's bundled catalog lists for it, `fast` on those models and no `ultrafast`. Bedrock serves those two `ultrafast` alone, through their `us.` and `global.` profiles in any region, and under their bare `openai.` ids on Mantle in us-east-1 only (Codex's Bedrock catalogs, and Bedrock's model cards). Each call's `usage` event says the tier that served it. A call the provider refuses for its tier (a 400 that names the field or the value sent) fails as `provider_speed_refused`, its detail and facts naming the provider, model, region (Bedrock's, else null) and speed; it is never retried at standard nor run there in its place. A call at a faster tier that fails for capacity (a refusal for pace or overload, or `provider_response_failed`) goes again at standard at once, as Claude Code's fast mode falls back (see [pacing and retries](#pacing-and-retries)); the setting is kept. Switching it misses the prompt cache once. Calls on another model (a `compaction_model`, a fallback) go at standard. `inspect` reports the setting, `standard` when unset. | `standard` |
 | `speeds` | The tiers faster than standard each model serves, `{"PROVIDER/MODEL": ["fast", "ultrafast"]}` with `*` and `?` wildcards in the pattern, `[]` for standard only, over the daemon's list: for a model the list does not name, or to take a tier from one it does. The most specific pattern wins (an exact path over any wildcard, then the most characters that are not wildcards, then the first by name). Clients send the person's `[speeds]` from `~/.agent/config.toml` with each bot and again as they change; each turn reads them as it starts, so a change needs no restart. A bot made by another takes its creator's unless its client sends its own. At most 16 KiB as JSON. | none |
 | `context_windows` | The context window in tokens of each model, `{"PROVIDER/MODEL": TOKENS}` patterned and ranked as `speeds`, at least 1024, over its provider's listing, so one can be set lower on purpose: the window its compaction thresholds count from. Clients send the person's `[context_windows]` as `speeds`; each turn reads them as it starts. At most 16 KiB as JSON. | none |
 | `sandbox` (`--sandbox`) | How the bot's commands, writes and edits are confined, by Codex's names: `read-only`, `workspace-write` or `danger-full-access` (see [sandbox](#sandbox)). | none |
@@ -2730,7 +2730,25 @@ observed 2026-09-26), transport failures, or a stalled stream and up to 64 for r
 spaces and which are not the request's fault; never for a response the model
 could not finish (`provider_incomplete`) or a client error. A response the
 provider failed for a cause of its own (`provider_response_failed`) is
-capacity, as Codex retries it. A view past the
+capacity, as Codex retries it. A call at a faster
+`speed` that fails for capacity (a refusal for pace or overload, or
+`provider_response_failed`) goes again at once at standard instead of
+backing off, as Claude Code's fast mode falls back to standard speed
+(code.claude.com/docs/en/fast-mode, read 2026-11-28), within the same
+attempt and time limits. The tier then cools down for that model on the
+provider, for every bot on it: for the delay the provider named (the pool's
+closing or `retry-after-ms`), else for the backoff ladder's at the tier's
+refusals in a row since it last served a call; a refusal of a call sent
+before the cooldown began extends it but climbs no rung, and one the tier
+served starts the ladder over but leaves a running cooldown as it is. The
+call that fell back keeps standard for its later attempts, through a park
+too (OpenAI counts every tier against the model's one pool, so the standard
+retry after a 429 waits for it to open). Meanwhile the
+model's calls go at standard, billed and reported as standard, and once it
+cools they go back to the tier on their own; the bot's `speed` never
+changes. Its `retry` event says `speed: "standard"`, the tier `cooled`, and
+its `cooldown_ms`. The cooldowns are kept in memory, as the pools are. A
+refusal of the tier itself stays `provider_speed_refused`. A view past the
 model's window is sent once more after a summary instead (see below). The providers'
 reset headers are only how long a full refill takes; the pool learns the level
 and refills continuously, so it never idles waiting for a reset. Rate limits wait on
@@ -2825,7 +2843,10 @@ it, as email holds mail for a host that is down and a workflow engine
 retries an activity until it is fixed, since the person who would see the
 error is often not the one who sent the message. Held on its call: a login
 refused or expired (`provider_login_rejected`, `provider_login_expired`,
-`provider_login_unavailable`), a key the daemon started without
+`provider_login_unavailable`), AWS keys expired or the AWS CLI unable to
+give any (`provider_aws_credentials_expired`,
+`provider_aws_credentials_unavailable`; each try asks the CLI again, so
+`aws sso login` lets the next one through), a key the daemon started without
 (`provider_key_unavailable`), a key or account the provider refuses
 (`provider_http_401`, `provider_http_403`), a provider quota spent
 (`provider_quota_exhausted`), or a transient failure still failing past the
@@ -3385,7 +3406,17 @@ with `&` does not outlive it; the tool description tells the model so. A
 timeout is a result, not an error: the output written before the kill, with
 `timed_out: true` and no exit code, since a long command's partial output is
 often what the model needs next. Background commands are killed when the
-daemon stops. `detach: true` is the way to leave a service running: the
+daemon stops. A command stopped rather than timed out (an interrupt or the
+turn's end, `kill: true` on its handle, a pause, the daemon stopping, a
+terminal ended or pruned) is ended as Codex ends a cancelled command:
+SIGTERM to its process group first, then, once its leader has exited or
+50 ms (Codex's grace) have passed, SIGKILL to what is left, so a program
+that cleans up on SIGTERM gets to. Sandboxed on Linux, SIGTERM goes to the
+group the pid namespace's init leads, where the command runs: sent to
+bubblewrap's, it would end the namespace before the command saw it. A
+timeout or a command's own return kills what is left at once, as Codex
+kills a command at its timeout; so does a daemon whose process ends before
+a stop's grace has. `detach: true` is the way to leave a service running: the
 command starts in a new session with stdin, stdout and stderr on
 `/dev/null`, and the call returns `{handle, detached: true, pid}` at once,
 a `proc:N` handle like a background command's. The daemon writes no log

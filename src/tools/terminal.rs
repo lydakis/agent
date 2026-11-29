@@ -4,7 +4,8 @@
 //! its command exits or is killed, across turns, and reports its end on its
 //! proc handle as a background command does.
 use super::{
-    Cord, DRAIN_PAUSE, MAX_YIELD_MS, Outcome, PREVIEW_BYTES, Redacting, Registry, Stopper, sh,
+    Cord, DRAIN_PAUSE, MAX_YIELD_MS, Outcome, PREVIEW_BYTES, Redacting, Registry, STOP_GRACE,
+    Stopper, sh,
 };
 use crate::{Error, Result, fail_with, sandbox::Policy};
 use serde_json::{Value, json};
@@ -91,11 +92,82 @@ impl State {
     }
 }
 
+/// A stopped terminal's [`Terminal::end`], which comes when this drops: once
+/// its grace has passed, or as the daemon ends, with the task waiting it out.
+struct Ending(Arc<Terminal>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 impl Terminal {
+    /// Stop the command as Codex stops a cancelled one: SIGTERM to its
+    /// group and the job in the terminal's foreground, then, once it has
+    /// ended or `STOP_GRACE` has passed, [`end`](Self::end). A task of its
+    /// own waits out the grace; with no runtime to run it, the end comes at
+    /// once.
+    fn kill(self: &Arc<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.end();
+        };
+        let ending = Ending(self.clone());
+        drop(runtime.spawn(async move {
+            let terminal = &ending.0;
+            terminal.terminate().await;
+            let mut exited = terminal.exited.clone();
+            let _ = tokio::time::timeout(STOP_GRACE, exited.wait_for(|e| *e)).await;
+        }));
+    }
+
+    /// SIGTERM to the command's group and the job in the terminal's
+    /// foreground, while it runs. Sandboxed on Linux, both are
+    /// bubblewrap's, which SIGTERM would end with its namespace before the
+    /// command could act on it: the group the namespace's init leads, where
+    /// the command runs, is sent it instead.
+    async fn terminate(&self) {
+        #[cfg(target_os = "linux")]
+        if self.sandbox.is_some() {
+            if self.ended() {
+                return;
+            }
+            let inits = super::namespace_inits(self.group as u32).await;
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.end.is_none() {
+                for init in inits {
+                    // SAFETY: kill takes no pointers; the group is in this
+                    // command's namespace.
+                    unsafe { libc::kill(-init, libc::SIGTERM) };
+                }
+            }
+            return;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.end.is_none() {
+            // SAFETY: kill and tcgetpgrp take no pointers; the group and
+            // the terminal are this command's own.
+            unsafe {
+                libc::kill(-self.group, libc::SIGTERM);
+                let foreground = libc::tcgetpgrp(self.master.get_ref().as_raw_fd());
+                if foreground > 0 {
+                    libc::kill(-foreground, libc::SIGTERM);
+                }
+            }
+        }
+    }
+
+    /// Whether the command has ended, after which its group's number may
+    /// be another's.
+    #[cfg(target_os = "linux")]
+    fn ended(&self) -> bool {
+        (self.state.lock().unwrap_or_else(|e| e.into_inner()).end).is_some()
+    }
+
     /// End the command's whole session: its own group, the job in the
     /// terminal's foreground, and, looked up off the runtime thread, every
     /// other group a shell with job control made in it.
-    fn kill(&self) {
+    fn end(&self) {
         // Only while the command runs: after its end the group's number
         // may be another's.
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());

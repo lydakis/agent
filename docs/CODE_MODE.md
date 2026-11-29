@@ -528,7 +528,8 @@ What ends a step from outside:
 | The session that asked closes, or its host cancels the step | Dropped from the line, or stopped. Replay changes this later |
 | The daemon restarts | Closed at open as `tool_outcome_unknown`, as a direct call cut off is |
 
-A command's stop is known: its process group is killed. A file tool's is
+A command's stop is known: its process group is sent SIGTERM, then
+SIGKILL once its leader exits or 50 ms pass. A file tool's is
 not. A write under way can finish after its task is dropped, which the
 store already allows for when it closes an interrupted call
 (src/store/db.rs:11155). That is one reason file tools come after
