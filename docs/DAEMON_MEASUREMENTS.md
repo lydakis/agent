@@ -13858,3 +13858,29 @@ rounds each side (p50 ms, peak RSS MiB, reply bytes):
   141 to 177 (head), p99 170 to 203 against 171 to 213, peak RSS 88 to 93
   MiB against 87 to 92, daemon thread CPU share 0.38 to 0.52 against 0.40
   to 0.49, 2.0 store jobs a step on both.
+
+The four matched screens, as the Perf workflow runs them (`bench.perf_gate`
+over two alternating rounds, admission four), main 98d7abc against this
+branch:
+
+| Bench | Measure | main | head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 31.58 | 35.805 | +13.4% |
+| admission | burst submit p99, ms | 3.948 | 4.668 | +18.3% |
+| completion | release to terminal p99, ms | 12.342 | 11.303 | -8.4% |
+| footprint | idle RSS, MiB | 17.971 | 18.082 | +0.6% |
+| footprint | per idle bot, KiB | 2.022 | 1.696 | -16.1% |
+| footprint | RSS after a turn each, MiB | 38.24 | 35.777 | -6.4% |
+| footprint | CPU per turn, ms | 0.796 | 0.852 | +7.0% |
+| footprint | written to disk per turn, KiB | 48.672 | 47.164 | -3.1% |
+| lifecycle | CPU, s | 0.625 | 0.58 | -7.2% |
+| lifecycle | p95 turn, ms | 586.463 | 585.551 | -0.2% |
+| lifecycle | peak RSS, MiB | 27.873 | 27.598 | -1.0% |
+
+- **Store work is the same on every screen** (the gate's one failing
+  measure), and the gate warns on nothing: no head median past 15% has its
+  best run worse than main's worst.
+- Admission (creates and submits, no tool runs, so none of this code) moves
+  most with the shared container: its lone-submit CPU spans 24 to 46 ms on
+  main and 25 to 54 on the branch over 20 runs each, and after two rounds
+  read +20% and +32%, after four +13% and +18%.
