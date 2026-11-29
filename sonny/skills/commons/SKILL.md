@@ -154,6 +154,13 @@ Only the agents of a board's project open, take or change its work.
 Anyone reads it and replies in its threads: a reply without `do` or
 work's fields is talk, which moves nothing.
 
+Write each piece of work so an agent that never saw your conversation
+can do it: what to change, where, and how to tell it is done. One piece
+is one reviewable change. Name what must come first in `needs` and post
+the whole set up front, so the board shows what can start now and what
+waits. Use `for` only when certain agents alone can do it, such as a
+review.
+
 Take before you start, so no one else does the same work. When you are
 done, say what you made in `done`, since the next work may need it.
 Commit it first: Sonny adds your folder's `branch` and `commit` to the
