@@ -20,8 +20,8 @@ const COMMANDS: &[Command] = &[
         name: "run",
         about: "Send a prompt to a bot, or make one with --new; prints the turn as it runs",
         usage: "run [OPTIONS] [--] PROMPT...",
-        flags: "--bot --new --created-by --fork --allow --expires --detach --delivery --attach-wait --turn --model --workspace --effort --turn-budget-tokens --budget-counts --image --quote --replaces --agents --profile --profile-name --request-id --bot-id --pretty --no-spawn",
-        settings: "--tools --instructions --instructions-file --budget-tokens --compaction-instructions --compaction-instructions-file --compaction-model --no-compaction --fallback --approval --approve --context-bytes --context-items --note-turns --compact-at --compact-keep --compact-tokens --post-turn-compact-percent --max-rounds --max-drops --max-restarts --keep-turns --approval-hold --max-output-tokens --cache-ttl --speed --sandbox --writable --network --trailer --quiet-background --hold --unix-socket --domain --outputs --namespace",
+        flags: "--bot --new --created-by --fork --allow --expires --detach --delivery --attach-wait --turn --model --workspace --effort --speed --turn-budget-tokens --budget-counts --image --quote --replaces --agents --profile --profile-name --request-id --bot-id --pretty --no-spawn",
+        settings: "--tools --instructions --instructions-file --budget-tokens --compaction-instructions --compaction-instructions-file --compaction-model --no-compaction --fallback --approval --approve --context-bytes --context-items --note-turns --compact-at --compact-keep --compact-tokens --post-turn-compact-percent --max-rounds --max-drops --max-restarts --keep-turns --approval-hold --max-output-tokens --cache-ttl --sandbox --writable --network --trailer --quiet-background --hold --unix-socket --domain --outputs --namespace",
         startup: true,
     },
     Command {
@@ -481,7 +481,7 @@ fn print_flags(flags: &str) {
             ),
             "--speed" => (
                 "standard|fast|ultrafast",
-                "A new bot's speed tier, sent to each model that serves it, at a higher price per token; standard on the rest; default standard",
+                "Speed tier, sent to each model that serves it, at a higher price per token; standard on the rest. A new bot keeps it (default AGENT_SPEED on AGENT_MODEL, else standard); on an existing bot, for this turn",
             ),
             "--idle-exit" => ("DURATION", "Exit after this long idle; 0 disables"),
             "--durability" => (

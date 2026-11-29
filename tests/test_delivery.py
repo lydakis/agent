@@ -109,10 +109,12 @@ class DeliveryTests(ModelFixture):
         self.assertTrue((original / 'made').exists())
         self.assertFalse((requested / 'made').exists())
 
-    def test_a_steer_on_another_model_or_effort_joins_the_turn_and_is_the_bot_s_after_it(self):
+    def test_a_steer_on_another_model_effort_or_speed_joins_the_turn_and_is_the_bot_s_after_it(self):
         client = self.client(extra=('--provider', f'other=responses,{self.url}'))
-        for bot, override, kept in [('Model', {'model': 'other/synthetic-model'}, ('other', 'synthetic-model', None)),
-                                    ('Effort', {'effort': 'high'}, ('openai', 'synthetic-model', 'high'))]:
+        for bot, override, kept in [
+                ('Model', {'model': 'other/synthetic-model'}, ('other', 'synthetic-model', None, 'standard')),
+                ('Effort', {'effort': 'high'}, ('openai', 'synthetic-model', 'high', 'standard')),
+                ('Speed', {'speed': 'fast'}, ('openai', 'synthetic-model', None, 'fast'))]:
             with self.subTest(override=bot):
                 gate = threading.Event()
                 self.addCleanup(gate.set)
@@ -142,7 +144,8 @@ class DeliveryTests(ModelFixture):
                 while (record := client.request('inspect', bot=bot)['result']).get('configure_pending'):
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(.02)
-                self.assertEqual((record['provider'], record['model'], record.get('effort')), kept)
+                self.assertEqual((record['provider'], record['model'], record.get('effort'),
+                                  record['settings']['speed']), kept)
 
     def test_inherited_steers_validate_the_active_model_and_recheck_before_start(self):
         import threading
