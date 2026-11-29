@@ -1805,7 +1805,7 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual(daemon.finished(vague)['data']['status'], 'completed')
         self.assertTrue(self.denial(daemon, vague).startswith(FAILED + "the reviewer's answer was not the JSON asked for\n"))
         events = [lines.get(timeout=5) for _ in range(3)]
-        # The reply it could not read is kept, redacted, to be read later.
+        # The reply it could not read is kept, to be read later.
         self.assertIn({'event': 'review_failed', 'bot': 'Bob', 'turn': vague,
                        'detail': "the reviewer's answer was not the JSON asked for", 'reply': 'They look fine to me.',
                        'hung': None}, events)
@@ -1876,15 +1876,16 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual(daemon.finished(safe)['data']['status'], 'completed')
         self.assertEqual((self.path / 'out').read_text(), 'safe')
 
-    def test_secrets_are_redacted_before_the_judge_sees_them(self):
+    def test_the_judge_sees_the_call_as_the_agent_made_it(self):
         daemon = self.daemon()
         self.approver(daemon)
         prompt = 'shell:printf "Authorization: Bearer synthetic-secret-value" > sent'
         turn = daemon.request('submit', bot='Bob', request_id='a', prompt=prompt)['result']['message']
         self.assertEqual(daemon.finished(turn)['data']['status'], 'completed')
+        # As Codex's guardian is shown the planned action: nothing masked.
         sent = json.dumps(self.judge.requests.get(timeout=5))
-        self.assertNotIn('synthetic-secret-value', sent)
-        self.assertIn('[secret: bearer token]', sent)
+        self.assertIn('synthetic-secret-value', sent)
+        self.assertNotIn('[secret:', sent)
 
     def test_a_failed_check_is_tried_three_times_then_denied(self):
         daemon = self.daemon()

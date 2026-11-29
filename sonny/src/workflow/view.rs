@@ -693,6 +693,7 @@ pub fn plant(store: &Path, id: &str, caller: &str, name: &str, journal: &[Value]
         workspace: PathBuf::new(),
         model: String::new(),
         effort: None,
+        speed: None,
         mode: String::new(),
         held: Value::Null,
         state: None,

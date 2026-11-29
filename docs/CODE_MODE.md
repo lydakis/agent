@@ -553,7 +553,7 @@ call's end, a pause, its asker leaving).
 **The decision is the direct call's.** A step is validated, ruled, gated
 and confined exactly as the same call from the model would be: the bot's
 rules, the gates that name the step's own tool, `approval_policy`, its
-sandbox and the way out of it, its workspace and environment, redaction.
+sandbox and the way out of it, its workspace and environment.
 
 - **One decision, every caller.** Today that logic is written three
   times in the turn's code: for a call alone, for calls together, and for
@@ -603,7 +603,12 @@ Background `shell` runs as a step since 2026-11-16, and detached and
 terminal `shell` and `write_stdin` since protocol 86, each command the
 bot's as a turn's is, not the call's.
 
-**The reply** is what the model would have read. Output past the preview
+**The reply** is what the model would have read, but for a foreground
+command's streams, which a script reads as data: each whole, the copy the
+outcome keeps, as Codex's code mode hands a command's raw output to its
+script; one past what a reply carries is `null` and named by
+`STREAM_file` or `STREAM_artifact`, with `STREAM_dropped` for bytes no
+copy holds (protocol 107). Output past the preview
 is an artifact under `CALL/STEP`, read in pages with `artifact`, or by a
 later step's `read`, in lines, as the model's own read pages it. A
 command's output is bounded or spilled to a file as it runs, as a direct

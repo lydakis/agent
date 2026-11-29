@@ -800,23 +800,33 @@ pub async fn model(client: &Client) -> Result<String, String> {
         println!("Welcome to Sonny. A question or two and it's set up.\n");
     }
     let model = loop {
-        print!("{DIM}listing models…{RESET}");
-        let _ = std::io::stdout().flush();
-        let listing = client
-            .request("provider_models", json!({}))
-            .await
-            .map_err(|e| e.to_string())?;
+        // As the window says it: nothing for half a second, then
+        // `reading…`, its time from two seconds.
+        let since = std::time::Instant::now();
+        let asked = client.request("provider_models", json!({}));
+        tokio::pin!(asked);
+        let listing = loop {
+            let change = tokio::time::Instant::from_std(crate::reading::changes_at(since));
+            tokio::select! {
+                answer = &mut asked => break answer,
+                _ = tokio::time::sleep_until(change) => {
+                    print!("\r\x1b[K{DIM}{}{RESET}", crate::reading::word(since));
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        }
+        .map_err(|e| e.to_string())?;
         print!("\r\x1b[K");
         let (models, refused) = listed(&listing);
         for (provider, error) in &refused {
-            println!("Could not list {provider}'s models: {error}");
+            println!("Could not read {provider}'s models: {error}");
             if let Some(hint) = hint(provider, error) {
                 println!("  {hint}");
             }
         }
         if models.is_empty() {
             // A sign-in done in another terminal lists them next time.
-            let typed = line("Press Enter to list again, or type a model as PROVIDER/MODEL: ")?;
+            let typed = line("Press Enter to read again, or type a model as PROVIDER/MODEL: ")?;
             match whole(&typed) {
                 true => break typed,
                 false => continue,

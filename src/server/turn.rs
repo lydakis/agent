@@ -5489,7 +5489,7 @@ impl Turn {
                         Err(error) => Err(error),
                     };
                     match text {
-                        Ok(page) => Outcome::text(self.registry.redact_text(page)),
+                        Ok(page) => Outcome::text(page),
                         Err(error) => failure(error),
                     }
                 }
@@ -6309,10 +6309,10 @@ impl Turn {
                 self.read_results.lock().unwrap().push(node);
                 checked = true;
             }
-            // Numbering, JSON escaping, redaction, and the result envelope
-            // all count: shrink the page by what the item overshoots until
-            // the item itself fits.
-            let output = self.registry.redact_text(page);
+            // Numbering, JSON escaping, and the result envelope all count:
+            // shrink the page by what the item overshoots until the item
+            // itself fits.
+            let output = page;
             let item = family.tool_result_item(call_id, false, &output)?.len();
             if item <= budget {
                 return Ok(Outcome::text(output));
@@ -6360,7 +6360,7 @@ impl Turn {
                     db.history_turns(&bot, HISTORY_TURNS)
                 })
                 .await?;
-            let output = self.registry.redact_text(listed.to_string());
+            let output = listed.to_string();
             if family.tool_result_item(call_id, false, &output)?.len() > budget {
                 return fail("history_context_exhausted");
             }
@@ -6373,8 +6373,8 @@ impl Turn {
             })
             .await?;
         loop {
-            let output = self.registry.redact_text(page.to_string());
-            // Page metadata, JSON escaping, redaction, and the provider's tool
+            let output = page.to_string();
+            // Page metadata, JSON escaping, and the provider's tool
             // result envelope all count. Shrink in memory, without rereading
             // history, until the actual encoded item fits the reserved budget.
             if family.tool_result_item(call_id, false, &output)?.len() <= budget {
@@ -6397,8 +6397,6 @@ impl Turn {
         }
     }
 
-    /// A page of the audit trail for the bot to read, redacted as its
-    /// other reads of history are.
     /// What the bot asked of the daemon with its own tools, made as the
     /// bot on a session of its own ([`Registry::request`]), so the bot's
     /// own socket's limits hold, and its answer as the call's result.
@@ -6544,12 +6542,10 @@ impl Turn {
                         })
                     })
                     .map(|call| {
-                        // Redacted whole, before the cut, so a cut through
-                        // a secret cannot keep part of it.
-                        let arguments = self.registry.redact_text(match &call["arguments"] {
+                        let arguments = match &call["arguments"] {
                             Value::String(text) => text.clone(),
                             other => other.to_string(),
-                        });
+                        };
                         let mut start: String = arguments.chars().take(300).collect();
                         if start.len() < arguments.len() {
                             start.push('…');
@@ -6749,7 +6745,7 @@ impl Turn {
                 request(asked).await?
             }
         };
-        Ok(Outcome::text(self.registry.redact_text(answer.to_string())))
+        Ok(Outcome::text(answer.to_string()))
     }
 
     /// The id a call's request to the daemon goes with when the bot named
@@ -6989,7 +6985,7 @@ impl Turn {
     ) -> Result<Outcome> {
         let (family, budget) = self.page_budget(2, "history_context_exhausted").await?;
         let page = self.store.read("audit", move |db| db.audit(&query)).await?;
-        let output = self.registry.redact_text(page.to_string());
+        let output = page.to_string();
         if family.tool_result_item(call_id, false, &output)?.len() > budget {
             return fail("history_context_exhausted");
         }
@@ -7019,7 +7015,7 @@ impl Turn {
                 false => db.history_search(&bot, &query, before, own),
             })
             .await?;
-        let output = self.registry.redact_text(found.to_string());
+        let output = found.to_string();
         if family.tool_result_item(call_id, false, &output)?.len() > budget {
             return fail("history_context_exhausted");
         }
@@ -9175,6 +9171,7 @@ fn failure(error: Error) -> Outcome {
         files: Files::default(),
         parts: Vec::new(),
         failed: true,
+        dropped: Vec::new(),
     }
 }
 

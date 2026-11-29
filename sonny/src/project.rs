@@ -703,18 +703,52 @@ pub fn keep_model(dir: &Path, model: &str, effort: Option<&str>) -> Result<(), S
         )
     })?;
     let said = |key: &str| read.get(key).and_then(toml::Value::as_str);
-    if said("model") != Some(model)
-        || said("effort") != effort
-        || edited.len() as u64 > agent_client::project::LIMIT
-    {
+    if said("model") != Some(model) || said("effort") != effort {
         return Err(format!(
             "{} could not be edited; set the model there",
             path.display()
         ));
     }
+    replace(dir, &path, &edited, "model")
+}
+
+/// Keep a lead's speed in its project's file, when the folder has one, as
+/// [`keep_model`] keeps its model: only the `speed` line changes. Standard
+/// is written too, so it stands over `[sonny] lead_speed`.
+pub fn keep_speed(dir: &Path, speed: &str) -> Result<(), String> {
+    let path = dir.join(agent_client::project::FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+        Ok(text) => text,
+    };
+    let edited = with_speed(&text, speed);
+    if edited == text {
+        return Ok(());
+    }
+    let read: Option<toml::Table> = edited.parse().ok();
+    let said = (read.as_ref()).map(|read| read.get("speed").and_then(toml::Value::as_str));
+    if said != Some(Some(speed)) {
+        return Err(format!(
+            "{} could not be edited; set the speed there",
+            path.display()
+        ));
+    }
+    replace(dir, &path, &edited, "speed")
+}
+
+/// The project file at `path` replaced by `edited`, which says what was
+/// asked of it, `what` it sets, and read back as the app reads it.
+fn replace(dir: &Path, path: &Path, edited: &str, what: &str) -> Result<(), String> {
+    if edited.len() as u64 > agent_client::project::LIMIT {
+        return Err(format!(
+            "{} could not be edited; set the {what} there",
+            path.display()
+        ));
+    }
     let temp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-    std::fs::write(&temp, &edited)
-        .and_then(|()| std::fs::rename(&temp, &path))
+    std::fs::write(&temp, edited)
+        .and_then(|()| std::fs::rename(&temp, path))
         .map_err(|error| {
             let _ = std::fs::remove_file(&temp);
             format!("{}: {error}", path.display())
@@ -723,20 +757,48 @@ pub fn keep_model(dir: &Path, model: &str, effort: Option<&str>) -> Result<(), S
     self::read(dir).map(|_| ())
 }
 
+/// A line's bare key, or one in quotes.
+fn key(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let name = line.split(['=', ' ', '\t']).next().unwrap_or_default();
+    line[name.len()..]
+        .trim_start()
+        .starts_with('=')
+        .then(|| name.trim_matches(['"', '\'']))
+}
+
+/// `text` with its top-level `speed` set in place when there, else added
+/// after `model` and `effort`, else at the end.
+fn with_speed(text: &str, speed: &str) -> String {
+    let line = format!("speed = {}", Value::from(speed));
+    let mut lines: Vec<String> = Vec::new();
+    let (mut after, mut placed) = (None, false);
+    for text in text.lines() {
+        match key(text) {
+            Some("speed") => {
+                placed = true;
+                lines.push(line.clone());
+            }
+            Some("model" | "effort") => {
+                lines.push(text.to_owned());
+                after = Some(lines.len());
+            }
+            _ => lines.push(text.to_owned()),
+        }
+    }
+    if !placed {
+        lines.insert(after.unwrap_or(lines.len()), line);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 /// `text` with its top-level `model` and `effort` set (or `effort`
 /// removed), each in place when there, else added after `model`.
 fn with_model(text: &str, model: &str, effort: Option<&str>) -> String {
     // A JSON string is a TOML basic string.
     let quote = |s: &str| Value::from(s).to_string();
-    // A bare key, or one in quotes.
-    fn key(line: &str) -> Option<&str> {
-        let line = line.trim_start();
-        let name = line.split(['=', ' ', '\t']).next().unwrap_or_default();
-        line[name.len()..]
-            .trim_start()
-            .starts_with('=')
-            .then(|| name.trim_matches(['"', '\'']))
-    }
     let mut lines: Vec<String> = Vec::new();
     let (mut at, mut placed) = (None, false);
     for line in text.lines() {
@@ -1123,10 +1185,11 @@ async fn create(
     // A project file that names a model keeps it; otherwise asked for,
     // the role's, AGENT_MODEL's, the config's `model`, then the newest
     // agent's, so a bare `sonny` needs no flag. With none, the person picks
-    // one, kept as the config's `model` for later projects. Its effort: the
-    // config's `[sonny] lead_effort`, else AGENT_EFFORT with AGENT_MODEL's
-    // model, as the CLI takes them.
-    let (mut effort, model) = (None, model.map(str::to_owned));
+    // one, kept as the config's `model` for later projects. Its effort and
+    // speed: the config's `[sonny] lead_effort` and `lead_speed`, else
+    // AGENT_EFFORT and AGENT_SPEED with AGENT_MODEL's model, as the CLI
+    // takes them.
+    let (mut effort, mut speed, model) = (None, None, model.map(str::to_owned));
     // A config that does not read is said as the window opens; until it
     // reads, a lead is made with the defaults.
     let config = agent_client::config::load().unwrap_or_default();
@@ -1138,6 +1201,7 @@ async fn create(
         None => match std::env::var("AGENT_MODEL").ok() {
             Some(model) => {
                 effort = std::env::var("AGENT_EFFORT").ok();
+                speed = std::env::var("AGENT_SPEED").ok();
                 model
             }
             None => match config.model.clone() {
@@ -1153,6 +1217,7 @@ async fn create(
     let picks = agent_client::project::Picks {
         model: Some(model),
         effort: (config.sonny.lead_effort.clone()).or(effort.filter(|e| !e.is_empty())),
+        speed: (config.sonny.lead_speed.clone()).or(speed.filter(|s| !s.is_empty())),
         web_search: config.web_search,
         web_search_off: config.web_search_off,
         ..Default::default()
@@ -1273,6 +1338,9 @@ pub async fn add(caller: &str, model: Option<&str>, arguments: &Value) -> Result
     if picks.effort.is_none() {
         picks.effort = config.sonny.lead_effort;
     }
+    if picks.speed.is_none() {
+        picks.speed = config.sonny.lead_speed;
+    }
     picks.web_search = config.web_search;
     picks.web_search_off = config.web_search_off;
     let socket = std::env::var_os("AGENT_SOCKET")
@@ -1337,19 +1405,22 @@ fn picks(
         title: Some(title),
         model: text("model").or_else(|| model.map(str::to_owned)),
         effort: text("effort"),
+        speed: text("speed"),
         ..Default::default()
     };
     let (task_model, task_effort) = (text("task_model"), text("task_effort"));
+    let task_speed = text("task_speed");
     let task_in = text("task_in");
     let in_project = match task_in.as_deref() {
         None | Some("worktree") => false,
         Some("project") => true,
         Some(other) => return Err(format!("project_invalid: task_in {other:?}")),
     };
-    if task_model.is_some() || task_effort.is_some() || task_in.is_some() {
+    if task_model.is_some() || task_effort.is_some() || task_speed.is_some() || task_in.is_some() {
         picks.tasks = Some(agent_client::project::TaskPicks {
             model: task_model,
             effort: task_effort,
+            speed: task_speed,
             in_project,
         });
     }
@@ -1581,6 +1652,15 @@ mod tests {
             picked(json!({"folder": "/", "title": "Root", "task_effort": "xhigh"})).unwrap();
         assert!(picks.tasks.is_some_and(|t| t.model.is_none()
             && t.effort.as_deref() == Some("xhigh")
+            && !t.in_project));
+        // And a speed, as the lead may.
+        let (_, picks) = picked(
+            json!({"folder": "/", "title": "Root", "speed": "fast", "task_speed": "ultrafast"}),
+        )
+        .unwrap();
+        assert_eq!(picks.speed.as_deref(), Some("fast"));
+        assert!(picks.tasks.is_some_and(|t| t.model.is_none()
+            && t.speed.as_deref() == Some("ultrafast")
             && !t.in_project));
     }
 
@@ -2016,6 +2096,34 @@ mod tests {
         let next = changed_with(&dir, &taken, None, &memory, Some(&edited.known)).unwrap();
         assert_eq!(next.text, None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_project_file_keeps_its_other_lines_when_the_speed_moves() {
+        let file = "# mine\nname = \"shop\"\nmodel = \"openai/a\"\neffort = \"low\"\ntask_in = \"project\"\n";
+        let fast = with_speed(file, "fast");
+        assert_eq!(
+            fast,
+            "# mine\nname = \"shop\"\nmodel = \"openai/a\"\neffort = \"low\"\nspeed = \"fast\"\ntask_in = \"project\"\n"
+        );
+        // In place when there.
+        assert_eq!(
+            with_speed(&fast, "ultrafast"),
+            fast.replace("\"fast\"", "\"ultrafast\"")
+        );
+        // A file of the lead's, kept in agreement with it.
+        let dir = std::env::temp_dir().join(format!("sonny-keep-speed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".agents")).unwrap();
+        std::fs::write(dir.join(agent_client::project::FILE), file).unwrap();
+        keep_speed(&dir, "fast").unwrap();
+        assert_eq!(read(&dir).unwrap()["speed"], "fast");
+        // Standard is kept as said, over a configured lead_speed.
+        keep_speed(&dir, "standard").unwrap();
+        assert_eq!(read(&dir).unwrap()["speed"], "standard");
+        let _ = std::fs::remove_dir_all(&dir);
+        // No file, nothing to keep.
+        assert_eq!(keep_speed(&dir, "fast"), Ok(()));
     }
 
     #[test]

@@ -42,6 +42,24 @@ impl Frame {
         }
         Ok(Self(bytes.into()))
     }
+    /// A line its caller wrote as JSON, ending in its newline.
+    pub fn line(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() > MAX_EVENT || bytes.last() != Some(&b'\n') {
+            return crate::fail("event_size_limit");
+        }
+        Ok(Self(bytes.into()))
+    }
+    /// Its bytes, newline included.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// The line itself.
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
     /// What it takes from a session's budget.
     fn cost(&self) -> u32 {
         cost(&self.0)
