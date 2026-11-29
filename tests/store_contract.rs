@@ -22016,6 +22016,64 @@ fn each_call_is_kept_in_the_audit_trail_with_its_facts_and_outcome() {
 }
 
 #[test]
+fn a_call_an_interrupt_a_halt_or_a_crash_cut_off_is_interrupted_in_the_trail() {
+    for how in ["interrupt", "pause", "shutdown", "crash"] {
+        let mut db = db();
+        let turn = tooled_turn(&mut db);
+        let (first, running) = shell_call("fc_1", "s1", "sleep 60");
+        let (second, later) = shell_call("fc_2", "s2", "true");
+        db.append(
+            turn,
+            vec![first, second],
+            &[running.clone(), later.clone()],
+            None,
+        )
+        .unwrap();
+        db.tool_start(turn, &running, true, false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        match how {
+            "interrupt" => {
+                db.finish(turn, Some(&Error::new("cancelled"))).unwrap();
+            }
+            "pause" | "shutdown" => {
+                let halt = match how {
+                    "pause" => Halt::Pause,
+                    _ => Halt::Shutdown,
+                };
+                db.suspend_halted(turn, halt, (0, 0, 0), None, (false, None))
+                    .unwrap();
+            }
+            _ => db.continue_cut_off(Some(5), |_| 0).unwrap(),
+        }
+        // Only the call that ran has a row: it says it was cut off, and
+        // how long it ran until then.
+        let rows = trail(&db);
+        assert_eq!(rows.len(), 1, "{how}");
+        assert_eq!(rows[0]["call_id"], "s1", "{how}");
+        assert_eq!(rows[0]["outcome"], "interrupted", "{how}");
+        assert!(
+            rows[0]["ms"].as_i64().is_some_and(|ms| ms >= 20),
+            "{how}: {}",
+            rows[0]
+        );
+        let found = db
+            .audit(&agent_runtime::store::audit::Query {
+                outcome: Some("interrupted".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(found["rows"].as_array().unwrap().len(), 1, "{how}");
+        let running = db
+            .audit(&agent_runtime::store::audit::Query {
+                outcome: Some("unknown".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(running["rows"].as_array().unwrap().is_empty(), "{how}");
+    }
+}
+
+#[test]
 fn the_trail_says_who_approved_or_denied_each_gated_call() {
     let mut db = db();
     let turn = gated_turn(&mut db, None);
@@ -23736,6 +23794,49 @@ fn a_lifted_calls_verdict_leaves_a_later_turns_denials_be() {
     assert_eq!(counts(&db), (later, 1, 1));
 }
 
+/// A lifted call that runs as its command when the daemon stops is cut off
+/// with it: its command is lost, and its row in the trail says it was
+/// interrupted.
+#[test]
+fn a_lifted_call_running_when_the_daemon_stops_is_interrupted_in_the_trail() {
+    let path = std::env::temp_dir().join(format!("agent-lifted-cut-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let p1 = {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        let turn = gated_turn(&mut db, None);
+        let (first, s1) = shell_call("fc_1", "s1", "sleep 60");
+        db.append(turn, vec![first], std::slice::from_ref(&s1), None)
+            .unwrap();
+        let now = epoch_now();
+        let (p1, _) = db
+            .lift(turn, "s1", Some(&s1), None, &[], now)
+            .unwrap()
+            .unwrap();
+        db.append(turn, vec![assistant("done")], &[], None).unwrap();
+        db.finish(turn, None).unwrap();
+        allow(&mut db, turn, "s1").unwrap();
+        let Lifted::Run(_) = db.lifted_check(p1, now, false).unwrap() else {
+            panic!("an allowed call did not run");
+        };
+        assert_eq!(trail(&db)[0]["outcome"], "unknown");
+        p1
+    };
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert_eq!(
+        db.process_result(p1).unwrap().map(|(status, _)| status),
+        Some("lost".into())
+    );
+    let rows = trail(&db);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (&rows[0]["call_id"], &rows[0]["outcome"]),
+        (&json!("s1"), &json!("interrupted"))
+    );
+    assert!(rows[0]["ms"].as_i64().is_some_and(|ms| ms >= 0));
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A call its client answers that a message lifted keeps waiting for that
 /// answer past its turn: listed for its client, answered into its command,
 /// or stopped by its agent; and across a restart it still waits.
@@ -23851,6 +23952,19 @@ fn a_lifted_answered_call_takes_its_answer_or_is_stopped_and_outlives_a_restart(
         panic!("a taken call was not stopped");
     };
     assert_eq!(taken["ran"], true);
+    // The answered call's row ends with its answer; the stopped ones' rows
+    // say they were cut off.
+    let ends: Vec<(Value, Value)> = (trail(&db).iter())
+        .map(|row| (row["call_id"].clone(), row["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            (json!("c3"), json!("interrupted")),
+            (json!("c2"), json!("interrupted")),
+            (json!("c1"), json!("completed")),
+        ]
+    );
     assert!(db.lifted_stop("Lead", p1).unwrap().is_none());
     assert!(db.lifted_waiting().unwrap().is_empty());
     drop(db);

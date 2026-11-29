@@ -385,9 +385,11 @@ class DaemonStepTests(ModelFixture):
         done = self.ended(client, turn, 'script-0/1')
         self.assertEqual((done['failed'], done['error']), (True, 'step_stopped'))
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        # Cut off before its end, its row says so, with the time it ran.
         rows = client.request('audit', bot='Lead')['result']['rows']
         [row] = [r for r in rows if r['step'] == '1']
-        self.assertEqual(row['outcome'], 'failed')
+        self.assertEqual(row['outcome'], 'interrupted')
+        self.assertGreaterEqual(row['ms'], 0)
 
     def test_a_command_step_stops_its_call_s_time_until_it_ends(self):
         # The script's clock stops while its command runs, and so does its
@@ -599,6 +601,10 @@ class DaemonStepTests(ModelFixture):
         done = self.ended(client, turn, 'script-0/1')
         self.assertEqual((done['failed'], done['error']), (True, 'step_stopped'))
         self.assertEqual(self.step(client, turn, step='2')['error'], 'daemon_paused')
+        # The step was cut off; the call its client answers waits on, open.
+        rows = client.request('audit', bot='Lead')['result']['rows']
+        self.assertEqual(sorted((r['step'] or '', r['outcome']) for r in rows),
+                         [('', 'unknown'), ('1', 'interrupted')])
         client.request('resume')
 
     def test_a_step_goes_with_the_session_that_asked(self):

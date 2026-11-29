@@ -403,7 +403,7 @@ fn line(row: &Value, name: &str, name_width: usize, width: usize, picked: bool) 
     // failure is `✗` and words.
     let (outcome, color) = match word("outcome").as_str() {
         "completed" => ("worked".to_owned(), Color::Reset),
-        what @ ("failed" | "denied") => (format!("✗ {what}"), Color::Red),
+        what @ ("failed" | "denied" | "interrupted") => (format!("✗ {what}"), Color::Red),
         "unknown" => ("unknown".to_owned(), Color::Yellow),
         what => (what.to_owned(), Color::Reset),
     };
@@ -491,6 +491,26 @@ mod tests {
             json!({"limit": ROWS, "place": "outside", "approved": "nobody"})
         );
         assert!(view.due(), "a filter changed reads again");
+    }
+
+    #[test]
+    fn a_call_cut_off_reads_interrupted_in_red_as_a_failure_does() {
+        let row = |outcome: &str| {
+            json!({"id": 1, "at_ms": 0, "bot": "shop.fix", "turn": 1, "call_id": "c", "step": null,
+                "tool": "shell", "kind": "shell", "place": "sandbox", "approved": "nobody",
+                "access": "unknown", "ms": 4, "outcome": outcome, "preview": "{\"command\":\"ls\"}"})
+        };
+        let said = |outcome: &str| {
+            // The fifth span is how the call ended.
+            let drawn = line(&row(outcome), "fix", 4, 80, false);
+            (drawn.spans[4].content.to_string(), drawn.spans[4].style.fg)
+        };
+        assert_eq!(
+            said("interrupted"),
+            ("✗ interrupted".to_owned(), Some(Color::Red))
+        );
+        assert_eq!(said("failed"), ("✗ failed".to_owned(), Some(Color::Red)));
+        assert_eq!(said("unknown"), ("unknown".to_owned(), Some(Color::Yellow)));
     }
 
     #[test]

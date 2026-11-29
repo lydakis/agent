@@ -26,9 +26,11 @@ pub const APPROVERS: [&str; 4] = ["nobody", "person", "reviewer", "rule"];
 /// What a call does to what it touches, where its tool says: `unknown`
 /// for a command, or a tool that says nothing.
 pub const ACCESS: [&str; 3] = ["read", "write", "unknown"];
-/// How a call ended: `unknown` until it is told, and for good when it never
-/// is (a crash, a cancelled run, a client that went away).
-pub const OUTCOMES: [&str; 4] = ["completed", "failed", "denied", "unknown"];
+/// How a call ended: `interrupted` when an interrupt, a pause, a park, a
+/// daemon stop or a crash closed it before its end, so it may have had
+/// effects; `unknown` until it is told, and for good when its client never
+/// tells (a step its client ran).
+pub const OUTCOMES: [&str; 5] = ["completed", "failed", "denied", "interrupted", "unknown"];
 /// How much of a call's arguments a row keeps, in characters; the whole
 /// call is in its bot's history, under its turn and call id.
 pub const PREVIEW_CHARS: usize = 256;
@@ -186,14 +188,25 @@ pub fn insert(
 /// Record how the call of row `id` ended, once: a row already told keeps
 /// what it was told first.
 pub fn finish(conn: &Connection, id: i64, now_ms: i64, failed: bool) -> Result<()> {
+    end(
+        conn,
+        id,
+        now_ms,
+        if failed { "failed" } else { "completed" },
+    )
+}
+
+/// Record that the call of row `id` was closed before its end, once, as
+/// [`finish`] records an end: its `ms` runs to the close.
+pub fn interrupted(conn: &Connection, id: i64, now_ms: i64) -> Result<()> {
+    end(conn, id, now_ms, "interrupted")
+}
+
+fn end(conn: &Connection, id: i64, now_ms: i64, outcome: &str) -> Result<()> {
     conn.prepare_cached(
         "UPDATE audit SET outcome=?2,ms=MAX(?3-at_ms,0) WHERE id=?1 AND outcome='unknown'",
     )?
-    .execute(params![
-        id,
-        if failed { "failed" } else { "completed" },
-        now_ms
-    ])?;
+    .execute(params![id, outcome, now_ms])?;
     Ok(())
 }
 
