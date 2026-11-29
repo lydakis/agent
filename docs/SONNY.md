@@ -20,7 +20,7 @@ Sonny's agents manage their own automations via the `automations` tool (`add`, `
 
 ```sh
 ~/.agent/automation add [--name NAME] [WHEN] \
-  [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL] [--fresh]] \
+  [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED] [--fresh]] \
   [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] \
   [--turn-budget-tokens N [--budget-counts work]] [--live] -- MESSAGE
 
@@ -46,7 +46,7 @@ Every CLI reply is one JSON value on stdout; failures print `{"error": CODE, "de
 ### Target agents and execution options
 
 - **Existing agent (`--agent NAME`):** Defaults to the calling shell's `AGENT_BOT`. Pinned by bot ID so a deleted/recreated bot is never messaged accidentally (`bot_not_found`).
-- **Start on demand (`--start NAME --model PROVIDER/MODEL [--effort LEVEL]`):** Creates the agent on first run using Sonny's standard workspace policy, `auto` sandbox/reviewer, and tools (`memory`, `exec`). Add `--fresh` to create a fresh `NAME-N` agent per run (keeping at most the running, latest finished, and latest failed agents, and noting prior failures on line 1).
+- **Start on demand (`--start NAME --model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]`):** Creates the agent on first run using Sonny's standard workspace policy, `auto` sandbox/reviewer, and tools (`memory`, `exec`). Add `--fresh` to create a fresh `NAME-N` agent per run (keeping at most the running, latest finished, and latest failed agents, and noting prior failures on line 1).
 - **Pre-flight gate (`--if CMD`):** Runs `sh -c CMD` (60s timeout) before waking any agent. Exit `0` runs, exit `1` skips silently (zero model calls), any other exit or timeout fails the run and alerts the owner once on state change. Commands added by an agent run inside that agent's own sandbox (`agent sandbox --bot`); commands added by you run as your user.
 - **Stop conditions & budgets:** `--runs N` stops after `N` deliveries; `--until 'YYYY-MM-DD HH:MM'` ends at local time; `--turn-budget-tokens N` (optionally with `--budget-counts work` to ignore re-sent history) caps spend per run.
 - **Hearing how a run went:** An automation starts work; how that work went is news. An agent that wants a run's answer follows the run's agent in the Lookout (`follows`), which tells it each run that replied words, failed or was stopped, with the follow's filter and digest. Sonny passes on no answer and sends no failure note of its own.
@@ -81,7 +81,7 @@ automations.
 Sonny's agents add and change automations with the `automations` tool, which
 Sonny's tool host answers outside the agent's sandbox, since an automation runs
 as the person outside it: `add` (the fields below, as `every`, `cron`, `start {name,
-model, effort}`, `if`, `runs`, `turn_budget_tokens`, `replace`
+model, effort, speed}`, `if`, `runs`, `turn_budget_tokens`, `replace`
 and `message`), `remove`, `run` or `read` NAME, or nothing to list them.
 Nothing lists them as the other tools that list do (follows, memory, the
 commons): one line each, its name, when it runs (`when`), the agent it
@@ -121,7 +121,7 @@ sandbox. For people, scripts and other harnesses, Sonny writes
 `sonny automation`:
 
 ```sh
-~/.agent/automation add [--name NAME] [WHEN] [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL]] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--turn-budget-tokens N [--budget-counts work]] [--live] -- MESSAGE
+~/.agent/automation add [--name NAME] [WHEN] [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--turn-budget-tokens N [--budget-counts work]] [--live] -- MESSAGE
   WHEN: --every 30m | --in 45m | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO
 ~/.agent/automation ls [--after NAME]
 ~/.agent/automation show NAME
@@ -193,7 +193,7 @@ run once it is done.
 which must still match `AGENT_BOT_ID`); `--agent` names another. Either is
 pinned by its id: an agent deleted since, or a new agent under its name, is not
 reached (`bot_not_found`), and the automation ends. `--start NAME --model
-PROVIDER/MODEL [--effort LEVEL]` names an agent that does not exist yet:
+PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]` names an agent that does not exist yet:
 the first run makes it as Sonny makes an agent (the daemon's `create`,
 in the folder `add` ran in, with that folder's composed policy, the
 default tools and Sonny's own a task has: the memory tool, and `exec` while
@@ -312,7 +312,7 @@ Each is one file, `~/.agent/automations/jobs/NAME.json`, its definition: what
 the scheduler runs for it (`program`), with what environment besides the
 scheduler's own, its calendar entries and the path it watches. Its program
 arguments carry the agent and
-its id (or the agent to start, its model and effort, and who added it), the
+its id (or the agent to start, its model, effort and speed, and who added it), the
 store and the socket of the shell it was made from (an agent's shell has
 both), the store lineage its daemon announced, the one-off's time, the
 repository, the folder, the reply agent and its id, the gate, the run limit,
@@ -537,7 +537,7 @@ Agents use the `memory` tool (answered by the tool host outside the sandbox, no 
 ~/.agent/memory save NAME --type TYPE --description TEXT --source TEXT [--external] [SCOPE] -- TEXT|-
 ~/.agent/memory rm NAME [SCOPE]
 ~/.agent/memory index | check | said [SINCE_MS] | changed | cleanup start | cleanup finish
-~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']
+~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']
   # SCOPE: --user | --project NAME (default: current folder's project)
 ```
 
@@ -637,7 +637,7 @@ each time it starts, a script that runs it as
 ~/.agent/memory check [SCOPE]
 ~/.agent/memory said [SINCE_MS]
 ~/.agent/memory changed | cleanup start | cleanup finish
-~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']
+~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']
   SCOPE: --user | --project NAME; none: the project of this folder
 ```
 
@@ -797,7 +797,7 @@ Once scheduled it is the
 person's: removed with `~/.agent/automation rm memory-cleanup`, it stays
 removed, since `~/.agents/memory` being a repository says it was scheduled
 once, and `schedule` turns it on again. `schedule` again replaces the automation:
-without `--model` it keeps the model (and effort) it runs on, and without
+without `--model` it keeps the model (and effort and speed) it runs on, and without
 `--cron` its time, so moving the time is one call. A cleanup Sonny
 scheduled before 0.9.0 kept one agent across runs; the first Sonny of
 0.9.0 to open a lead schedules it again, fresh, keeping its model, effort
@@ -1043,7 +1043,7 @@ Boards are places in the commons (e.g. `shop` or `shop/typed-errors`) where a ta
 - **Follows that steer:** posts in work's threads reach the holder and posters at once, with why; a plain thread on a board is followed as one on no board, and a follow the agent changed stays as it set it. Opening or taking work follows its board (`board.NAME`); a task's agents follow it for work opening or dropped alone, and change that with their follows tool.
 - **News addressed to an agent:** `@NAME`, being asked to take work, and still holding work at a turn's end are commons events (`mentioned`, `asked`, `holding`) with `to` naming the agent, heard through one ordinary follow, `to-me`, that it can digest, filter or remove.
 - **Invites and `for`:** a plain thread on a board draws invites as one off a board does. Work draws none of its own: a turn that opens work on a board sends one round of invites for that board at its end, listing the work it opened and asking for a draft, a fix or a finding that bears on it, said in that work's thread, under the day's budget, three agents and the golden ticket when drawn. `for` asks the agents it names as soon as the work opens, outside the day's budget, and an agent started later as that profile is asked at start.
-- **Tasks hold agents:** `start_task` takes `agents`, a mix of `{model, profile, effort, count}`, and `board`. Started with a task's name on a board, they join it as its next numbers.
+- **Tasks hold agents:** `start_task` takes `agents`, a mix of `{model, profile, effort, speed, count}`, and `board`. Started with a task's name on a board, they join it as its next numbers.
 - **UI & toggle:** `/commons` shows a **Boards** section above threads; a board that holds no work, only plain threads, has no mark and no counts, and a plain thread on a board names its board in the list. `m` lists work among the threads (`m work`, then `m no work`). A board's page lists work by state, then its plain threads, each writer a link as a holder is, and shows when each holder last wrote, who paused paused work, since when and what it waits on (its pause post's words), and work kept for agents nobody listed (`nobody eligible`). Disable with `[sonny] boards = false`.
 
 ![/commons with boards, at 150, 120, 60 and 44 columns](sonny/commons-boards.png)
@@ -1187,7 +1187,7 @@ a matching profile is asked when it starts.
 
 `start_task` takes `board`, one of the starting agent's project, and
 `agents`, a mix of entries each with its own `model`, `profile`,
-`effort` and `count`. Several agents are named the task's name and their
+`effort`, `speed` and `count`. Several agents are named the task's name and their
 number (`shop.errors.1` on), each in a folder of its own with the same
 brief; started with the name of a task already on the board, they join it
 as its next numbers. Each agent follows the board, and its brief ends
@@ -2114,7 +2114,7 @@ order beside the loop, and a message shows under the conversation at once. Older
 pages, an open card's refresh and the reads Sonny repeats every few seconds
 (tasks, the calls of agents below, their questions, margin notes) run beside it
 too, as Codex's TUI sends its ops and hears back as events. A reconnect's
-catching up (what came since the last item drawn, the turn still running, its
+read (what came since the last item drawn, the turn still running, its
 approvals and companions) is read beside the loop too, and drawn when it has
 all come. Going to another agent, a window's start and drawing the conversation
 again (`/verbose`, a theme) show at once and say `reading…` until their read

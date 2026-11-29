@@ -99,6 +99,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "the model's own",
     },
     Setting {
+        key: "sonny.lead_speed",
+        group: "Models",
+        name: "lead speed",
+        label: "a new lead's speed, where its model serves one",
+        about: "a new lead's speed, where its model serves it",
+        values: &agent_client::config::SPEEDS,
+        default: "standard",
+    },
+    Setting {
         key: "sonny.task_effort",
         group: "Models",
         name: "task effort",
@@ -133,6 +142,15 @@ pub const SETTINGS: &[Setting] = &[
         about: "the reviewer's effort",
         values: EFFORTS,
         default: "the model's own",
+    },
+    Setting {
+        key: "reviewer.speed",
+        group: "Models",
+        name: "reviewer speed",
+        label: "the reviewer's speed, where its model serves one",
+        about: "the reviewer's speed, where its model serves it",
+        values: &agent_client::config::SPEEDS,
+        default: "standard",
     },
     Setting {
         key: "reviewer.timeout_ms",
@@ -1475,7 +1493,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 40);
+        assert_eq!(listed().len(), 42);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",
@@ -1539,7 +1557,7 @@ mod tests {
             text(&rows)
         );
         // Down past the eighth row scrolls, the pick in view.
-        for _ in 0..10 {
+        for _ in 0..12 {
             press(&mut view, KeyCode::Down);
         }
         let rows = view.rows(100, 40);

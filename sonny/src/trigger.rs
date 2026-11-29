@@ -71,7 +71,7 @@ const RUN_WAIT_MS: u64 = 86_400_000;
 /// How long `fire` waits for launchd's run of the job to say what came of
 /// it: its gate's whole time, and then some for the send.
 const FIRE_WAIT: Duration = Duration::from_secs(90);
-pub const USAGE: &str = "usage: automation add [--name NAME] [WHEN] [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL] [--fresh]] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--turn-budget-tokens N [--budget-counts work]] [--live] [--replace] -- MESSAGE\n         WHEN: --every N{m,h,d} | --in N{m,h} | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO; none: only run runs it\n       automation ls [--after NAME]\n       automation show NAME\n       automation run NAME\n       automation rm NAME";
+pub const USAGE: &str = "usage: automation add [--name NAME] [WHEN] [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED] [--fresh]] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--turn-budget-tokens N [--budget-counts work]] [--live] [--replace] -- MESSAGE\n         WHEN: --every N{m,h,d} | --in N{m,h} | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO; none: only run runs it\n       automation ls [--after NAME]\n       automation show NAME\n       automation run NAME\n       automation rm NAME";
 
 /// The system's own scheduler, which keeps Sonny's one job.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -311,6 +311,7 @@ pub enum Target {
         name: String,
         model: String,
         effort: Option<String>,
+        speed: Option<String>,
         by: Option<(String, i64)>,
         fresh: bool,
     },
@@ -397,6 +398,7 @@ impl Trigger {
                 name,
                 model,
                 effort,
+                speed,
                 by,
                 fresh,
             } => {
@@ -404,6 +406,9 @@ impl Trigger {
                 pair("--model", model.clone());
                 if let Some(effort) = effort {
                     pair("--effort", effort.clone());
+                }
+                if let Some(speed) = speed {
+                    pair("--speed", speed.clone());
                 }
                 if let Some((by, id)) = by {
                     pair("--by", by.clone());
@@ -483,7 +488,7 @@ impl Trigger {
             let value = iter
                 .next()
                 .ok_or_else(|| bad(&format!("{flag} needs a value")))?;
-            const FLAGS: [&str; 27] = [
+            const FLAGS: [&str; 28] = [
                 "--name",
                 "--generation",
                 "--bot",
@@ -491,6 +496,7 @@ impl Trigger {
                 "--start",
                 "--model",
                 "--effort",
+                "--speed",
                 "--by",
                 "--by-id",
                 "--fresh",
@@ -539,6 +545,7 @@ impl Trigger {
                 name,
                 model: need("--model")?,
                 effort: text("--effort"),
+                speed: text("--speed"),
                 by: pinned("--by", "--by-id")?,
                 fresh: text("--fresh").is_some(),
             },
@@ -588,6 +595,7 @@ impl Trigger {
             Target::Start {
                 model,
                 effort,
+                speed,
                 fresh,
                 by,
                 ..
@@ -598,7 +606,7 @@ impl Trigger {
                     .find(|id| id.is_i64())
                     .unwrap_or(&state["started_id"])
                     .clone(),
-                start_json(model, effort, *fresh),
+                start_json(model, effort, speed, *fresh),
                 by.as_ref().map(|(by, _)| by),
             ),
         };
@@ -1544,10 +1552,13 @@ pub fn backed_up(places: &Places) -> Vec<Value> {
     all
 }
 
-/// A `--start` trigger's agent as its row and backup show it: `fresh`
-/// only when each run starts its own.
-fn start_json(model: &str, effort: &Option<String>, fresh: bool) -> Value {
+/// A `--start` trigger's agent as its row and backup show it: `speed`
+/// only when it names one, and `fresh` only when each run starts its own.
+fn start_json(model: &str, effort: &Option<String>, speed: &Option<String>, fresh: bool) -> Value {
     let mut start = json!({"model": model, "effort": effort});
+    if let Some(speed) = speed {
+        start["speed"] = json!(speed);
+    }
     if fresh {
         start["fresh"] = json!(true);
     }
@@ -1561,11 +1572,12 @@ impl Trigger {
             Target::Start {
                 model,
                 effort,
+                speed,
                 by,
                 fresh,
                 ..
             } => (
-                start_json(model, effort, *fresh),
+                start_json(model, effort, speed, *fresh),
                 json!(by.as_ref().map(|(by, _)| by)),
             ),
         };
@@ -2805,7 +2817,7 @@ struct Add {
     when: When,
     commit: Option<PathBuf>,
     bot: Option<String>,
-    start: Option<(String, String, Option<String>)>,
+    start: Option<(String, String, Option<String>, Option<String>)>,
     /// Each run of `start` in an agent of its own.
     fresh: bool,
     gate: Option<String>,
@@ -2863,6 +2875,7 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
             | "--start"
             | "--model"
             | "--effort"
+            | "--speed"
             | "--if"
             | "--runs"
             | "--until"
@@ -2882,17 +2895,25 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
         }
     };
     let mut take = |flag: &str| v.remove(flag);
-    let (bot, start, model, effort) = (
+    let (bot, start, model, effort, speed) = (
         take("--agent"),
         take("--start"),
         take("--model"),
         take("--effort"),
+        take("--speed"),
     );
-    let start = match (start, model, effort) {
-        (Some(_), None, _) => return Err(bad("--start needs --model".into())),
-        (Some(name), Some(model), effort) => Some((name, model, effort)),
-        (None, None, None) => None,
-        (None, ..) => return Err(bad("--model and --effort go with --start".into())),
+    if let Some(speed) = speed.as_deref()
+        && !agent_client::config::SPEEDS.contains(&speed)
+    {
+        return Err(bad(format!(
+            "--speed is standard, fast or ultrafast, not {speed}"
+        )));
+    }
+    let start = match (start, model, effort, speed) {
+        (Some(_), None, ..) => return Err(bad("--start needs --model".into())),
+        (Some(name), Some(model), effort, speed) => Some((name, model, effort, speed)),
+        (None, None, None, None) => None,
+        (None, ..) => return Err(bad("--model, --effort and --speed go with --start".into())),
     };
     if bot.is_some() && start.is_some() {
         return Err(bad("one of --agent or --start".into()));
@@ -3636,6 +3657,7 @@ fn add_args(asked: &Value) -> Vec<String> {
         ("name", "--start"),
         ("model", "--model"),
         ("effort", "--effort"),
+        ("speed", "--speed"),
     ] {
         if let Some(value) = start[key].as_str() {
             args.extend([flag.to_owned(), value.to_owned()]);
@@ -3825,7 +3847,7 @@ fn add_as(
                     name: bot.clone(),
                     id: bot_id(&client, bot).await?,
                 },
-                (None, Some((start, model, effort)), _) => {
+                (None, Some((start, model, effort, speed)), _) => {
                     if asked.fresh {
                         // Each run makes an agent `START-N`, passing over a
                         // name an agent has, so any START is free to take
@@ -3860,6 +3882,7 @@ fn add_as(
                         name: start.clone(),
                         model: model.clone(),
                         effort: effort.clone(),
+                        speed: speed.clone(),
                         by: shell.clone(),
                         fresh: asked.fresh,
                     }
@@ -4208,6 +4231,7 @@ async fn start(client: &Client, trigger: &Trigger, run: Option<&Run>) -> Result<
         name,
         model,
         effort,
+        speed,
         by,
         ..
     } = &trigger.target
@@ -4251,6 +4275,9 @@ async fn start(client: &Client, trigger: &Trigger, run: Option<&Run>) -> Result<
         None => crate::state::folder(name),
     };
     crate::made(client, &mut asked, model, dir, state.as_deref())?;
+    if let Some(speed) = speed {
+        asked["settings"]["speed"] = json!(speed);
+    }
     let made = client.request("create", asked).await.map_err(coded)?;
     made["bot_id"]
         .as_i64()
@@ -5661,6 +5688,7 @@ pub(crate) mod tests {
                 name: "p.digest".into(),
                 model: "openai/gpt".into(),
                 effort: Some("low".into()),
+                speed: None,
                 by: Some(("p.lead".into(), 3)),
                 fresh: false,
             },
@@ -5824,6 +5852,7 @@ pub(crate) mod tests {
                 name: "p.digest".into(),
                 model: "m".into(),
                 effort: None,
+                speed: None,
                 by,
                 fresh: false,
             },
@@ -6229,6 +6258,7 @@ pub(crate) mod tests {
                 name: "p.r".into(),
                 model: "m".into(),
                 effort: None,
+                speed: None,
                 by: None,
                 fresh: false,
             },
@@ -6239,6 +6269,7 @@ pub(crate) mod tests {
                 name: "p.r".into(),
                 model: "m".into(),
                 effort: None,
+                speed: None,
                 by: None,
                 fresh: true,
             },
@@ -6255,6 +6286,7 @@ pub(crate) mod tests {
                 name: "p.review".into(),
                 model: "anthropic/m".into(),
                 effort: Some("high".into()),
+                speed: None,
                 by: Some(("p.lead".into(), 7)),
                 fresh: false,
             },
@@ -6389,6 +6421,7 @@ pub(crate) mod tests {
                 name: "memory-cleanup".into(),
                 model: "openai/gpt".into(),
                 effort: None,
+                speed: None,
                 by: None,
                 fresh: true,
             },
@@ -6449,6 +6482,7 @@ pub(crate) mod tests {
                 name: "p.r".into(),
                 model: "openai/gpt".into(),
                 effort: None,
+                speed: None,
                 by: None,
                 fresh: true,
             },
@@ -6554,6 +6588,7 @@ pub(crate) mod tests {
                 name: "p.r".into(),
                 model: "openai/gpt".into(),
                 effort: None,
+                speed: None,
                 by: None,
                 fresh: true,
             },
@@ -6700,6 +6735,7 @@ pub(crate) mod tests {
                 name: "p.r".into(),
                 model: "openai/gpt".into(),
                 effort: None,
+                speed: None,
                 by: None,
                 fresh: true,
             },
@@ -6819,6 +6855,7 @@ pub(crate) mod tests {
                 name: "p.digest".into(),
                 model: "openai/gpt".into(),
                 effort: None,
+                speed: None,
                 by: Some(("p.lead".into(), 7)),
                 fresh: false,
             },
@@ -7058,6 +7095,7 @@ pub(crate) mod tests {
                 name: "p.fix-login".into(),
                 model: "m".into(),
                 effort: None,
+                speed: None,
                 by: None,
                 fresh: false,
             },
@@ -7180,6 +7218,7 @@ pub(crate) mod tests {
             name: "p.watch".into(),
             model: "m".into(),
             effort: None,
+            speed: None,
             by: Some((by.into(), id)),
             fresh: false,
         };
@@ -7807,6 +7846,7 @@ pub(crate) mod tests {
                 name: "p.review".into(),
                 model: "m".into(),
                 effort: None,
+                speed: None,
                 by: None,
                 fresh: false,
             },
@@ -8054,6 +8094,7 @@ pub(crate) mod tests {
                 name: "p.review".into(),
                 model: "m".into(),
                 effort: None,
+                speed: None,
                 by: None,
                 fresh: false,
             },
@@ -8162,6 +8203,7 @@ pub(crate) mod tests {
                 name: "digest".into(),
                 model: "openai/gpt".into(),
                 effort: None,
+                speed: None,
                 by: Some(("p.lead".into(), 7)),
                 fresh: false,
             },
@@ -8540,14 +8582,19 @@ pub(crate) mod tests {
     fn a_triggers_call_adds_as_add_does() {
         let now = clock(2026, 9, 28, 23, 52);
         let asked = json!({"name": "pr", "cron": "0 9 * * 1", "start": {"name": "p.r", "model": "a/m",
-            "effort": "high"}, "if": "test -e x", "runs": 3,
+            "effort": "high", "speed": "fast"}, "if": "test -e x", "runs": 3,
             "turn_budget_tokens": 50000, "replace": true, "message": "-- check the PR --"});
         let add = parse_add(&add_args(&asked), now).unwrap();
         assert_eq!(add.name.as_deref(), Some("pr"));
         assert_eq!(add.when.text, "cron 0 9 * * 1");
         assert_eq!(
             add.start,
-            Some(("p.r".into(), "a/m".into(), Some("high".into())))
+            Some((
+                "p.r".into(),
+                "a/m".into(),
+                Some("high".into()),
+                Some("fast".into())
+            ))
         );
         assert_eq!(
             (
@@ -8713,8 +8760,16 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(
             started.start,
-            Some(("p.r".into(), "a/m".into(), Some("high".into())))
+            Some(("p.r".into(), "a/m".into(), Some("high".into()), None))
         );
+        // A speed goes with --start, as an effort does, and is one of the tiers.
+        let fast = parse_add(&words("--start p.r --model a/m --speed fast -- go"), now).unwrap();
+        assert_eq!(
+            fast.start,
+            Some(("p.r".into(), "a/m".into(), None, Some("fast".into())))
+        );
+        assert!(parse_add(&words("--start p.r --model a/m --speed warp -- go"), now).is_err());
+        assert!(parse_add(&words("--every 30m --agent p.x --speed fast -- go"), now).is_err());
         assert_eq!(
             (
                 started.runs,
@@ -8879,6 +8934,7 @@ pub(crate) mod tests {
             name: "memory-cleanup".into(),
             model: "anthropic/opus".into(),
             effort: None,
+            speed: None,
             by: None,
             fresh,
         };

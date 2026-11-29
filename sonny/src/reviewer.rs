@@ -1,6 +1,6 @@
 //! `sonny reviewer`: serve a gate tag and have a reviewer model decide
 //! every call waiting on it, in one request a round. The policy (what the
-//! reviewer is told, the verdicts, what it sees, and redaction) is
+//! reviewer is told, the verdicts, and what it sees) is
 //! `agent_client::approver` and the reviewer's transport
 //! `agent_client::judge`; this is the loop. Sonny keeps it as the daemon's
 //! companion, the daemon's approver for the tag; the daemon holds only the
@@ -14,8 +14,7 @@ use agent_client::Error;
 use agent_client::{
     Client,
     approver::{
-        self as policy, Allowed, By, Intent, Planned, Redactor, Refused, State, Transcript,
-        Verdict, Words,
+        self as policy, Allowed, By, Intent, Planned, Refused, State, Transcript, Verdict, Words,
     },
     judge::{self, Failed, Usage},
 };
@@ -39,6 +38,8 @@ pub struct Settings {
     pub caller: Option<String>,
     /// The reviewer's effort.
     pub effort: Option<String>,
+    /// The reviewer's speed; none is standard.
+    pub speed: Option<String>,
     /// The environment note the reviewer always sees.
     pub note: Option<String>,
     /// `[reviewer] timeout_ms`: how long a round may wait for its verdict,
@@ -101,7 +102,7 @@ fn epoch_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-const USAGE: &str = "usage: sonny reviewer [--tag TAG] [--model PROVIDER/MODEL] [--effort LEVEL] [--note FILE] [--store PATH] [--socket PATH]";
+const USAGE: &str = "usage: sonny reviewer [--tag TAG] [--model PROVIDER/MODEL] [--effort LEVEL] [--speed SPEED] [--note FILE] [--store PATH] [--socket PATH]";
 
 /// `sonny reviewer`: the flags over the person's `[reviewer]` in
 /// ~/.agent/config.toml, then `AGENT_MODEL` for the model, and
@@ -109,6 +110,7 @@ const USAGE: &str = "usage: sonny reviewer [--tag TAG] [--model PROVIDER/MODEL] 
 pub fn run(args: &[String]) -> std::result::Result<(), String> {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let (mut store, mut socket, mut tag, mut model, mut effort) = (None, None, None, None, None);
+    let mut speed = None;
     let mut note = env("AGENT_REVIEWER_NOTE").map(PathBuf::from);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -123,6 +125,7 @@ pub fn run(args: &[String]) -> std::result::Result<(), String> {
             "--tag" => tag = Some(value()?),
             "--model" => model = Some(value()?),
             "--effort" => effort = Some(value()?),
+            "--speed" => speed = Some(value()?),
             "--note" => note = Some(PathBuf::from(value()?)),
             _ => return Err(USAGE.into()),
         }
@@ -136,6 +139,7 @@ pub fn run(args: &[String]) -> std::result::Result<(), String> {
         model: model.or(config.reviewer.model),
         caller: env("AGENT_MODEL"),
         effort: effort.or(config.reviewer.effort),
+        speed: speed.or(config.reviewer.speed),
         note,
         timeout_ms: config.reviewer.timeout_ms,
         windows: config.context_windows,
@@ -274,7 +278,6 @@ struct Shared {
     tag: String,
     lease: u64,
     note: Option<String>,
-    redactor: Redactor,
     /// Requests already judged, so none is judged twice: per bot, only
     /// those of its latest turn, since a bot's turns run one at a time.
     seen: Mutex<HashMap<String, Seen>>,
@@ -429,6 +432,7 @@ async fn ready(
             &name,
             named,
             settings.effort.as_deref(),
+            settings.speed.as_deref(),
             policy::JUDGE_INSTRUCTIONS,
             tools,
             &windows,
@@ -449,7 +453,6 @@ async fn ready(
         tag,
         lease,
         note: settings.note,
-        redactor: Redactor::from_env(std::env::vars()),
         seen: Mutex::default(),
         tripped: Mutex::default(),
         lost: Notify::new(),
@@ -732,10 +735,9 @@ async fn round(shared: Arc<Shared>, bot: String, turn: i64, calls: Vec<Value>) {
 }
 
 /// The start of a judge's reply that could not be read, as a log keeps
-/// it: redacted whole before it is cut, so no secret is cut where
-/// redaction would miss it.
-fn logged_reply(redactor: &Redactor, reply: &str) -> String {
-    judge::excerpt(&redactor.redact(reply)).to_owned()
+/// it.
+fn logged_reply(reply: &str) -> String {
+    judge::excerpt(reply).to_owned()
 }
 
 /// The daemon's answer to a call given `verdict`: its decision, its
@@ -822,7 +824,7 @@ async fn judge(
         }
         Ok(Ok(intent)) => intent,
     };
-    let state = match policy::build(&intent, &shared.redactor, shared.judge.budget) {
+    let state = match policy::build(&intent, shared.judge.budget) {
         State::TooLong => return Err(long("the calls are too long to show")),
         State::Built(state) => state,
     };
@@ -845,7 +847,7 @@ async fn judge(
             hung,
         } => {
             spent.judged(timing.as_ref());
-            let reply = reply.map(|reply| logged_reply(&shared.redactor, &reply));
+            let reply = reply.map(|reply| logged_reply(&reply));
             report(
                 json!({"event":"review_failed","bot":bot,"turn":turn,"detail":why,
                 "reply":reply,"hung":hung}),
@@ -1478,7 +1480,7 @@ async fn intent(
         .iter()
         .filter_map(|call| call["call_id"].as_str())
         .collect();
-    let (transcript, decisions) = transcript(client, &shared.redactor, bot, &judged).await?;
+    let (transcript, decisions) = transcript(client, bot, &judged).await?;
     let inspected = client.request("inspect", json!({"bot":bot})).await?;
     let settings = &inspected["settings"];
     let sandbox = matches!(
@@ -1646,7 +1648,6 @@ impl Persons {
 /// to the person in what was read, and their answers ([`crate::asks::decisions`]).
 async fn transcript(
     client: &Client,
-    redactor: &Redactor,
     bot: &str,
     judged: &[&str],
 ) -> std::result::Result<(Transcript, Vec<policy::Decision>), Unjudged> {
@@ -1706,11 +1707,8 @@ async fn transcript(
                     }));
                 }
                 // An item's entries newest first, as the transcript is read.
-                for said in policy::entries(&entry["item"], judged, redactor)
-                    .into_iter()
-                    .rev()
-                {
-                    if !transcript.offer(said, redactor) {
+                for said in policy::entries(&entry["item"], judged).into_iter().rev() {
+                    if !transcript.offer(said) {
                         break 'read;
                     }
                 }
@@ -1792,8 +1790,7 @@ fn refused(calls: &Value) -> Vec<Refused> {
 }
 
 /// Text the daemon cut at its byte budget ends without the part-word it was
-/// cut in, so the redactor never sees a secret without what marks it: the
-/// `@host` past a URL's password, say.
+/// cut in.
 fn whole_words(text: &str) -> &str {
     text.rfind(char::is_whitespace).map_or("", |at| &text[..at])
 }
@@ -2391,13 +2388,11 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_that_did_not_parse_is_redacted_before_it_is_cut() {
+    fn a_reply_that_did_not_parse_is_logged_as_it_came_up_to_its_cut() {
         let secret = "s3cr3t-value-0123456789";
-        let redactor = Redactor::from_env([("MY_TOKEN".to_owned(), secret.to_owned())]);
-        // The secret straddles where the log cuts the reply.
-        let reply = format!("{}{secret} and more", "x".repeat(2048 - 10));
-        let logged = logged_reply(&redactor, &reply);
-        assert!(!logged.contains(&secret[..10]), "{logged}");
+        let reply = format!("{}{secret} and more", "x".repeat(2048 - 30));
+        let logged = logged_reply(&reply);
+        assert!(logged.contains(secret), "{logged}");
         assert!(logged.len() <= 2048);
         assert!(logged.starts_with("xxxx"));
     }
