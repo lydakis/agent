@@ -4132,6 +4132,11 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
         if durable["last"]["ask"] == ask.name() {
             return;
         }
+        // A wake was its schedule's time: the tick it counted went with
+        // the fire cut short, before anything was kept but the send.
+        if !ask.kind.sends() {
+            kept.ticks += 1;
+        }
         let outcome = with_daemon_after(trigger, &CONNECT_AGAIN, async |client| {
             deliver(client, places, trigger, RUN_NOW, Some(ask)).await
         });
@@ -6102,6 +6107,64 @@ pub(crate) mod tests {
         // Its second time is its last, though it sent nothing.
         fire(&w.places, &s, None);
         assert!(!w.state(&s.name).0);
+    }
+
+    #[test]
+    fn a_wake_cut_short_after_its_send_counts_its_tick_when_it_sends_again() {
+        use std::io::{BufRead, Write};
+        let w = World::new("wake-again");
+        std::fs::create_dir_all(&w.root).unwrap();
+        let socket = w.root.join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let submits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = submits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                let mut write = stream.try_clone().unwrap();
+                let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL,
+                    "store": {"lineage": "00ab"}});
+                writeln!(write, "{ready}").unwrap();
+                for line in std::io::BufReader::new(stream).lines() {
+                    let asked: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    let result = match asked["op"].as_str() {
+                        Some("submit") => {
+                            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({"message": 7, "status": "running"})
+                        }
+                        _ => json!({"messages": []}),
+                    };
+                    writeln!(write, "{}", json!({"id": asked["id"], "result": result})).unwrap();
+                }
+            }
+        });
+        let s = Trigger {
+            runs: Some(1),
+            daemon: Daemon {
+                store: None,
+                socket: Some(socket),
+            },
+            ..trigger()
+        };
+        w.install(&s).unwrap();
+        // A wake whose fire kept its send and was cut short before it
+        // settled: its tick went with it.
+        let taking = w.places.taking(&s.name);
+        std::fs::create_dir_all(&taking).unwrap();
+        let ask = Asked {
+            kind: Ask::Wake,
+            path: taking.join("wake.1"),
+            receipt: w.places.receipt(&s.name, "wake.1"),
+        };
+        let sent = json!({"store_id": s.store_id, "generation": s.generation,
+            "submit": {"bot": s.bot, "bot_id": s.bot_id, "request_id": "r-1",
+                "prompt": "x", "delivery": "queue", "origin": ORIGIN}});
+        std::fs::write(&ask.path, sent.to_string()).unwrap();
+        fire(&w.places, &s, Some(&ask));
+        assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Sent again, its one run is counted, and it ends.
+        assert!(!w.state(&s.name).0);
+        let _ = std::fs::remove_dir_all(&w.root);
     }
 
     #[test]
