@@ -543,7 +543,7 @@ class AcpTests(ModelFixture):
         self.model.model_names = {'newer-model': 'Newer Model'}
         self.model.context_window = 1_000_000
         thread, session = self.open(repo)
-        option, effort = self.opened['result']['configOptions']
+        option, effort, speed = self.opened['result']['configOptions']
         # Named by `configId`, as version 2 names it.
         self.assertNotIn('id', option)
         self.assertEqual((option['configId'], option['category'], option['currentValue']),
@@ -562,6 +562,10 @@ class AcpTests(ModelFixture):
                          ('effort', 'thought_level', 'default'))
         self.assertEqual([c['value'] for c in effort['options']],
                          ['default', 'low', 'medium', 'high', 'xhigh'])
+        # A speed as an effort: before there is a lead, every tier.
+        self.assertEqual((speed['configId'], speed['category'], speed['currentValue']),
+                         ('speed', 'speed', 'default'))
+        self.assertEqual([c['value'] for c in speed['options']], ['default', 'standard', 'fast', 'ultrafast'])
         # Picked before there is a lead: the lead Sonny makes runs it.
         picked, _ = thread.answer_of(thread.ask('session/set_config_option', {
             'sessionId': session, 'configId': 'model', 'type': 'id', 'value': 'openai/other-model'}))
@@ -573,7 +577,10 @@ class AcpTests(ModelFixture):
         self.assertEqual((lead['provider'], lead['model']), ('openai', 'other-model'))
         # A lead's thread offers its family's models only.
         [shown] = [u for u in updates if u['sessionUpdate'] == 'config_option_update']
-        option, _ = shown['configOptions']
+        option, _, speed = shown['configOptions']
+        # A lead's thread offers the tiers its model serves.
+        self.assertEqual(([c['value'] for c in speed['options']], speed['currentValue']),
+                         (['default', 'standard'], 'standard'))
         self.assertEqual(option['currentValue'], 'openai/other-model')
         self.assertEqual([c['value'] for c in option['options']],
                          ['default', 'openai/synthetic-model', 'openai/other-model', 'openai/newer-model'])
@@ -594,11 +601,18 @@ class AcpTests(ModelFixture):
         self.assertEqual(raised['result']['configOptions'][1]['currentValue'], 'high')
         lead = self.daemon.request('inspect', bot='calc.lead')['result']
         self.assertEqual((lead['model'], lead['effort']), ('synthetic-model', 'high'))
+        # A tier its model does not serve is refused; standard is taken.
+        refused, _ = thread.answer_of(thread.ask('session/set_config_option', {
+            'sessionId': session, 'configId': 'speed', 'type': 'id', 'value': 'fast'}))
+        self.assertEqual(refused['error']['code'], -32602)
+        steady, _ = thread.answer_of(thread.ask('session/set_config_option', {
+            'sessionId': session, 'configId': 'speed', 'type': 'id', 'value': 'standard'}))
+        self.assertEqual(steady['result']['configOptions'][2]['currentValue'], 'standard')
         # Another thread in the folder is a lead of its own, named after its
         # first words, which T3 Code's last pick makes: the lead that is
         # there keeps its own.
         other, again = self.open(repo)
-        for option, value in (('model', 'openai/other-model'), ('effort', 'low')):
+        for option, value in (('model', 'openai/other-model'), ('effort', 'low'), ('speed', 'fast')):
             other.answer_of(other.ask('session/set_config_option', {
                 'sessionId': again, 'configId': option, 'type': 'id', 'value': value}))
         answered, _, end = other.ended(other.ask('session/prompt', {'sessionId': again,
@@ -607,7 +621,7 @@ class AcpTests(ModelFixture):
         lead = self.daemon.request('inspect', bot='calc.lead')['result']
         self.assertEqual((lead['model'], lead['effort']), ('synthetic-model', 'high'))
         made = self.daemon.request('inspect', bot='calc.lead.again')['result']
-        self.assertEqual((made['model'], made['effort']), ('other-model', 'low'))
+        self.assertEqual((made['model'], made['effort'], made['settings']['speed']), ('other-model', 'low', 'fast'))
         # A thread whose first words are `/switch NAME` is that lead, and one
         # asking for a lead the folder has not is refused.
         third, session = self.open(repo)
@@ -1137,7 +1151,7 @@ class AcpTests(ModelFixture):
     def test_t3_code_threads_pick_their_lead_by_words_not_by_an_option(self):
         """T3 Code carries option picks over to the next thread it opens."""
         thread, _ = self.open(self.repo())
-        self.assertEqual([o['configId'] for o in self.opened['result']['configOptions']], ['model', 'effort'])
+        self.assertEqual([o['configId'] for o in self.opened['result']['configOptions']], ['model', 'effort', 'speed'])
 
     def resume(self, cwd, session):
         thread = Thread(self, self.env, cwd)
