@@ -18575,8 +18575,8 @@ fn a_turn_reads_with_the_message_its_words_answer() {
     let read = db.prompts("Bob", second, 3 + 12).unwrap();
     assert_eq!(read["prompts"][0]["reply"]["text"], "the tests?");
     db.finish(second, None).unwrap();
-    // A secret is redacted before the end is kept, so a key whose opening
-    // line falls outside it is not shown either.
+    // What the bot said is shown as it said it, as Codex's guardian is
+    // shown the transcript: a key in it included, its end kept.
     let third = begin(&mut db, "r3");
     let key = format!(
         "-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----\nShall I use it?",
@@ -18586,7 +18586,12 @@ fn a_turn_reads_with_the_message_its_words_answer() {
     db.finish(third, None).unwrap();
     let fourth = begin(&mut db, "r4");
     let reply = &db.prompts("Bob", fourth, 64 * 1024).unwrap()["prompts"][0]["reply"];
-    assert_eq!(reply["text"], "[secret: private key]\nShall I use it?");
+    let text = reply["text"].as_str().unwrap();
+    assert_eq!(reply["truncated"], true);
+    assert!(
+        text.ends_with("-----END PRIVATE KEY-----\nShall I use it?"),
+        "{text}"
+    );
     // A steer answers what the bot said since the words before it, and
     // only that.
     let steer = |db: &mut Database, key: &str| {

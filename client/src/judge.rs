@@ -235,8 +235,7 @@ fn rest(wanted: &[i64], page: &[Value]) -> Option<Vec<i64>> {
 pub struct Failed {
     pub why: String,
     /// The judge's reply, when there was one it could not be read as
-    /// answers: whole, so whoever logs it redacts it before [`excerpt`]
-    /// cuts it, and no secret is cut where redaction would miss it.
+    /// answers: whole, for whoever logs it to cut with [`excerpt`].
     pub reply: Option<String>,
     /// Where the reviewer's turn spent its time, when it ended: none for one
     /// that never started or was still running when the check gave up.
@@ -260,7 +259,7 @@ fn failed(why: impl Into<String>) -> Failed {
 const KEPT_REPLY: usize = 2048;
 
 /// The start of `text` a log keeps of a reply that could not be read, cut
-/// at a character. Redact `text` first.
+/// at a character.
 pub fn excerpt(text: &str) -> &str {
     let mut cut = text.len().min(KEPT_REPLY);
     while !text.is_char_boundary(cut) {

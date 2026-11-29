@@ -194,8 +194,8 @@ vulnerability, whether or not the code's own documentation agrees.
   [sonny/REVIEWER.md](sonny/REVIEWER.md)) sends every gated call to a
   reviewer model with Codex's guardian policy and denies what the model
   calls dangerous or unclear, what it could not assess, and a round it
-  never answered. Known secrets in what the
-  reviewer is shown are redacted before they leave the machine. Three
+  never answered. As Codex's guardian, the reviewer is shown calls and
+  words as the agent saw them, nothing masked. Three
   denials in a row, or ten among the last fifty, trip a breaker that
   interrupts the turn. The reviewer reads `AGENTS.md` files as the person's
   standing instructions, so a checkout's `AGENTS.md` is as trusted as the
@@ -224,7 +224,7 @@ vulnerability, whether or not the code's own documentation agrees.
   own messages: a provider's key in that provider's error detail, and
   tokens in the sign-in's debug output (Codex's `redact_secrets` is used
   for login errors, the UI's command lines and memories, never for
-  command output). The reviewer still redacts what it shows its judge.
+  command output or for its guardian reviewer).
 - Other secrets in the daemon's environment reach a bot's shell unless
   `[shell_environment_policy]` in `config.toml` leaves them out: as in
   Codex, `*KEY*`, `*SECRET*` and `*TOKEN*` are withheld only with

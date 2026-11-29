@@ -14430,9 +14430,6 @@ impl Database {
     /// kept: at most `PROMPTS_REPLY` bytes, or the budget left, starting at
     /// a whole word when cut (`truncated`).
     fn reply(text: &str, left: &mut usize) -> Value {
-        // Redacted whole before its end is kept: a private key whose
-        // opening line is cut away would no longer read as one.
-        let text = agent_client::approver::Redactor::default().redact(text);
         let limit = Self::PROMPTS_REPLY.min(*left);
         let mut start = text.len().saturating_sub(limit);
         while !text.is_char_boundary(start) {
@@ -14440,7 +14437,7 @@ impl Database {
         }
         let truncated = start > 0;
         if truncated {
-            // Never a part-word, so a secret is not shown without what marks it.
+            // Never a part-word.
             start = text[start..]
                 .find(char::is_whitespace)
                 .map_or(text.len(), |at| start + at);

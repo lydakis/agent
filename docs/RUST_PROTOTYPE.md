@@ -2128,7 +2128,7 @@ next steer (`refused`, each `{name, arguments}`, `arguments_truncated`
 when cut; one refused after words left out is left out with them), so a reader can tell a go-ahead that followed a refusal from
 one that came before it. This turn's prompt and steers carry `reply`,
 the end of the bot's last message before them within 2 KiB
-(`{text, truncated?}`), with secrets redacted before the end is kept: its
+(`{text, truncated?}`), as it was said: its
 last of the turn before for the prompt, and one since the previous words
 for a steer; absent when there is none. It is the question a bare "yes"
 answers. Refused calls and
