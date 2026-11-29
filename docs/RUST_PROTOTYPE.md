@@ -619,8 +619,8 @@ shown. Its pieces go through a short line to a writer that writes them in
 batches on blocking workers, so the runtime's thread never waits on the disk
 and a quiet stream holds no worker; a full line makes the command wait, and a
 command that has ended is waited for while its streams wait on the disk. The
-writer redacts as it goes, exactly as the whole would be redacted however the
-stream is cut, holding only the end that may begin a credential. A stream stops being written at
+writer writes the stream as it was printed, as text: a character cut across
+reads waits for the rest of it. A stream stops being written at
 1 GiB, and its result says how many bytes the file holds and how many it does
 not. A stream within 1 MiB never reaches the writer: its file is written once,
 after the command, as below.
@@ -709,7 +709,7 @@ when it sets either.
 | `approval_hold_ms` (`--approval-hold`) | Milliseconds a gated call waits live for its verdict before its turn parks (see [tool approval](#tool-approval)), and a terminal read waits live for its output before its turn parks. 0 parks at once; at most 3,600,000. | 2,000 |
 | `max_output_tokens` (`--max-output-tokens`) | Generated tokens per model call, including reasoning, summaries included. Anthropic calls use the model's full output limit (read inside Bedrock ids) unless this is set; set, it is sent as `max_tokens`, at least 2,048 so a legacy thinking budget of 1,024 or more fits beside the answer. Bedrock holds input plus this bound against quota from a call's start, on both endpoints (the model's maximum when it is unset), so a bound near real output buys throughput there. | none |
 | `cache_ttl` (`--cache-ttl`) | Prompt-cache lifetime, `5m`, `1h` or `12h`. On Claude, `1h` goes on every cache marker of a request: the instructions', the request's own, and the pinned compaction summary's and note's, since the API refuses a longer lifetime after a shorter one; it bills each write at twice the input rate instead of 1.25 times. On OpenAI's API with a key, `12h` asks GPT-5.6 and later for `prompt_cache_options.ttl` `12h` (writes at 2.5 times the input rate instead of 1.25 times, OpenAI's default being thirty minutes); Bedrock caches OpenAI models for thirty minutes only and the ChatGPT plan is not documented to take it, so neither is sent it. Each value applies only where it is offered: `1h` leaves OpenAI at its default and `12h` leaves Claude at five minutes. Bedrock takes `1h` for Claude 4.5 and later and may refuse it for older Claude (its prompt-caching guide, read 2026-10-28), so calls to older Claude there keep five minutes whatever this says, also after `configure` switches a bot to one. A bot whose summarizer or fallback is such a model keeps five minutes on every call, since those calls carry the same pinned blocks. `inspect` reports a lifetime never set as `null`, so a client's own default can tell it from `5m` someone chose. | unset (`5m`) |
-| `speed` (`--speed`) | The tier the bot's own model's calls are served at: `standard`, `fast` or `ultrafast`, each faster one at a higher price per token. A call sends it only to a model that serves it, and runs at standard on any other, as Codex sends a service tier only where its model catalog lists it; the setting is kept as asked, so a bot moved to a model that serves it gets it back. Which model serves which tier is the daemon's list of exact model ids (never read from a name), announced in `ready`, or the bot's `speeds` (see [providers](#providers-and-models)). The Claude API serves `fast`, its fast mode (sent as `speed` with the `fast-mode-2026-02-01` beta) on Fable 5.2, Mythos 5.2 and Opus 5.5, and on Opus 5 in research preview (not on Opus 4.8, whose fast mode Anthropic retires on 2026-11-30): twice the price or more, its own rate limit, so its own pool, which learns `anthropic-fast-input-tokens-*` and `anthropic-fast-output-tokens-*`; Bedrock serves Claude at standard only (Claude's fast-mode guide, read 2026-11-10). Each list claims only what its endpoint, region and sign-in are documented to serve. OpenAI's API on a key serves `fast` (sent as `service_tier: priority`) on the models Codex's bundled catalog gives priority, and `ultrafast` on GPT-6.1 Sol and GPT-6 Astra; the ChatGPT sign-in serves what Codex's bundled catalog lists for it, `fast` on those models and no `ultrafast`. Bedrock serves those two `ultrafast` alone, through their `us.` and `global.` profiles in any region, and under their bare `openai.` ids on Mantle in us-east-1 only (Codex's Bedrock catalogs, and Bedrock's model cards). Each call's `usage` event says the tier that served it. A call the provider refuses for its tier (a 400 that names the field or the value sent) fails as `provider_speed_refused`, its detail and facts naming the provider, model, region (Bedrock's, else null) and speed; it is never retried at standard nor run there in its place. A call at a faster tier that fails for capacity (a refusal for pace or overload, or `provider_response_failed`) goes again at standard at once, as Claude Code's fast mode falls back (see [pacing and retries](#pacing-and-retries)); the setting is kept. Switching it misses the prompt cache once. Calls on another model (a `compaction_model`, a fallback) go at standard. `inspect` reports the setting, `standard` when unset. | `standard` |
+| `speed` (`--speed`) | The tier the bot's own model's calls are served at: `standard`, `fast` or `ultrafast`, each faster one at a higher price per token. A call sends it only to a model that serves it, and runs at standard on any other, as Codex sends a service tier only where its model catalog lists it; the setting is kept as asked, so a bot moved to a model that serves it gets it back. Which model serves which tier is the bot's `speeds` (see [providers](#providers-and-models)), else what the provider's model listing says of the model where its entry names `service_tiers` (as Codex reads them from its catalog; the last listing that answered, kept apart from it, so a turn asks the provider for nothing, and a failed listing keeps the last answer), else the daemon's list of exact model ids (never read from a name); `ready` announces the list as the daemon bound it, before any listing answered; `provider_models` gives each provider whose listing answered its `speeds` with the listing's tiers over the list. The ChatGPT plan's listing at `api.openai.com/v1/models` has Codex's catalog shape; an API key's has no tier field, and the daemon never asks ChatGPT's `backend-api`, which OpenAI tells other tools not to use, so a key keeps the list. The Claude API serves `fast`, its fast mode (sent as `speed` with the `fast-mode-2026-02-01` beta) on Fable 5.2, Mythos 5.2 and Opus 5.5, and on Opus 5 in research preview (not on Opus 4.8, whose fast mode Anthropic retires on 2026-11-30): twice the price or more, its own rate limit, so its own pool, which learns `anthropic-fast-input-tokens-*` and `anthropic-fast-output-tokens-*`; Bedrock serves Claude at standard only (Claude's fast-mode guide, read 2026-11-10). Each list claims only what its endpoint, region and sign-in are documented to serve. OpenAI's API on a key serves `fast` (sent as `service_tier: priority`) on the models Codex's bundled catalog gives priority, and `ultrafast` on GPT-6.1 Sol and GPT-6 Astra; the ChatGPT sign-in serves what Codex's bundled catalog lists for it, `fast` on those models and no `ultrafast`. Bedrock serves those two `ultrafast` alone, through their `us.` and `global.` profiles in any region, and under their bare `openai.` ids on Mantle in us-east-1 only (Codex's Bedrock catalogs, and Bedrock's model cards). Each call's `usage` event says the tier that served it. A call the provider refuses for its tier (a 400 that names the field or the value sent) fails as `provider_speed_refused`, its detail and facts naming the provider, model, region (Bedrock's, else null) and speed; it is never retried at standard nor run there in its place. A call at a faster tier that fails for capacity (a refusal for pace or overload, or `provider_response_failed`) goes again at standard at once, as Claude Code's fast mode falls back (see [pacing and retries](#pacing-and-retries)); the setting is kept. Switching it misses the prompt cache once. Calls on another model (a `compaction_model`, a fallback) go at standard. `inspect` reports the setting, `standard` when unset. | `standard` |
 | `speeds` | The tiers faster than standard each model serves, `{"PROVIDER/MODEL": ["fast", "ultrafast"]}` with `*` and `?` wildcards in the pattern, `[]` for standard only, over the daemon's list: for a model the list does not name, or to take a tier from one it does. The most specific pattern wins (an exact path over any wildcard, then the most characters that are not wildcards, then the first by name). Clients send the person's `[speeds]` from `~/.agent/config.toml` with each bot and again as they change; each turn reads them as it starts, so a change needs no restart. A bot made by another takes its creator's unless its client sends its own. At most 16 KiB as JSON. | none |
 | `context_windows` | The context window in tokens of each model, `{"PROVIDER/MODEL": TOKENS}` patterned and ranked as `speeds`, at least 1024, over its provider's listing, so one can be set lower on purpose: the window its compaction thresholds count from. Clients send the person's `[context_windows]` as `speeds`; each turn reads them as it starts. At most 16 KiB as JSON. | none |
 | `sandbox` (`--sandbox`) | How the bot's commands, writes and edits are confined, by Codex's names: `read-only`, `workspace-write` or `danger-full-access` (see [sandbox](#sandbox)). | none |
@@ -821,9 +821,8 @@ a request signed before the machine slept, retries at once as
 `provider_signature_expired`, signed again with the time now. So does any
 other 401 or 403 whose `Date` header is more than four minutes from when
 the request was signed, the AWS SDK for Java's skew rule.
-Bedrock URLs must be https; the key id, secret and session token are
-redacted from tool output and, from the environment, kept out of shells, as
-are the `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_REGION` and
+Bedrock URLs must be https; the environment variables that carry the key
+id, secret and session token are kept out of shells, as are the `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_REGION` and
 `AWS_DEFAULT_REGION` that picked them: a bot's AWS commands choose their
 own. Mantle takes
 the body unsigned; runtime signs its SHA-256, so a runtime call reads its
@@ -870,8 +869,7 @@ refused refresh answers `provider_login_expired`, naming the file and
 `agent login chatgpt` (for `invalid_client`, to delete the file and register
 again); a 5xx or 429 from the token endpoint keeps the token
 set and is retried with backoff (a 429 as `provider_login_throttled`). A
-sign-in takes the same lock before writing. Every token in the file is
-redacted from tool output. Requests on the plan group the bot's tools in one namespace, `agent`, since
+sign-in takes the same lock before writing. Requests on the plan group the bot's tools in one namespace, `agent`, since
 the route takes function tools only grouped or as `additional_tools`; a call
 comes back naming it and is replayed as it came. They carry no
 `max_output_tokens`, which it refuses,
@@ -1689,7 +1687,12 @@ does not, and each is one op:
   answers `providers.NAME.models` as `{id, name?, context_tokens?,
   output_tokens?}`, or `providers.NAME.error` for a provider that would not
   list, each with `providers.NAME.family` and `providers.NAME.efforts` as the
-  daemon binds it now (a
+  daemon binds it now, and a listing that answered with
+  `providers.NAME.speeds`: `ready`'s, with what the listing says of the
+  tiers of the models it offers over them (an entry's `service_tiers`, as
+  Codex's catalog and the ChatGPT plan's listing shape them, `priority` as
+  `fast` and `ultrafast` as `ultrafast`; taken only from a listing one reply
+  carries together with them, else the last so told stand, and sized with it) (a
   provider a config reload added after the client connected included). It runs off the dispatch path, only when asked, under the same
   connection admission as a turn, and each provider keeps its answer, a
   refusal included, five minutes, while the listings (kept as their JSON
@@ -2130,7 +2133,7 @@ next steer (`refused`, each `{name, arguments}`, `arguments_truncated`
 when cut; one refused after words left out is left out with them), so a reader can tell a go-ahead that followed a refusal from
 one that came before it. This turn's prompt and steers carry `reply`,
 the end of the bot's last message before them within 2 KiB
-(`{text, truncated?}`), with secrets redacted before the end is kept: its
+(`{text, truncated?}`), as it was said: its
 last of the turn before for the prompt, and one since the previous words
 for a steer; absent when there is none. It is the question a bare "yes"
 answers. Refused calls and
@@ -2904,8 +2907,7 @@ bot's still running answers `process_not_running`.
 runs and the last lines it wrote, `{handle, folder, lines}`, while it
 runs: `lines` (default 10, at most 200) of its newest 16 KiB of output,
 both streams as they came, escape sequences and control characters left
-out, a line a carriage return rewrote as it ended, redacted as its result
-is. A line cut where older output was let go is left out. Nothing is taken
+out, a line a carriage return rewrote as it ended. A line cut where older output was let go is left out. Nothing is taken
 from what its agent reads. The daemon keeps that 16 KiB beside what the
 command's result keeps, for each such command while it runs, a command
 that yielded to the background included. A detached command's output goes
@@ -3355,7 +3357,17 @@ it stops while a step waits on its gates. A step with `background: true`
 starts a background command as a turn's call does, under `CALL:STEP`: it is
 the bot's, not the call's, so the step answers at once with its `proc:N`
 handle, which outlives the call for the model to `wait` on, and its end is
-told as any background command's. No bot has a share of its own: once the daemon's background
+told as any background command's. A foreground command step's reply hands
+its script each stream whole, since a script reads them as data, as Codex's
+code mode hands a command's raw output to its script: past the 64 KiB start
+and end the model reads, the copy the outcome keeps (protocol 107; before,
+the model's cut, its marker inside the string). A stream past what one reply
+carries (`MAX_EVENT`, 1 MiB as sent, both streams together, `stdout` first)
+is `null`, never a shortened string, and named where it is kept:
+`STREAM_file`, a file in the bot's outputs folder, or `STREAM_artifact`, the
+store's copy, which `read`'s `artifact` pages; `STREAM_dropped` counts its
+bytes that no copy holds (past 1 MiB with no outputs folder, past 1 GiB in
+one). The step's record, and the model's own calls, are as before. No bot has a share of its own: once the daemon's background
 commands, yielded ones included, are past `--max-processes` (64 a CPU by
 default), starting one more kills a command of the bot holding the most,
 the one it started or waited on least recently, never one of its 8 most
@@ -3382,14 +3394,10 @@ retained up to 1 MiB, past that their first and last 512 KiB; beyond 64 KiB the
 model receives a head and tail with the omission stated and the retained stream
 is stored as an artifact retrievable through the `artifact` operation. A bot with
 an `outputs` folder keeps the whole stream there instead, written as the command
-runs, up to 1 GiB (see [retained outputs](#retained-outputs)). Output is redacted before it is stored or sent,
-artifacts included, as every tool's result is: each credential the daemon
-holds, wherever it appears, becomes `[redacted by agent]`. Nothing else is:
-as in Codex, no field name or key block is guessed at, so a value a program
-masked itself is the program's own masking. A command's or a fetched page's output
-over 64 KiB is redacted on a blocking thread rather than the runtime's (a
-MiB takes under 1 ms), and those threads work on at most two of the largest
-results per logical CPU at once. Results include separate output, exit code, and
+runs, up to 1 GiB (see [retained outputs](#retained-outputs)). Output is
+stored and sent as the command printed it, artifacts included, as every
+tool's result is and as Codex sends a command's output: nothing in it is
+masked (see [SECURITY.md](../SECURITY.md)). Results include separate output, exit code, and
 success status. Nonzero exit is a recorded tool result. A command's return,
 the timeout of a background command or a step, or overflow kills its owned process group, so a process it started
 with `&` does not outlive it; the tool description tells the model so. A
@@ -3410,8 +3418,7 @@ a stop's grace has. `detach: true` is the way to leave a service running: the
 command starts in a new session with stdin, stdout and stderr on
 `/dev/null`, and the call returns `{handle, detached: true, pid}` at once,
 a `proc:N` handle like a background command's. The daemon writes no log
-for it, since such a file would hold output that never passed credential
-redaction; a command that wants its output redirects it to a file itself. No process slot, timeout, or
+for it; a command that wants its output redirects it to a file itself. No process slot, timeout, or
 group kill at the call's end applies to it, so it outlives the turn and the daemon and is outside
 `--max-processes`. Its handle is tracked as a background command's is
 (protocol 72, schema 97), as Codex tracks every command it leaves
@@ -3457,11 +3464,9 @@ the command's process group. A read that waits longer than the bot's
 until the command ends or the read's time runs out, and the read's result is
 what the command wrote meanwhile. A steer waiting for the boundary keeps the
 read live. Output merges stdout and stderr, as a terminal
-does, keeps its last 64 KiB unread, counting what it drops, and is redacted
-as one stream across its reads, exactly as the whole would be however the
-reads cut it, as a [retained output's](#retained-outputs) file is: what may
-still be redacted (the end that may begin a credential) waits for the next
-read. A
+does, keeps its last 64 KiB unread, counting what it drops, and reads as
+it was printed however the reads cut it: a character cut at a read's end
+waits for the next read. A
 terminal takes no process slot and no timeout: it runs until
 it exits or is killed, across turns, and `wait` on its handle reports how it
 ended, with what no write read. It takes a `--max-lasting` slot before it
@@ -4020,12 +4025,12 @@ turn's end, at most
 reads, or with `"error":{"code","detail"?}` in place of `output`, a refusal
 the model reads as `{"error":CODE,"detail":DETAIL}` (a code is 1 to 64
 lowercase letters, digits or `_`; output and detail are bounded only by
-the request line, redacted as command output is, and the model reads them
+the request line, and the model reads them as the client sent them,
 whole: what to keep is the client's to decide; anything else is
 `invalid_tool_result`). `output` may instead be a list of parts the model
 reads in that order, as providers' own tool results and MCP's take them:
 `{"type":"text","text"}` and `{"type":"image","media_type","data"}`. Each
-text is redacted the same way and taken whole, and its pictures
+text is taken whole, and its pictures
 are a prompt's: up to 20 of PNG, JPEG, GIF or WebP, 5 MiB together once
 decoded, else `invalid_image` or `image_limit`. A picture counts at its
 token cost, and a result with pictures elides to its text as a read
@@ -4600,7 +4605,7 @@ sees and only that; nothing is guessed. A row holds:
 | `place` | `sandbox` (a shell or file call the bot's sandbox confined), `outside` (one it didn't), `external` (the web, or a remote MCP server), or `null` when the call says nothing of where it ran |
 | `approved` | `nobody` (no gate named it), `rule` (a command rule allowed it), `person` (a verdict given without a session's lease) or `reviewer` (every verdict under one) |
 | `access` | `read` or `write` only where the tool declares which (the daemon's file, web and agents tools; a client's step); `unknown` otherwise, and always for a shell command |
-| `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, or `unknown` while it runs or when it never said |
+| `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, `interrupted` (an interrupt, a pause, a park, a daemon stop or a crash closed it before its end, so it may have had effects; `ms` runs to the close), or `unknown` while it runs, or for a client's step its client never told |
 | `preview` | The first 256 characters of its arguments |
 
 A call's row is written in the commit that starts it (or denies it), and
@@ -5205,10 +5210,9 @@ result failed. Unlike search, it is gated like any other tool, and `auto`
 judges it, since the URL it is given leaves the machine.
 
 Shell children inherit the service environment except the provider key
-variables, plus the CLI location/context variables described above. Exact occurrences of provider key
-values in tool results are replaced with `[redacted by agent]` before serialization and
-persistence. This handles known tool output text, not arbitrary encodings or
-credentials elsewhere on the host. A command that escapes its process group, or
+variables, plus the CLI location/context variables described above. Tool
+results carry output as it was printed, as in Codex (see
+[SECURITY.md](../SECURITY.md)). A command that escapes its process group, or
 a hard kill of the whole service, needs external process isolation/cleanup. A
 workspace snapshot is not a sandbox. MCP, dynamic external tool registration,
 and a richer permission policy remain unimplemented.

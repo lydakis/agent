@@ -117,7 +117,7 @@ Use `await tools.tool_search({query: "...", limit: 8})` for BM25-ranked discover
 /// here: the daemon runs each call as a step of the `exec` call, decided
 /// and recorded as the same call from the model would be.
 const DAEMON_TOOLS: &str = r#"# This agent's own tools
-Your shell and file tools are on `tools` too, and only there: `tools.shell`, `tools.write_stdin`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as far as you have them. Each runs as its own call would, in your folder, under the same rules, sandbox and approvals, and resolves to a `CallToolResult` whose text is what the tool returns (`tools.shell`'s is JSON with `stdout`, `stderr` and `exit_code`); one that fails resolves with `isError: true`. A command runs until it exits, unless its `timeout_ms` ends it, and the script's time stops meanwhile; one runs at a time. With `background: true` it starts apart and resolves at once to its `proc:N` handle, which you `wait` on as a direct call's: hand the handle back with `text()`. With `detach: true` it resolves at once to its handle and `pid`, and outlives your turn. With `tty: true` it runs in a terminal and resolves to what it wrote within `yield_time_ms`, with its handle while it runs, which `tools.write_stdin` types into, reads or kills. `ALL_TOOLS` has their full declarations and descriptions.
+Your shell and file tools are on `tools` too, and only there: `tools.shell`, `tools.write_stdin`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as far as you have them. Each runs as its own call would, in your folder, under the same rules, sandbox and approvals, and resolves to a `CallToolResult` whose text is what the tool returns (`tools.shell`'s is JSON with `stdout`, `stderr` and `exit_code`, each stream whole: one too large for the reply is `null`, and `stdout_file` or `stderr_file` names the file that holds it, or `stdout_artifact` or `stderr_artifact` its copy for `tools.read`'s `artifact`, with `stdout_dropped` or `stderr_dropped` counting the bytes none holds); one that fails resolves with `isError: true`. A command runs until it exits, unless its `timeout_ms` ends it, and the script's time stops meanwhile; one runs at a time. With `background: true` it starts apart and resolves at once to its `proc:N` handle, which you `wait` on as a direct call's: hand the handle back with `text()`. With `detach: true` it resolves at once to its handle and `pid`, and outlives your turn. With `tty: true` it runs in a terminal and resolves to what it wrote within `yield_time_ms`, with its handle while it runs, which `tools.write_stdin` types into, reads or kills. `ALL_TOOLS` has their full declarations and descriptions.
 ```ts
 declare const tools: {
   {SHELL}
@@ -1638,7 +1638,9 @@ fn parts(text: String, pictures: Vec<Picture>) -> Value {
     let said = |words: &mut String, parts: &mut Vec<Value>| {
         words.retain(|c| c != CLOSE);
         let kept = words.trim_matches('\n');
-        if !kept.is_empty() {
+        // Blank words, as the daemon leaves them out of a request, are
+        // not sent: the API refuses a text block of only whitespace.
+        if !agent_client::blank_text(kept) {
             parts.push(json!({"type": "text", "text": kept}));
         }
         words.clear();
@@ -4688,6 +4690,23 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
             json!([{"type": "text", "text": "a\n0\n…cut…\n\nb"},
                 {"type": "image", "media_type": "image/png", "data": "1"},
                 {"type": "text", "text": "c"}])
+        );
+    }
+
+    #[test]
+    fn blank_words_between_pictures_are_not_sent() {
+        let picture = |n: u8| Picture {
+            media_type: "image/png",
+            data: n.to_string(),
+            bytes: 1,
+        };
+        let text = format!(" \t\n{OPEN}0{CLOSE}\u{3000}\n{OPEN}1{CLOSE}\u{200b}");
+        let shown = parts(text, vec![picture(0), picture(1)]);
+        assert_eq!(
+            shown,
+            json!([{"type": "image", "media_type": "image/png", "data": "0"},
+                {"type": "image", "media_type": "image/png", "data": "1"},
+                {"type": "text", "text": "\u{200b}"}])
         );
     }
 

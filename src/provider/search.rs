@@ -432,7 +432,7 @@ mod tests {
         let dir = login::tests::temp("search-login");
         let path = dir.join("chatgpt.json");
         login::tests::save(&path, "synthetic-token");
-        let login = Arc::new(login::Login::open(&path, None).unwrap());
+        let login = Arc::new(login::Login::open(&path).unwrap());
         let plan = provider(Family::Responses, "https://api.openai.com/v1", None)
             .with_login(login)
             .unwrap();

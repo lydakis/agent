@@ -228,24 +228,27 @@ async fn shell_timeout_and_output_overflow_are_bounded() {
     assert!(String::from_utf8_lossy(kept.whole().unwrap()).contains("bytes dropped: past 1 MiB"));
 }
 
+/// What a command prints reaches its result as printed, as Codex shows a
+/// command's output: a value the daemon holds as a credential included,
+/// on both streams, small or past the preview, and in the kept copy.
 #[tokio::test]
-async fn known_credential_text_is_redacted_before_tool_result_serialization() {
+async fn output_reaches_the_result_as_printed() {
     let sentinel = "synthetic-\"test-value";
     let credentials = Credentials::default();
-    credentials.set("AGENT_TEST_FAKE_KEY", sentinel);
+    credentials.withhold("AGENT_TEST_FAKE_KEY");
     let tools = Registry::new("echo,shell")
         .unwrap()
         .with_credentials(credentials);
     let echo = tools
         .prepare("echo", &json!({"text":sentinel}).to_string())
         .unwrap();
-    assert!(
+    assert_eq!(
         tools
             .execute(echo, &std::env::temp_dir(), &[], None)
             .await
             .unwrap()
-            .output
-            == "[redacted by agent]"
+            .output,
+        sentinel
     );
     let shell = tools.prepare("shell", &json!({"command": "printf '%s' 'synthetic-\"test-value'; printf '%s' 'synthetic-\"test-value' >&2"}).to_string()).unwrap();
     let output = tools
@@ -254,8 +257,8 @@ async fn known_credential_text_is_redacted_before_tool_result_serialization() {
         .unwrap()
         .output;
     let result: Value = serde_json::from_str(&output).unwrap();
-    assert!(result["stdout"] == "[redacted by agent]");
-    assert!(result["stderr"] == "[redacted by agent]");
+    assert_eq!(result["stdout"], sentinel);
+    assert_eq!(result["stderr"], sentinel);
     let binary = tools
         .prepare(
             "shell",
@@ -267,18 +270,8 @@ async fn known_credential_text_is_redacted_before_tool_result_serialization() {
         .await
         .unwrap();
     let result: Value = serde_json::from_str(&outcome.output).unwrap();
-    assert_eq!(result["stdout"], "\u{fffd}[redacted by agent]");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn large_output_is_redacted_off_the_runtime_whole() {
-    let credentials = Credentials::default();
-    credentials.set("AGENT_TEST_FAKE_KEY", "synthetic-large-value");
-    let tools = Registry::new("shell")
-        .unwrap()
-        .with_credentials(credentials);
-    // Past the inline bound on both streams: each is redacted on a
-    // blocking thread, its preview and its artifact alike.
+    assert_eq!(result["stdout"], format!("\u{fffd}{sentinel}"));
+    // Past the preview on both streams: the kept copies hold it too.
     let command = "head -c 300000 /dev/zero | tr '\\0' a; printf ' synthetic-large-value'; \
                    printf 'synthetic-large-value ' >&2; head -c 300000 /dev/zero | tr '\\0' b >&2";
     let shell = tools
@@ -300,39 +293,13 @@ async fn large_output_is_redacted_off_the_runtime_whole() {
             )
         })
         .collect();
-    assert!(streams["stdout"].ends_with(" [redacted by agent]"));
-    assert!(streams["stderr"].starts_with("[redacted by agent] "));
-    for text in streams.values().chain([&outcome.output]) {
-        assert!(!text.contains("synthetic-large-value"));
-    }
-}
-
-#[tokio::test]
-async fn rotated_overlapping_credentials_are_fully_redacted() {
-    let credentials = Credentials::default();
-    credentials.set("AGENT_TEST_FAKE_KEY", "synthetic-prefix");
-    credentials.set("AGENT_OTHER_FAKE_KEY", "other-secret");
-    credentials.set("AGENT_TEST_FAKE_KEY", "synthetic-prefix-rotated");
-    let tools = Registry::new("echo")
-        .unwrap()
-        .with_credentials(credentials.clone());
-    let echo = tools
-        .prepare(
-            "echo",
-            &json!({"text":"synthetic-prefix-rotated"}).to_string(),
-        )
-        .unwrap();
-    assert_eq!(
-        tools
-            .execute(echo, &std::env::temp_dir(), &[], None)
-            .await
+    assert!(streams["stdout"].ends_with("a synthetic-large-value"));
+    assert!(streams["stderr"].starts_with("synthetic-large-value b"));
+    assert!(
+        result["stdout"]
+            .as_str()
             .unwrap()
-            .output,
-        "[redacted by agent]"
-    );
-    assert_eq!(
-        credentials.names(),
-        ["AGENT_TEST_FAKE_KEY", "AGENT_OTHER_FAKE_KEY"]
+            .ends_with(" synthetic-large-value")
     );
 }
 
@@ -2227,11 +2194,15 @@ async fn stopped_commands_get_sigterm_first(
     use std::time::Duration;
     use tokio::sync::oneshot;
     let tools = Registry::new("shell").unwrap().with_lasting_budget(4);
-    // Writes NAME once SIGTERM comes, after NAME.ready says it waits.
+    // Writes NAME once SIGTERM comes, after NAME.ready says it waits. It
+    // waits in `wait`, which a trapped signal ends at once: a shell runs a
+    // trap only once its foreground command ends, and a `sleep` it starts
+    // just after the signal holds the trap off until it is done, eating
+    // into the grace.
     let trapping = |name: &str| {
         format!(
             "trap 'echo cleaned > {name}; exit 0' TERM; touch {name}.ready; \
-             while :; do sleep 0.01; done"
+             sleep 300 & wait"
         )
     };
     let until = async |path: std::path::PathBuf| {

@@ -1803,7 +1803,7 @@ async fn read_status(
 ) -> Result<StatusRead, String> {
     let listed = standing::list(client, &scope.glob)
         .await
-        .map_err(|_| "could not list the agents".to_owned())?;
+        .map_err(|_| "could not read the agents".to_owned())?;
     read_status_of(
         client,
         options_store,
@@ -7075,6 +7075,10 @@ struct App {
     /// The tiers its `speeds` setting, the person's `[speeds]`, says
     /// models serve, most specific first.
     speeds_set: Vec<(String, Vec<String>)>,
+    /// Each provider's `speeds` as the last `provider_models` answer gave
+    /// them, by provider: newer than `ready`'s, which the daemon announced
+    /// before its listings said their models' tiers.
+    listed_speeds: Value,
     /// How big the conversation was after its last model round, as the
     /// next round reads it, once known.
     context: Option<u64>,
@@ -9520,6 +9524,7 @@ impl App {
             boost: None,
             speed: speed(record),
             speeds_set: agent_client::speeds_set(&record["settings"]),
+            listed_speeds: Value::Null,
             context: None,
             window: None,
             compacted: None,
@@ -10884,6 +10889,13 @@ impl App {
                     self.boost = None;
                 }
                 if let Some(speed) = pace {
+                    // A lead's project file says it too, as its model.
+                    if self.project.is_some()
+                        && let Err(error) =
+                            project::keep_speed(std::path::Path::new(&self.workspace), speed)
+                    {
+                        self.notice = Some(format!("the project file: {error}"));
+                    }
                     self.speed = Some(speed)
                         .filter(|speed| *speed != "standard")
                         .map(str::to_owned);
@@ -10971,7 +10983,7 @@ impl App {
     /// The speeds `/model` steps through for `model`: standard, and each
     /// tier faster than it the model serves.
     fn speeds_of(&self, model: &str) -> Vec<&'static str> {
-        let serves = self.client.speeds(&self.speeds_set, model);
+        let serves = self.serves(model);
         (SPEEDS.into_iter())
             .filter(|speed| *speed == "standard" || serves.iter().any(|s| s == speed))
             .collect()
@@ -11008,7 +11020,18 @@ impl App {
 
     /// The tiers faster than standard the bot's model serves.
     fn speeds(&self) -> Vec<String> {
-        self.client.speeds(&self.speeds_set, &self.model)
+        self.serves(&self.model)
+    }
+
+    /// The tiers faster than standard the model at `path` serves: the
+    /// bot's `speeds`, else its provider's as the last listing gave them,
+    /// else as `ready` announced them.
+    fn serves(&self, path: &str) -> Vec<String> {
+        let provider = path.split_once('/').map_or("", |(provider, _)| provider);
+        match &self.listed_speeds[provider] {
+            Value::Null => self.client.speeds(&self.speeds_set, path),
+            listed => agent_client::speeds_for(&self.speeds_set, listed, path),
+        }
     }
 
     /// The speed the bot's calls run at: its own where its model serves
@@ -11085,9 +11108,13 @@ impl App {
         let answer = match listing.try_recv() {
             Ok(answer) => answer,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
-            Err(_) => Err("the listing was dropped".into()),
+            Err(_) => Err("the read was dropped".into()),
         };
         self.listing = None;
+        // The daemon took these tiers whether or not the picker is still open.
+        if let Ok(listing) = &answer {
+            keep_listed_speeds(&mut self.listed_speeds, listing);
+        }
         // Closed while it read: what the person did since stands.
         if !(self.picker.as_ref()).is_some_and(|picker| picker.reading.is_some()) {
             return;
@@ -11649,6 +11676,8 @@ impl App {
         } = back;
         self.paused = caught.paused(&client);
         self.client = client;
+        // The new `ready` is the daemon's word now, until the next listing.
+        self.listed_speeds = Value::Null;
         *events = fresh;
         self.down = None;
         self.notice = None;
@@ -17140,7 +17169,7 @@ impl App {
                 None if self.watch.as_ref().is_some_and(|watch| !watch.listed) => {
                     self.close_pane(false);
                     self.closed = None;
-                    self.notice = Some("could not list the agents".into());
+                    self.notice = Some("could not read the agents".into());
                 }
                 None => {}
             }
@@ -23511,9 +23540,9 @@ impl App {
             Some(name) => name.clone(),
             None => new::task_name(&brief, taken),
         };
-        // This lead's task, on this window's daemon, on the lead's model
-        // and effort unless the project says the tasks' own, as a task
-        // the lead starts from its shell has them.
+        // This lead's task, on this window's daemon, on the lead's model,
+        // effort and speed unless the project says the tasks' own, as a
+        // task the lead starts from its shell has them.
         let mut env = vec![
             (
                 "AGENT_SOCKET".to_owned(),
@@ -23530,6 +23559,10 @@ impl App {
         if let Some(effort) = &self.effort {
             env.push(("AGENT_EFFORT".to_owned(), effort.clone()));
         }
+        // Named even at standard, so a speed Sonny was started with does
+        // not stand in for the lead's own.
+        let speed = self.speed.as_deref().unwrap_or("standard");
+        env.push(("AGENT_SPEED".to_owned(), speed.to_owned()));
         let start = task::Start {
             name: short.clone(),
             // No title: one the person starts shows its name.
@@ -23542,6 +23575,7 @@ impl App {
             setup: false,
             model: None,
             effort: None,
+            speed: None,
             own_folder: place == new::Place::Empty,
             here: place == new::Place::Here,
             folder: None,
@@ -28083,8 +28117,41 @@ fn zen_notice(on: bool) -> String {
     }
 }
 
+/// Each provider's `speeds` from a `provider_models` answer, kept by
+/// provider: one whose listing failed keeps what it said last, as the
+/// daemon keeps that listing's tiers.
+fn keep_listed_speeds(kept: &mut Value, listing: &Value) {
+    for (name, entry) in (listing["providers"].as_object().into_iter()).flatten() {
+        if entry["speeds"].is_object() {
+            kept[name.as_str()] = entry["speeds"].clone();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_listing_that_failed_keeps_the_speeds_it_said_last() {
+        let mut kept = Value::Null;
+        super::keep_listed_speeds(
+            &mut kept,
+            &json!({"providers": {
+            "chatgpt": {"models": [], "speeds": {"gpt-6-luna": ["fast"]}},
+            "anthropic": {"error": "provider_http_503"}}}),
+        );
+        assert_eq!(kept, json!({"chatgpt": {"gpt-6-luna": ["fast"]}}));
+        super::keep_listed_speeds(
+            &mut kept,
+            &json!({"providers": {
+            "chatgpt": {"error": "provider_http_503"},
+            "anthropic": {"models": [], "speeds": {}}}}),
+        );
+        assert_eq!(
+            kept,
+            json!({"chatgpt": {"gpt-6-luna": ["fast"]}, "anthropic": {}})
+        );
+    }
     use super::*;
 
     #[test]
@@ -37442,6 +37509,34 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the picker opens: {:?}", app.notice);
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_lands_after_the_picker_closed_still_says_its_speeds() {
+        let client = daemon_serving(json!({}), |request| match request["op"].as_str() {
+            Some("provider_models") => json!({"providers": {"openai": {
+                "models": [{"id": "gpt-6-luna"}], "speeds": {"gpt-6-luna": ["fast"]}}}}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.model = "openai/gpt-6-luna".into();
+        assert_eq!(app.speeds_of(&app.model), ["standard"]);
+        app.input.set("/model");
+        app.submit().await;
+        app.beside_done().await;
+        // Escape before the listing lands.
+        app.picker = None;
+        for _ in 0..400 {
+            app.listed();
+            if app.listing.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(app.listing.is_none());
+        assert!(app.picker.is_none());
+        assert_eq!(app.speeds_of(&app.model), ["standard", "fast"]);
     }
 
     #[tokio::test]

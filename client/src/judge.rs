@@ -235,8 +235,7 @@ fn rest(wanted: &[i64], page: &[Value]) -> Option<Vec<i64>> {
 pub struct Failed {
     pub why: String,
     /// The judge's reply, when there was one it could not be read as
-    /// answers: whole, so whoever logs it redacts it before [`excerpt`]
-    /// cuts it, and no secret is cut where redaction would miss it.
+    /// answers: whole, for whoever logs it to cut with [`excerpt`].
     pub reply: Option<String>,
     /// Where the reviewer's turn spent its time, when it ended: none for one
     /// that never started or was still running when the check gave up.
@@ -260,7 +259,7 @@ fn failed(why: impl Into<String>) -> Failed {
 const KEPT_REPLY: usize = 2048;
 
 /// The start of `text` a log keeps of a reply that could not be read, cut
-/// at a character. Redact `text` first.
+/// at a character.
 pub fn excerpt(text: &str) -> &str {
     let mut cut = text.len().min(KEPT_REPLY);
     while !text.is_char_boundary(cut) {
@@ -292,18 +291,22 @@ pub struct Base {
 pub const FORK_SUFFIX: usize = ".9223372036854775807.4294967295.18446744073709551615".len();
 
 impl Base {
-    /// The base `name` running `model` at `effort` with `instructions`
+    /// The base `name` running `model` at `effort` and `speed` (none is
+    /// standard) with `instructions`
     /// and `tools`, `LOOKING` ones run in a read-only sandbox: kept when it
     /// already is that judge, made anew when it is another or an older
     /// version of it, so a changed judge takes effect. A bot of that name
     /// that is not a judge at all is refused, never deleted. `windows` is
     /// its `context_windows` setting, the person's `[context_windows]` or
-    /// null, so its window is the one the person says its model has.
+    /// null, so its window is the one the person says its model has. Its
+    /// speed, as its windows, is set on the judge kept.
+    #[allow(clippy::too_many_arguments)]
     pub async fn make(
         client: &Client,
         name: &str,
         model: &str,
         effort: Option<&str>,
+        speed: Option<&str>,
         instructions: &str,
         tools: &[&str],
         windows: &Value,
@@ -326,6 +329,10 @@ impl Base {
         }
         if !windows.is_null() {
             made["settings"]["context_windows"] = windows.clone();
+        }
+        let speed = speed.unwrap_or("standard");
+        if speed != "standard" {
+            made["settings"]["speed"] = json!(speed);
         }
         let base = |bot: &Value| {
             Ok(Self {
@@ -358,6 +365,9 @@ impl Base {
                 };
                 if had != windows {
                     settings.insert("context_windows".into(), windows.clone());
+                }
+                if bot["settings"]["speed"].as_str().unwrap_or("standard") != speed {
+                    settings.insert("speed".into(), json!(speed));
                 }
                 if !settings.is_empty() {
                     client

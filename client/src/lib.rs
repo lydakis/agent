@@ -74,6 +74,27 @@ impl From<serde_json::Error> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Whether `text` is blank as a text block a request sends: only what
+/// JavaScript's `String.prototype.trim` takes, the test Pi leaves blank
+/// text out by. Anthropic and Bedrock refuse such a block ("text content
+/// blocks must contain non-whitespace text"). A zero-width space (U+200B)
+/// is text.
+pub fn blank_text(text: &str) -> bool {
+    text.chars().all(|c| {
+        matches!(
+            c,
+            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200a}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202f}'
+                    | '\u{205f}'
+                    | '\u{3000}'
+                    | '\u{feff}'
+        )
+    })
+}
+
 /// A new bot's tools when its client names none: the daemon's own, with
 /// the file editor its model family is trained on, Codex's `apply_patch`
 /// for a Responses model and Claude Code's `edit` for an Anthropic one.
@@ -123,7 +144,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 106;
+pub const PROTOCOL: u64 = 107;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -465,6 +486,19 @@ pub struct Client {
     in_flight: std::sync::OnceLock<Semaphore>,
 }
 
+/// The tiers faster than standard the model at `path`, `PROVIDER/MODEL`,
+/// serves for a bot whose `speeds` setting is `set`, as the daemon decides
+/// it: the most specific pattern there that matches, else `announced`, the
+/// provider's `speeds` as `ready` or a `provider_models` answer last gave
+/// them.
+pub fn speeds_for(set: &[(String, Vec<String>)], announced: &Value, path: &str) -> Vec<String> {
+    if let Some((_, tiers)) = (set.iter()).find(|(pattern, _)| config::matches(pattern, path)) {
+        return tiers.clone();
+    }
+    let model = path.split_once('/').map_or(path, |(_, model)| model);
+    names(&announced[model])
+}
+
 /// A bot's `speeds` setting, as `inspect` gives it, by pattern, most
 /// specific first, for [`Client::speeds`].
 pub fn speeds_set(settings: &Value) -> Vec<(String, Vec<String>)> {
@@ -714,11 +748,8 @@ impl Client {
     /// A bot's speed reaches only these; on any other model its calls run
     /// at standard.
     pub fn speeds(&self, set: &[(String, Vec<String>)], path: &str) -> Vec<String> {
-        if let Some((_, tiers)) = (set.iter()).find(|(pattern, _)| config::matches(pattern, path)) {
-            return tiers.clone();
-        }
-        let (provider, model) = path.split_once('/').unwrap_or(("", path));
-        names(&self.providers[provider]["speeds"][model])
+        let provider = path.split_once('/').map_or("", |(provider, _)| provider);
+        speeds_for(set, &self.providers[provider]["speeds"], path)
     }
 
     /// The most generations below the bot that starts its line the daemon
@@ -1022,6 +1053,11 @@ mod tests {
                 .speeds(&none, "home/us.openai.gpt-6.1-sol")
                 .is_empty()
         );
+        // A newer `provider_models` answer's speeds read the same way.
+        let listed = json!({"us.xai.grok-4.7": ["fast"]});
+        assert_eq!(speeds_for(&none, &listed, "work/us.xai.grok-4.7"), ["fast"]);
+        assert!(speeds_for(&none, &listed, "work/us.openai.gpt-6.1-sol").is_empty());
+        assert_eq!(speeds_for(&set, &listed, "work/other"), ["fast"]);
     }
 
     #[tokio::test]
