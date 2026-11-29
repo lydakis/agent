@@ -11,6 +11,7 @@
 //! This file holds the page: what it lists, in what order, how its keys
 //! move the pick and how it is drawn. What each project's agents are doing
 //! is read as `/status` reads it, by the window ([`crate::status`]).
+use crate::reading::{self, Before};
 use crate::status::{self, Counts, Group};
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -154,6 +155,8 @@ pub struct View {
     pub finding: Option<crate::find::Find<Option<Pick>>>,
     /// Whether a read landed: until then the page says `reading…`.
     pub read: bool,
+    /// When the page opened, which its sign counts from.
+    opened: Option<std::time::Instant>,
     /// Whether a read listed the project the window is in. Until one does
     /// (what was kept from an earlier read can leave it out), the pick
     /// waits on it, and the first that does opens the fold it is in.
@@ -200,6 +203,7 @@ impl View {
             here: here.to_owned(),
             window: here.to_owned(),
             pick: Some(Pick::Project(here.to_owned())),
+            opened: Some(std::time::Instant::now()),
             ..Default::default()
         }
     }
@@ -756,17 +760,22 @@ impl View {
         let first = pins.len();
         let projects_at = body.len();
         if !self.read {
-            body.push(Body::Line(Line::from(" reading…").dim(), None, None));
+            let since = self.opened.unwrap_or_else(std::time::Instant::now);
+            for line in indented(reading::lines(Before::Reading(since))) {
+                body.push(Body::Line(line, None, None));
+            }
         } else if shown.is_empty() {
-            let said = match &self.finding {
+            match &self.finding {
                 Some(find) if find.typed() && pins.is_empty() => {
-                    Some(format!(" nothing here matches {}", find.query))
+                    let said = format!(" nothing here matches {}", find.query);
+                    body.push(Body::Line(Line::from(said).dim(), None, None));
                 }
-                Some(find) if find.typed() => None,
-                _ => Some(" no project yet".to_owned()),
-            };
-            if let Some(said) = said {
-                body.push(Body::Line(Line::from(said).dim(), None, None));
+                Some(find) if find.typed() => {}
+                _ => {
+                    for line in indented(reading::empty("no project yet", &[])) {
+                        body.push(Body::Line(line, None, None));
+                    }
+                }
             }
         } else {
             body.extend((0..shown.len()).map(Body::Shown));
@@ -1037,6 +1046,16 @@ fn head(projects: &[Project], width: usize) -> Line<'static> {
         spans.push(Span::raw(said).dim());
     }
     Line::from(spans)
+}
+
+/// `lines` one column in, as the page's rows are.
+fn indented(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    (lines.into_iter())
+        .map(|mut line| {
+            line.spans.insert(0, Span::raw(" "));
+            line
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1420,6 +1439,8 @@ mod tests {
     fn a_number_opens_its_agent_at_once_before_any_read() {
         let mut view = View::new("tally.lead");
         view.set_pins(vec!["shop.fix".into(), "tally.halves".into()], NOW);
+        // Opened half a second ago: the sign shows.
+        view.opened = Some(std::time::Instant::now() - crate::reading::SHOW_AFTER);
         let drawn = text(&mut view, 60);
         assert_eq!(
             &drawn[4..],
