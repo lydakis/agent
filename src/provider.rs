@@ -266,8 +266,12 @@ impl Tiers {
 
 /// The models each kind of endpoint serves faster than standard, by exact
 /// model id: never read from a model's name, so a model not here serves
-/// standard only until a bot's `speeds` names it. Each list claims
-/// only what its endpoint and sign-in are documented to serve.
+/// standard only until a bot's `speeds` or the provider's listing names it.
+/// A listing entry that names `service_tiers` goes over these lists, as
+/// Codex reads its catalog's (`Provider::tiers`); they hold until a
+/// listing answers, and where none names tiers: Claude's and Bedrock's
+/// listings never do, nor OpenAI's on a key. Each list claims only what its
+/// endpoint and sign-in are documented to serve.
 /// - The Claude API's fast mode: Fable 5.2, Mythos 5.2 and Opus 5.5, and
 ///   Opus 5 in research preview, under the beta every Claude API request
 ///   names (platform.claude.com fast-mode guide, read 2026-11-10). Opus
@@ -281,7 +285,7 @@ impl Tiers {
 ///   `priority` still asks for fast, which OpenAI renamed `fast`.
 /// - The ChatGPT sign-in: what Codex's bundled catalog lists for it,
 ///   priority on those models and no ultrafast (openai/codex 5228d94,
-///   models.json); Codex learns any more from the plan's own model listing.
+///   models.json), until the plan's own listing says its models' tiers.
 /// - Bedrock: ultrafast on GPT-6.1 Sol and GPT-6 Astra alone, never
 ///   priority, through their `us.` and `global.` profiles, which Codex's
 ///   Bedrock runtime catalog lists (model-provider/src/amazon_bedrock/
@@ -1088,11 +1092,15 @@ impl Provider {
     }
 
     /// The tiers `model` serves here: the bot's `speeds` for its path when
-    /// one matches, else the catalog's, else none.
+    /// one matches, else what the provider's listing says of it, else the
+    /// catalog's, else none.
     pub fn tiers(&self, model: &str) -> Tiers {
         if let (Some(name), Some(speeds)) = (&self.name, &self.speeds)
             && let Some(tiers) = speeds.get(&format!("{name}/{model}"))
         {
+            return tiers;
+        }
+        if let Some(tiers) = self.listed_tiers(model) {
             return tiers;
         }
         (self.catalog.iter())
@@ -1100,14 +1108,22 @@ impl Provider {
             .map_or(Tiers::NONE, |(_, tiers)| *tiers)
     }
 
-    /// The catalog's models with their faster tiers, as the daemon
-    /// announces them; a bot's `speeds` go over them.
+    /// The models with their faster tiers, as the daemon announces them:
+    /// the catalog's, with what the provider's listing says over them; a
+    /// bot's `speeds` go over both.
     pub fn speeds(&self) -> Value {
-        Value::Object(
-            (self.catalog.iter())
-                .map(|(model, tiers)| ((*model).to_owned(), json!(tiers.names())))
-                .collect(),
-        )
+        self.speeds_over(self.listed_speeds())
+    }
+
+    /// The catalog's models with `listed` tiers over them.
+    fn speeds_over(&self, listed: impl IntoIterator<Item = (String, Tiers)>) -> Value {
+        let mut speeds: serde_json::Map<String, Value> = (self.catalog.iter())
+            .map(|(model, tiers)| ((*model).to_owned(), json!(tiers.names())))
+            .collect();
+        for (model, tiers) in listed {
+            speeds.insert(model, json!(tiers.names()));
+        }
+        Value::Object(speeds)
     }
 
     /// The tier a call to `model` is sent at: the bot's speed where the

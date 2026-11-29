@@ -2,8 +2,9 @@
 //! only when a client wants them, never on the turn path, and kept for five
 //! minutes, as Codex and OpenCode keep their catalogs. The daemon consults
 //! the list only for a model's context window: a turn runs whatever model
-//! it names.
-use super::{Provider, aws, connection_error, error_body, sanitize_error};
+//! it names, and for the tiers a model serves faster than standard where the
+//! listing says them, as Codex reads `service_tiers` from its catalog.
+use super::{Provider, Speed, Tiers, aws, connection_error, error_body, sanitize_error};
 use crate::{Error, Result, codec::Family, fail};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -30,10 +31,21 @@ const KEPT: usize = 2 * crate::output::MAX_EVENT;
 #[derive(Default)]
 pub struct Listing(
     tokio::sync::Mutex<Option<(Instant, Listed, Held)>>,
-    /// Each listed model's context window, from the last listing that
-    /// answered: read per turn, so it is parsed once, as it arrives.
-    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// What the last listing that answered says of each model: read per
+    /// turn, so it is parsed once, as it arrives.
+    std::sync::RwLock<Said>,
+    /// Whether that listing named any model's tiers, so a call asks for
+    /// none it did not, as on a provider whose listing never does.
+    std::sync::atomic::AtomicBool,
 );
+
+/// Each listed model's context window, and its faster tiers where its entry
+/// names `service_tiers` (an empty list says standard only).
+#[derive(Default)]
+struct Said {
+    windows: std::collections::HashMap<String, u64>,
+    tiers: std::collections::BTreeMap<String, Tiers>,
+}
 
 /// The bytes a kept answer holds of its transport's `KEPT`, given back
 /// when it is replaced or the last provider sharing it is dropped, as a
@@ -48,6 +60,9 @@ impl Drop for Held {
 
 /// A JSON array of `{id, name?, context_tokens?, output_tokens?}`.
 pub type Listed = Result<Arc<str>>;
+
+/// The faster tiers a listing names, by model id.
+type Tiered = std::collections::BTreeMap<String, Tiers>;
 
 impl Provider {
     /// `{id, name?, context_tokens?, output_tokens?}` per model, ids without
@@ -68,7 +83,7 @@ impl Provider {
         let listed: Listed = tokio::time::timeout(DEADLINE, self.list_models())
             .await
             .unwrap_or_else(|_| fail("provider_connection_timeout"))
-            .and_then(|models| {
+            .and_then(|(models, tiers)| {
                 let windows = models
                     .iter()
                     .filter_map(|entry| {
@@ -78,10 +93,24 @@ impl Provider {
                         ))
                     })
                     .collect();
-                *self.listing.1.lock().unwrap_or_else(|e| e.into_inner()) = windows;
-                // Answered only if one reply could carry it.
+                // Answered only if one reply could carry it. Its tiers are
+                // told beside it, as `speeds`, so they are taken only if one
+                // reply carries both; else the last that did stand.
                 let text = serde_json::to_string(&models)?;
-                match text.len() <= crate::output::MAX_EVENT {
+                let fits = text.len() <= crate::output::MAX_EVENT;
+                let told = self.speeds_over(tiers.iter().map(|(id, t)| (id.clone(), *t)));
+                let told = fits
+                    && text.len() + crate::output::encoded_len(&told)? + 32
+                        <= crate::output::MAX_EVENT;
+                let mut said = self.listing.1.write().unwrap_or_else(|e| e.into_inner());
+                said.windows = windows;
+                if told {
+                    let tiered = !tiers.is_empty();
+                    said.tiers = tiers;
+                    self.listing.2.store(tiered, Ordering::Relaxed);
+                }
+                drop(said);
+                match fits {
                     true => Ok(text.into()),
                     false => Err(Error::with(
                         "provider_models_limit",
@@ -122,13 +151,33 @@ impl Provider {
     /// listing a client asked for and the provider kept, however old: a
     /// turn sends the provider nothing it did not ask for.
     pub fn listed_window(&self, model: &str) -> Option<u64> {
-        let windows = self.listing.1.lock().unwrap_or_else(|e| e.into_inner());
-        windows.get(model).copied()
+        let said = self.listing.1.read().unwrap_or_else(|e| e.into_inner());
+        said.windows.get(model).copied()
+    }
+
+    /// The faster tiers the provider's listing says `model` serves, from a
+    /// listing a client asked for, however old; `None` where no listing
+    /// that answered said them.
+    pub(super) fn listed_tiers(&self, model: &str) -> Option<Tiers> {
+        if !self.listing.2.load(Ordering::Relaxed) {
+            return None;
+        }
+        let said = self.listing.1.read().unwrap_or_else(|e| e.into_inner());
+        said.tiers.get(model).copied()
+    }
+
+    /// Every model the last listing gave tiers for, as `speeds` announces.
+    pub(super) fn listed_speeds(&self) -> Vec<(String, Tiers)> {
+        let said = self.listing.1.read().unwrap_or_else(|e| e.into_inner());
+        said.tiers
+            .iter()
+            .map(|(model, tiers)| (model.clone(), *tiers))
+            .collect()
     }
 
     /// A ChatGPT login refused with 401 is refreshed and tried once more,
     /// as a completion is.
-    async fn list_models(&self) -> Result<Vec<Value>> {
+    async fn list_models(&self) -> Result<(Vec<Value>, Tiered)> {
         self.keyed()?;
         let Some(login) = &self.login else {
             return self
@@ -181,7 +230,10 @@ impl Provider {
 
     /// Every page: Anthropic's listing pages with `has_more` and `last_id`,
     /// followed until done under the one deadline and body limit.
-    async fn fetch_models(&self, session: Option<&super::login::Session>) -> Result<Vec<Value>> {
+    async fn fetch_models(
+        &self,
+        session: Option<&super::login::Session>,
+    ) -> Result<(Vec<Value>, Tiered)> {
         let mut room = LIMIT;
         let mut entries = Vec::new();
         let mut after: Option<String> = None;
@@ -211,7 +263,9 @@ impl Provider {
                 false => page["nextToken"].as_str().map(Some),
             };
             if next.is_none() {
-                let mut models = parse(&json!({"data": entries}))?;
+                let listed = json!({"data": entries});
+                let mut tiers = tiers(&listed);
+                let mut models = parse(&listed)?;
                 if self.url.host_str() == Some("api.openai.com") {
                     models.retain(|model| model["id"].as_str().is_some_and(openai_text));
                 }
@@ -224,7 +278,14 @@ impl Provider {
                             .is_some_and(|id| bedrock_runs(self.family, id))
                     });
                 }
-                return Ok(models);
+                // Only the models it offers: what it hides or leaves out
+                // keeps the catalog's, and the tiers stay within a listing.
+                let offered: std::collections::HashSet<&str> = models
+                    .iter()
+                    .filter_map(|model| model["id"].as_str())
+                    .collect();
+                tiers.retain(|id, _| offered.contains(id.as_str()));
+                return Ok((models, tiers));
             }
             match next.flatten() {
                 Some(last) if after.as_deref() != Some(last) => after = Some(last.to_owned()),
@@ -429,6 +490,33 @@ fn parse(listed: &Value) -> Result<Vec<Value>> {
         .collect())
 }
 
+/// The faster tiers an entry's `service_tiers` names, as Codex's catalog
+/// gives them (`{id, name, description}` each, `id` the value a request
+/// sends as `service_tier`): `priority`, which Codex also takes as `fast`,
+/// and `ultrafast`. Others (`flex`) are slower or not ours and are left out.
+/// `None` where the entry names no `service_tiers`: it says nothing.
+fn entry_tiers(entry: &Value) -> Option<Tiers> {
+    let named = entry["service_tiers"].as_array()?;
+    Some(Tiers::of(named.iter().filter_map(
+        |tier| match tier["id"].as_str()? {
+            "priority" | "fast" => Some(Speed::Fast),
+            "ultrafast" => Some(Speed::Ultrafast),
+            _ => None,
+        },
+    )))
+}
+
+/// The tiers of every entry that names them.
+fn tiers(listed: &Value) -> Tiered {
+    let entries = listed["data"].as_array().or(listed["models"].as_array());
+    (entries.into_iter().flatten())
+        .filter_map(|entry| {
+            let id = entry["id"].as_str().or(entry["slug"].as_str())?;
+            Some((id.to_owned(), entry_tiers(entry)?))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse;
@@ -485,6 +573,112 @@ mod tests {
         assert_eq!(refused.code, "provider_aws_credentials_expired");
         assert!(provider.listing.0.lock().await.is_none());
         assert_eq!(transport.listed.load(Ordering::Relaxed), 0);
+    }
+
+    /// A listing that names a model's `service_tiers` is what the model
+    /// serves, over the hand-written catalog, for the models it offers; a
+    /// bot's `speeds` still go over it; a failed listing keeps the last
+    /// answer; a model the listing says nothing of keeps the catalog's.
+    #[tokio::test]
+    async fn a_listing_that_names_service_tiers_says_what_its_models_serve() {
+        use crate::provider::{Speed, Speeds, Tiers};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let body = Arc::new(Mutex::new(Some(
+            json!({"models": [
+                // A tier the catalog never gave it.
+                {"slug": "gpt-6-luna", "visibility": "list",
+                 "service_tiers": [{"id": "priority"}, {"id": "ultrafast"}]},
+                // Standard only, though the catalog says fast.
+                {"slug": "gpt-6-sol", "visibility": "list", "service_tiers": []},
+                // `fast` is Codex's other name for priority; flex is not ours.
+                {"slug": "gpt-6-astra", "visibility": "list",
+                 "service_tiers": [{"id": "fast"}, {"id": "flex"}]},
+                // Hidden from the picker: it says nothing.
+                {"slug": "gpt-6.1-sol", "visibility": "hide", "service_tiers": []},
+                // Says nothing of tiers.
+                {"slug": "gpt-5.5", "visibility": "list"}
+            ]})
+            .to_string(),
+        )));
+        let serving = body.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                let reply = match serving.lock().unwrap().clone() {
+                    Some(body) => format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                    None => "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
+                };
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let transport = Transport::new(64, 1).unwrap();
+        let provider = Provider::new(transport, Family::Responses, &url, Some("k".into()))
+            .unwrap()
+            .with_name("openai");
+        // Before any listing, the catalog's.
+        assert_eq!(provider.tiers("gpt-6-sol"), Tiers::of([Speed::Fast]));
+        assert_eq!(provider.tiers("gpt-6-luna"), Tiers::of([Speed::Fast]));
+        let listed = provider.models().await.unwrap();
+        let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(
+            listed,
+            json!([
+                {"id": "gpt-6-luna"},
+                {"id": "gpt-6-sol"},
+                {"id": "gpt-6-astra"},
+                {"id": "gpt-5.5"}
+            ])
+        );
+        let both = Tiers::of([Speed::Fast, Speed::Ultrafast]);
+        assert_eq!(provider.tiers("gpt-6-luna"), both);
+        assert_eq!(provider.tiers("gpt-6-sol"), Tiers::NONE);
+        assert_eq!(provider.tiers("gpt-6-astra"), Tiers::of([Speed::Fast]));
+        assert_eq!(provider.tiers("gpt-6.1-sol"), both);
+        assert_eq!(provider.tiers("gpt-5.5"), Tiers::of([Speed::Fast]));
+        assert_eq!(
+            provider.speeds()["gpt-6-luna"],
+            json!(["fast", "ultrafast"])
+        );
+        assert_eq!(provider.speeds()["gpt-6-sol"], json!([]));
+        assert_eq!(provider.speeds()["gpt-5.5"], json!(["fast"]));
+        let ultra = provider.clone().with_speed(Some(Speed::Ultrafast));
+        assert_eq!(ultra.speed_for("gpt-6-luna"), Some(Speed::Ultrafast));
+        let fast = provider.clone().with_speed(Some(Speed::Fast));
+        assert_eq!(fast.speed_for("gpt-6-sol"), None);
+        // A bot's speeds beat the listing.
+        let speeds: Speeds = serde_json::from_value(json!({"openai/gpt-6-sol": ["fast"]})).unwrap();
+        let set = provider
+            .shaped(None, false, false, Some(Speed::Fast), &speeds)
+            .unwrap()
+            .into_owned();
+        assert_eq!(set.speed_for("gpt-6-sol"), Some(Speed::Fast));
+        // A listing that fails, once the kept one expires, keeps what the
+        // last one said.
+        *body.lock().unwrap() = None;
+        provider.listing.0.lock().await.take();
+        assert_eq!(
+            provider.models().await.unwrap_err().code,
+            "provider_http_503"
+        );
+        assert_eq!(provider.tiers("gpt-6-luna"), both);
+        // A listing one reply carries, but not beside its tiers as
+        // `speeds`, is answered, and the tiers told last stand.
+        let id = |n: usize| format!("synthetic-model-with-a-long-name-{n:06}");
+        let entries: Vec<_> = (0..15_000)
+            .map(|n| json!({"slug": id(n), "visibility": "list", "service_tiers": [{"id": "priority"}]}))
+            .collect();
+        *body.lock().unwrap() = Some(json!({"models": entries}).to_string());
+        provider.listing.0.lock().await.take();
+        let listed = provider.models().await.unwrap();
+        assert!(listed.len() <= crate::output::MAX_EVENT);
+        assert_eq!(provider.tiers(&id(0)), Tiers::NONE);
+        assert_eq!(provider.tiers("gpt-6-luna"), both);
     }
 
     #[tokio::test]

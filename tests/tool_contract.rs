@@ -2194,11 +2194,15 @@ async fn stopped_commands_get_sigterm_first(
     use std::time::Duration;
     use tokio::sync::oneshot;
     let tools = Registry::new("shell").unwrap().with_lasting_budget(4);
-    // Writes NAME once SIGTERM comes, after NAME.ready says it waits.
+    // Writes NAME once SIGTERM comes, after NAME.ready says it waits. It
+    // waits in `wait`, which a trapped signal ends at once: a shell runs a
+    // trap only once its foreground command ends, and a `sleep` it starts
+    // just after the signal holds the trap off until it is done, eating
+    // into the grace.
     let trapping = |name: &str| {
         format!(
             "trap 'echo cleaned > {name}; exit 0' TERM; touch {name}.ready; \
-             while :; do sleep 0.01; done"
+             sleep 300 & wait"
         )
     };
     let until = async |path: std::path::PathBuf| {
