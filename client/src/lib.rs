@@ -486,6 +486,19 @@ pub struct Client {
     in_flight: std::sync::OnceLock<Semaphore>,
 }
 
+/// The tiers faster than standard the model at `path`, `PROVIDER/MODEL`,
+/// serves for a bot whose `speeds` setting is `set`, as the daemon decides
+/// it: the most specific pattern there that matches, else `announced`, the
+/// provider's `speeds` as `ready` or a `provider_models` answer last gave
+/// them.
+pub fn speeds_for(set: &[(String, Vec<String>)], announced: &Value, path: &str) -> Vec<String> {
+    if let Some((_, tiers)) = (set.iter()).find(|(pattern, _)| config::matches(pattern, path)) {
+        return tiers.clone();
+    }
+    let model = path.split_once('/').map_or(path, |(_, model)| model);
+    names(&announced[model])
+}
+
 /// A bot's `speeds` setting, as `inspect` gives it, by pattern, most
 /// specific first, for [`Client::speeds`].
 pub fn speeds_set(settings: &Value) -> Vec<(String, Vec<String>)> {
@@ -735,11 +748,8 @@ impl Client {
     /// A bot's speed reaches only these; on any other model its calls run
     /// at standard.
     pub fn speeds(&self, set: &[(String, Vec<String>)], path: &str) -> Vec<String> {
-        if let Some((_, tiers)) = (set.iter()).find(|(pattern, _)| config::matches(pattern, path)) {
-            return tiers.clone();
-        }
-        let (provider, model) = path.split_once('/').unwrap_or(("", path));
-        names(&self.providers[provider]["speeds"][model])
+        let provider = path.split_once('/').map_or("", |(provider, _)| provider);
+        speeds_for(set, &self.providers[provider]["speeds"], path)
     }
 
     /// The most generations below the bot that starts its line the daemon
@@ -1043,6 +1053,11 @@ mod tests {
                 .speeds(&none, "home/us.openai.gpt-6.1-sol")
                 .is_empty()
         );
+        // A newer `provider_models` answer's speeds read the same way.
+        let listed = json!({"us.xai.grok-4.7": ["fast"]});
+        assert_eq!(speeds_for(&none, &listed, "work/us.xai.grok-4.7"), ["fast"]);
+        assert!(speeds_for(&none, &listed, "work/us.openai.gpt-6.1-sol").is_empty());
+        assert_eq!(speeds_for(&set, &listed, "work/other"), ["fast"]);
     }
 
     #[tokio::test]
