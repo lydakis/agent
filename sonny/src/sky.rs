@@ -1,7 +1,8 @@
-//! `/sky`: every agent the daemon keeps, as a sky of stars, lit up live as
-//! they talk. Leads sit on the inner ring and the agents each one made fan
-//! out behind it, so a project reads as one arm of the sky; the person is
-//! the middle. A message travels as a spark along its curve (the person's
+//! `/sky`: every open agent the daemon keeps, as a sky of stars, lit up
+//! live as they talk; a done one leaves, its star setting as it goes.
+//! Leads sit on the inner ring and the agents each one made fan out
+//! behind it, so a project reads as one arm of the sky; the person is the
+//! middle. A message travels as a spark along its curve (the person's
 //! from the middle, another agent's across, a lookout's or automation's in
 //! from the rim), a commons post ripples out, a tool call twinkles, and
 //! whoever is lit fades like a firefly. It is a calm window, kept open to
@@ -59,6 +60,11 @@ const LIVE: &[&str] = &[
 ];
 /// How long a spark takes to cross.
 const FLIGHT: Duration = Duration::from_millis(1100);
+/// How long a done agent's star takes to set: it dims through the
+/// weights and sinks toward the rim, then is gone.
+const SET: Duration = Duration::from_secs(1);
+/// How far it sinks, in braille dots.
+const SINK: f32 = 5.0;
 /// More leaves than this under one agent spread into a cloud.
 const CROWD: usize = 12;
 /// The most sparks drawn at once.
@@ -536,6 +542,9 @@ struct Agent {
     gone: bool,
     /// Closed, as the daemon lists it: done once no turn of its runs.
     closed: bool,
+    /// When it became done while the sky was open: its star sets for
+    /// [`SET`], then it is gone from the sky.
+    setting: Option<Instant>,
     // Laid out: where it is drawn now, gliding from where it was to where
     // the layout puts it.
     at: (f32, f32),
@@ -573,8 +582,29 @@ impl Agent {
         }
     }
 
+    /// Done: closed, and no turn of its runs.
+    fn done(&self) -> bool {
+        crate::resolved::done(self.closed, self.running.is_some())
+    }
+
+    /// Whether it is in the sky: not gone, and not done unless its star
+    /// is still setting.
+    fn in_sky(&self) -> bool {
+        !self.gone && (!self.done() || self.setting.is_some())
+    }
+
+    /// Whether it has a star the sky ranks, names and picks: in the sky
+    /// and not setting.
+    fn open(&self) -> bool {
+        !self.gone && !self.done()
+    }
+
+    /// Where it is, in the state table's words. A done agent has none:
+    /// done wins over failed.
     fn state(&self) -> Option<State> {
-        if self.waits.waits(&self.name) {
+        if self.done() {
+            None
+        } else if self.waits.waits(&self.name) {
             Some(State::NeedsYou)
         } else if self.running.is_some() {
             Some(State::Working)
@@ -1501,6 +1531,7 @@ impl View {
         self.sweep();
         self.sweep_cord(now);
         self.land(now);
+        self.settle(now);
         self.reign(now);
     }
 
@@ -1957,15 +1988,21 @@ impl View {
                 .cloned()
                 .collect();
             replay.at = at;
+            let from = replay.from;
             let prior: Vec<Value> = replay.prior.told.values().cloned().collect();
             self.forget();
             self.ticker.clear();
             self.recent.clear();
             self.calls.clear();
             for bot in &cast {
-                // All idle: what they did then plays from the tape.
+                // All idle: what they did then plays from the tape. Done
+                // then only if closed before the tape starts, as no turn
+                // has started since: one closed on the tape is in the sky
+                // until its close plays.
                 if let Some(at) = self.seat(bot) {
-                    self.agents[at].running = None;
+                    let agent = &mut self.agents[at];
+                    agent.running = None;
+                    agent.closed = bot["closed_ms"].as_i64().is_some_and(|ms| ms < from);
                 }
             }
             // Who had talked before, as live reads past turns: the whole
@@ -1978,6 +2015,12 @@ impl View {
             replay.at = at;
         }
         self.played_to(now);
+        // A step or a jump sets no star: who closed on the way is gone.
+        for agent in &mut self.agents {
+            if agent.setting.take().is_some() {
+                self.laid = false;
+            }
+        }
     }
 
     /// Let removed agents go for good, and whatever pointed at them.
@@ -2123,6 +2166,7 @@ impl View {
                 self.agents.len() - 1
             }
         };
+        let was = self.agents[at].in_sky();
         let agent = &mut self.agents[at];
         agent.gone = false;
         agent.id = bot["bot_id"].as_i64();
@@ -2134,6 +2178,11 @@ impl View {
         agent.ended = bot["last"]["turn"].as_i64();
         agent.closed = crate::resolved::closed(bot);
         agent.set_model(bot["model"].as_str().unwrap_or_default());
+        // Done or open again on a fresh listing: no star sets, the sky
+        // lays out anew.
+        if agent.in_sky() != was {
+            self.laid = false;
+        }
         Some(at)
     }
 
@@ -2212,7 +2261,9 @@ impl View {
             // Done: by itself, its maker or the person.
             "closed" => {
                 if let Some(at) = self.agent(name) {
+                    let was = self.agents[at].done();
                     self.agents[at].closed = true;
+                    self.sets(at, was, now);
                     // At rest, it is done: no question of its is open.
                     if self.agents[at].running.is_none() {
                         self.agents[at].waits.asked(name, None);
@@ -2254,10 +2305,15 @@ impl View {
                 // now is the listing's, and live events' after it.
                 // A copy's turn is its own: its agent's state stays its.
                 if kind == "accepted" && live && own {
+                    // A turn of its own opens it again: a done agent's star
+                    // appears in its place, as a newly made one's does.
+                    if self.agents[at].done() {
+                        self.laid = false;
+                    }
                     let agent = &mut self.agents[at];
                     agent.running = Some(turn);
-                    // A turn of its own opens it again.
                     agent.closed = false;
+                    agent.setting = None;
                     agent.sender = Some(from);
                     // A new turn tries again what failed.
                     agent.failed = false;
@@ -2425,6 +2481,7 @@ impl View {
                     .running
                     .is_none_or(|running| running == turn) =>
             {
+                let was = self.agents[at].done();
                 let agent = &mut self.agents[at];
                 agent.running = None;
                 agent.ended = Some(turn);
@@ -2448,9 +2505,66 @@ impl View {
                     });
                 }
                 self.agents[at].sender = None;
+                // The turn that closed it has ended: it is done now.
+                if live {
+                    self.sets(at, was, now);
+                }
             }
             _ => {}
         }
+    }
+
+    /// The agent at `at` became done while the sky is open, from not done
+    /// (`was`): its star sets. Not while the sky opens, nor on a fresh
+    /// listing, which seats who is done with no setting.
+    fn sets(&mut self, at: usize, was: bool, now: Instant) {
+        if !was && self.agents[at].done() && !self.opening() {
+            self.agents[at].setting = Some(now);
+        }
+    }
+
+    /// Set stars that have set are gone from the sky, which lays out again.
+    fn settle(&mut self, now: Instant) {
+        for agent in &mut self.agents {
+            if agent
+                .setting
+                .is_some_and(|at| now.saturating_duration_since(at) >= SET)
+            {
+                agent.setting = None;
+                self.laid = false;
+            }
+        }
+    }
+
+    /// Where a setting star is drawn now and in what weight: plain, then
+    /// muted, then faint, sinking [`SINK`] dots toward the rim along its
+    /// own radius; none once set, or for one not setting.
+    fn set_at(&self, at: usize, now: Instant) -> Option<(f32, Ink)> {
+        let agent = &self.agents[at];
+        let t = now.saturating_duration_since(agent.setting?).as_secs_f32() / SET.as_secs_f32();
+        let ink = match t {
+            t if t >= 1.0 => return None,
+            t if t < 1.0 / 3.0 => Ink::Plain,
+            t if t < 2.0 / 3.0 => Ink::Muted,
+            _ => Ink::Faint,
+        };
+        Some((SINK * t, ink))
+    }
+
+    /// The nearest open agent above the agent at `at`: its maker, or,
+    /// with that one done, its maker's, walked up; none with none.
+    fn above(&self, at: usize) -> Option<usize> {
+        let mut by = self.maker(at)?;
+        for _ in 0..self.agents.len() {
+            if by == at {
+                return None;
+            }
+            if self.agents[by].open() {
+                return Some(by);
+            }
+            by = self.maker(by)?;
+        }
+        None
     }
 
     /// The cord pulled: live, it drops and the stop rings out; a pause
@@ -2682,6 +2796,7 @@ impl View {
         // A throwaway copy pulls it as the agent it is drawn on.
         (by.as_deref())
             .and_then(|name| self.agent(name).or_else(|| self.copied(name)))
+            .filter(|&at| self.agents[at].open())
             .map_or(End::Person, End::Agent)
     }
 
@@ -2910,7 +3025,10 @@ impl View {
         self.laid = true;
         let count = self.agents.len();
         let (roots, children) = self.tree();
-        let (mut tree, order) = radial(&roots, &children, count);
+        // Every agent a project ever made widens its arm; only those in
+        // the sky take a place in it.
+        let here: Vec<bool> = self.agents.iter().map(Agent::in_sky).collect();
+        let (mut tree, order) = radial(&roots, &children, count, &here);
         // A crowd of leaves under one agent spreads inward, each by its
         // own name, so it reads as a cloud whose density says its size
         // rather than a hard ring; the spread is the same every time.
@@ -2952,15 +3070,13 @@ impl View {
                         near[b].push(a);
                     }
                 };
-                for (at, kids) in children.iter().enumerate() {
-                    for &kid in kids {
-                        link(at, kid);
-                    }
+                // Each agent in the sky hangs from the nearest above it in
+                // the sky, or from the person, as a lead does.
+                for at in (0..count).filter(|&at| here[at]) {
+                    let above = (self.above(at)).filter(|_| !self.agents[at].root);
+                    link(above.unwrap_or(you), at);
                 }
-                for &root in &roots {
-                    link(you, root);
-                }
-                for &(a, b) in self.pairs.keys() {
+                for &(a, b) in self.pairs.keys().filter(|&&(a, b)| here[a] && here[b]) {
                     link(a, b);
                 }
                 let name = |at: &usize| match self.agents.get(*at) {
@@ -2978,14 +3094,15 @@ impl View {
                 let mut queue = VecDeque::from([centre]);
                 while let Some(at) = queue.pop_front() {
                     for &next in &near[at] {
-                        if !seen[next] && next >= count || !seen[next] && !self.agents[next].gone {
+                        if !seen[next] && (next >= count || here[next]) {
                             seen[next] = true;
                             kids[at].push(next);
                             queue.push_back(next);
                         }
                     }
                 }
-                let (mut places, _) = radial(&kids[centre], &kids, count + 1);
+                let (mut places, _) =
+                    radial(&kids[centre], &kids, count + 1, &vec![true; count + 1]);
                 places[centre] = Some(((0.0, 0.0), 0.0));
                 if let Some((at, _)) = places[you] {
                     person = at;
@@ -2996,6 +3113,12 @@ impl View {
         };
         let first = self.moved.is_none() && self.agents.iter().all(|a| a.goal.is_none());
         for (at, agent) in self.agents.iter_mut().enumerate() {
+            // Out of the sky, it has no place: back, it appears in its
+            // new one rather than glide from where it was.
+            if !here[at] {
+                agent.goal = None;
+                continue;
+            }
             let Some(Some((goal, angle))) = places.get(at).copied() else {
                 continue;
             };
@@ -3119,12 +3242,18 @@ impl View {
     fn centred(&self) -> Option<usize> {
         let want = self.centre.as_deref()?;
         let lead = format!("{want}.lead");
-        self.agent(want)
+        self.star(want)
             .or_else(|| {
                 (0..self.agents.len())
-                    .find(|&at| !self.agents[at].gone && short(&self.agents[at].name) == want)
+                    .find(|&at| self.agents[at].open() && short(&self.agents[at].name) == want)
             })
-            .or_else(|| self.agent(&lead))
+            .or_else(|| self.star(&lead))
+    }
+
+    /// The agent `name` when it has a star: in the sky and not setting.
+    /// A done one is as a name that is not there.
+    fn star(&self, name: &str) -> Option<usize> {
+        self.agent(name).filter(|&at| self.agents[at].open())
     }
 
     /// Which agents draw as stars: all when they fit in `room`, else the
@@ -3134,9 +3263,10 @@ impl View {
     /// failed, and `always`, draw whatever the room.
     fn shown(&self, now: Instant, room: usize, always: &[Option<usize>]) -> Vec<bool> {
         let count = self.agents.len();
-        let live = self.agents.iter().filter(|a| !a.gone).count();
+        let open: Vec<bool> = self.agents.iter().map(Agent::open).collect();
+        let live = open.iter().filter(|&&open| open).count();
         if live <= room {
-            return vec![true; count];
+            return open;
         }
         let interest = |at: usize| {
             let agent = &self.agents[at];
@@ -3151,7 +3281,7 @@ impl View {
                 + if agent.root { 60.0 } else { 0.0 }
         };
         let mut ranked: Vec<(f32, usize)> = (0..count)
-            .filter(|&at| !self.agents[at].gone)
+            .filter(|&at| open[at])
             .map(|at| (interest(at), at))
             .collect();
         // The `room` most interesting, picked rather than all sorted:
@@ -3164,8 +3294,8 @@ impl View {
         for (n, (score, at)) in ranked.into_iter().enumerate() {
             shown[at] = n < room || score >= 500.0;
         }
-        for at in always.iter().flatten() {
-            shown[*at] = true;
+        for &at in always.iter().flatten().filter(|&&at| open[at]) {
+            shown[at] = true;
         }
         shown
     }
@@ -3274,10 +3404,10 @@ impl View {
     fn step_list(&mut self, down: bool) {
         let listed: Vec<usize> = (self.order.iter())
             .map(|&(at, _)| at)
-            .filter(|&at| !self.agents[at].gone)
+            .filter(|&at| self.agents[at].open())
             .collect();
         let here = (self.pick.as_deref())
-            .and_then(|name| self.agent(name))
+            .and_then(|name| self.star(name))
             .and_then(|at| listed.iter().position(|&listed| listed == at));
         let next = match (here, down) {
             (None, true) => 0,
@@ -3293,11 +3423,11 @@ impl View {
     /// Pick the star nearest the picked one, or the middle, that way.
     fn step(&mut self, way: (f32, f32)) {
         let from = (self.pick.as_deref())
-            .and_then(|name| self.agent(name))
+            .and_then(|name| self.star(name))
             .map_or((0.0, 0.0), |at| self.agents[at].at);
-        let picked = self.pick.as_deref().and_then(|name| self.agent(name));
+        let picked = self.pick.as_deref().and_then(|name| self.star(name));
         let best = (0..self.agents.len())
-            .filter(|&at| !self.agents[at].gone && Some(at) != picked)
+            .filter(|&at| self.agents[at].open() && Some(at) != picked)
             .filter_map(|at| {
                 let to = self.agents[at].at;
                 let (dx, dy) = (to.0 - from.0, to.1 - from.1);
@@ -3392,7 +3522,7 @@ impl View {
         };
         let mut sky = Sky::new(sky_cols, sky_rows);
         let centre = self.centred();
-        let picked = self.pick.as_deref().and_then(|name| self.agent(name));
+        let picked = self.pick.as_deref().and_then(|name| self.star(name));
         // At scale, the sky draws its most interesting agents as stars,
         // as many as the pane has room for, and folds the rest into a
         // faint cloud on their arm (Furnas' degree of interest). What
@@ -3422,11 +3552,12 @@ impl View {
             });
         }
         // Who made whom: dotted lines, dim, as all that says how things
-        // stand rather than what happens.
+        // stand rather than what happens. One whose maker is done hangs
+        // from the nearest open agent above it.
         for (at, agent) in self.agents.iter().enumerate().filter(|(_, a)| !a.gone) {
-            if let Some(by) = self.maker(at)
+            if shown[at]
                 && !agent.root
-                && shown[at]
+                && let Some(by) = self.above(at)
             {
                 sky.line(self.agents[by].at, agent.at, Ink::Muted, 3);
             }
@@ -3434,7 +3565,8 @@ impl View {
         // Who talked: a curve for each pair that has, past turns and live,
         // as in 0.7.0; told both ways, two, as each bends its own way. The
         // more a pair talked this hour the heavier its curve: denser, and
-        // plain for the busiest, so where the work is shows.
+        // plain for the busiest, so where the work is shows. None to a
+        // done agent, which has no star; its pair stays, for its return.
         let hour = &self.pairs;
         let busiest = hour.values().copied().max().unwrap_or(1);
         for &(by, to) in &self.talks {
@@ -3558,13 +3690,20 @@ impl View {
         // and a count on each arm.
         let mut folded: HashMap<usize, (usize, (f32, f32))> = HashMap::new();
         for (at, agent) in self.agents.iter().enumerate() {
-            if agent.gone || shown[at] {
+            if !agent.open() || shown[at] {
                 continue;
             }
             sky.dot(agent.at, Ink::Faint);
             let cloud = folded.entry(agent.arm).or_insert((0, (0.0, 0.0)));
             cloud.0 += 1;
             cloud.1 = (cloud.1.0 + agent.at.0, cloud.1.1 + agent.at.1);
+        }
+        // A done agent's star sets: one dot, dimming as it sinks toward
+        // the rim along its own radius. Nothing names or picks it.
+        for at in 0..self.agents.len() {
+            if let Some((sunk, ink)) = self.set_at(at, now) {
+                sky.sink(self.agents[at].at, sunk, ink);
+            }
         }
         for (index, agent) in
             (self.agents.iter().enumerate()).filter(|(at, a)| !a.gone && shown[*at])
@@ -3636,7 +3775,7 @@ impl View {
         let cord_names: Vec<usize> = [puller, resumer]
             .into_iter()
             .filter_map(|end| match end {
-                Some(End::Agent(at)) if !self.agents[at].gone => Some(at),
+                Some(End::Agent(at)) if self.agents[at].open() => Some(at),
                 _ => None,
             })
             .collect();
@@ -3648,7 +3787,7 @@ impl View {
         // The pick, the centre, then what needs the person, so none is
         // ever crowded out; leads of the biggest projects before the rest.
         let mut sizes: HashMap<usize, usize> = HashMap::new();
-        for agent in self.agents.iter().filter(|agent| !agent.gone) {
+        for agent in self.agents.iter().filter(|agent| agent.open()) {
             *sizes.entry(agent.arm).or_default() += 1;
         }
         named.sort_by_key(|&at| {
@@ -3861,7 +4000,7 @@ impl View {
                     row: lines.len(),
                     from: when.width() + from,
                     to: when.width() + to,
-                    agent: self.agent(name),
+                    agent: self.star(name),
                 });
             }
             lines.push(Line::from(vec![
@@ -3978,6 +4117,7 @@ impl View {
         let projects: HashSet<&str> = (shown.iter())
             .filter_map(|a| a.name.split_once('.').map(|(project, _)| project))
             .collect();
+        let in_sky = shown.iter().filter(|a| a.in_sky()).count();
         let hour = if now.duration_since(self.opened) >= HOUR {
             "this hour"
         } else {
@@ -4003,7 +4143,7 @@ impl View {
         };
         stat("projects", projects.len().to_string());
         stat("leads", leads.to_string());
-        stat("agents", shown.len().to_string());
+        stat("agents", in_sky.to_string());
         stat("messages", format!("{} a minute", self.minute(now)));
         stat("", format!("{} {hour}", self.recent.len()));
         stat("tool calls", format!("{calls} a minute"));
@@ -4074,7 +4214,7 @@ impl View {
     /// a hue each while they last; the rest share the text's.
     fn hues(&self) -> Vec<(String, Color)> {
         let mut models: HashMap<&str, usize> = HashMap::new();
-        for agent in self.agents.iter().filter(|a| !a.gone) {
+        for agent in self.agents.iter().filter(|a| a.in_sky()) {
             *models.entry(agent.model_or_unknown()).or_default() += 1;
         }
         let mut models: Vec<(String, usize)> = (models.into_iter())
@@ -4131,7 +4271,7 @@ impl View {
     /// fit, what needs the person, what failed, works or is lit come
     /// first, the leads after them.
     fn list(&self, now: Instant, cols: usize, rows: usize) -> (Vec<Line<'static>>, Vec<Hit>) {
-        let picked = self.pick.as_deref().and_then(|name| self.agent(name));
+        let picked = self.pick.as_deref().and_then(|name| self.star(name));
         let rank = |at: usize| {
             let agent = &self.agents[at];
             let lit = agent.glow(now) > 0.08;
@@ -4147,7 +4287,12 @@ impl View {
                 None => 5,
             }
         };
-        let mut kept: Vec<usize> = self.order.iter().map(|&(at, _)| at).collect();
+        // A done agent leaves the list as it leaves the sky.
+        let mut kept: Vec<usize> = (self.order.iter())
+            .map(|&(at, _)| at)
+            .filter(|&at| self.agents[at].open())
+            .collect();
+        let listed = kept.len();
         let more = kept.len().saturating_sub(rows);
         if more > 0 {
             kept.sort_by_key(|&at| rank(at));
@@ -4207,7 +4352,7 @@ impl View {
             lines.push(line);
         }
         if more > 0 {
-            let hidden = self.order.len() - kept.len();
+            let hidden = listed - kept.len();
             lines.push(Line::from(format!("  … {hidden} more")).dim());
         }
         lines.push(Line::default());
@@ -4225,7 +4370,7 @@ impl View {
         if self.opening() {
             return Line::default();
         }
-        let shown: Vec<&Agent> = self.agents.iter().filter(|a| !a.gone).collect();
+        let shown: Vec<&Agent> = self.agents.iter().filter(|a| a.in_sky()).collect();
         let count = shown.len();
         let mut spans = vec![
             Span::raw(format!(
@@ -4299,6 +4444,17 @@ impl View {
                 spans.push(Span::raw(mark).fg(color));
                 spans.push(Span::raw(format!(" {n} {word}")).dim());
             }
+        }
+        // Who is done, out of the sky, muted after the other counts, with
+        // the mark every surface gives done; not drawn at none.
+        let done = (self.agents.iter())
+            .filter(|a| !a.gone && !a.in_sky())
+            .count();
+        if done > 0 {
+            spans.push(Span::raw(" · ").dim());
+            spans.push(crate::status::sign(crate::started::DONE));
+            let n = crate::background::thousands(done as u64);
+            spans.push(Span::raw(format!(" {n} done")).dim());
         }
         // A first sky shows before every question is read: how many are
         // left, until none is.
@@ -4609,40 +4765,54 @@ fn cut(text: &str, room: usize) -> String {
 
 /// A radial tree of `nodes` nodes: each root's arm as wide as the leaves
 /// under it, the roots on the inner ring, each generation a ring further
-/// out, the outermost reaching the rim. Each node placed gets its place
-/// and its angle; the order is the tree's, each node with its depth.
+/// out, the outermost reaching the rim. Only the nodes `here` take places
+/// among the leaves: the rest still widen their root's arm, and keep the
+/// rings where they are, but leave no gap. Each node placed gets its
+/// place and its angle; the order is the tree's, each node with its depth.
 #[allow(clippy::type_complexity)]
 fn radial(
     roots: &[usize],
     children: &[Vec<usize>],
     nodes: usize,
+    here: &[bool],
 ) -> (Vec<Option<((f32, f32), f32)>>, Vec<(usize, usize)>) {
     let mut places = vec![None; nodes];
     let mut order = Vec::new();
-    // The leaves under each node, and how many generations below the
-    // leads the deepest line goes, in one pass from the roots: each node
-    // is visited once, children summed before their parent. A node met
-    // again (a tree has none) adds what it had when first met.
+    // The leaves under each node, every one and those here, and how many
+    // generations below the leads the deepest line goes, in one pass from
+    // the roots: each node is visited once, children summed before their
+    // parent. A node met again (a tree has none) adds what it had when
+    // first met.
     let mut weights = vec![0usize; nodes];
-    let mut seen = vec![false; nodes];
+    let mut placed = vec![0usize; nodes];
+    let mut depths = vec![None; nodes];
     let mut deepest = 0;
     let mut stack: Vec<(usize, usize, bool)> =
         (roots.iter().rev()).map(|&root| (root, 0, false)).collect();
     while let Some((at, depth, summed)) = stack.pop() {
         if summed {
-            weights[at] = (children[at].iter())
-                .map(|&kid| weights[kid])
-                .sum::<usize>()
-                .max(1);
+            let kids = children[at].iter();
+            weights[at] = kids.clone().map(|&kid| weights[kid]).sum::<usize>().max(1);
+            placed[at] = match kids.map(|&kid| placed[kid]).sum::<usize>() {
+                0 => usize::from(here[at]),
+                below => below,
+            };
             continue;
         }
-        if std::mem::replace(&mut seen[at], true) {
+        if depths[at].is_some() {
             continue;
         }
+        depths[at] = Some(depth);
         deepest = deepest.max(depth);
         stack.push((at, depth, true));
         stack.extend(children[at].iter().map(|&kid| (kid, depth + 1, false)));
     }
+    let ring = |at: usize, depth: usize| match (deepest, depth) {
+        (0, _) => 0.62,
+        (_, 0) => 0.45,
+        _ if children[at].is_empty() => 1.0,
+        (deepest, depth) => 0.45 + 0.55 * depth as f32 / deepest as f32,
+    };
     // Each arm as wide as the square root of what is under it, so one
     // big project can't squeeze the rest to nothing.
     let root_weights: Vec<f32> = (roots.iter())
@@ -4667,28 +4837,31 @@ fn radial(
         // outer, as a cluster dendrogram puts its leaves (d3.cluster), so
         // the stars fill the disc rather than huddle where the deepest
         // line leaves them; the agents between by their generation.
-        let radius = match (deepest, depth) {
-            (0, _) => 0.62,
-            (_, 0) => 0.45,
-            _ if children[at].is_empty() => 1.0,
-            (deepest, depth) => 0.45 + 0.55 * depth as f32 / deepest as f32,
-        };
+        let radius = ring(at, depth);
         let angle = from + span / 2.0;
         places[at] = Some(((radius * angle.cos(), radius * angle.sin()), angle));
         order.push((at, depth));
+        // The arm's span goes to the leaves here: a child with none here
+        // takes no place.
         let kids = &children[at];
-        let total: f32 = kids.iter().map(|&kid| weights[kid] as f32).sum();
+        let total: f32 = kids.iter().map(|&kid| placed[kid] as f32).sum();
         let mut start = from;
         let first = arcs.len();
-        for &kid in kids {
-            let part = span * weights[kid] as f32 / total;
+        for &kid in kids.iter().filter(|&&kid| placed[kid] > 0) {
+            let part = span * placed[kid] as f32 / total;
             arcs.push((kid, start, part, depth + 1));
             start += part;
         }
         arcs[first..].reverse();
     }
+    // The rings as every node would draw them, placed or not, so the rings
+    // stay where they are as nodes leave.
     let far = (places.iter().flatten())
         .map(|((x, y), _)| x.hypot(*y))
+        .chain((depths.iter().enumerate()).filter_map(|(at, depth)| {
+            let depth = (*depth)?;
+            places[at].is_none().then(|| ring(at, depth))
+        }))
         .fold(0.0f32, f32::max);
     if far > 0.0 {
         let grow = 0.9 / far;
@@ -4928,6 +5101,20 @@ impl Sky {
     fn dot(&mut self, at: (f32, f32), ink: Ink) {
         let (x, y) = self.spot(at);
         self.plot(x, y, ink);
+    }
+
+    /// A dot `sunk` dots further from the middle than a point, along the
+    /// line out through it: a setting star.
+    fn sink(&mut self, at: (f32, f32), sunk: f32, ink: Ink) {
+        let (x, y) = self.spot(at);
+        let (cx, cy) = self.spot((0.0, 0.0));
+        let (dx, dy) = (x - cx, y - cy);
+        let far = dx.hypot(dy);
+        let (ux, uy) = match far > 1e-3 {
+            true => (dx / far, dy / far),
+            false => (0.0, 1.0),
+        };
+        self.plot(x + ux * sunk, y + uy * sunk, ink);
     }
 
     fn blob(&mut self, at: (f32, f32), ink: Ink) {
@@ -6143,7 +6330,7 @@ mod tests {
         for (name, shape) in shapes {
             let (roots, children) = forest(400, shape);
             assert_eq!(
-                radial(&roots, &children, 400),
+                radial(&roots, &children, 400, &[true; 400]),
                 radial_by_walks(&roots, &children, 400),
                 "{name}"
             );
@@ -6155,7 +6342,7 @@ mod tests {
         // Walking each node's weight again for every node above it was
         // quadratic here, and its recursion as deep as the line.
         let (roots, children) = forest(200_000, |at| at.checked_sub(1));
-        let (places, order) = radial(&roots, &children, 200_000);
+        let (places, order) = radial(&roots, &children, 200_000, &vec![true; 200_000]);
         assert_eq!(order.len(), 200_000);
         assert!(places.iter().all(Option::is_some));
         assert_eq!(order.last(), Some(&(199_999, 199_999)));
@@ -7439,6 +7626,299 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// How many braille dots a card draws.
+    fn dots(lines: &[Line]) -> u32 {
+        (lines.iter().flat_map(|line| &line.spans))
+            .flat_map(|span| span.content.chars())
+            .filter(|c| ('\u{2800}'..='\u{28ff}').contains(c))
+            .map(|c| (c as u32 - 0x2800).count_ones())
+            .sum()
+    }
+
+    /// A lead and its agents, `closed` of them done, drained in.
+    fn closing_sky(agents: &[(&str, bool)]) -> (View, Feeder) {
+        let (mut view, send) = view();
+        let mut bots = vec![json!({"name": "shop.lead", "bot_id": 1})];
+        for (n, &(name, closed)) in agents.iter().enumerate() {
+            bots.push(
+                json!({"name": name, "bot_id": n + 2, "created_by": "shop.lead",
+                "created_by_id": 1, "closed_ms": closed.then_some(1_000)}),
+            );
+        }
+        send.send(Feed::Roll(bots)).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        (view, send)
+    }
+
+    #[tokio::test]
+    async fn a_done_agent_has_no_star_and_no_name_and_the_footer_counts_it() {
+        let (mut view, send) = view();
+        let mut bots = vec![json!({"name": "shop.lead"})];
+        // Six in ten done, one of them failed as it ended.
+        for n in 0..2000 {
+            bots.push(
+                json!({"name": format!("shop.t{n}"), "created_by": "shop.lead",
+                "closed_ms": (n % 10 < 6).then_some(1_000),
+                "last": {"turn": 1, "status": if n == 0 { "failed" } else { "completed" }}}),
+            );
+        }
+        send.send(Feed::Roll(bots)).unwrap();
+        send.send(Feed::Ready).unwrap();
+        while !view.feed.is_empty() {
+            view.drain();
+        }
+        let sky = text(&view.card(150, 46));
+        let shown = view.shown(Instant::now(), usize::MAX, &[]);
+        assert_eq!(shown.iter().filter(|&&shown| shown).count(), 801);
+        assert!(!shown[view.index["shop.t0"]] && !shown[view.index["shop.t1"]]);
+        // Done wins over failed: no red mark, no failed count.
+        assert!(!sky.contains('✗'), "{sky}");
+        let footer = text(&[view.footer(200)]);
+        assert!(
+            footer.starts_with("  801 agents · ✓ 1,200 done"),
+            "{footer}"
+        );
+        assert!(!footer.contains("failed"), "{footer}");
+        // Few enough to name every one: no done one is named.
+        let (mut view, _send) = closing_sky(&[("shop.cart", true), ("shop.login", false)]);
+        let sky = text(&view.card(150, 46));
+        assert!(sky.contains("login") && !sky.contains("cart"), "{sky}");
+        assert!(text(&[view.footer(200)]).contains("2 agents · ✓ 1 done"));
+        // With none done, none is counted.
+        let (view, _send) = closing_sky(&[("shop.login", false)]);
+        assert!(!text(&[view.footer(200)]).contains("done"));
+    }
+
+    #[tokio::test]
+    async fn a_closing_star_sets_for_a_second_then_is_gone_and_a_new_turn_brings_it_back() {
+        let (mut view, send) = closing_sky(&[("shop.cart", false), ("shop.login", false)]);
+        view.card(150, 46);
+        let cart = view.index["shop.cart"];
+        let place = view.agents[cart].at;
+        send.send(Feed::Live(
+            json!({"cursor": 1, "event": "closed", "bot": "shop.cart", "data": {}}),
+        ))
+        .unwrap();
+        view.drain();
+        // Half a second on: one dot, sunk off its place toward the rim and
+        // weaker, no name, already counted out of the agents.
+        let start = view.agents[cart].setting.unwrap();
+        let half = start + SET / 2;
+        let (sunk, ink) = view.set_at(cart, half).unwrap();
+        assert!(
+            sunk > 1.0 && ink.rank() < Ink::Plain.rank(),
+            "{sunk} {ink:?}"
+        );
+        assert!(!view.shown(half, usize::MAX, &[])[cart]);
+        assert!(!text(&view.card(150, 46)).contains("cart"));
+        assert_eq!(view.agents[cart].at, place);
+        // After the second it is gone, and the sky lays out again.
+        view.agents[cart].setting = Some(start - SET);
+        view.drain();
+        assert!(!view.agents[cart].in_sky() && !view.laid);
+        assert!(text(&[view.footer(200)]).contains("2 agents · ✓ 1 done"));
+        assert!(view.set_at(cart, Instant::now()).is_none());
+        // A new turn of its own seats it again, named as before.
+        send.send(Feed::Live(
+            json!({"cursor": 2, "event": "accepted", "bot": "shop.cart", "turn": 2, "data": {}}),
+        ))
+        .unwrap();
+        view.drain();
+        assert!(view.agents[cart].in_sky());
+        assert!(text(&view.card(150, 46)).contains("cart"));
+        assert!(!text(&[view.footer(200)]).contains("done"));
+        // Closed while its turn runs, its star sets as that turn ends.
+        send.send(Feed::Live(
+            json!({"cursor": 3, "event": "closed", "bot": "shop.cart", "data": {}}),
+        ))
+        .unwrap();
+        view.drain();
+        assert!(view.agents[cart].setting.is_none() && view.agents[cart].in_sky());
+        send.send(Feed::Live(json!({"cursor": 4, "event": "turn_finished",
+            "bot": "shop.cart", "turn": 2, "data": {"status": "completed"}})))
+            .unwrap();
+        view.drain();
+        assert!(view.agents[cart].setting.is_some());
+        // Done on a fresh listing: gone at once, no setting.
+        let login = view.index["shop.login"];
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead", "bot_id": 1}),
+            json!({"name": "shop.cart", "bot_id": 2, "created_by": "shop.lead", "closed_ms": 2}),
+            json!({"name": "shop.login", "bot_id": 3, "created_by": "shop.lead", "closed_ms": 2}),
+        ]))
+        .unwrap();
+        view.drain();
+        assert!(!view.agents[login].in_sky() && view.agents[login].setting.is_none());
+    }
+
+    #[tokio::test]
+    async fn agents_closing_move_no_arm_and_only_their_own_cloud_closes_up() {
+        let (mut view, send) = view();
+        let mut bots = Vec::new();
+        for (p, project) in ["shop", "notes", "docs"].iter().enumerate() {
+            bots.push(json!({"name": format!("{project}.lead"), "bot_id": p * 100 + 1}));
+            for n in 0..40 {
+                bots.push(
+                    json!({"name": format!("{project}.t{n}"), "bot_id": p * 100 + 2 + n,
+                    "created_by": format!("{project}.lead")}),
+                );
+            }
+        }
+        send.send(Feed::Roll(bots.clone())).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        view.lay(Instant::now());
+        let places = |view: &View| -> Vec<(String, (f32, f32))> {
+            (view.agents.iter())
+                .filter(|agent| agent.in_sky())
+                .map(|agent| (agent.name.clone(), agent.goal.unwrap()))
+                .collect()
+        };
+        let before = places(&view);
+        // Every notes agent but its lead done, on a fresh listing.
+        for bot in bots
+            .iter_mut()
+            .filter(|bot| bot["name"].as_str().unwrap().starts_with("notes.t"))
+        {
+            bot["closed_ms"] = json!(1_000);
+        }
+        send.send(Feed::Roll(bots)).unwrap();
+        view.drain();
+        view.lay(Instant::now());
+        let after = places(&view);
+        // The other projects and every lead stay where they were: no arm's
+        // edges moved. The notes arm keeps its width, dark but for its lead.
+        let kept: Vec<_> = (before.iter())
+            .filter(|(name, _)| !name.starts_with("notes.t"))
+            .cloned()
+            .collect();
+        assert_eq!(after, kept);
+        // Half the shop's cloud done: its open leaves spread over the arm
+        // the forty had, wider apart.
+        let names: Vec<String> = (0..40).map(|n| format!("shop.t{n}")).collect();
+        let shop = |closed: bool| -> Vec<(&str, bool)> {
+            (names.iter().enumerate())
+                .map(|(n, name)| (name.as_str(), closed && n % 2 == 0))
+                .collect()
+        };
+        let (mut open, _send) = closing_sky(&shop(true));
+        let (mut all, _send) = closing_sky(&shop(false));
+        open.lay(Instant::now());
+        all.lay(Instant::now());
+        let lead = |view: &View| view.agents[view.index["shop.lead"]].goal;
+        assert_eq!(lead(&open), lead(&all));
+        let angles = |view: &View| -> Vec<f32> {
+            let mut angles: Vec<f32> = (view.agents.iter())
+                .filter(|agent| agent.in_sky() && !agent.root)
+                .map(|agent| agent.angle)
+                .collect();
+            angles.sort_by(f32::total_cmp);
+            angles
+        };
+        let (open, all) = (angles(&open), angles(&all));
+        assert_eq!(open.len(), 20);
+        let span = |angles: &[f32]| angles[angles.len() - 1] - angles[0];
+        assert!(span(&open) > 0.9 * span(&all), "{open:?} {all:?}");
+    }
+
+    #[tokio::test]
+    async fn a_curve_to_a_done_agent_is_not_drawn_and_returns_with_it() {
+        let (mut view, send) = closing_sky(&[("shop.cart", false), ("shop.login", false)]);
+        let (cart, login) = (view.index["shop.cart"], view.index["shop.login"]);
+        view.talks.push_back((cart, login));
+        // Drawn while both are open.
+        let with = dots(&view.card(150, 46));
+        let talks = std::mem::take(&mut view.talks);
+        assert!(with > dots(&view.card(150, 46)));
+        view.talks = talks;
+        // Not while one is done, its pair still kept.
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead", "bot_id": 1}),
+            json!({"name": "shop.cart", "bot_id": 2, "created_by": "shop.lead", "closed_ms": 2}),
+            json!({"name": "shop.login", "bot_id": 3, "created_by": "shop.lead"}),
+        ]))
+        .unwrap();
+        view.drain();
+        let without = dots(&view.card(150, 46));
+        let talks = std::mem::take(&mut view.talks);
+        assert_eq!(without, dots(&view.card(150, 46)));
+        view.talks = talks;
+        assert_eq!(view.talks, [(cart, login)]);
+        // Back with a turn of its own, so is its curve.
+        send.send(Feed::Live(
+            json!({"cursor": 1, "event": "accepted", "bot": "shop.cart", "turn": 2, "data": {}}),
+        ))
+        .unwrap();
+        view.drain();
+        view.sparks.clear();
+        let back = dots(&view.card(150, 46));
+        let talks = std::mem::take(&mut view.talks);
+        assert!(back > dots(&view.card(150, 46)));
+        view.talks = talks;
+    }
+
+    #[tokio::test]
+    async fn an_open_helper_of_a_done_task_hangs_from_the_nearest_open_agent_above() {
+        let (mut view, send) = view();
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead", "bot_id": 1}),
+            json!({"name": "shop.task", "bot_id": 2, "created_by": "shop.lead",
+                "closed_ms": 1_000}),
+            json!({"name": "shop.helper", "bot_id": 3, "created_by": "shop.task"}),
+            json!({"name": "notes.lead", "bot_id": 4, "closed_ms": 1_000}),
+            json!({"name": "notes.helper", "bot_id": 5, "created_by": "notes.lead"}),
+        ]))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let at = |name: &str| view.index[name];
+        assert_eq!(view.above(at("shop.helper")), Some(at("shop.lead")));
+        // With none open above it, it draws no line.
+        assert_eq!(view.above(at("notes.helper")), None);
+        let sky = text(&view.card(150, 46));
+        assert!(sky.contains("helper") && !sky.contains("task"), "{sky}");
+        // The list leaves the done ones out the same way.
+        let list = text(&view.list(Instant::now(), 50, 20).0);
+        assert!(list.contains("helper") && !list.contains("task"), "{list}");
+        assert!(!list.contains("notes lead"), "{list}");
+        // Asked for by name, a done agent is as a name that is not there.
+        view.centre_on(Some("shop.task".into()));
+        assert_eq!(view.centred(), None);
+    }
+
+    #[tokio::test]
+    async fn a_replay_seats_who_was_open_until_the_tape_closes_it_and_again_on_a_step_back() {
+        use ratatui::crossterm::event::KeyCode;
+        let (mut view, send) = view();
+        let from = wall_ms() - 3_600_000;
+        view.replay = Some(Replay::new(from, &view.socket));
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead"}),
+            json!({"name": "shop.cart", "created_by": "shop.lead", "closed_ms": from + 60_000}),
+            json!({"name": "shop.old", "created_by": "shop.lead", "closed_ms": from - 60_000}),
+        ]))
+        .unwrap();
+        send.send(Feed::Tape(
+            json!({"cursor": 1, "event": "closed", "bot": "shop.cart",
+            "written_ms": from + 60_000, "data": {"closed_ms": from + 60_000}}),
+        ))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let here = |view: &View, name: &str| view.agents[view.index[name]].in_sky();
+        // Open at the tape's start, it is in the sky; done before, never.
+        assert!(here(&view, "shop.cart") && !here(&view, "shop.old"));
+        // A step past its close: gone, with no setting.
+        assert!(view.press(KeyCode::Right));
+        assert!(!here(&view, "shop.cart"));
+        // A step back past it seats it again.
+        for _ in 0..2 {
+            view.press(KeyCode::Left);
+        }
+        assert!(here(&view, "shop.cart") && !here(&view, "shop.old"));
     }
 
     #[tokio::test]
@@ -9599,6 +10079,20 @@ mod scale {
         0
     }
 
+    /// Tenths of the tasks done, as `SKY_DONE` says: 6 is six in ten,
+    /// as a fleet that has run for weeks.
+    fn done_tenths() -> usize {
+        std::env::var("SKY_DONE")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Whether task `n` is done, closed before the sky opened.
+    fn done(n: usize) -> bool {
+        n % 10 < done_tenths()
+    }
+
     fn fleet(count: usize) -> (Vec<Value>, usize) {
         let projects = (count / 100).max(1);
         let mut bots = Vec::new();
@@ -9612,7 +10106,8 @@ mod scale {
             bots.push(
                 json!({"name": format!("p{p}.task-{n}"), "created_by": format!("p{p}.lead"),
                 "created_by_id": p + 1, "bot_id": 100_000 + n, "model": "gpt-6.1-sol",
-                "running_turn": (n % 4 == 0).then_some(1)}),
+                "running_turn": (n % 4 == 0 && !done(n)).then_some(1),
+                "closed_ms": done(n).then_some(1_000)}),
             );
         }
         (bots, projects)
@@ -9621,7 +10116,11 @@ mod scale {
     /// One live event of a busy fleet: a lead tells a task, the task
     /// works (tool calls), its turn ends.
     fn busy(n: usize, count: usize, projects: usize) -> Value {
-        let task = (n * 7919) % (count - projects);
+        // Only open tasks are told and work: the done stay done.
+        let tasks = count - projects;
+        let open = 10 - done_tenths();
+        let k = (n * 7919) % (tasks * open / 10).max(1);
+        let task = ((k / open) * 10 + done_tenths() + k % open).min(tasks - 1);
         let p = task % projects;
         let bot = format!("p{p}.task-{task}");
         let turn = 2 + (n / count) as i64;

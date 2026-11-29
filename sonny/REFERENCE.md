@@ -1410,7 +1410,7 @@ Lists everything running without active typing: **Automations**, **Follows**, an
 
 ### `/sky` — Live fleet constellation and replay
 
-Renders every agent on the daemon as a live constellation (you at the center, leads on the inner ring, tasks fanned outward; folds cleanly at 10,000+ agents and drops to a firefly list on narrow panes). Also available standalone via `sonny sky [--center NAME] [--replay [WHEN]]`.
+Renders every open agent on the daemon as a live constellation (you at the center, leads on the inner ring, tasks fanned outward; a done agent leaves, its star setting for a second, and the footer counts the done; folds cleanly at 10,000+ agents and drops to a firefly list on narrow panes). Also available standalone via `sonny sky [--center NAME] [--replay [WHEN]]`.
 
 - **Live animations:** Blue/magenta sparks for messages, cyan twinkles for tool calls, ripples for commons posts, red/yellow streaks for reviewer denials/handoffs, rim ticks for schedules, yellow cord + rings for `/pause`, and occasional haikus from the busiest agent (`[sonny] sky_haikus = false` disables).
 - **Keys:** `↑↓←→` + `Enter` (or click) center on any agent, `m` color by model, `z` zen sky, `?` legend + stats, `r` replay past hour (`Space` pause, `←`/`→` step, `[`/`]` speed up to 512×), `Esc` unfocus/exit.
@@ -1997,7 +1997,7 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   unread check.
 
   ![/memory in the pane](../docs/sonny/memory.png)
-- `/sky` draws every agent the daemon keeps, in the pane: leads on the inner
+- `/sky` draws every open agent the daemon keeps, in the pane: leads on the inner
   ring, the agents each one made fanned out behind it, you in the middle,
   on a circle as 0.7.0 drew it, stretched to fill a wide pane (up to twice
   as wide as high). It opens whole: "Catching up with who is here…" until
@@ -2008,9 +2008,17 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   `?` appears as its read lands; what was read is kept as it comes, so a
   sky closed halfway leaves the next one less. Projects keep their places in
   the order they started,
-  each arm as wide as the square root of its size, and the agents that made
+  each arm as wide as the square root of every agent its project ever
+  made, done ones included, and the agents that made
   none sit on the outer edge, as a tree's leaves do, so the sky fills to
-  its rim. Throwaway copies, such as a side chat or a
+  its rim. A done agent (closed, with no turn of its running) has no
+  star, no dot, no name and no curve, failed or not, so an old project's
+  arm is dark; the footer counts them after the other counts, muted,
+  `✓ 1,200 done`. One that becomes done while you watch sets: its star is
+  a single dot for a second, plain, then muted, then faint, sinking toward
+  the rim, and then it is gone and the leaves of its cloud close the gap.
+  A turn of its own brings it back in its place. An open agent whose maker
+  is done hangs its line from the nearest open agent above it. Throwaway copies, such as a side chat or a
   suggestion's writer, get no star: what they are told and do lights the
   agent that made them. Sonny's own bots, whose names start with a dot
   (the reviewer's `.reviewer.auto` and its copies), are not drawn at all;
@@ -2058,9 +2066,10 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   working and the lit first, then the leads of the biggest projects; names
   keep a row apart and two cells from a neighbour on their row, a cell of
   clear sky either side. Under 60
-  columns or 24 rows the sky becomes a list, a firefly per agent and the
+  columns or 24 rows the sky becomes a list, a firefly per open agent and the
   last it said or was told. `r` replays the last hour: the sky starts from
-  who was here then, all idle, with the curve of every pair that had
+  who was here then, all idle, those already done left out and each one
+  closed on the way there until its close plays, with the curve of every pair that had
   talked before, as live, and what they said and did plays over it,
   eight times as fast, the chat log saying when each line happened. Space
   pauses, the left and right arrows step back and on, `[` and `]` halve
