@@ -1871,7 +1871,7 @@ impl Session {
     /// Give an idle bot the model, effort and speed the person picked.
     /// The caller holds `switching`.
     async fn switch(&self, agent: &Agent) -> Result<(), String> {
-        let (client, asked, model, effort, speed) = {
+        let (client, asked, moved, speed) = {
             let state = self.state.lock().await;
             let (Some(bound), None) = (&state.bound, state.running) else {
                 return Ok(());
@@ -1879,15 +1879,24 @@ impl Session {
             if state.picked.is_none() && state.effort.is_none() && state.speed.is_none() {
                 return Ok(());
             }
-            let model = state.picked.clone().unwrap_or_else(|| bound.model.clone());
-            let effort = state.effort.clone().or_else(|| bound.effort.clone());
-            // Only a speed picked here: one another client set since stays.
+            // Only what was picked here is sent, so what another client
+            // set since stays: a model and effort go together, as the
+            // daemon takes an effort only with its model, and a speed alone.
+            let moved = (state.picked.is_some() || state.effort.is_some()).then(|| {
+                let model = state.picked.clone().unwrap_or_else(|| bound.model.clone());
+                let effort = state.effort.clone().or_else(|| bound.effort.clone());
+                (model, effort)
+            });
             let speed = state.speed.clone();
-            let mut asked = json!({"bot": bound.bot, "model": model, "effort": effort});
+            let mut asked = json!({"bot": bound.bot});
+            if let Some((model, effort)) = &moved {
+                asked["model"] = json!(model);
+                asked["effort"] = json!(effort);
+            }
             if let Some(speed) = &speed {
                 asked["settings"] = json!({"speed": speed});
             }
-            (bound.client.clone(), asked, model, effort, speed)
+            (bound.client.clone(), asked, moved, speed)
         };
         let answer = client.request("configure", asked).await;
         let mut state = self.state.lock().await;
@@ -1897,8 +1906,10 @@ impl Session {
                 state.effort = None;
                 state.speed = None;
                 if let Some(bound) = &mut state.bound {
-                    bound.model = model;
-                    bound.effort = effort;
+                    if let Some((model, effort)) = moved {
+                        bound.model = model;
+                        bound.effort = effort;
+                    }
                     if speed.is_some() {
                         bound.speed = speed;
                     }
