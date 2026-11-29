@@ -11637,6 +11637,8 @@ impl App {
         } = back;
         self.paused = caught.paused(&client);
         self.client = client;
+        // The new `ready` is the daemon's word now, until the next listing.
+        self.listed_speeds = Value::Null;
         *events = fresh;
         self.down = None;
         self.notice = None;

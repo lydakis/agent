@@ -93,13 +93,16 @@ impl Provider {
                         ))
                     })
                     .collect();
+                // Answered only if one reply could carry it, and its tiers
+                // kept only then: they are told in a reply beside it.
+                let text = serde_json::to_string(&models)?;
+                let fits = text.len() <= crate::output::MAX_EVENT;
+                let tiers = if fits { tiers } else { Tiered::new() };
                 let tiered = !tiers.is_empty();
                 *self.listing.1.write().unwrap_or_else(|e| e.into_inner()) =
                     Said { windows, tiers };
                 self.listing.2.store(tiered, Ordering::Relaxed);
-                // Answered only if one reply could carry it.
-                let text = serde_json::to_string(&models)?;
-                match text.len() <= crate::output::MAX_EVENT {
+                match fits {
                     true => Ok(text.into()),
                     false => Err(Error::with(
                         "provider_models_limit",
@@ -253,7 +256,7 @@ impl Provider {
             };
             if next.is_none() {
                 let listed = json!({"data": entries});
-                let tiers = tiers(&listed);
+                let mut tiers = tiers(&listed);
                 let mut models = parse(&listed)?;
                 if self.url.host_str() == Some("api.openai.com") {
                     models.retain(|model| model["id"].as_str().is_some_and(openai_text));
@@ -267,6 +270,13 @@ impl Provider {
                             .is_some_and(|id| bedrock_runs(self.family, id))
                     });
                 }
+                // Only the models it offers: what it hides or leaves out
+                // keeps the catalog's, and the tiers stay within a listing.
+                let offered: std::collections::HashSet<&str> = models
+                    .iter()
+                    .filter_map(|model| model["id"].as_str())
+                    .collect();
+                tiers.retain(|id, _| offered.contains(id.as_str()));
                 return Ok((models, tiers));
             }
             match next.flatten() {
@@ -488,8 +498,7 @@ fn entry_tiers(entry: &Value) -> Option<Tiers> {
     )))
 }
 
-/// The tiers of every entry that names them, hidden ones included: a model
-/// the picker leaves out still serves what its entry says.
+/// The tiers of every entry that names them.
 fn tiers(listed: &Value) -> Tiered {
     let entries = listed["data"].as_array().or(listed["models"].as_array());
     (entries.into_iter().flatten())
@@ -559,7 +568,7 @@ mod tests {
     }
 
     /// A listing that names a model's `service_tiers` is what the model
-    /// serves, over the hand-written catalog, hidden entries included; a
+    /// serves, over the hand-written catalog, for the models it offers; a
     /// bot's `speeds` still go over it; a failed listing keeps the last
     /// answer; a model the listing says nothing of keeps the catalog's.
     #[tokio::test]
@@ -576,9 +585,11 @@ mod tests {
                  "service_tiers": [{"id": "priority"}, {"id": "ultrafast"}]},
                 // Standard only, though the catalog says fast.
                 {"slug": "gpt-6-sol", "visibility": "list", "service_tiers": []},
-                // Hidden from the picker, still served fast; flex is not ours.
-                {"slug": "synthetic-hidden", "visibility": "hide",
+                // `fast` is Codex's other name for priority; flex is not ours.
+                {"slug": "gpt-6-astra", "visibility": "list",
                  "service_tiers": [{"id": "fast"}, {"id": "flex"}]},
+                // Hidden from the picker: it says nothing.
+                {"slug": "gpt-6.1-sol", "visibility": "hide", "service_tiers": []},
                 // Says nothing of tiers.
                 {"slug": "gpt-5.5", "visibility": "list"}
             ]})
@@ -609,12 +620,18 @@ mod tests {
         let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
         assert_eq!(
             listed,
-            json!([{"id": "gpt-6-luna"}, {"id": "gpt-6-sol"}, {"id": "gpt-5.5"}])
+            json!([
+                {"id": "gpt-6-luna"},
+                {"id": "gpt-6-sol"},
+                {"id": "gpt-6-astra"},
+                {"id": "gpt-5.5"}
+            ])
         );
         let both = Tiers::of([Speed::Fast, Speed::Ultrafast]);
         assert_eq!(provider.tiers("gpt-6-luna"), both);
         assert_eq!(provider.tiers("gpt-6-sol"), Tiers::NONE);
-        assert_eq!(provider.tiers("synthetic-hidden"), Tiers::of([Speed::Fast]));
+        assert_eq!(provider.tiers("gpt-6-astra"), Tiers::of([Speed::Fast]));
+        assert_eq!(provider.tiers("gpt-6.1-sol"), both);
         assert_eq!(provider.tiers("gpt-5.5"), Tiers::of([Speed::Fast]));
         assert_eq!(
             provider.speeds()["gpt-6-luna"],
