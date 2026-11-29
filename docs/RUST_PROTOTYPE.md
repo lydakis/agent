@@ -3370,7 +3370,17 @@ with `&` does not outlive it; the tool description tells the model so. A
 timeout is a result, not an error: the output written before the kill, with
 `timed_out: true` and no exit code, since a long command's partial output is
 often what the model needs next. Background commands are killed when the
-daemon stops. `detach: true` is the way to leave a service running: the
+daemon stops. A command stopped rather than timed out (an interrupt or the
+turn's end, `kill: true` on its handle, a pause, the daemon stopping, a
+terminal ended or pruned) is ended as Codex ends a cancelled command:
+SIGTERM to its process group first, then, once its leader has exited or
+50 ms (Codex's grace) have passed, SIGKILL to what is left, so a program
+that cleans up on SIGTERM gets to. Sandboxed on Linux, SIGTERM goes to the
+group the pid namespace's init leads, where the command runs: sent to
+bubblewrap's, it would end the namespace before the command saw it. A
+timeout or a command's own return kills what is left at once, as Codex
+kills a command at its timeout; so does a daemon whose process ends before
+a stop's grace has. `detach: true` is the way to leave a service running: the
 command starts in a new session with stdin, stdout and stderr on
 `/dev/null`, and the call returns `{handle, detached: true, pid}` at once,
 a `proc:N` handle like a background command's. The daemon writes no log
