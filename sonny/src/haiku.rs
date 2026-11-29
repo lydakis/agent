@@ -404,6 +404,8 @@ impl Store {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sonny-haiku-{}-{n}", std::process::id()));
+        // Made, as the person's `~/.agent/sonny` is by the time a sky runs.
+        let _ = std::fs::create_dir_all(&dir);
         Store {
             file: Some(dir.join("haiku.json")),
         }
