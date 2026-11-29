@@ -292,18 +292,22 @@ pub struct Base {
 pub const FORK_SUFFIX: usize = ".9223372036854775807.4294967295.18446744073709551615".len();
 
 impl Base {
-    /// The base `name` running `model` at `effort` with `instructions`
+    /// The base `name` running `model` at `effort` and `speed` (none is
+    /// standard) with `instructions`
     /// and `tools`, `LOOKING` ones run in a read-only sandbox: kept when it
     /// already is that judge, made anew when it is another or an older
     /// version of it, so a changed judge takes effect. A bot of that name
     /// that is not a judge at all is refused, never deleted. `windows` is
     /// its `context_windows` setting, the person's `[context_windows]` or
-    /// null, so its window is the one the person says its model has.
+    /// null, so its window is the one the person says its model has. Its
+    /// speed, as its windows, is set on the judge kept.
+    #[allow(clippy::too_many_arguments)]
     pub async fn make(
         client: &Client,
         name: &str,
         model: &str,
         effort: Option<&str>,
+        speed: Option<&str>,
         instructions: &str,
         tools: &[&str],
         windows: &Value,
@@ -326,6 +330,10 @@ impl Base {
         }
         if !windows.is_null() {
             made["settings"]["context_windows"] = windows.clone();
+        }
+        let speed = speed.unwrap_or("standard");
+        if speed != "standard" {
+            made["settings"]["speed"] = json!(speed);
         }
         let base = |bot: &Value| {
             Ok(Self {
@@ -358,6 +366,9 @@ impl Base {
                 };
                 if had != windows {
                     settings.insert("context_windows".into(), windows.clone());
+                }
+                if bot["settings"]["speed"].as_str().unwrap_or("standard") != speed {
+                    settings.insert("speed".into(), json!(speed));
                 }
                 if !settings.is_empty() {
                     client

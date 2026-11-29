@@ -54,7 +54,7 @@ const READS: &str = ".reads";
 /// asked to check that it still holds: Codex drops a memory unused for 30,
 /// Copilot one unused for 28.
 const UNREAD_DAYS: i64 = 30;
-const USAGE: &str = "usage: memory show [SCOPE]\n       memory read NAME [SCOPE]\n       memory search WORDS... [SCOPE]\n       memory save NAME --type user|feedback|project|reference|work --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [SCOPE] -- TEXT|-\n       memory rm NAME [SCOPE]\n       memory index [SCOPE]\n       memory check [SCOPE]\n       memory said [SINCE_MS]   (Sonny: what the person wrote to any agent since then)\n       memory changed | cleanup start | cleanup finish\n       memory schedule [--model PROVIDER/MODEL [--effort LEVEL]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']\n         each run starts an agent on --model; without it, the model scheduled before\n         SCOPE: --user | --project NAME; none: the project of this folder";
+const USAGE: &str = "usage: memory show [SCOPE]\n       memory read NAME [SCOPE]\n       memory search WORDS... [SCOPE]\n       memory save NAME --type user|feedback|project|reference|work --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [SCOPE] -- TEXT|-\n       memory rm NAME [SCOPE]\n       memory index [SCOPE]\n       memory check [SCOPE]\n       memory said [SINCE_MS]   (Sonny: what the person wrote to any agent since then)\n       memory changed | cleanup start | cleanup finish\n       memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']\n         each run starts an agent on --model; without it, the model scheduled before\n         SCOPE: --user | --project NAME; none: the project of this folder";
 
 /// What fills a live fact's blanks: Sonny's templates, which the daemon
 /// links none of. Unset, as in `agent`, a live fact reads as it is written.
@@ -2199,12 +2199,13 @@ fn refuse(root: &Path, state: &Path, open: &Value, start: &str) -> Result<Value,
 /// gives it: scheduling again, say at another time, keeps its model.
 fn schedule_args(script: &Path, args: &[String], kept: &Value) -> Result<Vec<String>, String> {
     let usage = || format!("usage: {USAGE}");
-    let (mut model, mut effort, mut cron) = (None, None, None);
+    let (mut model, mut effort, mut speed, mut cron) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let slot = match flag.as_str() {
             "--model" => &mut model,
             "--effort" => &mut effort,
+            "--speed" => &mut speed,
             "--cron" => &mut cron,
             _ => return Err(usage()),
         };
@@ -2213,7 +2214,7 @@ fn schedule_args(script: &Path, args: &[String], kept: &Value) -> Result<Vec<Str
         }
         *slot = Some(it.next().ok_or_else(usage)?.clone());
     }
-    if model.is_none() && effort.is_some() {
+    if model.is_none() && (effort.is_some() || speed.is_some()) {
         return Err(usage());
     }
     let quote = format!("'{}'", script.to_string_lossy().replace('\'', r"'\''"));
@@ -2237,12 +2238,18 @@ fn schedule_args(script: &Path, args: &[String], kept: &Value) -> Result<Vec<Str
             if let Some(effort) = effort {
                 add.extend(["--effort".into(), effort]);
             }
+            if let Some(speed) = speed {
+                add.extend(["--speed".into(), speed]);
+            }
         }
         (None, kept) if kept["start"].is_object() => {
             let model = text(&kept["start"]["model"]).ok_or_else(usage)?;
             add.extend(["--start".into(), AGENT.into(), "--model".into(), model]);
             if let Some(effort) = text(&kept["start"]["effort"]) {
                 add.extend(["--effort".into(), effort]);
+            }
+            if let Some(speed) = text(&kept["start"]["speed"]) {
+                add.extend(["--speed".into(), speed]);
             }
         }
         (None, _) => {
@@ -4309,13 +4316,16 @@ mod tests {
         .unwrap();
         assert_eq!(add[3], "0 4 * * *");
         assert_eq!(add[8..10], args(&["--effort", "low"]));
+        let fast = line(&["--model", "m", "--speed", "fast"], &none).unwrap();
+        assert_eq!(fast[8..10], args(&["--speed", "fast"]));
+        assert!(line(&["--speed", "fast"], &none).is_err());
         // Without a model, the one the automation there runs on: a new
         // time is the same runs at another hour.
         let kept = json!({"name": "memory-cleanup", "bot": "memory-cleanup",
-            "start": {"model": "anthropic/opus", "effort": "high"}});
+            "start": {"model": "anthropic/opus", "effort": "high", "speed": "fast"}});
         let again = line(&["--cron", "0 5 * * *"], &kept).unwrap();
         assert_eq!(
-            again[3..10],
+            again[3..12],
             args(&[
                 "0 5 * * *",
                 "--start",
@@ -4323,7 +4333,9 @@ mod tests {
                 "--model",
                 "anthropic/opus",
                 "--effort",
-                "high"
+                "high",
+                "--speed",
+                "fast"
             ])
         );
         // Scheduled again with nothing, it keeps its time too, as an

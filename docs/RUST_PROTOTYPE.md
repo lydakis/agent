@@ -3360,7 +3360,17 @@ it stops while a step waits on its gates. A step with `background: true`
 starts a background command as a turn's call does, under `CALL:STEP`: it is
 the bot's, not the call's, so the step answers at once with its `proc:N`
 handle, which outlives the call for the model to `wait` on, and its end is
-told as any background command's. No bot has a share of its own: once the daemon's background
+told as any background command's. A foreground command step's reply hands
+its script each stream whole, since a script reads them as data, as Codex's
+code mode hands a command's raw output to its script: past the 64 KiB start
+and end the model reads, the copy the outcome keeps (protocol 107; before,
+the model's cut, its marker inside the string). A stream past what one reply
+carries (`MAX_EVENT`, 1 MiB as sent, both streams together, `stdout` first)
+is `null`, never a shortened string, and named where it is kept:
+`STREAM_file`, a file in the bot's outputs folder, or `STREAM_artifact`, the
+store's copy, which `read`'s `artifact` pages; `STREAM_dropped` counts its
+bytes that no copy holds (past 1 MiB with no outputs folder, past 1 GiB in
+one). The step's record, and the model's own calls, are as before. No bot has a share of its own: once the daemon's background
 commands, yielded ones included, are past `--max-processes` (64 a CPU by
 default), starting one more kills a command of the bot holding the most,
 the one it started or waited on least recently, never one of its 8 most
