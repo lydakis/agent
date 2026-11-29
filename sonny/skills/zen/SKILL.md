@@ -28,7 +28,7 @@ The person may ask for zen without the command, such as "let's go into zen
 on the receipts" or "focus on the release with me, hold everything else".
 Turn it on yourself with `sonny zen READING`, then carry on as if they had
 written `/zen FOCUS`. When they ask in words to leave zen, run `sonny zen
-off` and give your digest (see Ending).
+off` and give your digest (see Ending). Sonny's windows take the change when your turn ends.
 Do this only on the person's own word, never on your own or another
 agent's.
 
