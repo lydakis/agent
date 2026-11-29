@@ -1803,7 +1803,7 @@ async fn read_status(
 ) -> Result<StatusRead, String> {
     let listed = standing::list(client, &scope.glob)
         .await
-        .map_err(|_| "could not list the agents".to_owned())?;
+        .map_err(|_| "could not read the agents".to_owned())?;
     read_status_of(
         client,
         options_store,
@@ -11092,7 +11092,7 @@ impl App {
         let answer = match listing.try_recv() {
             Ok(answer) => answer,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
-            Err(_) => Err("the listing was dropped".into()),
+            Err(_) => Err("the read was dropped".into()),
         };
         self.listing = None;
         // Closed while it read: what the person did since stands.
@@ -17147,7 +17147,7 @@ impl App {
                 None if self.watch.as_ref().is_some_and(|watch| !watch.listed) => {
                     self.close_pane(false);
                     self.closed = None;
-                    self.notice = Some("could not list the agents".into());
+                    self.notice = Some("could not read the agents".into());
                 }
                 None => {}
             }

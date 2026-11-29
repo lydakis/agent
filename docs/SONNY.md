@@ -2114,7 +2114,7 @@ order beside the loop, and a message shows under the conversation at once. Older
 pages, an open card's refresh and the reads Sonny repeats every few seconds
 (tasks, the calls of agents below, their questions, margin notes) run beside it
 too, as Codex's TUI sends its ops and hears back as events. A reconnect's
-catching up (what came since the last item drawn, the turn still running, its
+read (what came since the last item drawn, the turn still running, its
 approvals and companions) is read beside the loop too, and drawn when it has
 all come. Going to another agent, a window's start and drawing the conversation
 again (`/verbose`, a theme) show at once and say `reading…` until their read
