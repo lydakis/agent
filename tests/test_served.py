@@ -1346,7 +1346,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
             time.sleep(.05)
         return path.read_text().splitlines()
 
-    def test_a_sandboxed_agent_no_one_reviews_sees_its_automations_and_adds_none(self):
+    def test_a_sandboxed_agent_no_one_reviews_sees_its_automations_and_adds_one_that_wakes_it(self):
         tools = [{**declared('automations'), 'steps': True}]
         made = self.daemon.request('create', bot='calc.lead', workspace=str(self.path),
                                    model='openai/synthetic-model', instructions='Lead.',
@@ -1358,34 +1358,28 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
                          {'automations': []})
         missing = json.loads(self.call('calc.lead', 'automations', {'read': 'watch'}))
         self.assertIn('automation_not_found', missing['detail'])
-        # One that starts an agent is a start, which leaves its sandbox, and
-        # no one reviews it.
-        starts = {'add': {'in': '5m', 'start': {'name': 'watch', 'model': 'openai/synthetic-model'},
-                          'message': 'Check.'}}
-        refused = json.loads(self.call('calc.lead', 'automations', starts))
-        self.assertEqual(refused['error'], 'escalation_refused')
-        self.assertFalse((self.path / '.agent/automations/jobs').exists())
         # One that only wakes the agent is its own state: nothing to review.
         wakes = self.call('calc.lead', 'automations', {'add': {'every': '30m', 'message': 'Check.'}})
         self.assertNotIn('escalation_refused', wakes)
         self.assertEqual(self.daemon.request('approvals', bot='calc.lead')['result']['approvals'], [])
 
     def test_an_agent_s_automation_is_judged_by_its_parts(self):
-        start = {**declared('start_task'), 'expire_ms': 2000}
+        self.daemon.request('create', bot='watch', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Watch.')
+        gate = dict(approve=['send_message'], approver='manual',
+                    declare=[{**declared('automations'), 'steps': True}])
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
-                            instructions='Lead.', approve=['start_task'], approver='manual',
-                            declare=[{**declared('automations'), 'steps': True}, start])
-        self.host()
+                            instructions='Lead.', tools=['send_message'], **gate)
+        self.keeps_its_tools(self.host(), 'calc.lead', **gate)
         # A look goes by without the gate, and so does a run of one that is
         # not there, which has no parts.
         self.assertEqual(json.loads(self.call('calc.lead', 'automations', {}))['automations'], [])
         self.assertIn('automation_not_found', self.call('calc.lead', 'automations', {'run': 'watch'}))
         self.assertEqual(self.daemon.request('approvals', bot='calc.lead')['result']['approvals'], [])
-        # An agent it starts is put to the gate as the start it is, and
-        # refused there.
-        starts = {'add': {'in': '5m', 'start': {'name': 'watch', 'model': 'openai/synthetic-model'},
-                          'message': 'Check.'}}
-        self.script.append(('automations', starts))
+        # Another agent it wakes is put to the gate as the message it is,
+        # and refused there.
+        wakes = {'add': {'in': '5m', 'agent': 'watch', 'message': 'Check.'}}
+        self.script.append(('automations', wakes))
         self.model.call_script = self.script
         turn = self.daemon.request('submit', bot='calc.lead', request_id='start', prompt='script')['result']['message']
         deadline = time.monotonic() + 30
@@ -1393,22 +1387,23 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
             self.assertLess(time.monotonic(), deadline, 'no approval was asked')
             time.sleep(.05)
         self.assertEqual((asked[0]['name'], asked[0]['arguments']),
-                         ('start_task', {'name': 'watch', 'title': 'watch', 'brief': 'Check.', 'model': 'openai/synthetic-model'}))
+                         ('send_message', {'to': 'watch', 'message': 'Check.'}))
         self.daemon.request('answer', bot='calc.lead', turn=turn, call_id=asked[0]['call_id'],
                             request=asked[0]['request'], decision='deny', by='test')
         self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
-        self.assertIn('the agent it starts (start_task) was not approved', self.output('calc.lead', turn))
+        self.assertIn('the agent it wakes (send_message) was not approved', self.output('calc.lead', turn))
         self.assertFalse((self.path / '.agent/automations/jobs').exists())
 
     def test_an_automation_s_time_stands_still_while_its_gate_weighs_it(self):
         # Its answer is due two seconds after the call; the gate takes longer.
+        self.daemon.request('create', bot='watch', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Watch.')
+        gate = dict(approve=['send_message'], approver='manual',
+                    declare=[{**declared('automations'), 'steps': True, 'expire_ms': 2000}])
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
-                            instructions='Lead.', approve=['start_task'], approver='manual',
-                            declare=[{**declared('automations'), 'steps': True, 'expire_ms': 2000},
-                                     declared('start_task')])
-        self.host()
-        self.script.append(('automations', {'add': {'in': '5m', 'message': 'Check.', 'start': {
-            'name': 'watch', 'model': 'openai/synthetic-model'}}}))
+                            instructions='Lead.', tools=['send_message'], **gate)
+        self.keeps_its_tools(self.host(), 'calc.lead', **gate)
+        self.script.append(('automations', {'add': {'in': '5m', 'message': 'Check.', 'agent': 'watch'}}))
         self.model.call_script = self.script
         turn = self.daemon.request('submit', bot='calc.lead', request_id='remove', prompt='script')['result']['message']
         deadline = time.monotonic() + 30

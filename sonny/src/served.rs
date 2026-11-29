@@ -478,7 +478,7 @@ fn automations() -> Value {
         "description": format!("Your automations, which wake an agent later, repeatedly, or when something \
             happens, even with Sonny closed. Each run gives the agent the message in its own conversation after \
             a line saying when and why, one run at a time. Add one, or remove or run one by name. {LISTS} It \
-            holds yours. The same one again changes nothing; a different one under a name in use is refused \
+            holds yours: those you added and those that wake you. The same one again changes nothing; a different one under a name in use is refused \
             with the field that differs unless replace is set. Write the message as what to check, when to \
             stop, and to remove its automation once done."),
         "parameters": {
@@ -501,30 +501,14 @@ fn automations() -> Value {
                         "commit": {"type": "string", "minLength": 1,
                             "description": "Runs when this repository gets a new commit."},
                         "agent": {"type": "string", "minLength": 1,
-                            "description": "The agent it messages; you when neither this nor start is given."},
-                        "start": {
-                            "type": "object",
-                            "properties": {
-                                "name": {"type": "string", "minLength": 1},
-                                "model": {"type": "string", "minLength": 1, "description": "PROVIDER/MODEL."},
-                                "effort": {"type": "string", "minLength": 1},
-                                "speed": {"type": "string", "enum": agent_client::config::SPEEDS}
-                            },
-                            "required": ["name", "model"],
-                            "additionalProperties": false,
-                            "description": "An agent the first run starts in your folder as a task, which later \
-                                runs message."
-                        },
+                            "description": "The agent it messages, one there already, as start_task makes one; \
+                                you when left out."},
                         "if": {"type": "string", "minLength": 1,
                             "description": "A shell command run in your folder first; it runs only if that exits \
                                 0, so a check finding nothing costs no turn."},
-                        "runs": {"type": "integer", "minimum": 1, "description": "Ends it after N messages."},
+                        "runs": {"type": "integer", "minimum": 1,
+                            "description": "Ends it once its time or event came N times, whatever each run did."},
                         "until": {"type": "string", "description": "Ends it at YYYY-MM-DD HH:MM."},
-                        "turn_budget_tokens": {"type": "integer", "minimum": 1,
-                            "description": "Caps each run's turn tokens, every request's input and history counted, \
-                                so one below the history ends each run at its first reply. Only when the person asks."},
-                        "live": {"type": "boolean",
-                            "description": "The message is a template like a live memory fact's, filled as each run starts."},
                         "replace": {"type": "boolean",
                             "description": "Replace one by this name that differs, keeping its record."},
                         "message": {"type": "string", "minLength": 1}
@@ -831,7 +815,6 @@ impl Invocation {
     fn shell(&self) -> crate::trigger::Shell {
         crate::trigger::Shell {
             agent: self.bot_id.map(|id| (self.bot.clone(), id)),
-            folder: Some(self.folder.clone()),
         }
     }
 
@@ -2491,11 +2474,6 @@ async fn automate(
     if parts.is_empty() {
         return answer(client, call, me, store, socket, place).await;
     }
-    // An agent it starts is started as start_task starts one: refused to
-    // a confined agent no one reviews.
-    if parts.iter().any(|part| part.tool == START) {
-        unreviewed(client, &bot, &Value::Null, START).await?;
-    }
     let steps = crate::exec::Steps::new(
         client.clone(),
         bot,
@@ -2574,48 +2552,17 @@ impl Part {
             arguments: json!({"to": to, "message": message}),
         }
     }
-
-    /// The agent its first run starts, as the `start_task` call its gate
-    /// judges: shaped to fit that tool's schema, which the daemon checks a
-    /// step against before any gate, so its name stands for the title an
-    /// automation's agent has none of.
-    fn start(name: &str, model: &str, effort: Option<&str>, brief: &str) -> Part {
-        let title: String = name.chars().take(crate::title::WRITTEN).collect();
-        let mut arguments = json!({"name": name, "title": title, "brief": brief});
-        if !model.is_empty() {
-            arguments["model"] = json!(model);
-        }
-        if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
-            arguments["effort"] = json!(effort);
-        }
-        Part {
-            tool: START,
-            what: "the agent it starts",
-            kind: "agents",
-            arguments,
-        }
-    }
 }
 
 /// The parts of an `add` by the agent `me`: none for one that only wakes
 /// it, else its `if` command as a `shell` call in its own sandbox, where it
-/// runs at each fire, a message to another agent as `send_message`, and an
-/// agent it starts as `start_task`.
+/// runs at each fire, and a message to another agent as `send_message`.
 fn added_parts(me: &str, add: &Value) -> Vec<Part> {
     let text = |key: &str| add[key].as_str().filter(|value| !value.is_empty());
     let message = text("message").unwrap_or_default();
     let mut parts = Vec::new();
     if let Some(command) = text("if") {
         parts.push(Part::check(command, None, false));
-    }
-    if let Some(name) = add["start"]["name"].as_str() {
-        let model = add["start"]["model"].as_str().unwrap_or_default();
-        parts.push(Part::start(
-            name,
-            model,
-            add["start"]["effort"].as_str(),
-            message,
-        ));
     }
     if let Some(to) = text("agent").filter(|to| *to != me) {
         parts.push(Part::message(to, "the agent it wakes", message));
@@ -2630,7 +2577,7 @@ fn added_parts(me: &str, add: &Value) -> Vec<Part> {
 /// store, not by name: another store sharing this HOME can have an agent
 /// of the same name.
 fn standing_parts(caller: &crate::trigger::Caller, trigger: &crate::trigger::Trigger) -> Vec<Part> {
-    use crate::trigger::{Target, Writer};
+    use crate::trigger::Writer;
     let ours = caller.store.as_deref() == Some(trigger.store_id.as_str());
     let mine = |id: i64| ours && caller.id == Some(id);
     let mut parts = Vec::new();
@@ -2638,22 +2585,12 @@ fn standing_parts(caller: &crate::trigger::Caller, trigger: &crate::trigger::Tri
         let written = matches!(&trigger.gate_by, Some(Writer::Agent(_, by)) if mine(*by));
         parts.push(Part::check(command, trigger.dir.as_deref(), !written));
     }
-    match &trigger.target {
-        Target::Start {
-            name,
-            model,
-            effort,
-            ..
-        } => parts.push(Part::start(
-            name,
-            model,
-            effort.as_deref(),
+    if !mine(trigger.bot_id) {
+        parts.push(Part::message(
+            &trigger.bot,
+            "the agent it wakes",
             &trigger.message,
-        )),
-        Target::Bot { name, id } if !mine(*id) => {
-            parts.push(Part::message(name, "the agent it wakes", &trigger.message))
-        }
-        Target::Bot { .. } => {}
+        ));
     }
     parts
 }
@@ -2678,7 +2615,6 @@ async fn automation_parts(
     // agent's shell, the agent's that shell runs as.
     let replaced = |me: &[String]| {
         (add["name"].as_str())
-            .or(add["start"]["name"].as_str())
             .or(add["agent"].as_str())
             .or(me.last().map(String::as_str))
             .unwrap_or(bot)
@@ -2998,19 +2934,21 @@ async fn answer(
                 ),
             ))?,
     };
-    // A run of an automation works for the automation: an open memory
-    // cleanup is the automation's, whichever run's agent started it, so a
-    // run that carries on one cut short changes it as its own.
+    // A night's agent of the memory cleanup works for the cleanup: an open
+    // cleanup is the cleanup's, whichever night's agent started it, so a
+    // night that carries on one cut short changes it as its own.
     let automation = if call["name"] == MEMORY
         && running["request_id"]
             .as_str()
-            .is_some_and(|r| r.starts_with(crate::trigger::SENT_PREFIX))
-        && let (Some(store_id), Ok(places), Some(id)) = (
+            .is_some_and(|r| r.starts_with(crate::cleanup::SENT_PREFIX))
+        && let (Some(store_id), Some(home), Some(id)) = (
             client.store(),
-            crate::trigger::Places::home(),
+            std::env::var_os("HOME").map(PathBuf::from),
             caller["bot_id"].as_i64(),
-        ) {
-        crate::trigger::run_of(&places, Some(store_id), &str_of(&caller["name"]), id)
+        )
+        && crate::cleanup::night_of(&home, Some(store_id), &str_of(&caller["name"]), id)
+    {
+        Some(agent_client::memory::AGENT.to_owned())
     } else {
         None
     };
@@ -4351,12 +4289,6 @@ mod tests {
                 "message": "The build is done."}),
         )
         .await;
-        let _ = add(
-            &client,
-            json!({"in": "5m", "start": {"name": "check", "model": "openai/gpt"},
-                "message": "Check it."}),
-        )
-        .await;
         let asked = asked.lock().unwrap();
         assert_eq!(
             steps_of(&asked),
@@ -4366,16 +4298,7 @@ mod tests {
                     "send_message".to_owned(),
                     json!({"to": "shop.lead", "message": "The build is done."})
                 ),
-                (
-                    START.to_owned(),
-                    json!({"name": "check", "title": "check", "brief": "Check it.", "model": "openai/gpt"})
-                ),
             ],
-            "{asked:?}"
-        );
-        // A start is judged as start_task is: its agent's sandbox read first.
-        assert!(
-            asked.iter().any(|request| request["op"] == "inspect"),
             "{asked:?}"
         );
         // Each allowed step is told how the call ended.
@@ -4384,7 +4307,7 @@ mod tests {
                 .iter()
                 .filter(|request| request["op"] == "step_result"))
             .count(),
-            3,
+            2,
             "{asked:?}"
         );
     }
@@ -4419,15 +4342,14 @@ mod tests {
 
     #[test]
     fn a_standing_automation_s_parts_are_its_add_s() {
-        use crate::trigger::{Target, Writer};
+        use crate::trigger::Writer;
         let mut trigger = crate::trigger::Trigger {
             generation: "test-1".into(),
             not_before: None,
             name: "watch".into(),
-            target: Target::Bot {
-                name: "watch".into(),
-                id: 7,
-            },
+            bot: "watch".into(),
+            bot_id: 7,
+            by: None,
             when: "every 30m".into(),
             at: None,
             commit: None,
@@ -4436,8 +4358,6 @@ mod tests {
             gate_by: None,
             runs: None,
             until: None,
-            turn_budget_tokens: None,
-            budget_counts: None,
             file: None,
             daemon: crate::trigger::Daemon {
                 store: None,
@@ -4445,7 +4365,6 @@ mod tests {
             },
             store_id: "00ab".into(),
             message: "Check.".into(),
-            live: false,
         };
         let caller = |store: &str, id: i64| crate::trigger::Caller {
             id: Some(id),
@@ -4481,18 +4400,14 @@ mod tests {
             standing_parts(&watch, &trigger)[0].arguments["sandbox_permissions"],
             "require_escalated"
         );
+        // One the agent added to wake another: the message to that one.
         trigger.gate = None;
-        trigger.target = Target::Start {
-            name: "check".into(),
-            model: "openai/gpt".into(),
-            effort: None,
-            speed: None,
-            by: Some(("watch".into(), 7)),
-            fresh: false,
-        };
+        trigger.bot = "check".into();
+        trigger.bot_id = 9;
+        trigger.by = Some(("watch".into(), 7));
         assert_eq!(
             standing_parts(&watch, &trigger),
-            [Part::start("check", "openai/gpt", None, "Check.")]
+            [Part::message("check", "the agent it wakes", "Check.")]
         );
     }
 

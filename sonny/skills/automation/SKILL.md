@@ -14,10 +14,10 @@ the job keeps its state in files in its folder and reads them each run.
 
 Give the job its own agent and folder. Make the folder in your state folder,
 `"$SONNY_STATE"/jobs/NAME`: you, your tasks and the agents you make write
-it in every permissions row, and it outlives them. Then add an automation for it with the
-automations tool: `add` with `start` (`name` NAME and `model`), which makes
-the agent at the first run with your folder's rules and skills, `cron`
-'MIN HOUR DAY MONTH WEEKDAY' and `message` MESSAGE. Automations need the
+it in every permissions row, and it outlives them. An automation messages an
+agent that is there already: start the job's agent with start_task, then add
+an automation for it with the automations tool: `add` with `agent` NAME,
+`cron` 'MIN HOUR DAY MONTH WEEKDAY' and `message` MESSAGE. Automations need the
 system's scheduler to keep the time: launchd on macOS, systemd's user manager
 on Linux. Without one `add` is refused with `automations_unsupported`, so say
 so rather than presenting a job as set up.
@@ -97,20 +97,6 @@ and a new `add` would lose it. `run` NAME runs it now, waits for the run,
 and returns its `outcome` and the `handle` of the turn it sent, to pass to
 `wait`; it says `pending` when the run has not said within 90 seconds.
 
-An automation's `turn_budget_tokens` caps each run on its own: once a call
-reaches it, the run's next call goes without tool calls, and the run ends on
-its reply. It counts every request's input, the agent's history included, so
-a cap below that history ends every run on its first reply: set one only when
-the person asks for a spending limit.
-
-When a run starts by reading data a source of the person's or a file
-already holds, add it with `live` and put that data in the message as
-blanks, as a live memory fact does: `{{ source('ci').latest.text }}`,
-`{% for pr in source('prs').topics %}...{% endfor %}`, `{{ file('state.json')
-| fromjson }}` read from your folder, `{{ now() | time }}`. Each run then
-starts with the data as it is when it fires, and spends no calls fetching
-it. A message whose blanks do not fill goes as written, with why under it.
-
 ## A job that watches for a lead
 
 A job can watch something for a lead, such as a team channel, an inbox or
@@ -128,7 +114,7 @@ Its `preferences.md` names the lead as the destination and, when the person
 wants one, a destination for urgent items, such as a direct message to the
 person.
 
-Run it often and gate each run: `add` with `start` as above, `every` `10m`,
+Run it often and gate each run: `add` with `agent` as above, `every` `10m`,
 `if` `cd "$SONNY_STATE"/jobs/NAME && ! ./quiet` and `message` MESSAGE. The
 `if` command runs in your own folder, hence the `cd`, and as your own
 commands do: in your sandbox, with your variables.

@@ -168,13 +168,6 @@ pub const MIGRATIONS: &[Migration] = &[
         id: crate::config::CHECKS_GONE,
         retire: "0.11.0",
     },
-    // Sonny's own nightly memory cleanup, scheduled before each run started
-    // an agent of its own, is scheduled again fresh, keeping its model and
-    // time (0.9.0).
-    Migration {
-        id: crate::trigger::CLEANUP_FRESH,
-        retire: "0.11.0",
-    },
     // The repositories inside an agent's folder leave its writable folders:
     // the folder is the agent's whole, as Codex's is (0.9.2).
     Migration {
@@ -290,6 +283,20 @@ pub const MIGRATIONS: &[Migration] = &[
         id: crate::lookout::subs::LEAD_TASKS_OUTLIVE_CLOSE,
         retire: "0.12.0",
     },
+    // Sonny's nightly memory cleanup, an automation before, moves to its
+    // own job on the scheduler, keeping its time, model and daemon (after
+    // 0.10.9).
+    Migration {
+        id: crate::cleanup::MOVED,
+        retire: "0.12.0",
+    },
+    // An automation that started an agent of its own messages the agent
+    // it started, and the flags automations no longer take go (after
+    // 0.10.9).
+    Migration {
+        id: crate::trigger::START_GONE,
+        retire: "0.12.0",
+    },
 ];
 
 /// The migrations of Sonny's own files beside `store` and in this HOME,
@@ -304,6 +311,7 @@ pub fn at_start(store: &Path) {
         crate::board::steps_renamed(&home);
         crate::board::work_follows_close(store, &home);
         crate::board::plain_follows_plain(store, &home);
+        crate::trigger::start_gone(&home);
     }
 }
 

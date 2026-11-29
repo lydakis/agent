@@ -1235,7 +1235,13 @@ fn read_jobs(
         let read_job = std::fs::read_to_string(entry.path())
             .ok()
             .and_then(|text| Job::read(&text))
-            .and_then(|job| Some((trigger::trigger_of(&job.program)?.0.generation, job)));
+            .and_then(|job| {
+                let generation = match trigger::trigger_of(&job.program) {
+                    Some((trigger, _)) => trigger.generation,
+                    None => job.generation.clone()?,
+                };
+                Some((generation, job))
+            });
         let Some((generation, job)) = read_job else {
             if followed.remove(name).is_some() {
                 read.push(name.to_owned());
@@ -2157,6 +2163,7 @@ mod tests {
             environment: Vec::new(),
             calendar: Vec::new(),
             watch: None,
+            generation: None,
         };
         let mut followed: HashMap<String, Followed> = (0..10_000)
             .map(|i| {
@@ -2254,6 +2261,7 @@ mod tests {
                 environment: Vec::new(),
                 calendar: Vec::new(),
                 watch: None,
+                generation: None,
             },
             generation: "g".into(),
             looked: 0,
@@ -2317,6 +2325,7 @@ mod tests {
                 environment: Vec::new(),
                 calendar: Vec::new(),
                 watch: None,
+                generation: None,
             },
             generation: "g".into(),
             looked: 0,
@@ -2367,6 +2376,7 @@ mod tests {
                 environment: Vec::new(),
                 calendar,
                 watch: None,
+                generation: None,
             },
             generation: "g".into(),
             looked: now,
@@ -2874,6 +2884,7 @@ mod tests {
                 environment: Vec::new(),
                 calendar: trigger::every("1m", 0).unwrap().entries,
                 watch: None,
+                generation: None,
             },
             generation: "g".into(),
             looked: 0,

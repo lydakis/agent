@@ -1812,15 +1812,13 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   its command, read from the daemon's `processes` every two seconds while
   it is open. `↑`/`↓` picks one, and Enter, `→` or a click opens it as a
   page, as a fact opens in `/memory`: an automation's page says, under its
-  name, whom it is for, who added it where Sonny knows, and who gets the
-  answers (one that starts its agent each run says `starts pushcheck each
-  run` and its model; an agent its first run starts is plain words until
-  it is there), then `when` as set and when it runs next (`cron 0 3 * * * ·
+  name, whom it is for and who added it, then `when` as set and when it
+  runs next (`cron 0 3 * * * ·
   next 03:00, in 15h`, `a commit lands in ~/tally`), `if` with its check
   whole and what that last said, `last` with when it last ran and the
   agent it ran in, a link, saying how it ended only when not well
   (`working` while its turn runs), `left` (`3 of 5 runs`, `until Tue 1 Dec
-  09:00`), `budget`, and then its whole message; folders are written from
+  09:00`), and then its whole message; folders are written from
   `~` and break at a `/`, and its next run is read from its schedule only
   while the page is open; a next time at or past its end reads `no run
   before it ends`, and a check that could not run is no run: `last` keeps
@@ -1859,8 +1857,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   left the command running) is the page's first link, picked: Enter
   there, or a click on its name, goes to it, and `←` or the title's `‹`
   goes back to the list. On the list and on a page `r` runs an
-  automation now, and `x` removes an automation or follow, or stops a
-  command with all it started (`stop_process`, beside the window), once
+  automation now, and `x` removes an automation or follow, turns the
+  nightly memory cleanup off, or stops a command with all it started (`stop_process`, beside the window), once
   Enter confirms; any other key keeps it. The follow Sonny keeps for a lead's tasks stays. What runs
   there while healthy asks nothing of you, so the footer leaves it out.
   What failed is listed first, with a red `✗` and the error: an automation
@@ -1870,14 +1868,17 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   sources is down (`mail is down since 11:28: exit status 3`, until the
   source works again), and a server the
   nightly memory cleanup could not read. Your own agents' failures, such as
-  the memory cleanup's, show in every window. The footer's red `✗`
+  the nightly memory cleanup's (`memory-cleanup`, a job of Sonny's
+  scheduler, with what its last night found and how its agent's turn
+  ended; its page says when it runs next, on what model, and links last
+  night's agent), show in every window. The footer's red `✗`
   counts them with the failed agents until you look here, and
   `/status` says how many under its heading, a click there opening
   `/background`. An agent sees the same in its `automations` tool, whose lines
   say how the turn their last run sent ended. Automations and follows are
   what the agents' `automations` and `follows` tools make.
 
-  ![/background listing a nightly run whose turn failed offline and a server the cleanup could not read](../docs/sonny/background-failed.png)
+  ![/background listing the nightly memory cleanup whose agent failed offline, a server the cleanup could not read, and two automations](../docs/sonny/background-failed.png)
 
   ![/background in the pane](../docs/sonny/pane-background.png)
 
@@ -1887,7 +1888,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
   ![A source's page, opened from a follow's: mail down with why and its last lines, and ci's newest word on each topic and who follows it](../docs/sonny/source-page-60.png)
 
-  ![An automation's page after a run: when it runs next, its check and what it said, its last run, what is left; and one whose agent its first run starts](../docs/sonny/automation-page-60.png)
+  ![An automation's page after a run: when it runs next, its check and what it said, its last run, what is left; one the lead added for another agent; and the nightly memory cleanup's page](../docs/sonny/automation-page-60.png)
 - `/usage` shows, in the pane beside the conversation,
   the tokens the project's agents spent in the last 24 hours, as their
   retained history records them: in all, as
