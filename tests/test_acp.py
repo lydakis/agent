@@ -151,9 +151,10 @@ class Thread:
     def ended(self, request, session):
         """A prompt answered once its message is in, then the work it
         joined, on `session`, to its end: the answer, the session's updates
-        from when it was sent, and the state that says how the work ended,
-        the first end after the session showed the prompt's message (which
-        a command Sonny answers itself ends before its answer)."""
+        from when it was sent through that end, and the state that says how
+        the work ended, the first end after the session showed the prompt's
+        message (which a command Sonny answers itself ends before its
+        answer)."""
         seen = self.log[self.sent_at.get(request, len(self.log)):]
 
         def finished():
@@ -166,17 +167,21 @@ class Thread:
                     if m.get('method') == 'session/update' and m['params']['sessionId'] == session]
             shown = [i for i, u in enumerate(mine) if u['sessionUpdate'] in ('user_message', 'session_message')
                      and u.get('messageId') == answers[0]['result']['messageId']]
-            ends = [u for u in mine[shown[0]:] if u['sessionUpdate'] == 'state_update' and 'stopReason' in u] \
-                if shown else []
-            return (answers[0], ends[0]) if ends else None
+            ends = [n for n, u in enumerate(mine) if n >= shown[0] and u['sessionUpdate'] == 'state_update'
+                    and 'stopReason' in u] if shown else []
+            # Through the end only: the daemon can answer the prompt after
+            # its work ended and what came next began.
+            return (answers[0], mine[ends[0]], mine[:ends[0] + 1]) if ends else None
 
         got = finished()
         while got is None:
             seen += self.until(lambda _: True)
             got = finished()
-        updates = [m['params']['update'] for m in seen
-                   if m.get('method') == 'session/update' and m['params']['sessionId'] == session]
-        return got[0], updates, got[1]
+        if got[1] is None:
+            updates = [m['params']['update'] for m in seen
+                       if m.get('method') == 'session/update' and m['params']['sessionId'] == session]
+            return got[0], updates, None
+        return got[0], got[2], got[1]
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
@@ -737,8 +742,13 @@ class AcpTests(ModelFixture):
             states = [u['state'] for u in updates if u['sessionUpdate'] == 'state_update']
             said = [u for u in updates if u['sessionUpdate'] == 'agent_message_chunk']
             return said and states and states[-1] == 'idle'
-        while not shown_done(thread.updates(child)):
-            self.assertLess(time.monotonic(), deadline, thread.updates(child))
+        def mirrored():
+            return [u['state']['state'] for u in thread.updates(session)
+                    if u['sessionUpdate'] == 'subagent_update' and 'state' in u]
+        # Its state shows on the lead's session too, sent just after its
+        # own session's.
+        while not (shown_done(thread.updates(child)) and mirrored()[-1:] == ['idle']):
+            self.assertLess(time.monotonic(), deadline, (thread.updates(child), mirrored()))
             try:
                 thread.log.append(thread.messages.get(timeout=1))
             except queue.Empty:
@@ -749,10 +759,6 @@ class AcpTests(ModelFixture):
         self.assertRegex(brief['messageId'], r'^calc\.fix/\d+$')
         self.assertIn('Fix calc.py.', brief['content'][0]['text'])
         self.assertTrue([u for u in mine if u['sessionUpdate'] == 'agent_message_chunk'])
-        # Its state shows on the lead's session too.
-        mirrored = [u['state']['state'] for u in thread.updates(session)
-                    if u['sessionUpdate'] == 'subagent_update' and 'state' in u]
-        self.assertEqual(mirrored[-1], 'idle')
         # It takes a cancel, and nothing else.
         refused, _ = thread.answer_of(thread.ask('session/prompt', {
             'sessionId': child, 'prompt': [{'type': 'text', 'text': 'how is it going?'}]}))
