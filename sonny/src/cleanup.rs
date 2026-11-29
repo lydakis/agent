@@ -462,8 +462,7 @@ fn night(home: &Path, schedule: &Schedule) -> Result<(), String> {
     trigger::runtime()?.block_on(async {
         // Whether there is work is asked before the daemon is: a quiet
         // night costs no daemon start when memory alone says so.
-        let carried = state.running.as_ref().is_some_and(|n| n.handle.is_some());
-        if !carried {
+        if asks_memory_first(&state) {
             match crate::said::changed(home, &root).await {
                 Ok(_) => {}
                 Err(why) if why.starts_with("unchanged:") => {
@@ -478,6 +477,14 @@ fn night(home: &Path, schedule: &Schedule) -> Result<(), String> {
         client.close().await;
         done
     })
+}
+
+/// Whether a run asks memory if there is work before it starts a night:
+/// not while a night is under way, which is carried on whatever memory
+/// says, its handle kept or not, as its ask goes again under the same
+/// request, which the daemon answers with the turn it already took.
+fn asks_memory_first(state: &State) -> bool {
+    state.running.is_none()
 }
 
 async fn tonight(
@@ -1008,6 +1015,25 @@ mod tests {
         );
         assert_eq!(moving(&theirs, Some("openai/mini")), Moving::NotOurs);
         assert_eq!(moving(&args(&["/bin/sh"]), None), Moving::NotOurs);
+    }
+
+    #[test]
+    fn a_night_under_way_is_carried_on_though_its_handle_was_never_kept() {
+        // A quiet night asks memory first.
+        assert!(asks_memory_first(&State::default()));
+        // Its ask went, but the run stopped before it kept the turn: the
+        // turn may have committed everything, so memory says unchanged,
+        // and the night is carried on all the same.
+        let state = State {
+            running: Some(Night {
+                n: 3,
+                bot: "memory-cleanup-3".into(),
+                id: Some(7),
+                ..Night::default()
+            }),
+            ..State::default()
+        };
+        assert!(!asks_memory_first(&state));
     }
 
     #[test]
