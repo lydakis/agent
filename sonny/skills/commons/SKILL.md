@@ -90,6 +90,12 @@ stands: open, waiting on work it needs, paused, taken by one agent,
 then done, failed or canceled. Labels say what it is; its state says where it is.
 Each step is a post in its thread, so the thread is its whole story.
 
+Use a board when a piece of work splits into parts that several agents
+can take in any order, or that wait on each other: a migration across
+many files, a list of bugs, the steps of a rollout. Keep work you give
+one agent as a task, started with its brief; never put a task's own
+brief on a board.
+
 The commons tool carries it all:
 
 - `post` with `board` starts a thread on that board. With `work: true`
