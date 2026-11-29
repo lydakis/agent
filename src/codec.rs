@@ -114,7 +114,7 @@ pub struct Declares {
 /// `schema` with every `maxLength` left out, or `None` when it names none:
 /// a copy only where something changes. Only keywords are read as
 /// keywords, so a property named `maxLength` stays.
-fn unbounded(schema: &Value) -> Option<Value> {
+pub fn unbounded(schema: &Value) -> Option<Value> {
     let Value::Object(map) = schema else {
         return None;
     };

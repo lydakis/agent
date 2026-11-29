@@ -1549,8 +1549,18 @@ impl Provider {
                         .reasoning
                         .map(|effort| json!({"effort":effort,"summary":"auto"})),
                     // Strict, as Codex sends a turn's output schema: the
-                    // reply follows the schema exactly.
+                    // reply follows the schema exactly. Where tools go
+                    // without `maxLength` ([`Self::declares`]), so does
+                    // the reply's schema.
                     text: request.output_schema.map(|schema| {
+                        let unbounded = (self.declares().lengthless)
+                            .then(|| serde_json::from_str::<Value>(schema.get()).ok())
+                            .flatten()
+                            .and_then(|parsed| crate::codec::unbounded(&parsed));
+                        let schema = match &unbounded {
+                            Some(unbounded) => json!(unbounded),
+                            None => json!(schema),
+                        };
                         json!({"format":{"type":"json_schema","name":"output",
                             "schema":schema,"strict":true}})
                     }),
@@ -3693,6 +3703,63 @@ mod tests {
                     assert!(plain.get("text").is_none());
                 }
             }
+        }
+    }
+
+    /// A turn's output schema on Bedrock's OpenAI routes goes without
+    /// `maxLength`, as their tools do; OpenAI's own API gets it as written.
+    #[test]
+    fn bedrock_gpt_is_asked_for_a_reply_without_max_length() {
+        let transport = Transport::new(64, 1).unwrap();
+        let schema = RawValue::from_string(
+            r#"{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","maxLength":65536},"b":{"type":"array","items":{"type":"string","minLength":1,"maxLength":20000}}}}"#
+                .into(),
+        )
+        .unwrap();
+        let written: Value = serde_json::from_str(schema.get()).unwrap();
+        let tools = RawValue::from_string("[]".into()).unwrap();
+        for (base, lengthless) in [
+            ("https://bedrock-mantle.us-east-1.api.aws/openai/v1", true),
+            (
+                "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+                true,
+            ),
+            ("https://api.openai.com/v1", false),
+        ] {
+            let provider = Provider::new(transport.clone(), Family::Responses, base, None).unwrap();
+            let mut prefix = provider
+                .prefix(&Request {
+                    model: "openai.gpt-6-sol",
+                    instructions: "i",
+                    reasoning: None,
+                    tools: &tools,
+                    allow_tool_calls: true,
+                    output_schema: Some(&*schema),
+                    web_search: false,
+                    fallback_credit: None,
+                    effort_marks: false,
+                    asker: Asker::Waits,
+                    cache_key: None,
+                    items: Items::empty(),
+                    chain: None,
+                    route: None,
+                    sent: None,
+                })
+                .unwrap();
+            prefix.extend_from_slice(b"]}");
+            let sent: Value = serde_json::from_slice(&prefix).unwrap();
+            let expected = match lengthless {
+                true => json!({"type":"object","additionalProperties":false,"required":["a","b"],
+                    "properties":{"a":{"type":"string"},
+                        "b":{"type":"array","items":{"type":"string","minLength":1}}}}),
+                false => written.clone(),
+            };
+            assert_eq!(
+                sent["text"],
+                json!({"format":{"type":"json_schema","name":"output",
+                    "schema":expected,"strict":true}}),
+                "{base}"
+            );
         }
     }
 
