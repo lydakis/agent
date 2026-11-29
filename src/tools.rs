@@ -861,8 +861,8 @@ pub struct Registry {
     daemon: Arc<Daemon>,
     /// Request encodings per (family, selection); see `encoded`.
     encodings: Encodings,
-    /// Bytes of tool output being redacted off the runtime at once; see
-    /// `off_runtime`.
+    /// Bytes of tool output being made into results off the runtime at
+    /// once; see `off_runtime`.
     heavy: Arc<Semaphore>,
     /// How a bot's own tools reach the daemon, as that bot ([`Agents`]).
     requests: Option<Requests>,
@@ -969,28 +969,13 @@ impl Drop for Queued {
         }
     }
 }
-#[derive(Clone)]
-struct Credential {
-    name: String,
-    value: String,
-}
-
-/// Values that never appear in tool output and never reach a shell's
-/// environment. Shared, so a login re-read while the daemon runs is
-/// redacted from then on; earlier values stay listed. Readers take the
-/// current set and let the lock go, so a scan of a large output on a
-/// blocking thread never holds up a refresh on the runtime's; a change
-/// copies the set if a scan still reads it.
+/// Variables that never reach a shell's environment: the daemon's own
+/// keys and configuration, and what `[shell_environment_policy]` excludes.
+/// Shared, so a provider bound while the daemon runs withholds its key's
+/// variable from then on. What a command prints is shown as it printed it,
+/// as Codex shows a command's output.
 #[derive(Clone, Default)]
-pub struct Credentials(Arc<std::sync::RwLock<Arc<CredentialSet>>>);
-
-#[derive(Clone, Default)]
-struct CredentialSet {
-    /// Longer values first, so a shorter old token cannot mask only a prefix
-    /// of a new token. Refreshes pay for insertion; tool output stays sorted.
-    values: Vec<Credential>,
-    names: Vec<String>,
-}
+pub struct Credentials(Arc<std::sync::RwLock<Vec<String>>>);
 
 /// Whether a variable's `name` matches `pattern`: `*` any run of
 /// characters and `?` any one, in any ASCII case, as Codex matches its
@@ -1024,166 +1009,47 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|c| *c == '*')
 }
 
-/// The most held back for whole credentials across a stream's cut.
-const CREDENTIAL_HOLD: usize = 64 * 1024;
-
 impl Credentials {
-    pub fn set(&self, name: &str, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
-        let set = Arc::make_mut(&mut guard);
-        if set
-            .values
-            .iter()
-            .any(|c| c.name == name && c.value == value)
-        {
-            return;
-        }
-        if !set.names.iter().any(|existing| existing == name) {
-            set.names.push(name.to_owned());
-        }
-        let index = set.values.partition_point(|c| c.value.len() > value.len());
-        set.values.insert(
-            index,
-            Credential {
-                name: name.to_owned(),
-                value: value.to_owned(),
-            },
-        );
-    }
-    /// Keep a variable out of shell environments without a value to
-    /// redact: configuration the daemon read for itself.
+    /// Keep the variable `name` out of shell environments.
     pub fn withhold(&self, name: &str) {
-        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
-        let set = Arc::make_mut(&mut guard);
-        if !set.names.iter().any(|existing| existing == name) {
-            set.names.push(name.to_owned());
+        let mut names = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.to_owned());
         }
     }
     pub fn names(&self) -> Vec<String> {
-        self.current().names.clone()
-    }
-    /// The set as it is now, the lock held only to take it.
-    fn current(&self) -> Arc<CredentialSet> {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
-    /// `text` with each of the daemon's own credentials' values replaced.
-    /// Only those: what a program prints of its own secrets is shown as it
-    /// printed it, as Codex shows a command's output.
-    pub fn redact(&self, text: String) -> String {
-        replace_values(&self.current(), text)
-    }
-    /// How many of `text`'s last bytes could begin a credential that more
-    /// output would finish: what a stream holds back until it can redact.
-    /// A whole credential across the cut is held with them.
-    fn unfinished(set: &CredentialSet, text: &[u8]) -> usize {
-        let values = || {
-            set.values
-                .iter()
-                .map(|credential| credential.value.as_bytes())
-        };
-        let started = values()
-            .filter_map(|value| {
-                (1..value.len().min(text.len() + 1))
-                    .rev()
-                    .find(|&n| text.ends_with(&value[..n]))
-            })
-            .max()
-            .unwrap_or(0);
-        // A whole credential across the cut is held with what follows it:
-        // the start held may finish a longer one, which whole-text
-        // redaction replaces first. Past `CREDENTIAL_HOLD` of such, as in a
-        // run of one that ends with its own start, it is shown whole.
-        let start = text.len() - started;
-        let mut cut = start;
-        while let Some(first) = values()
-            .filter_map(|value| {
-                let from = (cut + 1).saturating_sub(value.len());
-                let to = (cut + value.len() - 1).min(text.len());
-                let window = text.get(from..to)?;
-                let at = window.windows(value.len()).position(|w| w == value)?;
-                Some(from + at)
-            })
-            .min()
-        {
-            cut = first;
-            if start - cut > CREDENTIAL_HOLD {
-                break;
-            }
-        }
-        if start - cut <= CREDENTIAL_HOLD {
-            return text.len() - cut;
-        }
-        let mut cut = start;
-        while let Some(end) = values()
-            .filter_map(|value| {
-                let from = (cut + 1).saturating_sub(value.len());
-                let to = (cut + value.len() - 1).min(text.len());
-                let window = text.get(from..to)?;
-                let start = window.windows(value.len()).position(|w| w == value)?;
-                Some(from + start + value.len())
-            })
-            .max()
-        {
-            cut = end;
-        }
-        text.len() - cut
-    }
 }
 
-/// Each credential's value in `text` replaced, longer values first.
-fn replace_values(set: &CredentialSet, mut text: String) -> String {
-    for credential in &set.values {
-        if text.contains(&credential.value) {
-            text = text.replace(&credential.value, REDACTED);
-        }
-    }
-    text
-}
-
-/// A stream redacted piece by piece exactly as [`Credentials::redact`]
-/// would redact it whole: what was read is held back only while its end
-/// may begin a credential, so how the stream is cut never changes what is
-/// found.
-pub struct Redacting {
-    credentials: Credentials,
-    /// Read and not yet redacted.
+/// A stream decoded piece by piece exactly as it would be decoded whole: a
+/// character cut at a piece's end waits for the rest of it, so how the
+/// stream is cut never changes what is read.
+#[derive(Default)]
+pub struct Decoding {
+    /// Read and not yet decoded.
     held: Vec<u8>,
 }
 
-impl Redacting {
-    pub fn new(credentials: Credentials) -> Self {
-        Redacting {
-            credentials,
-            held: Vec::new(),
-        }
-    }
-
+impl Decoding {
     /// `bytes`, the stream's next, and what before them was held: as much
-    /// as can be told now, redacted.
+    /// as can be told now, as text.
     pub fn feed(&mut self, bytes: &[u8]) -> String {
         self.held.extend_from_slice(bytes);
-        let set = self.credentials.current();
-        // A character cut at the piece's end waits for the rest of it,
-        // whatever came before.
         let whole = self.held.len() - unfinished_char(&self.held);
-        let kept = Credentials::unfinished(&set, &self.held[..whole]).min(whole);
-        let rest = self.held.split_off(whole - kept);
-        let read = std::mem::replace(&mut self.held, rest);
-        replace_values(&set, text_of(read))
+        let rest = self.held.split_off(whole);
+        text_of(std::mem::replace(&mut self.held, rest))
     }
 
-    /// Begin again after a gap in the stream: what was held, and what was
-    /// read before, no longer bear on what comes next.
+    /// Begin again after a gap in the stream: what was held no longer
+    /// bears on what comes next.
     pub fn restart(&mut self) {
-        *self = Redacting::new(self.credentials.clone());
+        self.held.clear();
     }
 
-    /// What is still held, at the stream's end, redacted.
+    /// What is still held, at the stream's end, as text.
     pub fn finish(self) -> String {
-        replace_values(&self.credentials.current(), text_of(self.held))
+        text_of(self.held)
     }
 }
 
@@ -1215,8 +1081,9 @@ fn unfinished_char(bytes: &[u8]) -> usize {
     0
 }
 
-/// What the daemon writes in place of a credential's value: named as its
-/// own, so no one reads it as a program masking what it printed.
+/// What the daemon writes in place of a provider's key in an error's
+/// detail it reports: named as its own, so no one reads it as the
+/// provider masking what it sent.
 pub const REDACTED: &str = "[redacted by agent]";
 
 /// What an agent asks of the daemon with its own tools: what its shell's
@@ -1546,6 +1413,10 @@ pub struct Outcome {
     /// The call failed: an error, or a command that did not succeed. Set by
     /// whoever ran it, never read back from the output's text.
     pub failed: bool,
+    /// Retained streams that no copy holds whole: each one's name and how
+    /// many of its bytes none holds. Not recorded: what it says is for the
+    /// call's own reply.
+    pub dropped: Vec<(&'static str, u64)>,
 }
 impl Outcome {
     /// The pictures among its parts.
@@ -1573,6 +1444,7 @@ impl Outcome {
             files: Files::default(),
             parts: Vec::new(),
             failed: false,
+            dropped: Vec::new(),
         }
     }
 }
@@ -1980,10 +1852,9 @@ impl Registry {
         self.environment = Arc::new(environment);
         self
     }
-    /// Share a credential set that others may add to later, such as a login
-    /// that is re-read while the daemon runs.
-    /// Exact occurrences of these values are redacted from tool results and the
-    /// named variables are removed from shell environments.
+    /// Share a set of withheld variables that others may add to later, such
+    /// as a provider bound while the daemon runs: the named variables are
+    /// removed from shell environments.
     pub fn with_credentials(mut self, credentials: Credentials) -> Self {
         self.credentials = credentials;
         self
@@ -2041,10 +1912,6 @@ impl Registry {
     pub fn schemas(&self) -> Vec<ToolSchema> {
         self.tools.iter().map(|t| self.schema_of(*t)).collect()
     }
-    fn redact(&self, text: String) -> String {
-        self.credentials.redact(text)
-    }
-
     // Full access to this configured registry, within caller host permissions.
     // Validate arguments before recording intent so invalid calls never dispatch.
     pub fn prepare(&self, name: &str, args: &str) -> Result<Prepared> {
@@ -2749,7 +2616,7 @@ impl Registry {
         mut slot: Option<Slot>,
     ) -> Result<Outcome> {
         match tool {
-            Prepared::Echo(text) => Ok(Outcome::text(self.redact(text))),
+            Prepared::Echo(text) => Ok(Outcome::text(text)),
             Prepared::Shell {
                 background: true, ..
             } => fail("background_requires_runtime"),
@@ -2829,7 +2696,7 @@ impl Registry {
                     .await
                     .map_err(|_| Error::new("io_error"))??;
                 let (kind, size, picture) = match paged {
-                    Paged::Text(page) => return Ok(Outcome::text(self.redact(page))),
+                    Paged::Text(page) => return Ok(Outcome::text(page)),
                     Paged::Binary {
                         kind,
                         size,
@@ -2939,7 +2806,7 @@ impl Registry {
     /// it kept as the `text` artifact past that.
     fn fetched(&self, page: fetch::Page) -> Outcome {
         let mut artifacts = Vec::new();
-        let mut text = self.redact(page.text);
+        let mut text = page.text;
         // Kept as a shell stream is: at most its first and last `KEPT_END`.
         let mut dropped = 0;
         if text.len() > ARTIFACT_BYTES {
@@ -2963,7 +2830,7 @@ impl Registry {
         let mut output = json!({"url":page.url,"status":page.status,
             "content_type":page.content_type,"text":shown});
         if let Some(title) = page.title {
-            output["title"] = json!(self.redact(title));
+            output["title"] = json!(title);
         }
         if page.cut {
             output["cut"] = json!("the page ends past 4 MiB; only its start was read");
@@ -2974,21 +2841,8 @@ impl Registry {
             files: Files::default(),
             parts: Vec::new(),
             failed: !success,
+            dropped: Vec::new(),
         }
-    }
-
-    /// A client's answer to a call, as the model reads it: each text (the
-    /// output, an error's detail, or a later text part) redacted, and whole:
-    /// what it keeps is the client's to decide, within the request line
-    /// that carries it. Off the runtime's thread when large.
-    pub async fn answered(&self, texts: Vec<String>) -> Result<Vec<String>> {
-        let bytes = texts.iter().map(String::len).sum();
-        self.off_runtime(bytes, move |registry| {
-            (texts.into_iter())
-                .map(|text| registry.redact(text))
-                .collect()
-        })
-        .await
     }
 
     fn shell_outcome(
@@ -3000,15 +2854,23 @@ impl Registry {
     ) -> Outcome {
         let mut artifacts = Vec::new();
         let mut files = Files::default();
+        let mut lost = Vec::new();
         let mut preview = |name: &'static str, mut captured: Captured| {
             let spilled = captured.spilled.take();
             let total = captured.len() as u64 + captured.dropped;
             let (bytes, dropped) = captured.finish(spilled.is_some());
+            let unkept = match &spilled {
+                Some(spilled) => total.saturating_sub(spilled.saved),
+                None => dropped,
+            };
+            if unkept > 0 {
+                lost.push((name, unkept));
+            }
             // Reuse the pipe buffer for ordinary UTF-8 output. Invalid
             // bytes still get the same lossy decoding as before.
             let text = String::from_utf8(bytes)
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-            let mut text = self.redact(text);
+            let mut text = text;
             // Written whole to a file as it ran: the file is the stream's
             // retained copy, and the bytes here only what the model sees.
             if let Some(spilled) = spilled {
@@ -3054,6 +2916,7 @@ impl Registry {
             files,
             parts: Vec::new(),
             failed: !success,
+            dropped: lost,
         }
     }
 
@@ -3129,8 +2992,6 @@ impl Registry {
             let (mut stdout, mut stderr, exit, elapsed) = {
                 // Held until the command and the sandbox around it are
                 // gone, and taken before the slot, so no slot waits on it.
-                // Both go before the output is redacted, so a result
-                // waiting for that holds no process budget.
                 let mut hold = crate::sandbox::hold_for(sandbox.as_deref()).await;
                 let slot = match held {
                     Some(slot) => slot,
@@ -3208,7 +3069,7 @@ impl Registry {
                 };
                 drop(queued);
                 // The slot and the sandbox's hold go once the command is
-                // done, before its output is redacted.
+                // done.
                 let (mut stdout, mut stderr, exit, elapsed) = {
                     let slot = slot.map_err(|_| Error::new("tool_scheduler_closed"))?;
                     let mut held = crate::sandbox::hold_for(sandbox.as_deref()).await;
@@ -3310,7 +3171,7 @@ impl Registry {
     }
 
     /// Where command or terminal `id` runs and the last `count` lines it
-    /// wrote, redacted, while it runs, with no lines for one whose output
+    /// wrote, while it runs, with no lines for one whose output
     /// goes nowhere (a detached one); None once it has ended, or for one
     /// an earlier daemon started, whose folder is not known here.
     pub fn output(&self, id: i64, count: usize) -> Option<(Option<PathBuf>, Option<Vec<String>>)> {
@@ -3318,7 +3179,7 @@ impl Registry {
             .and_then(|stop| stop.peek.clone())
             .or_else(|| terminal::peek(&self.terminals, id))?;
         let discarded = peek.0.lock().unwrap_or_else(|e| e.into_inner()).discarded;
-        let lines = (!discarded).then(|| peek.lines(count, &self.credentials));
+        let lines = (!discarded).then(|| peek.lines(count));
         Some((peek.folder(), lines))
     }
 
@@ -3609,30 +3470,9 @@ impl Peek {
         ring.folder.clone()
     }
 
-    /// Keep `bytes`, the next output of the stream `redacting` reads,
-    /// redacted as that stream goes before any of it is kept: a credential
-    /// cut across reads is held until it is whole, so letting older output
-    /// go can never show part of one. Only the newest [`PEEK_BYTES`] are
-    /// kept.
-    pub fn feed(&self, redacting: &mut Redacting, bytes: &[u8]) {
-        let text = redacting.feed(bytes);
-        if !text.is_empty() {
-            self.push(text.as_bytes());
-        }
-    }
-
-    /// The stream `redacting` reads ended: keep what it still held,
-    /// redacted.
-    pub fn end(&self, redacting: &mut Redacting) {
-        let fresh = Redacting::new(redacting.credentials.clone());
-        let text = std::mem::replace(redacting, fresh).finish();
-        if !text.is_empty() {
-            self.push(text.as_bytes());
-        }
-    }
-
-    /// Keep `bytes`, already redacted: only the newest [`PEEK_BYTES`].
-    fn push(&self, bytes: &[u8]) {
+    /// Keep `bytes`, the command's next output: only the newest
+    /// [`PEEK_BYTES`].
+    pub fn feed(&self, bytes: &[u8]) {
         let bytes = &bytes[bytes.len().saturating_sub(PEEK_BYTES)..];
         let mut ring = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let over = (ring.bytes.len() + bytes.len()).saturating_sub(PEEK_BYTES);
@@ -3646,15 +3486,14 @@ impl Peek {
 
     /// Its last `count` lines that hold anything, oldest first, as text:
     /// escape sequences and control characters left out, a line a
-    /// carriage return rewrote as it ended. What [`Self::feed`] kept is
-    /// redacted already; `credentials` redacts it again for any added
-    /// since. A line cut where older output was let go is left out.
-    pub fn lines(&self, count: usize, credentials: &Credentials) -> Vec<String> {
+    /// carriage return rewrote as it ended. A line cut where older output
+    /// was let go is left out.
+    pub fn lines(&self, count: usize) -> Vec<String> {
         let (bytes, cut) = {
             let ring = self.0.lock().unwrap_or_else(|e| e.into_inner());
             (ring.bytes.iter().copied().collect::<Vec<u8>>(), ring.cut)
         };
-        let text = credentials.redact(plain_output(&bytes));
+        let text = plain_output(&bytes);
         let mut lines: Vec<&str> = text.split('\n').collect();
         if cut && !lines.is_empty() {
             lines.remove(0);
@@ -4047,13 +3886,6 @@ fn page<'a>(
     Ok(output)
 }
 
-/// Redaction for runtime-produced text, such as artifact pages.
-impl Registry {
-    pub fn redact_text(&self, text: String) -> String {
-        self.redact(text)
-    }
-}
-
 fn resolve(workspace: &Path, path: &str) -> PathBuf {
     workspace.join(path)
 }
@@ -4116,7 +3948,7 @@ fn truncate(text: &str, dropped: u64) -> String {
 }
 
 /// Head and tail of an oversized output, saying what is `retained`. One
-/// that redaction left within a preview is shown whole, with the same word.
+/// within a preview is shown whole, with the same word.
 fn truncated(text: &str, retained: &str) -> String {
     if text.len() <= PREVIEW_BYTES {
         return format!(
@@ -4141,13 +3973,12 @@ fn load_average() -> Option<f64> {
     (read == 1).then_some(load[0])
 }
 
-/// Output up to this many bytes is redacted on the runtime's thread: about
-/// half a millisecond with the default fields and blocks and a few
-/// credentials. Past it the scans take milliseconds (8 ms a MiB), so they
-/// run on a blocking thread.
+/// Output up to this many bytes becomes a result on the runtime's thread.
+/// Past it, decoding and copying the streams runs on a blocking thread: a
+/// MiB of invalid UTF-8 takes most of a millisecond to decode.
 const INLINE_BYTES: usize = 64 * 1024;
 
-/// Bytes of output redacted on blocking threads at once: a few of the
+/// Bytes of output worked on by blocking threads at once: a few of the
 /// largest results for each logical CPU, so a burst of large outputs waits
 /// its turn rather than taking every blocking thread.
 fn heavy_bytes() -> usize {
@@ -4180,7 +4011,7 @@ impl Registry {
             work(&registry)
         })
         .await
-        .map_err(|_| Error::new("tool_redaction_failed"))
+        .map_err(|_| Error::new("tool_outcome_failed"))
     }
 }
 
@@ -4193,9 +4024,9 @@ struct Captured {
     head: Vec<u8>,
     tail: std::collections::VecDeque<u8>,
     dropped: u64,
-    /// Where the whole stream goes once it passes the bound, the stream's
-    /// name, and what redacts it there.
-    spill: Option<(Spill, &'static str, Credentials)>,
+    /// Where the whole stream goes once it passes the bound, and the
+    /// stream's name.
+    spill: Option<(Spill, &'static str)>,
     /// What writes it there, once it has passed.
     writer: Option<Writer>,
     /// How many of a command's streams are waiting for their writer to
@@ -4203,9 +4034,8 @@ struct Captured {
     waiting: Arc<std::sync::atomic::AtomicUsize>,
     /// The file that holds it, once its writer is done.
     spilled: Option<Spilled>,
-    /// Where its newest output is kept for a client to look at, and what
-    /// redacts this stream on its way there.
-    peek: Option<(Peek, Redacting)>,
+    /// Where its newest output is kept for a client to look at.
+    peek: Option<Peek>,
 }
 
 /// The most a retained stream's file holds: `SPILL_BYTES` of output, each
@@ -4282,14 +4112,13 @@ impl Captured {
     fn spilling(
         spill: Option<&Spill>,
         stream: &'static str,
-        registry: &Registry,
         waiting: &Arc<std::sync::atomic::AtomicUsize>,
         peek: Option<&Peek>,
     ) -> Self {
         Captured {
-            spill: spill.map(|spill| (spill.clone(), stream, registry.credentials.clone())),
+            spill: spill.map(|spill| (spill.clone(), stream)),
             waiting: waiting.clone(),
-            peek: peek.map(|peek| (peek.clone(), Redacting::new(registry.credentials.clone()))),
+            peek: peek.cloned(),
             ..Captured::default()
         }
     }
@@ -4301,7 +4130,7 @@ impl Captured {
             if self.len() + bytes.len() <= ARTIFACT_BYTES {
                 return;
             }
-            let Some((spill, stream, credentials)) = self.spill.take() else {
+            let Some((spill, stream)) = self.spill.take() else {
                 return;
             };
             // Past the bound nothing was dropped yet: the head and tail are
@@ -4310,7 +4139,7 @@ impl Captured {
             first.extend_from_slice(&self.head);
             first.extend(self.tail.iter());
             let (pieces, received) = tokio::sync::mpsc::channel(SPILL_PIECES);
-            let done = tokio::spawn(spill_stream(spill, stream, credentials, first, received));
+            let done = tokio::spawn(spill_stream(spill, stream, first, received));
             self.writer = Some(Writer {
                 pieces: Some(pieces),
                 pending: None,
@@ -4382,7 +4211,7 @@ impl Captured {
     }
 }
 
-/// Write a stream whole to its file in `spill`'s folder, redacted as it
+/// Write a stream whole to its file in `spill`'s folder, as text as it
 /// goes: `first`, then each piece as it comes, up to `SPILL_BYTES`. None
 /// when the folder may not hold it or a write fails, the file removed, and
 /// the stream's bounded copy is kept as before. The disk is used only on
@@ -4391,15 +4220,13 @@ impl Captured {
 async fn spill_stream(
     spill: Spill,
     stream: &'static str,
-    credentials: Credentials,
     first: Vec<u8>,
     mut pieces: tokio::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Option<Spilled> {
     let folder = spill.folder.clone();
-    let mut file =
-        tokio::task::spawn_blocking(move || SpillFile::open(&spill, stream, credentials))
-            .await
-            .ok()??;
+    let mut file = tokio::task::spawn_blocking(move || SpillFile::open(&spill, stream))
+        .await
+        .ok()??;
     let mut batch = vec![first];
     loop {
         let (back, full) = tokio::task::spawn_blocking(move || {
@@ -4437,12 +4264,12 @@ async fn spill_stream(
 struct SpillFile {
     path: PathBuf,
     out: std::io::BufWriter<std::fs::File>,
-    redacting: Redacting,
+    decoding: Decoding,
     saved: u64,
 }
 
 impl SpillFile {
-    fn open(spill: &Spill, stream: &'static str, credentials: Credentials) -> Option<Self> {
+    fn open(spill: &Spill, stream: &'static str) -> Option<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         if !(spill.usable)() {
             return None;
@@ -4458,18 +4285,18 @@ impl SpillFile {
         Some(SpillFile {
             path,
             out: std::io::BufWriter::with_capacity(256 << 10, file),
-            redacting: Redacting::new(credentials),
+            decoding: Decoding::default(),
             saved: 0,
         })
     }
 
-    /// Write `batch`, redacted, up to `SPILL_BYTES`: whether that bound
+    /// Write `batch`, as text, up to `SPILL_BYTES`: whether that bound
     /// was reached, or None, the file removed, when a write failed.
     fn write(&mut self, batch: &[Vec<u8>]) -> Option<bool> {
         use std::io::Write;
         for bytes in batch {
             let fits = (bytes.len() as u64).min(SPILL_BYTES - self.saved) as usize;
-            let told = self.redacting.feed(&bytes[..fits]);
+            let told = self.decoding.feed(&bytes[..fits]);
             if self.out.write_all(told.as_bytes()).is_err() {
                 let _ = std::fs::remove_file(&self.path);
                 return None;
@@ -4489,11 +4316,11 @@ impl SpillFile {
         let SpillFile {
             path,
             mut out,
-            redacting,
+            decoding,
             saved,
         } = self;
         let written = (|| {
-            out.write_all(redacting.finish().as_bytes())?;
+            out.write_all(decoding.finish().as_bytes())?;
             out.flush()?;
             out.get_ref().sync_all()?;
             std::fs::File::open(folder)?.sync_all()
@@ -4513,17 +4340,16 @@ async fn capture(pipe: &mut (impl AsyncRead + Unpin), captured: &mut Captured) -
     if room > 0 {
         match &mut captured.peek {
             // Read as it comes, so a client looking sees it at once.
-            Some((peek, redacting)) => {
+            Some(peek) => {
                 let mut chunk = vec![0; room.min(64 * 1024)];
                 while captured.head.len() < KEPT_END {
                     let room = (KEPT_END - captured.head.len()).min(chunk.len());
                     let read = pipe.read(&mut chunk[..room]).await?;
                     if read == 0 {
-                        peek.end(redacting);
                         return Ok(());
                     }
                     captured.head.extend_from_slice(&chunk[..read]);
-                    peek.feed(redacting, &chunk[..read]);
+                    peek.feed(&chunk[..read]);
                 }
             }
             None => {
@@ -4541,13 +4367,10 @@ async fn capture(pipe: &mut (impl AsyncRead + Unpin), captured: &mut Captured) -
     loop {
         let read = pipe.read(&mut chunk).await?;
         if read == 0 {
-            if let Some((peek, redacting)) = &mut captured.peek {
-                peek.end(redacting);
-            }
             return Ok(());
         }
-        if let Some((peek, redacting)) = &mut captured.peek {
-            peek.feed(redacting, &chunk[..read]);
+        if let Some(peek) = &captured.peek {
+            peek.feed(&chunk[..read]);
         }
         if captured.spill.is_some() || captured.writer.is_some() {
             captured.spill(&chunk[..read]).await;
@@ -4718,8 +4541,8 @@ pub struct Tracked {
 }
 
 /// Start a command in a new session for a service that must outlive the
-/// turn and the daemon. Its output is discarded: a log the daemon wrote would
-/// bypass credential redaction, so a command that wants one redirects itself.
+/// turn and the daemon. Its output is discarded: a command that wants a log
+/// redirects itself.
 /// No process slot applies to it; a lasting one does. Tracked, it is a proc
 /// handle its agent or a person stops, and its end goes to `done` once
 /// nothing it left in its group runs; the pull cord kills it either way. An
@@ -5378,8 +5201,8 @@ async fn shell(
         .ok_or(Error::new("shell_spawn_failed"))?;
     let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (mut out, mut err) = (
-        Captured::spilling(spill, "stdout", registry, &waiting, peek),
-        Captured::spilling(spill, "stderr", registry, &waiting, peek),
+        Captured::spilling(spill, "stdout", &waiting, peek),
+        Captured::spilling(spill, "stderr", &waiting, peek),
     );
     let status = {
         let reads =
@@ -5490,43 +5313,30 @@ mod tests {
     }
 
     #[test]
-    fn a_commands_peek_keeps_its_newest_lines_plain_and_redacted() {
-        let credentials = Credentials::default();
-        credentials.set("TOKEN", "sk-fake9fake9fake9fake9");
+    fn a_commands_peek_keeps_its_newest_lines_plain() {
         let feed = |pieces: &[&[u8]]| {
             let peek = Peek::default();
-            let mut redacting = Redacting::new(credentials.clone());
             for piece in pieces {
-                peek.feed(&mut redacting, piece);
+                peek.feed(piece);
             }
-            (peek, redacting)
+            peek
         };
-        let (peek, _) = feed(&[
+        let peek = feed(&[
             b"\x1b[1mbuilding\x1b[0m\n\x1b]0;title\x07step 1\rstep 2\r\n",
             b"\n\tkey: sk-fake9fake9fake9fake9\n",
         ]);
         assert_eq!(
-            peek.lines(10, &credentials),
-            ["building", "step 2", " key: [redacted by agent]"]
+            peek.lines(10),
+            ["building", "step 2", " key: sk-fake9fake9fake9fake9"]
         );
-        assert_eq!(peek.lines(1, &credentials), [" key: [redacted by agent]"]);
+        assert_eq!(peek.lines(1), [" key: sk-fake9fake9fake9fake9"]);
         // Past the bound, only the newest are kept, and the first line,
         // cut where the older went, is left out.
-        let (peek, _) = feed(&[&[b'x'; PEEK_BYTES], b"key: sk-fake9fake9fake9fake9\nlast\n"]);
-        assert_eq!(peek.lines(10, &credentials), ["last"]);
-        // A secret cut across reads is held until it is whole, never
-        // kept in part, and what is held at the end is kept redacted.
-        let (peek, mut redacting) =
-            feed(&[b"token sk-fake9fa", b"ke9fake9fake9 ok\nnext sk-fake9"]);
-        assert_eq!(
-            peek.lines(10, &credentials),
-            ["token [redacted by agent] ok", "next"]
-        );
-        peek.end(&mut redacting);
-        assert_eq!(
-            peek.lines(10, &credentials),
-            ["token [redacted by agent] ok", "next sk-fake9"]
-        );
+        let peek = feed(&[&[b'x'; PEEK_BYTES], b"key: sk-fake9fake9fake9fake9\nlast\n"]);
+        assert_eq!(peek.lines(10), ["last"]);
+        // A character cut across reads reads whole.
+        let peek = feed(&[b"caf\xc3", b"\xa9 ok\nnext"]);
+        assert_eq!(peek.lines(10), ["café ok", "next"]);
     }
 
     #[tokio::test]
@@ -5723,8 +5533,8 @@ mod tests {
             ));
             (run, running)
         };
-        // Output past what is redacted inline keeps the result in hand
-        // after the process ends.
+        // Output past the preview keeps the result in hand after the
+        // process ends.
         let lifted = registry.place();
         let (first, running) = start(
             "sleep 0.5; head -c 200000 /dev/zero | tr '\\0' a",
@@ -5862,26 +5672,14 @@ mod tests {
         assert!(Registry::new("mcp").is_err());
         assert_eq!(Registry::new("read").unwrap().names(), ["read"]);
     }
+    /// Only names are withheld, each once, in the order they came.
     #[test]
-    fn only_the_daemons_own_credentials_are_redacted() {
+    fn withheld_names_are_kept_once_in_order() {
         let credentials = Credentials::default();
-        credentials.set("OPENAI_API_KEY", "sk-fake1fake1fake1fake1");
-        let redact = |text: &str| credentials.redact(text.to_owned());
-        assert_eq!(
-            redact("export OPENAI_API_KEY=sk-fake1fake1fake1fake1; echo ok"),
-            "export OPENAI_API_KEY=[redacted by agent]; echo ok"
-        );
-        // What a program prints of its own secrets is shown as it printed
-        // it, as Codex shows a command's output: no name or block is
-        // guessed at, so a masked value is always the program's own.
-        for printed in [
-            r#"{"AccessKeyId": "example1example1", "SecretAccessKey": "fake2fake2fake2"}"#,
-            "aws_secret_access_key = fake4fake4fake4\n",
-            "'secret_access_key': '[REDACTED]'\n",
-            "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n",
-        ] {
-            assert_eq!(redact(printed), printed);
+        for name in ["OPENAI_API_KEY", "AWS_PROFILE", "OPENAI_API_KEY"] {
+            credentials.withhold(name);
         }
+        assert_eq!(credentials.names(), ["OPENAI_API_KEY", "AWS_PROFILE"]);
     }
     /// No agent has a share of its own: once the daemon's background
     /// commands are past its process bound, the agent holding the most
@@ -6218,127 +6016,20 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A stream redacted piece by piece reads as the whole redacted at
-    /// once, however it is cut: a credential that spans pieces is still
-    /// redacted.
-    #[test]
-    fn a_stream_redacted_in_pieces_reads_as_the_whole_redacted() {
-        let credentials = Credentials::default();
-        credentials.set("TOKEN", "tok3n-fake-fake-fake9");
-        credentials.set("KEY", "abc123def456ghi");
-        let text = "start tok3n-fake-fake-fake9 é\npassword: fake8fake8fake8\n\
-            export AWS_SESSION_TOKEN=abc123def456ghi\n\
-            -----BEGIN RSA PRIVATE KEY-----\nMIIEsecret\n-----END RSA PRIVATE KEY-----\n\
-            end tok3n-fake-fake-fake9";
-        let whole = credentials.redact(text.to_owned());
-        assert!(!whole.contains("fake9") && !whole.contains("abc123"));
-        assert!(whole.contains("fake8fake8fake8") && whole.contains("MIIEsecret"));
-        for size in 1..=text.len() {
-            let mut redacting = Redacting::new(credentials.clone());
-            let mut out = String::new();
-            for piece in text.as_bytes().chunks(size) {
-                out.push_str(&redacting.feed(piece));
-            }
-            out.push_str(&redacting.finish());
-            assert_eq!(out, whole, "in pieces of {size}");
-        }
-    }
     /// Text cut anywhere reads as the whole: a character cut at a piece's
     /// end is finished by the next, whatever invalid bytes came before.
     #[test]
     fn a_stream_cut_inside_a_character_reads_as_the_whole() {
-        let credentials = Credentials::default();
         let text = b"before\xff after\xc3\xa9 end \xf0\x9f\x98\x80 \xe2\x82";
         let whole = String::from_utf8_lossy(text).into_owned();
         for size in 1..=text.len() {
-            let mut redacting = Redacting::new(credentials.clone());
+            let mut decoding = Decoding::default();
             let mut out = String::new();
             for piece in text.chunks(size) {
-                out.push_str(&redacting.feed(piece));
+                out.push_str(&decoding.feed(piece));
             }
-            out.push_str(&redacting.finish());
+            out.push_str(&decoding.finish());
             assert_eq!(out, whole, "in pieces of {size}");
-        }
-    }
-    /// Texts built from the pieces of credentials, quotes, escapes, line
-    /// ends and long runs read the same redacted piece by piece as whole,
-    /// however they are cut.
-    #[test]
-    fn mixed_texts_redact_in_pieces_as_whole() {
-        let credentials = Credentials::default();
-        credentials.set("TOKEN", "tok3n-fake-fake-fake9");
-        credentials.set("LONG", "abc123def456");
-        credentials.set("SHORT", "Xabc123");
-        let parts: [&str; 18] = [
-            "\"",
-            "'",
-            "\\",
-            "\n",
-            " ",
-            ",",
-            "k7k7k7k7",
-            "é",
-            "word ",
-            "=",
-            "x",
-            "tok3n-fake-",
-            "fake-fake9",
-            "Xabc",
-            "123",
-            "def456",
-            "\r",
-            "\t",
-        ];
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for _ in 0..100 {
-            let mut text = String::new();
-            for _ in 0..(next() % 40) {
-                match next() % 10 {
-                    0 => text.push_str(&"k7".repeat(1 + (next() % 4000) as usize)),
-                    1 => text.push_str(&"y".repeat((next() % 6000) as usize)),
-                    _ => text.push_str(parts[(next() % parts.len() as u64) as usize]),
-                }
-            }
-            let whole = credentials.redact(text.clone());
-            for size in [
-                1 + (next() % 7) as usize,
-                64 + (next() % 4096) as usize,
-                9000,
-            ] {
-                let mut redacting = Redacting::new(credentials.clone());
-                let mut out = String::new();
-                for piece in text.as_bytes().chunks(size) {
-                    out.push_str(&redacting.feed(piece));
-                }
-                out.push_str(&redacting.finish());
-                assert!(out == whole, "in pieces of {size}: {text:?}");
-            }
-        }
-    }
-    /// A credential that begins a longer one cut across pieces waits for
-    /// it: the longer is redacted first, as in the whole text.
-    #[test]
-    fn a_credential_inside_a_longer_one_cut_across_pieces_waits_for_it() {
-        let credentials = Credentials::default();
-        credentials.set("LONG", "abc123def456");
-        credentials.set("SHORT", "Xabc123");
-        for text in ["Xabc123def456", "Xabc123 then Xabc123def456 end"] {
-            let whole = credentials.redact(text.to_owned());
-            for size in 1..=text.len() {
-                let mut redacting = Redacting::new(credentials.clone());
-                let mut out = String::new();
-                for piece in text.as_bytes().chunks(size) {
-                    out.push_str(&redacting.feed(piece));
-                }
-                out.push_str(&redacting.finish());
-                assert_eq!(out, whole, "in pieces of {size}");
-            }
         }
     }
     /// A piece handed to a stream's writer while it has no room stays
@@ -6453,8 +6144,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// A stream past the bound goes whole to its file in the bot's outputs
-    /// folder as the command runs, redacted, every byte of its middle with
-    /// it; the result names the file and keeps no cut copy. A folder its
+    /// folder as the command runs, as it was printed, every byte of its
+    /// middle with it; the result names the file and keeps no cut copy. A folder its
     /// commands may write gets nothing, the cut copy kept as before.
     #[cfg(unix)]
     #[tokio::test]
@@ -6463,8 +6154,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("outputs")).unwrap();
         let registry = Registry::new("shell").unwrap();
-        registry.credentials.set("TOKEN", "tok3n-fake-fake-fake9");
-        // 3 MiB of numbered lines, a credential among them.
+        // 3 MiB of numbered lines, a withheld credential's value among
+        // them, which is kept as printed, as Codex keeps a command's output.
+        registry.credentials.withhold("TOKEN");
         let command = "for i in $(seq 1 30000); do printf 'line %06d %0100d\\n' $i 0; \
             [ $i = 15000 ] && echo tok3n-fake-fake-fake9; done; echo err >&2";
         let spill = |usable: bool| Spill {
@@ -6498,14 +6190,13 @@ mod tests {
         let whole = std::fs::read_to_string(file).unwrap();
         let lines: Vec<&str> = whole.lines().collect();
         assert_eq!(lines.len(), 30001);
-        assert_eq!(lines[15000], REDACTED);
+        assert_eq!(lines[15000], "tok3n-fake-fake-fake9");
         assert!(
             lines[..15000]
                 .iter()
                 .enumerate()
                 .all(|(n, line)| line.starts_with(&format!("line {:06} ", n + 1)))
         );
-        assert!(!whole.contains("tok3n"));
         let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
         let shown = value["stdout"].as_str().unwrap();
         assert!(
@@ -6531,49 +6222,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!Path::new(&file).exists());
-        // Redaction that leaves less than a preview shows it whole, the
-        // file still named.
-        registry
-            .credentials
-            .set("SESAME", &format!("a{}", "0".repeat(1000)));
-        let secrets =
-            "v=$(printf 'a%01000d' 0); for i in $(seq 1 1200); do printf 'sesame=%s\\n' $v; done";
-        let outcome = registry
-            .foreground(
-                secrets.into(),
-                dir.clone(),
-                Some(60_000),
-                Vec::new(),
-                None,
-                registry.place(),
-                tokio::sync::oneshot::channel().0,
-                Some(spill(true)),
-            )
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
-        let shown = value["stdout"].as_str().unwrap();
-        assert!(shown.len() < PREVIEW_BYTES, "{}", shown.len());
-        assert!(
-            shown.starts_with("sesame=[redacted by agent]\n"),
-            "{}",
-            &shown[..60]
-        );
-        assert!(shown.contains("bytes not shown here: they are in this stream's file"));
-        assert!(shown.ends_with("the full output is retained: see this result's artifacts and read them with the read tool ...]"));
-        let [(_, file)] = &outcome.files[..] else {
-            panic!("{:?}", &outcome.files[..]);
-        };
-        let whole = std::fs::read_to_string(file).unwrap();
-        assert_eq!(whole, "sesame=[redacted by agent]\n".repeat(1200));
-        let file = file.clone();
-        drop(outcome);
-        for _ in 0..100 {
-            if !Path::new(&file).exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         // A folder the bot's commands may write holds nothing.
         let outcome = run(spill(false)).await.unwrap();
         assert!(outcome.files.is_empty());

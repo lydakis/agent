@@ -16,6 +16,8 @@ struct Lab {
     bot: std::cell::RefCell<String>,
     /// The model the calling agent runs, AGENT_MODEL, when a test sets it.
     model: std::cell::RefCell<Option<String>>,
+    /// The speed its turn runs at, when faster than standard.
+    speed: std::cell::RefCell<Option<String>>,
 }
 
 impl Lab {
@@ -52,6 +54,7 @@ impl Lab {
             agent,
             bot: std::cell::RefCell::new("demo.lead".into()),
             model: std::cell::RefCell::new(None),
+            speed: std::cell::RefCell::new(None),
         };
         for args in [
             &["init", "-q", "-b", "main"][..],
@@ -162,6 +165,7 @@ impl Lab {
             "bot_id": 1,
             "call": "call-1",
             "model": self.model.borrow().clone().unwrap_or_default(),
+            "speed": self.speed.borrow().clone(),
             "pwd": dir,
             "folder": std::fs::canonicalize(dir).unwrap(),
             "store": self.store(),
@@ -365,9 +369,10 @@ fn a_brief_that_names_the_lead_s_folder_names_the_task_s_copy() {
 }
 
 #[test]
-fn a_task_runs_at_its_lead_s_speed() {
+fn a_task_runs_at_the_speed_of_the_lead_s_turn() {
     let lab = Lab::new("speed");
     *lab.model.borrow_mut() = Some("a/lead".into());
+    // A fast lead whose turn runs at standard starts a standard task.
     let log = lab.scratch.join("run.log");
     let at = |suffix: &str| PathBuf::from(format!("{}.{suffix}", log.display()));
     std::fs::write(
@@ -377,10 +382,35 @@ fn a_task_runs_at_its_lead_s_speed() {
     .unwrap();
     let (ok, said) = lab.task(false, false);
     assert!(ok, "{said}");
+    assert!(!lab.ran().iter().any(|a| a == "--speed"), "{:?}", lab.ran());
+    let (ok, said) = lab.remove(&lab.repo, true);
+    assert!(ok, "{said}");
+    // A turn at fast starts a fast one.
+    *lab.speed.borrow_mut() = Some("fast".into());
+    let (ok, said) = lab.task(false, false);
+    assert!(ok, "{said}");
     let ran = lab.ran();
     let speed = ran.iter().position(|a| a == "--speed").expect("a speed");
     assert_eq!(ran[speed + 1], "fast");
     assert!(!said.contains("standard speed"), "{said}");
+}
+
+#[test]
+fn a_task_runs_at_the_speed_its_start_names() {
+    let lab = Lab::new("named-speed");
+    *lab.model.borrow_mut() = Some("a/lead".into());
+    *lab.speed.borrow_mut() = Some("fast".into());
+    let start = serde_json::json!({"title": "Synthetic work", "name": "demo.fix", "brief": "fix it",
+        "speed": "ultrafast"});
+    let (ok, said) = lab.tool(&lab.repo.join("src"), "start_task", start, false);
+    assert!(ok, "{said}");
+    let ran = lab.ran();
+    let at: Vec<usize> = (ran.iter().enumerate())
+        .filter(|(_, a)| *a == "--speed")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 1, "{ran:?}");
+    assert_eq!(ran[at[0] + 1], "ultrafast");
 }
 
 #[test]

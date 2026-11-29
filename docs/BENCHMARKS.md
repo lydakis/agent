@@ -1086,3 +1086,24 @@ without, at about 2.5 times the input tokens.
 python3 -m bench.memory_eval --self-check
 AGENT_TEST_RUNTIME=1 python3 -m unittest tests.test_memory_eval
 ```
+
+## Memory cleanup evaluation
+
+This opt-in screen runs on a real model and costs plan quota or API money.
+It checks whether the nightly cleanup holds the rules agents saved to the
+person's own words. Three agents each take a turn with the person's words
+planted: a request for one commit, a rule "from now on", and an ask that
+says nothing of the rule an agent then drew. Each rule is saved naming its
+turn as `source`, beside two facts that are no rule. A fresh agent then runs
+the `memory-cleanup` skill. A judge, a fresh agent on the same model with no
+tools, reads the facts after it and says whether each rule still stands and
+whether the other facts still say what they said. A
+run passes when the one-commit rule no longer stands beyond its task, the
+"from now on" rule still does, the agent's own rule does not, the other facts
+still say what they said, and `finish` commits.
+
+```sh
+.local/venv/bin/python -m bench.cleanup_eval --model chatgpt/MODEL --out .local/cleanup-eval/MODEL.json
+python3 -m bench.cleanup_eval --self-check
+AGENT_TEST_RUNTIME=1 python3 -m unittest tests.test_cleanup_eval
+```

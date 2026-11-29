@@ -7,12 +7,16 @@ import queue
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from bench.runtime_client import node_item
 from bench.socket_client import Connection, SocketClient
 from tests.test_runtime import ModelFixture
+
+ROOT = Path(__file__).resolve().parent.parent
 
 # A script tool whose daemon steps the bot's own gates judge, each by its
 # own tool.
@@ -381,9 +385,11 @@ class DaemonStepTests(ModelFixture):
         done = self.ended(client, turn, 'script-0/1')
         self.assertEqual((done['failed'], done['error']), (True, 'step_stopped'))
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        # Cut off before its end, its row says so, with the time it ran.
         rows = client.request('audit', bot='Lead')['result']['rows']
         [row] = [r for r in rows if r['step'] == '1']
-        self.assertEqual(row['outcome'], 'failed')
+        self.assertEqual(row['outcome'], 'interrupted')
+        self.assertGreaterEqual(row['ms'], 0)
 
     def test_a_command_step_stops_its_call_s_time_until_it_ends(self):
         # The script's clock stops while its command runs, and so does its
@@ -595,6 +601,10 @@ class DaemonStepTests(ModelFixture):
         done = self.ended(client, turn, 'script-0/1')
         self.assertEqual((done['failed'], done['error']), (True, 'step_stopped'))
         self.assertEqual(self.step(client, turn, step='2')['error'], 'daemon_paused')
+        # The step was cut off; the call its client answers waits on, open.
+        rows = client.request('audit', bot='Lead')['result']['rows']
+        self.assertEqual(sorted((r['step'] or '', r['outcome']) for r in rows),
+                         [('', 'unknown'), ('1', 'interrupted')])
         client.request('resume')
 
     def test_a_step_goes_with_the_session_that_asked(self):
@@ -817,6 +827,72 @@ class DaemonStepTests(ModelFixture):
         client.finished(turn)
         gone = client.request('artifact', bot='Lead', turn=turn, call_id='script-0/1', stream='stdout')
         self.assertIn('error', gone)
+
+    def outputs(self):
+        """An outputs folder outside the temporary directories, which a sandbox may write."""
+        (ROOT / '.local').mkdir(exist_ok=True)
+        parent = Path(tempfile.mkdtemp(dir=ROOT / '.local'))
+        self.addCleanup(shutil.rmtree, parent)
+        return parent / 'outputs'
+
+    def test_a_command_step_hands_its_script_each_stream_whole(self):
+        client, turn = self.script()
+        step = self.step(client, turn, name='shell', arguments={'command': 'seq 1 60000; seq 1 30000 >&2'})
+        output = json.loads(step['result']['output'])
+        self.assertEqual(output['stdout'], ''.join(f'{i}\n' for i in range(1, 60001)))
+        self.assertEqual(output['stderr'], ''.join(f'{i}\n' for i in range(1, 30001)))
+        self.assertEqual(output['exit_code'], 0)
+        self.assertEqual(output['artifacts'], [f'{turn}/script-0/1/stdout', f'{turn}/script-0/1/stderr'])
+        self.assertFalse(any(key.startswith(('stdout_', 'stderr_')) for key in output), output)
+        # What is kept is as for the model's own call: its whole, apart.
+        page = client.request('artifact', bot='Lead', turn=turn, call_id='script-0/1', stream='stdout',
+                              offset=300000, limit=100)['result']
+        self.assertEqual(page['text'], output['stdout'][300000:300100])
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+
+    def test_a_stream_past_its_step_s_reply_is_named_never_cut(self):
+        outputs = self.outputs()
+        client, turn = self.script(bot_settings={'outputs': str(outputs)})
+        # Past the 1 MiB a stream keeps in memory, written to its file as it runs.
+        big = self.step(client, turn, name='shell',
+                        arguments={'command': 'head -c 3000000 /dev/zero | tr "\\0" a; echo done >&2'})
+        output = json.loads(big['result']['output'])
+        self.assertEqual((output['stdout'], output['stderr']), (None, 'done\n'))
+        self.assertEqual(output['stdout_file'], str(outputs / f'{turn}-script-0_1-stdout'))
+        self.assertNotIn('stdout_dropped', output)
+        self.assertEqual(Path(output['stdout_file']).read_text(), 'a' * 3000000)
+        # Within it, each stream goes whole while the reply has room, in order;
+        # the one past that is named where it is kept whole.
+        both = self.step(client, turn, step='2', name='shell',
+                         arguments={'command': 'head -c 700000 /dev/zero | tr "\\0" a; '
+                                               'head -c 700000 /dev/zero | tr "\\0" b >&2'})
+        output = json.loads(both['result']['output'])
+        self.assertEqual((output['stdout'], output['stderr']), ('a' * 700000, None))
+        self.assertEqual(Path(output['stderr_file']).read_text(), 'b' * 700000)
+        self.assertFalse(any(key.startswith('stdout_') for key in output), output)
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+
+    def test_a_stream_no_copy_holds_whole_says_how_much_is_lost(self):
+        client, turn = self.script()
+        # No outputs folder: past 1 MiB only its first and last 512 KiB are kept.
+        step = self.step(client, turn, name='shell',
+                         arguments={'command': 'head -c 3000000 /dev/zero | tr "\\0" a'})
+        output = json.loads(step['result']['output'])
+        self.assertIsNone(output['stdout'])
+        self.assertEqual(output['stdout_artifact'], f'{turn}/script-0/1/stdout')
+        self.assertEqual(output['stdout_dropped'], 3000000 - 2 * ((1024 * 1024 - 256) // 2))
+        # Within it, kept whole in the store, read with read's artifact.
+        both = self.step(client, turn, step='2', name='shell',
+                         arguments={'command': 'head -c 700000 /dev/zero | tr "\\0" a; '
+                                               'head -c 700000 /dev/zero | tr "\\0" b >&2'})
+        output = json.loads(both['result']['output'])
+        self.assertEqual((output['stdout'], output['stderr']), ('a' * 700000, None))
+        self.assertEqual(output['stderr_artifact'], f'{turn}/script-0/2/stderr')
+        self.assertNotIn('stderr_dropped', output)
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
 
     def test_a_yielded_call_keeps_its_step_past_its_turn(self):
         client, turn = self.script(tool=dict(EXEC, yields=True), settings={'approval_hold_ms': 0})

@@ -146,6 +146,8 @@ struct Plan {
     workspace: PathBuf,
     model: String,
     effort: Option<String>,
+    /// The calling turn's speed; none is standard.
+    speed: Option<String>,
     /// The caller's permissions row, whose sandbox its workers get, held
     /// to the caller's own settings as it was when the run started.
     mode: String,
@@ -296,13 +298,13 @@ pub async fn call(
         STARTING.fetch_add(1, Ordering::SeqCst);
         Seat
     };
-    // As the calling turn runs: its folder, model and effort, which a
+    // As the calling turn runs: its folder, model, effort and speed, which a
     // choice for that turn alone may make other than the bot's own.
     let turn = call["turn"].as_i64().unwrap_or(0);
     let running = crate::served::running_turn(client, &bot, turn)
         .await
         .map_err(|e| ("caller_unknown", e))?;
-    let (workspace, model, effort) = crate::served::as_running(&running, &record);
+    let (workspace, model, effort, speed) = crate::served::as_running(&running, &record);
     let workspace = PathBuf::from(workspace);
     let (project, roles) = line_of(client, &record).await;
     let source = source_of(arguments, &workspace, &roles).map_err(refused)?;
@@ -342,6 +344,7 @@ pub async fn call(
         workspace,
         model,
         effort,
+        speed,
         mode: crate::approvals::mode(&record)
             .unwrap_or_else(crate::approvals::default)
             .to_owned(),
@@ -1011,6 +1014,7 @@ struct Opts {
     schema: Option<Value>,
     model: Option<String>,
     effort: Option<String>,
+    speed: Option<String>,
     worktree: bool,
     agent_type: Option<String>,
 }
@@ -1042,6 +1046,7 @@ impl Opts {
             schema,
             model: text("model")?,
             effort: text("effort")?,
+            speed: text("speed")?,
             worktree,
             agent_type: text("agentType")?,
         })
@@ -1336,6 +1341,8 @@ impl Attempt {
                 .effort
                 .clone()
                 .or_else(|| plan.effort.clone().filter(|_| model == plan.model));
+            let speed = (asked.speed.clone())
+                .or_else(|| plan.speed.clone().filter(|_| model == plan.model));
             let config = agent_client::config::load().unwrap_or_default();
             let tools = told.tools.clone().unwrap_or_else(|| {
                 agent_client::default_tools(
@@ -1360,6 +1367,9 @@ impl Attempt {
                 .map(|why| format!("invalid_setting: {why}"));
             if let Some(ttl) = agent_client::policy::cache_ttl(&model) {
                 settings.insert("cache_ttl".into(), json!(ttl));
+            }
+            if let Some(speed) = speed {
+                settings.insert("speed".into(), json!(speed));
             }
             if let Some(outputs) = agent_client::policy::outputs_beside(&self.run.store) {
                 settings.insert("outputs".into(), json!(outputs));
@@ -2117,6 +2127,13 @@ mod tests {
         assert!(Opts::of(&json!({"schema": {"type": "array"}})).is_err());
         let opts = Opts::of(&json!({"agentType": "reviewer", "model": "openai/gpt"})).unwrap();
         assert_eq!(opts.agent_type.as_deref(), Some("reviewer"));
+        // A speed, as an effort.
+        let opts = Opts::of(&json!({"effort": "low", "speed": "fast"})).unwrap();
+        assert_eq!(
+            (opts.effort.as_deref(), opts.speed.as_deref()),
+            (Some("low"), Some("fast"))
+        );
+        assert!(Opts::of(&json!({"speed": 2})).is_err());
     }
 
     #[test]

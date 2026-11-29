@@ -13885,3 +13885,182 @@ checked to differ.
   is served, to start the ladder over; the cooldowns are a map by model,
   kept in memory and shared by the provider's clones, holding only models
   whose tier capacity refused.
+
+## A command step hands its script each stream whole
+
+2026-11-29, Linux container, release builds of main 98d7abc and this
+branch, alternating. A foreground `shell` step's reply now carries each
+stream whole, up to what one reply line carries, where main's carried the
+model's 64 KiB start and end; past that a stream is `null` and named.
+Objective: a script reads a command's output as data, whole. Guardrails:
+echo steps and fleet step throughput unchanged; the store unchanged (2.0
+store jobs a step, as before); memory bounded by the 1 MiB reply.
+
+`bench.big_steps` (new), one bot, 30 steps a case after 3 warm-ups, two
+rounds each side (p50 ms, peak RSS MiB, reply bytes):
+
+| Case | main p50 | head p50 | main peak | head peak | main reply | head reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| echo | 0.87 to 0.93 | 1.03 to 1.26 | 20.5 | 20.7 | 81 | 81 |
+| `seq 1 60000` (349 KB) | 6.8 to 8.0 | 12.5 to 14.5 | 24.0 | 25.6 | 90,342 | 469,099 |
+| 700 KB stdout | 6.4 to 7.1 | 12.8 to 14.7 | 22.7 | 24.5 | 65,868 | 700,205 |
+| 700 KB each stream | 10.5 to 11.2 | 17.7 to 20.1 | 24.0 | 25.6 | 131,556 | 700,275 |
+| 3 MB stdout, no outputs folder | 74.0 to 76.6 | 76.8 to 77.8 | 30.5 | 27.7 | 65,929 | 278 |
+| 349 KB, outputs folder | 6.6 | 11.9 to 12.9 | 21.6 | 22.9 | 90,423 | 469,180 |
+| 3 MB, outputs folder | 81.0 to 81.4 | 79.5 to 81.4 | 26.4 | 26.3 | 65,950 | 372 |
+
+- **A step that now carries 5 to 10 times the bytes takes about 5 to 7 ms
+  more through this Python harness,** whose stdio client parses and
+  queues every line. Peak memory is up 1 to 2 MiB while one runs: the
+  whole copy taken before the store packs it.
+- **Where the time goes,** timed on a bare socket (send to first byte,
+  first to last byte, the client's `json.loads`, `bench.step_stages`; medians of six
+  alternating rounds, 30 steps each, after the two changes below):
+
+  | Step | Daemon, main to head | Transfer, added | Client parse, main to head |
+  | --- | ---: | ---: | ---: |
+  | 349 KB stdout (`seq`) | 6.96 to 8.88 ms (+1.92) | +0.23 | 0.39 to 2.00 (+1.62) |
+  | 700 KB stdout | 6.94 to 8.61 ms (+1.67) | +0.47 | 0.14 to 1.52 (+1.39) |
+  | 10 KB stdout | 4.42 to 4.19 ms (-0.23) | 0 | 0 |
+
+  What the daemon adds is copying and escaping the bytes: the whole copy
+  taken before the store packs it (0.04 to 0.15 ms for 470 KB), the
+  output's JSON text (0.5 ms), and that text escaped into the reply line
+  (0.6 ms), since the protocol carries a tool's output as a string.
+- **Two changes made it faster** (George, 11-29: "if we can do faster,
+  let's do faster"). The reply's size is counted from a byte table
+  (`escaped_twice`, 0.33 to 0.06 ms for 470 KB). The reply line is written
+  off the runtime thread in one pass (`framed`: the output serialized
+  straight into the line's escaping writer) and sent as a ready frame,
+  where before it was a value the session copied twice and encoded on
+  the runtime thread every bot shares. Together they took the daemon's
+  share from about +3 ms to about +1.8 ms.
+- **Past the reply, no cost:** a 3 MB stream replies in a few hundred
+  bytes, naming its file or its store copy, as fast as main.
+- **Echo steps are unchanged.** `bench.steps_fleet` at 1,000 bots, 5
+  steps each, six rounds each side: step p50 145 to 172 ms (main) against
+  141 to 177 (head), p99 170 to 203 against 171 to 213, peak RSS 88 to 93
+  MiB against 87 to 92, daemon thread CPU share 0.38 to 0.52 against 0.40
+  to 0.49, 2.0 store jobs a step on both.
+
+The four matched screens, as the Perf workflow runs them (`bench.perf_gate`
+over two alternating rounds, admission four), main 98d7abc against this
+branch:
+
+| Bench | Measure | main | head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 31.58 | 35.805 | +13.4% |
+| admission | burst submit p99, ms | 3.948 | 4.668 | +18.3% |
+| completion | release to terminal p99, ms | 12.342 | 11.303 | -8.4% |
+| footprint | idle RSS, MiB | 17.971 | 18.082 | +0.6% |
+| footprint | per idle bot, KiB | 2.022 | 1.696 | -16.1% |
+| footprint | RSS after a turn each, MiB | 38.24 | 35.777 | -6.4% |
+| footprint | CPU per turn, ms | 0.796 | 0.852 | +7.0% |
+| footprint | written to disk per turn, KiB | 48.672 | 47.164 | -3.1% |
+| lifecycle | CPU, s | 0.625 | 0.58 | -7.2% |
+| lifecycle | p95 turn, ms | 586.463 | 585.551 | -0.2% |
+| lifecycle | peak RSS, MiB | 27.873 | 27.598 | -1.0% |
+
+- **Store work is the same on every screen** (the gate's one failing
+  measure), and the gate warns on nothing: no head median past 15% has its
+  best run worse than main's worst.
+- Admission (creates and submits, no tool runs, so none of this code) moves
+  most with the shared container: its lone-submit CPU spans 24 to 46 ms on
+  main and 25 to 54 on the branch over 20 runs each, and after two rounds
+  read +20% and +32%, after four +13% and +18%.
+
+## Blank text left out inside tool results
+
+The request filter from #1147 now also leaves whitespace-only text blocks
+out of a `tool_result` block's content array, where a tool's words sit
+beside its pictures. A result left with nothing goes as `""`. The quick
+search for text that could be blank now runs on each block too, so a
+picture is never parsed. Microbenchmark of `without_blank_text` per item,
+release build, main (98d7abc) against the head in the same binary, median
+of 5 runs of 20,000 calls, Linux x86_64, 2026-11-29:
+
+| Item | Bytes | Main | Head |
+| --- | ---: | ---: | ---: |
+| Text, nothing that could be blank | 4,058 | 3,268 ns | 3,260 ns |
+| Tool result as a string | 4,081 | 3,268 ns | 3,247 ns |
+| Text starting with a space, and a tool call | 4,115 | 1,642 ns | 1,613 ns |
+| Tool result: words starting with a space, a 40 KB picture | 44,186 | 12,698 ns | 15,720 ns |
+| Tool result: blank words, a 40 KB picture | 40,186 | 11,751 ns (sent, refused) | 18,327 ns (left out) |
+
+Only a tool result with pictures and words that could be blank pays for
+the extra read, about 3 µs per item. A result whose words are blank costs
+more because it is rewritten, and main sent it as it was, which the API
+refused.
+
+The matched screen from the CI Perf job (`bench/perf_gate.py`), base main
+(98d7abc) against the head (1c01189, the same code as here), release build,
+synthetic model, the CI runner, 2026-11-29:
+
+| Screen | Row | Main | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| `bench.admission_burst` | Lone submit CPU | 26.371 ms | 26.490 ms | +0.5% |
+| `bench.admission_burst` | Burst submit p99 | 2.907 ms | 2.917 ms | +0.3% |
+| `bench.completion_burst` | Release to terminal p99 | 7.000 ms | 7.120 ms | +1.7% |
+| `bench.footprint` | Idle RSS | 17.949 MiB | 18.076 MiB | +0.7% |
+| `bench.footprint` | Per idle bot | 1.998 KiB | 2.064 KiB | +3.3% |
+| `bench.footprint` | RSS after a turn each | 43.215 MiB | 50.520 MiB | +16.9% |
+| `bench.footprint` | CPU per turn | 0.640 ms | 0.671 ms | +4.9% |
+| `bench.lifecycle` | Daemon CPU | 0.365 s | 0.370 s | +1.4% |
+| `bench.lifecycle` | Turn p95 | 573.013 ms | 574.558 ms | +0.3% |
+| `bench.lifecycle` | Peak RSS | 27.527 MiB | 27.738 MiB | +0.8% |
+
+Store jobs per turn are unchanged on every screen, and the gate passed with
+no warning. The gate warns only when the head's median is 15% past the
+base's and its best run is worse than the base's worst. "RSS after a turn
+each" moved +16.9% with no warning, so its runs overlap the base's. The same
+row moved -10.2% on #1147's screen. None of these screens' requests holds a
+tool result with pictures, so the filter takes its quick search and copies
+every item as before.
+
+## OpenAI's speed tiers from the provider's listing (#1445)
+
+The Perf workflow's screen on e818263 (main at 9674986 against this
+branch, on a GitHub runner, as `bench/perf_gate.py` runs it), which passed:
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 32.07 | 31.189 | -2.7% |
+| admission | burst submit p99, ms | 3.361 | 3.382 | +0.6% |
+| completion | release to terminal p99, ms | 9.011 | 8.888 | -1.4% |
+| footprint | idle RSS, MiB | 18.299 | 18.164 | -0.7% |
+| footprint | per idle bot, KiB | 1.94 | 2.006 | +3.4% |
+| footprint | RSS after a turn each, MiB | 38.322 | 52.539 | +37.1% |
+| footprint | CPU per turn, ms | 0.762 | 0.816 | +7.1% |
+| footprint | written to disk per turn, KiB | 49.328 | 54.844 | +11.2% |
+| sonny | quiet window CPU, ms/s | 0.2 | 0.585 | +192.5% |
+| lifecycle | CPU, s | 0.475 | 0.455 | -4.2% |
+| lifecycle | p95 turn, ms | 577.262 | 577.824 | +0.1% |
+| lifecycle | peak RSS, MiB | 27.646 | 27.986 | +1.2% |
+
+(The Sonny rows not shown are within 10%, most of them lower.)
+
+The footprint rows were measured again, 2026-11-29 in a 4-CPU cloud
+container: the same two commits, built from one target folder and checked
+to differ, three alternating rounds of `bench.footprint --repeat 2` (6 runs
+each):
+
+| Measure | Base median (range) | Head median (range) | Change |
+| --- | ---: | ---: | ---: |
+| idle RSS, MiB | 18.10 (16.62 to 18.21) | 18.11 (17.86 to 18.22) | +0.1% |
+| RSS after a turn each, MiB | 34.31 (32.64 to 51.11) | 34.64 (32.43 to 38.35) | +1.0% |
+| CPU per turn, ms | 0.944 (0.881 to 1.027) | 0.953 (0.883 to 1.076) | +1.0% |
+| written to disk per turn, KiB | 48.13 (44.06 to 64.20) | 47.06 (45.03 to 51.01) | -2.2% |
+
+- **The footprint rows are runner noise.** Head's whole range lies inside
+  base's, and one base run read 51.1 MiB after its turns and 64.2 KiB a
+  turn, the size of the runner's head read. Main's own screens on other pull
+  requests the same night read 37.4 to 57.5 MiB after a turn and 49.5 to
+  71.6 KiB a turn. Store work per turn is the same (the gate counts it).
+- **Quiet window CPU is the 10 ms tick.** Other screens that night read
+  0.195, 0.385, 0.39, 0.58 and 0.6 ms/s on either side.
+- A turn that asks a model's tiers with no listing that named any reads one
+  relaxed atomic before the daemon's list, as before. Once a listing has
+  named tiers, it takes an uncontended read lock and a map lookup by model
+  id: about 10 to 25 ns more per lookup, timed on `speed_for` in a release
+  build. The listing keeps one tier set per offered model, replaced whole
+  when a listing answers, and nothing reaches the store.

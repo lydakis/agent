@@ -826,7 +826,8 @@ enum Command {
     /// Run one step of a declared call this client answers with the bot's
     /// own tool: a script's call of `shell`, say. The daemon decides it as
     /// the same call from the model, runs it in the bot's sandbox and
-    /// folder, records it, and answers with what the model would have read.
+    /// folder, records it, and answers with what the model would have read,
+    /// a foreground command's streams whole (`steps::scripted`).
     /// `step` is the client's id for it within the call.
     RunStep {
         bot: String,
@@ -988,8 +989,8 @@ enum Command {
     },
     /// The last lines `bot`'s command `handle` (`proc:N`) wrote, while it
     /// runs: a background command's or a terminal's newest output, kept
-    /// beside what its result keeps, redacted, taking nothing from what
-    /// its agent reads.
+    /// beside what its result keeps, taking nothing from what its agent
+    /// reads.
     ProcessOutput {
         bot: String,
         handle: String,
@@ -2589,14 +2590,10 @@ impl Binder {
     ) -> Result<(Provider, Value)> {
         let (transport, credentials) = (&self.transport, &self.credentials);
         let (key, login) = if spec.chatgpt_login {
-            // No variable carries the tokens; the shared set redacts them,
-            // and every pair a refresh brings later.
             // Read off the run loop: a reload binds while bots run.
-            let redaction = credentials.clone();
             let login = tokio::task::spawn_blocking(move || {
                 agent_runtime::provider::login::Login::open(
                     &agent_runtime::provider::login::default_path()?,
-                    Some(redaction),
                 )
             })
             .await
@@ -2607,8 +2604,8 @@ impl Binder {
             let key = (spec.key_env.as_ref())
                 .and_then(|env| std::env::var(env).ok())
                 .filter(|value| !value.trim().is_empty());
-            if let (Some(env), Some(value)) = (&spec.key_env, &key) {
-                credentials.set(env, value);
+            if let (Some(env), Some(_)) = (&spec.key_env, &key) {
+                credentials.withhold(env);
             }
             (key, None)
         };
@@ -4993,14 +4990,11 @@ impl Service {
     /// Check the calls a message lifted, by their commands: see
     /// [`turn::Lifts::check`].
     /// A client's output for a call it answers, as the model reads it:
-    /// its pictures checked, its words redacted and, past the preview, cut
-    /// to a head and tail.
+    /// its pictures checked, its words as the client sent them.
     async fn answer_output(&self, output: ToolOutput) -> Result<Outcome> {
         use agent_runtime::codec::Part;
         Ok(match output {
-            ToolOutput::Text(output) => {
-                Outcome::text(self.registry.answered(vec![output]).await?.remove(0))
-            }
+            ToolOutput::Text(output) => Outcome::text(output),
             ToolOutput::Parts(parts) => {
                 let mut parts = images_checked(
                     parts,
@@ -5018,19 +5012,6 @@ impl Service {
                     }
                     _ => String::new(),
                 };
-                let texts = std::iter::once(output)
-                    .chain(parts.iter_mut().filter_map(|part| match part {
-                        Part::Text { text } => Some(std::mem::take(text)),
-                        Part::Image(_) => None,
-                    }))
-                    .collect();
-                let mut shown = self.registry.answered(texts).await?.into_iter();
-                let output = shown.next().unwrap_or_default();
-                for part in &mut parts {
-                    if let Part::Text { text } = part {
-                        *text = shown.next().unwrap_or_default();
-                    }
-                }
                 Outcome {
                     parts,
                     ..Outcome::text(output)
@@ -7437,18 +7418,13 @@ impl Service {
                                 "an error's code is 1 to 64 lowercase letters, digits or _",
                             );
                         }
-                        let detail = match detail {
-                            Some(detail) => {
-                                Some(self.registry.answered(vec![detail]).await?.remove(0))
-                            }
-                            None => None,
-                        };
                         Outcome {
                             output: json!({"error":code,"detail":detail}).to_string(),
                             artifacts: Vec::new(),
                             files: Default::default(),
                             parts: Vec::new(),
                             failed: true,
+                            dropped: Vec::new(),
                         }
                     }
                     _ => {
@@ -8867,10 +8843,17 @@ async fn provider_models(providers: Arc<HashMap<String, Provider>>) -> Result<Va
     // Each entry names its provider's API family and effort levels, as
     // `ready.providers` does, so a client connected before a reload added
     // a provider can still tell which models its agent may switch to and
-    // at what effort; room for that is held back from the listings.
+    // at what effort; room for that is held back from the listings. A
+    // listing that answered carries its provider's speeds as it has them
+    // now, sized with it: the ones `ready` announced were the list's,
+    // before any listing answered.
     const BOUND: usize = 128;
     let limit = output::MAX_EVENT.saturating_sub(BOUND * names.len());
-    let mut answer = fit_listings(names.into_iter().zip(listed), limit)?;
+    let listed = names.into_iter().zip(listed).map(|(name, listed)| {
+        let speeds = providers[&name].speeds();
+        (name, listed, speeds)
+    });
+    let mut answer = fit_listings(listed, limit)?;
     for (name, entry) in answer.iter_mut() {
         if let (Some(provider), Some(entry)) = (providers.get(name), entry.as_object_mut()) {
             let family = provider.family();
@@ -8899,12 +8882,12 @@ async fn refresh_models(providers: Arc<HashMap<String, Provider>>, path: PathBuf
 /// first, so refusals always fit; more providers than even refusals fit
 /// for fail the request as a whole.
 fn fit_listings(
-    listed: impl ExactSizeIterator<Item = (String, Listed)>,
+    listed: impl ExactSizeIterator<Item = (String, Listed, Value)>,
     limit: usize,
 ) -> Result<serde_json::Map<String, Value>> {
     const REFUSAL: usize = 160;
     let listed: Vec<_> = listed.collect();
-    let held: usize = listed.iter().map(|(name, _)| name.len() + REFUSAL).sum();
+    let held: usize = listed.iter().map(|(name, ..)| name.len() + REFUSAL).sum();
     let Some(mut room) = limit.saturating_sub(4096).checked_sub(held) else {
         return Err(Error::with(
             "provider_models_limit",
@@ -8912,7 +8895,7 @@ fn fit_listings(
         ));
     };
     let mut answer = serde_json::Map::new();
-    for (name, result) in listed {
+    for (name, result, speeds) in listed {
         // A kept listing is its JSON text: sized as it is, parsed only once
         // it fits.
         let refused = result
@@ -8922,13 +8905,13 @@ fn fit_listings(
         let size = name.len()
             + 20
             + match (&result, &refused) {
-                (Ok(models), _) => models.len(),
+                (Ok(models), _) => models.len() + 12 + output::encoded_len(&speeds)?,
                 (_, refused) => output::encoded_len(refused)?,
             };
         let entry = match (room.checked_sub(size), result, refused) {
             (Some(left), Ok(models), _) => {
                 room = left;
-                json!({"models": serde_json::from_str::<Value>(&models)?})
+                json!({"models": serde_json::from_str::<Value>(&models)?, "speeds": speeds})
             }
             (Some(left), Err(_), refused) => {
                 room = left;
@@ -9044,16 +9027,20 @@ mod tests {
         let model = json!({"id": "m".repeat(100)});
         let limit = 256 * 1024;
         let text = |n| -> Arc<str> { json!(vec![model.clone(); n]).to_string().into() };
-        let mut listed = vec![("a-near".to_owned(), Ok(text(1700)))];
+        let speeds = json!({"m": ["fast"]});
+        let mut listed = vec![("a-near".to_owned(), Ok(text(1700)), speeds.clone())];
         for i in 0..300 {
-            listed.push((format!("b-{i:03}"), Ok(text(20))));
+            listed.push((format!("b-{i:03}"), Ok(text(20)), speeds.clone()));
         }
         let answer = fit_listings(listed.into_iter(), limit).unwrap();
         assert!(json!({"providers": answer}).to_string().len() <= limit - 4096);
         assert!(answer["a-near"]["models"].is_array());
+        // A listing's speeds go with it, sized with it, or not at all.
+        assert_eq!(answer["a-near"]["speeds"], speeds);
+        assert!(answer["b-299"].get("speeds").is_none());
         assert_eq!(answer["b-299"]["error"], "provider_models_limit");
         assert_eq!(answer.len(), 301);
-        let many = (0..2000).map(|i| (format!("p-{i}"), Ok(Arc::from("[]"))));
+        let many = (0..2000).map(|i| (format!("p-{i}"), Ok(Arc::from("[]")), Value::Null));
         assert_eq!(
             fit_listings(many, limit).unwrap_err().code,
             "provider_models_limit"

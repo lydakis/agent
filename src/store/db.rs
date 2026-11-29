@@ -2092,6 +2092,7 @@ pub fn unserved(detail: String) -> Outcome {
         files: Default::default(),
         parts: Vec::new(),
         failed: true,
+        dropped: Vec::new(),
     }
 }
 /// The tools a gate may hold back: the daemon's a bot has and those its
@@ -4609,12 +4610,30 @@ impl Database {
         // a row and nothing running: it waits on.
         // A detached command outlives the daemon by design: the daemon
         // that opens the store looks for it again (`detached_running`).
-        conn.execute(
-            "UPDATE processes SET status='lost',result=? WHERE status='running' AND detached IS NULL
-             AND id NOT IN (SELECT process FROM approvals INDEXED BY approvals_lifted WHERE process IS NOT NULL)
-             AND id NOT IN (SELECT process FROM answers INDEXED BY answers_lifted WHERE process IS NOT NULL)",
-            [json!({"error":"process_lost"}).to_string()],
-        )?;
+        // A call a message lifted that ran as one of these commands was cut
+        // off with it: its row in the audit trail says so, in the same
+        // commit, so a stop between them never leaves it unknown.
+        let tx = conn.unchecked_transaction()?;
+        let lost: Vec<(i64, String)> = tx
+            .prepare(
+                "UPDATE processes SET status='lost',result=? WHERE status='running' AND detached IS NULL
+                 AND id NOT IN (SELECT process FROM approvals INDEXED BY approvals_lifted WHERE process IS NOT NULL)
+                 AND id NOT IN (SELECT process FROM answers INDEXED BY answers_lifted WHERE process IS NOT NULL)
+                 RETURNING turn,call_id,call IS NOT NULL",
+            )?
+            .query_map([json!({"error":"process_lost"}).to_string()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?))
+            })?
+            .filter_map(|row| match row {
+                Ok((turn, call_id, true)) => Some(Ok((turn, call_id))),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<rusqlite::Result<_>>()?;
+        for (turn, call_id) in lost {
+            lifted_audit(&tx, turn, &call_id, End::Interrupted)?;
+        }
+        tx.commit()?;
         // A step lives only as long as the `approve_step` waiting on it,
         // which a restart ended: its call's time runs again.
         conn.execute(
@@ -11793,6 +11812,7 @@ impl Database {
                     .transpose()?
                     .unwrap_or_default(),
                 failed,
+                dropped: Vec::new(),
             }),
             None if expires_ms.is_some_and(|at| now_ms >= at) => {
                 CallAnswer::Given(unserved(format!("no answer from {tag} in time")))
@@ -14437,9 +14457,6 @@ impl Database {
     /// kept: at most `PROMPTS_REPLY` bytes, or the budget left, starting at
     /// a whole word when cut (`truncated`).
     fn reply(text: &str, left: &mut usize) -> Value {
-        // Redacted whole before its end is kept: a private key whose
-        // opening line is cut away would no longer read as one.
-        let text = agent_client::approver::Redactor::default().redact(text);
         let limit = Self::PROMPTS_REPLY.min(*left);
         let mut start = text.len().saturating_sub(limit);
         while !text.is_char_boundary(start) {
@@ -14447,7 +14464,7 @@ impl Database {
         }
         let truncated = start > 0;
         if truncated {
-            // Never a part-word, so a secret is not shown without what marks it.
+            // Never a part-word.
             start = text[start..]
                 .find(char::is_whitespace)
                 .map_or(text.len(), |at| start + at);
@@ -16277,7 +16294,7 @@ impl Database {
         // A call a message lifted ran as this command: its row in the
         // audit trail ends with it.
         if lifted {
-            lifted_audit(&tx, turn, &call_id, failed)?;
+            lifted_audit(&tx, turn, &call_id, End::Ended(failed))?;
         }
         if !artifacts.is_empty() || !files.is_empty() {
             for (stream, data) in artifacts {
@@ -20069,8 +20086,10 @@ fn step_refused(
 }
 /// End a daemon step: its row in the audit trail finished, and its
 /// `step_completed` event, which a judge of a later call reads. `error`
-/// names why the daemon ended it, when it did. Nothing when it was ended
-/// already.
+/// names why the daemon ended it, when it did: one it stopped
+/// (`step_stopped`), or one its stop cut off (`tool_outcome_unknown`), was
+/// closed before its end, and its row says `interrupted`. Nothing when it
+/// was ended already.
 fn step_ended(
     tx: &Connection,
     turn: i64,
@@ -20092,7 +20111,12 @@ fn step_ended(
         return Ok(None);
     };
     if let Some(audit) = audit {
-        audit::finish(tx, audit, now_ms as i64, failed)?;
+        match error {
+            Some("step_stopped" | "tool_outcome_unknown") => {
+                audit::interrupted(tx, audit, now_ms as i64)?
+            }
+            _ => audit::finish(tx, audit, now_ms as i64, failed)?,
+        }
     }
     let mut data = json!({"call_id":id,"step_of":parent,"daemon":true,
         "ms":(now_ms as i64 - started_ms).max(0)});
@@ -20720,15 +20744,21 @@ fn close_unanswered(
         return Ok((head, entries));
     }
     let family = bot.family()?;
+    let now = epoch_ms();
     for (call_id, status, custom) in unanswered {
         let (said, unknown) = output(status == "executing");
         let item = family.tool_result_item(&call_id, custom, &said.to_string())?;
         let id = node(tx, head, &item)?;
         head = Some(id);
-        tx.execute(
-            "UPDATE tools SET status='completed' WHERE turn=? AND call_id=?",
-            params![turn, call_id],
-        )?;
+        // Its row in the audit trail, when it has one, says it was cut off.
+        let row: Option<i64> = tx
+            .prepare_cached(
+                "UPDATE tools SET status='completed' WHERE turn=? AND call_id=? RETURNING audit",
+            )?
+            .query_row(params![turn, call_id], |r| r.get(0))?;
+        if let Some(row) = row {
+            audit::interrupted(tx, row, now)?;
+        }
         let data = json!({"call_id":call_id,"node":id,"artifacts":[],"cancelled":!unknown,"outcome_unknown":unknown});
         let cursor = event(tx, &bot.name, Some(turn), "tool_completed", data.clone())?;
         entries.push(entry(cursor, &bot.name, Some(turn), "tool_completed", data));
@@ -20759,7 +20789,12 @@ fn lifted_ended(
         })
         .optional()?
         .ok_or(Error::new("invalid_process_state"))?;
-    lifted_audit(tx, turn, &call_id, failed)?;
+    // Stopped while it waited, it was closed before its end.
+    let end = match outcome {
+        "stopped" | "withdrawn" => End::Interrupted,
+        _ => End::Ended(failed),
+    };
+    lifted_audit(tx, turn, &call_id, end)?;
     event(
         tx,
         &bot,
@@ -20770,14 +20805,24 @@ fn lifted_ended(
     )?;
     Ok(())
 }
+/// How a lifted call's row in the audit trail ends: with its command,
+/// failed or not, or closed before its end.
+#[derive(Clone, Copy)]
+enum End {
+    Ended(bool),
+    Interrupted,
+}
 /// End a lifted call's row in the audit trail, if it has one still open.
-fn lifted_audit(tx: &Connection, turn: i64, call_id: &str, failed: bool) -> Result<()> {
+fn lifted_audit(tx: &Connection, turn: i64, call_id: &str, end: End) -> Result<()> {
     let row: Option<Option<i64>> = tx
         .prepare_cached("SELECT audit FROM tools WHERE turn=? AND call_id=?")?
         .query_row(params![turn, call_id], |r| r.get(0))
         .optional()?;
     if let Some(Some(row)) = row {
-        audit::finish(tx, row, epoch_ms(), failed)?;
+        match end {
+            End::Ended(failed) => audit::finish(tx, row, epoch_ms(), failed)?,
+            End::Interrupted => audit::interrupted(tx, row, epoch_ms())?,
+        }
     }
     Ok(())
 }
