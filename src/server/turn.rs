@@ -519,6 +519,8 @@ struct Accounting {
     call_spent_ms: u64,
     /// The fallback the unfinished call went to.
     call_fallback: Option<agent_runtime::store::ParkedFallback>,
+    /// The unfinished call fell back to standard speed.
+    call_standard: bool,
     /// A call the provider refused as past the model's window, and whether
     /// a summary installed since made room: the next boundary summarizes,
     /// and the call goes once more only if it made room. Kept in the park
@@ -811,6 +813,7 @@ impl Turn {
         let flushed = if let Ok(Round::Paced(at)) = &result {
             let (at, attempts, spent) = (*at, accounting.call_attempts, accounting.call_spent_ms);
             let fallback = accounting.call_fallback.take();
+            let standard = std::mem::take(&mut accounting.call_standard);
             let compaction = accounting.compaction;
             let copied = accounting.copied.take().filter(|_| compaction);
             let route = accounting.route.get().cloned();
@@ -843,6 +846,7 @@ impl Turn {
                         retrying,
                         held_since,
                         (refilled, refused),
+                        standard,
                     )
                     .map(|_| ())
                 })
@@ -3274,6 +3278,7 @@ impl Turn {
             accounting.summary_retry_at = waiting.summary_retry_ms.unwrap_or(0);
             accounting.held_since = waiting.held_since_ms;
             accounting.call_fallback = waiting.fallback.clone();
+            accounting.call_standard = waiting.standard;
             accounting.compaction = waiting.compaction;
             accounting.copied = waiting.copied.clone().filter(|_| waiting.compaction);
             accounting.resume_refusal(waiting);
@@ -3331,6 +3336,7 @@ impl Turn {
                 accounting.call_attempts = waiting.call_attempts;
                 accounting.call_spent_ms = waiting.call_spent_ms;
                 accounting.call_fallback = waiting.fallback.clone();
+                accounting.call_standard = waiting.standard;
                 accounting.resume_refusal(waiting);
                 resume_window = !waiting.compaction;
                 copied = waiting.copied.clone().filter(|_| waiting.compaction);
@@ -4452,6 +4458,11 @@ impl Turn {
         let mut tool_calls = tool_calls;
         // A budget a failed attempt spent, said once its retry goes.
         let mut announce = None;
+        // The call's provider at standard speed, once a faster tier it asks
+        // for cools down; and whether this call fell back to it, which its
+        // later attempts keep, a park's resume among them.
+        let mut standard = None;
+        let mut slowed = std::mem::take(&mut accounting.call_standard);
         loop {
             // This attempt's own time runs from here: its notices, its
             // items (a summary's read the store) and its send.
@@ -4495,6 +4506,17 @@ impl Turn {
                 Some((to, model)) => (to.as_ref(), model.as_str()),
                 None => (provider, model),
             };
+            // A faster tier capacity refused lately is left alone until it
+            // cools down, and a call that fell back stays at standard: it
+            // goes at standard, the bot's speed kept.
+            let cooled = (slowed && provider.speed_for(model).is_some())
+                || provider.cooling(model).is_some();
+            let provider = match cooled {
+                true => &*standard.get_or_insert_with(|| provider.at_standard()),
+                false => provider,
+            };
+            // The faster tier this attempt asks for, if any.
+            let faster = provider.speed_for(model);
             // A model that takes a change of effort inside the conversation
             // keeps the bot's own on the request, and its cache with it;
             // each turn at another effort says so where it starts.
@@ -4597,6 +4619,9 @@ impl Turn {
                 .saturating_sub(std::time::Duration::from_millis(accounting.report.paced_ms));
             let error = match result {
                 Ok(mut completion) => {
+                    if faster.is_some() {
+                        provider.served_at_speed(model);
+                    }
                     if let Some(to) = &fallback {
                         completion.usage = (completion.usage.take())
                             .map(|usage| priced_at(usage, &to.name, &to.model));
@@ -4708,6 +4733,7 @@ impl Turn {
                 // incrementing attempts or cumulative dispatched retries.
                 accounting.call_attempts = attempt;
                 accounting.call_fallback = fallback.as_ref().map(Fallback::parked);
+                accounting.call_standard = slowed;
                 accounting.call_spent_ms = spent.as_millis() as u64;
                 accounting.parked_until = now_ms() + block.as_millis() as u64;
                 accounting.blocked = None;
@@ -4755,6 +4781,23 @@ impl Turn {
                 to.credit = None;
                 resend = true;
                 retry = json!({"fallback_credit":false});
+            } else if let Some(speed) = faster.filter(|_| capacity(&error.code))
+                && let Some(cooldown) = provider.cool(
+                    model,
+                    (agent_runtime::provider::paced(&error.code))
+                        .then(|| provider.blocked_for(model))
+                        .flatten()
+                        .or_else(|| asked(&error)),
+                    |streak| backoff(streak, turn as u64),
+                )
+            {
+                // Capacity refused the faster tier: the call goes again at
+                // standard at once, and the tier cools down for the
+                // provider's delay, else the ladder's.
+                resend = true;
+                slowed = true;
+                retry = json!({"speed":"standard","cooled":speed.name(),
+                    "cooldown_ms":cooldown.as_millis() as u64});
             } else if let Body::Window(context) = body
                 && withheld.is_none()
                 && let Some(strip) = withhold_thinking(context, &error)
@@ -4818,6 +4861,7 @@ impl Turn {
                     && (held(&error.code) || retryable(&error.code))
                 {
                     accounting.call_fallback = fallback.as_ref().map(Fallback::parked);
+                    accounting.call_standard = slowed;
                     accounting.hold(&error, record.settings.hold_ms());
                     return Ok(None);
                 }
@@ -4885,6 +4929,7 @@ impl Turn {
                 accounting.call_attempts = attempt;
                 accounting.call_spent_ms = (spent + backoff).as_millis() as u64;
                 accounting.call_fallback = fallback.as_ref().map(Fallback::parked);
+                accounting.call_standard = slowed;
                 accounting.parked_until = now_ms() + block.as_millis() as u64;
                 accounting.blocked = None;
                 // A backoff's park says what it backs off from: a dropped
@@ -8087,6 +8132,14 @@ fn retryable(code: &str) -> bool {
             | "provider_socket_expired"
     ) || code.starts_with("provider_connection_")
         || code.starts_with("provider_http_5")
+}
+
+/// Failures for the provider's capacity, which a faster tier's call goes
+/// again at standard after: refusals for pace or overload, and a response
+/// it failed for a cause of its own. Never a refusal of the tier itself
+/// (`provider_speed_refused`), nor any other client error.
+fn capacity(code: &str) -> bool {
+    agent_runtime::provider::paced(code) || code == "provider_response_failed"
 }
 
 /// Causes a person can fix that refuse a turn's start, which hold it in
