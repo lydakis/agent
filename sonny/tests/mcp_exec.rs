@@ -157,7 +157,7 @@ fn a_stdio_server_stops_with_the_command_s_process_group() {
     );
     let home = home_with("group", &config);
     let never = dir.join("never");
-    let child = started(
+    let mut child = started(
         &home,
         &format!(
             "await tools.mcp__test__slow({{until: {:?}}});",
@@ -173,10 +173,26 @@ fn a_stdio_server_stops_with_the_command_s_process_group() {
         {
             break pid;
         }
-        assert!(
-            started_at.elapsed().as_secs() < 30,
-            "the server never started"
-        );
+        // A command that ended first, or never got its server up, says
+        // why on its stderr: stop its group and show it.
+        let ended = child.try_wait().unwrap().is_some();
+        if ended || started_at.elapsed().as_secs() >= 30 {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", child.id())])
+                .stderr(Stdio::null())
+                .status();
+            let ran = child.wait_with_output().unwrap();
+            panic!(
+                "the server never started ({}, after {:?}): {}",
+                if ended {
+                    "the command ended"
+                } else {
+                    "the command still ran"
+                },
+                started_at.elapsed(),
+                String::from_utf8_lossy(&ran.stderr)
+            );
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     // In the command's group, as the lookout's SIGTERM to a source's group
