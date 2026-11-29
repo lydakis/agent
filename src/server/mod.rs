@@ -3573,6 +3573,15 @@ pub async fn run(config: Configuration) -> Result<()> {
                             // lifted since start was told only to sessions then.
                             let mut ready = ready.clone();
                             ready["paused"] = json!(service.paused);
+                            // Each binding's tiers as its listing has them
+                            // now, which bind time could not know.
+                            if let Some(bindings) = ready["providers"].as_object_mut() {
+                                for (name, binding) in bindings.iter_mut() {
+                                    if let Some(provider) = service.providers.get(name) {
+                                        binding["speeds"] = provider.speeds();
+                                    }
+                                }
+                            }
                             let _ = output.try_send(ready);
                             if caller.is_some() { output.name_program(AGENT); }
                             service.commands.open(id, &output);
@@ -8867,15 +8876,23 @@ async fn provider_models(providers: Arc<HashMap<String, Provider>>) -> Result<Va
     // Each entry names its provider's API family and effort levels, as
     // `ready.providers` does, so a client connected before a reload added
     // a provider can still tell which models its agent may switch to and
-    // at what effort; room for that is held back from the listings.
+    // at what effort and speed; room for that is held back from the
+    // listings, the speeds as they are once every listing answered.
     const BOUND: usize = 128;
-    let limit = output::MAX_EVENT.saturating_sub(BOUND * names.len());
+    let mut held = 0;
+    for name in &names {
+        held += BOUND + output::encoded_len(&providers[name].speeds())?;
+    }
+    let limit = output::MAX_EVENT.saturating_sub(held);
     let mut answer = fit_listings(names.into_iter().zip(listed), limit)?;
     for (name, entry) in answer.iter_mut() {
         if let (Some(provider), Some(entry)) = (providers.get(name), entry.as_object_mut()) {
             let family = provider.family();
             entry.insert("family".into(), json!(family.name()));
             entry.insert("efforts".into(), json!(family.efforts()));
+            // As its listing has them now: the tiers `ready` announced were
+            // the list's, before any listing answered.
+            entry.insert("speeds".into(), provider.speeds());
         }
     }
     Ok(json!({"providers": answer}))

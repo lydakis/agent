@@ -58,14 +58,14 @@ impl Drop for Held {
     }
 }
 
-/// A JSON array of `{id, name?, context_tokens?, output_tokens?, speeds?}`.
+/// A JSON array of `{id, name?, context_tokens?, output_tokens?}`.
 pub type Listed = Result<Arc<str>>;
 
 /// The faster tiers a listing names, by model id.
 type Tiered = std::collections::BTreeMap<String, Tiers>;
 
 impl Provider {
-    /// `{id, name?, context_tokens?, output_tokens?, speeds?}` per model, ids without
+    /// `{id, name?, context_tokens?, output_tokens?}` per model, ids without
     /// the provider prefix. Cacheable answers within the shared budget
     /// let concurrent callers share one request.
     /// Refused credentials are not kept, the provider's own 401 or 403
@@ -467,9 +467,6 @@ fn parse(listed: &Value) -> Result<Vec<Value>> {
             ) {
                 model["output_tokens"] = tokens.into();
             }
-            if let Some(tiers) = entry_tiers(entry) {
-                model["speeds"] = json!(tiers.names());
-            }
             Some(model)
         })
         .collect())
@@ -612,11 +609,7 @@ mod tests {
         let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
         assert_eq!(
             listed,
-            json!([
-                {"id": "gpt-6-luna", "speeds": ["fast", "ultrafast"]},
-                {"id": "gpt-6-sol", "speeds": []},
-                {"id": "gpt-5.5"}
-            ])
+            json!([{"id": "gpt-6-luna"}, {"id": "gpt-6-sol"}, {"id": "gpt-5.5"}])
         );
         let both = Tiers::of([Speed::Fast, Speed::Ultrafast]);
         assert_eq!(provider.tiers("gpt-6-luna"), both);

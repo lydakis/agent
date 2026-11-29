@@ -7072,6 +7072,10 @@ struct App {
     /// The tiers its `speeds` setting, the person's `[speeds]`, says
     /// models serve, most specific first.
     speeds_set: Vec<(String, Vec<String>)>,
+    /// Each provider's `speeds` as the last `provider_models` answer gave
+    /// them, by provider: newer than `ready`'s, which the daemon announced
+    /// before its listings said their models' tiers.
+    listed_speeds: Value,
     /// How big the conversation was after its last model round, as the
     /// next round reads it, once known.
     context: Option<u64>,
@@ -9510,6 +9514,7 @@ impl App {
             boost: None,
             speed: speed(record),
             speeds_set: agent_client::speeds_set(&record["settings"]),
+            listed_speeds: Value::Null,
             context: None,
             window: None,
             compacted: None,
@@ -10953,7 +10958,7 @@ impl App {
     /// The speeds `/model` steps through for `model`: standard, and each
     /// tier faster than it the model serves.
     fn speeds_of(&self, model: &str) -> Vec<&'static str> {
-        let serves = self.client.speeds(&self.speeds_set, model);
+        let serves = self.serves(model);
         (SPEEDS.into_iter())
             .filter(|speed| *speed == "standard" || serves.iter().any(|s| s == speed))
             .collect()
@@ -10990,7 +10995,18 @@ impl App {
 
     /// The tiers faster than standard the bot's model serves.
     fn speeds(&self) -> Vec<String> {
-        self.client.speeds(&self.speeds_set, &self.model)
+        self.serves(&self.model)
+    }
+
+    /// The tiers faster than standard the model at `path` serves: the
+    /// bot's `speeds`, else its provider's as the last listing gave them,
+    /// else as `ready` announced them.
+    fn serves(&self, path: &str) -> Vec<String> {
+        let provider = path.split_once('/').map_or("", |(provider, _)| provider);
+        match &self.listed_speeds[provider] {
+            Value::Null => self.client.speeds(&self.speeds_set, path),
+            listed => agent_client::speeds_for(&self.speeds_set, listed, path),
+        }
     }
 
     /// The speed the bot's calls run at: its own where its model serves
@@ -11073,6 +11089,13 @@ impl App {
         match answer {
             Ok(listing) => {
                 self.notice = None;
+                if let Some(providers) = listing["providers"].as_object() {
+                    self.listed_speeds = (providers.iter())
+                        .filter(|(_, entry)| entry["speeds"].is_object())
+                        .map(|(name, entry)| (name.clone(), entry["speeds"].clone()))
+                        .collect::<serde_json::Map<_, _>>()
+                        .into();
+                }
                 let (model, effort) = match &self.switch {
                     Some((model, effort)) => (model.as_str(), effort.as_deref()),
                     None => (self.model.as_str(), self.effort.as_deref()),

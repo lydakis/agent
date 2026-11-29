@@ -76,7 +76,9 @@ class Model(http.server.BaseHTTPRequestHandler):
             return
         models = getattr(self.server, 'models', None) or ('synthetic-model',)
         names = getattr(self.server, 'model_names', {})
+        tiers = getattr(self.server, 'service_tiers', {})
         listed = [{'id': m, 'context_window': window} | ({'display_name': names[m]} if m in names else {})
+                  | ({'service_tiers': [{'id': t} for t in tiers[m]]} if m in tiers else {})
                   for m in models]
         body = json.dumps({'data': listed}).encode()
         self.send_response(200)
@@ -2006,6 +2008,29 @@ class ModelFixture(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class RuntimeTests(ModelFixture):
+    def test_a_listing_that_names_service_tiers_says_what_its_models_serve(self):
+        # As Codex reads `service_tiers` from its catalog: the daemon's list
+        # names no synthetic model, so a fast bot runs at standard until a
+        # listing says its model serves priority, and then at fast.
+        self.model.context_window = 200000
+        self.model.service_tiers = {'synthetic-model': ['priority', 'flex']}
+        client = self.client()
+        client.request('create', bot='Bob', workspace=str(self.path), settings={'speed': 'fast'})
+        def served(request_id):
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            return self.model.requests.get(timeout=5).get('service_tier'), usage[-1]['speed']
+        self.assertNotIn('synthetic-model', client.ready['providers']['openai']['speeds'])
+        self.assertEqual(served('s1'), (None, 'standard'))
+        listed = client.request('provider_models')['result']['providers']['openai']
+        self.assertEqual(listed['speeds']['synthetic-model'], ['fast'])
+        self.assertEqual(listed['models'], [{'id': 'synthetic-model', 'context_tokens': 200000}])
+        self.assertEqual(served('s2'), ('priority', 'fast'))
+        # A bot's own speeds still go over the listing.
+        client.request('configure', bot='Bob', settings={'speeds': {'openai/synthetic-model': []}})
+        self.assertEqual(served('s3'), (None, 'standard'))
+
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_sandbox_off_the_network_neither_offers_nor_runs_web_fetch(self):
         client = self.client('echo,shell,web_fetch')
