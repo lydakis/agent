@@ -176,7 +176,8 @@ one the job chose to pass on.
    anything, and this run reads those items again. If the lookup fails or
    may miss recent posts, leave the run open, do not post this run, and
    tell the person which post needs checking.
-3. **Find now.** The message carries no time. Run `date` and use the local
+3. **Find now.** The time on the message's first line is when it was sent,
+   which can be well before this run starts. Run `date` and use the local
    date and time; a run that starts late, after the computer slept, is still
    about today.
 4. **Read each source from its bookmark,** not from a fixed window like "the
