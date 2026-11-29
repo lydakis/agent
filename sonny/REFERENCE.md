@@ -2038,7 +2038,10 @@ Renders every agent on the daemon as a live constellation (you at the center, le
   after, as a dot folded into a cloud is, so what worked this hour stands
   out; it never leaves the sky, and a lead, a star a message just lit and
   what needs you or failed keep their look. A replay goes by the tape's
-  time. A working one is a block that breathes, slowly, from muted to bright. A name
+  time. A working one is a block that breathes, slowly, from muted to bright,
+  four dots, two by two; once its turn has run an hour, counted from its
+  start, waits included, it is sixteen, four by four, two whole cells side
+  by side, breathing the same way. A name
   that needs you carries a yellow `?`, one that failed a red `✗`; the footer
   counts them the same way. A `?` just raised, here and in the footer, beats
   reversed three times and then holds still. Beside the sky,

@@ -118,6 +118,10 @@ const HAIKU_TOP: usize = 1;
 /// pace of Apple's sleep light, slow enough to stay in the corner of the
 /// eye.
 const BREATH: f32 = 4.6;
+/// A working star whose turn has run this long is the big one: sixteen
+/// dots, four by four, two cells side by side, in place of four. One
+/// step, nothing in between (George, 11-28: "One step, past an hour").
+const LONG_TURN: Duration = Duration::from_secs(3600);
 /// Queued prompts remembered so their start does not spark again.
 const SENT: usize = 1024;
 /// Lines of what happened under the sky.
@@ -505,6 +509,10 @@ struct Agent {
     made_by_id: Option<i64>,
     /// The turn it runs, when it runs one.
     running: Option<i64>,
+    /// When that turn started, Unix ms: from the listing, else when it
+    /// was accepted. A turn that waits (parked, paced, held) still counts
+    /// from its start.
+    started: Option<i64>,
     /// The last turn it ended.
     ended: Option<i64>,
     /// When it last did anything, in Unix ms: its last turn's end, or its
@@ -578,6 +586,12 @@ impl Agent {
             self.model = model.to_owned();
             self.named = crate::models::named(model);
         }
+    }
+
+    /// Its turn has run [`LONG_TURN`] by `clock` (Unix ms).
+    fn long(&self, clock: i64) -> bool {
+        self.running.is_some()
+            && (self.started).is_some_and(|ms| clock - ms >= LONG_TURN.as_millis() as i64)
     }
 
     fn state(&self) -> Option<State> {
@@ -2166,6 +2180,7 @@ impl View {
             .map(str::to_owned);
         agent.made_by_id = bot["created_by_id"].as_i64();
         agent.running = bot["running_turn"].as_i64();
+        agent.started = (agent.running).and(bot["started_ms"].as_i64());
         agent.ended = bot["last"]["turn"].as_i64();
         agent.did(bot["last"]["finished_ms"].as_i64());
         agent.closed = crate::resolved::closed(bot);
@@ -2234,7 +2249,7 @@ impl View {
             "created" | "forked" => {
                 let when = event["written_ms"]
                     .as_i64()
-                    .unwrap_or_else(|| self.story_ms());
+                    .unwrap_or_else(|| self.clock(now));
                 if let Some(at) = self.seat(&made(name, data)) {
                     // Made, it has done something: it rests from then
                     // until it runs.
@@ -2296,8 +2311,13 @@ impl View {
                 // now is the listing's, and live events' after it.
                 // A copy's turn is its own: its agent's state stays its.
                 if kind == "accepted" && live && own {
+                    // When it was written: the tape's time in a replay.
+                    let started = (self.written)
+                        .or(event["written_ms"].as_i64())
+                        .unwrap_or_else(|| self.clock(now));
                     let agent = &mut self.agents[at];
                     agent.running = Some(turn);
+                    agent.started = Some(started);
                     // A turn of its own opens it again.
                     agent.closed = false;
                     agent.sender = Some(from);
@@ -2331,7 +2351,7 @@ impl View {
                     // A past turn of the last hour counts toward its pair's
                     // weight, at the time the daemon wrote it.
                     // In a replay, the hour before the replay's time.
-                    let clock = self.story_ms();
+                    let clock = self.replay.as_ref().map_or(wall_ms(), |r| r.at as i64);
                     if !live
                         && let Some(written) = event["written_ms"].as_i64()
                         && let Some(ago) = clock.checked_sub(written)
@@ -2469,7 +2489,7 @@ impl View {
             {
                 // It rests from when the turn ended: as the daemon wrote it,
                 // or, live, now.
-                let when = (event["written_ms"].as_i64()).or_else(|| live.then(|| self.story_ms()));
+                let when = (event["written_ms"].as_i64()).or_else(|| live.then(|| self.clock(now)));
                 let agent = &mut self.agents[at];
                 agent.running = None;
                 agent.ended = Some(turn);
@@ -2896,12 +2916,16 @@ impl View {
         self.say(now, said, Some(FAILED), &[at]);
     }
 
-    /// Now, in Unix ms, on the sky's clock: the wall's live, the tape's
-    /// in a replay.
-    fn story_ms(&self) -> i64 {
-        self.replay
-            .as_ref()
-            .map_or_else(wall_ms, |replay| replay.at as i64)
+    /// The time at `now`, Unix ms: the wall's, as far from it as `now` is
+    /// from this moment; in a replay, the tape's.
+    fn clock(&self, now: Instant) -> i64 {
+        if let Some(replay) = &self.replay {
+            return replay.at as i64;
+        }
+        let real = Instant::now();
+        let ahead = now.saturating_duration_since(real).as_millis() as i64;
+        let behind = real.saturating_duration_since(now).as_millis() as i64;
+        wall_ms() + ahead - behind
     }
 
     /// When what happens at `now` happened, for the hour's counts: `now`
@@ -3387,6 +3411,11 @@ impl View {
 
     /// The sky `cols` wide and `rows` high, what happened under it.
     pub fn card(&mut self, cols: usize, rows: usize) -> Vec<Line<'static>> {
+        self.card_at(Instant::now(), cols, rows)
+    }
+
+    /// The card as it is at `now`.
+    fn card_at(&mut self, now: Instant, cols: usize, rows: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         self.hits.clear();
         // The sky opens whole: until who is here, what they did, what they
@@ -3397,7 +3426,6 @@ impl View {
             lines.push(Line::from("Catching up with who is here…"));
             return lines;
         }
-        let now = Instant::now();
         self.lay(now);
         self.glide(now);
         let cols = cols.max(20);
@@ -3603,14 +3631,14 @@ impl View {
             }
         }
         let shade = Shade::now();
+        let clock = self.clock(now);
         // Only on `m` are stars in their models' colours.
         let hues: HashMap<String, Color> = match self.models {
             true => self.hues().into_iter().collect(),
             false => HashMap::new(),
         };
         // An agent at rest is drawn by how long since it last did
-        // anything, on the sky's clock: the tape's in a replay.
-        let clock = self.story_ms();
+        // anything, on the sky's clock (`clock`): the tape's in a replay.
         // The folded: a dot each, so a cloud's density says its size, and
         // a count on each arm. One at rest takes its weight from how long
         // it has rested, so what worked this hour stands out in its cloud;
@@ -3625,6 +3653,8 @@ impl View {
             cloud.0 += 1;
             cloud.1 = (cloud.1.0 + agent.at.0, cloud.1.1 + agent.at.1);
         }
+        // How big each star is drawn, which its name keeps clear of.
+        let mut drawn = vec![Size::Dot; self.agents.len()];
         for (index, agent) in
             (self.agents.iter().enumerate()).filter(|(at, a)| !a.gone && shown[*at])
         {
@@ -3638,36 +3668,43 @@ impl View {
             // is one a message lights; one at rest is a single dot.
             // On `m`, each a blob in its model's colour instead, bold, so a
             // hue reads on a star at rest too.
+            // A working star whose turn has run an hour is the big one.
             let hue = (self.models)
                 .then(|| hues.get(agent.model_or_unknown()).copied())
                 .flatten();
             let stilled = Self::stilled(cord.as_ref(), &sky, agent.at);
             // At rest, its dot weighs as long as it has rested.
             let rest = agent.rest(now, clock);
-            let (ink, big) = match (hue, agent.state()) {
+            let working = match agent.state() == Some(State::Working) && agent.long(clock) {
+                true => Size::Long,
+                false => Size::Blob,
+            };
+            let (ink, size) = match (hue, agent.state()) {
                 // Who pulled the cord, in its colour while it hangs.
-                _ if puller == Some(End::Agent(index)) => (Ink::Color(NEEDS, true), true),
+                _ if puller == Some(End::Agent(index)) => (Ink::Color(NEEDS, true), Size::Blob),
                 // The stop holds the rest still, as it reaches them, none
                 // stronger than it was; what needs the person or failed
                 // keeps its colour.
                 (_, None | Some(State::Working)) if stilled => match rest {
-                    Some(Ink::Faint) => (Ink::Faint, false),
-                    _ => (Ink::Muted, false),
+                    Some(Ink::Faint) => (Ink::Faint, Size::Dot),
+                    _ => (Ink::Muted, Size::Dot),
                 },
-                (Some(hue), _) => (Ink::Color(hue, true), true),
+                (Some(hue), _) => (Ink::Color(hue, true), working),
                 (None, Some(State::Working)) => {
-                    (shade.breathe(agent.breath(now, self.opened)), true)
+                    (shade.breathe(agent.breath(now, self.opened)), working)
                 }
                 (None, _) => match rest {
-                    Some(ink) => (ink, false),
-                    None => (Ink::Plain, agent.glow(now) > 0.4),
+                    Some(ink) => (ink, Size::Dot),
+                    None if agent.glow(now) > 0.4 => (Ink::Plain, Size::Blob),
+                    None => (Ink::Plain, Size::Dot),
                 },
             };
-            sky.star(agent.at, ink, big);
+            drawn[index] = size;
+            sky.star(agent.at, ink, size);
             // Every row it paints: a blob across a row's edge takes two.
-            let (_, cols) = sky.covers(agent.at);
+            let (_, cols) = sky.covers(agent.at, size);
             let (from, to) = (*cols.start(), cols.end() + 1);
-            for row in sky.painted(agent.at, big).filter(|&row| row < sky_rows) {
+            for row in sky.painted(agent.at, size).filter(|&row| row < sky_rows) {
                 let agent = Some(index);
                 hits.push(Hit {
                     row,
@@ -3767,7 +3804,7 @@ impl View {
                     None => name_style(agent.state(), agent.glow(now)),
                 },
             };
-            match sky.label(agent.at, mark, &short(&agent.name), style) {
+            match sky.label(agent.at, drawn[at], mark, &short(&agent.name), style) {
                 Some((row, from, to)) => hits.push(Hit {
                     row,
                     from,
@@ -3784,6 +3821,7 @@ impl View {
             let mark = Some(("?", Style::default().fg(NEEDS).bold()));
             sky.label(
                 self.agents[arm].at,
+                drawn[arm],
                 mark,
                 &n.to_string(),
                 Style::default().bold(),
@@ -3795,7 +3833,13 @@ impl View {
             clouds.sort_by_key(|&(arm, (n, _))| (std::cmp::Reverse(n), arm));
             for (_, (n, (x, y))) in clouds.into_iter().take((sky_rows / 6).max(2)) {
                 let middle = (x / n as f32, y / n as f32);
-                sky.label(middle, None, &format!("+{n}"), Ink::Muted.style());
+                sky.label(
+                    middle,
+                    Size::Dot,
+                    None,
+                    &format!("+{n}"),
+                    Ink::Muted.style(),
+                );
             }
         }
         // Zen keeps the haiku at the sky's top right, as does a sky over
@@ -4919,6 +4963,15 @@ impl Shade {
     }
 }
 
+/// How big a star is drawn: a dot at rest, a blob of four dots working
+/// or lit, sixteen once its turn has run an hour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Size {
+    Dot,
+    Blob,
+    Long,
+}
+
 /// A braille canvas: each cell two dots wide and four high, so its dots
 /// are square in a cell twice as high as wide.
 struct Sky {
@@ -5005,32 +5058,59 @@ impl Sky {
         }
     }
 
-    /// An agent: a blob, or at rest a dot; names keep off either.
-    fn star(&mut self, at: (f32, f32), ink: Ink, big: bool) {
-        match big {
-            true => self.blob(at, ink),
-            false => self.dot(at, ink),
+    /// An agent: a blob, the big square, or at rest a dot; names keep
+    /// off each.
+    fn star(&mut self, at: (f32, f32), ink: Ink, size: Size) {
+        match size {
+            Size::Dot => self.dot(at, ink),
+            Size::Blob => self.blob(at, ink),
+            Size::Long => self.square(at, ink),
         }
-        let (row, cols) = self.covers(at);
+        let (row, cols) = self.covers(at, size);
         for col in cols.filter(|_| row < self.rows) {
             self.stars[row * self.cols + col] = true;
         }
     }
 
+    /// The big star: both cells either side of the cell edge nearest a
+    /// point, every dot of each, so it is two whole cells, `⣿⣿`, on the
+    /// point's row: four dots by four, square as dots are.
+    fn square(&mut self, at: (f32, f32), ink: Ink) {
+        if !self.holds(at) {
+            return;
+        }
+        let (row, cols) = self.covers(at, Size::Long);
+        for col in cols {
+            for (dx, dy) in (0..2).flat_map(|dx| (0..4).map(move |dy| (dx, dy))) {
+                self.plot((col * 2 + dx) as f32, (row * 4 + dy) as f32, ink);
+            }
+        }
+    }
+
     /// The rows a star at a point paints: a blob's dots, half a dot above
-    /// and below it, may fall in the rows either side of its own.
-    fn painted(&self, at: (f32, f32), big: bool) -> std::ops::RangeInclusive<usize> {
+    /// and below it, may fall in the rows either side of its own; the big
+    /// one takes its row alone.
+    fn painted(&self, at: (f32, f32), size: Size) -> std::ops::RangeInclusive<usize> {
         let (_, y) = self.spot(at);
-        let reach = if big { 0.5 } else { 0.0 };
+        let reach = if size == Size::Blob { 0.5 } else { 0.0 };
         let row = |y: f32| y.max(0.0) as usize / 4;
         row(y - reach)..=row(y + reach)
     }
 
     /// The row and columns a star at a point covers.
-    fn covers(&self, at: (f32, f32)) -> (usize, std::ops::RangeInclusive<usize>) {
+    fn covers(&self, at: (f32, f32), size: Size) -> (usize, std::ops::RangeInclusive<usize>) {
         let (x, y) = self.spot(at);
+        let row = (y / 4.0) as usize;
+        if size == Size::Long {
+            // The two cells either side of the nearest cell edge, kept on
+            // the canvas.
+            let left = ((x.max(0.0) / 2.0).round() as usize)
+                .saturating_sub(1)
+                .min(self.cols.saturating_sub(2));
+            return (row, left..=(left + 1).min(self.cols.saturating_sub(1)));
+        }
         let col = |x: f32| ((x.max(0.0) / 2.0) as usize).min(self.cols.saturating_sub(1));
-        ((y / 4.0) as usize, col(x - 0.5)..=col(x + 0.5))
+        (row, col(x - 0.5)..=col(x + 0.5))
     }
 
     fn twinkle(&mut self, at: (f32, f32), work: Work, ink: Ink) {
@@ -5121,6 +5201,7 @@ impl Sky {
     fn label(
         &mut self,
         at: (f32, f32),
+        size: Size,
         mark: Option<(&str, Style)>,
         words: &str,
         style: Style,
@@ -5138,7 +5219,7 @@ impl Sky {
         }
         // A blank cell between the words and their star, whichever cells
         // the star covers.
-        let (_, own) = self.covers(at);
+        let (_, own) = self.covers(at, size);
         let right = (own.end() + 2 + width <= self.cols).then_some(own.end() + 2);
         let left = own.start().checked_sub(width + 1);
         let sides = match at.0 >= 0.0 {
@@ -7348,15 +7429,158 @@ mod tests {
         );
     }
 
+    /// The dots drawn in the cells the last card says `name`'s star takes.
+    fn star_dots(view: &View, lines: &[Line], name: &str) -> u32 {
+        let at = Some(view.index[name]);
+        let rows: Vec<Vec<char>> = (lines.iter())
+            .map(|line| line.spans.iter().flat_map(|s| s.content.chars()).collect())
+            .collect();
+        let cells: HashSet<(usize, usize)> = (view.hits.iter())
+            .filter(|hit| hit.agent == at)
+            .flat_map(|hit| (hit.from..hit.to).map(move |col| (hit.row, col)))
+            .collect();
+        (cells.into_iter())
+            .filter_map(|(row, col)| rows.get(row)?.get(col).copied())
+            .filter(|ch| ('\u{2800}'..='\u{28ff}').contains(ch))
+            .map(|ch| (ch as u32 - 0x2800).count_ones())
+            .sum()
+    }
+
+    /// Leads of their own, so no line runs through a star, each working a
+    /// turn started this many minutes ago.
+    fn working_for(minutes: &[(&str, i64)]) -> (View, Feeder) {
+        let (mut view, send) = view();
+        let bots = (minutes.iter())
+            .enumerate()
+            .map(|(n, (name, ago))| {
+                json!({"name": name, "running_turn": n + 1,
+                    "started_ms": wall_ms() - ago * 60_000})
+            })
+            .collect();
+        send.send(Feed::Roll(bots)).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        (view, send)
+    }
+
+    #[tokio::test]
+    async fn a_working_star_doubles_its_side_once_its_turn_has_run_an_hour() {
+        let (mut view, send) = working_for(&[("a.lead", 59), ("b.lead", 61), ("c.lead", 120)]);
+        // Waiting on the person, a long turn is no working star.
+        send.send(Feed::Live(
+            json!({"cursor": 1, "event": "tool_started", "bot": "c.lead",
+            "turn": 3, "data": {"name": "ask"}}),
+        ))
+        .unwrap();
+        view.drain();
+        let now = Instant::now();
+        let lines = view.card_at(now, 80, 30);
+        assert_eq!(star_dots(&view, &lines, "a.lead"), 4);
+        assert_eq!(star_dots(&view, &lines, "b.lead"), 16);
+        assert!(star_dots(&view, &lines, "c.lead") <= 4);
+        // The clock moves it, with no event: two minutes on, both are big.
+        let lines = view.card_at(now + Duration::from_secs(120), 80, 30);
+        assert_eq!(star_dots(&view, &lines, "a.lead"), 16);
+        // Its turn ends: a dot at rest again.
+        send.send(Feed::Live(
+            json!({"cursor": 2, "event": "turn_finished", "bot": "b.lead",
+            "turn": 2, "data": {"status": "completed"}}),
+        ))
+        .unwrap();
+        view.drain();
+        let lines = view.card_at(now, 80, 30);
+        assert_eq!(star_dots(&view, &lines, "b.lead"), 1);
+        // A new turn counts from when it was accepted.
+        send.send(Feed::Live(
+            json!({"cursor": 3, "event": "accepted", "bot": "b.lead",
+            "turn": 4, "data": {}}),
+        ))
+        .unwrap();
+        view.drain();
+        // Its spark landed long before.
+        view.sparks.clear();
+        let lines = view.card_at(now + Duration::from_secs(59 * 60), 80, 30);
+        assert_eq!(star_dots(&view, &lines, "b.lead"), 4);
+        let lines = view.card_at(now + Duration::from_secs(61 * 60), 80, 30);
+        assert_eq!(star_dots(&view, &lines, "b.lead"), 16);
+    }
+
+    #[tokio::test]
+    async fn a_big_star_is_two_whole_cells_no_name_covers_and_a_click_on_either_centres() {
+        // A crowd of long turns under one lead, so names jostle for room.
+        let (mut view, send) = view();
+        let mut bots = vec![json!({"name": "shop.lead"})];
+        for n in 0..40 {
+            bots.push(
+                json!({"name": format!("shop.t{n}"), "created_by": "shop.lead",
+                "running_turn": 1, "started_ms": wall_ms() - 2 * 3_600_000}),
+            );
+        }
+        send.send(Feed::Roll(bots)).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let lines = view.card(80, 30);
+        let rows: Vec<Vec<char>> = (lines.iter())
+            .map(|line| line.spans.iter().flat_map(|s| s.content.chars()).collect())
+            .collect();
+        let mut seen = 0;
+        for n in 0..40 {
+            let at = Some(view.index[format!("shop.t{n}").as_str()]);
+            // Its star's cells: the first of its hits, the star's own.
+            let Some(hit) = view.hits.iter().find(|hit| hit.agent == at) else {
+                continue;
+            };
+            let (row, from, to) = (hit.row, hit.from, hit.to);
+            assert_eq!(to - from, 2);
+            // Every dot of both, so nothing else, a name least of all, is
+            // over them.
+            assert_eq!(rows[row][from..to], ['⣿', '⣿'], "{}", text(&lines));
+            for col in from..to {
+                view.pick = Some("shop.lead".into());
+                assert!(view.click(row, col));
+                assert_eq!(view.centre.as_deref(), Some(format!("shop.t{n}").as_str()));
+                view.centre = None;
+            }
+            seen += 1;
+        }
+        assert!(seen >= 10, "{seen} of 40 drawn");
+    }
+
+    #[tokio::test]
+    async fn a_replay_times_a_long_turn_by_the_tape() {
+        let (mut view, send) = view();
+        let from = wall_ms() - 3 * 3_600_000;
+        view.replay = Some(Replay::new(from, &view.socket));
+        send.send(Feed::Roll(vec![json!({"name": "shop.lead"})]))
+            .unwrap();
+        send.send(Feed::Tape(
+            json!({"cursor": 1, "event": "accepted", "bot": "shop.lead",
+            "turn": 1, "written_ms": from + 1_000, "data": {}}),
+        ))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let now = Instant::now();
+        let long = |view: &View| view.agents[view.index["shop.lead"]].long(view.clock(now));
+        view.seek((from + 1_000 + 59 * 60_000) as f64, now);
+        assert!(view.agents[view.index["shop.lead"]].running.is_some());
+        assert!(!long(&view));
+        view.seek((from + 1_000 + 61 * 60_000) as f64, now);
+        assert!(long(&view));
+        // Back before the hour, small again.
+        view.seek((from + 1_000 + 30 * 60_000) as f64, now);
+        assert!(!long(&view));
+    }
+
     #[test]
     fn a_big_star_across_a_row_s_edge_is_clicked_in_both_rows_it_paints() {
         let mut sky = Sky::new(40, 5);
         let (_, down) = sky.scale();
         // Its centre a fifth of a dot above the middle row's bottom edge.
         let at = (0.0, 1.8 / down);
-        assert_eq!(sky.painted(at, true), 2..=3);
-        assert_eq!(sky.painted(at, false), 2..=2);
-        sky.star(at, Ink::Plain, true);
+        assert_eq!(sky.painted(at, Size::Blob), 2..=3);
+        assert_eq!(sky.painted(at, Size::Dot), 2..=2);
+        sky.star(at, Ink::Plain, Size::Blob);
         let inked = |row: usize| (0..40).any(|col| sky.dots[row * 40 + col] != 0);
         assert!(inked(2) && inked(3));
     }
@@ -7667,7 +7891,7 @@ mod tests {
         let mut at = |minutes: i64| {
             let now = Instant::now() + Duration::from_secs(60);
             view.seek((from + minutes * 60_000) as f64, now);
-            view.agents[view.index["shop.cart"]].rest(now, view.story_ms())
+            view.agents[view.index["shop.cart"]].rest(now, view.clock(now))
         };
         assert_eq!(at(0), Some(Ink::Faint));
         assert_eq!(at(30), Some(Ink::Plain));
