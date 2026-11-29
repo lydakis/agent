@@ -13908,3 +13908,28 @@ Only a tool result with pictures and words that could be blank pays for
 the extra read, about 3 µs per item. A result whose words are blank costs
 more because it is rewritten, and main sent it as it was, which the API
 refused.
+
+The matched screen from the CI Perf job (`bench/perf_gate.py`), base main
+(98d7abc) against the head (1c01189, the same code as here), release build,
+synthetic model, the CI runner, 2026-11-29:
+
+| Screen | Row | Main | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| `bench.admission_burst` | Lone submit CPU | 26.371 ms | 26.490 ms | +0.5% |
+| `bench.admission_burst` | Burst submit p99 | 2.907 ms | 2.917 ms | +0.3% |
+| `bench.completion_burst` | Release to terminal p99 | 7.000 ms | 7.120 ms | +1.7% |
+| `bench.footprint` | Idle RSS | 17.949 MiB | 18.076 MiB | +0.7% |
+| `bench.footprint` | Per idle bot | 1.998 KiB | 2.064 KiB | +3.3% |
+| `bench.footprint` | RSS after a turn each | 43.215 MiB | 50.520 MiB | +16.9% |
+| `bench.footprint` | CPU per turn | 0.640 ms | 0.671 ms | +4.9% |
+| `bench.lifecycle` | Daemon CPU | 0.365 s | 0.370 s | +1.4% |
+| `bench.lifecycle` | Turn p95 | 573.013 ms | 574.558 ms | +0.3% |
+| `bench.lifecycle` | Peak RSS | 27.527 MiB | 27.738 MiB | +0.8% |
+
+Store jobs per turn are unchanged on every screen, and the gate passed with
+no warning. The gate warns only when the head's median is 15% past the
+base's and its best run is worse than the base's worst. "RSS after a turn
+each" moved +16.9% with no warning, so its runs overlap the base's. The same
+row moved -10.2% on #1147's screen. None of these screens' requests holds a
+tool result with pictures, so the filter takes its quick search and copies
+every item as before.
