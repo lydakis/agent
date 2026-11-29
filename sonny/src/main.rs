@@ -11089,13 +11089,7 @@ impl App {
         match answer {
             Ok(listing) => {
                 self.notice = None;
-                if let Some(providers) = listing["providers"].as_object() {
-                    self.listed_speeds = (providers.iter())
-                        .filter(|(_, entry)| entry["speeds"].is_object())
-                        .map(|(name, entry)| (name.clone(), entry["speeds"].clone()))
-                        .collect::<serde_json::Map<_, _>>()
-                        .into();
-                }
+                keep_listed_speeds(&mut self.listed_speeds, &listing);
                 let (model, effort) = match &self.switch {
                     Some((model, effort)) => (model.as_str(), effort.as_deref()),
                     None => (self.model.as_str(), self.effort.as_deref()),
@@ -27873,8 +27867,41 @@ fn zen_notice(on: bool) -> String {
     }
 }
 
+/// Each provider's `speeds` from a `provider_models` answer, kept by
+/// provider: one whose listing failed keeps what it said last, as the
+/// daemon keeps that listing's tiers.
+fn keep_listed_speeds(kept: &mut Value, listing: &Value) {
+    for (name, entry) in (listing["providers"].as_object().into_iter()).flatten() {
+        if entry["speeds"].is_object() {
+            kept[name.as_str()] = entry["speeds"].clone();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_listing_that_failed_keeps_the_speeds_it_said_last() {
+        let mut kept = Value::Null;
+        super::keep_listed_speeds(
+            &mut kept,
+            &json!({"providers": {
+            "chatgpt": {"models": [], "speeds": {"gpt-6-luna": ["fast"]}},
+            "anthropic": {"error": "provider_http_503"}}}),
+        );
+        assert_eq!(kept, json!({"chatgpt": {"gpt-6-luna": ["fast"]}}));
+        super::keep_listed_speeds(
+            &mut kept,
+            &json!({"providers": {
+            "chatgpt": {"error": "provider_http_503"},
+            "anthropic": {"models": [], "speeds": {}}}}),
+        );
+        assert_eq!(
+            kept,
+            json!({"chatgpt": {"gpt-6-luna": ["fast"]}, "anthropic": {}})
+        );
+    }
     use super::*;
 
     #[test]
