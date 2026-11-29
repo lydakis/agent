@@ -1031,6 +1031,12 @@ const READING_NOT_BUILT: &[&str] = &["/switch"];
 /// a resume says what it did when the daemon answers.
 const WRITES: &[&str] = &["/resume"];
 
+/// Read from this machine's files, not asked of the daemon, so no reply
+/// holds the read back: it can land before the first frame, and the
+/// empty sentence it draws then says what was read (memory, in a test
+/// home that keeps no facts).
+const READ_HERE: &[&str] = &["/memory"];
+
 /// What the probe shows now, every row.
 fn screen_now(frames: &Mutex<Vec<(Instant, String, String)>>) -> String {
     (frames.lock().unwrap().last())
@@ -1134,7 +1140,7 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
         if !went && after == before {
             wrong.push("drew nothing new".to_owned());
         }
-        if reading::empties() != empties {
+        if reading::empties() != empties && !READ_HERE.contains(&name.as_str()) {
             wrong.push("said none before its read".to_owned());
         }
         // A read that lands inside half a second shows no sign: none is
