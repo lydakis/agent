@@ -19,10 +19,8 @@ Automations wake an agent with a message on a schedule, file change, git commit,
 Sonny's agents manage their own automations via the `automations` tool (`add`, `remove`, `run`, `read NAME`, or `{}` to list). People, scripts, and other harnesses use `~/.agent/automation` (written by Sonny as a wrapper around `sonny automation`):
 
 ```sh
-~/.agent/automation add [--name NAME] [WHEN] \
-  [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED] [--fresh]] \
-  [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] \
-  [--turn-budget-tokens N [--budget-counts work]] [--live] -- MESSAGE
+~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] \
+  [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
 
 ~/.agent/automation ls [--after NAME]
 ~/.agent/automation show NAME
@@ -45,16 +43,15 @@ Every CLI reply is one JSON value on stdout; failures print `{"error": CODE, "de
 
 ### Target agents and execution options
 
-- **Existing agent (`--agent NAME`):** Defaults to the calling shell's `AGENT_BOT`. Pinned by bot ID so a deleted/recreated bot is never messaged accidentally (`bot_not_found`).
-- **Start on demand (`--start NAME --model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]`):** Creates the agent on first run using Sonny's standard workspace policy, `auto` sandbox/reviewer, and tools (`memory`, `exec`). Add `--fresh` to create a fresh `NAME-N` agent per run (keeping at most the running, latest finished, and latest failed agents, and noting prior failures on line 1).
+- **One job: wake an existing agent (`--agent NAME`):** An automation puts its message into the conversation of an agent that is there already, as cron runs a command or a scheduled message lands in a chat. Defaults to the calling shell's `AGENT_BOT`. Pinned by bot ID so a deleted/recreated bot is never messaged accidentally (`bot_not_found`). An agent for the job is made first with `start_task`, then named with `--agent`. A message to a closed agent reopens it, as any message does.
+- **Who added it:** Each automation records the agent whose shell added it (name and ID). An agent's `automations` tool lists, reads and removes the ones it added and the ones that wake it.
 - **Pre-flight gate (`--if CMD`):** Runs `sh -c CMD` (60s timeout) before waking any agent. Exit `0` runs, exit `1` skips silently (zero model calls), any other exit or timeout fails the run and alerts the owner once on state change. Commands added by an agent run inside that agent's own sandbox (`agent sandbox --bot`); commands added by you run as your user.
-- **Stop conditions & budgets:** `--runs N` stops after `N` deliveries; `--until 'YYYY-MM-DD HH:MM'` ends at local time; `--turn-budget-tokens N` (optionally with `--budget-counts work` to ignore re-sent history) caps spend per run.
+- **Stop conditions:** `--runs N` ends it once its time or event came `N` times, whatever each did (sent, its `--if` said no, or its agent was busy), as iCalendar's `COUNT`; `--until 'YYYY-MM-DD HH:MM'` ends it at that local time, as `UNTIL`. No token budget caps a run's turn.
 - **Hearing how a run went:** An automation starts work; how that work went is news. An agent that wants a run's answer follows the run's agent in the Lookout (`follows`), which tells it each run that replied words, failed or was stopped, with the follow's filter and digest. Sonny passes on no answer and sends no failure note of its own.
-- **Live message templates (`--live`):** Evaluates Jinja blanks (`source('NAME')`, `file('PATH')`, `modified('PATH')`, `now()`, `| ago`, `| time`; up to 32 KiB) right as each run starts so the prompt arrives with fresh data already filled in.
 
 ### Permissions, delivery, and state
 
-- **Stepwise approvals:** In the `automations` tool, reads need no approval. Adding, removing another's, or running an automation is approved per capability (`if` as `shell`, waking another bot as `send_message`, `start` as `start_task`).
+- **Stepwise approvals:** In the `automations` tool, reads need no approval. Adding, removing another's, or running an automation is approved per capability (`if` as `shell`, waking another bot as `send_message`).
 - **Queued delivery & coalescing:** Runs submit with `delivery: queue` and `origin: "automation"` (never human consent for the reviewer). Repeating automations skip (`bot_busy`) if a prior run is already queued behind active work. Missed calendar runs during sleep coalesce to one run on wake. Turn failures appear in `/background`, and reach an agent that follows the run's agent.
 - **Idempotency & files:** Re-adding an identical definition returns `duplicate: true`; a differing one fails with `automation_exists` naming the differing field. Definitions live in `~/.agent/automations/jobs/NAME.json`, state in `~/.agent/automations/NAME.json`, on-demand asks in `NAME.asks`, locked via `~/.agent/automations/.lock`. Pinned to the daemon's store lineage (`store_mismatch` if another store reuses the socket).
 
@@ -80,17 +77,16 @@ automations.
 
 Sonny's agents add and change automations with the `automations` tool, which
 Sonny's tool host answers outside the agent's sandbox, since an automation runs
-as the person outside it: `add` (the fields below, as `every`, `cron`, `start {name,
-model, effort, speed}`, `if`, `runs`, `turn_budget_tokens`, `replace`
-and `message`), `remove`, `run` or `read` NAME, or nothing to list them.
+as the person outside it: `add` (the fields below, as `every`, `cron`,
+`agent`, `if`, `runs`, `replace` and `message`), `remove`, `run` or `read` NAME, or nothing to list them.
 Nothing lists them as the other tools that list do (follows, memory, the
 commons): one line each, its name, when it runs (`when`), the agent it
 messages (`agent`), when its last run was and how it went (`last`, with how
 the turn it sent ended once known), and any `problem`, `missed` or `ended`;
 a long list comes in pages, `next` in the answer saying where the rest
 start, as `from`. `read` NAME shows one whole, its message and last result
-too. An agent lists and reads only its own: those that wake it or start an
-agent it added; `sonny automation list` lists
+too. An agent lists and reads only its own: those that wake it and those it
+added; `sonny automation list` lists
 every one.
 A look acts on nothing and runs as any read does, also for an agent whose
 sandbox no one reviews. An add, a removal or a run is judged by its parts,
@@ -99,8 +95,7 @@ agent is a step of the call (`approve_step`) under the tool it amounts to,
 which the daemon decides as that tool's call from the model would be, by its
 rules, its gate and its sandbox. An `if` is a `shell` command in the agent's
 sandbox, where it runs at each fire (one it did not write runs outside it, and
-is asked so); another agent it wakes is `send_message`; an agent it starts is `start_task`, refused as a start is to a
-confined agent no one reviews. An add that only wakes the agent asks nothing,
+is asked so); another agent it wakes is `send_message`. An add that only wakes the agent asks nothing,
 nor does a removal of one of its own; a removal of another's asks that one's
 parts, and a run the parts of the one it runs. Whose automation it is goes by
 the agent's id in its store, never its name, which an agent of another store
@@ -121,7 +116,7 @@ sandbox. For people, scripts and other harnesses, Sonny writes
 `sonny automation`:
 
 ```sh
-~/.agent/automation add [--name NAME] [WHEN] [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--turn-budget-tokens N [--budget-counts work]] [--live] -- MESSAGE
+~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
   WHEN: --every 30m | --in 45m | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO
 ~/.agent/automation ls [--after NAME]
 ~/.agent/automation show NAME
@@ -132,23 +127,9 @@ sandbox. For people, scripts and other harnesses, Sonny writes
 Every reply is one JSON value on stdout; a failure is one
 `{"error": CODE, "detail": ...}` on stderr with exit 1.
 
-**Live messages.** With `--live`, the message is a template, as a live
-memory fact's text is, filled as each run starts: `source('NAME')` (what
-one of your sources printed, its `.latest`, `.events` and each topic's
-newest in `.topics`; `source('NAME:TOPIC')` for one topic alone),
-`file('PATH')` and `modified('PATH')` from the folder the automation was
-added in, `now()`, and `| ago` and `| time`. So a run starts with the data
-in its prompt instead of spending its first calls fetching it. `add` refuses
-(`live_template`, as every live template is) a message that does not read as a template, names a
-source you have not set up, or calls `tasks()`, which a run outlives; a file
-not written yet fills on a later run. A run whose blanks do not fill gets
-the message as written and a line saying why, so the run still comes. What
-it filled to is at most 32 KiB.
-
 **A broken `--if`.** A gate that cannot run, ends with anything but exit 0
 or 1, or runs past 60 s, fails the run, with the end of what it wrote to
-stderr. The agent that hears of the automation (the agent that added a
-`--start` automation, else the agent it messages) is told once
+stderr. The agent it messages is told once
 when it breaks, and once when it works again, as alerts go off on a change
 of state rather than on every check; the row's `checked.told` keeps
 whether the break was told. While the daemon is paused (`/pause`), a gate
@@ -192,53 +173,14 @@ run once it is done.
 **Whom.** `add` defaults to the agent whose shell runs it (`AGENT_BOT`,
 which must still match `AGENT_BOT_ID`); `--agent` names another. Either is
 pinned by its id: an agent deleted since, or a new agent under its name, is not
-reached (`bot_not_found`), and the automation ends. `--start NAME --model
-PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]` names an agent that does not exist yet:
-the first run makes it as Sonny makes an agent (the daemon's `create`,
-in the folder `add` ran in, with that folder's composed policy, the
-default tools and Sonny's own a task has: the memory tool, and `exec` while
-an MCP server is on, so an agent no one opens reaches the person's servers
-as one they open does; one an automation made before it had them takes them at
-its next run, gated as its mode gates the rest), gated by the reviewer
-and sandboxed to its folder as `sonny --new` makes one (`auto`), with the
-person's fallback for its model: one way to make an agent, so an agent no
-one opens never runs with more reach than one they do. A call the reviewer
-doubts waits in `/approvals`, as any agent's does. One an automation made
-before then, with no sandbox and no gate, is confined so at its next
-run; one the person put in `full` stays there. It is made by the agent that added the automation when one did, so
-it shows under that agent, and gives it the run's message. Its id is kept with the automation's
-state when the run settles, and later runs message it. A name an agent already has is refused at
-`add` (`bot_exists`), and an agent of that name made before the first run
-makes that run fail, naming it. The agent that added it is pinned by its
-id too: once it is deleted, `create` fails with `creator_not_found`, and the
-automation ends, keeping its row. The `create` carries the automation's own
-request id, so a run cut short after the daemon made the agent asks again
-and gets that same agent, and no other.
-
-`--fresh` (with `--start`) makes a new agent for each run instead, `NAME-N`
-for run N, so no run reads another's conversation: what lasts between runs
-lives in files and memory, as a cron job's does. Sonny's own nightly memory
-cleanup runs so; an automation an agent sets up keeps one agent unless asked.
-Each is made as the one agent above is. A run is numbered when its time
-passes its `--if`, and the number is on the automation's row (`run`) before
-its agent is made: a run cut short and taken again is another attempt at
-the same run, whose `create` (request id `trigger-GENERATION-N`) and
-message (`…ID.run`) the daemon takes once. Runs go one at a time: a run's
-run waits for the run before to end (the daemon's `wait`, up to a day; a
-run still working then is skipped), reads how it ended, and says so on its
-first line when it did not finish (`[automation NAME · run N · TIME · WHY]`,
-then `Run N-1 did not finish: failed: provider_failed. Its conversation is
-NAME-(N-1).`). The row keeps three agents at most: the run under way, the
-latest that finished and the latest that did not; an agent a later run
-replaces there is deleted. An agent of a run deleted by hand ends that run,
-not the automation. A run passes over a `NAME-N` an agent already has, so
-NAME may be an agent's, and it is at most 117 bytes, so `NAME-N` fits the
-daemon's 128. A run's message is kept on the row before it goes, so an
-attempt cut short sends it again as it was. A memory tool call in a run's
-turn, and a change from a run's shell through `~/.agent/memory`, is the
-automation's, so an open memory cleanup belongs to the automation, and a run
-that carries on one cut short changes it as its own. An automation
-replaced with or without `--fresh` starts its agents over.
+reached (`bot_not_found`), and the automation ends. An automation has one
+job, as a cron line or a scheduled message does: it puts its message into
+the conversation of an agent that is there already. An agent for a job is
+made first, with `start_task`, and named with `--agent`. A message to a
+closed agent reopens it, as any message does. Each automation records the
+agent whose shell added it, by name and id (`--by`, `--by-id`): an agent's
+`automations` tool lists, reads and removes the ones it added and the ones
+that wake it, and no other.
 
 **What else.** `--if CMD` runs `sh -c CMD` in the folder
 `add` ran in, with the `PATH` `add` ran with and `AGENT_SOCKET` and
@@ -248,32 +190,27 @@ to 60 s, in its own process group, which ends with it. One an agent added
 through `agent sandbox --bot` (protocol 54): in its sandbox, with its
 variables (`$SONNY_STATE` too), reaching the daemon through its own socket,
 since an agent can rewrite what its gate runs; that agent gone, the check
-could not run (exit 125). One the person added, or Sonny (an ask's deadline,
-the memory cleanup), runs as the person. The definition says which
+could not run (exit 125). One the person added, or Sonny (an ask's
+deadline), runs as the person. The definition says which
 (`--if-by NAME --if-by-id ID`, or `--if-by-person`); one from before 0.9.0
 says neither and could be an agent's, so it does not run: each check fails,
-told once, until the automation is added again, but for Sonny's own two,
-known by their whole text. It answers as `test`
+told once, until the automation is added again, but for Sonny's own, known
+by its whole text. It answers as `test`
 and `grep -q` do: exit 0 sends, and exit 1 skips that run and records
 nothing but, for `--commit`, that its commit was seen; any other exit, a
 signal or a command that is not there could not check, and fails the run
 (below). So a heartbeat whose check finds
 nothing to do costs one process and no model call. A one-off whose check
 says no ends, listed as not sent.
-`--runs N` ends the automation once N messages went out; a run after that
-(its end could not unload it) only tries to end it again.
+`--runs N` ends the automation once its time or event came N times,
+whatever came of each: a message sent, its `--if` saying no, or its agent
+busy, as iCalendar's `COUNT` counts occurrences; a run asked for with `run`
+is not one of them. Its row keeps both counts, `ticks` and `sent`.
 `--until 'YYYY-MM-DD HH:MM'`, local time, ends it at that time: its first run
 from then sends nothing and ends it, its row saying `last ended: its until
 came`. A follow's `until` and `runs` end it the same way (LOOKOUT.md).
-`--turn-budget-tokens N` submits each message with that turn cap, so one
-runaway run ends at it, on a reply, instead of spending the agent's whole
-lifetime budget. The cap counts every request's input, the agent's history
-included, so the tool and the skill tell agents to set one only when the
-person asks for a spending limit: in the 11-01 eval every agent that capped
-its own job (4k to 12k tokens) saw its first run spend it on 29k to 42k of
-history. `--budget-counts work` with it counts the run's work instead, what
-it adds and writes, not the history it re-reads, as the memory cleanup's
-cap does. Each message the
+No token budget caps a run's turn: the daemon offers turn budgets, and
+Sonny's automations use none. Each message the
 agent gets starts with one line, `[automation NAME · YYYY-MM-DD HH:MM · why]`,
 the local run time and what started it (its time, `file PATH`, `commit REPO
 at SHA`, or `run now`), so a
@@ -285,9 +222,8 @@ Submissions carry `origin: "automation"`; the lookout's notes carry `origin:
 otherwise. `add` with a name in use and the same definition changes nothing
 and returns that automation with `"duplicate": true`, so a retried `add` is
 safe; with another definition it is refused as `automation_exists`, whose
-`field` names the first that differs (`when`, `bot`, `start`, `message`,
-`if`, `runs`, `turn_budget_tokens`, `commit`, `dir`, `daemon`,
-`store_id`): `rm` it
+`field` names the first that differs (`when`, `bot`, `message`, `if`,
+`runs`, `until`, `by`, `commit`, `dir`, `daemon`, `store_id`): `rm` it
 first. A name differing from another only in case is refused
 (`name_taken`), since macOS folders would give both one file, and `rm` finds
 an automation only by the name as stored; `rm` of a name not there is
@@ -312,7 +248,7 @@ Each is one file, `~/.agent/automations/jobs/NAME.json`, its definition: what
 the scheduler runs for it (`program`), with what environment besides the
 scheduler's own, its calendar entries and the path it watches. Its program
 arguments carry the agent and
-its id (or the agent to start, its model, effort and speed, and who added it), the
+its id, the agent that added it and its id, the
 store and the socket of the shell it was made from (an agent's shell has
 both), the store lineage its daemon announced, the one-off's time, the
 repository, the folder, the reply agent and its id, the gate, the run limit,
@@ -336,8 +272,8 @@ does nothing (the slack keeps a one-off whose Mac changed time zone since,
 since the scheduler follows the new zone's clock), and one more than half a year
 after it is that entry's next year: it sends nothing and ends as `missed`.
 What the run did (`sent` with the turn and any `reply`, `skipped`, `gone`,
-`missed` or `failed` with why), with the messages sent so far, the agent it
-started and the commit it saw, is kept in `~/.agent/automations/NAME.json`,
+`missed` or `failed` with why), with the times its schedule came and the
+messages sent so far, and the commit it saw, is kept in `~/.agent/automations/NAME.json`,
 which `ls` and `show` return. Automations are local to this machine. Only
 the scheduler starts a run, so no two of one automation ever run at once.
 
@@ -353,7 +289,7 @@ can leave is listed and removable:
   file of the current generation, so an automation made again under an ended
   one's name starts afresh.
 - **Running** records its result and ends an automation that is over (a one-off,
-  one whose agent or, for `--start`, adding agent is
+  one whose agent is
   gone, one that reached `--runs` or its `--until`), both under the lock
   and only while the definition is still the one it ran for: an automation
   removed while its message went out is left as it now is. A one-off that
@@ -537,7 +473,7 @@ Agents use the `memory` tool (answered by the tool host outside the sandbox, no 
 ~/.agent/memory save NAME --type TYPE --description TEXT --source TEXT [--external] [SCOPE] -- TEXT|-
 ~/.agent/memory rm NAME [SCOPE]
 ~/.agent/memory index | check | said [SINCE_MS] | changed | cleanup start | cleanup finish
-~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']
+~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule
   # SCOPE: --user | --project NAME (default: current folder's project)
 ```
 
@@ -547,9 +483,9 @@ Agents use the `memory` tool (answered by the tool host outside the sandbox, no 
 
 ### Nightly cleanup
 
-Memory stays compact and accurate through a scheduled `memory-cleanup` automation (enabled automatically when you first open a lead, default `03:30` via `--fresh`, 1M token cap):
+Memory stays compact and accurate through a nightly cleanup, memory's own job on Sonny's scheduler (enabled automatically when you first open a lead, default `03:30`, a new agent each night, no token budget):
 
-- **Skips quiet nights:** Gated by `--if` running `memory changed`, which checks for saved/removed facts, stale `work` facts (> 3 days old), or new human messages since the last run.
+- **Skips quiet nights:** Runs only when `memory changed` says so, which checks for saved/removed facts, stale `work` facts (> 3 days old), or new human messages since the last run.
 - **Extracts & reflects:** Reads what you wrote and reacted to since the last cleanup (`memory said`), mines recurring habits/preferences/confirmations (`confirmed` / `pushed_back`), removes facts pushed back on more than confirmed, retires stale `work` facts, and folds related facts when indexes exceed the 16 KiB head (`over_head`).
 - **Safety rollback (`loss_guard`):** `~/.agents/memory` is a local git repo (never pushed). `cleanup start` snapshots the folder; if `cleanup finish` removes > 25% of lasting facts (and > 2, excluding folded text), it rolls back automatically while preserving concurrent saves from other agents.
 
@@ -637,7 +573,7 @@ each time it starts, a script that runs it as
 ~/.agent/memory check [SCOPE]
 ~/.agent/memory said [SINCE_MS]
 ~/.agent/memory changed | cleanup start | cleanup finish
-~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']
+~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule
   SCOPE: --user | --project NAME; none: the project of this folder
 ```
 
@@ -779,31 +715,41 @@ AGENTS.md line, which it keeps for rules every agent and collaborator must
 follow.
 
 Memory grows by saves, so a nightly cleanup keeps it small and true. It is
-a skill and an automation, not part of the daemon. `schedule` adds
-the automation `memory-cleanup`: at 03:30 by default (`--cron` moves it)
-each run starts an agent of its own (`--fresh`), `memory-cleanup-N`, in
-`~/.agents/memory` on the model given, and sends it "Clean up memory as the
-memory-cleanup skill says." The automation's `--if` runs `changed`, which Sonny answers true also
-when the person wrote to any agent since the last finished cleanup
-started (starting a stopped daemon to read it, as a run would), so a night after nothing was saved or removed and nothing said
-costs no turn. Each turn is capped at 1,000,000 tokens, and each night
-starts a conversation of its own, so a call carries only that night's work.
+a skill and a job of Sonny's scheduler, not part of the daemon and not one
+of the person's automations, as Codex runs its memory consolidation itself.
+`schedule` writes its definition, `~/.agent/automations/jobs/@memory-cleanup.json`
+(a name no automation can take), whose program is `sonny memory cleanup
+run`: at 03:30 by default (`--cron` moves it), when `changed` says there is
+work (which Sonny answers true also when the person wrote to any agent since
+the last finished cleanup started), it starts a new agent,
+`memory-cleanup-N`, in `~/.agents/memory` on the model given, as `start_task`
+makes one, sends it "Clean up memory as the memory-cleanup skill says.",
+waits for its turn to end, and deletes the night before's agent. So a night
+after nothing was saved or removed and nothing said costs no turn, and no
+night reads another's conversation; one night's is there to read until the
+next ends. No token budget caps its turn. What its nights did, and the agent
+under way, is `~/.agent/sonny/memory-cleanup.json`, written before each step,
+so a night cut short is carried on by the next, under the same request ids,
+which the daemon takes once. A memory tool call in a night's turn, and a
+change from its shell through `~/.agent/memory`, is the cleanup's, so an
+open cleanup belongs to it whichever night started it. `/background` shows
+it as `memory-cleanup` in a window when its last night failed.
 It is on by default: the first Sonny to open a lead schedules it on that
 lead's model (`schedule --model`), in the background, and tries again at
 its next start if it could not (no scheduler). Until it is, `/background`
 shows `memory-cleanup` as not scheduled, in every window, with the error
 the scheduling gave (kept in `~/.agent/sonny/cleanup-not-scheduled.json`).
-Once scheduled it is the
-person's: removed with `~/.agent/automation rm memory-cleanup`, it stays
-removed, since `~/.agents/memory` being a repository says it was scheduled
-once, and `schedule` turns it on again. `schedule` again replaces the automation:
-without `--model` it keeps the model (and effort and speed) it runs on, and without
-`--cron` its time, so moving the time is one call. A cleanup Sonny
-scheduled before 0.9.0 kept one agent across runs; the first Sonny of
-0.9.0 to open a lead schedules it again, fresh, keeping its model, effort
-and time (upgrade migration `cleanup-fresh`, retired at 0.11.0); one that
-messaged its agent and so names no model runs on the lead's. One the person
-renamed, sent other words, or removed is left as it is. The `memory-cleanup` skill
+Once scheduled it is the person's: turned off with `~/.agent/memory
+unschedule` (or `x` in `/background`), it stays off, since
+`~/.agents/memory` being a repository says it was scheduled once, and
+`schedule` turns it on again. `schedule` again replaces it: without
+`--model` it keeps the model (and effort and speed) it runs on, and without `--cron`
+its time, so moving the time is one call. The cleanup an earlier Sonny
+scheduled as the automation `memory-cleanup` moves to the job the first time
+a Sonny after 0.10.9 opens a lead, keeping its time, model, effort, speed and daemon
+(upgrade migration `cleanup-job`, retired at 0.12.0); one that messaged its
+agent and so names no model runs on the lead's. One the person renamed or
+sent other words is left as it is. The `memory-cleanup` skill
 ([SKILL.md](../sonny/skills/memory-cleanup/SKILL.md)) merges duplicates,
 drops superseded facts and dates relative ones, with `save` and `rm` only,
 and never removes a lasting fact for its age alone.

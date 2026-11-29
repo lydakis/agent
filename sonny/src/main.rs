@@ -25,6 +25,7 @@ mod browser;
 mod budget;
 mod cache;
 mod calls;
+mod cleanup;
 mod cmux;
 mod colors;
 mod commands;
@@ -4012,20 +4013,27 @@ fn main() -> std::process::ExitCode {
                 Some(("changed", [])) => {
                     return std::process::ExitCode::from(said::changed_cli() as u8);
                 }
+                // The nightly cleanup is a job of Sonny's scheduler.
+                Some(("cleanup", [run, args @ ..])) if run == "run" => {
+                    return std::process::ExitCode::from(cleanup::run_cli(args) as u8);
+                }
+                Some((verb @ ("schedule" | "unschedule"), args)) => {
+                    return std::process::ExitCode::from(cleanup::cli(verb, args) as u8);
+                }
                 _ => {}
             }
-            // A run of an automation works for the automation, from its
-            // shell as through the memory tool; no one else does.
+            // A night's agent of the cleanup works for the cleanup, from
+            // its shell as through the memory tool; no one else does.
             let writes = rest
                 .first()
                 .is_some_and(|v| matches!(v.as_str(), "save" | "rm" | "cleanup"));
-            let automation = writes.then(trigger::shell_run).flatten();
+            let night = writes && cleanup::shell_night();
             // SAFETY: one thread: the daemon was asked on a runtime of
             // this thread's own, gone by now.
             unsafe {
-                match automation {
-                    Some(name) => std::env::set_var("AGENT_AUTOMATION", name),
-                    None => std::env::remove_var("AGENT_AUTOMATION"),
+                match night {
+                    true => std::env::set_var("AGENT_AUTOMATION", agent_client::memory::AGENT),
+                    false => std::env::remove_var("AGENT_AUTOMATION"),
                 }
             }
             return std::process::ExitCode::from(agent_client::memory::cli(rest) as u8);
@@ -4516,7 +4524,7 @@ async fn run() -> Result<bool, String> {
         .await
         .map_err(|e| e.to_string())?;
     if options.side.is_none() && !options.embedded {
-        trigger::cleanup_by_default(&bot, &options.store, &options.socket);
+        cleanup::by_default(&bot, &options.store, &options.socket);
     }
 
     let mut terminal = Terminal::new(frames::Backend::screen()).map_err(|e| e.to_string())?;

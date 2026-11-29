@@ -251,23 +251,6 @@ pub fn declared_role(declared: &[Value]) -> Role {
     }
 }
 
-/// The `configure` fields that give Sonny's tools, a task's, to the bot
-/// `record` describes when it declares none, as an agent a `--start`
-/// trigger made before its agents had them: gated as its mode gates the
-/// rest, and left to [`refresh`] after.
-pub fn adopt(record: &Value) -> Option<Map<String, Value>> {
-    if (record["declared"].as_array()).is_some_and(|tools| !tools.is_empty()) {
-        return None;
-    }
-    fields(record, Role::TASK)
-}
-
-/// The `configure` fields that bring `record` to Sonny's tools in `role`,
-/// with the approvals its mode gives the ones it gates.
-fn fields(record: &Value, role: Role) -> Option<Map<String, Value>> {
-    Some(given(record, declare(record, role)?))
-}
-
 /// The `configure` fields that `declare` the tools of the bot `record`
 /// describes, with the approvals its mode gives the ones Sonny gates.
 fn given(record: &Value, declare: Value) -> Map<String, Value> {
@@ -562,28 +545,6 @@ mod tests {
             .collect();
         assert!(!names.contains(&"goal"));
         assert!(names.contains(&"theirs"));
-    }
-
-    #[test]
-    fn an_agent_declaring_nothing_takes_a_tasks_tools_gated_as_its_mode_gates() {
-        let names = |fields: &Map<String, Value>| -> Vec<String> {
-            (fields["declare"].as_array().unwrap().iter())
-                .map(|tool| tool["name"].as_str().unwrap().to_owned())
-                .collect()
-        };
-        // Ungated: the tools, nothing to approve.
-        let full = adopt(&json!({"name": "memory-cleanup", "bot_id": 3})).unwrap();
-        assert!(names(&full).contains(&crate::served::MEMORY.to_owned()));
-        assert!(!names(&full).contains(&crate::served::PROJECT.to_owned()));
-        assert!(!full.contains_key("approve"));
-        // Under auto, the ones Sonny gates wait for the verdict as the rest do.
-        let auto = json!({"name": "memory-cleanup", "bot_id": 3, "tools": ["shell"],
-            "gates": [{"tag": "auto", "tools": ["shell"]}]});
-        let fields = adopt(&auto).unwrap();
-        let approve = fields["approve"].as_array().unwrap();
-        assert!(approve.iter().any(|tool| tool == crate::served::FOLLOWS));
-        // One that declares anything is left to refresh.
-        assert_eq!(adopt(&json!({"declared": [{"name": "theirs"}]})), None);
     }
 
     #[test]

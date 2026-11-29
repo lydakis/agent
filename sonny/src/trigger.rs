@@ -14,14 +14,14 @@
 //! with, its calendar entries and the path it watches. The scheduler runs
 //! it as launchd runs a job: one fire of a trigger at a time, again while
 //! its queue of asks holds one. What its fires did and leave for the next
-//! (messages sent, the agent it started or its runs' agents, the commit it
-//! saw) is `~/.agent/automations/NAME.json`. A fire messages the agent the
-//! trigger was made for, pinned by its id, or starts the agent it names the
-//! first time and messages that one after (`--start`), or starts a new
-//! agent for each run, which reads no run's conversation but its own
-//! (`--start --fresh`, as a standalone scheduled task starts a new chat per
-//! run); a working agent's fire waits behind its work, one fire at a time.
-//! A deleted agent takes the triggers that message it with it.
+//! (the times its schedule came, messages sent, the commit it saw) is `~/.agent/automations/NAME.json`. A fire messages the agent the
+//! trigger was made for, pinned by its id: an agent that is there already,
+//! as a systemd timer activates a unit that is there, made with start_task
+//! or by the person; a working agent's fire waits behind its work, one
+//! fire at a time. A deleted agent takes the triggers that message it with
+//! it. The jobs folder is the scheduler's, as cron's `cron.d` is: Sonny's
+//! own nightly memory cleanup is a job there too ([`crate::cleanup`]), and
+//! no automation.
 //!
 //! `~/.agent/automation`, a script Sonny writes, is how agents and people
 //! add, list, fire and remove them.
@@ -65,13 +65,10 @@ const SLACK: i64 = 2 * 24 * 3600;
 const STALE: i64 = 182 * 24 * 3600;
 /// How long an `--if` command may run before its fire is skipped.
 const GATE_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a fire waits for the run before it to end: the longest wait
-/// the daemon takes.
-const RUN_WAIT_MS: u64 = 86_400_000;
 /// How long `fire` waits for launchd's run of the job to say what came of
 /// it: its gate's whole time, and then some for the send.
 const FIRE_WAIT: Duration = Duration::from_secs(90);
-pub const USAGE: &str = "usage: automation add [--name NAME] [WHEN] [--agent NAME | --start NAME --model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED] [--fresh]] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--turn-budget-tokens N [--budget-counts work]] [--live] [--replace] -- MESSAGE\n         WHEN: --every N{m,h,d} | --in N{m,h} | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO; none: only run runs it\n       automation ls [--after NAME]\n       automation show NAME\n       automation run NAME\n       automation rm NAME";
+pub const USAGE: &str = "usage: automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE\n         WHEN: --every N{m,h,d} | --in N{m,h} | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO; none: only run runs it\n       automation ls [--after NAME]\n       automation show NAME\n       automation run NAME\n       automation rm NAME";
 
 /// The system's own scheduler, which keeps Sonny's one job.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -299,24 +296,6 @@ impl Daemon {
     }
 }
 
-/// Whom a trigger messages.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Target {
-    /// An agent that existed when the trigger was made, pinned by its id.
-    Bot { name: String, id: i64 },
-    /// An agent the first fire starts in the trigger's folder, made by the
-    /// agent that added the trigger, when one did; later fires message it.
-    /// With `fresh`, each run starts an agent of its own instead (`NAME-N`).
-    Start {
-        name: String,
-        model: String,
-        effort: Option<String>,
-        speed: Option<String>,
-        by: Option<(String, i64)>,
-        fresh: bool,
-    },
-}
-
 /// Who wrote a trigger's `--if`, and so where it runs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Writer {
@@ -333,7 +312,13 @@ pub struct Trigger {
     pub name: String,
     pub generation: String,
     pub not_before: Option<i64>,
-    pub target: Target,
+    /// The agent it messages, pinned by the id it had when the trigger was
+    /// made.
+    pub bot: String,
+    pub bot_id: i64,
+    /// The agent that added it, pinned by id; none for the person, from
+    /// their own terminal, or Sonny.
+    pub by: Option<(String, i64)>,
     /// How it was asked for, to show: `every 30m`, `file /a/b`, `fire`.
     pub when: String,
     /// A one-off's time; it fires once, then removes itself.
@@ -341,23 +326,19 @@ pub struct Trigger {
     /// The repository whose HEAD it follows; a fire for any other write to
     /// its HEAD log sends nothing.
     pub commit: Option<PathBuf>,
-    /// Where `--if` runs and `--start` starts its agent: the folder `add`
-    /// ran in.
+    /// Where `--if` runs: the folder `add` ran in.
     pub dir: Option<PathBuf>,
     /// `sh -c` this first; anything but exit 0 skips the fire.
     pub gate: Option<String>,
     /// Who wrote `gate`. None for one written before Sonny recorded it
     /// (0.9.0), which runs only when it is one of Sonny's own.
     pub gate_by: Option<Writer>,
-    /// Ends once this many messages went out.
+    /// Ends once its schedule came this many times, whatever came of each
+    /// (iCalendar's `COUNT`): a message sent, its `--if` saying no, a busy
+    /// agent's skip.
     pub runs: Option<u64>,
     /// Ends at this time, seconds since the epoch, sending nothing more.
     pub until: Option<i64>,
-    /// The most tokens each fire's turn may spend.
-    pub turn_budget_tokens: Option<u64>,
-    /// What that cap counts, `tokens` or `work`; none is the daemon's
-    /// default, tokens.
-    pub budget_counts: Option<String>,
     /// The path `--file` watches, which each fire checks is still not one
     /// every fire writes.
     pub file: Option<PathBuf>,
@@ -366,19 +347,9 @@ pub struct Trigger {
     /// on that socket serving another store is not its daemon.
     pub store_id: String,
     pub message: String,
-    /// `message` is a template, its blanks filled as each fire sends it
-    /// ([`crate::template`]), files read from `dir`.
-    pub live: bool,
 }
 
 impl Trigger {
-    /// The agent it messages.
-    fn bot(&self) -> &str {
-        match &self.target {
-            Target::Bot { name, .. } | Target::Start { name, .. } => name,
-        }
-    }
-
     /// The fire's arguments, after the executable.
     fn args(&self) -> Vec<String> {
         let mut args = vec![
@@ -389,35 +360,11 @@ impl Trigger {
             self.generation.clone(),
         ];
         let mut pair = |flag: &str, value: String| args.extend([flag.to_owned(), value]);
-        match &self.target {
-            Target::Bot { name, id } => {
-                pair("--bot", name.clone());
-                pair("--bot-id", id.to_string());
-            }
-            Target::Start {
-                name,
-                model,
-                effort,
-                speed,
-                by,
-                fresh,
-            } => {
-                pair("--start", name.clone());
-                pair("--model", model.clone());
-                if let Some(effort) = effort {
-                    pair("--effort", effort.clone());
-                }
-                if let Some(speed) = speed {
-                    pair("--speed", speed.clone());
-                }
-                if let Some((by, id)) = by {
-                    pair("--by", by.clone());
-                    pair("--by-id", id.to_string());
-                }
-                if *fresh {
-                    pair("--fresh", "1".into());
-                }
-            }
+        pair("--bot", self.bot.clone());
+        pair("--bot-id", self.bot_id.to_string());
+        if let Some((by, id)) = &self.by {
+            pair("--by", by.clone());
+            pair("--by-id", id.to_string());
         }
         pair("--when", self.when.clone());
         if let Some(first) = self.not_before {
@@ -450,12 +397,6 @@ impl Trigger {
         if let Some(until) = self.until {
             pair("--until", until.to_string());
         }
-        if let Some(tokens) = self.turn_budget_tokens {
-            pair("--turn-budget-tokens", tokens.to_string());
-        }
-        if let Some(counts) = &self.budget_counts {
-            pair("--budget-counts", counts.clone());
-        }
         if let Some(file) = &self.file {
             pair("--file", path(file));
         }
@@ -466,14 +407,13 @@ impl Trigger {
             pair("--socket", path(socket));
         }
         pair("--store-id", self.store_id.clone());
-        if self.live {
-            pair("--live", "1".into());
-        }
         args.extend(["--".into(), self.message.clone()]);
         args
     }
 
-    /// Read back from a fire's arguments, after the flag.
+    /// Read back from a fire's arguments, after the flag. One written with
+    /// a flag automations no longer take is no trigger: its row names the
+    /// flag (`invalid_automation: --start`), and it is added again.
     fn parse(args: &[String]) -> Result<Self, String> {
         let bad = |what: &str| format!("invalid_automation: {what}");
         let mut v = std::collections::HashMap::<&str, &String>::new();
@@ -485,21 +425,13 @@ impl Trigger {
             if flag == "--" {
                 break iter.cloned().collect::<Vec<_>>().join(" ");
             }
-            let value = iter
-                .next()
-                .ok_or_else(|| bad(&format!("{flag} needs a value")))?;
-            const FLAGS: [&str; 28] = [
+            const FLAGS: [&str; 20] = [
                 "--name",
                 "--generation",
                 "--bot",
                 "--bot-id",
-                "--start",
-                "--model",
-                "--effort",
-                "--speed",
                 "--by",
                 "--by-id",
-                "--fresh",
                 "--when",
                 "--not-before",
                 "--at",
@@ -511,18 +443,18 @@ impl Trigger {
                 "--if-by-person",
                 "--runs",
                 "--until",
-                "--turn-budget-tokens",
-                "--budget-counts",
                 "--file",
                 "--store",
                 "--socket",
-                "--live",
             ];
             let known = FLAGS
                 .iter()
                 .chain(&["--store-id"])
                 .find(|f| **f == flag)
                 .ok_or_else(|| bad(flag))?;
+            let value = iter
+                .next()
+                .ok_or_else(|| bad(&format!("{flag} needs a value")))?;
             v.insert(*known, value);
         };
         let text = |flag: &str| v.get(flag).map(|s| s.to_string());
@@ -539,18 +471,7 @@ impl Trigger {
                 _ => Err(bad(&format!("{flag} goes with {id}"))),
             }
         };
-        let target = match (pinned("--bot", "--bot-id")?, text("--start")) {
-            (Some((name, id)), None) => Target::Bot { name, id },
-            (None, Some(name)) => Target::Start {
-                name,
-                model: need("--model")?,
-                effort: text("--effort"),
-                speed: text("--speed"),
-                by: pinned("--by", "--by-id")?,
-                fresh: text("--fresh").is_some(),
-            },
-            _ => return Err(bad("one of --bot or --start")),
-        };
+        let (bot, bot_id) = pinned("--bot", "--bot-id")?.ok_or_else(|| bad("no --bot"))?;
         let daemon = Daemon {
             store: text("--store").map(PathBuf::from),
             socket: text("--socket").map(PathBuf::from),
@@ -562,7 +483,9 @@ impl Trigger {
             name: need("--name")?,
             generation: need("--generation")?,
             not_before: number("--not-before")?,
-            target,
+            bot,
+            bot_id,
+            by: pinned("--by", "--by-id")?,
             when: need("--when")?,
             at: number("--at")?,
             commit: text("--commit").map(PathBuf::from),
@@ -576,62 +499,37 @@ impl Trigger {
             },
             runs: number("--runs")?.map(|n| n.max(1) as u64),
             until: number("--until")?,
-            turn_budget_tokens: number("--turn-budget-tokens")?.map(|n| n.max(1) as u64),
-            budget_counts: text("--budget-counts"),
             file: text("--file").map(PathBuf::from),
             daemon,
             store_id: need("--store-id")?,
             message,
-            live: text("--live").is_some(),
         })
     }
 
-    /// Its row, with what its fires left in `state`: the last outcome,
-    /// messages sent, and the id of the agent it started.
+    /// Its row, with what its fires left in `state`: the last outcome, the
+    /// times its schedule came and the messages sent.
     fn json(&self, state: &Value) -> Value {
-        let (bot_id, start, by) = match &self.target {
-            Target::Bot { id, .. } => (json!(id), Value::Null, None),
-            // Its run's agent: the one under way, else the latest.
-            Target::Start {
-                model,
-                effort,
-                speed,
-                fresh,
-                by,
-                ..
-            } => (
-                ["running", "finished", "failed"]
-                    .iter()
-                    .map(|key| &state["run"][key]["id"])
-                    .find(|id| id.is_i64())
-                    .unwrap_or(&state["started_id"])
-                    .clone(),
-                start_json(model, effort, speed, *fresh),
-                by.as_ref().map(|(by, _)| by),
-            ),
-        };
         json!({"name": self.name, "generation": self.generation, "when": self.when,
-            "bot": self.bot(), "bot_id": bot_id, "start": start, "by": by,
+            "bot": self.bot, "bot_id": self.bot_id,
+            "by": self.by.as_ref().map(|(by, _)| by), "by_id": self.by.as_ref().map(|(_, id)| id),
             "if": self.gate, "runs": self.runs,
             "until": self.until.map(until_text),
-            "turn_budget_tokens": self.turn_budget_tokens, "budget_counts": self.budget_counts,
+            "ticks": state["ticks"].as_u64().unwrap_or(0),
             "sent": state["sent"].as_u64().unwrap_or(0), "message": self.message,
-            "once": self.at.is_some(), "live": self.live, "last": state["last"],
-            "checked": state["checked"], "run": state["run"]})
+            "once": self.at.is_some(), "last": state["last"],
+            "checked": state["checked"]})
     }
 
     /// The first field another trigger of its name differs in, to name in
     /// `automation_exists`. Its generation and first time are when it was
     /// made, not what it is.
     fn differs(&self, other: &Self) -> Option<&'static str> {
-        let (target, mine) = match (&self.target, &other.target) {
-            (Target::Bot { .. }, Target::Bot { .. }) => ("bot", true),
-            (Target::Start { .. }, Target::Start { .. }) => ("start", true),
-            _ => ("bot", false),
-        };
         [
             ("when", self.when == other.when),
-            (target, mine && self.target == other.target),
+            (
+                "bot",
+                (&self.bot, self.bot_id) == (&other.bot, other.bot_id),
+            ),
             ("message", self.message == other.message),
             (
                 "if",
@@ -639,16 +537,11 @@ impl Trigger {
             ),
             ("runs", self.runs == other.runs),
             ("until", self.until == other.until),
-            (
-                "turn_budget_tokens",
-                self.turn_budget_tokens == other.turn_budget_tokens,
-            ),
-            ("budget_counts", self.budget_counts == other.budget_counts),
+            ("by", self.by == other.by),
             ("commit", self.commit == other.commit),
             ("dir", self.dir == other.dir),
             ("daemon", self.daemon == other.daemon),
             ("store_id", self.store_id == other.store_id),
-            ("live", self.live == other.live),
         ]
         .into_iter()
         .find(|(_, same)| !same)
@@ -767,7 +660,7 @@ impl Entry {
             ("minute", self.minute),
         ]
     }
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         Value::Object(
             self.fields()
                 .into_iter()
@@ -1219,6 +1112,9 @@ pub(crate) struct Job {
     pub environment: Vec<(String, String)>,
     pub calendar: Vec<Entry>,
     pub watch: Option<PathBuf>,
+    /// Its own generation, for a job whose program names none, as an
+    /// automation's fire does ([`crate::cleanup`]).
+    pub generation: Option<String>,
 }
 
 impl Job {
@@ -1247,11 +1143,13 @@ impl Job {
             Value::Null => None,
             _ => return None,
         };
+        let generation = value["generation"].as_str().map(str::to_owned);
         (!program.is_empty()).then_some(Self {
             program,
             environment,
             calendar,
             watch,
+            generation,
         })
     }
 }
@@ -1413,8 +1311,7 @@ impl Trigger {
     /// person. One written before Sonny recorded whose a gate is (0.9.0)
     /// could be an agent's, so it runs nowhere, and the check fails, told
     /// once to the agent, until the automation is added again; but for
-    /// Sonny's own, which it knows by their whole text: the memory
-    /// cleanup's `'~/.agent/memory' changed` and an ask's deadline's
+    /// Sonny's own, which it knows by its whole text: an ask's deadline's
     /// `'SONNY' ask open 'BOT' TURN 'CALL'`.
     fn gate_runs_as(&self) -> Result<Option<(&str, i64)>, String> {
         match &self.gate_by {
@@ -1465,13 +1362,6 @@ impl Trigger {
     /// Whether `gate` is one Sonny writes, word for word.
     fn sonnys_gate(&self, gate: &str) -> bool {
         let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"));
-        let cleanup = || {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            self.name == "memory-cleanup"
-                && home.is_some_and(|home| {
-                    gate == format!("{} changed", quote(&home.join(".agent/memory")))
-                })
-        };
         /// What follows a quoted word with no quote in it.
         fn word(text: &str) -> Option<&str> {
             let text = text.strip_prefix('\'')?;
@@ -1489,7 +1379,7 @@ impl Trigger {
             })()
             .is_some()
         };
-        cleanup() || ask()
+        ask()
     }
 }
 
@@ -1552,41 +1442,13 @@ pub fn backed_up(places: &Places) -> Vec<Value> {
     all
 }
 
-/// A `--start` trigger's agent as its row and backup show it: `speed`
-/// only when it names one, and `fresh` only when each run starts its own.
-fn start_json(model: &str, effort: &Option<String>, speed: &Option<String>, fresh: bool) -> Value {
-    let mut start = json!({"model": model, "effort": effort});
-    if let Some(speed) = speed {
-        start["speed"] = json!(speed);
-    }
-    if fresh {
-        start["fresh"] = json!(true);
-    }
-    start
-}
-
 impl Trigger {
     fn backed_up(&self) -> Value {
-        let (start, by) = match &self.target {
-            Target::Bot { .. } => (Value::Null, Value::Null),
-            Target::Start {
-                model,
-                effort,
-                speed,
-                by,
-                fresh,
-                ..
-            } => (
-                start_json(model, effort, speed, *fresh),
-                json!(by.as_ref().map(|(by, _)| by)),
-            ),
-        };
-        json!({"name": self.name, "when": self.when, "bot": self.bot(), "start": start,
-            "by": by, "if": self.gate,
+        json!({"name": self.name, "when": self.when, "bot": self.bot,
+            "by": self.by.as_ref().map(|(by, _)| by), "if": self.gate,
             "runs": self.runs, "until": self.until.map(until_text),
-            "turn_budget_tokens": self.turn_budget_tokens,
-            "budget_counts": self.budget_counts, "once": self.at.is_some(), "commit": self.commit, "file": self.file,
-            "dir": self.dir, "live": self.live, "message": self.message})
+            "once": self.at.is_some(), "commit": self.commit, "file": self.file,
+            "dir": self.dir, "message": self.message})
     }
 }
 
@@ -1816,7 +1678,7 @@ pub fn upcoming(places: &Places, store_id: &str, now: i64) -> Vec<Upcoming> {
                 }
             };
             Upcoming {
-                bot: t.bot().to_owned(),
+                bot: t.bot,
                 name: t.name,
                 generation: t.generation,
                 when: t.when,
@@ -1833,8 +1695,7 @@ pub fn upcoming(places: &Places, store_id: &str, now: i64) -> Vec<Upcoming> {
 
 /// Every trigger there now that was made on the daemon whose store is
 /// `store_id`, in name order: its row, as `list` shows it, and the agents
-/// it is for: the one it messages and the one that added it to start that
-/// one.
+/// it is for: the one it messages and the one that added it.
 pub fn on_store(places: &Places, store_id: &str) -> Vec<(Value, Vec<String>)> {
     on_store_until(places, store_id).0
 }
@@ -1855,16 +1716,11 @@ pub fn on_store_until(places: &Places, store_id: &str) -> (Vec<(Value, Vec<Strin
                 Some(missed) => until = Some(until.map_or(missed + 1, |u| u.min(missed + 1))),
                 None => {}
             }
-            let mut bots = vec![t.bot().to_owned()];
-            // Whose it is, as an ended one's row says too.
-            if let Target::Start {
-                by: Some((by, by_id)),
-                ..
-            } = &t.target
-            {
-                (row["by"], row["by_id"]) = (json!(by), json!(by_id));
-                bots.push(by.clone());
-            }
+            // Whose it is: the agent it messages and the one that added it,
+            // as an ended one's row says too.
+            let bots = std::iter::once(t.bot.clone())
+                .chain(t.by.as_ref().map(|(by, _)| by.clone()))
+                .collect();
             (row, bots)
         })
         .collect();
@@ -1945,7 +1801,7 @@ fn replace(path: &Path, text: &str) -> Result<(), String> {
 pub(crate) use agent_client::files::replace_mode;
 
 /// A name is part of a launchd label and a file name.
-fn valid_name(name: &str) -> Result<(), String> {
+pub(crate) fn valid_name(name: &str) -> Result<(), String> {
     let ok = !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
@@ -2038,24 +1894,14 @@ fn install_as(
                 }
                 Some(_) if replace => {
                     // Another definition under the name: what its fires
-                    // did stays on its row, its count of sends starts again,
-                    // and an agent it started is the one it messages, while
-                    // the store it started it in is the one it sends to.
+                    // did stays on its row, and its counts of ticks and
+                    // sends start again.
                     let durable = state(places, &there);
                     let mut kept = Kept {
                         sent: 0,
+                        ticks: 0,
                         ..Kept::of(&durable)
                     };
-                    // One that starts an agent per run, and one that
-                    // keeps one, carry nothing over to each other.
-                    let same_start = there.store_id == trigger.store_id
-                        && matches!((&there.target, &trigger.target),
-                            (Target::Start { name: a, fresh: f, .. },
-                                Target::Start { name: b, fresh: g, .. }) if a == b && f == g);
-                    if !same_start {
-                        kept.started_id = None;
-                        kept.runs = Runs::default();
-                    }
                     if there.commit != trigger.commit {
                         kept.seen = Seen::default();
                     }
@@ -2397,15 +2243,13 @@ fn done_with(asked: &Asked) -> Result<(), String> {
     .map_err(|e| format!("asks_stuck: {}: {e}", asked.path.display()))
 }
 
-/// What a fire leaves for the next: messages sent, the agent it started,
-/// the runs of a `--fresh` one, and the commit it saw.
+/// What a fire leaves for the next: the times its schedule came, messages
+/// sent, and the commit it saw.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Kept {
+    /// The times its schedule came, which `--runs` counts.
+    ticks: u64,
     sent: u64,
-    /// The agent a `--start` trigger made, which every run messages.
-    started_id: Option<i64>,
-    /// A `--fresh` `--start` trigger's runs, each in an agent of its own.
-    runs: Runs,
     seen: Seen,
     /// What its `--if` said last, also when it said no and nothing went.
     checked: Value,
@@ -2414,9 +2258,8 @@ struct Kept {
 impl Kept {
     fn of(state: &Value) -> Self {
         Self {
+            ticks: state["ticks"].as_u64().unwrap_or(0),
             sent: state["sent"].as_u64().unwrap_or(0),
-            started_id: state["started_id"].as_i64(),
-            runs: Runs::of(&state["run"]),
             seen: Seen {
                 head: state["head"].as_str().map(str::to_owned),
                 at: state["seen_at"].as_i64(),
@@ -2424,142 +2267,10 @@ impl Kept {
             checked: state["checked"].clone(),
         }
     }
-}
 
-/// One run of a `--start` trigger: a time or event that passed its `--if`,
-/// numbered when it was taken, with the agent made for it alone. A fire cut
-/// short and taken again is another attempt at the same run: the same
-/// number, the same agent, the same request ids.
-#[derive(Debug, Default, Clone, PartialEq)]
-struct Run {
-    n: u64,
-    /// Its agent's name: the trigger's agent's, then `-N`.
-    bot: String,
-    /// Its agent, once made.
-    id: Option<i64>,
-    /// Its turn, once sent.
-    handle: Option<String>,
-    /// The request that sends its message (`submit`), kept before it goes
-    /// with the generation that sent it, as an ask's is: an attempt cut
-    /// short, another fire's or a replaced trigger's, sends it again as it
-    /// was, which the daemon takes once.
-    sent: Option<Value>,
-    /// How its turn ended, once the next run read it.
-    ended: Value,
-}
-
-impl Run {
-    fn of(value: &Value) -> Option<Self> {
-        Some(Self {
-            n: value["n"].as_u64()?,
-            bot: value["bot"].as_str()?.to_owned(),
-            id: value["id"].as_i64(),
-            handle: value["handle"].as_str().map(str::to_owned),
-            sent: Some(value["sent"].clone()).filter(|sent| sent["submit"].is_object()),
-            ended: value["ended"].clone(),
-        })
-    }
-
-    fn json(&self) -> Value {
-        json!({"n": self.n, "bot": self.bot, "id": self.id, "handle": self.handle,
-            "sent": self.sent, "ended": self.ended})
-    }
-
-    /// Whether its turn completed, as the next run read it.
-    fn finished(&self) -> bool {
-        self.ended["status"] == "completed"
-    }
-
-    /// How it ended, in a few words: `failed: provider_failed`, `interrupted`.
-    fn how(&self) -> String {
-        let status = self.ended["status"].as_str().unwrap_or("ended");
-        match self.ended["error"].as_str().filter(|e| !e.is_empty()) {
-            Some(error) => format!("{status}: {error}"),
-            None => status.to_owned(),
-        }
-    }
-}
-
-/// A `--start` trigger's runs: the number the next takes, the one under
-/// way, and the agents kept of those that ended: the latest that finished
-/// and the latest that did not, so a failure stays there to read until a
-/// later run fails. Every other run's agent is deleted when it is replaced
-/// here, so a trigger has at most three agents however often it runs.
-#[derive(Debug, Default, Clone, PartialEq)]
-struct Runs {
-    next: u64,
-    running: Option<Run>,
-    finished: Option<Run>,
-    failed: Option<Run>,
-    /// Agents replaced here whose delete did not go yet: tried again on
-    /// the next run.
-    retiring: Vec<Run>,
-}
-
-impl Runs {
-    fn of(value: &Value) -> Self {
-        let run = |key: &str| Run::of(&value[key]);
-        Self {
-            next: value["next"].as_u64().unwrap_or(0),
-            running: run("running"),
-            finished: run("finished"),
-            failed: run("failed"),
-            retiring: (value["retiring"].as_array().into_iter().flatten())
-                .filter_map(Run::of)
-                .collect(),
-        }
-    }
-
-    fn json(&self) -> Value {
-        if *self == Self::default() {
-            return Value::Null;
-        }
-        let run = |run: &Option<Run>| run.as_ref().map_or(Value::Null, Run::json);
-        json!({"next": self.next, "running": run(&self.running), "finished": run(&self.finished),
-            "failed": run(&self.failed),
-            "retiring": self.retiring.iter().map(Run::json).collect::<Vec<_>>()})
-    }
-
-    /// The run to send: one an attempt cut short before its turn went,
-    /// else a new one, numbered next, for an agent `bot-N`.
-    fn take(&mut self, bot: &str) -> Run {
-        if let Some(run) = self.running.as_ref().filter(|r| r.handle.is_none()) {
-            return run.clone();
-        }
-        let n = self.next.max(1);
-        self.next = n + 1;
-        let run = Run {
-            n,
-            bot: format!("{bot}-{n}"),
-            ..Run::default()
-        };
-        self.running = Some(run.clone());
-        run
-    }
-
-    /// The run under way ended as `ended` says: it is kept as the latest
-    /// finished or failed one, and the one it replaces goes to `retiring`.
-    fn end(&mut self, ended: Value) {
-        let Some(mut run) = self.running.take() else {
-            return;
-        };
-        run.ended = ended;
-        run.sent = None;
-        let slot = match run.finished() {
-            true => &mut self.finished,
-            false => &mut self.failed,
-        };
-        if let Some(old) = slot.replace(run).filter(|old| old.id.is_some()) {
-            self.retiring.push(old);
-        }
-    }
-
-    /// The trigger whose run `bot` (by `id`) is one of, as its row says.
-    fn holds(&self, bot: &str, id: i64) -> bool {
-        [&self.running, &self.finished, &self.failed]
-            .into_iter()
-            .flatten()
-            .any(|run| run.bot == bot && run.id == Some(id))
+    /// Whether its schedule came as often as `runs` says it may.
+    fn ran_out(&self, trigger: &Trigger) -> bool {
+        trigger.runs.is_some_and(|runs| self.ticks >= runs)
     }
 }
 
@@ -2602,16 +2313,18 @@ fn settle(places: &Places, trigger: &Trigger, outcome: &Value, kept: &Kept) -> b
     let over = trigger.at.is_some()
         || outcome["outcome"] == "gone"
         || outcome["outcome"] == "ended"
-        || outcome["gone"] == true
-        || trigger.runs.is_some_and(|runs| kept.sent >= runs);
+        || kept.ran_out(trigger);
     // One that did not deliver ends only once why is on disk; else its
     // definition stays, listed. Its row stays whatever came of it: one that sent keeps
     // it until its turn is known to have ended well (`forget_done`), so a
     // turn that fails after the send still shows. A one-off its `--if`
-    // said no to has nothing to say, as an ask's deadline once the ask
-    // was answered: it leaves nothing.
+    // said no to, or a last tick it said no to, has nothing to say, as an
+    // ask's deadline once the ask was answered: it leaves nothing.
     if over && (sent || recorded.is_ok()) {
-        let keep = !said_no(&json!({"once": trigger.at.is_some(), "last": outcome}));
+        let keep = !said_no(
+            &json!({"once": trigger.at.is_some() || kept.ran_out(trigger),
+            "last": outcome}),
+        );
         return retire(places, &trigger.name, keep).map_or_else(log, |_| true);
     }
     recorded.is_ok()
@@ -2734,12 +2447,16 @@ pub fn refresh(places: &Places, app: &Path) {
 }
 
 fn refresh_with(places: &Places, app: &Path, agent: Option<&str>) {
-    rewrite(places, |_, text| {
-        let was = PathBuf::from(program(text)?.into_iter().next()?);
-        let moved = (was != app).then(|| with_app(text, &was, app));
-        let text = moved.as_deref().unwrap_or(text);
-        agent.and_then(|agent| with_agent(text, agent)).or(moved)
-    });
+    rewrite(places, |_, text| refreshed(text, app, agent));
+}
+
+/// A definition that runs this Sonny (`app`) and finds Agent at `agent`;
+/// none when it does already, or is not a definition.
+pub(crate) fn refreshed(text: &str, app: &Path, agent: Option<&str>) -> Option<String> {
+    let was = PathBuf::from(program(text)?.into_iter().next()?);
+    let moved = (was != app).then(|| with_app(text, &was, app));
+    let text = moved.as_deref().unwrap_or(text);
+    agent.and_then(|agent| with_agent(text, agent)).or(moved)
 }
 
 /// The definition with its fires finding Agent at `agent`; none when it
@@ -2817,16 +2534,9 @@ struct Add {
     when: When,
     commit: Option<PathBuf>,
     bot: Option<String>,
-    start: Option<(String, String, Option<String>, Option<String>)>,
-    /// Each run of `start` in an agent of its own.
-    fresh: bool,
     gate: Option<String>,
     runs: Option<u64>,
     until: Option<i64>,
-    turn_budget_tokens: Option<u64>,
-    budget_counts: Option<String>,
-    /// Its message is a template filled as each fire sends it.
-    live: bool,
     replace: bool,
     message: String,
 }
@@ -2835,7 +2545,6 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
     let bad = |what: String| format!("invalid_automation: {what}\n{USAGE}");
     let mut v = std::collections::HashMap::<String, String>::new();
     let (mut when, mut commit, mut replace) = (None, None, false);
-    let (mut fresh, mut live) = (false, false);
     let mut iter = args.iter();
     let message = loop {
         let Some(flag) = iter.next() else {
@@ -2846,14 +2555,6 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
         }
         if flag == "--replace" {
             replace = true;
-            continue;
-        }
-        if flag == "--fresh" {
-            fresh = true;
-            continue;
-        }
-        if flag == "--live" {
-            live = true;
             continue;
         }
         let value = iter
@@ -2870,17 +2571,7 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
                 commit = Some(repo);
                 when
             }
-            "--name"
-            | "--agent"
-            | "--start"
-            | "--model"
-            | "--effort"
-            | "--speed"
-            | "--if"
-            | "--runs"
-            | "--until"
-            | "--turn-budget-tokens"
-            | "--budget-counts" => {
+            "--name" | "--agent" | "--if" | "--runs" | "--until" => {
                 if v.insert(flag.clone(), value.clone()).is_some() {
                     return Err(bad(format!("{flag} once")));
                 }
@@ -2895,41 +2586,12 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
         }
     };
     let mut take = |flag: &str| v.remove(flag);
-    let (bot, start, model, effort, speed) = (
-        take("--agent"),
-        take("--start"),
-        take("--model"),
-        take("--effort"),
-        take("--speed"),
-    );
-    if let Some(speed) = speed.as_deref()
-        && !agent_client::config::SPEEDS.contains(&speed)
-    {
-        return Err(bad(format!(
-            "--speed is standard, fast or ultrafast, not {speed}"
-        )));
-    }
-    let start = match (start, model, effort, speed) {
-        (Some(_), None, ..) => return Err(bad("--start needs --model".into())),
-        (Some(name), Some(model), effort, speed) => Some((name, model, effort, speed)),
-        (None, None, None, None) => None,
-        (None, ..) => return Err(bad("--model, --effort and --speed go with --start".into())),
-    };
-    if bot.is_some() && start.is_some() {
-        return Err(bad("one of --agent or --start".into()));
-    }
-    if fresh && start.is_none() {
-        return Err(bad("--fresh goes with --start".into()));
-    }
-    let mut counted = |flag: &str| {
-        take(flag)
-            // As high as its plist reads back.
-            .map(|n| n.parse::<i64>().ok().filter(|n| *n > 0).map(|n| n as u64))
-            .map(|n| n.ok_or_else(|| bad(format!("{flag} takes a count from 1 to {}", i64::MAX))))
-            .transpose()
-    };
-    let runs = counted("--runs")?;
-    let turn_budget_tokens = counted("--turn-budget-tokens")?;
+    let bot = take("--agent");
+    // As high as its plist reads back.
+    let runs = take("--runs")
+        .map(|n| n.parse::<i64>().ok().filter(|n| *n > 0).map(|n| n as u64))
+        .map(|n| n.ok_or_else(|| bad(format!("--runs takes a count from 1 to {}", i64::MAX))))
+        .transpose()?;
     // As `--at` is written, and a time to come.
     let until = match take("--until") {
         Some(until) => {
@@ -2941,15 +2603,6 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
         }
         None => None,
     };
-    let budget_counts = take("--budget-counts");
-    match (&budget_counts, turn_budget_tokens) {
-        (Some(counts), Some(_)) if counts == "tokens" || counts == "work" => {}
-        (Some(_), Some(_)) => return Err(bad("--budget-counts takes tokens or work".into())),
-        (Some(_), None) => {
-            return Err(bad("--budget-counts goes with --turn-budget-tokens".into()));
-        }
-        (None, _) => {}
-    }
     if message.trim().is_empty() {
         return Err(bad("a message goes after --".into()));
     }
@@ -2978,14 +2631,9 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
         }),
         commit,
         bot,
-        start,
-        fresh,
         gate,
         runs,
         until,
-        turn_budget_tokens,
-        budget_counts,
-        live,
         replace,
         message,
     })
@@ -3014,7 +2662,7 @@ const AGENT_BIN: &str = "AGENT_BIN";
 
 /// The Agent this Sonny runs, by a path that outlasts upgrades: Homebrew's
 /// `opt` path for one in its Cellar.
-fn agent_path() -> Option<String> {
+pub(crate) fn agent_path() -> Option<String> {
     let agent = crate::agent_bin()?;
     Some(
         crate::skills::opt_path(&agent)
@@ -3025,7 +2673,7 @@ fn agent_path() -> Option<String> {
 
 /// What a trigger's fire starts with besides the scheduler's own:
 /// [`environment`], and where Agent's binary is ([`AGENT_BIN`]).
-fn fire_environment() -> Vec<(&'static str, String)> {
+pub(crate) fn fire_environment() -> Vec<(&'static str, String)> {
     let mut environment = environment();
     environment.extend(agent_path().map(|agent| (AGENT_BIN, agent)));
     environment
@@ -3078,187 +2726,8 @@ pub fn refresh_now() {
     };
     finish(&places);
     refresh(&places, &sonny);
+    crate::cleanup::refresh(&places, &sonny, agent_path().as_deref());
     crate::scheduler::at_start();
-}
-
-/// The nightly memory cleanup is on by default: the first Sonny to open a
-/// lead schedules it, on that lead's model, as `memory schedule --model`
-/// would. Once scheduled it is the person's: one they removed stays
-/// removed, since the memory folder it made a repository says it was
-/// scheduled ([`agent_client::memory::scheduled_once`]). One that could not
-/// be scheduled (no scheduler here) says why in `/background` until it is
-/// ([`cleanup_unscheduled`]), and is tried again at the next start.
-pub fn cleanup_by_default(lead: &Value, store: &Path, socket: &Path) {
-    let (Some(home), Some(sonny)) = (
-        std::env::var_os("HOME").map(PathBuf::from),
-        crate::skills::sonny_path(),
-    ) else {
-        return;
-    };
-    if let Some((mut schedule, upgrade)) = cleanup_schedule(&home, &sonny, lead, store, socket) {
-        std::thread::spawn(move || {
-            let said = schedule.output();
-            if upgrade {
-                // Tried again at the next start until it is done.
-                let done = said.is_ok_and(|out| out.status.success());
-                crate::upgrade::once(&migrated_record(&home), CLEANUP_FRESH, || done);
-                return;
-            }
-            let failure = cleanup_failure(said);
-            settle_cleanup(&home, failure.as_deref(), now());
-        });
-    }
-}
-
-/// Upgrade migration (0.9.0): Sonny's own nightly cleanup, scheduled
-/// before each run started an agent of its own, is scheduled again with
-/// `--fresh`, keeping its model, effort and time, so no run reads the
-/// nights before it.
-pub const CLEANUP_FRESH: &str = "cleanup-fresh";
-
-fn migrated_record(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/migrated")
-}
-
-/// Sonny's own nightly cleanup in `places` as scheduled before 0.9.0, sent
-/// the cleanup's own words and keeping one agent across runs: `Some(true)`
-/// when it names the model to keep (`--start`), `Some(false)` when it does
-/// not (`--bot`, as scheduling again without a model did before 0.9.0), and
-/// `None` when it is fresh, someone else's, or not there.
-fn cleanup_before_fresh(places: &Places) -> Option<bool> {
-    let job = places.job(agent_client::memory::AGENT);
-    let text = read_bounded(&job, MAX_ROW).ok()?;
-    let (trigger, _) = read_job(&text)?;
-    if trigger.message != agent_client::memory::CLEANUP_ASK {
-        return None;
-    }
-    match trigger.target {
-        Target::Start { fresh: false, .. } => Some(true),
-        Target::Bot { .. } => Some(false),
-        Target::Start { fresh: true, .. } => None,
-    }
-}
-
-/// Where why Sonny could not schedule the nightly cleanup is kept, until
-/// it can.
-pub(crate) fn cleanup_unscheduled_path(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/cleanup-not-scheduled.json")
-}
-
-/// Why a `sonny memory schedule` did not schedule the cleanup: the error
-/// it printed, else how it ended. None when it did.
-fn cleanup_failure(said: std::io::Result<std::process::Output>) -> Option<String> {
-    let out = match said {
-        Ok(out) if out.status.success() => return None,
-        Ok(out) => out,
-        Err(error) => return Some(format!("could not run sonny memory schedule: {error}")),
-    };
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
-    let printed = [text(&out.stderr), text(&out.stdout)]
-        .into_iter()
-        .find(|t| !t.is_empty());
-    let Some(printed) = printed else {
-        return Some(format!("sonny memory schedule ended: {}", out.status));
-    };
-    let last = printed.lines().last().unwrap_or_default();
-    Some(match serde_json::from_str::<Value>(last) {
-        Ok(error) if error["error"].is_string() => match error["detail"].as_str() {
-            Some(detail) => format!("{}: {detail}", error["error"].as_str().unwrap_or_default()),
-            None => error["error"].as_str().unwrap_or_default().to_owned(),
-        },
-        _ => last.to_owned(),
-    })
-}
-
-/// Keep why the cleanup could not be scheduled, or, once it was, forget it.
-fn settle_cleanup(home: &Path, failure: Option<&str>, at: i64) {
-    let path = cleanup_unscheduled_path(home);
-    match failure {
-        None => {
-            let _ = std::fs::remove_file(&path);
-        }
-        Some(why) => {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = replace(&path, &json!({"why": why, "at": at}).to_string());
-        }
-    }
-}
-
-/// Why the nightly cleanup Sonny turns on by default is not scheduled, and
-/// when it last tried, while it is not: none once it was scheduled, by
-/// Sonny or the person, and so none after the person removed it, which is
-/// their choice, not a failure. Each window's background count asks every
-/// ten seconds: mostly one open of a file that is not there.
-pub fn cleanup_unscheduled(home: &Path) -> Option<(String, i64)> {
-    let kept = read_json(&cleanup_unscheduled_path(home))?;
-    if agent_client::memory::scheduled_once(home) {
-        return None;
-    }
-    Some((kept["why"].as_str()?.to_owned(), kept["at"].as_i64()?))
-}
-
-/// The `sonny memory schedule` that turns the cleanup on, unless it was
-/// scheduled here before or the lead has no model to run it on; or, for
-/// one scheduled before runs were fresh, that schedules it again as it is
-/// but fresh (true: [`CLEANUP_FRESH`]).
-fn cleanup_schedule(
-    home: &Path,
-    sonny: &Path,
-    lead: &Value,
-    store: &Path,
-    socket: &Path,
-) -> Option<(std::process::Command, bool)> {
-    let upgrade = agent_client::memory::scheduled_once(home);
-    let mut words = vec!["memory".to_owned(), "schedule".to_owned()];
-    let model = || {
-        Some(format!(
-            "{}/{}",
-            lead["provider"].as_str()?,
-            lead["model"].as_str()?
-        ))
-    };
-    if upgrade {
-        if upgrade_done(home) {
-            return None;
-        }
-        let mut keeps_model = None;
-        // Nothing to do, now or later, once it is fresh or gone.
-        let done = crate::upgrade::once(&migrated_record(home), CLEANUP_FRESH, || {
-            keeps_model = cleanup_before_fresh(&Places::under(home));
-            keeps_model.is_none()
-        });
-        if done {
-            return None;
-        }
-        // One that names no model runs on the lead's, as a new one would.
-        if keeps_model == Some(false) {
-            words.extend(["--model".to_owned(), model()?]);
-        }
-    } else {
-        words.extend(["--model".to_owned(), model()?]);
-    }
-    let mut schedule = std::process::Command::new(sonny);
-    // Absolute: `schedule` works in the memory folder, and adds the
-    // automation from there.
-    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
-    // Sonny's own, not an agent's: the automation is no agent's.
-    schedule
-        .args(&words)
-        .env("AGENT_STORE", absolute(store))
-        .env("AGENT_SOCKET", absolute(socket))
-        .env_remove("AGENT_BOT")
-        .env_remove("AGENT_BOT_ID")
-        .stdin(std::process::Stdio::null());
-    Some((schedule, upgrade))
-}
-
-/// Whether [`CLEANUP_FRESH`] ran here already: one read of its record.
-fn upgrade_done(home: &Path) -> bool {
-    crate::upgrade::lines(&migrated_record(home))
-        .iter()
-        .any(|id| id == CLEANUP_FRESH)
 }
 
 /// A trigger's calendar again, from what it carries: a one-off's time, an
@@ -3387,12 +2856,11 @@ pub struct Caller {
 }
 
 /// The agent's shell an automation is added from: its agent, by name and
-/// id, and the folder it works in. A shell's own, from its variables, or
-/// the one a call of Sonny's tool names.
+/// id. A shell's own, from its variables, or the one a call of Sonny's
+/// tool names.
 #[derive(Debug, Clone, Default)]
 pub struct Shell {
     pub agent: Option<(String, i64)>,
-    pub folder: Option<PathBuf>,
 }
 
 impl Shell {
@@ -3407,16 +2875,14 @@ impl Shell {
             )),
             _ => None,
         };
-        Ok(Self {
-            agent,
-            folder: std::env::current_dir().ok(),
-        })
+        Ok(Self { agent })
     }
 }
 
-/// The row of the automation `name` when `caller` has a part in it: it
-/// messages that agent or starts an agent it added, each pinned by id in the caller's store, as fires deliver them.
-/// None for any other, and for one whose file cannot be read to tell.
+/// The row of the automation `name` when it is `caller`'s, as a crontab
+/// is its user's: it messages that agent, or that agent added it, each
+/// pinned by id in the caller's store. None for any other, and for one
+/// whose file cannot be read to tell.
 fn own(places: &Places, name: &str, caller: &Caller) -> Option<Value> {
     let (Some(id), Some(store)) = (caller.id, caller.store.as_deref()) else {
         return None;
@@ -3424,24 +2890,20 @@ fn own(places: &Places, name: &str, caller: &Caller) -> Option<Value> {
     valid_name(name).ok()?;
     let path = places.job(name);
     if path.exists() {
-        let (t, _) = read_trigger(&path).ok()?;
-        let state = state(places, &t);
-        let messages = match &t.target {
-            Target::Bot { id: to, .. } => *to == id,
-            // The agent it started, or one of its runs' when each run
-            // starts its own.
-            Target::Start { by, .. } => {
-                by.as_ref().is_some_and(|(_, by)| *by == id)
-                    || std::iter::once(&state["started_id"])
-                        .chain(
-                            ["running", "finished", "failed"].map(|key| &state["run"][key]["id"]),
-                        )
-                        .any(|started| started.as_i64() == Some(id))
+        let (t, _) = match read_trigger(&path) {
+            Ok(read) => read,
+            // One an earlier Sonny wrote with a flag automations no longer
+            // take: a problem row, to see and remove, for whose its ids
+            // say it was.
+            Err(problem) => {
+                return theirs_unread(&path, store, id)
+                    .then(|| json!({"name": name, "ended": false, "problem": problem}));
             }
         };
+        let theirs = t.bot_id == id || t.by.as_ref().is_some_and(|(_, by)| *by == id);
         // The row of what was checked, not of a file read again, which
         // a replacement since could have made another's.
-        return (t.store_id == store && messages).then(|| live_row(&t, &state));
+        return (t.store_id == store && theirs).then(|| live_row(&t, &state(places, &t)));
     }
     // One that ended: what its last row recorded of whose it was.
     let row = one(places, name)?;
@@ -3450,6 +2912,33 @@ fn own(places: &Places, name: &str, caller: &Caller) -> Option<Value> {
             .iter()
             .any(|key| row[key].as_i64() == Some(id));
     theirs.then_some(row)
+}
+
+/// Whether the definition at `path`, which does not read as an
+/// automation, is pinned to the agent `id` of the store `store`, as its
+/// agent (`--bot-id`) or its adder (`--by-id`), by its fire's flags.
+fn theirs_unread(path: &Path, store: &str, id: i64) -> bool {
+    let Some(program) = read_record(path)
+        .ok()
+        .and_then(|text| Job::read(&text))
+        .map(|job| job.program)
+    else {
+        return false;
+    };
+    // The flags alone, before the message.
+    let end = program
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(program.len());
+    let flags = &program[..end];
+    let value = |flag: &str| {
+        let at = flags.iter().position(|arg| arg == flag)?;
+        flags.get(at + 1)
+    };
+    value("--store-id").is_some_and(|s| s == store)
+        && ["--bot-id", "--by-id"]
+            .iter()
+            .any(|flag| value(flag).and_then(|v| v.parse::<i64>().ok()) == Some(id))
 }
 
 /// The key of an agent's `automations` call that names the definition
@@ -3652,30 +3141,11 @@ fn add_args(asked: &Value) -> Vec<String> {
             args.extend([flag.to_owned(), value.to_owned()]);
         }
     }
-    let start = &asked["start"];
-    for (key, flag) in [
-        ("name", "--start"),
-        ("model", "--model"),
-        ("effort", "--effort"),
-        ("speed", "--speed"),
-    ] {
-        if let Some(value) = start[key].as_str() {
-            args.extend([flag.to_owned(), value.to_owned()]);
-        }
-    }
-    for (key, flag) in [
-        ("runs", "--runs"),
-        ("turn_budget_tokens", "--turn-budget-tokens"),
-    ] {
-        if let Some(count) = asked[key].as_u64() {
-            args.extend([flag.to_owned(), count.to_string()]);
-        }
+    if let Some(count) = asked["runs"].as_u64() {
+        args.extend(["--runs".to_owned(), count.to_string()]);
     }
     if asked["replace"] == true {
         args.push("--replace".to_owned());
-    }
-    if asked["live"] == true {
-        args.push("--live".to_owned());
     }
     let message = asked["message"].as_str().unwrap_or_default();
     args.extend(["--".to_owned(), message.to_owned()]);
@@ -3811,13 +3281,6 @@ fn add_as(
         _ => Writer::Person,
     });
     let daemon = Daemon::current()?;
-    if asked.live {
-        // Refused now, not at its first fire: one that names a source never
-        // set up, or the tasks, would never fill.
-        let here = (from.folder.as_deref()).ok_or("live_template: no working folder")?;
-        crate::template::check_message(&asked.message, here, daemon.store.as_deref())
-            .map_err(|why| format!("live_template: the message: {why}"))?;
-    }
     if let Some(watch) = &asked.when.watch {
         // A watched file could be the store, which every send writes: one
         // whose store is not known cannot be told apart from it.
@@ -3833,74 +3296,26 @@ fn add_as(
     let name = asked
         .name
         .clone()
-        .or_else(|| asked.start.as_ref().map(|s| s.0.clone()))
         .or_else(|| asked.bot.clone())
         .or_else(|| shell.as_ref().map(|s| s.0.clone()))
-        .ok_or(
-            "invalid_automation: --agent NAME or --start NAME, or run it from an agent's shell",
-        )?;
-    let (target, store_id) = runtime()?.block_on(async {
+        .ok_or("invalid_automation: --agent NAME, or run it from an agent's shell")?;
+    let ((bot, bot_id), store_id) = runtime()?.block_on(async {
         let client = connect(&socket, &daemon).await?;
         let resolved = async {
-            let target = match (&asked.bot, &asked.start, &shell) {
-                (Some(bot), ..) => Target::Bot {
-                    name: bot.clone(),
-                    id: bot_id(&client, bot).await?,
-                },
-                (None, Some((start, model, effort, speed)), _) => {
-                    if asked.fresh {
-                        // Each run makes an agent `START-N`, passing over a
-                        // name an agent has, so any START is free to take
-                        // that leaves room for the number.
-                        if start.len() > RUN_STEM_MAX {
-                            return Err(format!(
-                                "invalid_name: {start}: at most {RUN_STEM_MAX} bytes, so each run's agent, {start}-N, has a name"
-                            ));
-                        }
-                    } else if !places.job(&name).exists() {
-                        // Only a name no agent has: the fire makes it. Once
-                        // it has, the same `add` again is that trigger.
-                        match bot_id(&client, start).await {
-                            Ok(_) => {
-                                return Err(format!(
-                                    "bot_exists: {start} is an agent already; message it with --agent {start}"
-                                ));
-                            }
-                            Err(error) if error.starts_with("bot_not_found") => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    // The agent it is shown under must still be the shell's.
-                    if let Some((bot, id)) = &shell
-                        && bot_id(&client, bot).await? != *id
-                    {
-                        return Err(
-                            "bot_not_found: the shell's bot identity no longer exists".into()
-                        );
-                    }
-                    Target::Start {
-                        name: start.clone(),
-                        model: model.clone(),
-                        effort: effort.clone(),
-                        speed: speed.clone(),
-                        by: shell.clone(),
-                        fresh: asked.fresh,
-                    }
-                }
-                (None, None, Some((bot, id))) => {
-                    // The trigger is pinned to this identity, which must still exist.
-                    if bot_id(&client, bot).await? != *id {
-                        return Err(
-                            "bot_not_found: the shell's bot identity no longer exists".into()
-                        );
-                    }
-                    Target::Bot {
-                        name: bot.clone(),
-                        id: *id,
-                    }
-                }
-                (None, None, None) => {
-                    return Err("invalid_automation: --agent NAME or --start NAME, or run it from an agent's shell".into());
+            // The shell's agent, which it is pinned to as its adder, and as
+            // its agent when it names none, must still be that agent.
+            if let Some((bot, id)) = &shell
+                && bot_id(&client, bot).await? != *id
+            {
+                return Err("bot_not_found: the shell's bot identity no longer exists".into());
+            }
+            let target = match (&asked.bot, &shell) {
+                (Some(bot), _) => (bot.clone(), bot_id(&client, bot).await?),
+                (None, Some(shell)) => shell.clone(),
+                (None, None) => {
+                    return Err(
+                        "invalid_automation: --agent NAME, or run it from an agent's shell".into(),
+                    );
                 }
             };
             let store_id = client
@@ -3913,7 +3328,6 @@ fn add_as(
         client.close().await;
         resolved
     })?;
-    let needs_dir = asked.gate.is_some() || asked.start.is_some() || asked.live;
     let trigger = Trigger {
         generation: format!(
             "{}-{}",
@@ -3925,7 +3339,9 @@ fn add_as(
         ),
         not_before: asked.when.not_before,
         name,
-        target,
+        bot,
+        bot_id,
+        by: shell,
         when: asked.when.text.clone(),
         at: asked.when.at,
         file: asked
@@ -3934,7 +3350,9 @@ fn add_as(
             .then(|| asked.when.watch.clone())
             .flatten(),
         commit: asked.commit,
-        dir: needs_dir
+        dir: asked
+            .gate
+            .is_some()
             .then(std::env::current_dir)
             .transpose()
             .map_err(|e| e.to_string())?,
@@ -3942,8 +3360,6 @@ fn add_as(
         gate_by,
         runs: asked.runs,
         until: asked.until,
-        turn_budget_tokens: asked.turn_budget_tokens,
-        budget_counts: asked.budget_counts,
         // Kept as the fire, outside every sandbox, reaches it.
         daemon: Daemon {
             socket: daemon.socket.map(public),
@@ -3951,7 +3367,6 @@ fn add_as(
         },
         store_id,
         message: asked.message,
-        live: asked.live,
     };
     // Where HEAD is now is seen, a repository with no commit yet too: only
     // a commit after it fires. It is read before launchd watches; one made
@@ -4037,26 +3452,18 @@ fn record_last(
 }
 
 fn write_row(places: &Places, trigger: &Trigger, last: &Value, kept: &Kept) -> Result<(), String> {
-    let mut row = trigger.json(&json!({"last": last, "sent": kept.sent,
-        "started_id": kept.started_id, "run": kept.runs.json()}));
-    row["started_id"] = json!(kept.started_id);
-    row["run"] = kept.runs.json();
+    let mut row = trigger.json(
+        &json!({"last": last, "ticks": kept.ticks, "sent": kept.sent,
+        "checked": kept.checked}),
+    );
     // Whose it is once its job is gone: a failure it retired with is
-    // shown on that daemon's windows only, and on the windows of the
-    // agent that added it to start its own.
+    // shown on that daemon's windows only, to the agents its row names.
     row["store_id"] = json!(trigger.store_id);
-    if let Target::Start {
-        by: Some((by, by_id)),
-        ..
-    } = &trigger.target
-    {
-        (row["by"], row["by_id"]) = (json!(by), json!(by_id));
-    }
     row["head"] = json!(kept.seen.head);
     row["seen_at"] = json!(kept.seen.at);
     row["checked"] = kept.checked.clone();
-    // One its next fire could not read would start it over, its runs and
-    // count forgotten: it is not written.
+    // One its next fire could not read would start it over, its counts
+    // forgotten: it is not written.
     let text = row.to_string();
     if text.len() as u64 > MAX_ROW {
         return Err(format!(
@@ -4220,243 +3627,6 @@ fn gate(
     }
 }
 
-/// The first fire of a `--start` trigger: the agent is made as Sonny
-/// makes one, with its folder's composed policy, the default tools and
-/// Sonny's own, and shown under the agent that added the trigger. Its request id is the
-/// trigger's: a fire cut short after the daemon made it asks again and gets
-/// the same agent, and a name anyone else took fails, so a trigger never
-/// takes over an agent it did not make.
-async fn start(client: &Client, trigger: &Trigger, run: Option<&Run>) -> Result<i64, String> {
-    let Target::Start {
-        name,
-        model,
-        effort,
-        speed,
-        by,
-        ..
-    } = &trigger.target
-    else {
-        return Err("invalid_automation: not a --start automation".into());
-    };
-    // A run's agent is its own, under its number: every attempt at the run
-    // gets that one agent.
-    let (name, request) = match run {
-        Some(run) => (
-            &run.bot,
-            format!("trigger-{}-{}", trigger.generation, run.n),
-        ),
-        None => (name, format!("trigger-{}", trigger.generation)),
-    };
-    let dir = trigger
-        .dir
-        .as_ref()
-        .ok_or("invalid_automation: --start has no folder")?;
-    let instructions = crate::project::plain(dir)?;
-    let mut asked = json!({"bot": name, "workspace": dir, "model": model, "effort": effort,
-        "instructions": instructions,
-        "created_by": by.as_ref().map(|(bot, _)| bot),
-        "created_by_id": by.as_ref().map(|(_, id)| id),
-        "request_id": request});
-    // As the person's `--new` makes one: Sonny's tools (the memory tool,
-    // and `exec` while MCP servers are on, so an agent no one opens reaches
-    // the person's chat, mail and the like as one they open does), gated
-    // and sandboxed as `auto` confines them. A call the judge doubts waits
-    // in `/approvals` for the person, as any agent's does.
-    // The state folder of the agent that added it, as that agent has it
-    // (its lead's, for a task), else its own.
-    let state = match by {
-        Some((bot, id)) => match client
-            .request("inspect", json!({"bot": bot, "bot_id": id}))
-            .await
-        {
-            Ok(record) => crate::state::of(&record, bot),
-            Err(_) => crate::state::folder(bot),
-        },
-        None => crate::state::folder(name),
-    };
-    crate::made(client, &mut asked, model, dir, state.as_deref())?;
-    if let Some(speed) = speed {
-        asked["settings"]["speed"] = json!(speed);
-    }
-    let made = client.request("create", asked).await.map_err(coded)?;
-    made["bot_id"]
-        .as_i64()
-        .ok_or_else(|| "create: no bot id".into())
-}
-
-/// The run a `--start` trigger's fire sends, in its agent, made now if
-/// need be, and the run before when it did not finish. One run at a time:
-/// the run before is waited for, as a fire waits behind a working agent's
-/// work, and how it ended keeps or retires agents as [`Runs`] says. An
-/// outcome when the fire sends nothing.
-async fn next_run(
-    client: &Client,
-    places: &Places,
-    trigger: &Trigger,
-    kept: &mut Kept,
-) -> Result<(Run, Option<Run>), Value> {
-    let Target::Start { name, .. } = &trigger.target else {
-        return Err(json!({"outcome": "failed", "detail": "invalid_automation: not --start"}));
-    };
-    let mut before = None;
-    if let Some(handle) = (kept.runs.running.as_ref()).and_then(|r| r.handle.clone()) {
-        let ended = run_ended(client, &handle).await?;
-        kept.runs.end(ended);
-        before = (kept.runs.failed.as_ref())
-            .filter(|run| run.handle.as_deref() == Some(handle.as_str()))
-            .cloned();
-        keep_runs(places, trigger, kept).map_err(unkept)?;
-        // The run before may end past its `--until`: none comes after it.
-        if trigger.until.is_some_and(|until| now() >= until) {
-            return Err(json!({"outcome": "ended", "detail": "its until came"}));
-        }
-    }
-    // What runs replaced goes, kept on the row until its delete went.
-    let mut retiring = Vec::new();
-    for run in std::mem::take(&mut kept.runs.retiring) {
-        let Some(id) = run.id else { continue };
-        match client
-            .request("delete", json!({"bot": run.bot, "bot_id": id}))
-            .await
-        {
-            Ok(_) => {}
-            Err(error) if error.code == "bot_not_found" => {}
-            Err(_) => retiring.push(run),
-        }
-    }
-    kept.runs.retiring = retiring;
-    let mut deleted = false;
-    loop {
-        let mut run = kept.runs.take(name);
-        keep_runs(places, trigger, kept).map_err(unkept)?;
-        if run.id.is_some() {
-            return Ok((run, before));
-        }
-        match start(client, trigger, Some(&run)).await {
-            Ok(id) => {
-                run.id = Some(id);
-                kept.runs.running = Some(run.clone());
-                keep_runs(places, trigger, kept).map_err(unkept)?;
-                return Ok((run, before));
-            }
-            // A name an agent this trigger did not make holds, such as an
-            // earlier trigger's run under this name: the next number. Each
-            // try takes a number, so this ends past the names taken.
-            Err(error) if error.starts_with("bot_exists") => kept.runs.running = None,
-            // A run whose agent was deleted before its turn went ends as
-            // gone, and a new one takes its place, once.
-            Err(error) if error.starts_with("bot_deleted") && !deleted => {
-                deleted = true;
-                kept.runs
-                    .end(json!({"status": "gone", "error": "bot_deleted"}));
-            }
-            Err(error) if deleted => return Err(json!({"outcome": "failed", "detail": error})),
-            Err(error) => return Err(unmade(error)),
-        }
-    }
-}
-
-/// How the run whose turn is `handle` ended, waiting while it works: the
-/// daemon's answer, or `gone` when its agent was deleted or the handle
-/// names no run. A run still
-/// working after the longest wait the daemon takes is skipped, told as a
-/// busy agent's fire is.
-async fn run_ended(client: &Client, handle: &str) -> Result<Value, Value> {
-    let waited = match client
-        .request(
-            "wait",
-            json!({"handles": [handle], "timeout_ms": RUN_WAIT_MS}),
-        )
-        .await
-    {
-        Ok(waited) => waited,
-        // A handle that names no run any more, as one kept in a form the
-        // daemon no longer reads: that run is over, as gone, and the fire
-        // goes on, as Kubernetes ends a CronJob's missing Job.
-        Err(e) if matches!(e.code.as_str(), "invalid_handle" | "bot_not_found") => {
-            return Ok(json!({"status": "gone", "error": e.code}));
-        }
-        Err(e) => return Err(json!({"outcome": "failed", "detail": e.to_string()})),
-    };
-    let result = &waited["results"][handle];
-    if result["pending"] == true {
-        return Err(json!({"outcome": "skipped",
-            "detail": format!("bot_busy: the run before, {handle}, is still working")}));
-    }
-    Ok(match result["status"].as_str() {
-        Some(status) => {
-            json!({"status": status, "error": result["error"], "detail": result["detail"]})
-        }
-        None => json!({"status": "gone", "error": result["error"]}),
-    })
-}
-
-/// Give the agent a `--start` trigger made before its agents had Sonny's
-/// tools those tools, as [`start`] gives them now; the tool host keeps them
-/// up to date from then on. One that has any declared tools is left as it
-/// is, and a failure leaves it to the next fire. One made before `--start`
-/// confined its agents as `--new` does is confined too: it was never given
-/// a sandbox, which every mode Sonny sets names, so one the person put in
-/// `full` stays there.
-async fn adopt(client: &Client, name: &str, id: i64) {
-    let Ok(mut record) = client
-        .request("inspect", json!({"bot": name, "bot_id": id}))
-        .await
-    else {
-        return;
-    };
-    record["name"] = json!(name);
-    record["bot_id"] = json!(id);
-    if let Some(fields) = crate::declared::adopt(&record) {
-        record["declared"] = fields["declare"].clone();
-        let _ = client.request("configure", Value::Object(fields)).await;
-    }
-    if unconfined(&record)
-        && let Some(fields) = crate::approvals::regate(
-            &record,
-            crate::approvals::default(),
-            name,
-            &mut Default::default(),
-        )
-    {
-        let mut asked = Value::Object(fields);
-        asked["bot"] = json!(name);
-        asked["bot_id"] = json!(id);
-        let _ = client.request("configure", asked).await;
-    }
-}
-
-/// Whether an agent was made with no sandbox and no gate, as `--start`
-/// made them before #404: no mode Sonny sets leaves the sandbox unnamed.
-fn unconfined(record: &Value) -> bool {
-    record["settings"]["sandbox"].is_null() && crate::approvals::mode(record) == Some("full")
-}
-
-/// What came of a fire whose agent could not be made. Pinned by id, an
-/// agent that added the trigger and is gone never comes back, nor does the
-/// agent this trigger made once it is deleted: the trigger ends, as for an
-/// answer whose agent is gone.
-fn unmade(error: String) -> Value {
-    let mut failed = json!({"outcome": "failed", "detail": error});
-    if error.starts_with("creator_not_found") || error.starts_with("bot_deleted") {
-        failed["gone"] = json!(true);
-    }
-    failed
-}
-
-/// What a fire whose runs could not be kept sends: nothing. One whose
-/// trigger another definition replaced is skipped; that one goes on.
-fn unkept(error: String) -> Value {
-    let outcome = match error.starts_with(REPLACED) {
-        true => "skipped",
-        false => "failed",
-    };
-    json!({"outcome": outcome, "detail": error})
-}
-
-/// Why a fire of a trigger another definition replaced stops.
-const REPLACED: &str = "automation_replaced";
-
 /// How a turn a trigger sent says so in its `request_id`, by the trigger's
 /// generation, which has no `_` (a request id is a name's characters, so
 /// the trigger's own name could not be told apart), so a turn shows which
@@ -4465,23 +3635,17 @@ fn sent_by(trigger: &Trigger) -> String {
     format!("{SENT_PREFIX}{}_", trigger.generation)
 }
 
-/// How long a `--start` name may be: its runs' agents add `-N` to it,
-/// within the daemon's 128 bytes, for any run number a u32 holds.
-const RUN_STEM_MAX: usize = 128 - "-".len() - 10;
-
 /// How the request id of every turn a trigger sends begins.
 pub const SENT_PREFIX: &str = "trigger_";
 
 /// Send the fire's message: a new turn when the agent is resting; a working
 /// agent, or one with work waiting, gets it after its work, a repeating
-/// trigger's only when no fire of it waits there already. A deleted agent's trigger goes. A
-/// `--start` trigger's first fire makes its agent, whose id `kept` takes; a
-/// `--fresh` one's each run makes its own ([`next_run`]).
+/// trigger's only when no fire of it waits there already. A deleted agent's
+/// trigger goes.
 async fn deliver(
     client: &Client,
     places: &Places,
     trigger: &Trigger,
-    kept: &mut Kept,
     why: &str,
     ask: Option<&Asked>,
 ) -> Value {
@@ -4490,97 +3654,19 @@ async fn deliver(
     // was, under the same request id, which the daemon takes once.
     if let Some((sent, sender)) = ask.and_then(|ask| sent_for(ask, trigger)) {
         let bot = sent["bot"].as_str().unwrap_or_default().to_owned();
-        let outcome = submit(client, &sender, &bot, sent, false, ask).await;
-        return ran(places, trigger, kept, &bot, outcome);
+        return submit(client, &sender, &bot, sent, ask).await;
     }
-    let message = sent_message(trigger);
-    let prompt = || {
-        format!(
-            "[automation {} · {} · {why}]\n{message}",
-            trigger.name,
-            stamp(now()),
-        )
-    };
-    let (bot, started, asking, sender) = match &trigger.target {
-        Target::Bot { name, id } => (
-            name.clone(),
-            false,
-            sending(trigger, name, *id, prompt(), ask),
-            trigger.clone(),
-        ),
-        Target::Start {
-            name, fresh: false, ..
-        } => {
-            let (id, started) = match kept.started_id {
-                Some(id) => {
-                    adopt(client, name, id).await;
-                    (id, false)
-                }
-                None => match start(client, trigger, None).await {
-                    Ok(id) => (id, true),
-                    Err(error) => return unmade(error),
-                },
-            };
-            if started {
-                kept.started_id = Some(id);
-                // On its row at once: a trigger that replaces this one while its
-                // answer is on its way messages the agent this one made.
-                made(places, trigger, id);
-            }
-            (
-                name.clone(),
-                started,
-                sending(trigger, name, id, prompt(), ask),
-                trigger.clone(),
-            )
-        }
-        // `--fresh`: each run in an agent of its own, so no run reads
-        // another's conversation: what lasts between runs is in files and
-        // memory.
-        Target::Start { fresh: true, .. } => match next_run(client, places, trigger, kept).await {
-            Ok((mut run, before)) => {
-                // Built once and kept on the run's row before it goes, as an
-                // ask's request is: an attempt cut short sends it again as it
-                // was, whichever fire or trigger takes the run over.
-                let kept_sent = (run.sent.as_ref())
-                    .and_then(|sent| Some((sent["submit"].clone(), sent_as(sent, trigger)?)));
-                let (asking, sender) = match kept_sent {
-                    Some(sent) => sent,
-                    None => {
-                        let mut prompt = format!(
-                            "[automation {} · run {} · {} · {why}]\n",
-                            trigger.name,
-                            run.n,
-                            stamp(now()),
-                        );
-                        if let Some(before) = before {
-                            prompt.push_str(&format!(
-                                "Run {} did not finish: {}. Its conversation is {}.\n",
-                                before.n,
-                                before.how(),
-                                before.bot
-                            ));
-                        }
-                        prompt.push_str(&message);
-                        let id = run.id.unwrap_or_default();
-                        let asking = sending(trigger, &run.bot, id, prompt, ask);
-                        run.sent = Some(json!({"generation": trigger.generation,
-                            "submit": asking}));
-                        kept.runs.running = Some(run.clone());
-                        if let Err(error) = keep_runs(places, trigger, kept) {
-                            return unkept(error);
-                        }
-                        (asking, trigger.clone())
-                    }
-                };
-                (run.bot, true, asking, sender)
-            }
-            Err(outcome) => return outcome,
-        },
-    };
-    let bot = &bot;
+    let prompt = format!(
+        "[automation {} · {} · {why}]\n{}",
+        trigger.name,
+        stamp(now()),
+        trigger.message,
+    );
+    let asking = json!({"bot": trigger.bot, "bot_id": trigger.bot_id,
+        "request_id": request_id(trigger, ask), "prompt": prompt, "delivery": "queue",
+        "origin": ORIGIN});
     if let Some(ask) = ask {
-        let sent = json!({"store_id": trigger.store_id, "generation": sender.generation,
+        let sent = json!({"store_id": trigger.store_id, "generation": trigger.generation,
             "submit": asking});
         // On disk before it goes, or it does not go: an ask that lost it
         // would send another request.
@@ -4588,109 +3674,7 @@ async fn deliver(
             return json!({"outcome": "failed", "detail": error});
         }
     }
-    let outcome = submit(client, &sender, bot, asking, started, ask).await;
-    ran(places, trigger, kept, bot, outcome)
-}
-
-/// What a fire says: its message, a live one's blanks filled as it goes,
-/// at most [`agent_client::memory::cut_filled`]'s bytes. One whose blanks
-/// do not fill goes as written, with why, so the run still comes.
-fn sent_message(trigger: &Trigger) -> String {
-    if !trigger.live {
-        return trigger.message.clone();
-    }
-    let folder = trigger.dir.clone().unwrap_or_default();
-    match crate::template::fill_message(&trigger.message, &folder, trigger.daemon.store.as_deref())
-    {
-        Ok(filled) => agent_client::memory::cut_filled(filled),
-        Err(why) => format!("{}\n\n[its blanks did not fill: {why}]", trigger.message),
-    }
-}
-
-/// The request a fire sends `bot` (`id`) with `prompt`: a turn of its
-/// own, after whatever the agent is doing. Whether a repeating fire goes
-/// at all is [`submit`]'s to say.
-fn sending(trigger: &Trigger, bot: &str, id: i64, prompt: String, ask: Option<&Asked>) -> Value {
-    json!({"bot": bot, "bot_id": id, "request_id": request_id(trigger, id, ask),
-        "prompt": prompt, "delivery": "queue", "origin": ORIGIN,
-        "budget_tokens": trigger.turn_budget_tokens, "budget_counts": trigger.budget_counts})
-}
-
-/// The run's turn, on its row, whichever attempt sent it: the next run
-/// waits for it to end, and reads how it did. A run whose agent was
-/// deleted before its turn went ends; the trigger goes on.
-fn ran(
-    places: &Places,
-    trigger: &Trigger,
-    kept: &mut Kept,
-    bot: &str,
-    mut outcome: Value,
-) -> Value {
-    if let Some(run) = kept.runs.running.as_mut().filter(|r| r.bot == bot) {
-        if let Some(handle) = outcome["handle"].as_str() {
-            run.handle = Some(handle.to_owned());
-        } else if outcome["outcome"] == "gone" {
-            kept.runs
-                .end(json!({"status": "gone", "error": "bot_not_found"}));
-            outcome = json!({"outcome": "failed", "detail": outcome["detail"]});
-        }
-        let _ = keep_runs(places, trigger, kept);
-    }
-    outcome
-}
-
-/// The `--fresh` trigger whose run's agent `bot` is, by its id, made on the
-/// store `store_id`: its name. The agent of run N is the trigger's agent's
-/// name then `-N`, and a trigger is mostly named after its agent, so that
-/// row is read first. Only a trigger named otherwise is looked for among
-/// the rest, and only for a name that ends `-N`. Asked for a turn a trigger sent, not on every call. With no
-/// `store_id`, any store's.
-pub fn run_of(places: &Places, store_id: Option<&str>, bot: &str, id: i64) -> Option<String> {
-    let ours = |row: &Value| {
-        store_id.is_none_or(|store_id| row["store_id"] == store_id)
-            && row["start"].is_object()
-            && Runs::of(&row["run"]).holds(bot, id)
-    };
-    // No other agent is a run's.
-    let (stem, _) = bot
-        .rsplit_once('-')
-        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?;
-    let named = |row: Value| row["name"].as_str().map(str::to_owned);
-    if valid_name(stem).is_ok()
-        && let Some(row) = read_json(&places.last(stem)).filter(|row| ours(row))
-    {
-        return named(row);
-    }
-    (std::fs::read_dir(&places.state)
-        .into_iter()
-        .flatten()
-        .flatten())
-    .filter_map(|entry| {
-        let file = entry.file_name();
-        let name = file.to_str()?.strip_suffix(".json")?;
-        valid_name(name).ok()?;
-        read_json(&places.last(name)).filter(|row| ours(row))
-    })
-    .find_map(named)
-}
-
-/// The automation whose run's agent this shell's is (`AGENT_BOT`,
-/// `AGENT_BOT_ID`, as the daemon gives an agent's shell), on the store its
-/// daemon serves: a memory change from a run's shell is the automation's,
-/// as one through the memory tool is. The daemon is asked only when a row
-/// names the agent a run's.
-pub fn shell_run() -> Option<String> {
-    let bot = std::env::var("AGENT_BOT").ok()?;
-    let id = std::env::var("AGENT_BOT_ID").ok()?.parse().ok()?;
-    let places = Places::home().ok()?;
-    run_of(&places, None, &bot, id)?;
-    let daemon = Daemon::current().ok()?;
-    let socket = daemon.socket().ok()?;
-    let store = runtime().ok()?.block_on(async {
-        let client = connect(&socket, &daemon).await.ok()?;
-        client.store().map(str::to_owned)
-    })?;
-    run_of(&places, Some(&store), &bot, id)
+    submit(client, trigger, &trigger.bot, asking, ask).await
 }
 
 /// Write what an ask sends into it, durably: beside the queue first, where
@@ -4740,14 +3724,13 @@ async fn submit(
     trigger: &Trigger,
     bot: &str,
     asking: Value,
-    started: bool,
     ask: Option<&Asked>,
 ) -> Value {
     // A repeating trigger's fire that finds its agent busy waits behind its
     // work, as anacron runs a missed job once: one fire of the trigger
-    // waits at a time, so a frequent one does not pile up. A one-off, a
-    // fire asked for and a new agent's first message always go.
-    let repeating = trigger.at.is_none() && !started && !ask.is_some_and(|a| a.kind.sends());
+    // waits at a time, so a frequent one does not pile up. A one-off and a
+    // fire asked for always go.
+    let repeating = trigger.at.is_none() && !ask.is_some_and(|a| a.kind.sends());
     let request = asking["request_id"].as_str().unwrap_or_default();
     // The turn already waiting reads what this fire is for.
     if repeating && waiting_fire(client, trigger, bot, request).await {
@@ -4757,9 +3740,6 @@ async fn submit(
         Ok(turn) => {
             let mut sent = json!({"outcome": "sent", "turn": turn["message"],
                 "handle": format!("{bot}/{}", turn["message"])});
-            if started {
-                sent["started"] = json!(true);
-            }
             // Behind the agent's work, or waiting for room to run.
             if matches!(turn["status"].as_str(), Some("queued" | "ready")) {
                 sent["late"] = json!(true);
@@ -4839,47 +3819,29 @@ impl GateNews {
                  until it can: {why}. An --if says go with exit 0 and no with exit 1; any \
                  other end is a check that failed. Told once; the next note says it works \
                  again.]",
-                trigger.when,
-                trigger.bot()
+                trigger.when, trigger.bot
             ),
             Self::Works => format!("[automation {name} · {at} · its --if works again]"),
         }
     }
 }
 
-/// Who hears of a trigger's `--if`: the agent that added a `--start`
-/// trigger, else the agent it messages; none for a `--start` trigger whose
-/// agent is not made yet and that no agent added.
-fn gate_told(trigger: &Trigger, kept: &Kept) -> Option<(String, i64)> {
-    match &trigger.target {
-        Target::Bot { name, id } => Some((name.clone(), *id)),
-        Target::Start { by: Some(by), .. } => Some(by.clone()),
-        Target::Start { name, .. } => kept.started_id.map(|id| (name.clone(), id)),
-    }
-}
-
-/// Tell of `news`, through the trigger's daemon. Whether it went.
-fn tell_gate(trigger: &Trigger, kept: &Kept, news: &GateNews) -> bool {
-    let Some((to, to_id)) = gate_told(trigger, kept) else {
-        return false;
-    };
+/// Tell the agent the trigger wakes of `news`, through its daemon.
+/// Whether it went.
+fn tell_gate(trigger: &Trigger, news: &GateNews) -> bool {
     let prompt = news.prompt(trigger);
     let told = with_daemon(trigger, async |client| {
-        note(client, trigger, (&to, to_id), &prompt).await
+        note(client, trigger, (&trigger.bot, trigger.bot_id), &prompt).await
     });
     matches!(told, Ok(Ok(())))
 }
 
 /// A fire's request id, which says its trigger sent it (`sent_by`). A fire
 /// cut short is run again for its ask, which sends the same request: the
-/// daemon takes it once. A `--fresh` run's agent gets one message,
-/// whichever fire or ask sends it, so its request is the run's own, kept on
-/// its row (`Run::sent`).
-fn request_id(trigger: &Trigger, id: i64, ask: Option<&Asked>) -> String {
+/// daemon takes it once.
+fn request_id(trigger: &Trigger, ask: Option<&Asked>) -> String {
+    let id = trigger.bot_id;
     match ask {
-        _ if matches!(trigger.target, Target::Start { fresh: true, .. }) => {
-            format!("{}{id}.run", sent_by(trigger))
-        }
         Some(ask) => format!("{}{id}.{}", sent_by(trigger), ask.name()),
         None => format!(
             "{}{id}.{}.{}.{}",
@@ -5171,15 +4133,15 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
             return;
         }
         let outcome = with_daemon_after(trigger, &CONNECT_AGAIN, async |client| {
-            deliver(client, places, trigger, &mut kept, RUN_NOW, Some(ask)).await
+            deliver(client, places, trigger, RUN_NOW, Some(ask)).await
         });
         let (Ok(outcome) | Err(outcome)) = outcome;
         settle(places, trigger, &named(outcome), &kept);
         return;
     }
-    // Its last run went out but its end did not (launchd would not unload
-    // it): it ends now, sending nothing more.
-    if trigger.runs.is_some_and(|runs| kept.sent >= runs) {
+    // Its schedule came its last time but its end did not go (launchd
+    // would not unload it): it ends now, sending nothing more.
+    if kept.ran_out(trigger) {
         return ends(places, trigger, true);
     }
     // Its `--until` came: it ends now, sending nothing, as a subscription's
@@ -5213,28 +4175,6 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
             return;
         }
     }
-    // A done lead's automations wait for a message to reopen it; one the
-    // person runs now runs. Only a lead costs a look at its newest turn,
-    // and one whose turns or history can't be read is not run on a guess:
-    // the fire fails saying so, and the next one looks again.
-    if !asked
-        && let Target::Bot { name, .. } = &trigger.target
-        && crate::project::is_lead(name)
-    {
-        match with_daemon(trigger, async |c| lead_paused(c, name).await) {
-            Ok(Ok(Some(why))) => {
-                let paused = named(json!({"outcome": "paused", "detail": why}));
-                settle(places, trigger, &paused, &kept);
-                return;
-            }
-            Ok(Err(why)) => {
-                let failed = named(json!({"outcome": "failed", "detail": why}));
-                settle(places, trigger, &failed, &kept);
-                return;
-            }
-            _ => {}
-        }
-    }
     let mut why = match asked {
         true => RUN_NOW.to_owned(),
         false => trigger.when.clone(),
@@ -5256,6 +4196,11 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
             kept.seen = now;
         }
     }
+    // Its schedule came: a tick, which `--runs` counts whatever comes of
+    // it. A run asked for is not its schedule.
+    if !asked {
+        kept.ticks += 1;
+    }
     // A gate that says no costs this process and nothing else, and its row
     // says when it last looked; a one-off had its one time, and ends saying
     // so. One that could not say is a failed fire, shown as one.
@@ -5276,8 +4221,8 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
     // Whether the break stays told and not yet told over: a recovery whose
     // note did not go is told on the next check that works.
     let told = match &news {
-        Some(news @ GateNews::Broke(_)) => tell_gate(trigger, &kept, news),
-        Some(news @ GateNews::Works) => !tell_gate(trigger, &kept, news),
+        Some(news @ GateNews::Broke(_)) => tell_gate(trigger, news),
+        Some(news @ GateNews::Works) => !tell_gate(trigger, news),
         None => kept.checked["told"] == true,
     };
     let before = kept.checked.clone();
@@ -5289,7 +4234,7 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
         Some(Ok(Ok(()))) => kept.checked = checked("go", None),
         Some(Ok(Err(no))) => {
             kept.checked = checked("no", Some(&no));
-            if trigger.at.is_some() {
+            if trigger.at.is_some() || kept.ran_out(trigger) {
                 let declined = named(json!({"outcome": "declined", "detail": no}));
                 settle(places, trigger, &declined, &kept);
                 return;
@@ -5311,7 +4256,7 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
             // Its `--if` could not answer: no run, and a later check that
             // answers ends this failure (the person's `/background` says so).
             let failed = named(json!({"outcome": "failed", "detail": broken, "gate": "failed"}));
-            if trigger.at.is_some() {
+            if trigger.at.is_some() || kept.ran_out(trigger) {
                 settle(places, trigger, &failed, &kept);
                 return;
             }
@@ -5331,7 +4276,7 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
         if ended(self::now()) {
             return None;
         }
-        Some(deliver(client, places, trigger, &mut kept, &why, ask).await)
+        Some(deliver(client, places, trigger, &why, ask).await)
     });
     let outcome = match outcome {
         Ok(None) => return ends_now(&kept),
@@ -5380,52 +4325,6 @@ fn noted(places: &Places, trigger: &Trigger, kept: &Kept) {
     }
 }
 
-/// A `--start` trigger's runs as `kept` has them, on its row before the
-/// fire is done: a fire cut short then takes the same run again. Under
-/// the lock, and only while the plist is this trigger's: once another
-/// definition replaced it, the runs it carried over are that one's, and
-/// this fire, which could not say what it does with them, stops
-/// (`automation_replaced`).
-fn keep_runs(places: &Places, trigger: &Trigger, kept: &Kept) -> Result<(), String> {
-    let written = Lock::take(places).and_then(|_lock| {
-        let durable = state(places, trigger);
-        let kept = Kept {
-            runs: kept.runs.clone(),
-            started_id: kept.started_id,
-            ..Kept::of(&durable)
-        };
-        match ours(places, trigger) {
-            true => write_row(places, trigger, &durable["last"], &kept),
-            false => Err(format!(
-                "{REPLACED}: {} changed while this fire ran",
-                trigger.name
-            )),
-        }
-    });
-    if let Err(error) = &written {
-        eprintln!("{}", error_json(error));
-    }
-    written
-}
-
-/// The agent a `--start` trigger made, on its row before the fire is done. Under the lock, and only while the plist is this trigger's.
-fn made(places: &Places, trigger: &Trigger, id: i64) {
-    let written = Lock::take(places).and_then(|_lock| {
-        let durable = state(places, trigger);
-        let kept = Kept {
-            started_id: Some(id),
-            ..Kept::of(&durable)
-        };
-        match ours(places, trigger) {
-            true => write_row(places, trigger, &durable["last"], &kept),
-            false => Ok(()),
-        }
-    });
-    if let Err(error) = written {
-        eprintln!("{}", error_json(&error));
-    }
-}
-
 /// A commit trigger's look that sent nothing is where its next one starts.
 fn looked(places: &Places, trigger: &Trigger, seen: &Seen) {
     if let Err(error) = baseline(places, trigger, seen, false) {
@@ -5435,24 +4334,6 @@ fn looked(places: &Places, trigger: &Trigger, seen: &Seen) {
 
 /// How often a fire waiting out a pause looks again.
 const PAUSE_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Why the lead `name`'s automations wait now: it is closed, done, and
-/// no turn of its since opened it again. None when it isn't; why not,
-/// when its record can't be read to tell.
-async fn lead_paused(client: &Client, name: &str) -> Result<Option<String>, String> {
-    match client.request("inspect", json!({"bot": name})).await {
-        Ok(record) => Ok(crate::resolved::paused(
-            name,
-            crate::resolved::closed(&record),
-        )),
-        // A lead that is gone is not paused: the fire finds it gone, and a
-        // repeating automation retires as ever.
-        Err(error) if error.code == "bot_not_found" => Ok(None),
-        Err(_) => Err(format!(
-            "whether {name} is done could not be read, so this did not run"
-        )),
-    }
-}
 
 /// Wait while `trigger`'s daemon is paused. A daemon that does not answer
 /// is not paused here: the check then runs and says what it finds.
@@ -5676,32 +4557,23 @@ pub(crate) mod tests {
         let w = World::new("backed-up");
         let look = Trigger {
             name: "p.lead.next".into(),
-            target: Target::Bot {
-                name: "p.lead".into(),
-                id: 3,
-            },
+            bot: "p.lead".into(),
+            bot_id: 3,
             ..trigger()
         };
         let digest = Trigger {
             name: "p.digest".into(),
-            target: Target::Start {
-                name: "p.digest".into(),
-                model: "openai/gpt".into(),
-                effort: Some("low".into()),
-                speed: None,
-                by: Some(("p.lead".into(), 3)),
-                fresh: false,
-            },
+            bot: "p.digest".into(),
+            bot_id: 5,
+            by: Some(("p.lead".into(), 3)),
             gate: Some("test -s inbox".into()),
             dir: Some("/work/p".into()),
             ..trigger()
         };
         let other = Trigger {
             name: "q.check".into(),
-            target: Target::Bot {
-                name: "q.lead".into(),
-                id: 8,
-            },
+            bot: "q.lead".into(),
+            bot_id: 8,
             ..trigger()
         };
         for t in [&look, &digest, &trigger(), &other] {
@@ -5717,11 +4589,9 @@ pub(crate) mod tests {
         assert_eq!(
             list[0],
             json!({"name": "p.digest", "when": "every 30m", "bot": "p.digest",
-                "start": {"model": "openai/gpt", "effort": "low"}, "by": "p.lead",
-                "if": "test -s inbox", "runs": null, "until": null,
-                "turn_budget_tokens": null, "budget_counts": null, "once": false, "commit": null,
-                "file": null,
-                "dir": "/work/p", "live": false, "message": digest.message}),
+                "by": "p.lead", "if": "test -s inbox", "runs": null, "until": null,
+                "once": false, "commit": null, "file": null,
+                "dir": "/work/p", "message": digest.message}),
             "what it did and its daemon's ids stay out"
         );
 
@@ -5840,33 +4710,6 @@ pub(crate) mod tests {
         assert!(works["since_ms"].is_null());
         let next = checked_now(&works, "failed", Some(&why), 181_000, false);
         assert_eq!(next["since_ms"], 181_000, "a new break");
-    }
-
-    #[test]
-    fn a_gate_is_told_to_who_hears_of_the_trigger() {
-        let s = trigger();
-        let kept = Kept::default();
-        assert_eq!(gate_told(&s, &kept), Some(("p.fix-login".into(), 42)));
-        let start = |by| Trigger {
-            target: Target::Start {
-                name: "p.digest".into(),
-                model: "m".into(),
-                effort: None,
-                speed: None,
-                by,
-                fresh: false,
-            },
-            ..s.clone()
-        };
-        let added = start(Some(("p.lead".into(), 7)));
-        assert_eq!(gate_told(&added, &kept), Some(("p.lead".into(), 7)));
-        let alone = start(None);
-        assert_eq!(gate_told(&alone, &kept), None, "no agent yet");
-        let made = Kept {
-            started_id: Some(9),
-            ..Kept::default()
-        };
-        assert_eq!(gate_told(&alone, &made), Some(("p.digest".into(), 9)));
     }
 
     #[tokio::test]
@@ -6046,10 +4889,9 @@ pub(crate) mod tests {
             generation: "test-1".into(),
             not_before: None,
             name: "p.fix-login".into(),
-            target: Target::Bot {
-                name: "p.fix-login".into(),
-                id: 42,
-            },
+            bot: "p.fix-login".into(),
+            bot_id: 42,
+            by: None,
             when: "every 30m".into(),
             at: None,
             commit: None,
@@ -6058,8 +4900,6 @@ pub(crate) mod tests {
             gate_by: None,
             runs: None,
             until: None,
-            turn_budget_tokens: None,
-            budget_counts: None,
             file: None,
             daemon: Daemon {
                 store: Some("/Users/a/.agent/state.sqlite".into()),
@@ -6067,48 +4907,7 @@ pub(crate) mod tests {
             },
             store_id: "00ab".into(),
             message: "Check the PR's CI & reviews; <fix> what's \"red\".\nThen say so.".into(),
-            live: false,
         }
-    }
-
-    #[test]
-    fn a_live_message_fills_as_each_fire_sends_it_and_goes_as_written_when_it_cannot() {
-        let dir = std::env::temp_dir().join(format!("live-message-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("pr.json"), r#"{"state": "open"}"#).unwrap();
-        let s = Trigger {
-            message: "PR is {% set pr = file('pr.json') | fromjson %}{{ pr.state }}.".into(),
-            dir: Some(dir.clone()),
-            ..trigger()
-        };
-        // Not live, the blanks are words.
-        assert_eq!(sent_message(&s), s.message);
-        let live = Trigger { live: true, ..s };
-        assert_eq!(sent_message(&live), "PR is open.");
-        std::fs::write(dir.join("pr.json"), r#"{"state": "merged"}"#).unwrap();
-        assert_eq!(sent_message(&live), "PR is merged.", "filled as it goes");
-        // A file gone sends the message as written, saying why.
-        std::fs::remove_file(dir.join("pr.json")).unwrap();
-        let sent = sent_message(&live);
-        assert!(
-            sent.starts_with(&format!("{}\n\n[its blanks did not fill: ", live.message)),
-            "{sent}"
-        );
-        // What could never fill is refused when it is added.
-        let refused =
-            |message: &str| crate::template::check_message(message, &dir, None).unwrap_err();
-        assert!(refused("{{ tasks() }}").starts_with("tasks() and task()"));
-        assert!(
-            refused("{{ source('no-such-source').latest }}")
-                .contains("no source named no-such-source")
-        );
-        assert!(refused("{% if %}").contains("line 1"));
-        assert!(
-            crate::template::check_message(&live.message, &dir, None).is_ok(),
-            "a file not written yet fills later"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6156,22 +4955,6 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(unknown.contains("added again"), "{unknown}");
         // But Sonny's own, word for word.
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let cleanup = format!("'{}' changed", home.join(".agent/memory").display());
-        let named = |gate: &str| Trigger {
-            name: "memory-cleanup".into(),
-            ..gated(gate, None)
-        };
-        assert_eq!(named(&cleanup).gate_runs_as(), Ok(None));
-        assert!(
-            named(&format!("{cleanup}; touch x"))
-                .gate_runs_as()
-                .is_err()
-        );
-        assert!(
-            gated(&cleanup, None).gate_runs_as().is_err(),
-            "another automation's"
-        );
         let sonny = crate::skills::sonny_path().unwrap();
         let ask = format!("'{}' ask open 'p.lead' 12 'call_1'", sonny.display());
         assert_eq!(gated(&ask, None).gate_runs_as(), Ok(None));
@@ -6246,59 +5029,26 @@ pub(crate) mod tests {
             ..s.clone()
         };
         assert_eq!(Trigger::parse(&once.args()[1..]).unwrap(), once);
-        let live = Trigger {
-            live: true,
-            ..s.clone()
-        };
-        assert_eq!(Trigger::parse(&live.args()[1..]).unwrap(), live);
-        assert_eq!(live.differs(&s), Some("live"));
-        // One that starts an agent per run says so, and is another start.
-        let started = Trigger {
-            target: Target::Start {
-                name: "p.r".into(),
-                model: "m".into(),
-                effort: None,
-                speed: None,
-                by: None,
-                fresh: false,
-            },
-            ..s.clone()
-        };
-        let fresh = Trigger {
-            target: Target::Start {
-                name: "p.r".into(),
-                model: "m".into(),
-                effort: None,
-                speed: None,
-                by: None,
-                fresh: true,
-            },
-            ..s.clone()
-        };
-        assert_eq!(Trigger::parse(&fresh.args()[1..]).unwrap(), fresh);
-        assert_eq!(Trigger::parse(&started.args()[1..]).unwrap(), started);
-        assert_eq!(fresh.differs(&started), Some("start"));
-        assert_eq!(fresh.json(&Value::Null)["start"]["fresh"], true);
-        assert!(started.json(&Value::Null)["start"].get("fresh").is_none());
         // Everything else a trigger may carry comes back as it went.
         let full = Trigger {
-            target: Target::Start {
-                name: "p.review".into(),
-                model: "anthropic/m".into(),
-                effort: Some("high".into()),
-                speed: None,
-                by: Some(("p.lead".into(), 7)),
-                fresh: false,
-            },
+            bot: "p.review".into(),
+            bot_id: 9,
+            by: Some(("p.lead".into(), 7)),
             when: "commit /r".into(),
             commit: Some("/r".into()),
             dir: Some("/r/sub dir".into()),
             gate: Some("test -n \"$(git status --porcelain)\" -- x".into()),
             gate_by: Some(Writer::Agent("p.lead".into(), 7)),
             runs: Some(3),
-            turn_budget_tokens: Some(50_000),
+            until: Some(1_790_000_000),
             ..s.clone()
         };
+        // Another adder is another automation.
+        let by_other = Trigger {
+            by: Some(("p.other".into(), 8)),
+            ..full.clone()
+        };
+        assert_eq!(by_other.differs(&full), Some("by"));
         // The same gate written by another is another gate.
         let by_person = Trigger {
             gate_by: Some(Writer::Person),
@@ -6326,10 +5076,8 @@ pub(crate) mod tests {
         );
         for bad in [
             vec!["--bot", "x"],
-            vec!["--start", "x"],
-            vec![
-                "--bot", "x", "--bot-id", "1", "--start", "y", "--model", "m",
-            ],
+            vec!["--bot-id", "1"],
+            vec!["--bot", "x", "--bot-id", "y"],
         ] {
             let mut args: Vec<String> = s.args()[1..].to_vec();
             let at = args.iter().position(|a| a == "--bot").unwrap();
@@ -6363,142 +5111,6 @@ pub(crate) mod tests {
             );
         }
         assert!(file("/tmp/a b/c").is_ok());
-    }
-
-    #[test]
-    fn only_an_agent_no_mode_was_ever_set_on_is_confined_when_its_trigger_fires() {
-        // As `--start` made them before: no sandbox, no gate.
-        assert!(unconfined(&json!({"settings": {}, "gates": []})));
-        // The person put it in `full`, which names its sandbox.
-        let full = json!({"settings": {"sandbox": "danger-full-access"}, "gates": []});
-        assert!(!unconfined(&full));
-        let auto = json!({"settings": {"sandbox": "workspace-write"},
-            "gates": [{"tag": "auto", "tools": ["shell"]}]});
-        assert!(!unconfined(&auto));
-    }
-
-    #[test]
-    fn each_run_has_its_agent_and_only_the_latest_of_each_end_stays() {
-        let mut runs = Runs::default();
-        let first = runs.take("p.r");
-        assert_eq!((first.n, first.bot.as_str()), (1, "p.r-1"));
-        // An attempt cut short before its turn went takes the same run.
-        assert_eq!(runs.take("p.r"), first);
-        let ended = |runs: &mut Runs, status: &str| {
-            let n = runs.running.as_ref().unwrap().n;
-            let run = runs.running.as_mut().unwrap();
-            run.id = Some(50 + n as i64);
-            run.handle = Some(format!("{}/1", run.bot));
-            runs.end(json!({"status": status, "error": null}));
-            let next = runs.take("p.r");
-            assert_eq!(next.n, n + 1);
-        };
-        ended(&mut runs, "completed");
-        ended(&mut runs, "failed");
-        assert!(runs.retiring.is_empty());
-        ended(&mut runs, "completed");
-        ended(&mut runs, "interrupted");
-        let n = |run: &Option<Run>| run.as_ref().map(|r| r.n);
-        assert_eq!(
-            (n(&runs.finished), n(&runs.failed), n(&runs.running)),
-            (Some(3), Some(4), Some(5))
-        );
-        let retiring: Vec<_> = runs.retiring.iter().map(|r| r.bot.as_str()).collect();
-        assert_eq!(retiring, ["p.r-1", "p.r-2"]);
-        assert!(runs.holds("p.r-4", 54) && !runs.holds("p.r-4", 99) && !runs.holds("p.r-1", 51));
-        assert_eq!(runs.failed.as_ref().unwrap().how(), "interrupted");
-        // On the row and back.
-        assert_eq!(Runs::of(&runs.json()), runs);
-        assert!(Runs::default().json().is_null());
-    }
-
-    #[test]
-    fn a_runs_agent_names_its_automation() {
-        let w = World::new("run-of");
-        let s = Trigger {
-            name: "nightly".into(),
-            target: Target::Start {
-                name: "memory-cleanup".into(),
-                model: "openai/gpt".into(),
-                effort: None,
-                speed: None,
-                by: None,
-                fresh: true,
-            },
-            ..trigger()
-        };
-        w.install(&s).unwrap();
-        let mut runs = Runs::default();
-        let mut run = runs.take("memory-cleanup");
-        run.id = Some(77);
-        runs.running = Some(run);
-        let kept = Kept {
-            runs,
-            ..Kept::default()
-        };
-        write_row(&w.places, &s, &Value::Null, &kept).unwrap();
-        // Named otherwise than its agent: found among the rest.
-        assert_eq!(
-            run_of(&w.places, Some("00ab"), "memory-cleanup-1", 77).as_deref(),
-            Some("nightly")
-        );
-        assert_eq!(
-            run_of(&w.places, Some("00ab"), "memory-cleanup-1", 78),
-            None,
-            "another agent"
-        );
-        assert_eq!(
-            run_of(&w.places, Some("ffff"), "memory-cleanup-1", 77),
-            None,
-            "another store"
-        );
-        assert_eq!(run_of(&w.places, Some("00ab"), "p.lead", 77), None);
-    }
-
-    #[tokio::test]
-    async fn a_fresh_run_waited_on_past_the_until_starts_none_after_it() {
-        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = asked.clone();
-        let client = crate::tests::daemon_answering(move |request| {
-            seen.lock().unwrap().push(request["op"].clone());
-            match request["op"].as_str() {
-                Some("wait") => {
-                    // The run before ends only after the until.
-                    std::thread::sleep(std::time::Duration::from_millis(1100));
-                    let handle = request["handles"][0].as_str().unwrap().to_owned();
-                    json!({"results": {handle: {"status": "completed"}}})
-                }
-                Some("create") => json!({"bot_id": 62}),
-                Some("submit") => json!({"message": 1, "turn": 1}),
-                _ => json!({}),
-            }
-        })
-        .await;
-        let w = World::new("fresh-until");
-        std::fs::create_dir_all(&w.root).unwrap();
-        let s = Trigger {
-            name: "p.r".into(),
-            target: Target::Start {
-                name: "p.r".into(),
-                model: "openai/gpt".into(),
-                effort: None,
-                speed: None,
-                by: None,
-                fresh: true,
-            },
-            dir: Some(w.root.clone()),
-            until: Some(now() + 1),
-            ..trigger()
-        };
-        w.install(&s).unwrap();
-        let mut kept = Kept::default();
-        let mut one = kept.runs.take("p.r");
-        one.id = Some(61);
-        one.handle = Some("p.r-1/1".into());
-        kept.runs.running = Some(one);
-        let outcome = deliver(&client, &w.places, &s, &mut kept, "every 30m", None).await;
-        assert_eq!(outcome["outcome"], "ended", "{outcome}");
-        assert_eq!(*asked.lock().unwrap(), [json!("wait")]);
     }
 
     #[tokio::test]
@@ -6539,9 +5151,8 @@ pub(crate) mod tests {
             ..trigger()
         };
         w.install(&s).unwrap();
-        let mut kept = Kept::default();
         // The first save during its turn: a turn after it, late.
-        let first = deliver(&client, &w.places, &s, &mut kept, "notes.md changed", None).await;
+        let first = deliver(&client, &w.places, &s, "notes.md changed", None).await;
         assert_eq!(
             (&first["outcome"], &first["late"]),
             (&json!("sent"), &json!(true)),
@@ -6549,218 +5160,18 @@ pub(crate) mod tests {
         );
         // Saves while that one waits: no second turn, and nothing to tell,
         // as the turn waiting reads the file as it is then.
-        let second = deliver(&client, &w.places, &s, &mut kept, "notes.md changed", None).await;
+        let second = deliver(&client, &w.places, &s, "notes.md changed", None).await;
         assert_eq!(second["outcome"], "skipped", "{second}");
         assert_eq!(turns.lock().unwrap().len(), 2);
         assert!(notes.lock().unwrap().is_empty());
         // Once the waiting turn runs, the next save waits behind it again.
         turns.lock().unwrap()[0]["status"] = json!("running");
-        let third = deliver(&client, &w.places, &s, &mut kept, "notes.md changed", None).await;
+        let third = deliver(&client, &w.places, &s, "notes.md changed", None).await;
         assert_eq!(
             (&third["outcome"], &third["late"]),
             (&json!("sent"), &json!(true)),
             "{third}"
         );
-    }
-
-    #[tokio::test]
-    async fn a_start_trigger_sends_each_run_to_a_new_agent_and_says_how_the_last_ended() {
-        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = asked.clone();
-        let client = crate::tests::daemon_answering(move |request| {
-            seen.lock().unwrap().push(request.clone());
-            match request["op"].as_str() {
-                Some("wait") => {
-                    let handle = request["handles"][0].as_str().unwrap().to_owned();
-                    json!({"results": {handle: {"status": "failed", "error": "provider_failed"}}})
-                }
-                Some("create") => json!({"bot_id": 62}),
-                Some("submit") => json!({"message": 1, "turn": 1}),
-                _ => json!({}),
-            }
-        })
-        .await;
-        let w = World::new("fresh-runs");
-        std::fs::create_dir_all(&w.root).unwrap();
-        let s = Trigger {
-            name: "p.r".into(),
-            target: Target::Start {
-                name: "p.r".into(),
-                model: "openai/gpt".into(),
-                effort: None,
-                speed: None,
-                by: None,
-                fresh: true,
-            },
-            dir: Some(w.root.clone()),
-            ..trigger()
-        };
-        w.install(&s).unwrap();
-        // Run 1 is under way in p.r-1.
-        let mut kept = Kept::default();
-        let mut one = kept.runs.take("p.r");
-        one.id = Some(61);
-        one.handle = Some("p.r-1/1".into());
-        kept.runs.running = Some(one);
-        let outcome = deliver(&client, &w.places, &s, &mut kept, "every 30m", None).await;
-        assert_eq!(outcome["outcome"], "sent", "{outcome}");
-        let log = asked.lock().unwrap().clone();
-        let ops: Vec<&str> = log.iter().map(|r| r["op"].as_str().unwrap()).collect();
-        assert_eq!(ops, ["wait", "create", "submit"]);
-        assert_eq!(log[1]["bot"], "p.r-2");
-        assert_eq!(log[1]["request_id"], "trigger-test-1-2");
-        let submit = &log[2];
-        assert_eq!(
-            (&submit["bot"], &submit["bot_id"]),
-            (&json!("p.r-2"), &json!(62))
-        );
-        assert_eq!(submit["request_id"], "trigger_test-1_62.run");
-        assert_eq!(submit["delivery"], "queue");
-        let prompt = submit["prompt"].as_str().unwrap();
-        assert!(prompt.starts_with("[automation p.r · run 2 · "), "{prompt}");
-        assert!(
-            prompt.contains(
-                "]\nRun 1 did not finish: failed: provider_failed. Its conversation is p.r-1.\n"
-            ),
-            "{prompt}"
-        );
-        assert!(prompt.ends_with(&s.message));
-        // On the row: run 2 under way, run 1 kept as the latest failure.
-        let row = Runs::of(&state(&w.places, &s)["run"]);
-        assert_eq!(
-            row.running.as_ref().unwrap().handle.as_deref(),
-            Some("p.r-2/1")
-        );
-        assert_eq!(row.failed.as_ref().unwrap().bot, "p.r-1");
-        assert!(row.finished.is_none());
-        // Its message is on the row before it goes: an attempt cut short
-        // before the turn's handle was kept sends it again as it was, under
-        // the same request id, which the daemon takes once.
-        let request = |logged: &Value| {
-            let mut request = logged.clone();
-            let fields = request.as_object_mut().unwrap();
-            fields.remove("op");
-            fields.remove("id");
-            request
-        };
-        let running = row.running.as_ref().unwrap();
-        let sent = running.sent.as_ref().unwrap();
-        assert_eq!(sent["submit"], request(submit));
-        assert_eq!(sent["generation"], "test-1");
-        kept.runs.running.as_mut().unwrap().handle = None;
-        let again = deliver(&client, &w.places, &s, &mut kept, "every 30m", None).await;
-        assert_eq!(again["outcome"], "sent", "{again}");
-        let log = asked.lock().unwrap().clone();
-        let resent = log.last().unwrap();
-        assert_eq!(log.len(), 4, "no wait and no new agent");
-        assert_eq!(resent["request_id"], "trigger_test-1_62.run");
-        assert_eq!(resent["prompt"].as_str(), Some(prompt));
-        let row = Runs::of(&state(&w.places, &s)["run"]);
-        assert_eq!(row.running.unwrap().handle.as_deref(), Some("p.r-2/1"));
-        // A fire someone asked for that takes the run over sends the run's
-        // own request too, not one of its ask's.
-        kept.runs.running.as_mut().unwrap().handle = None;
-        let taking = w.places.taking(&s.name);
-        std::fs::create_dir_all(&taking).unwrap();
-        let ask = Asked {
-            kind: Ask::Fire,
-            path: taking.join("1"),
-            receipt: w.places.receipt(&s.name, "1"),
-        };
-        std::fs::write(&ask.path, "").unwrap();
-        let asked_fire = deliver(&client, &w.places, &s, &mut kept, "every 30m", Some(&ask)).await;
-        assert_eq!(asked_fire["outcome"], "sent", "{asked_fire}");
-        let log = asked.lock().unwrap().clone();
-        assert_eq!(log.len(), 5, "no wait and no new agent");
-        assert_eq!(log[4]["request_id"], "trigger_test-1_62.run");
-        assert_eq!(log[4]["prompt"].as_str(), Some(prompt));
-        // So does a replaced trigger's fire, whose generation and budget are
-        // new: the request is the run's, kept on its row as it went.
-        kept.runs.running.as_mut().unwrap().handle = None;
-        let replaced = Trigger {
-            generation: "test-2".into(),
-            turn_budget_tokens: Some(1234),
-            ..s.clone()
-        };
-        w.replace(&replaced);
-        let after = deliver(&client, &w.places, &replaced, &mut kept, "every 30m", None).await;
-        assert_eq!(after["outcome"], "sent", "{after}");
-        let log = asked.lock().unwrap().clone();
-        assert_eq!(request(&log[5]), request(&log[2]));
-        assert_eq!(log.len(), 6);
-    }
-
-    #[test]
-    fn a_runs_request_on_its_row_leaves_the_row_readable() {
-        let w = World::new("fresh-runs-size");
-        let message = "\n".repeat(MAX_MESSAGE);
-        let s = Trigger {
-            gate: Some("x".repeat(100 * 1024)),
-            message: message.clone(),
-            ..trigger()
-        };
-        let mut kept = Kept::default();
-        let mut run = kept.runs.take("p.r");
-        run.sent = Some(json!({"generation": s.generation,
-            "submit": {"prompt": format!("[automation p.r · run 1]\n{message}")}}));
-        kept.runs.running = Some(run);
-        std::fs::create_dir_all(&w.places.state).unwrap();
-        write_row(&w.places, &s, &Value::Null, &kept).unwrap();
-        assert!(std::fs::metadata(w.places.last(&s.name)).unwrap().len() > MAX_RECORD);
-        assert_eq!(Kept::of(&state(&w.places, &s)).runs, kept.runs);
-    }
-
-    #[tokio::test]
-    async fn a_fire_whose_trigger_was_replaced_while_it_waited_starts_no_run() {
-        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = asked.clone();
-        let client = crate::tests::daemon_answering(move |request| {
-            seen.lock().unwrap().push(request["op"].clone());
-            match request["op"].as_str() {
-                Some("wait") => {
-                    let handle = request["handles"][0].as_str().unwrap().to_owned();
-                    json!({"results": {handle: {"status": "completed"}}})
-                }
-                Some("create") => json!({"bot_id": 62}),
-                Some("submit") => json!({"message": 1, "turn": 1}),
-                _ => json!({}),
-            }
-        })
-        .await;
-        let w = World::new("fresh-runs-replaced");
-        std::fs::create_dir_all(&w.root).unwrap();
-        let s = Trigger {
-            name: "p.r".into(),
-            target: Target::Start {
-                name: "p.r".into(),
-                model: "openai/gpt".into(),
-                effort: None,
-                speed: None,
-                by: None,
-                fresh: true,
-            },
-            dir: Some(w.root.clone()),
-            ..trigger()
-        };
-        w.install(&s).unwrap();
-        let mut kept = Kept::default();
-        let mut one = kept.runs.take("p.r");
-        one.id = Some(61);
-        one.handle = Some("p.r-1/1".into());
-        kept.runs.running = Some(one);
-        // Replaced while run 1 is waited for: the new definition takes the
-        // runs over, and this fire starts none.
-        w.replace(&Trigger {
-            message: "Something else.".into(),
-            ..s.clone()
-        });
-        let outcome = deliver(&client, &w.places, &s, &mut kept, "every 30m", None).await;
-        assert_eq!(outcome["outcome"], "skipped", "{outcome}");
-        assert!(
-            outcome["detail"].as_str().unwrap().starts_with(REPLACED),
-            "{outcome}"
-        );
-        assert_eq!(*asked.lock().unwrap(), [json!("wait")]);
     }
 
     /// Sonny's scheduler as triggers see it: how often it was rung, and
@@ -6851,14 +5262,9 @@ pub(crate) mod tests {
         let w = World::new("on-store");
         let started = Trigger {
             name: "p.digest".into(),
-            target: Target::Start {
-                name: "p.digest".into(),
-                model: "openai/gpt".into(),
-                effort: None,
-                speed: None,
-                by: Some(("p.lead".into(), 7)),
-                fresh: false,
-            },
+            bot: "p.digest".into(),
+            bot_id: 8,
+            by: Some(("p.lead".into(), 7)),
             ..trigger()
         };
         let elsewhere = Trigger {
@@ -6939,6 +5345,7 @@ pub(crate) mod tests {
                 .collect(),
             calendar: Vec::new(),
             watch: None,
+            generation: None,
         };
         let said = |t: &Trigger, job: &Job| {
             let mut row = json!({});
@@ -7090,19 +5497,13 @@ pub(crate) mod tests {
             json!({"error": "automation_exists", "field": "message",
                 "detail": "p.fix-login is an automation with another message; pass --replace, rm it first, or pass another --name"})
         );
-        let to_start = Trigger {
-            target: Target::Start {
-                name: "p.fix-login".into(),
-                model: "m".into(),
-                effort: None,
-                speed: None,
-                by: None,
-                fresh: false,
-            },
+        let to_another = Trigger {
+            bot: "p.other".into(),
+            bot_id: 43,
             ..s.clone()
         };
         assert!(
-            w.install(&to_start)
+            w.install(&to_another)
                 .unwrap_err()
                 .starts_with("automation_exists: bot:")
         );
@@ -7205,23 +5606,16 @@ pub(crate) mod tests {
         let w = World::new("scoped");
         std::fs::create_dir_all(&w.places.jobs).unwrap();
         // p.lead is id 1 and q.lead id 2, in store 00ab.
-        let mine = |name: &str, target: Target| Trigger {
+        // Each wakes its agent; `added` ones, p.watch (id 9), added by another.
+        let mine = |name: &str, (bot, bot_id, by): (&str, i64, Option<(String, i64)>)| Trigger {
             name: name.into(),
-            target,
+            bot: bot.into(),
+            bot_id,
+            by,
             ..trigger()
         };
-        let bot = |name: &str, id: i64| Target::Bot {
-            name: name.into(),
-            id,
-        };
-        let start = |by: &str, id: i64| Target::Start {
-            name: "p.watch".into(),
-            model: "m".into(),
-            effort: None,
-            speed: None,
-            by: Some((by.into(), id)),
-            fresh: false,
-        };
+        let bot = |name: &'static str, id: i64| (name, id, None);
+        let start = |by: &str, id: i64| ("p.watch", 9, Some((by.to_owned(), id)));
         let write = |t: &Trigger| {
             std::fs::write(
                 w.places.job(&t.name),
@@ -7327,10 +5721,8 @@ pub(crate) mod tests {
         for n in 0..60 {
             let t = Trigger {
                 name: format!("watch-{n:02}"),
-                target: Target::Bot {
-                    name: "p.lead".into(),
-                    id: 1,
-                },
+                bot: "p.lead".into(),
+                bot_id: 1,
                 when: ["every 30m", "every 1h", "cron 0 9 * * 1-5"][n % 3].into(),
                 message: format!(
                     "Check PR #{n}'s CI and reviews. If CI is red, read the failing job's log and fix what \
@@ -7633,6 +6025,86 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_old_definition_is_a_problem_row_on_its_agents_list_and_its_adders() {
+        let w = World::new("old-flags");
+        std::fs::create_dir_all(&w.places.jobs).unwrap();
+        // As an earlier Sonny wrote them: a run that started its agent
+        // fresh, added by p.lead (id 1), and one that capped each turn of
+        // the agent it wakes (id 42).
+        let write = |name: &str, flags: &[&str]| {
+            let t = Trigger {
+                name: name.into(),
+                ..trigger()
+            };
+            let text = definition(Path::new("/A/app"), &t, &fired(), &[]);
+            let old = with_program(&text, |program| {
+                let at = program.iter().position(|arg| arg == "--bot").unwrap();
+                program.drain(at..at + 4);
+                for (i, flag) in flags.iter().enumerate() {
+                    program.insert(at + i, json!(flag));
+                }
+            })
+            .unwrap();
+            std::fs::write(w.places.job(name), old).unwrap();
+        };
+        write(
+            "p.digest",
+            &[
+                "--start", "p.digest", "--model", "m", "--by", "p.lead", "--by-id", "1", "--fresh",
+                "1",
+            ],
+        );
+        write(
+            "p.watch",
+            &[
+                "--bot",
+                "p.fix-login",
+                "--bot-id",
+                "42",
+                "--turn-budget-tokens",
+                "9000",
+            ],
+        );
+        let caller = |id: i64, store: &str| Caller {
+            id: Some(id),
+            store: Some(store.into()),
+        };
+        let digest = own(&w.places, "p.digest", &caller(1, "00ab")).unwrap();
+        assert_eq!(digest["problem"], "invalid_automation: --start", "{digest}");
+        let watch = own(&w.places, "p.watch", &caller(42, "00ab")).unwrap();
+        assert_eq!(watch["problem"], "invalid_automation: --turn-budget-tokens");
+        assert!(own(&w.places, "p.watch", &caller(1, "00ab")).is_none());
+        assert!(
+            own(&w.places, "p.watch", &caller(42, "ffff")).is_none(),
+            "another store's"
+        );
+        let listed = list_of(&w.places, &caller(42, "00ab"), 0);
+        assert_eq!(listed["automations"][0]["name"], "p.watch", "{listed}");
+        // No trigger reads them: none fires.
+        assert!(triggers(&w.places).is_empty());
+    }
+
+    #[test]
+    fn a_time_its_check_said_no_to_is_one_of_its_runs() {
+        let w = World::new("ticks");
+        std::fs::create_dir_all(&w.root).unwrap();
+        let s = Trigger {
+            runs: Some(2),
+            gate: Some("false".into()),
+            gate_by: Some(Writer::Person),
+            dir: Some(w.root.clone()),
+            ..trigger()
+        };
+        w.install(&s).unwrap();
+        fire(&w.places, &s, None);
+        assert_eq!(w.state(&s.name), (true, true));
+        assert_eq!(Kept::of(&state(&w.places, &s)).ticks, 1);
+        // Its second time is its last, though it sent nothing.
+        fire(&w.places, &s, None);
+        assert!(!w.state(&s.name).0);
+    }
+
+    #[test]
     fn creating_leaves_a_trigger_whole_or_nothing() {
         let w = World::new("create");
         let s = trigger();
@@ -7811,76 +6283,39 @@ pub(crate) mod tests {
         assert_eq!(w.state(&s.name), (true, true));
         w.settle(&s, json!({"outcome": "gone", "detail": "bot_not_found"}));
         assert_eq!(w.state(&s.name), (false, true));
-        // And one that starts its agent once the agent that added it is gone;
-        // any other agent it could not make is tried again next time.
-        w.install(&s).unwrap();
-        w.settle(&s, unmade("bot_exists: p.review".into()));
-        assert_eq!(w.state(&s.name), (true, true));
-        w.settle(&s, unmade("creator_not_found: ".into()));
-        assert_eq!(w.state(&s.name), (false, true));
-        let row = &w.rows()[0];
-        assert_eq!(
-            (&row["ended"], &row["last"]["outcome"]),
-            (&json!(true), &json!("failed"))
-        );
-        assert!(
-            row["last"]["detail"]
-                .as_str()
-                .unwrap()
-                .starts_with("creator_not_found")
-        );
-        w.install(&s).unwrap();
-        w.settle(
-            &s,
-            unmade("bot_deleted: the p.review this request made".into()),
-        );
-        assert_eq!(w.state(&s.name), (false, true));
     }
 
     #[test]
-    fn runs_end_a_trigger_after_that_many_messages_and_keep_what_it_started() {
+    fn runs_end_a_trigger_once_its_time_came_that_many_times_whatever_each_did() {
         let w = World::new("runs");
         let s = Trigger {
             runs: Some(2),
-            target: Target::Start {
-                name: "p.review".into(),
-                model: "m".into(),
-                effort: None,
-                speed: None,
-                by: None,
-                fresh: false,
-            },
             ..trigger()
         };
         w.install(&s).unwrap();
-        // The first fire started its agent; later ones find its id.
-        let started = Kept {
-            started_id: Some(9),
+        // Its first time came and its agent was busy: a run all the same.
+        let first = Kept {
+            ticks: 1,
             ..Kept::default()
+        };
+        settle(&w.places, &s, &json!({"outcome": "skipped"}), &first);
+        assert_eq!(w.state(&s.name), (true, true));
+        assert_eq!(Kept::of(&state(&w.places, &s)), first);
+        // Its second sent, and it is over.
+        let second = Kept {
+            ticks: 2,
+            ..Kept::of(&state(&w.places, &s))
         };
         settle(
             &w.places,
             &s,
-            &json!({"outcome": "sent", "turn": 1, "started": true}),
-            &started,
+            &json!({"outcome": "sent", "turn": 5}),
+            &second,
         );
-        assert_eq!(
-            Kept::of(&state(&w.places, &s)),
-            Kept {
-                sent: 1,
-                started_id: Some(9),
-                ..Kept::default()
-            }
-        );
-        assert_eq!(
-            (&w.rows()[0]["bot"], &w.rows()[0]["bot_id"]),
-            (&json!("p.review"), &json!(9))
-        );
-        // A skipped time is not a run.
-        w.settle(&s, json!({"outcome": "skipped"}));
-        assert_eq!(w.state(&s.name), (true, true));
-        w.settle(&s, json!({"outcome": "sent", "turn": 5}));
         assert_eq!(w.state(&s.name), (false, true));
+        let row = &w.rows()[0];
+        assert_eq!((&row["ticks"], &row["sent"]), (&json!(2), &json!(1)));
+        assert!(second.ran_out(&s) && !first.ran_out(&s));
     }
 
     #[test]
@@ -8049,6 +6484,7 @@ pub(crate) mod tests {
             at: Some(3),
         };
         let kept = Kept {
+            ticks: 1,
             seen: seen.clone(),
             ..Kept::default()
         };
@@ -8076,6 +6512,7 @@ pub(crate) mod tests {
         assert_eq!(row["message"], "something else");
         assert_eq!(row["last"]["outcome"], "sent");
         assert_eq!(row["sent"], 0, "its count starts again");
+        assert_eq!(row["ticks"], 0, "and its runs");
         assert_eq!(Kept::of(&state(&w.places, &other)).seen, seen);
         // Another repository is not where the last one was.
         let moved = Trigger {
@@ -8086,55 +6523,6 @@ pub(crate) mod tests {
         assert!(!keeps_seen(&w.places, &moved));
         add(&moved, true).unwrap();
         assert_eq!(Kept::of(&state(&w.places, &moved)).seen, Seen::default());
-        assert_eq!(w.rows()[0]["last"]["outcome"], "sent");
-        // The agent it started is its own only on the store it started it in.
-        let starts = Trigger {
-            generation: "test-4".into(),
-            target: Target::Start {
-                name: "p.review".into(),
-                model: "m".into(),
-                effort: None,
-                speed: None,
-                by: None,
-                fresh: false,
-            },
-            ..moved.clone()
-        };
-        add(&starts, true).unwrap();
-        let started = Kept {
-            started_id: Some(9),
-            ..Kept::of(&state(&w.places, &starts))
-        };
-        settle(
-            &w.places,
-            &starts,
-            &json!({"outcome": "sent", "turn": 1}),
-            &started,
-        );
-        let reworded = Trigger {
-            generation: "test-5".into(),
-            message: "reworded".into(),
-            ..starts.clone()
-        };
-        add(&reworded, true).unwrap();
-        assert_eq!(Kept::of(&state(&w.places, &reworded)).started_id, Some(9));
-        let elsewhere = Trigger {
-            generation: "test-6".into(),
-            store_id: "another-store".into(),
-            ..reworded.clone()
-        };
-        add(&elsewhere, true).unwrap();
-        assert_eq!(Kept::of(&state(&w.places, &elsewhere)).started_id, None);
-        // One it made goes on its row before its fire is done, so a
-        // replacement made while its answer is on its way messages it.
-        made(&w.places, &elsewhere, 11);
-        let again = Trigger {
-            generation: "test-7".into(),
-            message: "again".into(),
-            ..elsewhere.clone()
-        };
-        add(&again, true).unwrap();
-        assert_eq!(Kept::of(&state(&w.places, &again)).started_id, Some(11));
         assert_eq!(w.rows()[0]["last"]["outcome"], "sent");
     }
 
@@ -8194,23 +6582,18 @@ pub(crate) mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].0["ended"], true);
         assert_eq!(kept[0].0["last"]["outcome"], "failed");
-        assert_eq!(kept[0].1, [s.bot().to_owned()]);
+        assert_eq!(kept[0].1, std::slice::from_ref(&s.bot));
         assert!(on_store(&w.places, "another-store").is_empty());
-        // One that starts its agent stays the adder's too.
-        let started = Trigger {
+        // One another agent added stays the adder's too.
+        let added = Trigger {
             name: "digest".into(),
-            target: Target::Start {
-                name: "digest".into(),
-                model: "openai/gpt".into(),
-                effort: None,
-                speed: None,
-                by: Some(("p.lead".into(), 7)),
-                fresh: false,
-            },
+            bot: "digest".into(),
+            bot_id: 8,
+            by: Some(("p.lead".into(), 7)),
             ..trigger()
         };
-        w.install(&started).unwrap();
-        stops(&w.places, &started, "start_failed: no".into());
+        w.install(&added).unwrap();
+        stops(&w.places, &added, "asks_stuck: no".into());
         let kept = on_store(&w.places, &s.store_id);
         let digest = kept
             .iter()
@@ -8581,49 +6964,21 @@ pub(crate) mod tests {
     #[test]
     fn a_triggers_call_adds_as_add_does() {
         let now = clock(2026, 9, 28, 23, 52);
-        let asked = json!({"name": "pr", "cron": "0 9 * * 1", "start": {"name": "p.r", "model": "a/m",
-            "effort": "high", "speed": "fast"}, "if": "test -e x", "runs": 3,
-            "turn_budget_tokens": 50000, "replace": true, "message": "-- check the PR --"});
+        let asked = json!({"name": "pr", "cron": "0 9 * * 1", "agent": "p.r", "if": "test -e x",
+            "runs": 3, "replace": true, "message": "-- check the PR --"});
         let add = parse_add(&add_args(&asked), now).unwrap();
         assert_eq!(add.name.as_deref(), Some("pr"));
         assert_eq!(add.when.text, "cron 0 9 * * 1");
+        assert_eq!(add.bot.as_deref(), Some("p.r"));
         assert_eq!(
-            add.start,
-            Some((
-                "p.r".into(),
-                "a/m".into(),
-                Some("high".into()),
-                Some("fast".into())
-            ))
-        );
-        assert_eq!(
-            (
-                add.gate.as_deref(),
-                add.runs,
-                add.turn_budget_tokens,
-                add.replace
-            ),
-            (Some("test -e x"), Some(3), Some(50_000), true)
+            (add.gate.as_deref(), add.runs, add.replace),
+            (Some("test -e x"), Some(3), true)
         );
         // The message is the message, flags and all.
         assert_eq!(add.message, "-- check the PR --");
         let mine = parse_add(&add_args(&json!({"every": "30m", "message": "go"})), now).unwrap();
-        assert_eq!(
-            (mine.bot, mine.start, mine.when.text.as_str()),
-            (None, None, "every 30m")
-        );
+        assert_eq!((mine.bot, mine.when.text.as_str()), (None, "every 30m"));
         assert!(parse_add(&add_args(&json!({"every": "7m", "message": "go"})), now).is_err());
-        assert!(!mine.live);
-        let live = json!({"every": "30m", "live": true, "message": "{{ now() | time }}"});
-        assert!(parse_add(&add_args(&live), now).unwrap().live);
-        // A cap the tool sets counts tokens: what a cap counts is the
-        // person's choice, made on the command line.
-        let work = json!({"every": "30m", "turn_budget_tokens": 9000, "budget_counts": "work",
-            "message": "go"});
-        assert_eq!(
-            parse_add(&add_args(&work), now).unwrap().budget_counts,
-            None
-        );
         // `until` is a time to come, as a subscription's is.
         let until = json!({"every": "30m", "until": "2026-10-01 09:00", "message": "go"});
         assert_eq!(
@@ -8636,50 +6991,6 @@ pub(crate) mod tests {
             refused.contains("--until 2026-09-28 09:00 has passed"),
             "{refused}"
         );
-    }
-
-    #[tokio::test]
-    async fn a_closed_lead_s_automations_wait_until_a_turn_reopens_it() {
-        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = closed.clone();
-        let client = crate::tests::daemon_answering(move |request| match request["op"].as_str() {
-            Some("inspect") => match seen.load(std::sync::atomic::Ordering::SeqCst) {
-                true => json!({"name": "web.lead", "closed_ms": 1_700_000_000_000_i64}),
-                false => json!({"name": "web.lead"}),
-            },
-            _ => json!({}),
-        })
-        .await;
-        // Open: it runs.
-        assert_eq!(lead_paused(&client, "web.lead").await, Ok(None));
-        // Closed, by itself or whoever made it: done, and it waits.
-        closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        let why = lead_paused(&client, "web.lead").await.unwrap().unwrap();
-        assert!(why.contains("web.lead is done"), "{why}");
-        // A message reopened it: it runs again.
-        closed.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(lead_paused(&client, "web.lead").await, Ok(None));
-    }
-
-    #[tokio::test]
-    async fn a_lead_whose_record_cannot_be_read_is_not_taken_as_open() {
-        // It may be closed, so its automation does not run on a guess.
-        let client = crate::tests::daemon_answering(
-            |_| json!({"error": "storage_error", "detail": "a failed read"}),
-        )
-        .await;
-        let why = lead_paused(&client, "web.lead").await.unwrap_err();
-        assert!(
-            why.contains("whether web.lead is done could not be read"),
-            "{why}"
-        );
-        // A lead that is gone is no unread one: the fire goes on to find it
-        // gone, which retires a repeating automation.
-        let client = crate::tests::daemon_answering(
-            |_| json!({"error": "bot_not_found", "detail": "no bot named web.lead"}),
-        )
-        .await;
-        assert_eq!(lead_paused(&client, "web.lead").await, Ok(None));
     }
 
     #[test]
@@ -8751,42 +7062,22 @@ pub(crate) mod tests {
             (asked.bot.as_deref(), asked.message.as_str()),
             (Some("p.x"), "check the PR")
         );
-        let started = parse_add(
-            &words(
-                "--start p.r --model a/m --effort high --runs 3 --turn-budget-tokens 50000 --budget-counts work --if true -- go",
-            ),
-            now,
-        )
-        .unwrap();
+        let counted = parse_add(&words("--agent p.r --runs 3 --if true -- go"), now).unwrap();
         assert_eq!(
-            started.start,
-            Some(("p.r".into(), "a/m".into(), Some("high".into()), None))
+            (counted.runs, counted.when.text.as_str()),
+            (Some(3), ON_DEMAND)
         );
-        // A speed goes with --start, as an effort does, and is one of the tiers.
-        let fast = parse_add(&words("--start p.r --model a/m --speed fast -- go"), now).unwrap();
-        assert_eq!(
-            fast.start,
-            Some(("p.r".into(), "a/m".into(), None, Some("fast".into())))
-        );
-        assert!(parse_add(&words("--start p.r --model a/m --speed warp -- go"), now).is_err());
-        assert!(parse_add(&words("--every 30m --agent p.x --speed fast -- go"), now).is_err());
-        assert_eq!(
-            (
-                started.runs,
-                started.turn_budget_tokens,
-                started.when.text.as_str()
-            ),
-            (Some(3), Some(50_000), ON_DEMAND)
-        );
-        assert_eq!(started.budget_counts.as_deref(), Some("work"));
         let watched = parse_add(&words("--file notes.md -- x"), now).unwrap();
         assert_eq!(
             watched.when.watch,
             Some(std::path::absolute("notes.md").unwrap())
         );
         for bad in [
+            // Flags automations no longer take: an agent is made with
+            // start_task, and no budget caps a turn.
             "--budget-counts work -- x",
-            "--turn-budget-tokens 9 --budget-counts all -- x",
+            "--turn-budget-tokens 9 -- x",
+            "--live -- x",
             "--count 3 -- x",
             "--turn-end a -- x",
             "--every 30m --in 5m -- x",
@@ -8816,13 +7107,6 @@ pub(crate) mod tests {
             parse_add(&words("-- x"), now).is_ok(),
             "fire only, for the shell's agent"
         );
-        let fresh = parse_add(&words("--start p.r --model a/m --fresh -- x"), now).unwrap();
-        assert!(fresh.fresh);
-        assert!(
-            !parse_add(&words("--start p.r --model a/m -- x"), now)
-                .unwrap()
-                .fresh
-        );
         assert!(
             parse_add(
                 &["--in".into(), "5m".into(), "--".into(), "a\u{7}b".into()],
@@ -8840,194 +7124,5 @@ pub(crate) mod tests {
         assert_eq!(home_tag(OsStr::new("/Users/ana/")), "21fce129");
         assert_eq!(home_tag(OsStr::new("/tmp/eval-1")), "535e3091");
         assert_eq!(home_tag(OsStr::new("/")), "29622bb2");
-    }
-
-    #[test]
-    fn the_nightly_cleanup_is_scheduled_once_on_the_leads_model_and_stays_removed() {
-        let home = std::env::temp_dir().join(format!("cleanup-default-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let lead = json!({"provider": "openai", "model": "mini"});
-        let (sonny, store, socket) = (
-            Path::new("/bin/sonny"),
-            Path::new("/s.sqlite"),
-            Path::new("/s.sock"),
-        );
-        let (schedule, upgrade) = cleanup_schedule(&home, sonny, &lead, store, socket).unwrap();
-        assert!(!upgrade);
-        let args: Vec<_> = schedule
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(args, ["memory", "schedule", "--model", "openai/mini"]);
-        let env: Vec<_> = schedule
-            .get_envs()
-            .map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned())))
-            .collect();
-        assert!(
-            env.contains(&("AGENT_STORE".into(), Some("/s.sqlite".into()))),
-            "{env:?}"
-        );
-        assert!(env.contains(&("AGENT_BOT".into(), None)), "{env:?}");
-        // A lead with no model says nothing to run it on.
-        assert!(cleanup_schedule(&home, sonny, &json!({}), store, socket).is_none());
-        // A relative socket is the one Sonny was given, wherever the
-        // schedule then works.
-        let here = std::env::current_dir().unwrap();
-        let (relative, _) =
-            cleanup_schedule(&home, sonny, &lead, store, Path::new("s.sock")).unwrap();
-        let socket_given = relative
-            .get_envs()
-            .find(|(k, _)| *k == "AGENT_SOCKET")
-            .unwrap()
-            .1;
-        assert_eq!(socket_given, Some(here.join("s.sock").as_os_str()));
-        // Scheduled once, by Sonny or the person, the memory folder is a
-        // repository: removed since, it is not scheduled again.
-        std::fs::create_dir_all(home.join(".agents/memory/.git")).unwrap();
-        std::fs::write(
-            home.join(".agents/memory/.git/HEAD"),
-            "ref: refs/heads/main\n",
-        )
-        .unwrap();
-        assert!(cleanup_schedule(&home, sonny, &lead, store, socket).is_none());
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn a_cleanup_scheduled_before_fresh_runs_is_scheduled_again_fresh_once() {
-        let home = std::env::temp_dir().join(format!("cleanup-fresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(home.join(".agents/memory/.git")).unwrap();
-        std::fs::write(
-            home.join(".agents/memory/.git/HEAD"),
-            "ref: refs/heads/main\n",
-        )
-        .unwrap();
-        let lead = json!({"provider": "openai", "model": "mini"});
-        let (sonny, store, socket) = (
-            Path::new("/bin/sonny"),
-            Path::new("/s.sqlite"),
-            Path::new("/s.sock"),
-        );
-        let places = Places::under(&home);
-        std::fs::create_dir_all(&places.jobs).unwrap();
-        let write = |target: Target, message: &str| {
-            let cleanup = Trigger {
-                name: "memory-cleanup".into(),
-                target,
-                when: "cron 15 2 * * *".into(),
-                message: message.into(),
-                ..trigger()
-            };
-            let when = When {
-                text: cleanup.when.clone(),
-                entries: Vec::new(),
-                not_before: None,
-                at: None,
-                watch: None,
-            };
-            let text = definition(sonny, &cleanup, &when, &[]);
-            std::fs::write(places.job("memory-cleanup"), text).unwrap();
-        };
-        let start = |fresh: bool| Target::Start {
-            name: "memory-cleanup".into(),
-            model: "anthropic/opus".into(),
-            effort: None,
-            speed: None,
-            by: None,
-            fresh,
-        };
-        let words = |schedule: &std::process::Command| -> Vec<String> {
-            (schedule.get_args())
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect()
-        };
-        let record = home.join(".agent/sonny/migrated");
-        // Another automation by that name, the person's own words: left.
-        write(start(false), "Tidy my notes.");
-        assert!(cleanup_schedule(&home, sonny, &lead, store, socket).is_none());
-        assert_eq!(crate::upgrade::lines(&record), ["cleanup-fresh"]);
-        // Sonny's own, one agent across runs: scheduled again, keeping its
-        // model (and time, which `schedule` keeps), until that worked.
-        std::fs::remove_file(&record).unwrap();
-        write(start(false), agent_client::memory::CLEANUP_ASK);
-        let (again, upgrade) = cleanup_schedule(&home, sonny, &lead, store, socket).unwrap();
-        assert!(upgrade);
-        assert_eq!(words(&again), ["memory", "schedule"]);
-        assert!(crate::upgrade::lines(&record).is_empty());
-        // One that messages its agent names no model: the lead's.
-        write(
-            Target::Bot {
-                name: "memory-cleanup".into(),
-                id: 7,
-            },
-            agent_client::memory::CLEANUP_ASK,
-        );
-        let (bot, _) = cleanup_schedule(&home, sonny, &lead, store, socket).unwrap();
-        assert_eq!(
-            words(&bot),
-            ["memory", "schedule", "--model", "openai/mini"]
-        );
-        // Fresh already: done, and not read again.
-        write(start(true), agent_client::memory::CLEANUP_ASK);
-        assert!(cleanup_schedule(&home, sonny, &lead, store, socket).is_none());
-        write(start(false), agent_client::memory::CLEANUP_ASK);
-        assert!(cleanup_schedule(&home, sonny, &lead, store, socket).is_none());
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn a_cleanup_that_could_not_be_scheduled_says_why_until_it_is() {
-        use std::os::unix::process::ExitStatusExt;
-        let home = std::env::temp_dir().join(format!("cleanup-unscheduled-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let ended = |code: i32, stdout: &str, stderr: &str| {
-            Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(code << 8),
-                stdout: stdout.as_bytes().to_vec(),
-                stderr: stderr.as_bytes().to_vec(),
-            })
-        };
-        assert_eq!(cleanup_failure(ended(0, "{}", "")), None);
-        let refused = r#"{"error":"automations_unsupported","detail":"no scheduler here"}"#;
-        let why = cleanup_failure(ended(1, "", refused)).unwrap();
-        assert_eq!(why, "automations_unsupported: no scheduler here");
-        assert_eq!(
-            cleanup_failure(ended(1, "", "boom\nlast words")).as_deref(),
-            Some("last words")
-        );
-        assert!(
-            cleanup_failure(ended(1, "", ""))
-                .unwrap()
-                .starts_with("sonny memory schedule ended")
-        );
-        let missing = Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-        assert!(
-            cleanup_failure(missing)
-                .unwrap()
-                .starts_with("could not run")
-        );
-        // Kept until a try goes, and shown while nothing is scheduled.
-        assert_eq!(cleanup_unscheduled(&home), None);
-        settle_cleanup(&home, Some(&why), 1_790_000_000);
-        assert_eq!(
-            cleanup_unscheduled(&home),
-            Some((why.clone(), 1_790_000_000))
-        );
-        settle_cleanup(&home, None, 1_790_000_100);
-        assert_eq!(cleanup_unscheduled(&home), None);
-        // Scheduled once, then removed by the person: their choice, never
-        // shown as a failure, whatever an older try kept.
-        settle_cleanup(&home, Some(&why), 1_790_000_200);
-        std::fs::create_dir_all(home.join(".agents/memory/.git")).unwrap();
-        std::fs::write(
-            home.join(".agents/memory/.git/HEAD"),
-            "ref: refs/heads/main\n",
-        )
-        .unwrap();
-        assert_eq!(cleanup_unscheduled(&home), None);
-        std::fs::remove_dir_all(home).unwrap();
     }
 }

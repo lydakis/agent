@@ -5,9 +5,8 @@
 //! stays, and a message that opens a turn of its own opens it again. Every
 //! surface reads done from the daemon (a row's `closed_ms`), so it holds
 //! with no window open and one word means it everywhere. `/status` files a
-//! closed agent under Done, out of the way, a done lead's automations
-//! pause until a message opens it, and closing ends its follows, so news
-//! does not open it again unasked.
+//! closed agent under Done, out of the way, and closing ends its follows,
+//! so news does not open it again unasked.
 //!
 //! The `mark_done` tool Sonny once declared is gone: its calls still read
 //! in old histories ([`OLD`]), and the marks it kept beside the store were
@@ -91,14 +90,6 @@ impl Own {
     pub fn ended(&mut self, bot: &str, turn: i64) -> bool {
         self.turns.remove(&(bot.to_owned(), turn))
     }
-}
-
-/// Why a lead's automation does not run now: it is closed, by itself or
-/// by whoever made it, and no turn of its since opened it again. None for
-/// any other agent, or a lead that is open.
-pub fn paused(lead: &str, closed: bool) -> Option<String> {
-    (crate::project::is_lead(lead) && closed)
-        .then(|| format!("{lead} is done; its automations run again once a message reopens it"))
 }
 
 /// The marks of `mark_done` became closes (after 0.10.5).
@@ -206,18 +197,6 @@ mod tests {
             "refused": [{"bot": "calc.fix.help", "error": "not_permitted"}]});
         assert_eq!(closed_by(&output.to_string()), ["calc.fix"]);
         assert!(closed_by("not json").is_empty());
-    }
-
-    #[test]
-    fn a_closed_lead_s_automations_pause_until_a_turn_reopens_it() {
-        assert!(
-            paused("web.lead", true)
-                .unwrap()
-                .contains("web.lead is done")
-        );
-        assert_eq!(paused("web.lead", false), None);
-        // A closed task is messaged by its automations as ever.
-        assert_eq!(paused("web.fix", true), None);
     }
 
     #[test]
