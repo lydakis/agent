@@ -7373,13 +7373,6 @@ struct App {
     /// When a reply to react to was picked whose first line is still
     /// read: the composer's hint says it reads until it comes.
     picking: Option<Instant>,
-    /// The pane a side chat opens in, by its title, while it is made,
-    /// asked at that instant: it says it reads until the chat is there.
-    side_waiting: Option<(String, Instant)>,
-    /// What the side chat's pane opened over that it goes back to, as
-    /// [`App::embed`] keeps it: `/status` with its view, or another
-    /// agent's pane.
-    side_behind: Option<(pane::Pane, Option<Watch>)>,
     /// A reply's first line read beside the window, and what waits on it.
     reading_first: std::collections::VecDeque<FirstRead>,
     /// `/react`'s list of the replies, open over the composer, with the
@@ -9652,8 +9645,6 @@ impl App {
             replies: Vec::new(),
             switch_reading: None,
             siding: Vec::new(),
-            side_waiting: None,
-            side_behind: None,
             quote_reading: None,
             picking: None,
             reading_first: std::collections::VecDeque::new(),
@@ -20421,9 +20412,6 @@ impl App {
                             making.back();
                         }
                     }
-                    // The side chat's pane, while the chat is made, closes
-                    // first, as its hint says, and stops nothing.
-                    KeyCode::Esc if self.side_waits() => self.side_back(),
                     // As Codex's bottom pane does, Esc closes what is open
                     // over the composer before it stops anything: the calls
                     // waiting on the person are set aside first, the keys
@@ -23308,49 +23296,6 @@ impl App {
             woken.notify_one();
         });
         self.siding.push(receive);
-        // Its pane opens at once and says it reads until the chat is made.
-        let title = format!("side chat with {}", spoken(&self.bot));
-        let since = Instant::now();
-        let mut pane = pane::Pane::card(&title, "esc close");
-        pane.set_card(side_reading(since), "esc close");
-        // What it opens over is kept for the chat to go back to.
-        let watch = self.watch.take();
-        self.side_behind = match self.pane.take() {
-            Some(shown)
-                if (shown.is_card() && watch.is_some())
-                    || (shown.program.is_some() && shown.agent.is_some()) =>
-            {
-                Some((shown, watch))
-            }
-            shown => {
-                self.pane = shown;
-                None
-            }
-        };
-        self.open_pane(pane);
-        // The keys stay with the composer until the chat takes the pane:
-        // what is typed meanwhile is the person's, not dropped.
-        self.pane_keys = false;
-        self.side_waiting = Some((title, since));
-    }
-
-    /// Esc on the side chat's pane while the chat is made: what it opened
-    /// over is back, as it was, for the chat to open over once made.
-    fn side_back(&mut self) {
-        match self.side_behind.take() {
-            Some((pane, watch)) => {
-                (self.pane, self.watch) = (Some(pane), watch);
-                self.pane_keys = false;
-            }
-            None => self.close_pane(false),
-        }
-    }
-
-    /// Whether the pane a side chat is being made in still shows.
-    fn side_waits(&self) -> bool {
-        (self.side_waiting.as_ref()).is_some_and(|(title, _)| {
-            (self.pane.as_ref()).is_some_and(|pane| pane.is_card() && pane.title() == title)
-        })
     }
 
     /// The side chat made beside the window, once it is: beside the
@@ -23371,17 +23316,6 @@ impl App {
     }
 
     fn side_open(&mut self, made: Result<(String, i64, Option<String>), String>) {
-        // The pane that said it reads goes: the chat takes its place, or
-        // what went wrong is said.
-        let behind = self.side_behind.take();
-        if self.side_waits() {
-            // What it opened over is back under it, for the chat to go
-            // back to.
-            (self.pane, self.watch) =
-                behind.map_or((None, None), |(pane, watch)| (Some(pane), watch));
-            self.pane_keys = false;
-        }
-        self.side_waiting = None;
         let (name, head, refused) = match made {
             Ok(made) => made,
             Err(error) => {
@@ -24935,13 +24869,6 @@ impl App {
                     watch.picked = Some(row);
                     pane.screen.keep_in_view(row, 2);
                 }
-            }
-        }
-        // A side chat's pane while it is made: its sign's clock.
-        if let Some((_, since)) = self.side_waiting.as_ref().filter(|_| self.side_waits()) {
-            let lines = side_reading(*since);
-            if let Some(pane) = &mut self.pane {
-                pane.set_card(lines, "esc close");
             }
         }
         // `/context`'s card while its read is out: its sign's clock.
@@ -26558,11 +26485,6 @@ fn watch_card(watch: &Watch, width: usize) -> Card {
     let card = lay_out_card(watch, width, since);
     *watch.drawn.borrow_mut() = Some((from, card.clone()));
     card
-}
-
-/// A side chat's pane while the chat is made, asked at `since`.
-fn side_reading(since: Instant) -> Vec<Line<'static>> {
-    vec![Line::from(vec![Span::raw(" "), reading::sign(since)])]
 }
 
 /// [`watch_card`] laid out from every row, its running times `since`
@@ -29096,72 +29018,6 @@ mod tests {
         assert!(app.step_pane(false));
         assert_eq!(shown(&app).as_deref(), Some("shop.docs"));
         assert!(app.pane.as_ref().unwrap().program.is_some());
-    }
-
-    #[tokio::test]
-    async fn a_side_chat_opened_over_an_agent_beside_goes_back_to_it() {
-        let client = daemon_answering(|request| match request["op"].as_str() {
-            Some("bots") => json!({"bots": [{"name": "b", "bot_id": 1}], "next_after": null}),
-            Some("fork") => json!({"bot_id": 2, "head": 1}),
-            _ => json!({}),
-        })
-        .await;
-        let mut app = app(client);
-        let command = portable_pty::CommandBuilder::new("sleep");
-        let program = embed::Embedded::spawn(command, 5, 20, || {}).unwrap();
-        let mut pane = pane::Pane::program("fix", program);
-        pane.as_agent("shop.fix", false);
-        app.open_pane(pane);
-        app.pane_keys = false;
-        // Esc on its pane while it is made closes that, back on the agent,
-        // and stops no turn of this one's.
-        app.running = Some(Running {
-            turn: 1,
-            started: Instant::now(),
-            phase: "Working".into(),
-            note: false,
-            effort: None,
-            acted: false,
-        });
-        app.side(String::new(), &[]);
-        app.key(Event::Key(KeyCode::Esc.into())).await;
-        let shown = app.pane.as_ref().and_then(|pane| pane.agent.clone());
-        assert_eq!(shown.as_deref(), Some("shop.fix"));
-        assert!(app.writes.is_empty(), "no interrupt is sent");
-        app.running = None;
-        for _ in 0..400 {
-            app.side_came();
-            if app.siding.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        app.step_pane(true);
-        app.side(String::new(), &[]);
-        // Made beside the window: its pane says it reads meanwhile.
-        let title = format!("side chat with {}", spoken(&app.bot));
-        assert_eq!(
-            app.pane.as_ref().map(pane::Pane::title),
-            Some(title.as_str())
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.pane.as_ref().is_none_or(|pane| pane.program.is_none())
-            && std::time::Instant::now() < deadline
-        {
-            app.side_came();
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let pane = app.pane.as_ref().unwrap();
-        assert_eq!(
-            (pane.title(), pane.can_go(true)),
-            (title.as_str(), true),
-            "{:?}",
-            app.notice
-        );
-        // Back: the agent it opened over.
-        assert!(app.step_pane(true));
-        let shown = app.pane.as_ref().and_then(|pane| pane.agent.clone());
-        assert_eq!(shown.as_deref(), Some("shop.fix"));
     }
 
     #[tokio::test]

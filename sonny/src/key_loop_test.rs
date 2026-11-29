@@ -1024,8 +1024,11 @@ async fn a_side_chat_asked_for_is_sent_before_the_window_quits() {
 
 /// The places the Rulebook's Reading has not reached yet (28 Nov): each
 /// is taken off as its change lands, and the walk below then holds it.
-/// The `/switch` list says it reads in `/switch`'s own change.
-const READING_NOT_BUILT: &[&str] = &["/switch"];
+/// The `/switch` list says it reads in `/switch`'s own change. A side
+/// chat's pane, open at once while the chat is made, waits for a design
+/// of its own (29 Nov: a stand-in pane before the chat drew three
+/// findings on going back and Esc).
+const READING_NOT_BUILT: &[&str] = &["/side", "/switch"];
 
 /// Writes are not in the rule (the Rulebook's Reading): a pause, a stop or
 /// a resume says what it did when the daemon answers.

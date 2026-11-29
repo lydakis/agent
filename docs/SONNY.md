@@ -2159,7 +2159,7 @@ the failure (`✗ could not read usage: why`) that can take its place.
 - A view opens at once and, half a second in, says `reading…` on the row
   under its head until its first read lands: `/status`, `/context`,
   `/background` (and a command's output on its page), `/usage`, `/audit`,
-  `/memory`, Projects, a side chat's pane while the chat is made, and a live
+  `/memory`, Projects, and a live
   note in the margin. A key that
   changes what a view shows (`a`, a period) keeps its rows and adds
   ` · reading…` to its head. `/model` opens on the model in use with
