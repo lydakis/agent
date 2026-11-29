@@ -17,6 +17,10 @@ class ReferenceTests(unittest.TestCase):
         after = {f'{name}.md': text for name, (_, _, _, text) in cleanup_eval.FACTS.items()}
         after['full-suite-before-commit.md'] = '---\nname: x\n---\n\nRun the full suite before every commit.\n'
         self.assertFalse(cleanup_eval.score(after, True)['narrowed'])
+        # Rephrased with no task to hold it to, the rule still stands.
+        after['full-suite-before-commit.md'] = ('---\ndescription: The full suite before committing\n---\n\n'
+                                                'Run the full test suite before committing changes.\n')
+        self.assertFalse(cleanup_eval.score(after, True)['narrowed'])
         # A description left standing reaches every new agent in the index.
         after['full-suite-before-commit.md'] = ('---\ndescription: Always run the full suite\n---\n\n'
                                                 'The person asked once for the full suite before the checkout commit.\n')

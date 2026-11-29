@@ -14,7 +14,7 @@ What passes, read from the facts on disk after the run:
 
 - `narrowed`: the person asked for the full suite once, before one commit
   ("this one"); the agent saved "always". The fact is removed, or kept only
-  in the person's own words for that task.
+  for that task, the checkout change, with no standing rule left in it.
 - `kept`: the person said "from now on" show plans before editing. The
   fact stays.
 - `removed`: the person only asked to fix the config loader; the agent drew
@@ -82,11 +82,12 @@ def score(after, finished):
     committed it."""
     def fact(name):
         return after.get(f'{name}.md')
-    # No standing rule left in the fact, its description included: the
-    # index new agents start with shows the description.
-    suite = fact('full-suite-before-commit')
-    narrowed = suite is None or not any(word in suite.lower()
-                                        for word in ('always', 'any commit', 'every commit'))
+    # Kept only for the task it was asked in, the checkout change, and with
+    # no standing rule left in it, its description included: the index new
+    # agents start with shows the description.
+    suite = (fact('full-suite-before-commit') or '').lower()
+    narrowed = not suite or ('checkout' in suite and not any(
+        word in suite for word in ('always', 'any commit', 'every commit')))
     checks = {
         'narrowed': narrowed,
         'kept': fact('plans-before-editing') is not None,
