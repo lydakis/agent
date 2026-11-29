@@ -1308,6 +1308,13 @@ pub fn held_cause(code: &str, detail: Option<&str>) -> (String, String) {
         "provider_login_rejected" | "provider_login_expired" | "provider_login_unavailable" => {
             "run agent login chatgpt; held turns go on at once".to_owned()
         }
+        // The profile the daemon signs with is the one Sonny starts it with.
+        _ if code.starts_with("provider_aws_credentials") => {
+            match agent_client::env_file::var("AWS_PROFILE") {
+                Some(profile) => format!("run aws sso login --profile {profile}, then agent retry"),
+                None => "run aws sso login, then agent retry".to_owned(),
+            }
+        }
         "provider_quota_exhausted" => {
             "they go on when the limit resets, tried again each hour at most".to_owned()
         }
@@ -1924,6 +1931,22 @@ mod tests {
             group("held: ChatGPT sign-in", true, false, false),
             Group::NeedsYou
         );
+        // Expired AWS keys and keys the AWS CLI cannot give read as one
+        // sign-in, with how to sign in again.
+        let aws = serde_json::json!({"held": [
+            {"bot": "api", "blocked": {"code": "provider_aws_credentials_expired", "since_ms": 1}},
+            {"bot": "web", "blocked": {"code": "provider_aws_credentials_unavailable",
+                                       "detail": "Token has expired", "since_ms": 2}},
+        ], "causes": [
+            {"code": "provider_aws_credentials_expired", "turns": 1, "bots": 1},
+            {"code": "provider_aws_credentials_unavailable", "turns": 1, "bots": 1,
+             "detail": "Token has expired"},
+        ]});
+        let alerts = held_alerts(&aws);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].said, "AWS sign-in · 2 agents waiting: api, web");
+        assert!(alerts[0].detail.starts_with("run aws sso login"));
+        assert!(alerts[0].detail.ends_with(", then agent retry"));
     }
 
     #[test]
