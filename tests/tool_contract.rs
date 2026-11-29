@@ -1826,7 +1826,8 @@ async fn a_terminal_takes_typed_input_and_reports_its_end() {
         .unwrap();
     let killed = tools.write_stdin(1, 4, "", None, true, None).await.unwrap();
     let killed: Value = serde_json::from_str(&killed.output).unwrap();
-    assert_eq!(killed["signal"], libc::SIGKILL);
+    // Asked to stop first, as Codex stops a cancelled command.
+    assert_eq!(killed["signal"], libc::SIGTERM);
 }
 
 /// The daemon as the CLI starts it, protecting what its client names.
@@ -1952,7 +1953,8 @@ async fn terminals_hold_a_lasting_permit_and_end_their_whole_session() {
     }
     let first: Value =
         serde_json::from_str(&ends.remove(0).await.unwrap().unwrap().output).unwrap();
-    assert_eq!(first["signal"], libc::SIGKILL);
+    // Pruned is stopped: SIGTERM first, which sleep does not survive.
+    assert_eq!(first["signal"], libc::SIGTERM);
     tools.forget_terminal(1);
     let error = tools
         .write_stdin(1, 1, "", None, false, None)
