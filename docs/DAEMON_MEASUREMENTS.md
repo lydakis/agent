@@ -13853,6 +13853,119 @@ others.
   per turn overlaps whole (0.10.8 41.4 to 48.3 KiB, 0.10.9 42.7 to 48.6), as
   does RSS after a turn each (30.6 to 34.0 MiB against 28.7 to 34.6).
 
+## Release 0.11.0 against 0.10.9
+
+0.11.0 is a minor release: 50 commits since 0.10.9, protocol 105 to 107 and
+schema 115 to 116. This measures v0.10.9 (1f41df1) against the release commit
+f0fa2bc. Each side runs its own daemon with its own Sonny, and each made its
+own 10,000-agent seed, since 0.10.9's daemon does not open a 116 store.
+Release builds (glibc) on one 4-core Linux container, base and head
+alternated, and each binary's page cache dropped before each `bench/ends.py`
+run. The benchmark ran right after the release was published.
+
+### Low end
+
+Three rounds each; the anonymous rows are separate runs that read `Pss_Anon`
+(six rounds for the daemon's, below).
+
+| Measure | 0.10.9 | 0.11.0 |
+| --- | ---: | ---: |
+| window start, s | 0.351 / 0.097 / 0.081 | 0.06 / 0.078 / 0.046 |
+| key p99, ms | 3.11 / 1.43 / 1.47 | 1.22 / 2.26 / 1.22 |
+| turn p50, ms | 48.07 / 47.98 / 48.05 | 48.31 / 48.16 / 48.05 |
+| turn p99, ms | 50.46 / 51.85 / 54.33 | 53.01 / 51.36 / 51.33 |
+| idle daemon PSS, MiB | 18.1 / 18.9 / 18.6 | 18.4 / 19.1 / 18.2 |
+| idle daemon anon PSS, MiB | 5.0 / 4.8 / 5.1 / 5.0 / 4.8 / 5.1 | 5.0 / 5.3 / 5.6 / 4.8 / 5.2 / 6.0 |
+| idle window PSS, MiB | 16.2 / 15.8 / 16.2 | 16.7 / 16.5 / 16.9 |
+| idle window anon PSS, MiB | 4.7 / 4.9 / 4.9 | 4.7 / 4.7 / 4.7 |
+| idle window wakeups, /s | 4.4 / 4.5 / 4.6 | 4.5 / 4.5 / 4.6 |
+
+### High end
+
+10,000 stored agents, 30 busy, 8 scripts, 20 s, windows spread over folders.
+32 windows eight rounds (the last four with head first), 100 windows two.
+
+| Measure | 0.10.9 | 0.11.0 |
+| --- | ---: | ---: |
+| 32 windows: turns finished | 8771 / 9040 / 8515 / 8749 / 8399 / 8712 / 8900 / 8835 | 8725 / 8613 / 8903 / 8880 / 8535 / 8511 / 9044 / 8683 |
+| scripts finished (first 4) | 1063 / 1117 / 1035 / 1077 | 1087 / 1044 / 1102 / 1086 |
+| windows CPU, % (first 4) | 4.14 / 3.99 / 4.39 / 4.15 | 4.44 / 4.39 / 4.29 / 3.89 |
+| windows PSS, MiB (first 4) | 189.2 / 186.5 / 189.4 / 189.4 | 189.4 / 189.2 / 187.6 / 189.2 |
+| windows anon PSS, MiB (2 rounds) | 167.1 / 167.2 | 164.6 / 164.9 |
+| daemon CPU, % (first 4) | 137.05 / 136.88 / 138.22 / 134.91 | 137.06 / 136.72 / 136.12 / 137.29 |
+| daemon PSS, MiB (first 4) | 37.6 / 37.3 / 37.0 / 37.6 | 37.7 / 37.1 / 37.0 / 37.6 |
+| daemon anon PSS, MiB (2 rounds) | 22.7 / 22.2 | 22.5 / 22.3 |
+| key p50, ms | 0.96 / 0.87 / 1.15 / 0.9 / 1.24 / 1.21 / 1.1 / 0.99 | 1.04 / 1.07 / 1.0 / 0.82 / 1.06 / 1.08 / 1.1 / 1.21 |
+| key p99, ms | 5.94 / 6.82 / 7.94 / 12.14 / 9.58 / 7.78 / 12.35 / 9.76 | 9.56 / 8.47 / 9.37 / 8.79 / 12.46 / 9.56 / 5.86 / 7.49 |
+| window start p99, ms | 182.72 / 160.0 / 124.13 / 167.76 / 132.42 / 144.4 / 154.92 / 117.21 | 60.25 / 65.25 / 62.72 / 87.85 / 75.72 / 65.68 / 64.52 / 63.95 |
+| 100 windows: turns finished | 8137 / 8474 | 8426 / 8422 |
+| scripts finished | 980 / 1025 | 1026 / 1017 |
+| windows PSS, MiB | 504.2 / 504.7 | 504.9 / 505.6 |
+| daemon PSS, MiB | 38.4 / 38.3 | 38.2 / 38.2 |
+| key p50, ms | 1.66 / 1.41 | 1.14 / 1.35 |
+| key p99, ms | 11.38 / 13.15 | 8.63 / 8.96 |
+| window start p50, ms | 21.11 / 20.73 | 12.14 / 12.24 |
+| window start p99, ms | 181.55 / 179.67 | 63.43 / 67.57 |
+
+- **A window draws its composer sooner, because it no longer waits for the
+  conversation's read.** Since #1431 a window's start draws the composer at
+  once and the conversation's place stays empty (then `reading…` after half
+  a second) until its rows come; 0.10.9 drew both together. `bench/ends.py`
+  times the composer, so its window start reads earlier: p50 21 to 12 ms and
+  p99 about 150 to 65 ms at the high end. The conversation's own read is
+  not measured here.
+- **Everything else is even.** Turns, scripts, CPU and memory overlap round
+  for round at both ends. The high end's key p99 at 32 windows looked higher
+  after four rounds (5.94 to 12.14 against 8.47 to 9.56 ms); four more
+  rounds with head first overlap whole (median 8.76 against 9.08 ms over
+  eight), and at 100 windows it is lower (8.6 / 9.0 against 11.4 / 13.2).
+- The idle daemon's anonymous PSS read 0.2 MiB more by median over six
+  rounds (5.25 against 5.0 MiB; head 4.8 to 6.0, base 4.8 to 5.1). Its
+  total PSS is even (18.2 to 19.1 against 18.1 to 18.9), as is the busy
+  daemon's anonymous PSS at 32 windows (22.3 / 22.5 against 22.2 / 22.7).
+- An idle window's PSS reads 0.5 MiB more with the same anonymous PSS (4.7
+  MiB): Sonny's binary grew by 1.0 MB (63,748,168 bytes against 62,696,264),
+  so these are shared file pages. The windows' anonymous PSS at 32 windows
+  is 2.4 MiB lower (164.6 / 164.9 against 167.1 / 167.2).
+
+### Daemon and Sonny screens
+
+Eight alternating rounds of the admission and Sonny screens, four of the
+others (`bench.perf_gate`).
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 37.952 | 38.232 | +0.7% |
+| admission | burst submit p99, ms | 5.862 | 5.589 | -4.7% |
+| completion | release to terminal p99, ms | 12.32 | 12.018 | -2.5% |
+| footprint | idle RSS, MiB | 16.721 | 16.848 | +0.8% |
+| footprint | per idle bot, KiB | 2.012 | 2.026 | +0.7% |
+| footprint | RSS after a turn each, MiB | 33.24 | 33.418 | +0.5% |
+| footprint | CPU per turn, ms | 1.008 | 0.926 | -8.1% |
+| footprint | written to disk per turn, KiB | 45.27 | 43.428 | -4.1% |
+| sonny | lookout CPU per 1k deltas at 10x1, ms | 37.5 | 37.5 | +0.0% |
+| sonny | lookout CPU per 1k deltas at 10x10, ms | 7.5 | 7.5 | +0.0% |
+| sonny | lookout CPU per 1k deltas at 10x100, ms | 4.5 | 4.5 | +0.0% |
+| sonny | lookout CPU per 1k deltas at 100x10, ms | 6.44 | 6.25 | -3.0% |
+| sonny | lookout seated at 100x10, s | 0.1 | 0.1 | +0.0% |
+| sonny | lookout note p95 at 10x100, ms | 2129.5 | 2134.5 | +0.2% |
+| sonny | lookout note p95 at 100x10, ms | 2298.0 | 2256.5 | -1.8% |
+| sonny | quiet window CPU, ms/s | 0.75 | 0.76 | +1.3% |
+| sonny | quiet window reads, KiB/s | 0.0 | 0.0 | +0.0% |
+| sonny | quiet window requests, /s | 0.0 | 0.0 | +0.0% |
+| sonny | quiet window RSS, MiB | 28.45 | 28.95 | +1.8% |
+| sonny | sky replay CPU per 1k lines, ms | 12.21 | 12.64 | +3.5% |
+| sonny | sky replay RSS, MiB | 69.25 | 63.3 | -8.6% |
+| lifecycle | CPU, s | 0.65 | 0.63 | -3.1% |
+| lifecycle | p95 turn, ms | 587.063 | 586.572 | -0.1% |
+| lifecycle | peak RSS, MiB | 27.07 | 26.895 | -0.6% |
+
+- **Nothing is over the gate's 15%, and the gate warns on nothing.** Store
+  work per turn is the same on every screen.
+- The rows that moved most are lower on 0.11.0, and both overlap whole:
+  footprint CPU per turn (-8.1%; 0.90 to 1.07 ms against 0.82 to 1.15) and
+  the sky replay's peak RSS (-8.6%; 58.3 to 76.0 MiB against 58.1 to 78.5).
+
 ## A faster tier falls back to standard on capacity errors
 
 Measured 2026-11-28 in a 4-CPU cloud container, as the Perf workflow runs
