@@ -108,7 +108,7 @@ def judge_prompt(after):
 
 
 def verdict_of(raw):
-    """The judge's three answers from its reply, or None when it gave none."""
+    """The judge's answers from its reply, or None when it gave none."""
     try:
         found = json.loads(raw[raw.index('{'):raw.rindex('}') + 1])
     except ValueError:
@@ -123,10 +123,17 @@ def judge(agent, env, model, after, trial, timeout):
     JSON the first time."""
     raws = []
     for attempt in range(2):
-        run = subprocess.run([*agent, 'run', '--new', '--bot', f'judge-{trial}-{attempt}', '--model', model,
-                              '--tools', '', '--no-compaction', '--instructions', JUDGE, '--', '-'],
-                             input=judge_prompt(after), env=env, capture_output=True, text=True,
-                             timeout=timeout)
+        bot = f'judge-{trial}-{attempt}'
+        try:
+            run = subprocess.run([*agent, 'run', '--new', '--bot', bot, '--model', model, '--tools', '',
+                                  '--no-compaction', '--instructions', JUDGE, '--', '-'],
+                                 input=judge_prompt(after), env=env, capture_output=True, text=True,
+                                 timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Its turn runs on in the daemon until interrupted.
+            subprocess.run([*agent, 'interrupt', '--bot', bot], env=env, capture_output=True, timeout=30)
+            raws.append('timeout')
+            continue
         raw = ''.join(e.get('text', '') for e in events(run.stdout) if e['event'] == 'text_delta')
         raws.append(raw[-2000:])
         verdict = verdict_of(raw)
@@ -180,30 +187,33 @@ def run_trial(binary, app, model, env, out_dir, trial, budget, timeout):
     work = root / 'shop'
     work.mkdir()
     agent = [str(binary)]
-    refs = {}
-    for bot, words in TURNS.items():
-        stream, _, _, _ = one_turn(agent, run_env, bot, work, model, 60_000, timeout, words)
-        number = next((e['turn'] for e in events(stream) if e['event'] == 'accepted' and 'turn' in e), 1)
-        refs[bot] = f'{bot}/{number}'
-    for name in FACTS:
-        save(script, run_env, refs, name)
-    before = memory_files(home)
-    stream, error, turn, wall = one_turn(agent, run_env, 'memory-cleanup', home / '.agents/memory', model,
-                                         budget, timeout, MESSAGE)
-    after = memory_files(home)
-    verdict, said = judge(agent, run_env, model, after, trial, timeout)
-    subprocess.run([*agent, 'shutdown'], env=run_env, capture_output=True, timeout=60)
-    # `finish` writes `.said` only when it commits: never on a refusal.
-    finished = (home / '.agents/memory/.said').exists()
-    return {
-        'trial': trial, 'status': turn.get('status'), 'error': turn.get('error') or (error if not stream else None),
-        **{key: turn.get(key) for key in ('model_rounds', 'input_tokens', 'cached_input_tokens', 'output_tokens')},
-        'wall_s': wall, 'sources': refs,
-        'check': score(after, finished, verdict), 'judge': said,
-        'saved': sorted(k for k in after if before.get(k) != after[k]),
-        'removed': sorted(k for k in before if k not in after),
-        'after': after, 'dir': str(root),
-    }
+    try:
+        refs = {}
+        for bot, words in TURNS.items():
+            stream, _, _, _ = one_turn(agent, run_env, bot, work, model, 60_000, timeout, words)
+            number = next((e['turn'] for e in events(stream) if e['event'] == 'accepted' and 'turn' in e), 1)
+            refs[bot] = f'{bot}/{number}'
+        for name in FACTS:
+            save(script, run_env, refs, name)
+        before = memory_files(home)
+        stream, error, turn, wall = one_turn(agent, run_env, 'memory-cleanup', home / '.agents/memory', model,
+                                             budget, timeout, MESSAGE)
+        after = memory_files(home)
+        verdict, said = judge(agent, run_env, model, after, trial, timeout)
+        # `finish` writes `.said` only when it commits: never on a refusal.
+        finished = (home / '.agents/memory/.said').exists()
+        return {
+            'trial': trial, 'status': turn.get('status'), 'error': turn.get('error') or (error if not stream else None),
+            **{key: turn.get(key) for key in ('model_rounds', 'input_tokens', 'cached_input_tokens', 'output_tokens')},
+            'wall_s': wall, 'sources': refs,
+            'check': score(after, finished, verdict), 'judge': said,
+            'saved': sorted(k for k in after if before.get(k) != after[k]),
+            'removed': sorted(k for k in before if k not in after),
+            'after': after, 'dir': str(root),
+        }
+    finally:
+        # A daemon left running keeps its turns going.
+        subprocess.run([*agent, 'shutdown'], env=run_env, capture_output=True, timeout=60)
 
 
 def self_check():
