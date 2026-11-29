@@ -4406,7 +4406,7 @@ impl View {
         let posts = match posts {
             Ok(posts) => posts,
             Err(error) => {
-                card.lines = vec![Line::from(format!("✗ could not read {name}: {error}")).dim()];
+                card.lines = vec![crate::reading::failed(name, error)];
                 return card;
             }
         };
