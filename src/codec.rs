@@ -98,6 +98,90 @@ pub fn pictured(images: &[Image]) -> i64 {
         .sum()
 }
 
+/// What an endpoint takes in the tools it is declared, past plain
+/// functions with their schemas as written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Declares {
+    /// OpenAI's custom tools, whose call is free-form text a grammar shapes.
+    pub grammars: bool,
+    /// No `maxLength` in function schemas: the keyword is left out of what
+    /// it is sent, as Codex declares every tool, so a string goes without
+    /// an upper bound the model is told. The call is still checked against
+    /// the schema as written ([`crate::tools::check_schema`]).
+    pub lengthless: bool,
+}
+
+/// `schema` with every `maxLength` left out, or `None` when it names none:
+/// a copy only where something changes. Only keywords are read as
+/// keywords, so a property named `maxLength` stays.
+fn unbounded(schema: &Value) -> Option<Value> {
+    let Value::Object(map) = schema else {
+        return None;
+    };
+    let mut copy: Option<serde_json::Map<String, Value>> = None;
+    if map.contains_key("maxLength") {
+        copy.get_or_insert_with(|| map.clone()).remove("maxLength");
+    }
+    for (keyword, value) in map {
+        let changed = match keyword.as_str() {
+            // One schema.
+            "items"
+            | "additionalProperties"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contains"
+            | "propertyNames"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "additionalItems" => match value {
+                // `items` before 2020-12 may be a list of schemas.
+                Value::Array(list) => unbounded_list(list).map(Value::Array),
+                _ => unbounded(value),
+            },
+            // A list of schemas.
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => match value {
+                Value::Array(list) => unbounded_list(list).map(Value::Array),
+                _ => None,
+            },
+            // Schemas by name.
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                match value {
+                    Value::Object(named) => {
+                        let mut changed: Option<serde_json::Map<String, Value>> = None;
+                        for (name, schema) in named {
+                            if let Some(found) = unbounded(schema) {
+                                changed
+                                    .get_or_insert_with(|| named.clone())
+                                    .insert(name.clone(), found);
+                            }
+                        }
+                        changed.map(Value::Object)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(changed) = changed {
+            copy.get_or_insert_with(|| map.clone())
+                .insert(keyword.clone(), changed);
+        }
+    }
+    copy.map(Value::Object)
+}
+
+fn unbounded_list(list: &[Value]) -> Option<Vec<Value>> {
+    let mut copy: Option<Vec<Value>> = None;
+    for (at, schema) in list.iter().enumerate() {
+        if let Some(found) = unbounded(schema) {
+            copy.get_or_insert_with(|| list.to_vec())[at] = found;
+        }
+    }
+    copy
+}
+
 /// Provider-neutral tool description; each family encodes it differently.
 #[derive(Clone, Debug)]
 pub struct ToolSchema {
@@ -264,22 +348,30 @@ impl Family {
                 "media_type":image.media_type,"data":image.data}}),
         }
     }
-    /// The request's `tools`. `grammars`: the endpoint takes OpenAI's
-    /// custom tools, so a grammar tool is declared as one; elsewhere it is
-    /// a function taking its text as `input`, as on Anthropic.
-    pub fn tools(self, tools: &[ToolSchema], grammars: bool) -> Value {
+    /// The request's `tools`, as the endpoint takes them ([`Declares`]).
+    /// Where it takes OpenAI's custom tools a grammar tool is declared as
+    /// one; elsewhere it is a function taking its text as `input`, as on
+    /// Anthropic.
+    pub fn tools(self, tools: &[ToolSchema], declares: Declares) -> Value {
         let encoded: Vec<Value> = tools
             .iter()
             .map(|tool| match self {
                 Family::Responses
-                    if let Some(grammar) = tool.grammar.as_ref().filter(|_| grammars) =>
+                    if let Some(grammar) = tool.grammar.as_ref().filter(|_| declares.grammars) =>
                 {
                     json!({"type":"custom",
                     "name":tool.name,"description":tool.description,
                     "format":{"type":"grammar","syntax":"lark","definition":grammar}})
                 }
-                Family::Responses => json!({"type":"function","name":tool.name,
-                    "description":tool.description,"parameters":tool.parameters,"strict":false}),
+                Family::Responses => {
+                    let parameters = (declares.lengthless)
+                        .then(|| unbounded(&tool.parameters))
+                        .flatten();
+                    json!({"type":"function","name":tool.name,
+                    "description":tool.description,
+                    "parameters":parameters.as_ref().unwrap_or(&tool.parameters),
+                    "strict":false})
+                }
                 Family::Anthropic => json!({"name":tool.name,"description":tool.description,
                     "input_schema":tool.parameters}),
             })
@@ -602,6 +694,47 @@ mod tests {
         assert!(split_model("bad name/model").is_err());
     }
     #[test]
+    fn a_lengthless_endpoint_is_declared_strings_without_max_length() {
+        let parameters = json!({"type":"object","properties":{
+            "markdown":{"type":"string","minLength":1,"maxLength":65536},
+            // A property named as the keyword is a property, kept.
+            "maxLength":{"type":"integer","maximum":3},
+            "notes":{"type":"array","maxItems":4,
+                "items":{"anyOf":[{"type":"string","maxLength":20000},{"$ref":"#/$defs/id"}]}}},
+            "$defs":{"id":{"type":"string","maxLength":30,"pattern":"^[a-z]+$"}}});
+        let tool = ToolSchema {
+            name: "note".into(),
+            description: "d".into(),
+            parameters: parameters.clone(),
+            grammar: None,
+        };
+        let lengthless = Declares {
+            grammars: false,
+            lengthless: true,
+        };
+        let sent = &Family::Responses.tools(std::slice::from_ref(&tool), lengthless)[0];
+        assert_eq!(
+            sent["parameters"],
+            json!({"type":"object","properties":{
+                "markdown":{"type":"string","minLength":1},
+                "maxLength":{"type":"integer","maximum":3},
+                "notes":{"type":"array","maxItems":4,
+                    "items":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/id"}]}}},
+                "$defs":{"id":{"type":"string","pattern":"^[a-z]+$"}}})
+        );
+        // Every other endpoint, and every other family, is sent the
+        // schema as written.
+        let sent = &Family::Responses.tools(std::slice::from_ref(&tool), Declares::default())[0];
+        assert_eq!(sent["parameters"], parameters);
+        let sent = &Family::Anthropic.tools(std::slice::from_ref(&tool), lengthless)[0];
+        assert_eq!(sent["input_schema"], parameters);
+        // A schema naming no maxLength is sent as it is.
+        assert_eq!(
+            unbounded(&json!({"type":"object","properties":{"a":{}}})),
+            None
+        );
+    }
+    #[test]
     fn families_encode_the_same_facts_differently() {
         let responses: Value = serde_json::from_slice(
             &Family::Responses
@@ -632,17 +765,29 @@ mod tests {
             parameters: json!({"type":"object","properties":{"input":{"type":"string"}}}),
             grammar: Some("start: \"x\"".into()),
         };
-        let declared = Family::Responses.tools(std::slice::from_ref(&patch), true);
+        let declared = Family::Responses.tools(
+            std::slice::from_ref(&patch),
+            Declares {
+                grammars: true,
+                lengthless: false,
+            },
+        );
         assert_eq!(declared[0]["type"], "custom");
         assert_eq!(declared[0]["format"]["definition"], "start: \"x\"");
         // An endpoint that takes no custom tools gets a function.
-        let declared = Family::Responses.tools(std::slice::from_ref(&patch), false);
+        let declared = Family::Responses.tools(std::slice::from_ref(&patch), Declares::default());
         assert_eq!(declared[0]["type"], "function");
         assert_eq!(
             declared[0]["parameters"]["properties"]["input"]["type"],
             "string"
         );
-        let declared = Family::Anthropic.tools(std::slice::from_ref(&patch), true);
+        let declared = Family::Anthropic.tools(
+            std::slice::from_ref(&patch),
+            Declares {
+                grammars: true,
+                lengthless: true,
+            },
+        );
         assert_eq!(
             declared[0]["input_schema"]["properties"]["input"]["type"],
             "string"

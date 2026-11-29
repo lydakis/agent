@@ -2659,7 +2659,7 @@ impl Turn {
                     agent_runtime::codec::Family::Responses => {
                         empty = self.registry.encoded(
                             summarizer.family(),
-                            false,
+                            Default::default(),
                             &[],
                             &Default::default(),
                             &[],
@@ -3130,7 +3130,14 @@ impl Turn {
                 agent_runtime::codec::Family::Anthropic => tools.get().len(),
                 agent_runtime::codec::Family::Responses => self
                     .registry
-                    .encoded(family, false, &[], &Default::default(), &[], false)?
+                    .encoded(
+                        family,
+                        Default::default(),
+                        &[],
+                        &Default::default(),
+                        &[],
+                        false,
+                    )?
                     .get()
                     .len(),
             })
@@ -3552,7 +3559,7 @@ impl Turn {
         // This bot's tools, encoded once per distinct selection and shared.
         let tools = self.registry.encoded(
             provider.family(),
-            provider.grammars(),
+            provider.declares(),
             &record.offered(),
             &record.declared,
             &record.declared_hidden(),
