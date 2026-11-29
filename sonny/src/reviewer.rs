@@ -184,25 +184,6 @@ pub fn main(settings: Settings) -> Result<i32> {
         .block_on(serve(settings))
 }
 
-/// The migration that names the reviewer's base and companion by the
-/// reviewer's name (0.9.1).
-pub const RENAMED: &str = "reviewer-names";
-
-/// Before 0.9.1 the base was `approver.TAG`, which a folder's agents
-/// could be named too: one still there that is a reviewer's base goes.
-/// A base runs no turns of its own (each round is a fork, removed once
-/// answered), so it holds no history: what it holds is made again from
-/// the instructions, as a base whose model changed already is.
-/// [`RENAMED`]
-async fn retire_old_base(client: &Client, tag: &str) {
-    let old = format!("approver.{tag}");
-    if let Ok(bot) = client.request("inspect", json!({"bot": old})).await
-        && judge::is_judge(&bot, policy::JUDGE_INSTRUCTIONS)
-    {
-        let _ = client.request("delete", json!({"bot": old})).await;
-    }
-}
-
 /// What a judge request came back with.
 enum Judged {
     /// An assessment for every call, by its id.
@@ -442,7 +423,6 @@ async fn ready(
         Err(error) if error.code == "sandbox_unavailable" => make(&[]).await?,
         made => made?,
     };
-    retire_old_base(&client, &tag).await;
     Ok(Arc::new(Shared {
         client,
         judge: Judge {

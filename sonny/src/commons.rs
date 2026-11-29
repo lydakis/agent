@@ -2917,20 +2917,6 @@ fn said_of(sub: &crate::lookout::subs::Sub, thread: &str, source: Option<&str>) 
     said
 }
 
-/// The wake marks replies left, gone with the wakes (0.9.1).
-pub const WOKEN_GONE: &str = "commons-woken-gone";
-
-/// `~/.agents/commons/.woken`, which marked who each reply woke, removed
-/// once for this HOME.
-pub fn woken_gone(home: &Path) {
-    crate::upgrade::once(&home.join(".agent/sonny/migrated"), WOKEN_GONE, || {
-        match std::fs::remove_file(dir(home).join(".woken")) {
-            Ok(()) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        }
-    });
-}
-
 /// The file that gave each board one round of invites, on its first
 /// thread, gone now that rounds come with the work a turn opens (after
 /// 0.10.5).
@@ -5574,22 +5560,6 @@ mod tests {
         assert!(!dir(&home).join(".boards").exists());
         let record = home.join(".agent/sonny/migrated");
         assert_eq!(crate::upgrade::lines(&record), [BOARDS_GONE]);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn the_wake_marks_go_once_on_upgrade() {
-        let home = home("woken_gone");
-        std::fs::create_dir_all(dir(&home)).unwrap();
-        std::fs::write(dir(&home).join(".woken"), "{}").unwrap();
-        woken_gone(&home);
-        assert!(!dir(&home).join(".woken").exists());
-        let record = home.join(".agent/sonny/migrated");
-        assert_eq!(crate::upgrade::lines(&record), [WOKEN_GONE]);
-        // Done once: a file made since stays.
-        std::fs::write(dir(&home).join(".woken"), "{}").unwrap();
-        woken_gone(&home);
-        assert!(dir(&home).join(".woken").exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 

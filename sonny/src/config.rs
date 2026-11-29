@@ -523,13 +523,6 @@ pub const SETTINGS: &[Setting] = &[
     },
 ];
 
-/// The migration that moves `[sonny] task_depth` to `[daemon] depth`.
-pub const DEPTH: &str = "task-depth-daemon";
-/// The migration that renames `[judge]` to `[reviewer]`.
-pub const REVIEWER: &str = "judge-reviewer";
-/// The migration that takes quiet mode's keys, files and skill away.
-pub const QUIET_GONE: &str = "quiet-gone";
-pub const CHECKS_GONE: &str = "checks-gone";
 /// The migration that makes `[sonny] steps` and `verbose` one `view`.
 pub const VIEW_ONE: &str = "view-one";
 /// The migration that renames `[sonny] task_windows` `most_task_tabs`,
@@ -540,14 +533,10 @@ pub const TAB_WORDS: &str = "tab-words";
 /// quiet timer it set (after 0.10.6).
 pub const HOLD_QUIET_GONE: &str = "hold-quiet-gone";
 
-/// At start, once each, before the config is read: a line depth the
-/// person set for Sonny moved to the daemon, which bounds it now; the
-/// reviewer's model and effort under the reviewer's name; quiet mode,
-/// gone, leaving no key the config would refuse, no file and no skill; and
-/// the reply check's and done check's keys, gone with the checks; and the
-/// two switches for what the conversation shows, one `view`; the
-/// words its keys and values say, the Rulebook's; and the board's quiet
-/// timer's key, gone with the timer.
+/// At start, once each, before the config is read: the two switches for
+/// what the conversation shows, one `view`; the words its keys and values
+/// say, the Rulebook's; and the board's quiet timer's key, gone with the
+/// timer.
 pub fn at_start() {
     let (Some(home), Some(path)) = (
         std::env::var_os("HOME").map(PathBuf::from),
@@ -560,16 +549,6 @@ pub fn at_start() {
         return;
     }
     let migrated = home.join(".agent/sonny/migrated");
-    crate::upgrade::once(&migrated, DEPTH, || rewrite(&path, depth_moved));
-    crate::upgrade::once(&migrated, REVIEWER, || rewrite(&path, reviewer_named));
-    crate::upgrade::once(&migrated, QUIET_GONE, || {
-        for file in ["away", "present"] {
-            let _ = std::fs::remove_file(home.join(".agent/sonny").join(file));
-        }
-        crate::skills::remove("away");
-        rewrite(&path, quiet_gone)
-    });
-    crate::upgrade::once(&migrated, CHECKS_GONE, || rewrite(&path, checks_gone));
     crate::upgrade::once(&migrated, VIEW_ONE, || rewrite(&path, view_one));
     crate::upgrade::once(&migrated, TAB_WORDS, || rewrite(&path, tab_words));
     crate::upgrade::once(&migrated, HOLD_QUIET_GONE, || {
@@ -595,120 +574,6 @@ fn rewrite(path: &std::path::Path, change: fn(&str) -> Result<Option<String>, ()
             agent_client::files::replace_mode(path, moved.as_bytes(), mode).is_ok()
         }
     }
-}
-
-/// `text` as [`rewrite`] writes it for [`DEPTH`]: none when `[sonny]` sets no
-/// `task_depth`. Its line goes, and `depth` joins `[daemon]`, made at the
-/// end when there is none, unless the file sets it there already. What is
-/// written must parse to the config with only that key moved, so a key
-/// lines can't move (a dotted key, an inline table) is an error.
-fn depth_moved(text: &str) -> Result<Option<String>, ()> {
-    use toml::Value;
-    let old: toml::Table = text.parse().map_err(drop)?;
-    let depth = (old.get("sonny").and_then(Value::as_table))
-        .and_then(|sonny| sonny.get("task_depth"))
-        .and_then(Value::as_integer);
-    let Some(depth) = depth else {
-        return Ok(None);
-    };
-    let mut expected = old.clone();
-    let Some(Value::Table(sonny)) = expected.get_mut("sonny") else {
-        return Err(());
-    };
-    sonny.remove("task_depth");
-    let daemon = expected
-        .entry("daemon")
-        .or_insert_with(|| Value::Table(toml::Table::new()));
-    let Value::Table(daemon) = daemon else {
-        return Err(());
-    };
-    let add = !daemon.contains_key("depth");
-    if add {
-        daemon.insert("depth".into(), Value::Integer(depth));
-    }
-    let line = format!("depth = {depth}");
-    let (mut table, mut removed, mut added) = (String::new(), false, !add);
-    let mut lines = Vec::new();
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        // A heading, `[sonny]`, a comment after it or not.
-        if let Some(heading) = trimmed
-            .strip_prefix('[')
-            .filter(|rest| !rest.starts_with('['))
-            && let Some((name, _)) = heading.split_once(']')
-        {
-            table = name.trim().to_owned();
-        }
-        let key = trimmed.split_once('=').map(|(key, _)| key.trim());
-        if table == "sonny" && key == Some("task_depth") && !removed {
-            removed = true;
-            continue;
-        }
-        lines.push(raw.to_owned());
-        if table == "daemon" && trimmed.starts_with('[') && !added {
-            lines.push(line.clone());
-            added = true;
-        }
-    }
-    let mut new = lines.join("\n");
-    if text.ends_with('\n') || !added {
-        new.push('\n');
-    }
-    if !added {
-        new.push_str(&format!("\n[daemon]\n{line}\n"));
-    }
-    match new.parse::<toml::Table>() {
-        Ok(parsed) if removed && parsed == expected => Ok(Some(new)),
-        _ => Err(()),
-    }
-}
-
-/// `text` as [`rewrite`] writes it for [`REVIEWER`]: none when it has no
-/// `[judge]`. Its heading becomes `[reviewer]`, its keys and comments as
-/// written. What is written must parse to the config with only the table
-/// renamed, so a `[reviewer]` the file has already, or a `judge` lines
-/// can't rename (a dotted key, an inline table), is an error.
-fn reviewer_named(text: &str) -> Result<Option<String>, ()> {
-    let old: toml::Table = text.parse().map_err(drop)?;
-    let Some(judge) = old.get("judge") else {
-        return Ok(None);
-    };
-    if old.contains_key("reviewer") {
-        return Err(());
-    }
-    let mut expected = old.clone();
-    expected.remove("judge");
-    expected.insert("reviewer".into(), judge.clone());
-    let mut renamed = 0;
-    let lines: Vec<String> = (text.split_inclusive('\n'))
-        .map(|raw| {
-            let indent = &raw[..raw.len() - raw.trim_start().len()];
-            match raw.trim_start().strip_prefix("[judge]") {
-                Some(rest) if rest.trim().is_empty() || rest.trim_start().starts_with('#') => {
-                    renamed += 1;
-                    format!("{indent}[reviewer]{rest}")
-                }
-                _ => raw.to_owned(),
-            }
-        })
-        .collect();
-    let new = lines.concat();
-    match new.parse::<toml::Table>() {
-        Ok(parsed) if renamed == 1 && parsed == expected => Ok(Some(new)),
-        _ => Err(()),
-    }
-}
-
-/// `text` as [`rewrite`] writes it for [`QUIET_GONE`]: none when `[sonny]`
-/// sets neither `hours` nor `quiet_after`.
-fn quiet_gone(text: &str) -> Result<Option<String>, ()> {
-    sonny_keys_gone(text, &["hours", "quiet_after"])
-}
-
-/// `text` as [`rewrite`] writes it for [`CHECKS_GONE`]: none when `[sonny]`
-/// sets neither `needs_check` nor `task_done_check`, which `/config` wrote.
-fn checks_gone(text: &str) -> Result<Option<String>, ()> {
-    sonny_keys_gone(text, &["needs_check", "task_done_check"])
 }
 
 /// `text` as [`rewrite`] writes it for [`HOLD_QUIET_GONE`]: none when
@@ -1326,95 +1191,6 @@ mod tests {
 
     fn press(view: &mut View, code: KeyCode) {
         view.event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
-    }
-
-    #[test]
-    fn a_line_depth_set_for_sonny_moves_to_the_daemon() {
-        // Into the daemon's table where there is one, the rest as written.
-        let text = "# mine\n[sonny]\nchime = true\ntask_depth = 3\n\n[daemon]\nload = 0\n";
-        assert_eq!(
-            depth_moved(text),
-            Ok(Some(
-                "# mine\n[sonny]\nchime = true\n\n[daemon]\ndepth = 3\nload = 0\n".into()
-            ))
-        );
-        // Into one of its own where there is none.
-        assert_eq!(
-            depth_moved("[sonny]\ntask_depth = 0\n"),
-            Ok(Some("[sonny]\n\n[daemon]\ndepth = 0\n".into()))
-        );
-        // One the daemon's table sets already stays as set.
-        assert_eq!(
-            depth_moved("[daemon]\ndepth = 4\n[sonny]\ntask_depth = 3\n"),
-            Ok(Some("[daemon]\ndepth = 4\n[sonny]\n".into()))
-        );
-        // A heading with a comment after it is its table all the same.
-        assert_eq!(
-            depth_moved("[sonny] # mine\ntask_depth = 3\n[daemon] # its\nload = 0\n"),
-            Ok(Some(
-                "[sonny] # mine\n[daemon] # its\ndepth = 3\nload = 0\n".into()
-            ))
-        );
-        // Nothing to move.
-        assert_eq!(depth_moved("[sonny]\nchime = true\n"), Ok(None));
-        // A key lines can't move is left for the reader's error.
-        assert_eq!(depth_moved("sonny.task_depth = 3\n"), Err(()));
-    }
-
-    #[test]
-    fn the_judge_table_is_renamed_the_reviewer_s() {
-        // Its heading only: keys, comments and the rest as written.
-        let text = "# mine\nmodel = \"a/b\"\n\n[judge] # cheap\nmodel = \"c/d\"\neffort = \"low\"\n\n[sonny]\nchime = true\n";
-        assert_eq!(
-            reviewer_named(text),
-            Ok(Some(
-                "# mine\nmodel = \"a/b\"\n\n[reviewer] # cheap\nmodel = \"c/d\"\neffort = \"low\"\n\n[sonny]\nchime = true\n".into()
-            ))
-        );
-        // Nothing to rename.
-        assert_eq!(reviewer_named("[sonny]\nchime = true\n"), Ok(None));
-        // Lines can't rename these: left for the reader's error.
-        assert_eq!(reviewer_named("judge.model = \"c/d\"\n"), Err(()));
-        assert_eq!(reviewer_named("judge = { model = \"c/d\" }\n"), Err(()));
-        assert_eq!(
-            reviewer_named("[judge]\nmodel = \"c/d\"\n[reviewer]\neffort = \"low\"\n"),
-            Err(())
-        );
-    }
-
-    #[test]
-    fn quiet_mode_s_keys_go_and_the_rest_stays_as_written() {
-        let text = "[sonny]\nchime = true\nhours = [\"Mon-Fri 09:00-19:00\"]  # mine\nquiet_after = \"45m\"\nverbose = true\n\n[daemon]\ndepth = 2\n";
-        assert_eq!(
-            quiet_gone(text),
-            Ok(Some(
-                "[sonny]\nchime = true\nverbose = true\n\n[daemon]\ndepth = 2\n".into()
-            ))
-        );
-        // A list over several lines goes whole.
-        let text = "[sonny]\nhours = [\n  \"Mon-Fri 09:00-19:00\",\n  \"Sat 10:00-12:00\",\n]\nchime = true\n";
-        assert_eq!(quiet_gone(text), Ok(Some("[sonny]\nchime = true\n".into())));
-        // A heading with a comment after it is the table all the same.
-        assert_eq!(
-            quiet_gone("[sonny] # mine\nhours = [\"Mon 09:00-17:00\"]\nchime = true\n"),
-            Ok(Some("[sonny] # mine\nchime = true\n".into()))
-        );
-        // Nothing to take away, here or in another table.
-        assert_eq!(quiet_gone("[sonny]\nchime = true\n"), Ok(None));
-        assert_eq!(quiet_gone("[daemon]\ndepth = 2\n"), Ok(None));
-        // A key lines can't take away is left for the reader's error.
-        assert_eq!(quiet_gone("sonny.quiet_after = \"30m\"\n"), Err(()));
-    }
-
-    #[test]
-    fn the_removed_checks_keys_go_and_the_rest_stays_as_written() {
-        let text = "[sonny]\nchime = true\nneeds_check = false\ntask_done_check = 24  # mine\nverbose = true\n";
-        assert_eq!(
-            checks_gone(text),
-            Ok(Some("[sonny]\nchime = true\nverbose = true\n".into()))
-        );
-        assert_eq!(checks_gone("[sonny]\nchime = true\n"), Ok(None));
-        assert_eq!(checks_gone("sonny.needs_check = false\n"), Err(()));
     }
 
     #[test]
