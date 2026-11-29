@@ -2012,8 +2012,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   sky closed halfway leaves the next one less. Projects keep their places in
   the order they started,
   each arm as wide as the square root of every agent its project ever
-  made, done ones included, and the agents that made
-  none sit on the outer edge, as a tree's leaves do, so the sky fills to
+  made, done ones included, and the agents that made none sit on the
+  outer edge, as a tree's leaves do, so the sky fills to
   its rim. A done agent (closed, with no turn of its running) has no
   star, no dot, no name and no curve, failed or not, so an old project's
   arm is dark; the footer counts them after the other counts, muted,
@@ -2021,8 +2021,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   a single dot for a second, plain, then muted, then faint, sinking toward
   the rim, and then it is gone and the leaves of its cloud close the gap.
   A turn of its own brings it back in its place. An open agent whose maker
-  is done hangs its line from the nearest open agent above it. Throwaway copies, such as a side chat or a
-  suggestion's writer, get no star: what they are told and do lights the
+  is done hangs its line from the nearest open agent above it. Throwaway
+  copies, such as a side chat or a suggestion's writer, get no star: what they are told and do lights the
   agent that made them. Sonny's own bots, whose names start with a dot
   (the reviewer's `.reviewer.auto` and its copies), are not drawn at all;
   the reviewer's verdicts streak from the edge onto the agent. A
@@ -2080,8 +2080,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   columns or 24 rows the sky becomes a list, a firefly per open agent and the
   last it said or was told. `r` replays the last hour: the sky starts from
   who was here then, all idle, those already done left out and each one
-  closed on the way there until its close plays, with the curve of every pair that had
-  talked before, as live, and what they said and did plays over it,
+  closed on the way there until its close plays, with the curve of every
+  pair that had talked before, as live, and what they said and did plays over it,
   eight times as fast, the chat log saying when each line happened. Space
   pauses, the left and right arrows step back and on, `[` and `]` halve
   and double the speed (up to 512 times), and Esc goes back to live; the
@@ -2134,6 +2134,10 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   ![/sky folded at 10,000 agents](../docs/sonny/sky-10000.png)
 
   ![/sky at rest: the agents that worked this hour plain, today's muted, the rest faint](../docs/sonny/sky-rest.png)
+
+  ![/sky at about 2,000 agents with six in ten done: only the open ones have stars, the footer counts the done](../docs/sonny/sky-done.png)
+
+  ![/sky: an agent closes and its star sets, one dot sinking toward the rim as it dims, then the leaves of its cloud close the gap](../docs/sonny/sky-done-setting.gif)
 
   ![/sky replaying, the web of who had talked there from the start and the haiku up then](../docs/sonny/sky-replay.gif)
 
