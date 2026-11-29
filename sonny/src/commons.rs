@@ -5407,15 +5407,17 @@ mod tests {
         let cursor = source_dir(&store);
         assert!(cursor.join(WAITING).exists());
         assert!(look(&home, &cursor).is_empty());
-        // It looked: unpoked, the news is on within a moment.
-        let to = cursor.join(TO);
-        for _ in 0..40 {
-            if to.exists() {
-                break;
-            }
+        // It looked: unpoked, the news is on at the waiter's next look. A
+        // move adds the news to TO before it removes WAITING, so the move
+        // is whole once WAITING is gone, not once TO is there.
+        let started = std::time::Instant::now();
+        while cursor.join(WAITING).exists() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the news still waits"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(!cursor.join(WAITING).exists());
         let lines = look(&home, &cursor);
         assert!(
             lines.len() == 1 && lines[0].contains("store/1/asked"),
