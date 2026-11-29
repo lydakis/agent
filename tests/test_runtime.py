@@ -3751,17 +3751,17 @@ class RuntimeTests(ModelFixture):
         # Assert booleans so even a failed test never prints the credential value.
         self.assertTrue(json.loads(output)['stdout'] == 'unset:preserved')
         self.assertFalse(sentinel in output)
-        # A synthetic fixture also exercises exact-value redaction independently
-        # of environment filtering. No actual provider secret is used.
+        # What a command prints of it reaches the result as printed, as in
+        # Codex: the environment keeps it out, not a mask on the output. A
+        # synthetic fixture; no actual provider secret is used.
         (self.path / 'synthetic-value.txt').write_text(sentinel)
-        turn = client.request('submit', bot='Bob', request_id='redaction',
+        turn = client.request('submit', bot='Bob', request_id='printed',
             prompt='shell:cat synthetic-value.txt')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        for event in events:
-            if 'node' in event['data']:
-                item = node_item(client, 'Bob', event['data']['node'])['result']
-                self.assertFalse(sentinel in json.dumps(item))
+        node = [e['data']['node'] for e in events if e['event'] == 'tool_completed'][-1]
+        output = node_item(client, 'Bob', node)['result']['output']
+        self.assertTrue(json.loads(output)['stdout'] == sentinel)
         self.assertEqual(len(self.model.auth_checks), 4)
         self.assertTrue(all(self.model.auth_checks))
 

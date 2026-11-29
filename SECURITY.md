@@ -214,13 +214,17 @@ vulnerability, whether or not the code's own documentation agrees.
   itself. Codex's `~/.codex/auth.json` is read only to see that a sign-in
   exists; its tokens are never read out. Bedrock uses static `AWS_*`
   variables or `aws configure export-credentials`. No keychain is read.
-- A bot's shell gets the daemon's environment without the keys its
-  providers use, and the provider keys and ChatGPT tokens are replaced
-  with `[redacted by agent]` in what tools return. Redaction matches the
-  exact value in tool output only; an encoded copy, or a secret in model
-  text, is not caught. Nothing else is redacted from tool output, as in
-  Codex: a password or private key a command prints reaches the model as
-  printed (the reviewer still redacts what it shows its judge).
+- Secrets are kept from tools upstream, as Codex keeps them: a bot's
+  shell gets the daemon's environment without the keys its providers use
+  (Codex's `shell_environment_policy`), and a sandboxed bot cannot read
+  the folders the daemon keeps unreadable (Codex's `deny_read`). Tool
+  output is not masked: what a command, a file or a page holds reaches
+  the model as it was printed, a key it prints included, as Codex sends a
+  command's output to its model. Like Codex, the daemon masks only its
+  own messages: a provider's key in that provider's error detail, and
+  tokens in the sign-in's debug output (Codex's `redact_secrets` is used
+  for login errors, the UI's command lines and memories, never for
+  command output). The reviewer still redacts what it shows its judge.
 - Other secrets in the daemon's environment reach a bot's shell unless
   `[shell_environment_policy]` in `config.toml` leaves them out: as in
   Codex, `*KEY*`, `*SECRET*` and `*TOKEN*` are withheld only with

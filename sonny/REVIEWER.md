@@ -581,8 +581,8 @@ chain is where consent is easiest to fake.
 
 **Where the keys live.** The reviewer runs in the daemon, with its
 providers' keys; the reviewer holds none. Every key a daemon provider
-uses is stripped from tool environments and redacted from tool output.
-A tool running as the same OS user can still read them, from the
+uses is stripped from tool environments; tool output is shown as
+printed, as in Codex. A tool running as the same OS user can still read them, from the
 daemon's environment or wherever they are stored. Protecting them from
 tools needs a separate OS user or a credential broker, which this design
 does not provide.
