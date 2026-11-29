@@ -607,7 +607,7 @@ command's streams, which a script reads as data: each whole, the copy the
 outcome keeps, as Codex's code mode hands a command's raw output to its
 script; one past what a reply carries is `null` and named by
 `STREAM_file` or `STREAM_artifact`, with `STREAM_dropped` for bytes no
-copy holds (protocol 106). Output past the preview
+copy holds (protocol 107). Output past the preview
 is an artifact under `CALL/STEP`, read in pages with `artifact`, or by a
 later step's `read`, in lines, as the model's own read pages it. A
 command's output is bounded or spilled to a file as it runs, as a direct

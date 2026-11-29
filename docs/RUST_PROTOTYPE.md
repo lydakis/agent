@@ -3337,7 +3337,7 @@ handle, which outlives the call for the model to `wait` on, and its end is
 told as any background command's. A foreground command step's reply hands
 its script each stream whole, since a script reads them as data, as Codex's
 code mode hands a command's raw output to its script: past the 64 KiB start
-and end the model reads, the copy the outcome keeps (protocol 106; before,
+and end the model reads, the copy the outcome keeps (protocol 107; before,
 the model's cut, its marker inside the string). A stream past what one reply
 carries (`MAX_EVENT`, 1 MiB as sent, both streams together, `stdout` first)
 is `null`, never a shortened string, and named where it is kept:
