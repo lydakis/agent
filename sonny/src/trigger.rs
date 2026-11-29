@@ -1295,17 +1295,6 @@ fn read_all(places: &Places) -> impl Iterator<Item = (String, Read)> {
         })
 }
 
-/// Whether every automation's `if` runs: none was written before Sonny
-/// recorded whose it is, but Sonny's own (upgrade step `agent-gates`).
-pub fn no_gate_unowned() -> bool {
-    let Ok(places) = Places::home() else {
-        return true;
-    };
-    triggers(&places)
-        .iter()
-        .all(|(trigger, _)| trigger.gate_runs_as().is_ok())
-}
-
 impl Trigger {
     /// The agent whose sandbox runs its `--if`, or None to run it as the
     /// person. One written before Sonny recorded whose a gate is (0.9.0)

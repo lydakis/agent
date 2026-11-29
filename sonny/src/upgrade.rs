@@ -52,45 +52,7 @@ impl Step {
 
 /// What this Sonny's upgrade asks agents to do. A new one is a file in
 /// `sonny/upgrades` and a row here, named in its feature's history.
-pub const STEPS: &[Step] = &[
-    // A reviewer model set as `AGENT_JUDGE` in ~/.agent/keys/env, unread since
-    // 0.8.0, moves to `[reviewer] model` (0.9.0).
-    Step {
-        id: "judge-env",
-        text: include_str!("../upgrades/judge-env.md"),
-        done: judge_env_done,
-        retire: "0.11.0",
-    },
-    // An automation's `if` an agent added runs in its sandbox; one added
-    // before, whose writer was not recorded, does not run until added again (0.9.0).
-    Step {
-        id: "agent-gates",
-        text: include_str!("../upgrades/agent-gates.md"),
-        done: crate::trigger::no_gate_unowned,
-        retire: "0.11.0",
-    },
-    // Fork-from-turn's snapshot refs, in the repositories of the person's
-    // tasks, go with their OK (0.9.0).
-    Step {
-        id: "snapshot-refs",
-        text: include_str!("../upgrades/snapshot-refs.md"),
-        done: crate::git::no_snapshot_refs,
-        retire: "0.11.0",
-    },
-];
-
-/// Whether `~/.agent/keys/env` sets no `AGENT_JUDGE`, the reviewer's model
-/// before 0.8.0, which is `[reviewer] model` now.
-fn judge_env_done() -> bool {
-    agent_client::env_file::path().is_none_or(|file| no_judge_in(&file))
-}
-
-/// Whether the env file at `file` sets no `AGENT_JUDGE`.
-fn no_judge_in(file: &Path) -> bool {
-    agent_client::env_file::read(file).map_or(true, |pairs| {
-        pairs.iter().all(|(key, _)| key != "AGENT_JUDGE")
-    })
-}
+pub const STEPS: &[Step] = &[];
 
 /// Something Sonny does once itself, by [`once`], for as long as it is
 /// listed.
@@ -105,75 +67,6 @@ pub struct Migration {
 /// Every migration, through [`once`] or where it is read, so none outlives
 /// its release.
 pub const MIGRATIONS: &[Migration] = &[
-    // Sonny's scheduler job moves to a label that names no one (0.9.0).
-    Migration {
-        id: crate::scheduler::RELABELED,
-        retire: "0.11.0",
-    },
-    // Each daemon's past haikus move from `haiku.json` to `haikus.jsonl`
-    // (0.9.0).
-    Migration {
-        id: crate::haiku::PAST,
-        retire: "0.11.0",
-    },
-    // `[sonny] sky_haikus`, a count, becomes the switch it is and the
-    // day's most, `sky_haiku_daily` (0.9.0).
-    Migration {
-        id: crate::haiku::DAILY,
-        retire: "0.11.0",
-    },
-    // `[sonny] task_depth` becomes the daemon's `[daemon] depth` (0.9.0).
-    Migration {
-        id: crate::config::DEPTH,
-        retire: "0.11.0",
-    },
-    // Goals are gone: the lookout's goals folder goes (0.9.0).
-    Migration {
-        id: crate::lookout::subs::GOALS_GONE,
-        retire: "0.11.0",
-    },
-    // Each store's snapshot indexes, unused since fork-from-turn went,
-    // go (0.9.0).
-    Migration {
-        id: crate::git::NO_SNAPSHOTS,
-        retire: "0.11.0",
-    },
-    // `[judge]` in ~/.agent/config.toml becomes `[reviewer]` (0.9.1).
-    Migration {
-        id: crate::config::REVIEWER,
-        retire: "0.11.0",
-    },
-    // The reviewer's companion `approver-auto` becomes `sonny-reviewer`,
-    // and its base bot `approver.TAG` Sonny's own `.reviewer.TAG` (0.9.1).
-    Migration {
-        id: crate::reviewer::RENAMED,
-        retire: "0.11.0",
-    },
-    // The commons' wake marks go with the wakes: an invite is the one
-    // turn the commons starts (0.9.1).
-    Migration {
-        id: crate::commons::WOKEN_GONE,
-        retire: "0.11.0",
-    },
-    // Quiet mode is gone: `[sonny] hours` and `quiet_after` leave the
-    // config, which would refuse them, and its files and skill go (0.9.1).
-    Migration {
-        id: crate::config::QUIET_GONE,
-        retire: "0.11.0",
-    },
-    // The reply check and the done check are gone: `[sonny] needs_check`
-    // and `task_done_check`, which `/config` wrote, leave the config, which
-    // would refuse them (0.9.1).
-    Migration {
-        id: crate::config::CHECKS_GONE,
-        retire: "0.11.0",
-    },
-    // The repositories inside an agent's folder leave its writable folders:
-    // the folder is the agent's whole, as Codex's is (0.9.2).
-    Migration {
-        id: crate::approvals::NESTED_GONE,
-        retire: "0.11.0",
-    },
     // Messages older Sonnys stored with a `[Sent …]` line after the words
     // draw without it (`stamp::unstamped`), now that the daemon's line
     // carries the time (0.10.0).
@@ -198,12 +91,6 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         id: crate::config::TAB_WORDS,
         retire: "0.12.0",
-    },
-    // `sonny update` is `sonny upgrade`; an older Sonny that installed
-    // this one still hands off as `sonny update --installed` (0.10.0).
-    Migration {
-        id: "update-hand-off",
-        retire: "0.11.0",
     },
     // A project file's `threads_*` keys become `task_*`, once for each
     // file, before Sonny first reads it (`crate::project::read`) (0.10.0).
@@ -284,18 +171,17 @@ pub const MIGRATIONS: &[Migration] = &[
         retire: "0.12.0",
     },
     // Sonny's nightly memory cleanup, an automation before, moves to its
-    // own job on the scheduler, keeping its time, model and daemon (after
-    // 0.10.9).
+    // own job on the scheduler, keeping its time, model and daemon
+    // (0.11.0).
     Migration {
         id: crate::cleanup::MOVED,
-        retire: "0.12.0",
+        retire: "0.13.0",
     },
     // An automation that started an agent of its own messages the agent
-    // it started, and the flags automations no longer take go (after
-    // 0.10.9).
+    // it started, and the flags automations no longer take go (0.11.0).
     Migration {
         id: crate::trigger::START_GONE,
-        retire: "0.12.0",
+        retire: "0.13.0",
     },
 ];
 
@@ -306,7 +192,6 @@ pub const MIGRATIONS: &[Migration] = &[
 pub fn at_start(store: &Path) {
     store_files(store);
     if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
-        crate::commons::woken_gone(&home);
         crate::commons::boards_gone(&home);
         crate::board::steps_renamed(&home);
         crate::board::work_follows_close(store, &home);
@@ -318,11 +203,9 @@ pub fn at_start(store: &Path) {
 /// [`at_start`]'s migrations of the files beside `store`.
 fn store_files(store: &Path) {
     crate::lookout::subs::agents_files(store);
-    crate::lookout::subs::goals_gone(store);
     crate::lookout::subs::commons_outlive_close(store);
     crate::lookout::subs::lead_tasks_outlive_close(store);
     crate::board::hold_quiet_gone(store);
-    crate::git::drop_snapshot_indexes(store);
 }
 
 /// The migrations that need a whole listing of the store's agents, at a
@@ -345,12 +228,11 @@ fn migrate_from_listing(
     let record = beside(store);
     let migrated = home.as_ref().map(|home| home.join(".agent/sonny/migrated"));
     let left = |record: &Path| {
-        let nested = !done(record, crate::approvals::NESTED_GONE);
         let projects = (migrated.as_ref()).is_some_and(|it| !done(it, crate::commons::PROJECTS));
         let marks = !done(record, crate::resolved::MARKS_CLOSE);
-        (nested, projects, marks)
+        (projects, marks)
     };
-    if left(&record) == (false, false, false) {
+    if left(&record) == (false, false) {
         return None;
     }
     let Ok(Some(held)) = crate::scheduler::locked(&lock(&record)) else {
@@ -358,12 +240,12 @@ fn migrate_from_listing(
     };
     // Read again under the lock: a window that held it may have just
     // finished them.
-    let (nested, projects, mut marks) = left(&record);
+    let (projects, mut marks) = left(&record);
     // A store with no mark has none to close: done, with nothing listed.
     if marks && !crate::resolved::any_marked(store) {
         marks = !once(&record, crate::resolved::MARKS_CLOSE, || true);
     }
-    if !nested && !projects && !marks {
+    if !projects && !marks {
         return None;
     }
     let store = store.to_path_buf();
@@ -388,11 +270,6 @@ fn migrate_from_listing(
                 .collect();
             tokio::task::spawn_blocking(move || crate::commons::projects(&home, &records))
         });
-        // What Sonny's walk of the repositories inside agents' folders
-        // gave them leaves their sandboxes.
-        if nested {
-            crate::approvals::nested_gone(&client, &bots, &store).await;
-        }
         // A task marked done, and opened by nothing since, is closed.
         if marks && crate::resolved::marks_close(&client, &store, &bots, listed_ms).await {
             once(&beside(&store), crate::resolved::MARKS_CLOSE, || true);
@@ -404,7 +281,7 @@ fn migrate_from_listing(
 }
 
 /// What the migrations read of each agent the daemon lists.
-const LISTED: [&str; 5] = ["name", "bot_id", "workspace", "created_by", "created_by_id"];
+const LISTED: [&str; 4] = ["name", "bot_id", "created_by", "created_by_id"];
 
 /// What closing the marks reads of each agent besides, kept only while
 /// marks are left to close: `last` keeps only its `turn`.
@@ -603,15 +480,14 @@ mod tests {
         assert_eq!(bots.len(), 3);
         assert_eq!(
             bots[2],
-            json!({"name": "p.c", "bot_id": 4, "workspace": "/w", "created_by": "p.lead",
-                "created_by_id": 1})
+            json!({"name": "p.c", "bot_id": 4, "created_by": "p.lead", "created_by_id": 1})
         );
         // Marks left to close: their last turn too, and only its number.
         let bots = listing(&client, true).await.unwrap();
         assert_eq!(
             bots[2],
-            json!({"name": "p.c", "bot_id": 4, "workspace": "/w", "created_by": "p.lead",
-                "created_by_id": 1, "last": {"turn": 3}})
+            json!({"name": "p.c", "bot_id": 4, "created_by": "p.lead", "created_by_id": 1,
+                "last": {"turn": 3}})
         );
     }
 
@@ -625,8 +501,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let store = dir.join("state.sqlite");
         let record = beside(&store);
-        // The other migrations from a listing are done.
-        once(&record, crate::approvals::NESTED_GONE, || true);
+        // The other migration from a listing is done.
         once(
             &dir.join("home/.agent/sonny/migrated"),
             crate::commons::PROJECTS,
@@ -675,7 +550,6 @@ mod tests {
         let ran = migrate_from_listing(client.clone(), &store, home.clone()).unwrap();
         ran.await.unwrap();
         assert_eq!(listed.load(Ordering::SeqCst), 1);
-        assert!(done(&beside(&store), crate::approvals::NESTED_GONE));
         assert!(done(&beside(&store), crate::resolved::MARKS_CLOSE));
         assert!(done(
             &dir.join("home/.agent/sonny/migrated"),
@@ -725,15 +599,11 @@ mod tests {
         let named = [
             "upgrade::",
             "agents_files",
-            "goals_gone",
             "commons_outlive_close",
             "lead_tasks_outlive_close",
             "work_follows_close",
             "plain_follows_plain",
-            "nested_gone",
-            "woken_gone",
             "commons::projects",
-            "drop_snapshot_indexes",
         ];
         for (file, text) in files {
             for name in named {
@@ -747,41 +617,18 @@ mod tests {
     fn the_store_s_files_migrate_at_start() {
         let store = std::env::temp_dir().join(format!("sonny-at-start-{}", std::process::id()));
         let record = beside(&store);
-        let mut indexes = store.as_os_str().to_owned();
-        indexes.push(".snapshot-indexes");
-        let goals = crate::lookout::subs::dir(&store).join("goals");
-        std::fs::create_dir_all(&goals).unwrap();
-        std::fs::create_dir_all(&indexes).unwrap();
+        std::fs::create_dir_all(crate::lookout::subs::dir(&store)).unwrap();
         let _ = std::fs::remove_file(&record);
         store_files(&store);
-        assert!(!goals.exists());
-        assert!(!Path::new(&indexes).exists());
         for id in [
             crate::lookout::subs::AGENTS,
-            crate::lookout::subs::GOALS_GONE,
             crate::lookout::subs::COMMONS_OUTLIVE_CLOSE,
             crate::lookout::subs::LEAD_TASKS_OUTLIVE_CLOSE,
-            crate::git::NO_SNAPSHOTS,
         ] {
             assert!(done(&record, id), "{id}");
         }
         let _ = std::fs::remove_dir_all(crate::lookout::subs::dir(&store));
         let _ = std::fs::remove_file(&record);
-    }
-
-    #[test]
-    fn a_judge_set_in_the_env_file_is_a_step_until_it_goes() {
-        let dir = std::env::temp_dir().join(format!("judge-env-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("env");
-        assert!(no_judge_in(&file), "no file, nothing to do");
-        std::fs::write(&file, "OPENAI_API_KEY=k\nAGENT_JUDGE=openai/x\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!no_judge_in(&file));
-        std::fs::write(&file, "OPENAI_API_KEY=k\n").unwrap();
-        assert!(no_judge_in(&file));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

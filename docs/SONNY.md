@@ -424,11 +424,6 @@ LaunchAgents do; for automations to run while you are logged out,
 `systemd/private` in `XDG_RUNTIME_DIR`, or in `/run/user/UID` when that is
 unset), `add` refuses with `automations_unsupported`.
 
-The scheduler's own job was `me.lydakis.agent.scheduler.TAG` before
-0.9.0; Sonny's start lets that go and makes the job again as
-`sonny.scheduler.TAG`, once (an `upgrade::once` migration, retired at
-0.11.0), so the label names no one.
-
 Automations were triggers before 0.8.0. Prompts sent then still carry
 `origin: "trigger"`, which Sonny reads as an automation's.
 
@@ -748,7 +743,7 @@ unschedule` (or `x` in `/background`), it stays off, since
 its time, so moving the time is one call. The cleanup an earlier Sonny
 scheduled as the automation `memory-cleanup` moves to the job the first time
 a Sonny after 0.10.9 opens a lead, keeping its time, model, effort, speed and daemon
-(upgrade migration `cleanup-job`, retired at 0.12.0); one that messaged its
+(upgrade migration `cleanup-job`, retired at 0.13.0); one that messaged its
 agent and so names no model runs on the lead's. One the person renamed or
 sent other words is left as it is. The `memory-cleanup` skill
 ([SKILL.md](../sonny/skills/memory-cleanup/SKILL.md)) merges duplicates,
@@ -1296,8 +1291,7 @@ Code's updater does; and none runs from an agent's shell, since replacing
 the daemon waits on that agent's own turn.
 
 The old Sonny then runs the new one (`sonny upgrade --installed VERSION`,
-which every later release keeps; 0.10 also takes an older Sonny's
-`sonny update --installed VERSION`, for that release only), which does the rest, since only it knows
+which every later release keeps), which does the rest, since only it knows
 how: `agent start --replace` replaces the daemon running now with the
 new one's, whether or not the protocol changed (an upgrade that kept the
 protocol would otherwise leave the old daemon running), and even when it

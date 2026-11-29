@@ -721,9 +721,7 @@ async fn check_companions(
     let me = crate::named::me().map_err(|e| e.to_string())?;
     let build = crate::lookout::identity();
     let before = crate::companions(client).await?;
-    let reviewer = [crate::REVIEWER, crate::OLD_REVIEWER]
-        .iter()
-        .any(|name| crate::kept_companion(&before, name).is_some());
+    let reviewer = crate::kept_companion(&before, crate::REVIEWER).is_some();
     let mut names = vec![
         (crate::LOOKOUT, crate::named::LOOKOUT),
         (crate::TOOL_HOST, crate::named::TOOL_HOST),
@@ -736,10 +734,6 @@ async fn check_companions(
     let was: Vec<Option<String>> = (names.iter())
         .map(
             |(name, program)| match crate::kept_companion(&before, name) {
-                None if *name == crate::REVIEWER => {
-                    crate::kept_companion(&before, crate::OLD_REVIEWER)
-                        .map(|_| "kept by its name before 0.9.1".to_owned())
-                }
                 None => None,
                 Some(kept) => off_build(kept, &me, program, &build).or_else(|| unwell(kept, now)),
             },

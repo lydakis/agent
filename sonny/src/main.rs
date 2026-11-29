@@ -3496,11 +3496,8 @@ async fn keep_reviewer(
         return Ok(());
     }
     let me = named::me().map_err(|e| e.to_string())?;
-    // One kept by its name before 0.9.1 is kept again by the reviewer's,
-    // with its model, and goes ([`reviewer::RENAMED`]).
-    let old = kept_companion(listed, OLD_REVIEWER);
     let Some(mut env) = reviewer_env(
-        kept_companion(listed, REVIEWER).or(old),
+        kept_companion(listed, REVIEWER),
         model,
         &lookout::identity(),
     ) else {
@@ -3508,16 +3505,7 @@ async fn keep_reviewer(
     };
     env[named::PROGRAM] = json!(me);
     let program = named::named(&me, named::REVIEWER);
-    keep(client, REVIEWER, &program, daemon_args("reviewer"), env).await?;
-    if old.is_some() {
-        (client
-            .request("companions", json!({"remove": OLD_REVIEWER}))
-            .await)
-            .map_err(|e| format!("{OLD_REVIEWER}: {e}"))?;
-        // Its process name, a link that would keep its old program.
-        let _ = std::fs::remove_file(named::path("sonny-approver"));
-    }
-    Ok(())
+    keep(client, REVIEWER, &program, daemon_args("reviewer"), env).await
 }
 
 /// What the reviewer runs with: the model the one `kept` has, else
@@ -3542,8 +3530,6 @@ const NAME_LOOKUP: Duration = Duration::from_secs(2);
 const LOOKOUT: &str = "sonny-lookout";
 const TOOL_HOST: &str = "sonny-tool-host";
 const REVIEWER: &str = "sonny-reviewer";
-/// The reviewer's companion before 0.9.1 ([`reviewer::RENAMED`]).
-const OLD_REVIEWER: &str = "approver-auto";
 
 /// A companion's arguments: its store and socket come from the daemon
 /// that runs it (`AGENT_STORE`, `AGENT_SOCKET`), which may serve the store
@@ -3988,7 +3974,6 @@ fn main() -> std::process::ExitCode {
     resume::at_start();
     // Before anything reads the config, which refuses a key it no longer
     // knows.
-    haiku::at_start();
     config::at_start();
     // Live memory facts are filled wherever Sonny reads memory or composes
     // a new agent's instructions.
@@ -4084,13 +4069,6 @@ fn main() -> std::process::ExitCode {
         Some((verb, rest)) if verb == "status" => status_cli(rest),
         // The person runs this, from a terminal of their own.
         Some((verb, rest)) if verb == "upgrade" => update::cli(rest),
-        // An older Sonny's hand-off after it installed this one, under the
-        // name before 0.10.0 (`upgrade::MIGRATIONS`, "update-hand-off").
-        Some((verb, rest))
-            if verb == "update" && rest.first().is_some_and(|arg| arg == "--installed") =>
-        {
-            update::cli(rest)
-        }
         // An agent's shell runs this, before it opens anything in a terminal.
         Some((verb, rest)) if verb == "where" => where_cli(rest),
         // An agent's shell runs this, for zen it was asked for in words.
@@ -38753,23 +38731,6 @@ mod tests {
             json!({"AGENT_MODEL": "openai/gpt-6", "SONNY_BUILD": lookout::identity(),
                 named::PROGRAM: me})
         );
-    }
-
-    #[tokio::test]
-    async fn the_reviewer_kept_by_its_old_name_moves_to_its_own_with_its_model() {
-        let (added, removed) = companions_kept_from(
-            json!([{"name": OLD_REVIEWER, "command": "/gone/sonny",
-                "args": ["approver"], "env": {"AGENT_MODEL": "openai/gpt-6"}}]),
-            Companions::Add,
-        )
-        .await;
-        let names: Vec<&str> = added.iter().filter_map(|a| a["name"].as_str()).collect();
-        assert_eq!(names, [LOOKOUT, TOOL_HOST, REVIEWER]);
-        assert_eq!(
-            (&added[2]["args"], &added[2]["env"]["AGENT_MODEL"]),
-            (&json!(["reviewer"]), &json!("openai/gpt-6"))
-        );
-        assert_eq!(removed, [OLD_REVIEWER]);
     }
 
     #[test]
