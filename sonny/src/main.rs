@@ -23459,9 +23459,10 @@ impl App {
         if let Some(effort) = &self.effort {
             env.push(("AGENT_EFFORT".to_owned(), effort.clone()));
         }
-        if let Some(speed) = &self.speed {
-            env.push(("AGENT_SPEED".to_owned(), speed.clone()));
-        }
+        // Named even at standard, so a speed Sonny was started with does
+        // not stand in for the lead's own.
+        let speed = self.speed.as_deref().unwrap_or("standard");
+        env.push(("AGENT_SPEED".to_owned(), speed.to_owned()));
         let start = task::Start {
             name: short.clone(),
             // No title: one the person starts shows its name.

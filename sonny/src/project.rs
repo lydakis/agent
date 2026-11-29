@@ -1339,6 +1339,9 @@ pub async fn add(caller: &str, model: Option<&str>, arguments: &Value) -> Result
     if picks.effort.is_none() {
         picks.effort = config.sonny.lead_effort;
     }
+    if picks.speed.is_none() {
+        picks.speed = config.sonny.lead_speed;
+    }
     picks.web_search = config.web_search;
     picks.web_search_off = config.web_search_off;
     let socket = std::env::var_os("AGENT_SOCKET")
