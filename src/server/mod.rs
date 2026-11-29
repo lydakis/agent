@@ -826,7 +826,8 @@ enum Command {
     /// Run one step of a declared call this client answers with the bot's
     /// own tool: a script's call of `shell`, say. The daemon decides it as
     /// the same call from the model, runs it in the bot's sandbox and
-    /// folder, records it, and answers with what the model would have read.
+    /// folder, records it, and answers with what the model would have read,
+    /// a foreground command's streams whole (`steps::scripted`).
     /// `step` is the client's id for it within the call.
     RunStep {
         bot: String,
@@ -7449,6 +7450,7 @@ impl Service {
                             files: Default::default(),
                             parts: Vec::new(),
                             failed: true,
+                            dropped: Vec::new(),
                         }
                     }
                     _ => {
