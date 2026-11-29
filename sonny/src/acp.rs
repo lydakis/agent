@@ -989,6 +989,13 @@ struct State {
     /// The forms put to the person here, by request: those still open are
     /// taken back when the session stops.
     forms: HashSet<i64>,
+    /// The lead's questions put to the person here as forms, by request,
+    /// oldest first: words the person sends while one still waits answer
+    /// the oldest, as a window's composer answers the question in it.
+    questions: Vec<(i64, asks::Ask)>,
+    /// The question each prompt sent under an idempotency key answered,
+    /// so the same prompt sent again answers it again, as it was sent.
+    answered_by: HashMap<String, asks::Ask>,
     /// The words of this part sent as they streamed.
     streamed: String,
     /// The calls shown running, by turn and call: a later turn may use a
@@ -1059,13 +1066,28 @@ struct State {
 const REPLIES: usize = 64;
 
 impl State {
-    /// Put a form to the person, as one of this session's.
-    fn form(&mut self, out: &Out, params: Value) -> oneshot::Receiver<Value> {
+    /// Put the lead's question `ask` to the person as a form, which their
+    /// words answer while it waits.
+    fn question(&mut self, out: &Out, ask: &asks::Ask, params: Value) -> oneshot::Receiver<Value> {
+        let (id, answer) = self.put(out, params);
+        self.questions.push((id, ask.clone()));
+        answer
+    }
+
+    /// Put a form to the person, as one of this session's, by request.
+    fn put(&mut self, out: &Out, params: Value) -> (i64, oneshot::Receiver<Value>) {
         self.forms.retain(|id| out.waits(*id));
         let (id, answer) = out.reserve();
         self.forms.insert(id);
         out.request(id, "elicitation/create", params);
-        answer
+        (id, answer)
+    }
+
+    /// The oldest of the lead's questions whose form still waits on the
+    /// person: one they picked on, dismissed or declined waits no more.
+    fn waiting_question(&mut self, out: &Out) -> Option<(i64, asks::Ask)> {
+        self.questions.retain(|(id, _)| out.waits(*id));
+        self.questions.first().cloned()
     }
 
     /// Call `call` of `turn` was announced: started, lifted or ended,
@@ -1958,6 +1980,9 @@ impl Session {
         // The person wrote: they are here, and back for the agent they
         // wrote to, if it was told they were away.
         crate::away::here(bound.as_deref());
+        // The prompt that opens the thread was written before any of its
+        // forms came: it answers none.
+        let opened = bound.is_some();
         if bound.is_none() {
             // The first prompt of a thread T3 Code opened for a task is
             // that task's brief.
@@ -2009,6 +2034,21 @@ impl Session {
                 "the prompt was cancelled before it was sent".into(),
             ));
         }
+        // Words sent while one of the lead's questions waits on its form
+        // answer it, as words sent with a question in a window's composer
+        // do: a pick's number picks that option, other words are the answer
+        // as written. A command (`/`) or a line for the shell (`!`) answers
+        // nothing, nor do words once the person dismissed the form, as Esc
+        // makes them their own in a window. Sent again under its key, a
+        // prompt answers what it answered first.
+        let resent = key.and_then(|key| state.answered_by.get(key).cloned());
+        let answering = match resent {
+            Some(ask) => Some((None, ask, true)),
+            None if opened && answers_words(&text) => {
+                (state.waiting_question(&agent.out)).map(|(form, ask)| (Some(form), ask, false))
+            }
+            None => None,
+        };
         let Some(bound) = &state.bound else {
             return Err((FAILED, "the thread has no bot".into()));
         };
@@ -2041,6 +2081,19 @@ impl Session {
         project::wrote_to(bound.client.store(), &bound.workspace, &bound.bot);
         state.sending += 1;
         drop(state);
+        // Read as it goes, as a pick is: one answered meanwhile, anywhere,
+        // leaves the words the person's own.
+        let answering = match answering {
+            Some((form, ask, true)) => Some((form, ask)),
+            Some((form, ask, false)) => match crate::repick::check(&client, &bot, &ask).await {
+                crate::repick::Verdict::Send(ask) => Some((form, *ask)),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some((_, ask)) = &answering {
+            asked["prompt"] = json!(asks::answer(ask, &text));
+        }
         let reply = submit_again(&client, asked, key.is_some()).await;
         let mut state = self.state.lock().await;
         state.sending -= 1;
@@ -2051,6 +2104,22 @@ impl Session {
             }
             Err(error) => return Err((FAILED, error.to_string())),
         };
+        // Answered: its form is taken back, the answer stands for a resend,
+        // and its deadline goes once the answer opened a turn, as a
+        // window's answer lets it go ([`crate::answer_once`]).
+        if let Some((form, ask)) = answering {
+            if let Some(form) = form {
+                state.questions.retain(|(id, _)| *id != form);
+                agent.out.withdraw(form);
+            }
+            if let Some(key) = key {
+                state.answered_by.insert(key.to_owned(), ask.clone());
+            }
+            if reply["turn"].is_i64() {
+                let bot = bot.clone();
+                tokio::task::spawn_blocking(move || asks::let_deadline_go(&bot, &ask.id));
+            }
+        }
         // Moved by this message: the next goes where it went.
         if let Some(bound) = &mut state.bound
             && moving.is_some()
@@ -2650,7 +2719,7 @@ impl Session {
                     && !ask.options.is_empty()
                     && state.asked.insert(ask.id.clone())
                 {
-                    let asked = state.form(out, form(id, &ask, Some(&shown_call)));
+                    let asked = state.question(out, &ask, form(id, &ask, Some(&shown_call)));
                     let lead = (bot, state.bound.as_ref().and_then(|b| b.bot_id));
                     let (agent, session) = (agent.clone(), self.id.clone());
                     tokio::spawn(async move { elicit(asked, &agent, &session, lead, &ask).await });
@@ -2938,7 +3007,10 @@ impl Session {
                     continue;
                 }
                 let bot_id = state.bound.as_ref().and_then(|b| b.bot_id);
-                (state.form(&agent.out, form(&self.id, &ask, None)), bot_id)
+                (
+                    state.question(&agent.out, &ask, form(&self.id, &ask, None)),
+                    bot_id,
+                )
             };
             let (agent, session, lead) = (agent.clone(), self.id.clone(), (bot.to_owned(), bot_id));
             tokio::spawn(async move { elicit(asked, &agent, &session, lead, &ask).await });
@@ -4173,6 +4245,14 @@ fn idempotency(params: &Value) -> Result<Option<&str>, String> {
     }
 }
 
+/// Whether a prompt's words answer a question waiting on its form, as
+/// they would in a window's composer: words, but not a command (`/`), a
+/// line for the shell (`!`), or nothing.
+fn answers_words(text: &str) -> bool {
+    let text = text.trim_start();
+    !text.is_empty() && !text.starts_with(['/', '!'])
+}
+
 /// The daemon's request id for a prompt's idempotency key: one way, so
 /// the key itself is kept nowhere.
 fn keyed(key: &str) -> String {
@@ -5053,6 +5133,149 @@ mod tests {
         }
     }
 
+    /// A daemon with `history` (as [`crate::tests::asked_history`] writes
+    /// it) that keeps every `submit`, and a session of `shop.lead` on it
+    /// with that history's "Ship it?" put to the person as a form: the
+    /// form's request id.
+    async fn shop_with_a_question_waiting(
+        answered: bool,
+    ) -> (
+        Arc<Agent>,
+        Arc<Session>,
+        asks::Ask,
+        i64,
+        Arc<Mutex<Vec<Value>>>,
+    ) {
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let seen = submitted.clone();
+        let history = crate::tests::asked_history(answered, false);
+        let client = crate::tests::daemon_answering(move |request| {
+            if let Some(read) = crate::tests::history_read(&history, request) {
+                return read;
+            }
+            match request["op"].as_str() {
+                Some("submit") => {
+                    seen.lock().unwrap().push(request.clone());
+                    json!({"message": 9, "turn": 9})
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        let agent = test_agent();
+        let session = bound_session(&agent, "s1", client, "shop.lead", None);
+        let ask = asks::call(
+            "ask:4/c1",
+            &json!({"question": "Ship it?", "why": "w",
+                "options": [{"label": "Now", "explanation": "e"},
+                            {"label": "Later", "explanation": "e"}]}),
+        )
+        .unwrap();
+        let _answer =
+            (session.state.lock().await).question(&agent.out, &ask, form("s1", &ask, None));
+        let put = written(&agent);
+        let id = (put.iter())
+            .find(|m| m["method"] == "elicitation/create")
+            .and_then(|m| m["id"].as_i64())
+            .expect("the form is put");
+        (agent, session, ask, id, submitted)
+    }
+
+    fn words_of(text: &str, key: Option<&str>) -> Value {
+        let mut params = json!({"sessionId": "s1", "prompt": [{"type": "text", "text": text}]});
+        if let Some(key) = key {
+            params["idempotencyKey"] = json!(key);
+        }
+        params
+    }
+
+    /// Words the person sends while one of the lead's questions waits on
+    /// its form answer it, as words sent with a question in a window's
+    /// composer do: as written, or a number picking that option, and the
+    /// form is taken back. A command answers nothing and leaves it waiting.
+    #[tokio::test]
+    async fn words_sent_while_a_question_waits_on_its_form_answer_it() {
+        for (typed, answers) in [
+            ("Later, once the freeze ends", true),
+            ("2", true),
+            ("/status", false),
+        ] {
+            let (agent, session, ask, form, submitted) = shop_with_a_question_waiting(false).await;
+            session
+                .prompt(&agent, &words_of(typed, None))
+                .await
+                .unwrap();
+            let sent = submitted.lock().unwrap()[0]["prompt"].clone();
+            let took_back = (written(&agent).iter())
+                .any(|m| m["method"] == "$/cancel_request" && m["params"]["requestId"] == form);
+            match answers {
+                true => {
+                    assert_eq!(sent, json!(asks::answer(&ask, typed)), "{typed}");
+                    assert!(took_back, "{typed}");
+                    assert!(session.state.lock().await.questions.is_empty());
+                }
+                false => {
+                    assert_eq!(sent, json!(typed));
+                    assert!(!took_back);
+                    assert_eq!(session.state.lock().await.questions.len(), 1);
+                }
+            }
+        }
+        assert_eq!(
+            asks::answer(
+                &asks::call(
+                    "ask:4/c1",
+                    &json!({"question": "Ship it?", "why": "w",
+                    "options": [{"label": "Now"}, {"label": "Later"}]})
+                )
+                .unwrap(),
+                "2"
+            ),
+            "You asked (ask:4/c1): Ship it?\n\nLater"
+        );
+    }
+
+    /// Words are the person's own, answering nothing, once they dismissed
+    /// the form (as Esc makes them in a window), or once the question was
+    /// answered elsewhere meanwhile.
+    #[tokio::test]
+    async fn words_answer_no_question_dismissed_or_answered_elsewhere() {
+        let (agent, session, _, form, submitted) = shop_with_a_question_waiting(false).await;
+        agent
+            .out
+            .answered(json!({"id": form, "result": {"action": "decline"}}));
+        session
+            .prompt(&agent, &words_of("Later", None))
+            .await
+            .unwrap();
+        assert_eq!(submitted.lock().unwrap()[0]["prompt"], "Later");
+        let (agent, session, _, _, submitted) = shop_with_a_question_waiting(true).await;
+        session
+            .prompt(&agent, &words_of("Later", None))
+            .await
+            .unwrap();
+        assert_eq!(submitted.lock().unwrap()[0]["prompt"], "Later");
+    }
+
+    /// A prompt sent again under its key answers what it answered first,
+    /// though its form was taken back, so the daemon sees the same message.
+    #[tokio::test]
+    async fn a_resent_answer_answers_again_as_first_sent() {
+        let (agent, session, ask, _, submitted) = shop_with_a_question_waiting(false).await;
+        for _ in 0..2 {
+            session
+                .prompt(&agent, &words_of("Later", Some("k1")))
+                .await
+                .unwrap();
+        }
+        let submitted = submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 2);
+        for sent in submitted.iter() {
+            assert_eq!(sent["prompt"], json!(asks::answer(&ask, "Later")));
+            assert_eq!(sent["request_id"], submitted[0]["request_id"]);
+        }
+    }
+
     #[tokio::test]
     async fn a_prompt_in_line_is_the_sessions_work_until_it_ends() {
         let agent = test_agent();
@@ -5526,7 +5749,7 @@ mod tests {
             .state
             .lock()
             .await
-            .form(&agent.out, json!({"sessionId": "s1"}));
+            .put(&agent.out, json!({"sessionId": "s1"}));
         written(&agent);
         session.stop(&agent.out);
         let said = written(&agent);
