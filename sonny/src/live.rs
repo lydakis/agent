@@ -95,10 +95,20 @@ pub struct Filled {
     pub looked: Instant,
 }
 
+/// A template as a note or block shows it: as last filled, or not yet,
+/// asked at that instant.
+pub enum Shown<'a> {
+    Filled(&'a Filled),
+    Reading(Instant),
+}
+
 /// A window's live templates as last filled, by a key of its own.
 #[derive(Default)]
 pub struct Watch {
     filled: HashMap<String, Filled>,
+    /// When each template was first asked for, which the sign before its
+    /// first fill counts from.
+    asked: std::sync::Mutex<HashMap<String, Instant>>,
     /// Each file a look this moment found, so a file many read is looked
     /// at once: kept no longer than a look takes.
     stamps: HashMap<PathBuf, Stamp>,
@@ -109,6 +119,18 @@ impl Watch {
     /// `key` as last filled.
     pub fn get(&self, key: &str) -> Option<&Filled> {
         self.filled.get(key)
+    }
+
+    /// `key` as last filled, or, before its first fill, since when it
+    /// was first asked for.
+    pub fn shown(&self, key: &str) -> Shown<'_> {
+        match self.filled.get(key) {
+            Some(filled) => Shown::Filled(filled),
+            None => {
+                let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                Shown::Reading(*asked.entry(key.to_owned()).or_insert_with(Instant::now))
+            }
+        }
     }
 
     /// Whether `key` is due a look: never filled, filled from another
@@ -199,6 +221,7 @@ impl Watch {
             looked: now,
         };
         self.filled.insert(key.to_owned(), filled);
+        (self.asked.lock().unwrap_or_else(|e| e.into_inner())).remove(key);
         changed
     }
 
@@ -216,14 +239,20 @@ impl Watch {
 /// `folder`: what it follows, its text cut at `most` lines, then why its
 /// last fill failed, when it did; `…` before its first fill.
 pub fn lines(
-    filled: Option<&Filled>,
+    shown: Shown,
     width: usize,
     folder: &Path,
     most: usize,
     lead: &'static str,
 ) -> Vec<Line<'static>> {
-    let Some(filled) = filled else {
-        return vec![Line::from(format!("{lead}…")).dim()];
+    let filled = match shown {
+        Shown::Filled(filled) => filled,
+        Shown::Reading(since) => {
+            return vec![Line::from(vec![
+                Span::raw(lead),
+                crate::reading::sign(since),
+            ])];
+        }
     };
     let mut out = follows(&filled.reads, &filled.folder, width, lead);
     if let Some(text) = &filled.text {
@@ -315,12 +344,12 @@ fn follows(reads: &Reads, folder: &Path, width: usize, lead: &'static str) -> Ve
 
 /// A block in the conversation: its first row, `◇ live`, then its rows
 /// as last filled, `width` wide, files read from `folder`.
-pub fn block(filled: Option<&Filled>, width: usize, folder: &Path) -> Vec<Line<'static>> {
+pub fn block(shown: Shown, width: usize, folder: &Path) -> Vec<Line<'static>> {
     let mut rows = vec![Line::from(vec![
         Span::raw("◇ ").dim(),
         Span::raw("live").fg(Color::Cyan),
     ])];
-    rows.extend(lines(filled, width, folder, LINES, "  "));
+    rows.extend(lines(shown, width, folder, LINES, "  "));
     rows
 }
 
@@ -373,7 +402,7 @@ mod tests {
         let filled = watch.get("a").unwrap();
         assert_eq!(filled.text.as_deref(), Some("PR is merged"));
         assert!(filled.error.as_deref().unwrap().contains("not JSON"));
-        let rows: Vec<String> = block(Some(filled), 60, &dir)
+        let rows: Vec<String> = block(Shown::Filled(filled), 60, &dir)
             .iter()
             .map(crate::transcript::seen)
             .collect();

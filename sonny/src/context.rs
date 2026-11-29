@@ -242,6 +242,20 @@ const GAP: usize = 3;
 /// fills it, a cell to each hundredth, as Claude Code's `/context` draws
 /// one, with the parts listed beside it (under it when too narrow), each
 /// after its cell; then each part's tokens and what it is.
+/// The card before the agent's record is read: its head, then
+/// `reading…` where the total will be, or why it could not be read.
+pub fn before(name: &str, before: crate::reading::Before) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(vec![
+        Span::raw(" "),
+        Span::raw(name.to_owned()).bold(),
+    ])];
+    lines.extend(crate::reading::lines(before).into_iter().map(|mut line| {
+        line.spans.insert(0, Span::raw(" "));
+        line
+    }));
+    lines
+}
+
 pub fn card(name: &str, parts: &Parts, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(vec![
         Span::raw(" "),

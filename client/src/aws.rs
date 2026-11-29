@@ -1394,7 +1394,7 @@ exit 252
     /// Stale keys keep signing while one background run re-resolves them,
     /// and a failed run is not repeated within the interval. Expired keys
     /// wait for a run and fail with the CLI's reason, or at once when a run
-    /// has just failed.
+    /// has just failed; past the interval, a login made meanwhile is used.
     #[tokio::test]
     async fn stale_keys_refresh_in_the_background_and_failures_wait_their_turn() {
         let dir = std::env::temp_dir().join(format!("agent-aws-refresh-{}", std::process::id()));
@@ -1455,6 +1455,14 @@ echo '{{"Version":1,"AccessKeyId":"FRESH","SecretAccessKey":"S"}}'"#,
         let error = aws.current().await.unwrap_err();
         assert_eq!(error.code, "provider_aws_credentials_expired");
         assert_eq!(runs(), 3);
+
+        // A login made while the turn is held: its next try, after the
+        // hold's wait (a minute at least, past the interval), asks the CLI
+        // again and signs with what it gives.
+        std::fs::write(&fresh, "").unwrap();
+        *aws.refresh.lock().await = Some(Instant::now() - RELOAD_INTERVAL);
+        assert_eq!(aws.current().await.unwrap().access, "FRESH");
+        assert_eq!(runs(), 4);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

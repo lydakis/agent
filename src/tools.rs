@@ -2973,7 +2973,7 @@ impl Registry {
                 // Held until the command and the sandbox around it are
                 // gone, and taken before the slot, so no slot waits on it.
                 let mut hold = crate::sandbox::hold_for(sandbox.as_deref()).await;
-                let _slot = match held {
+                let slot = match held {
                     Some(slot) => slot,
                     None => registry
                         .slots
@@ -2994,6 +2994,7 @@ impl Registry {
                     hold.as_mut(),
                     spill.as_ref(),
                     Some(&place.peek),
+                    slot,
                 )
                 .await?
             };
@@ -3045,7 +3046,7 @@ impl Registry {
                 // The slot and the sandbox's hold go once the command is
                 // done.
                 let (mut stdout, mut stderr, exit, elapsed) = {
-                    let _slot = slot.map_err(|_| Error::new("tool_scheduler_closed"))?;
+                    let slot = slot.map_err(|_| Error::new("tool_scheduler_closed"))?;
                     let mut held = crate::sandbox::hold_for(sandbox.as_deref()).await;
                     shell(
                         &command,
@@ -3057,6 +3058,7 @@ impl Registry {
                         held.as_mut(),
                         spill.as_ref(),
                         Some(&peek),
+                        slot,
                     )
                     .await?
                 };
@@ -4638,14 +4640,6 @@ async fn watch_detached(
         }
         None => (None, None, None),
     };
-    let end = async || {
-        if sandboxed {
-            end_namespace(pid).await;
-        }
-        // SAFETY: kill with a negative pid signals the process group setsid
-        // made this command lead; it touches no memory.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-    };
     // How it ended, once it did: the leader's own status, when this daemon
     // is its parent, and what ended it otherwise.
     let mut ended: Option<Result<Option<std::process::ExitStatus>>> = None;
@@ -4658,11 +4652,11 @@ async fn watch_detached(
         while ended.is_none() && runs().await {
             tokio::select! {
                 Ok(()) = pulls.changed() => {
-                    end().await;
+                    end_detached(pid, sandboxed, None).await;
                     ended = Some(Err(stopped_by_pause()));
                 }
                 kill = stop_sent(&mut stop) => {
-                    end().await;
+                    end_detached(pid, sandboxed, None).await;
                     ended = Some(Err(stopped(kill)));
                 }
                 () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
@@ -4674,12 +4668,12 @@ async fn watch_detached(
             // it says of how it went.
             status = child.wait() => Some(Ok(status.ok())),
             Ok(()) = pulls.changed() => {
-                end().await;
+                end_detached(pid, sandboxed, Some(&mut child)).await;
                 let _ = child.wait().await;
                 Some(Err(stopped_by_pause()))
             }
             kill = stop_sent(&mut stop) => {
-                end().await;
+                end_detached(pid, sandboxed, Some(&mut child)).await;
                 let _ = child.wait().await;
                 Some(Err(stopped(kill)))
             }
@@ -4711,11 +4705,11 @@ async fn watch_detached(
         }
         tokio::select! {
             Ok(()) = pulls.changed() => {
-                end().await;
+                end_detached(pid, sandboxed, None).await;
                 ended = Some(Err(stopped_by_pause()));
             }
             kill = stop_sent(&mut stop) => {
-                end().await;
+                end_detached(pid, sandboxed, None).await;
                 ended = Some(Err(stopped(kill)));
             }
             () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
@@ -4740,6 +4734,30 @@ async fn watch_detached(
             json!({"exit_code":null,"wall_time_ms":wall_time_ms}).to_string(),
         )),
     });
+}
+
+/// Stop detached command `pid`: SIGTERM, then SIGKILL to what is left of
+/// its group and, `sandboxed`, its namespace, once its leader has exited,
+/// when this daemon started it, its `child`, or `STOP_GRACE` has passed.
+#[cfg(unix)]
+async fn end_detached(pid: u32, sandboxed: bool, child: Option<&mut tokio::process::Child>) {
+    let group = pid as i32;
+    terminate(group, sandboxed).await;
+    let reaped = match child {
+        Some(child) => tokio::time::timeout(STOP_GRACE, child.wait()).await.is_ok(),
+        None => {
+            tokio::time::sleep(STOP_GRACE).await;
+            false
+        }
+    };
+    // bubblewrap exits once its namespace's init has: a leader reaped
+    // left no namespace, and its pid's children are no longer its own.
+    if sandboxed && !reaped {
+        end_namespace(pid).await;
+    }
+    // SAFETY: kill with a negative pid signals the process group setsid
+    // made this command lead; it touches no memory.
+    unsafe { libc::kill(-group, libc::SIGKILL) };
 }
 
 /// Until a stop comes on a detached command's handle; never without one,
@@ -4907,11 +4925,7 @@ fn group_members(group: i32) -> Members {
 /// dies; killing that init ends every process in the namespace.
 #[cfg(target_os = "linux")]
 async fn end_namespace(pid: u32) {
-    // Read off the runtime thread, as every file is.
-    let children = tokio::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).await;
-    for init in
-        (children.unwrap_or_default().split_whitespace()).filter_map(|c| c.parse::<i32>().ok())
-    {
+    for init in namespace_inits(pid).await {
         // SAFETY: kill only signals the process; it touches no memory.
         unsafe { libc::kill(init, libc::SIGKILL) };
     }
@@ -4919,6 +4933,44 @@ async fn end_namespace(pid: u32) {
 /// sandbox-exec runs the command in its own place: its group is the command's.
 #[cfg(all(unix, not(target_os = "linux")))]
 async fn end_namespace(_: u32) {}
+
+/// The init of each pid namespace bubblewrap, the process `pid`, started:
+/// its children.
+#[cfg(target_os = "linux")]
+async fn namespace_inits(pid: u32) -> Vec<i32> {
+    // Read off the runtime thread, as every file is.
+    let children = tokio::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).await;
+    (children.unwrap_or_default().split_whitespace())
+        .filter_map(|c| c.parse::<i32>().ok())
+        .collect()
+}
+
+/// How long a stopped command has to end after SIGTERM before SIGKILL ends
+/// what is left of its group: Codex's grace for a cancelled command. A
+/// command that reaches its timeout gets none, as in Codex.
+#[cfg(unix)]
+const STOP_GRACE: Duration = Duration::from_millis(50);
+
+/// Ask the command whose process group `group` leads to stop: SIGTERM to
+/// its group. Sandboxed on Linux, the group is bubblewrap's, which SIGTERM
+/// would end at once and the namespace with it, before the command could
+/// act on it; the command runs in the group its namespace's init leads, in
+/// a session of its own, and that group is sent it instead. The init,
+/// which has no handler for it, ignores it; SIGKILL after still ends it.
+#[cfg(unix)]
+async fn terminate(group: i32, sandboxed: bool) {
+    #[cfg(target_os = "linux")]
+    if sandboxed {
+        for init in namespace_inits(group as u32).await {
+            // SAFETY: kill only signals the group; it touches no memory.
+            unsafe { libc::kill(-init, libc::SIGTERM) };
+        }
+        return;
+    }
+    let _ = sandboxed;
+    // SAFETY: kill only signals the group; it touches no memory.
+    unsafe { libc::kill(-group, libc::SIGTERM) };
+}
 
 #[cfg(not(unix))]
 async fn detach(
@@ -4931,6 +4983,91 @@ async fn detach(
     _: Option<Tracked>,
 ) -> Result<Detached> {
     fail("shell_platform_unsupported")
+}
+
+/// A running command's process group, which a stop ends as Codex ends a
+/// cancelled command: dropped with the future that runs it, it is sent
+/// SIGTERM, given `STOP_GRACE` to end, and then SIGKILL, by a task of its
+/// own, since a drop cannot wait. Its pipes stay open through the grace,
+/// read and discarded, so what the command writes as it cleans up neither
+/// blocks it nor ends it with SIGPIPE. With no runtime to run that task,
+/// or once the task itself is dropped, as the daemon ends, SIGKILL goes at
+/// once. Only the group created for this command is signalled; escaped
+/// sessions require external isolation.
+#[cfg(unix)]
+struct ProcessGroup {
+    child: Option<tokio::process::Child>,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    /// 0 once the command has ended and its group was killed.
+    group: i32,
+    sandboxed: bool,
+    /// Whether a drop gives it the grace, or kills it at once.
+    grace: bool,
+    /// Its process slot, given back once its group is killed, after a
+    /// stop's grace too: a command that outlives its call still counts.
+    slot: Option<Slot>,
+}
+
+#[cfg(unix)]
+impl ProcessGroup {
+    async fn stop(mut self) {
+        terminate(self.group, self.sandboxed).await;
+        let drained = async {
+            tokio::join!(discard(self.stdout.as_mut()), discard(self.stderr.as_mut()));
+            std::future::pending::<()>().await
+        };
+        if let Some(child) = &mut self.child {
+            tokio::select! {
+                _ = tokio::time::timeout(STOP_GRACE, child.wait()) => {}
+                () = drained => {}
+            }
+        }
+        // What is left of the group, its leader's end within the grace or
+        // not, as Codex escalates. Nothing is awaited between the leader's
+        // reaping and this.
+        // SAFETY: kill takes no pointers; the group is this command's own.
+        unsafe {
+            libc::kill(-self.group, libc::SIGKILL);
+        }
+        self.group = 0;
+    }
+}
+
+/// Read `pipe` to its end, keeping nothing.
+#[cfg(unix)]
+async fn discard(pipe: Option<&mut (impl AsyncRead + Unpin)>) {
+    let Some(pipe) = pipe else { return };
+    let mut buffer = [0u8; 8192];
+    while matches!(pipe.read(&mut buffer).await, Ok(1..)) {}
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if self.group <= 1 {
+            return;
+        }
+        if self.grace
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let stopping = ProcessGroup {
+                child: self.child.take(),
+                stdout: self.stdout.take(),
+                stderr: self.stderr.take(),
+                group: std::mem::take(&mut self.group),
+                sandboxed: self.sandboxed,
+                grace: false,
+                slot: self.slot.take(),
+            };
+            drop(runtime.spawn(stopping.stop()));
+            return;
+        }
+        // SAFETY: kill takes no pointers; the group is this command's own.
+        unsafe {
+            libc::kill(-self.group, libc::SIGKILL);
+        }
+    }
 }
 
 /// How long a command's pipes are read on for their end once its group is
@@ -4951,25 +5088,9 @@ async fn shell(
     held: Option<&mut crate::sandbox::Hold>,
     spill: Option<&Spill>,
     peek: Option<&Peek>,
+    slot: Slot,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
     use std::process::Stdio;
-    use tokio::process::Child;
-    struct ProcessGroup {
-        child: Child,
-        group: i32,
-    }
-    impl Drop for ProcessGroup {
-        fn drop(&mut self) {
-            // Only the group created for this command. Also runs if the turn's
-            // future is cancelled. Escaped sessions require external isolation.
-            if self.group > 1 {
-                // SAFETY: kill takes no pointers; the group is this command's own.
-                unsafe {
-                    libc::kill(-self.group, libc::SIGKILL);
-                }
-            }
-        }
-    }
     if let Some(peek) = peek {
         peek.runs_in(workspace);
     }
@@ -4989,29 +5110,31 @@ async fn shell(
     }
     let started = tokio::time::Instant::now();
     let group = child.id().ok_or(Error::new("shell_spawn_failed"))? as i32;
-    let mut owned = ProcessGroup { child, group };
-    let mut stdout = owned
+    let mut child = child;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let mut owned = ProcessGroup {
+        child: Some(child),
+        stdout,
+        stderr,
+        group,
+        sandboxed: sandbox.is_some(),
+        grace: true,
+        slot: Some(slot),
+    };
+    let stdout = (owned.stdout.as_mut()).ok_or(Error::new("shell_pipe_failed"))?;
+    let stderr = (owned.stderr.as_mut()).ok_or(Error::new("shell_pipe_failed"))?;
+    let child = owned
         .child
-        .stdout
-        .take()
-        .ok_or(Error::new("shell_pipe_failed"))?;
-    let mut stderr = owned
-        .child
-        .stderr
-        .take()
-        .ok_or(Error::new("shell_pipe_failed"))?;
+        .as_mut()
+        .ok_or(Error::new("shell_spawn_failed"))?;
     let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (mut out, mut err) = (
         Captured::spilling(spill, "stdout", &waiting, peek),
         Captured::spilling(spill, "stderr", &waiting, peek),
     );
     let status = {
-        let reads = async {
-            tokio::try_join!(
-                capture(&mut stdout, &mut out),
-                capture(&mut stderr, &mut err)
-            )
-        };
+        let reads =
+            async { tokio::try_join!(capture(stdout, &mut out), capture(stderr, &mut err)) };
         tokio::pin!(reads);
         // No timeout arms no timer: the command's own end is all it waits on.
         let deadline = async {
@@ -5031,17 +5154,18 @@ async fn shell(
                     done?;
                     read = true;
                 }
-                status = owned.child.wait() => break Some(status?),
+                status = child.wait() => break Some(status?),
                 () = &mut deadline => break None,
             }
         };
-        // Finish cleanup before returning. Drop also covers cancellation,
-        // with Tokio responsible for reaping its killed child.
+        // Finish cleanup before returning: what the command left in its
+        // group, or all of it at its timeout, with no grace, as Codex ends
+        // a command at its timeout. Drop covers cancellation, a stop.
         // SAFETY: kill takes no pointers; the group is this command's own.
         unsafe {
             libc::kill(-group, libc::SIGKILL);
         }
-        let _ = owned.child.wait().await;
+        let _ = child.wait().await;
         owned.group = 0;
         // What the group wrote before it ended is still in the pipes, and
         // is read whatever the wait: the bound is on their end alone, which
@@ -5078,6 +5202,7 @@ async fn shell(
     _: Option<&mut crate::sandbox::Hold>,
     _: Option<&Spill>,
     _: Option<&Peek>,
+    _: Slot,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
     fail("shell_platform_unsupported")
 }

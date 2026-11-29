@@ -3818,6 +3818,7 @@ fn a_turn_held_on_its_call_says_so_and_is_woken_to_try_again() {
             None,
             None,
             (false, None),
+            false,
         )
         .unwrap();
     assert_eq!(entry["event"], "turn_paced");
@@ -3872,6 +3873,7 @@ fn an_ordinary_retry_between_holds_keeps_when_they_began() {
             Some("provider_stream_failed".into()),
             Some(5),
             (false, None),
+            false,
         )
         .unwrap();
     // A retry the provider asked for, not a hold: nothing says held, and
@@ -22740,6 +22742,7 @@ fn paced(db: &mut Database, turn: i64) {
         None,
         None,
         (false, None),
+        false,
     )
     .unwrap();
 }
