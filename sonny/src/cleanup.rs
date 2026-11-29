@@ -529,33 +529,41 @@ async fn tonight(
         keep(home, state)?;
     }
     let id = night.id.unwrap_or_default();
+    // Its agent was deleted, or the daemon no longer reads the handle:
+    // that night is over, as gone, and a later night makes another.
+    let gone = |code: &str| {
+        matches!(code, "invalid_handle" | "bot_not_found")
+            .then(|| json!({"status": "gone", "error": code}))
+    };
+    let mut ended = None;
     if night.handle.is_none() {
         let asked = json!({"bot": night.bot, "bot_id": id,
             "request_id": format!("{SENT_PREFIX}{}", night.n),
             "prompt": agent_client::memory::CLEANUP_ASK, "delivery": "queue", "origin": ORIGIN});
-        let turn = client
-            .request("submit", asked)
-            .await
-            .map_err(|e| e.to_string())?;
-        night.handle = Some(format!("{}/{}", night.bot, turn["message"]));
-        state.running = Some(night.clone());
-        keep(home, state)?;
-    }
-    let handle = night.handle.clone().unwrap_or_default();
-    let waited = client
-        .request(
-            "wait",
-            json!({"handles": [handle], "timeout_ms": RUN_WAIT_MS}),
-        )
-        .await;
-    let result = match waited {
-        Ok(waited) => waited["results"][&handle].clone(),
-        // Its agent was deleted, or the daemon no longer reads the handle:
-        // that night is over, as gone.
-        Err(e) if matches!(e.code.as_str(), "invalid_handle" | "bot_not_found") => {
-            json!({"status": "gone", "error": e.code})
+        match client.request("submit", asked).await {
+            Ok(turn) => {
+                night.handle = Some(format!("{}/{}", night.bot, turn["message"]));
+                state.running = Some(night.clone());
+                keep(home, state)?;
+            }
+            Err(e) => ended = Some(gone(&e.code).ok_or_else(|| e.to_string())?),
         }
-        Err(e) => return Err(e.to_string()),
+    }
+    let result = match ended {
+        Some(result) => result,
+        None => {
+            let handle = night.handle.clone().unwrap_or_default();
+            let waited = client
+                .request(
+                    "wait",
+                    json!({"handles": [handle], "timeout_ms": RUN_WAIT_MS}),
+                )
+                .await;
+            match waited {
+                Ok(waited) => waited["results"][&handle].clone(),
+                Err(e) => gone(&e.code).ok_or_else(|| e.to_string())?,
+            }
+        }
     };
     // Still working past the longest wait: the next night carries it on.
     if result["pending"] == true {
@@ -1029,6 +1037,44 @@ mod tests {
         );
         assert!(!night_of(&home, Some("00ab"), "memory-cleanup", 30));
         assert!(!night_of(&home, Some("00ab"), "p.lead", 30));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_nights_agent_deleted_before_its_ask_went_ends_that_night_not_every_later_one() {
+        let home = home("deleted");
+        std::fs::create_dir_all(memory_root(&home)).unwrap();
+        let client = crate::tests::daemon_answering(|request| match request["op"].as_str() {
+            Some("submit") => json!({"error": "bot_not_found", "detail": "no such bot"}),
+            other => panic!("asked {other:?}"),
+        })
+        .await;
+        let schedule = Schedule {
+            cron: NIGHTLY.into(),
+            model: "openai/mini".into(),
+            effort: None,
+            speed: None,
+        };
+        // A run cut short after its agent was made, before its ask went.
+        let mut state = State {
+            next: 4,
+            running: Some(Night {
+                n: 3,
+                bot: "memory-cleanup-3".into(),
+                id: Some(30),
+                ..Night::default()
+            }),
+            ..State::default()
+        };
+        tonight(&client, &home, &schedule, &mut state)
+            .await
+            .unwrap();
+        assert!(state.running.is_none());
+        let last = state.last.as_ref().unwrap();
+        assert_eq!(
+            (last.n, last.ended.as_deref()),
+            (3, Some("gone: bot_not_found"))
+        );
         std::fs::remove_dir_all(home).unwrap();
     }
 
