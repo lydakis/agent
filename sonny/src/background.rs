@@ -4295,7 +4295,7 @@ pub(crate) mod tests {
             "bot_id": 1, "by": null,
             "if": "git -C /nowhere/calc log --since=1.day --oneline | grep -q .",
             "checked": {"gate": "no", "checked_ms": now - 120_000},
-            "runs": 5, "ticks": 2, "sent": 1, "until": "2026-12-01 09:00",
+            "runs": 5, "ticks": 2, "sent": 1, "until": "2099-12-01 09:00",
             "message": "Run the full test suite on main.\nOtherwise say nothing.",
             "last": {"outcome": "sent", "fired_ms": now - 9 * 3_600_000, "handle": "h1",
                 "turn_status": "completed"}});
@@ -4312,7 +4312,7 @@ pub(crate) mod tests {
         let soon = (now_ms() / 1000) as i64 + 15 * 3600 + 30;
         view.next_run = Some(soon);
         let local = trigger::local(soon);
-        let until = trigger::date(trigger::moment("2026-12-01 09:00").unwrap());
+        let until = trigger::date(trigger::moment("2099-12-01 09:00").unwrap());
         assert_eq!(
             page_text(&mut view, 60),
             [
