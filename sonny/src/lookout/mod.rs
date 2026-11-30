@@ -758,7 +758,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
         senders: HashMap::new(),
         askers: HashMap::new(),
         resume: marks(&settings.store).0,
-        replayed: None,
+        read: None,
         replay: marks(&settings.store).1,
         kept: told_marks(&settings.store),
         in_flight: HashMap::new(),
@@ -914,10 +914,11 @@ struct Service {
     bouncing: HashMap<Bounce, Telling>,
     /// Where the last lookout left off: events after it are news.
     resume: Option<i64>,
-    /// How far a first replay got, with no lookout before it to leave off:
-    /// one a lag cuts short goes on from there, as a consumer goes on
-    /// from its last offset, rather than reading the whole log again.
-    replayed: Option<i64>,
+    /// The newest event this lookout handled, replayed or live: what came
+    /// up to it is in memory, so a reconnect goes on after it, as a
+    /// consumer goes on from its last offset, rather than reading again
+    /// what a lag cut short and being cut short there again.
+    read: Option<i64>,
     /// Where the last lookout's stream starts again: before the oldest turn
     /// still under way then, so what each said before it ends is known.
     replay: Option<i64>,
@@ -1010,13 +1011,12 @@ fn replaced(seated: &Value, listed: &Value) -> bool {
     id(seated).is_some() && id(listed).is_some() && id(seated) != id(listed)
 }
 
-/// Where the stream starts again: before the oldest of where the last
-/// lookout left off and the oldest turn still under way; with neither, as
-/// far as a first replay got, or the start.
-fn follow_after(resume: Option<i64>, replay: Option<i64>, replayed: Option<i64>) -> i64 {
-    ([resume, replay].into_iter().flatten().min())
-        .or(replayed)
-        .unwrap_or(0)
+/// Where the stream starts again: before the oldest of where the news
+/// told ends (`resume`), what must be read again (`replay`: at a restart
+/// the oldest turn still under way, at a reconnect a bounce under way)
+/// and what this lookout read already (`read`); with none, the start.
+fn follow_after(resume: Option<i64>, replay: Option<i64>, read: Option<i64>) -> i64 {
+    ([resume, replay, read].into_iter().flatten().min()).unwrap_or(0)
 }
 
 impl Service {
@@ -1068,22 +1068,20 @@ impl Service {
         // News from before the oldest not told yet, as a restart would: a
         // message whose read the dropped connection cut short is read
         // again. What came before was told, or seen live by this lookout,
-        // so the stream starts after it, or before the oldest turn still
-        // under way, whose events are history: never the whole log again.
-        // Only a lookout with no cursor yet reads it all, once: one a lag
-        // cuts short goes on from where it got to.
+        // so the stream starts after it. A restart starts before the oldest
+        // turn still under way, whose events are history it no longer
+        // holds; a reconnect holds them, and goes on after what it read.
         self.resume = self.floor().or(self.resume);
         self.mark_told();
         self.ended_unseen(&bots);
         // The listing is in `records` now: let it go rather than hold a
         // second copy of every bot for as long as the lookout watches.
         drop(bots);
-        let replay = match self.started {
-            true => self.replay,
-            false => self.replay_floor(),
+        let after = match self.started {
+            true => follow_after(self.resume, self.replay, None),
+            false => follow_after(self.resume, self.bounces_floor(), self.read),
         };
         self.started = false;
-        let after = follow_after(self.resume, replay, self.replayed);
         let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
         if let Err(error) = client.request("follow", follow).await {
             println!(
@@ -1172,8 +1170,8 @@ impl Service {
                     if live && cursor > self.cursor {
                         self.cursor = cursor;
                     }
-                    if !live && self.resume.is_none() && cursor > self.replayed {
-                        self.replayed = cursor;
+                    if cursor > self.read {
+                        self.read = cursor;
                     }
                     if let (Some("created" | "forked"), Some(name)) =
                         (event["event"].as_str(), event["bot"].as_str())
@@ -2197,6 +2195,14 @@ impl Service {
     fn replay_floor(&self) -> Option<i64> {
         (self.in_flight.values().copied())
             .chain((self.bouncing.values()).filter_map(|telling| telling.began))
+            .min()
+            .map(|at| at - 1)
+    }
+
+    /// Just before the oldest turn whose bounce is under way: a reconnect
+    /// drops its note, and its start says whose message it carried.
+    fn bounces_floor(&self) -> Option<i64> {
+        (self.bouncing.values().filter_map(|telling| telling.began))
             .min()
             .map(|at| at - 1)
     }
@@ -4122,15 +4128,124 @@ mod tests {
     }
 
     #[test]
-    fn a_first_replay_a_lag_cuts_short_goes_on_from_where_it_got_to() {
+    fn a_replay_a_lag_cuts_short_goes_on_from_where_it_got_to() {
         // No lookout before it and nothing under way: from the start, once.
         assert_eq!(follow_after(None, None, None), 0);
         assert_eq!(follow_after(None, None, Some(4_096)), 4_096);
-        // A turn under way still has its start read again.
+        // A bounce under way still has its start read again.
         assert_eq!(follow_after(None, Some(1_500), Some(4_096)), 1_500);
-        // Where the last lookout left off says, as it always did.
-        assert_eq!(follow_after(Some(9_000), None, Some(4_096)), 9_000);
+        // A replay cut short before the news goes on from what it read.
+        assert_eq!(follow_after(Some(9_000), None, Some(4_096)), 4_096);
+        // News not told yet is read again.
+        assert_eq!(follow_after(Some(9_000), None, Some(9_500)), 9_000);
+        // A restart: before the oldest turn under way.
         assert_eq!(follow_after(Some(9_000), Some(8_000), None), 8_000);
+    }
+
+    /// A stand-in daemon for one connection: it lists `bots`, answers
+    /// every other request with `{}`, sends where each follow asked to
+    /// start, and after a follow sends `events` with cursors after it, then
+    /// lets the connection go, as a lag cuts a replay short.
+    async fn replaying(
+        bots: Value,
+        events: Vec<Value>,
+        asked: tokio::sync::mpsc::UnboundedSender<i64>,
+    ) -> (Arc<Client>, agent_client::Events) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lookout-replay-{}-{}",
+            std::process::id(),
+            STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let result = match request["op"].as_str() {
+                    Some("bots") => json!({"bots": bots, "next_after": null}),
+                    _ => json!({}),
+                };
+                let answer = json!({"id": request["id"], "result": result});
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+                if request["op"] == "follow" {
+                    let after = request["after"].as_i64().unwrap();
+                    let _ = asked.send(after);
+                    for (at, mut event) in (after + 1..).zip(events) {
+                        event["cursor"] = json!(at);
+                        write
+                            .write_all(format!("{event}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    // Let go, as for a lag.
+                    return;
+                }
+            }
+        });
+        Client::connect(&socket).await.unwrap()
+    }
+
+    /// The replay loop of a lookout started again behind a turn long under
+    /// way: its stream starts before that turn, and a lag cuts the replay
+    /// short before the news. Each reconnect went back to the same turn's
+    /// start, was cut short again and never went live, its sources never
+    /// read. A reconnect goes on after what it read, and gets live.
+    #[tokio::test]
+    async fn a_replay_cut_short_behind_a_turn_long_under_way_goes_on_and_gets_live() {
+        let dir = std::env::temp_dir().join(format!("lookout-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut service = service(dir.join("state.sqlite"), &[]);
+        // The last lookout told news up to 500; calc.fix's turn 7, which
+        // calc.lead's message started at 101, is still under way.
+        (service.started, service.live, service.replay_over) = (true, false, false);
+        (service.resume, service.replay) = (Some(500), Some(100));
+        let bots = json!([{"name": "calc.lead", "bot_id": 1},
+            {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead", "running_turn": 7}]);
+        let started = json!({"event": "accepted", "bot": "calc.fix", "turn": 7,
+            "data": {"from": {"bot": "calc.lead", "turn": 1, "bot_id": 1}}});
+        let filler = |n: i64| {
+            json!({"event": "turn_finished", "bot": "other", "turn": n,
+            "data": {"status": "completed"}})
+        };
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        // Each connection carries 150 events before the lag lets it go.
+        let mut first = vec![started];
+        first.extend((0..149).map(filler));
+        let (client, events) = replaying(bots.clone(), first, asked.clone()).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(100));
+        assert!(service.in_flight.contains_key(&("calc.fix".to_owned(), 7)));
+        assert!(!service.live);
+        let mut follows = Vec::new();
+        for _ in 0..4 {
+            let (client, events) =
+                replaying(bots.clone(), (0..150).map(filler).collect(), asked.clone()).await;
+            service.watch(client, events, &mut from_sources).await;
+            follows.push(afters.recv().await.unwrap());
+        }
+        // On from where each got to, not from 100 again; past 500 the news
+        // makes it live, the turn under way still known.
+        assert_eq!(follows, [250, 400, 550, 700]);
+        assert!(service.live);
+        assert!(service.in_flight.contains_key(&("calc.fix".to_owned(), 7)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn lookout() -> Lookout {
@@ -4614,7 +4729,7 @@ mod tests {
             saved: None,
             kept: HashMap::new(),
             resume: None,
-            replayed: None,
+            read: None,
             replay: None,
             in_flight: HashMap::new(),
             bouncing: HashMap::new(),
