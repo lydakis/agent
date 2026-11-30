@@ -1074,8 +1074,8 @@ impl Service {
         if let Some(read) = self.read {
             let resume = self.resume;
             for lookout in self.lookouts.values_mut() {
-                lookout.told_to = (lookout.told_to.max(Some(read)))
-                    .filter(|mark| resume.is_none_or(|resume| *mark > resume));
+                lookout.read_to =
+                    Some(read).filter(|read| resume.is_none_or(|resume| *read > resume));
             }
         }
         self.ended_unseen(&bots);
@@ -2075,7 +2075,7 @@ impl Service {
         self.live = true;
         for lookout in self.lookouts.values_mut() {
             // One whose own mark is ahead goes live once the stream passes it.
-            lookout.live = lookout.told_to.is_none();
+            lookout.live = lookout.told_to.is_none() && lookout.read_to.is_none();
         }
     }
 
@@ -2472,6 +2472,11 @@ struct Lookout {
     /// connection dropped, while the stream is still behind it: what
     /// comes at or before it is history to this subscriber.
     told_to: Option<i64>,
+    /// Up to where it heard before the connection dropped, while the
+    /// stream is still behind it: history to it, held in memory. Never
+    /// kept as told: reads cut short there are owed still, and a restart
+    /// reads their events again.
+    read_to: Option<i64>,
     /// What the subscriber is to hear, oldest first.
     heard: Vec<sources::Heard>,
     /// How many of those wait at most (`sonny.lookout_waiting`), 0 for no
@@ -2555,6 +2560,7 @@ impl Lookout {
             refused: None,
             from: None,
             told_to: None,
+            read_to: None,
             heard: Vec::new(),
             waiting: WAITING,
             unkept: Unkept::default(),
@@ -2764,13 +2770,13 @@ impl Lookout {
     /// The first past it makes what it hears news again, once the stream
     /// is `live`. One with no cursor is never replayed.
     fn told_before(&mut self, at: Option<i64>, live: bool) -> bool {
-        let (Some(mark), Some(at)) = (self.told_to, at) else {
+        let (Some(mark), Some(at)) = (self.told_to.max(self.read_to), at) else {
             return false;
         };
         if at <= mark {
             return true;
         }
-        self.told_to = None;
+        (self.told_to, self.read_to) = (None, None);
         self.live = live;
         false
     }
@@ -2778,7 +2784,7 @@ impl Lookout {
     /// The replay is over: nothing it hears now was told before.
     fn caught_up(&mut self) {
         self.replay_over = true;
-        if self.told_to.take().is_some() {
+        if self.told_to.take().is_some() | self.read_to.take().is_some() {
             self.live = true;
         }
     }
@@ -4338,9 +4344,18 @@ mod tests {
         }
         assert_eq!(follows, [100, 250, 400, 550, 700]);
         assert!(service.live);
-        // Every reply read, once, still under way, and the restart mark
-        // before the oldest.
+        // One more cut short before any event: what it heard is history to
+        // it, but no mark kept for a restart passes a read still owed.
+        let (client, events) = replaying(bots.clone(), Vec::new(), asked.clone()).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(850));
+        let floor = service.floor();
+        assert_eq!(floor, Some(100));
+        let cursor = service.cursor;
         let lookout = &service.lookouts["calc.lead"];
+        assert_eq!(lookout.read_to, Some(850));
+        assert!(lookout.mark(cursor) <= floor);
+        // Every reply read, once, still under way or cut short.
         let mut orders: Vec<i64> = (lookout.reading.iter())
             .map(|(_, pending)| pending.order)
             .chain(
@@ -4353,7 +4368,6 @@ mod tests {
             .collect();
         orders.sort_unstable();
         assert_eq!(orders, (101..=850).collect::<Vec<i64>>());
-        assert_eq!(service.floor(), Some(100));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
