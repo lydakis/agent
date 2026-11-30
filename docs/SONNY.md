@@ -1986,8 +1986,8 @@ The host's agents see each linked machine by name:
   `upload` goes the other way: checked and read on the host as the agent
   may read it, it is sent with the call (up to 30 MB a call), and the
   linked machine hands the browser a copy under the file's own name, kept
-  only until the agent's session closes or its browser idles out, since a
-  page reads it when it sends the form. The linked machine reads no file
+  until the agent's browser session there has gone 30 minutes without a
+  call, since a page reads it when it sends the form. The linked machine reads no file
   of its own for the agent.
 - `desktop` takes `machine` while that machine's agents could use its
   desktop (agent-desktop is installed there and it shows a desktop). The

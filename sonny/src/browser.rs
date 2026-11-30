@@ -760,8 +760,9 @@ const UPLOADED: &str = "sonny-upload-";
 
 /// Each session's files staged for its uploads over a link, with when it
 /// last called. A page reads an uploaded file when it sends it, in a
-/// later command or call, so they stay until the session closes, or has
-/// not called for as long as its browser stays ([`LINK_IDLE`]).
+/// later command or call, so they stay until the session has not called
+/// for as long as its browser stays ([`LINK_IDLE`]), whatever it closed
+/// in between: a call of its own may be waiting to upload them.
 static UPLOADS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Staged>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -804,10 +805,15 @@ fn hold_uploads(session: &str, staged: &[(String, PathBuf)]) {
 /// Sonny still running staged, as one gone since left them: whether any
 /// are still held.
 fn sweep_uploads() -> bool {
+    sweep_uploads_after(LINK_IDLE)
+}
+
+/// [`sweep_uploads`], for what has idled `idle`.
+fn sweep_uploads_after(idle: Duration) -> bool {
     let held: Vec<PathBuf> = {
         let mut uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
         let idle: Vec<String> = (uploads.iter())
-            .filter(|(_, (last, _))| last.elapsed() > LINK_IDLE)
+            .filter(|(_, (last, _))| last.elapsed() > idle)
             .map(|(session, _)| session.clone())
             .collect();
         for session in idle {
@@ -825,7 +831,7 @@ fn sweep_uploads() -> bool {
     };
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let old = (entry.metadata().and_then(|meta| meta.modified()))
-            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LINK_IDLE));
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > idle));
         let name = entry.file_name().to_string_lossy().into_owned();
         // Whose it is: another Sonny's still running holds its own.
         let owner = (name.strip_prefix(UPLOADED))
@@ -838,24 +844,6 @@ fn sweep_uploads() -> bool {
         }
     }
     !held.is_empty()
-}
-
-/// What `session` held for its uploads taken away, as it closed, but
-/// `kept`: the files sent with the call it closed in, which its later
-/// commands may upload.
-fn let_go_uploads(session: &str, kept: &[PathBuf]) {
-    let gone: Vec<PathBuf> = {
-        let mut uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_, files)) = uploads.get_mut(session) else {
-            return;
-        };
-        let (still, gone) = std::mem::take(files)
-            .into_iter()
-            .partition(|file| kept.contains(file));
-        *files = still;
-        gone
-    };
-    unstage(&gone);
 }
 
 /// The folders of [`stage_uploads`] that hold `files` taken away.
@@ -2968,12 +2956,6 @@ async fn drive(
         }
         if ran_it {
             closed = verb == Some("close") && ran.ok;
-            // The files it held for its uploads are read no more.
-            if closed {
-                let (session, kept) = (session.clone(), reach.sent.iter());
-                let kept: Vec<PathBuf> = kept.map(|(_, file)| file.clone()).collect();
-                let _ = tokio::task::spawn_blocking(move || let_go_uploads(&session, &kept)).await;
-            }
             // Its tab in a link's Chrome is given back: the Chrome closes
             // once no session has one.
             if let (true, Browser::Shared { link, .. }) = (closed, &browser) {
@@ -4004,20 +3986,12 @@ mod tests {
         assert!(old.contains("upgraded"), "{old}");
         assert!(checked("upload @e1 other.pdf", &lent).is_err());
         // Held for its session, which may submit it in a later call, until
-        // it closes.
+        // it has idled as long as its browser does.
         hold_uploads("sonny-test-uploads", &staged);
+        assert!(sweep_uploads());
         assert!(file.exists());
-        // A `close` keeps what was sent with its own call, which a later
-        // command of it may upload, and lets go of what came before.
-        let later =
-            stage_uploads(&json!([{"path": "b.txt", "name": "b.txt", "data": ""}])).unwrap();
-        hold_uploads("sonny-test-uploads", &later);
-        let later = later[0].1.clone();
-        let_go_uploads("sonny-test-uploads", std::slice::from_ref(&later));
+        assert!(!sweep_uploads_after(Duration::ZERO));
         assert!(!file.exists() && !file.parent().unwrap().exists());
-        assert!(later.exists());
-        let_go_uploads("sonny-test-uploads", &[]);
-        assert!(!later.exists());
         // An old folder of a Sonny gone is swept; one of another still
         // running, which holds its own, is not.
         let gone = {
