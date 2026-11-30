@@ -170,7 +170,19 @@ fn skip_blank(bytes: &[u8], mut at: usize) -> usize {
 
 /// What was thrown, as its message and stack.
 fn caught(ctx: &rquickjs::Ctx<'_>, error: rquickjs::Error) -> String {
-    let thrown = ctx.catch();
+    told(ctx.catch(), error)
+}
+
+/// What a queued job threw: the runtime keeps its exception aside.
+fn job_failed(ctx: &rquickjs::Ctx<'_>, failed: &rquickjs::JobError) -> String {
+    match failed.into_value(ctx) {
+        Ok(thrown) => told(thrown, rquickjs::Error::Exception),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// What was thrown, from the value itself.
+fn told(thrown: rquickjs::Value<'_>, error: rquickjs::Error) -> String {
     match thrown.as_exception() {
         Some(exception) => {
             let message = exception.message().unwrap_or_default();
@@ -357,7 +369,11 @@ async fn evaluate<H: Host>(
         }
     });
     let ended = tokio::select! {
-        ended = ran => ended,
+        ended = ran => match ended {
+            Ok(ended) => ended,
+            // A queued job threw, which ends the script.
+            Err(failed) => Ended::Threw(context.with(|ctx| job_failed(&ctx, &failed)).await),
+        },
         () = stopping.stopped() => Ended::Halted,
     };
     // An interrupt ends the evaluation as an uncatchable error.
@@ -618,6 +634,21 @@ mod tests {
             None,
         );
         assert_eq!(ended, Ended::Returned(json!("1970-01-01T00:00:00.000Z")));
+    }
+
+    #[test]
+    fn a_queued_job_that_throws_ends_the_script_with_what_it_threw() {
+        let (ended, _) = ran(
+            &format!(
+                "{META}queueMicrotask(() => {{ throw new TypeError('queued') }})\nreturn await agent('a')"
+            ),
+            Value::Null,
+            None,
+        );
+        assert!(
+            matches!(&ended, Ended::Threw(e) if e.starts_with("TypeError: queued")),
+            "{ended:?}"
+        );
     }
 
     #[test]
