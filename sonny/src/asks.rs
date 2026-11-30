@@ -1074,8 +1074,9 @@ pub fn served(
              it went, in their next message.{} Meanwhile do work that does not depend on it, or \
              end your turn.",
             match &when {
-                Some(when) =>
-                    format!(" Unless they write to you first, Sonny reminds you at {when}."),
+                Some(when) => format!(
+                    " Unless they answer it or you close it first, Sonny reminds you at {when}."
+                ),
                 None => String::new(),
             }
         ),
@@ -1084,13 +1085,13 @@ pub fn served(
              another, undo it and follow their pick."
         ),
         (Unanswered::Later, Some(when), _) => format!(
-            "Shown to the person. Unless they answer or write to you first, Sonny wakes you at \
+            "Shown to the person. Unless they answer or you close it first, Sonny wakes you at \
              {when} to go on with \"{label}\"; if they pick another after, undo it and follow \
              their pick. Until then do work that does not depend on the answer, or end your turn."
         ),
         (Unanswered::Wait, Some(when), _) => format!(
-            "Shown to the person. Do nothing they have not picked. Unless they answer or write to \
-             you first, Sonny reminds you at {when}. Meanwhile do work that does not depend on the \
+            "Shown to the person. Do nothing they have not picked. Unless they answer or you close \
+             it first, Sonny reminds you at {when}. Meanwhile do work that does not depend on the \
              answer, or end your turn."
         ),
         (_, _, Some(error)) => format!(
@@ -1102,6 +1103,8 @@ pub fn served(
              reminder. Meanwhile do work that does not depend on the answer, or end your turn."
             .to_owned(),
     };
+    // Their words elsewhere answer it only once you close it.
+    let next = format!("{next} {CLOSE_ON_WORDS}");
     Ok(
         json!({"id": ask.id, "if_unanswered": plan.name(), "deadline_s": deadline,
         "deadline": when, "deadline_error": unset, "next": next})
@@ -1221,7 +1224,8 @@ pub(crate) fn fire(
     let question = crate::transcript::cut(first, QUOTED);
     let label = crate::transcript::cut(label.lines().next().unwrap_or_default(), QUOTED);
     let tail = "This is Sonny, not the person: it is no answer of theirs, and it allows nothing \
-        that needs their own words.";
+        that needs their own words. If their words answered it already, close it with close_ask \
+        and follow them instead.";
     match (plan, pick) {
         (Unanswered::Later, Some(pick)) => format!(
             "{LATER}{question}{LATER_GOES}{} \"{label}\", the option you recommended, as you said \
@@ -1239,6 +1243,11 @@ pub(crate) fn fire(
         ),
     }
 }
+
+/// What the agent is told when it asks: words of the person's that answer
+/// a question outside its card leave it open until the agent closes it.
+const CLOSE_ON_WORDS: &str =
+    "If their words answer it outside its card, close it with close_ask, naming the option.";
 
 /// How a fire's message opens and goes on past its question, for each
 /// plan: [`fire`] writes them and [`reminder`] reads them.

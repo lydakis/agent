@@ -939,7 +939,12 @@ impl Session {
             for (request, _) in state.asking.drain() {
                 out.withdraw(request);
             }
-            for form in state.forms.drain().filter(|form| out.waits(*form)) {
+            for form in state
+                .forms
+                .drain()
+                .map(|(form, _)| form)
+                .filter(|form| out.waits(*form))
+            {
                 out.withdraw(form);
             }
         };
@@ -956,7 +961,12 @@ impl Session {
                         for (request, _) in state.asking.drain() {
                             out.withdraw(request);
                         }
-                        for form in state.forms.drain().filter(|form| out.waits(*form)) {
+                        for form in state
+                            .forms
+                            .drain()
+                            .map(|(form, _)| form)
+                            .filter(|form| out.waits(*form))
+                        {
                             out.withdraw(form);
                         }
                     });
@@ -986,9 +996,10 @@ struct State {
     /// The running turn's calls so far, each of which ends a reply: the
     /// bot's words after one are its next.
     parted: HashSet<String>,
-    /// The forms put to the person here, by request: those still open are
-    /// taken back when the session stops.
-    forms: HashSet<i64>,
+    /// The forms put to the person here, by request, each with the ask it
+    /// puts: those still open are taken back when the session stops, or
+    /// when their question is closed.
+    forms: HashMap<i64, String>,
     /// The words of this part sent as they streamed.
     streamed: String,
     /// The calls shown running, by turn and call: a later turn may use a
@@ -1059,13 +1070,26 @@ struct State {
 const REPLIES: usize = 64;
 
 impl State {
-    /// Put a form to the person, as one of this session's.
-    fn form(&mut self, out: &Out, params: Value) -> oneshot::Receiver<Value> {
-        self.forms.retain(|id| out.waits(*id));
+    /// Put question `ask` to the person as a form, as one of this
+    /// session's.
+    fn form(&mut self, out: &Out, ask: &str, params: Value) -> oneshot::Receiver<Value> {
+        self.forms.retain(|id, _| out.waits(*id));
         let (id, answer) = out.reserve();
-        self.forms.insert(id);
+        self.forms.insert(id, ask.to_owned());
         out.request(id, "elicitation/create", params);
         answer
+    }
+
+    /// Take back the forms that put question `ask`, closed: it waits on
+    /// the person no more, as its card in a window shows it settled.
+    fn take_back(&mut self, out: &Out, ask: &str) {
+        self.forms.retain(|id, of| {
+            let closed = of == ask;
+            if closed && out.waits(*id) {
+                out.withdraw(*id);
+            }
+            !closed && out.waits(*id)
+        });
     }
 
     /// Call `call` of `turn` was announced: started, lifted or ended,
@@ -2640,6 +2664,17 @@ impl Session {
                 if lifted {
                     self.report(agent, &mut state);
                 }
+                // A question closed by the agent that asked it: its form is
+                // taken back, as its card in a window settles. The
+                // person's words elsewhere answer it only so, as the agent
+                // reads them: never by coming while its form waits.
+                if name == asks::CLOSE
+                    && !failed
+                    && !result.as_ref().is_some_and(crate::reactions::refused)
+                    && let Some((closed, _)) = asks::closing(&arguments)
+                {
+                    state.take_back(out, &closed);
+                }
                 // A question the lead put, taken: put to the person as a
                 // form, where the client fills them in.
                 if name == asks::TOOL
@@ -2650,7 +2685,7 @@ impl Session {
                     && !ask.options.is_empty()
                     && state.asked.insert(ask.id.clone())
                 {
-                    let asked = state.form(out, form(id, &ask, Some(&shown_call)));
+                    let asked = state.form(out, &ask.id, form(id, &ask, Some(&shown_call)));
                     let lead = (bot, state.bound.as_ref().and_then(|b| b.bot_id));
                     let (agent, session) = (agent.clone(), self.id.clone());
                     tokio::spawn(async move { elicit(asked, &agent, &session, lead, &ask).await });
@@ -2938,7 +2973,10 @@ impl Session {
                     continue;
                 }
                 let bot_id = state.bound.as_ref().and_then(|b| b.bot_id);
-                (state.form(&agent.out, form(&self.id, &ask, None)), bot_id)
+                (
+                    state.form(&agent.out, &ask.id, form(&self.id, &ask, None)),
+                    bot_id,
+                )
             };
             let (agent, session, lead) = (agent.clone(), self.id.clone(), (bot.to_owned(), bot_id));
             tokio::spawn(async move { elicit(asked, &agent, &session, lead, &ask).await });
@@ -5522,11 +5560,12 @@ mod tests {
         let agent = test_agent();
         let client = crate::tests::daemon_answering(|_| json!({})).await;
         let session = bound_session(&agent, "s1", client, "calc.lead", None);
-        let _answer = session
-            .state
-            .lock()
-            .await
-            .form(&agent.out, json!({"sessionId": "s1"}));
+        let _answer =
+            session
+                .state
+                .lock()
+                .await
+                .form(&agent.out, "ask:7/c1", json!({"sessionId": "s1"}));
         written(&agent);
         session.stop(&agent.out);
         let said = written(&agent);
@@ -5856,6 +5895,68 @@ mod tests {
         session.adopt(&agent, &client, "calc.fix", None).await;
         assert_eq!(agent.sessions.lock().unwrap().len(), 0);
         assert_eq!(written(&agent), Vec::<Value>::new());
+    }
+
+    /// A question the lead closed waits on the person no more: its form is
+    /// taken back, as its card in a window settles. A close the tool host
+    /// refused, or one of another question, leaves it.
+    #[tokio::test]
+    async fn a_question_its_lead_closes_takes_back_its_form() {
+        let agent = test_agent();
+        agent.forms.store(true, Ordering::Relaxed);
+        let client = crate::tests::daemon_answering(|asked| {
+            let (call, output) = match asked["nodes"][0].as_i64() {
+                Some(5) => ("c1", "{\"asked\": true}"),
+                Some(6) => ("c2", "{\"error\": \"not yours\"}"),
+                Some(8) => ("c3", "{\"closed\": true}"),
+                _ => ("c4", "{\"closed\": true}"),
+            };
+            let item = json!({"type": "function_call_output", "call_id": call, "output": output});
+            json!({"items": [{"node": asked["nodes"][0], "item": item}]})
+        })
+        .await;
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        let bot = "calc.lead";
+        let call = |call: &str, name: &str, arguments: Value, node: i64| {
+            let session = session.clone();
+            let agent = agent.clone();
+            let call = call.to_owned();
+            let name = name.to_owned();
+            async move {
+                let started = json!({"call_id": call, "name": name,
+                    "arguments": arguments.to_string()});
+                session
+                    .on(&agent, &event("tool_started", bot, 7, started))
+                    .await;
+                let done = json!({"call_id": call, "node": node});
+                session
+                    .on(&agent, &event("tool_completed", bot, 7, done))
+                    .await;
+            }
+        };
+        let asked = json!({"question": "SQLite or Redis?", "why": "w",
+            "options": [{"label": "SQLite", "explanation": "e"},
+                        {"label": "Redis", "explanation": "e"}]});
+        call("c1", asks::TOOL, asked, 5).await;
+        let form = (written(&agent).into_iter())
+            .find(|m| m["method"] == "elicitation/create")
+            .expect("the question is put as a form");
+        let closing = |id: &str| json!({"id": id, "outcome": "answered", "option": 2, "note": "They said Redis."});
+        // Refused, or another question's: the form waits on.
+        call("c2", asks::CLOSE, closing("ask:7/c1"), 6).await;
+        call("c3", asks::CLOSE, closing("ask:3/c9"), 8).await;
+        let cancels = |said: &[Value]| -> Vec<Value> {
+            (said.iter())
+                .filter(|m| m["method"] == "$/cancel_request")
+                .map(|m| m["params"]["requestId"].clone())
+                .collect()
+        };
+        assert!(cancels(&written(&agent)).is_empty());
+        assert_eq!(session.state.lock().await.forms.len(), 1);
+        // Closed by the lead: the form is taken back.
+        call("c4", asks::CLOSE, closing("ask:7/c1"), 9).await;
+        assert_eq!(cancels(&written(&agent)), [form["id"].clone()]);
+        assert!(session.state.lock().await.forms.is_empty());
     }
 
     #[tokio::test]

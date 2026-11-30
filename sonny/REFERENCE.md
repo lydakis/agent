@@ -1011,6 +1011,10 @@ A thread that comes, new or resumed, is put the questions the lead's newest
 turn put and still has open, as Codex puts again on a resume only the
 requests its turn waits on; one an older turn put stays open in Sonny's
 windows, where a pick still answers it, but is not put to each new thread.
+A question's form is taken back once the agent that asked closes it
+(`close_ask`), as its card in a window settles. Words you send in the thread
+are your words to the lead, never an answer by themselves: when they answer
+a question, the lead closes it with the option you named.
 A task's questions come in its subagent session, and a pick answers in that
 task, the same answer its own window sends, so it takes it once. T3 Code
 shows a task's questions in that task's own thread.
