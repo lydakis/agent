@@ -279,6 +279,10 @@ pub struct Reach {
     /// machine, which wrote that it may: over a link whose other end
     /// takes them. The browser saves each to a file of Sonny's own here.
     carry: bool,
+    /// Over a link, the files its agent's own machine sent with the call
+    /// for its `upload`s, each as its commands name it, and the file of
+    /// Sonny's own here that holds it ([`stage_uploads`]).
+    sent: Vec<(String, PathBuf)>,
 }
 
 impl Reach {
@@ -308,13 +312,15 @@ impl Reach {
             network: !confined || sandbox == Some("workspace-write") && settings["network"] == true,
             reads: true,
             carry: false,
+            sent: Vec::new(),
         }
     }
 
     /// The reach of an agent of another machine, over a link: no file
     /// here, and the network, which its own machine allowed already. What
-    /// it saves is carried back when `carry`, as its machine checked it.
-    pub fn lent(carry: bool) -> Reach {
+    /// it saves is carried back when `carry`, as its machine checked it;
+    /// what it uploads is what that machine `sent`, as it checked it.
+    pub fn lent(carry: bool, sent: Vec<(String, PathBuf)>) -> Reach {
         Reach {
             cwd: std::env::temp_dir(),
             roots: Some(Vec::new()),
@@ -322,7 +328,24 @@ impl Reach {
             network: true,
             reads: false,
             carry,
+            sent,
         }
+    }
+
+    /// `path`, a file to upload: inside the reach, or over a link, the
+    /// file here that holds what the agent's machine sent for it.
+    fn upload(&self, path: &str) -> Result<String, String> {
+        if self.reads {
+            return self.file(path);
+        }
+        (self.sent.iter().find(|(named, _)| named == path))
+            .map(|(_, file)| file.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                format!(
+                    "{path} did not come with the call: the Sonny on your own machine \
+                     sends no file to upload over a link until it is upgraded"
+                )
+            })
     }
 
     /// `path` as a file the browser writes, as [`output`](Self::output)
@@ -550,6 +573,10 @@ struct Checked {
     carried: Vec<(String, PathBuf)>,
     /// A recording's `start` or `stop`, whose file is written at its stop.
     record: Option<&'static str>,
+    /// Each file it uploads, as its agent named it and as the browser is
+    /// handed it: here, its real path; over a link, the file of Sonny's
+    /// own that holds what was sent.
+    uploads: Vec<(String, String)>,
 }
 
 /// How a session's browser starts: the actions it confirms, and the
@@ -618,6 +645,209 @@ fn carried_file(path: &str) -> Result<PathBuf, String> {
 /// The most bytes of files one call over a link carries back: with its
 /// pictures, as base64, they fit in the longest line a link reads.
 const CARRIED_BYTES: usize = 30 << 20;
+
+/// The files `uploads` names, as [`checked`] found them in `reach`, read
+/// on the agent's machine to go with a call over a link: each once, as
+/// `{"path", "name", "data"}`, up to [`CARRIED_BYTES`] together. What was
+/// opened is judged, not the path, so a link put in the way since the
+/// check leads nowhere a confined agent's browser would not read here: it
+/// is a file, not in a folder kept from agents, and inside the agent's.
+fn sent_uploads(
+    uploads: &[(String, String)],
+    reach: &Reach,
+    hidden: &[PathBuf],
+) -> Result<Vec<Value>, String> {
+    use base64::Engine;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut sent: Vec<Value> = Vec::new();
+    let mut sent_bytes = 0;
+    for (path, file) in uploads {
+        if sent.iter().any(|part| part["path"] == path.as_str()) {
+            continue;
+        }
+        // A pipe opened without O_NONBLOCK would hold the call up.
+        let opened = (std::fs::OpenOptions::new().read(true))
+            .custom_flags(libc::O_NONBLOCK)
+            .open(file)
+            .map_err(|e| format!("{path}: {e}"))?;
+        if !opened.metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(format!("{path} is not a file"));
+        }
+        if let Some(roots) = &reach.roots {
+            if agent_client::hidden::holds(hidden, &opened) {
+                return Err(format!("{path} is kept unreadable from agents"));
+            }
+            let inside = agent_client::hidden::opened(&opened).is_some_and(|at| {
+                roots.iter().any(|root| {
+                    at.starts_with(std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+                })
+            });
+            if !inside {
+                return Err(format!("{path} is outside your folder"));
+            }
+        }
+        // Never more read than the call may still carry, and one byte.
+        let room = CARRIED_BYTES - sent_bytes;
+        let mut bytes = Vec::new();
+        (opened.take(room as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("{path}: {e}"))?;
+        if bytes.len() > room {
+            return Err(format!(
+                "{path}: a call carries {} MB of files to upload at most",
+                CARRIED_BYTES >> 20
+            ));
+        }
+        sent_bytes += bytes.len();
+        let name = (Path::new(file).file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        sent.push(json!({"path": path, "name": name, "data": data}));
+    }
+    Ok(sent)
+}
+
+/// The files another machine's agent sent with a call for its `upload`s
+/// ([`sent_uploads`]), each written here to a folder of Sonny's own,
+/// under the name it has there, which the page is given with it: each as
+/// the agent's commands name it, with the file that holds it.
+fn stage_uploads(sent: &Value) -> Result<Vec<(String, PathBuf)>, String> {
+    use base64::Engine;
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let mut staged: Vec<(String, PathBuf)> = Vec::new();
+    let staging = (|| {
+        for part in sent.as_array().into_iter().flatten() {
+            let path = part["path"].as_str().unwrap_or_default();
+            let name = part["name"].as_str().unwrap_or_default();
+            // A name, never a path: nothing is written outside its folder.
+            if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
+                return Err(format!("{path}: {name:?} is not a file's name"));
+            }
+            let bytes = (base64::engine::general_purpose::STANDARD)
+                .decode(part["data"].as_str().unwrap_or_default())
+                .map_err(|e| format!("{path}: {e}"))?;
+            let folder = pictures()?.join(format!(
+                "{UPLOADED}{}-{}",
+                std::process::id(),
+                PICTURES.fetch_add(1, Ordering::Relaxed),
+            ));
+            (std::fs::DirBuilder::new().mode(0o700))
+                .create(&folder)
+                .map_err(|e| format!("{}: {e}", folder.display()))?;
+            let file = folder.join(name);
+            staged.push((path.to_owned(), file.clone()));
+            (std::fs::OpenOptions::new().write(true).create_new(true))
+                .mode(0o600)
+                .open(&file)
+                .and_then(|mut opened| opened.write_all(&bytes))
+                .map_err(|e| format!("{path}: {e}"))?;
+        }
+        Ok(())
+    })();
+    match staging {
+        Ok(()) => Ok(staged),
+        Err(e) => {
+            unstage(staged.iter().map(|(_, file)| file));
+            Err(e)
+        }
+    }
+}
+
+/// How the folders of [`stage_uploads`] begin, in [`pictures`].
+const UPLOADED: &str = "sonny-upload-";
+
+/// Each session's files staged for its uploads over a link, with when it
+/// last called. A page reads an uploaded file when it sends it, in a
+/// later command or call, so they stay until the session closes, or has
+/// not called for as long as its browser stays ([`LINK_IDLE`]).
+static UPLOADS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<PathBuf>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Whether a task sweeps [`UPLOADS`] while it holds any.
+static UPLOADS_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `staged` held for `session`, which calls now; what idle sessions held
+/// goes, and a task sweeps again while any is held.
+fn hold_uploads(session: &str, staged: &[(String, PathBuf)]) {
+    {
+        let mut uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let held = (uploads.entry(session.to_owned()))
+            .or_insert_with(|| (std::time::Instant::now(), Vec::new()));
+        held.0 = std::time::Instant::now();
+        held.1.extend(staged.iter().map(|(_, file)| file.clone()));
+    }
+    sweep_uploads();
+    if !UPLOADS_WATCHED.swap(true, Ordering::Relaxed)
+        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+        runtime.spawn(async {
+            loop {
+                tokio::time::sleep(LINK_IDLE).await;
+                if !sweep_uploads() {
+                    UPLOADS_WATCHED.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// The files of sessions idle past [`LINK_IDLE`] taken away, and any
+/// staged folder no session holds that is as old, left by a Sonny gone
+/// since: whether any are still held.
+fn sweep_uploads() -> bool {
+    let held: Vec<PathBuf> = {
+        let mut uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let idle: Vec<String> = (uploads.iter())
+            .filter(|(_, (last, _))| last.elapsed() > LINK_IDLE)
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in idle {
+            if let Some((_, files)) = uploads.remove(&session) {
+                unstage(&files);
+            }
+        }
+        (uploads.values())
+            .flat_map(|(_, files)| files.iter().filter_map(|file| file.parent()))
+            .map(Path::to_path_buf)
+            .collect()
+    };
+    let Ok(dir) = pictures() else {
+        return !held.is_empty();
+    };
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let old = (entry.metadata().and_then(|meta| meta.modified()))
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LINK_IDLE));
+        let staged = entry.file_name().to_string_lossy().starts_with(UPLOADED);
+        if staged && old && !held.contains(&entry.path()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    !held.is_empty()
+}
+
+/// What `session` held for its uploads taken away: it closed.
+fn let_go_uploads(session: &str) {
+    let held = UPLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session);
+    if let Some((_, files)) = held {
+        unstage(&files);
+    }
+}
+
+/// The folders of [`stage_uploads`] that hold `files` taken away.
+fn unstage<'a>(files: impl IntoIterator<Item = &'a PathBuf>) {
+    for file in files {
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+}
 
 /// Each session's recording over a link that carries files back: its
 /// file as the agent named it, and the file of Sonny's that holds it
@@ -763,6 +993,7 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
     let mut picture = None;
     let mut ask = false;
     let mut subaction = None;
+    let mut uploads = Vec::new();
     match command.as_str() {
         "open" | "goto" | "navigate" | "pushstate" | "read" | "vitals" | "a11y" | "tab" => {}
         "screenshot" => {
@@ -819,7 +1050,9 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
         }
         "upload" => {
             for n in 1..rest.len() {
-                let file = reach.file(word!(n).unwrap_or_default())?;
+                let path = word!(n).unwrap_or_default().to_owned();
+                let file = reach.upload(&path)?;
+                uploads.push((path, file.clone()));
                 set!(n, file);
             }
         }
@@ -934,6 +1167,7 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
         subaction,
         carried,
         record,
+        uploads,
     })
 }
 
@@ -1499,16 +1733,42 @@ pub async fn answer(
     // to allow first, as here.
     if let Some(machine) = call["arguments"]["machine"].as_str() {
         // What they save is this agent's, written here where it may write,
-        // as checked before any runs there.
+        // as checked before any runs there; what they upload, read here
+        // as it may read, is sent with them.
+        let mut uploads = Vec::new();
         for line in &lines {
-            checked(line, &reach).map_err(|e| ("browser_refused", e))?;
+            let command = checked(line, &reach).map_err(|e| ("browser_refused", e))?;
+            uploads.extend(command.uploads);
         }
+        let old =
+            (crate::link::machines().iter()).any(|known| known.name == machine && !known.uploads);
+        if !uploads.is_empty() && old {
+            return Err((
+                "browser_refused",
+                format!(
+                    "upload sends no file to {machine}: the Sonny there is from before uploads went over a link; it takes them once it is upgraded"
+                ),
+            ));
+        }
+        let sent = match uploads.is_empty() {
+            true => Vec::new(),
+            false => {
+                let reach = reach.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    sent_uploads(&uploads, &reach, &agent_client::hidden::known())
+                });
+                (read.await)
+                    .map_err(|e| e.to_string())
+                    .and_then(|sent| sent)
+                    .map_err(|e| ("browser_refused", e))?
+            }
+        };
         let allowed = match offline(&reach, &lines, &steps).await {
             Ok(allowed) => allowed,
             Err(why) => return Ok(Value::String(why)),
         };
         let lent = json!({"commands": lines, "bot": call["bot"], "bot_id": record["bot_id"],
-            "store": client.store().unwrap_or_default(), "carry": true});
+            "store": client.store().unwrap_or_default(), "carry": true, "uploads": sent});
         let answer = crate::link::call(machine, NAME, lent, Some(&steps)).await;
         if let Some(step) = allowed {
             steps.ran(step, answer.is_err()).await;
@@ -1586,9 +1846,12 @@ pub async fn lent(
             signins,
         },
     };
+    // What it uploads, its machine sent with the call, as it checked it.
+    let sent = stage_uploads(&payload["uploads"]).map_err(|e| ("browser_refused", e))?;
+    hold_uploads(&session, &sent);
     // An agent of another machine: its share here is its session's, the
     // only place it takes here.
-    let reach = Reach::lent(payload["carry"] == true);
+    let reach = Reach::lent(payload["carry"] == true, sent);
     drive(&lines, &reach, &session, &session, browser, steps).await
 }
 
@@ -2676,6 +2939,10 @@ async fn drive(
         }
         if ran_it {
             closed = verb == Some("close") && ran.ok;
+            // The files it held for its uploads are read no more.
+            if closed {
+                let_go_uploads(&session);
+            }
             // Its tab in a link's Chrome is given back: the Chrome closes
             // once no session has one.
             if let (true, Browser::Shared { link, .. }) = (closed, &browser) {
@@ -2683,6 +2950,12 @@ async fn drive(
             }
         }
         let (mut said, ok) = (ran.said, ran.ok);
+        // Over a link, an uploaded file as its agent named it.
+        if !reach.reads {
+            for (named, handed) in &command.uploads {
+                said = said.replace(handed.as_str(), named);
+            }
+        }
         if reach.carry {
             for (path, file) in carried(&session, command, ok) {
                 // Never more read than the call may still carry, and one
@@ -3546,12 +3819,12 @@ mod tests {
         assert!(checked("pdf page.pdf", &lost).is_err());
         assert!(checked("open file:///etc/passwd", &lost).is_ok());
         // An agent over a link reads no file here, page or otherwise.
-        let lent = Reach::lent(false);
+        let lent = Reach::lent(false, Vec::new());
         assert!(checked("open file:///etc/passwd", &lent).is_err());
         assert!(checked("open --name x file:/etc/passwd", &lent).is_err());
         assert!(checked("open https://example.com", &lent).is_ok());
         assert!(checked("pdf page.pdf", &lent).is_err());
-        assert!(checked("open file:///etc/passwd", &Reach::lent(true)).is_err());
+        assert!(checked("open file:///etc/passwd", &Reach::lent(true, Vec::new())).is_err());
         // It goes to the real path, not through the link.
         std::os::unix::fs::symlink(real.join("shots"), real.join("in")).unwrap();
         std::fs::create_dir_all(real.join("shots")).unwrap();
@@ -3565,7 +3838,7 @@ mod tests {
     #[test]
     fn what_a_linked_browser_saves_is_written_on_the_agent_s_machine_as_it_may() {
         let real = scratch("carried");
-        let lent = Reach::lent(true);
+        let lent = Reach::lent(true, Vec::new());
         // There, each file it saves is one of Sonny's own, noted beside
         // the agent's path, never the path itself.
         let shot = checked("screenshot shots/page.png --full", &lent).unwrap();
@@ -3663,6 +3936,86 @@ mod tests {
             .unwrap()
             .block_on(landed(shown.clone(), &writer));
         assert_eq!(kept, shown);
+    }
+
+    #[test]
+    fn an_upload_over_a_link_carries_the_file_from_the_agent_s_folder() {
+        let real = scratch("uploads");
+        std::fs::write(real.join("report.pdf"), "pdf").unwrap();
+        let agent = reach(&real);
+        // On the agent's machine: checked against its own folder, and read
+        // there to go with the call, once however often it is named.
+        let command = checked("upload @e1 report.pdf report.pdf", &agent).unwrap();
+        let sent = sent_uploads(&command.uploads, &agent, &[]).unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["path"], "report.pdf");
+        assert_eq!(sent[0]["name"], "report.pdf");
+        // On the browser's: a file of Sonny's own, by the name it had, is
+        // what the browser is handed.
+        let staged = stage_uploads(&Value::Array(sent)).unwrap();
+        let [(named, file)] = staged.as_slice() else {
+            panic!("{staged:?}");
+        };
+        assert_eq!(named, "report.pdf");
+        assert!(file.starts_with(pictures().unwrap()), "{file:?}");
+        assert_eq!(file.file_name().unwrap(), "report.pdf");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "pdf");
+        let lent = Reach::lent(true, staged.clone());
+        let there = checked("upload @e1 report.pdf", &lent).unwrap();
+        assert_eq!(there.args, ["upload", "@e1", &*file.to_string_lossy()]);
+        assert_eq!(
+            there.uploads,
+            [("report.pdf".to_owned(), file.to_string_lossy().into_owned())]
+        );
+        // One that did not come with the call, from an older Sonny, is
+        // refused saying so, not as outside a folder.
+        let old = checked("upload @e1 report.pdf", &Reach::lent(true, Vec::new())).unwrap_err();
+        assert!(old.contains("upgraded"), "{old}");
+        assert!(checked("upload @e1 other.pdf", &lent).is_err());
+        // Held for its session, which may submit it in a later call, until
+        // it closes.
+        hold_uploads("sonny-test-uploads", &staged);
+        assert!(file.exists());
+        let_go_uploads("sonny-test-uploads");
+        assert!(!file.exists() && !file.parent().unwrap().exists());
+        // A name that is a path writes nothing outside its folder.
+        for name in ["../x", "a/b", "..", ""] {
+            let part = json!([{"path": "x", "name": name, "data": ""}]);
+            assert!(stage_uploads(&part).is_err(), "{name}");
+        }
+        // Outside the agent's folder: refused on its own machine, before
+        // anything is sent, a link out of it too.
+        std::os::unix::fs::symlink("/etc", real.join("out")).unwrap();
+        for line in ["upload @e1 /etc/passwd", "upload @e1 out/passwd"] {
+            let refused = checked(line, &agent).unwrap_err();
+            assert!(refused.contains("outside your folder"), "{refused}");
+        }
+        // What is opened is judged as it is read: a path swapped for a
+        // link since the check, a folder kept from agents, or no file.
+        let passwd = ("x".to_owned(), "/etc/passwd".to_owned());
+        let refused = sent_uploads(&[passwd], &agent, &[]).unwrap_err();
+        assert!(refused.contains("outside your folder"), "{refused}");
+        let kept = real.join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("key"), "secret").unwrap();
+        let key = (
+            "kept/key".to_owned(),
+            kept.join("key").to_string_lossy().into_owned(),
+        );
+        let refused = sent_uploads(&[key], &agent, &[kept.clone()]).unwrap_err();
+        assert!(refused.contains("kept unreadable from agents"), "{refused}");
+        let folder = ("kept".to_owned(), kept.to_string_lossy().into_owned());
+        assert!(sent_uploads(&[folder], &agent, &[]).is_err());
+        // An unconfined agent's file is sent from wherever it is.
+        let free =
+            Reach::of(&json!({"workspace": real, "settings": {"sandbox": "danger-full-access"}}));
+        let passwd = ("/etc/passwd".to_owned(), "/etc/passwd".to_owned());
+        assert!(sent_uploads(&[passwd], &free, &[]).is_ok());
+        // Here, the browser is handed the file itself, by its real path.
+        assert_eq!(
+            checked("upload @e1 report.pdf", &agent).unwrap().args[2],
+            real.join("report.pdf").to_string_lossy()
+        );
     }
 
     #[test]

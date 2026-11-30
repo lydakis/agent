@@ -1982,8 +1982,13 @@ The host's agents see each linked machine by name:
   path comes back as a picture. A path is the agent's own, on the host:
   checked against what the agent may write before anything runs, the file
   (a screenshot, a PDF, a HAR, `diff -o`, a recording at its `stop`, up to
-  30 MB a call) comes back over the link and is written there. The linked
-  machine keeps none of it, and reads no file of its own for the agent.
+  30 MB a call) comes back over the link and is written there. A file to
+  `upload` goes the other way: checked and read on the host as the agent
+  may read it, it is sent with the call (up to 30 MB a call), and the
+  linked machine hands the browser a copy under the file's own name, kept
+  only until the agent's session closes or its browser idles out, since a
+  page reads it when it sends the form. The linked machine reads no file
+  of its own for the agent.
 - `desktop` takes `machine` while that machine's agents could use its
   desktop (agent-desktop is installed there and it shows a desktop). The
   commands run on its desktop, checked there as its own agents' are, and

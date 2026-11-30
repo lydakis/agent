@@ -122,6 +122,9 @@ pub struct Machine {
     pub id: Option<String>,
     /// Whether its browser runs commands sent here.
     pub browser: bool,
+    /// Whether that browser takes the files of an `upload` sent with the
+    /// call, which a Sonny from before it did refuses as outside a folder.
+    pub uploads: bool,
     /// Whether that browser starts on a profile kept for the person there.
     pub signed_in: bool,
     /// Whether that profile takes the person's own sign-ins as it starts,
@@ -181,6 +184,7 @@ impl Machine {
             name: name.to_owned(),
             id: said["id"].as_str().map(str::to_owned),
             browser: said["browser"] == true,
+            uploads: said["uploads"] == true,
             signed_in: said["signed_in"] == true,
             copies_signins: said["signins"] == "copied",
             desktop: said["desktop"] == true,
@@ -1956,6 +1960,7 @@ async fn lends(link: &agent_client::config::Link, hub: &crate::mcp::Hub, calls: 
     json!({
         "id": this_id(),
         "browser": crate::trusted::here("agent-browser"),
+        "uploads": true,
         "signed_in": !link.browser_profile.is_empty(),
         "signins": match copies_signins(link) {
             true => "copied",
