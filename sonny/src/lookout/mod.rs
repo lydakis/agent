@@ -764,7 +764,6 @@ async fn serve(settings: Settings) -> Result<(), String> {
         in_flight: HashMap::new(),
         bouncing: HashMap::new(),
         watchers: HashMap::new(),
-        started: true,
         rewriting: HashSet::new(),
     };
     println!(
@@ -931,9 +930,6 @@ struct Service {
     /// Which lookouts hear each bot's events, by bot: its own, and those
     /// that watch it.
     watchers: HashMap<String, Vec<String>>,
-    /// Not connected yet since it started: its stream starts again where
-    /// the last lookout's would.
-    started: bool,
     /// The `follows` and `commons` calls under way, by bot, turn and
     /// ID, whose end means the files the lookout reads changed.
     rewriting: HashSet<(String, i64, String)>,
@@ -1011,12 +1007,12 @@ fn replaced(seated: &Value, listed: &Value) -> bool {
     id(seated).is_some() && id(listed).is_some() && id(seated) != id(listed)
 }
 
-/// Where the stream starts again: before the oldest of where the news
-/// told ends (`resume`), what must be read again (`replay`: at a restart
-/// the oldest turn still under way, at a reconnect a bounce under way)
-/// and what this lookout read already (`read`); with none, the start.
-fn follow_after(resume: Option<i64>, replay: Option<i64>, read: Option<i64>) -> i64 {
-    ([resume, replay, read].into_iter().flatten().min()).unwrap_or(0)
+/// Where the stream starts again: after `from`, where the news told ends
+/// at a restart and what this lookout read at a reconnect, or before
+/// `floor`, what must be read again (at a restart the oldest turn still
+/// under way, at a reconnect a bounce under way); with none, the start.
+fn follow_after(from: Option<i64>, floor: Option<i64>) -> i64 {
+    ([from, floor].into_iter().flatten().min()).unwrap_or(0)
 }
 
 impl Service {
@@ -1065,23 +1061,31 @@ impl Service {
         let mut live = false;
         self.live = false;
         self.replay_over = false;
-        // News from before the oldest not told yet, as a restart would: a
-        // message whose read the dropped connection cut short is read
-        // again. What came before was told, or seen live by this lookout,
-        // so the stream starts after it. A restart starts before the oldest
-        // turn still under way, whose events are history it no longer
-        // holds; a reconnect holds them, and goes on after what it read.
+        // News from before the oldest not told yet, as a restart would:
+        // what was told, or seen live by this lookout, came before it.
         self.resume = self.floor().or(self.resume);
         self.mark_told();
+        // A restart starts before the oldest turn still under way, whose
+        // events are history it no longer holds. A reconnect holds them,
+        // and what each lookout heard up to what it read, news or not: the
+        // stream goes on after it, as a consumer goes on from its last
+        // offset, and only reads it cut short start again. A bounce under
+        // way is told again from its start.
+        if let Some(read) = self.read {
+            let resume = self.resume;
+            for lookout in self.lookouts.values_mut() {
+                lookout.told_to = (lookout.told_to.max(Some(read)))
+                    .filter(|mark| resume.is_none_or(|resume| *mark > resume));
+            }
+        }
         self.ended_unseen(&bots);
         // The listing is in `records` now: let it go rather than hold a
         // second copy of every bot for as long as the lookout watches.
         drop(bots);
-        let after = match self.started {
-            true => follow_after(self.resume, self.replay, None),
-            false => follow_after(self.resume, self.bounces_floor(), self.read),
+        let after = match self.read {
+            None => follow_after(self.resume, self.replay),
+            Some(read) => follow_after(Some(read), self.bounces_floor()),
         };
-        self.started = false;
         let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
         if let Err(error) = client.request("follow", follow).await {
             println!(
@@ -1092,8 +1096,13 @@ impl Service {
         }
         for lookout in self.lookouts.values_mut() {
             // Reads a dropped connection left under way answer the old
-            // channel, never this one.
-            lookout.reading.clear();
+            // channel, never this one: they start again once it is live.
+            let mut cut_short: Vec<activity::Pending> = (lookout.reading.drain(..))
+                .map(|(_, pending)| pending)
+                .collect();
+            cut_short.sort_by_key(|pending| pending.order);
+            cut_short.append(&mut lookout.cut_short);
+            lookout.cut_short = cut_short;
         }
         // Notes under way answer the old connection: the replay tells them
         // again.
@@ -1367,15 +1376,20 @@ impl Service {
                 let Some(lookout) = self.lookouts.get_mut(&name) else {
                     continue;
                 };
+                // Reads a dropped connection cut short start again, before
+                // any since, once it is live.
+                if lookout.live && !lookout.cut_short.is_empty() {
+                    let mut due = std::mem::take(&mut lookout.cut_short);
+                    due.append(&mut lookout.due);
+                    lookout.due = due;
+                }
                 // Words are read beside the stream, so a slow read never
                 // stalls it.
                 for pending in std::mem::take(&mut lookout.due) {
                     let (client, done) = (readers.next(), done.clone());
                     let (lead, id) = (lookout.lead.clone(), lookout.id);
                     let started = Instant::now();
-                    lookout
-                        .reading
-                        .push((started, pending.task.clone(), pending.order));
+                    lookout.reading.push((started, pending.clone()));
                     tokio::spawn(async move {
                         let read = read_in_time(&client, &pending).await;
                         let _ = done.send((lead, id, started, pending, read)).await;
@@ -2140,9 +2154,7 @@ impl Service {
     /// connection cut short, is told or run again, not lost.
     fn floor(&mut self) -> Option<i64> {
         for lookout in self.lookouts.values_mut() {
-            if !lookout.untold() {
-                lookout.from = None;
-            }
+            lookout.from = lookout.oldest_untold();
         }
         let floor = (self.lookouts.values().filter_map(|l| l.from))
             .chain((self.bouncing.values()).filter_map(|telling| telling.ended))
@@ -2441,9 +2453,14 @@ struct Lookout {
     watched: HashSet<String>,
     /// Events of the agent source to read before they are built.
     due: Vec<activity::Pending>,
-    /// Reads under way: when each started, its task and its place in the
-    /// stream, which holds back the task's later events till it is done.
-    reading: Vec<(Instant, String, i64)>,
+    /// Reads under way: when each started, and what it reads, whose place
+    /// in the stream holds back its task's later events till it is done.
+    reading: Vec<(Instant, activity::Pending)>,
+    /// Reads a dropped connection cut short, to start again once it is
+    /// live: what came before them is in memory still, so the stream goes
+    /// on after what it read, as a consumer retries the records in work
+    /// rather than rewinding to them.
+    cut_short: Vec<activity::Pending>,
     /// The longest a read took since the last note, which the log says
     /// with the note.
     slowest_read: Duration,
@@ -2533,6 +2550,7 @@ impl Lookout {
             watched: HashSet::new(),
             due: Vec::new(),
             reading: Vec::new(),
+            cut_short: Vec::new(),
             slowest_read: Duration::ZERO,
             refused: None,
             from: None,
@@ -3054,8 +3072,8 @@ impl Lookout {
     /// any, waits to be told.
     fn read(&mut self, started: Instant, pending: &activity::Pending, read: activity::Read) {
         self.slowest_read = self.slowest_read.max(started.elapsed());
-        if let Some(at) = (self.reading.iter()).position(|(at, task, order)| {
-            *at == started && *task == pending.task && *order == pending.order
+        if let Some(at) = (self.reading.iter()).position(|(at, reading)| {
+            *at == started && reading.task == pending.task && reading.order == pending.order
         }) {
             self.reading.remove(at);
         }
@@ -3134,9 +3152,25 @@ impl Lookout {
     }
 
     /// Whether anything it heard is neither told nor kept on disk yet:
-    /// events to read or being read.
+    /// events to read, being read, or whose read was cut short.
     fn untold(&self) -> bool {
-        !self.due.is_empty() || !self.reading.is_empty()
+        !self.due.is_empty() || !self.reading.is_empty() || !self.cut_short.is_empty()
+    }
+
+    /// The oldest event whose news is not told yet: where the oldest read
+    /// still owed began, which moves on as reads end. Where none says
+    /// where it began, the mark it had.
+    fn oldest_untold(&self) -> Option<i64> {
+        if !self.untold() {
+            return None;
+        }
+        (self.due.iter())
+            .chain(self.reading.iter().map(|(_, pending)| pending))
+            .chain(&self.cut_short)
+            .map(|pending| pending.order)
+            .filter(|order| *order > 0)
+            .min()
+            .or(self.from)
     }
 
     /// Whether an event waits for a read of its task that came before it.
@@ -3146,9 +3180,12 @@ impl Lookout {
         heard.order > 0
             && heard.event.source == activity::SOURCE
             && (!self.replay_over
-                || (self.reading.iter()).any(|(_, task, order)| {
-                    *order < heard.order && heard.event.topic.as_deref() == Some(task.as_str())
-                }))
+                || (self.reading.iter().map(|(_, pending)| pending))
+                    .chain(&self.cut_short)
+                    .any(|pending| {
+                        pending.order < heard.order
+                            && heard.event.topic.as_deref() == Some(pending.task.as_str())
+                    }))
     }
 
     /// Whether an event may be told now: it steers, its digest has
@@ -4130,16 +4167,13 @@ mod tests {
     #[test]
     fn a_replay_a_lag_cuts_short_goes_on_from_where_it_got_to() {
         // No lookout before it and nothing under way: from the start, once.
-        assert_eq!(follow_after(None, None, None), 0);
-        assert_eq!(follow_after(None, None, Some(4_096)), 4_096);
-        // A bounce under way still has its start read again.
-        assert_eq!(follow_after(None, Some(1_500), Some(4_096)), 1_500);
-        // A replay cut short before the news goes on from what it read.
-        assert_eq!(follow_after(Some(9_000), None, Some(4_096)), 4_096);
-        // News not told yet is read again.
-        assert_eq!(follow_after(Some(9_000), None, Some(9_500)), 9_000);
+        assert_eq!(follow_after(None, None), 0);
         // A restart: before the oldest turn under way.
-        assert_eq!(follow_after(Some(9_000), Some(8_000), None), 8_000);
+        assert_eq!(follow_after(Some(9_000), Some(8_000)), 8_000);
+        // A reconnect goes on from what it read, history or news.
+        assert_eq!(follow_after(Some(4_096), None), 4_096);
+        // A bounce under way still has its start read again.
+        assert_eq!(follow_after(Some(4_096), Some(1_500)), 1_500);
     }
 
     /// A stand-in daemon for one connection: it lists `bots`, answers
@@ -4213,7 +4247,7 @@ mod tests {
         let mut service = service(dir.join("state.sqlite"), &[]);
         // The last lookout told news up to 500; calc.fix's turn 7, which
         // calc.lead's message started at 101, is still under way.
-        (service.started, service.live, service.replay_over) = (true, false, false);
+        (service.live, service.replay_over) = (false, false);
         (service.resume, service.replay) = (Some(500), Some(100));
         let bots = json!([{"name": "calc.lead", "bot_id": 1},
             {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead", "running_turn": 7}]);
@@ -4245,6 +4279,81 @@ mod tests {
         assert_eq!(follows, [250, 400, 550, 700]);
         assert!(service.live);
         assert!(service.in_flight.contains_key(&("calc.fix".to_owned(), 7)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in daemon that takes every connection at `socket` and
+    /// answers nothing on it, as reads the daemon is slow to answer.
+    fn unanswered(socket: PathBuf) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+                    let _ = write.write_all(format!("{ready}\n").as_bytes()).await;
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(_)) = lines.next_line().await {}
+                });
+            }
+        });
+    }
+
+    /// The same loop past the news: a backlog of news longer than a
+    /// connection carries, whose reads the daemon is slow to answer. Each
+    /// reconnect went back to the oldest news not told yet, the first read
+    /// still under way, was cut short there again and never got further.
+    /// A reconnect goes on after what it read, and starts again only the
+    /// reads it cut short: each read once, none lost.
+    #[tokio::test]
+    async fn news_longer_than_a_connection_carries_goes_on_with_its_reads_under_way() {
+        let dir = std::env::temp_dir().join(format!("lookout-news-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        subs::put(&store, "calc.lead", subs::Sub::lead("calc.lead", "calc")).unwrap();
+        let mut service = service(store, &[]);
+        service.socket = dir.join("readers.sock");
+        unanswered(service.socket.clone());
+        // The last lookout told news up to 100: what follows is news.
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = (Some(100), Some(100));
+        let bots = json!([{"name": "calc.lead", "bot_id": 1},
+            {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead"}]);
+        // Each a reply to read.
+        let finished = |turn: i64| {
+            json!({"event": "turn_finished", "bot": "calc.fix", "turn": turn,
+            "data": {"status": "completed"}})
+        };
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        let mut follows = Vec::new();
+        // Each connection carries 150 events before the lag lets it go.
+        for pass in 0..5 {
+            let events = (0..150).map(|n| finished(pass * 150 + n)).collect();
+            let (client, events) = replaying(bots.clone(), events, asked.clone()).await;
+            service.watch(client, events, &mut from_sources).await;
+            follows.push(afters.recv().await.unwrap());
+        }
+        assert_eq!(follows, [100, 250, 400, 550, 700]);
+        assert!(service.live);
+        // Every reply read, once, still under way, and the restart mark
+        // before the oldest.
+        let lookout = &service.lookouts["calc.lead"];
+        let mut orders: Vec<i64> = (lookout.reading.iter())
+            .map(|(_, pending)| pending.order)
+            .chain(
+                lookout
+                    .cut_short
+                    .iter()
+                    .chain(&lookout.due)
+                    .map(|pending| pending.order),
+            )
+            .collect();
+        orders.sort_unstable();
+        assert_eq!(orders, (101..=850).collect::<Vec<i64>>());
+        assert_eq!(service.floor(), Some(100));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4280,7 +4389,7 @@ mod tests {
     fn read_due(lookout: &mut Lookout, read: impl Fn(&activity::Pending) -> activity::Read) {
         for pending in std::mem::take(&mut lookout.due) {
             let started = Instant::now();
-            (lookout.reading).push((started, pending.task.clone(), pending.order));
+            (lookout.reading).push((started, pending.clone()));
             let answer = read(&pending);
             lookout.read(started, &pending, answer);
         }
@@ -4734,7 +4843,6 @@ mod tests {
             in_flight: HashMap::new(),
             bouncing: HashMap::new(),
             watchers: HashMap::new(),
-            started: false,
             rewriting: HashSet::new(),
             senders: HashMap::new(),
             askers: HashMap::new(),
@@ -4880,7 +4988,7 @@ mod tests {
         // Both reads start; the later one ends first.
         let started = Instant::now();
         for pending in [&earlier, &later] {
-            (lookout.reading).push((started, pending.task.clone(), pending.order));
+            (lookout.reading).push((started, (*pending).clone()));
         }
         lookout.read(started, &later, says("done")(&later));
         assert!(
@@ -4928,7 +5036,7 @@ mod tests {
         let earlier = due.pop().unwrap();
         let started = Instant::now();
         for pending in [&earlier, &later] {
-            (lookout.reading).push((started, pending.task.clone(), pending.order));
+            (lookout.reading).push((started, (*pending).clone()));
         }
         // The later read ends and is kept; the lookout stops before the
         // earlier one does.
@@ -4947,9 +5055,7 @@ mod tests {
         assert!(!again.blocked(&again.heard[0]));
         // Read again from the stream, the earlier one holds it back while
         // under way, and is told before it.
-        again
-            .reading
-            .push((started, earlier.task.clone(), earlier.order));
+        again.reading.push((started, earlier.clone()));
         assert!(again.blocked(&again.heard[0]));
         again.read(started, &earlier, says("look at this")(&earlier));
         let froms: Vec<&str> = (again.heard.iter())
