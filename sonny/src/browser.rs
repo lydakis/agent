@@ -762,9 +762,11 @@ const UPLOADED: &str = "sonny-upload-";
 /// last called. A page reads an uploaded file when it sends it, in a
 /// later command or call, so they stay until the session closes, or has
 /// not called for as long as its browser stays ([`LINK_IDLE`]).
-static UPLOADS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<PathBuf>)>>,
-> = std::sync::LazyLock::new(Default::default);
+static UPLOADS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Staged>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A session's files staged for its uploads, with when it last called.
+type Staged = (std::time::Instant, Vec<PathBuf>);
 
 /// Whether a task sweeps [`UPLOADS`] while it holds any.
 static UPLOADS_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4002,7 +4004,7 @@ mod tests {
             "kept/key".to_owned(),
             kept.join("key").to_string_lossy().into_owned(),
         );
-        let refused = sent_uploads(&[key], &agent, &[kept.clone()]).unwrap_err();
+        let refused = sent_uploads(&[key], &agent, std::slice::from_ref(&kept)).unwrap_err();
         assert!(refused.contains("kept unreadable from agents"), "{refused}");
         let folder = ("kept".to_owned(), kept.to_string_lossy().into_owned());
         assert!(sent_uploads(&[folder], &agent, &[]).is_err());
