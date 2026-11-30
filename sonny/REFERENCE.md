@@ -1011,10 +1011,6 @@ A thread that comes, new or resumed, is put the questions the lead's newest
 turn put and still has open, as Codex puts again on a resume only the
 requests its turn waits on; one an older turn put stays open in Sonny's
 windows, where a pick still answers it, but is not put to each new thread.
-Words you send while one of the lead's questions waits on its form answer
-it, as words sent with a question in a window's composer do: as written, or
-a number picking that option. The form is then taken back. A command (`/`),
-or words sent after you dismissed or declined the form, answer nothing.
 A task's questions come in its subagent session, and a pick answers in that
 task, the same answer its own window sends, so it takes it once. T3 Code
 shows a task's questions in that task's own thread.
