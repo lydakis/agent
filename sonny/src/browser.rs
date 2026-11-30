@@ -831,15 +831,22 @@ fn sweep_uploads() -> bool {
     !held.is_empty()
 }
 
-/// What `session` held for its uploads taken away: it closed.
-fn let_go_uploads(session: &str) {
-    let held = UPLOADS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(session);
-    if let Some((_, files)) = held {
-        unstage(&files);
-    }
+/// What `session` held for its uploads taken away, as it closed, but
+/// `kept`: the files sent with the call it closed in, which its later
+/// commands may upload.
+fn let_go_uploads(session: &str, kept: &[PathBuf]) {
+    let gone: Vec<PathBuf> = {
+        let mut uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, files)) = uploads.get_mut(session) else {
+            return;
+        };
+        let (still, gone) = std::mem::take(files)
+            .into_iter()
+            .partition(|file| kept.contains(file));
+        *files = still;
+        gone
+    };
+    unstage(&gone);
 }
 
 /// The folders of [`stage_uploads`] that hold `files` taken away.
@@ -1849,8 +1856,19 @@ pub async fn lent(
         },
     };
     // What it uploads, its machine sent with the call, as it checked it.
-    let sent = stage_uploads(&payload["uploads"]).map_err(|e| ("browser_refused", e))?;
-    hold_uploads(&session, &sent);
+    // Written, and what idles swept, off the tool host's one thread.
+    let staging = tokio::task::spawn_blocking({
+        let (uploads, session) = (payload["uploads"].clone(), session.clone());
+        move || {
+            let staged = stage_uploads(&uploads)?;
+            hold_uploads(&session, &staged);
+            Ok(staged)
+        }
+    });
+    let sent = (staging.await)
+        .map_err(|e| e.to_string())
+        .and_then(|staged| staged)
+        .map_err(|e| ("browser_refused", e))?;
     // An agent of another machine: its share here is its session's, the
     // only place it takes here.
     let reach = Reach::lent(payload["carry"] == true, sent);
@@ -2943,7 +2961,9 @@ async fn drive(
             closed = verb == Some("close") && ran.ok;
             // The files it held for its uploads are read no more.
             if closed {
-                let_go_uploads(&session);
+                let (session, kept) = (session.clone(), reach.sent.iter());
+                let kept: Vec<PathBuf> = kept.map(|(_, file)| file.clone()).collect();
+                let _ = tokio::task::spawn_blocking(move || let_go_uploads(&session, &kept)).await;
             }
             // Its tab in a link's Chrome is given back: the Chrome closes
             // once no session has one.
@@ -3978,8 +3998,17 @@ mod tests {
         // it closes.
         hold_uploads("sonny-test-uploads", &staged);
         assert!(file.exists());
-        let_go_uploads("sonny-test-uploads");
+        // A `close` keeps what was sent with its own call, which a later
+        // command of it may upload, and lets go of what came before.
+        let later =
+            stage_uploads(&json!([{"path": "b.txt", "name": "b.txt", "data": ""}])).unwrap();
+        hold_uploads("sonny-test-uploads", &later);
+        let later = later[0].1.clone();
+        let_go_uploads("sonny-test-uploads", std::slice::from_ref(&later));
         assert!(!file.exists() && !file.parent().unwrap().exists());
+        assert!(later.exists());
+        let_go_uploads("sonny-test-uploads", &[]);
+        assert!(!later.exists());
         // A name that is a path writes nothing outside its folder.
         for name in ["../x", "a/b", "..", ""] {
             let part = json!([{"path": "x", "name": name, "data": ""}]);
