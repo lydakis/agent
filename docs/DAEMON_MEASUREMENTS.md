@@ -13966,6 +13966,137 @@ others (`bench.perf_gate`).
   footprint CPU per turn (-8.1%; 0.90 to 1.07 ms against 0.82 to 1.15) and
   the sky replay's peak RSS (-8.6%; 58.3 to 76.0 MiB against 58.1 to 78.5).
 
+## Release 0.11.1 against 0.11.0
+
+0.11.1 is a patch release: five pull requests since 0.11.0 (#1474, #1476,
+#1477, #1478, #1479), no protocol (107) or schema (116) change. Four change
+Sonny alone; the daemon's one change is a constant (#1479, the Bedrock
+models that serve ultrafast). This measures v0.11.0 (f0fa2bc) against the
+release commit f14dd14. Release builds (glibc) on one 4-core Linux
+container, copied side by side before the first run, base and head
+alternated, and each binary's page cache dropped before each run. Each side
+made its own 10,000-agent seed. The benchmark ran right after the release
+was published.
+
+### Low end
+
+| Measure | 0.11.0 | 0.11.1 |
+| --- | ---: | ---: |
+| window start, s | 0.046 / 0.05 / 0.052 | 0.038 / 0.042 / 0.045 |
+| key p99, ms | 2.49 / 1.25 / 1.09 | 0.66 / 0.78 / 1.37 |
+| turn p50, ms | 47.62 / 44.11 / 47.89 | 47.61 / 48.09 / 48.15 |
+| turn p99, ms | 52.26 / 52.28 / 52.61 | 50.73 / 52.06 / 52.39 |
+| idle daemon PSS, MiB | 18.4 / 18.9 / 18.6 | 18.8 / 18.6 / 18.3 |
+| idle window PSS, MiB | 16.9 / 16.5 / 16.6 | 16.6 / 16.7 / 16.8 |
+| idle window wakeups, /s | 4.6 / 4.5 / 4.5 | 4.6 / 4.6 / 4.6 |
+
+### High end
+
+| Measure | 0.11.0 | 0.11.1 |
+| --- | ---: | ---: |
+| 32 windows: turns finished | 8618 / 9307 / 9059 / 8897 | 8793 / 8805 / 9322 / 9242 |
+| 32 windows: scripts finished | 1061 / 1152 / 1128 / 1102 | 1083 / 1082 / 1162 / 1153 |
+| 32 windows: windows CPU, % | 4.99 / 4.24 / 4.54 / 4.69 | 4.54 / 4.73 / 4.14 / 4.54 |
+| 32 windows: windows PSS, MiB | 189.2 / 188.6 / 187.4 / 189.2 | 189.1 / 188.9 / 188.3 / 189.0 |
+| 32 windows: daemon CPU, % | 138.78 / 138.28 / 137.77 / 140.75 | 140.98 / 140.03 / 137.07 / 138.87 |
+| 32 windows: daemon PSS, MiB | 37.8 / 37.9 / 37.5 / 37.7 | 38.6 / 37.4 / 37.6 / 38.0 |
+| 32 windows: key p50, ms | 1.21 / 1.25 / 1.24 / 1.1 | 1.33 / 1.14 / 1.1 / 0.97 |
+| 32 windows: key p99, ms | 10.63 / 10.75 / 10.72 / 10.12 | 11.94 / 8.83 / 8.94 / 6.57 |
+| 32 windows: window start p50, ms | 14.37 / 13.72 / 11.43 / 13.8 | 16.23 / 12.7 / 16.33 / 15.79 |
+| 32 windows: window start p99, ms | 65.22 / 55.88 / 54.69 / 54.33 | 49.41 / 50.98 / 50.59 / 53.42 |
+| 100 windows: turns finished | 9338 / 9048 | 9499 / 9244 |
+| 100 windows: scripts finished | 1171 / 1136 | 1190 / 1143 |
+| 100 windows: windows CPU, % | 10.29 / 11.41 | 9.82 / 10.82 |
+| 100 windows: windows PSS, MiB | 505.2 / 504.0 | 504.7 / 503.7 |
+| 100 windows: daemon CPU, % | 136.14 / 133.34 | 135.2 / 134.56 |
+| 100 windows: daemon PSS, MiB | 38.6 / 38.5 | 39.0 / 39.0 |
+| 100 windows: key p50, ms | 1.04 / 1.4 | 1.08 / 1.33 |
+| 100 windows: key p99, ms | 10.02 / 13.36 | 7.51 / 11.78 |
+| 100 windows: window start p50, ms | 11.72 / 11.22 | 11.27 / 14.75 |
+| 100 windows: window start p99, ms | 64.8 / 55.91 | 57.04 / 65.42 |
+
+
+- **Even at both ends.** Turns, scripts, CPU and memory overlap round for
+  round. The 32-window key p99 reads lower on 0.11.1 (6.6 to 11.9 against
+  10.1 to 10.8 ms) and its window start p50 a little higher (12.7 to 16.3
+  against 11.4 to 14.4 ms); both overlap, and at 100 windows they go the
+  other way or overlap whole. Sonny's binary is 13 KB larger (63,761,368
+  bytes against 63,748,064).
+
+### Going to another lead
+
+`bench/lead_switch.py` at 50, 5,000 and 10,000 agents, two rounds of six
+laps from Projects each (median ms from Enter).
+
+| Agents | Step | Measure | 0.11.0 | 0.11.1 |
+| --- | --- | --- | ---: | ---: |
+| 50 | lead_again | conversation | 34.5 | 33.5 |
+| 50 | lead_again | left | 1.1 | 33.5 |
+| 50 | lead_back | conversation | 37.8 | 35.5 |
+| 50 | lead_back | left | 1.0 | 35.5 |
+| 50 | lead_new | conversation | 39.2 | 34.5 |
+| 50 | lead_new | left | 0.9 | 34.5 |
+| 5000 | lead_again | conversation | 52.3 | 58.6 |
+| 5000 | lead_again | left | 3.0 | 58.6 |
+| 5000 | lead_back | conversation | 54.2 | 57.0 |
+| 5000 | lead_back | left | 3.0 | 57.0 |
+| 5000 | lead_new | conversation | 54.8 | 50.2 |
+| 5000 | lead_new | left | 3.2 | 50.2 |
+| 10000 | lead_again | conversation | 47.6 | 49.5 |
+| 10000 | lead_again | left | 5.6 | 49.5 |
+| 10000 | lead_back | conversation | 50.8 | 55.5 |
+| 10000 | lead_back | left | 6.0 | 55.5 |
+| 10000 | lead_new | conversation | 53.6 (5/6) | 47.2 |
+| 10000 | lead_new | left | 5.4 | 47.2 |
+
+- **Projects stays on the screen until the new lead's window draws** (#1478):
+  `left` now equals `conversation`, where 0.11.0 took Projects off within
+  1 to 6 ms and drew its opening. The new conversation shows as soon as
+  before, 33 to 59 ms at every size, and `reading…` never showed on either.
+- One switch of 24 on 0.11.0 at 10,000 agents (round 2, Projects to p1)
+  never drew p1's conversation or status bar while the bench waited, with
+  1.7 s of the window's CPU, and the lap back to p0 drew its status bar
+  after 54 s. No switch on 0.11.1 did. It was seen once and not investigated
+  here.
+
+### Daemon and Sonny screens
+
+Four alternating rounds (`bench.perf_gate`).
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.022 | 35.946 | +5.7% |
+| admission | burst submit p99, ms | 4.115 | 4.391 | +6.7% |
+| completion | release to terminal p99, ms | 10.776 | 10.703 | -0.7% |
+| footprint | idle RSS, MiB | 21.781 | 21.777 | -0.0% |
+| footprint | per idle bot, KiB | 1.492 | 1.432 | -4.0% |
+| footprint | RSS after a turn each, MiB | 36.535 | 37.266 | +2.0% |
+| footprint | CPU per turn, ms | 0.843 | 0.856 | +1.6% |
+| footprint | written to disk per turn, KiB | 45.224 | 46.58 | +3.0% |
+| sonny | lookout CPU per 1k deltas at 10x1, ms | 37.5 | 37.5 | +0.0% |
+| sonny | lookout CPU per 1k deltas at 10x10, ms | 6.875 | 7.5 | +9.1% |
+| sonny | lookout CPU per 1k deltas at 10x100, ms | 3.875 | 4.0 | +3.2% |
+| sonny | lookout CPU per 1k deltas at 100x10, ms | 5.875 | 5.69 | -3.1% |
+| sonny | lookout seated at 100x10, s | 0.1 | 0.1 | +0.0% |
+| sonny | lookout note p95 at 10x100, ms | 2132.0 | 2112.0 | -0.9% |
+| sonny | lookout note p95 at 100x10, ms | 2313.0 | 2302.5 | -0.5% |
+| sonny | quiet window CPU, ms/s | 0.58 | 0.775 | +33.6% |
+| sonny | quiet window reads, KiB/s | 0.0 | 0.0 | +0.0% |
+| sonny | quiet window requests, /s | 0.0 | 0.0 | +0.0% |
+| sonny | quiet window RSS, MiB | 28.2 | 28.55 | +1.2% |
+| sonny | sky replay CPU per 1k lines, ms | 10.59 | 10.13 | -4.3% |
+| sonny | sky replay RSS, MiB | 79.75 | 76.5 | -4.1% |
+| lifecycle | CPU, s | 0.555 | 0.525 | -5.4% |
+| lifecycle | p95 turn, ms | 581.848 | 579.746 | -0.4% |
+| lifecycle | peak RSS, MiB | 29.973 | 29.953 | -0.1% |
+
+- Every row is within the runners' spread. Admission reads 6 to 7% higher
+  by median, but its runs overlap whole (lone submit CPU 29.8 to 50.9 ms
+  against 28.9 to 40.7, burst p99 3.5 to 6.7 against 3.5 to 6.0), and the
+  daemon's only change is a constant table. The quiet window's CPU is one
+  clock tick per run: 0.39 or about 0.78 ms/s, and head drew three of the
+  higher reading where base drew two.
+
 ## A faster tier falls back to standard on capacity errors
 
 Measured 2026-11-28 in a 4-CPU cloud container, as the Perf workflow runs
