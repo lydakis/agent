@@ -286,12 +286,13 @@ impl Tiers {
 /// - The ChatGPT sign-in: what Codex's bundled catalog lists for it,
 ///   priority on those models and no ultrafast (openai/codex 5228d94,
 ///   models.json), until the plan's own listing says its models' tiers.
-/// - Bedrock: ultrafast on GPT-6.1 Sol and GPT-6 Astra alone, never
-///   priority, through their `us.` and `global.` profiles, which Codex's
-///   Bedrock runtime catalog lists (model-provider/src/amazon_bedrock/
-///   catalog.rs), and under their bare ids on Mantle in us-east-1 only,
-///   the one region Bedrock documents ultrafast in, though Codex's Mantle
-///   catalog claims them in every Mantle region.
+/// - Bedrock: ultrafast on GPT-6.2 Astra, GPT-6.1 Sol and GPT-6 Astra
+///   alone, never priority, through their `us.` and `global.` profiles on
+///   runtime, and under their bare ids on Mantle in us-east-1 only, the one
+///   region Bedrock documents ultrafast in, though Codex's Mantle catalog
+///   claims them in every Mantle region. Bedrock's model cards (read
+///   2026-11-30) give these three an Ultrafast tier and every other GPT
+///   model Standard alone, Priority and Flex included.
 const CLAUDE_API: [(&str, Tiers); 4] = [
     ("claude-fable-5-2", Tiers::FAST),
     ("claude-mythos-5-2", Tiers::FAST),
@@ -323,14 +324,19 @@ const CHATGPT: [(&str, Tiers); 9] = [
     ("gpt-5.5", Tiers::FAST),
 ];
 /// Bedrock's cross-region profiles, in any region.
-const BEDROCK_PROFILES: [(&str, Tiers); 4] = [
+const BEDROCK_PROFILES: [(&str, Tiers); 6] = [
+    ("us.openai.gpt-6.2-astra", Tiers::ULTRAFAST),
+    ("global.openai.gpt-6.2-astra", Tiers::ULTRAFAST),
     ("us.openai.gpt-6.1-sol", Tiers::ULTRAFAST),
     ("global.openai.gpt-6.1-sol", Tiers::ULTRAFAST),
     ("us.openai.gpt-6-astra", Tiers::ULTRAFAST),
     ("global.openai.gpt-6-astra", Tiers::ULTRAFAST),
 ];
 /// Bedrock Mantle in us-east-1: the profiles and the bare ids.
-const BEDROCK_MANTLE_US_EAST_1: [(&str, Tiers); 6] = [
+const BEDROCK_MANTLE_US_EAST_1: [(&str, Tiers); 9] = [
+    ("openai.gpt-6.2-astra", Tiers::ULTRAFAST),
+    ("us.openai.gpt-6.2-astra", Tiers::ULTRAFAST),
+    ("global.openai.gpt-6.2-astra", Tiers::ULTRAFAST),
     ("openai.gpt-6.1-sol", Tiers::ULTRAFAST),
     ("us.openai.gpt-6.1-sol", Tiers::ULTRAFAST),
     ("global.openai.gpt-6.1-sol", Tiers::ULTRAFAST),
@@ -5679,8 +5685,9 @@ mod tests {
         let standard = at(Family::Responses, openai, None);
         assert!(encoded(&standard, sol).get("service_tier").is_none());
 
-        // Bedrock: ultrafast on GPT-6.1 Sol and GPT-6 Astra alone, never
-        // priority; Grok on the same binding runs at standard.
+        // Bedrock: ultrafast on GPT-6.2 Astra, GPT-6.1 Sol and GPT-6 Astra
+        // alone, never priority; GPT-6.2 Sol and Grok on the same binding
+        // run at standard.
         let runtime = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1";
         let ultra = at(Family::Responses, runtime, Some(Speed::Ultrafast));
         assert_eq!(
@@ -5690,6 +5697,14 @@ mod tests {
         assert_eq!(
             encoded(&ultra, "global.openai.gpt-6-astra")["service_tier"],
             "ultrafast"
+        );
+        for astra in ["us.openai.gpt-6.2-astra", "global.openai.gpt-6.2-astra"] {
+            assert_eq!(encoded(&ultra, astra)["service_tier"], "ultrafast");
+        }
+        assert!(
+            encoded(&ultra, "global.openai.gpt-6.2-sol")
+                .get("service_tier")
+                .is_none()
         );
         assert!(
             encoded(&ultra, "us.xai.grok-4.7")
@@ -5754,9 +5769,12 @@ mod tests {
                 .tiers(model)
         };
         let (sol, astra) = ("openai.gpt-6.1-sol", "openai.gpt-6-astra");
+        let astra_2 = "openai.gpt-6.2-astra";
         let mantle = "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
         assert_eq!(tiers(mantle, sol), Tiers::ULTRAFAST);
         assert_eq!(tiers(mantle, astra), Tiers::ULTRAFAST);
+        assert_eq!(tiers(mantle, astra_2), Tiers::ULTRAFAST);
+        assert_eq!(tiers(mantle, "openai.gpt-6.2-sol"), Tiers::NONE);
         assert_eq!(tiers(mantle, "us.openai.gpt-6.1-sol"), Tiers::ULTRAFAST);
         for elsewhere in [
             "https://bedrock-mantle.us-west-2.api.aws/openai/v1",
@@ -5766,7 +5784,13 @@ mod tests {
         ] {
             assert_eq!(tiers(elsewhere, sol), Tiers::NONE, "{elsewhere}");
             assert_eq!(tiers(elsewhere, astra), Tiers::NONE, "{elsewhere}");
+            assert_eq!(tiers(elsewhere, astra_2), Tiers::NONE, "{elsewhere}");
             assert_eq!(tiers(elsewhere, "us.openai.gpt-6.1-sol"), Tiers::ULTRAFAST);
+            assert_eq!(
+                tiers(elsewhere, "global.openai.gpt-6.2-astra"),
+                Tiers::ULTRAFAST
+            );
+            assert_eq!(tiers(elsewhere, "global.openai.gpt-6.2-sol"), Tiers::NONE);
             assert_eq!(
                 tiers(elsewhere, "global.openai.gpt-6-astra"),
                 Tiers::ULTRAFAST
