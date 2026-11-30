@@ -14097,6 +14097,62 @@ Four alternating rounds (`bench.perf_gate`).
   clock tick per run: 0.39 or about 0.78 ms/s, and head drew three of the
   higher reading where base drew two.
 
+## Release 0.11.2 against 0.11.1
+
+0.11.2 is a patch release with one Sonny change (#1481): a lookout's
+reconnect goes on after the newest event it handled. Before, it went back
+to before the oldest turn under way, and a replay that lagged looped
+there. No protocol (107) or schema (116) change, and the daemon is built
+from the same sources as 0.11.1's. This measures the lookout, the one
+process the change runs in, at the low and high ends. 0.11.1's side is main
+at b1d1112, whose Sonny is 0.11.1's (#1480 added only a fixture and docs).
+0.11.2's side is #1481's head 089cf3c, which merged unchanged as ffa85f4.
+Release builds on one 4-core Linux container, with the same daemon for
+both sides. Both Sonny binaries were copied at the same time, and each
+one's page cache was dropped before each run. Rounds ran 0.11.1, 0.11.2,
+0.11.2, 0.11.1.
+
+`bench/lookout_scale.py --phases idle,load,restart --load-s 20 --deltas 10
+--delta-ms 50`, as projects x tasks: 5x9 (50 agents), 100x49 (5,000) and
+200x49 (10,000). The restart replays the whole log.
+
+| Size | Measure | 0.11.1 | 0.11.2 |
+| --- | --- | ---: | ---: |
+| 5x9 | start, s | 0.1 / 0.1 | 0.1 / 0.1 |
+| 5x9 | lookout CPU over load, s | 0.19 / 0.19 | 0.20 / 0.17 |
+| 5x9 | note delay p95, ms | 2171 / 2077 | 2088 / 2080 |
+| 5x9 | restart replay, s | 0.1 / 0.1 | 0.1 / 0.1 |
+| 100x49 | start, s | 0.71 / 0.80 | 0.70 / 0.70 |
+| 100x49 | lookout CPU over load, s | 2.62 / 2.78 | 2.63 / 2.72 |
+| 100x49 | note delay p95, ms | 3837 / 4210 | 3832 / 3999 |
+| 100x49 | restart replay, s | 0.72 / 0.34 | 0.22 / 0.33 |
+| 200x49 | start, s | 1.30 / 1.40 | 1.41 / 1.40 |
+| 200x49 | lookout CPU over load, s | 3.42 / 3.58 | 3.46 / 3.46 |
+| 200x49 | note delay p95, ms | 4905 / 4905 | 5347 / 4282 |
+| 200x49 | restart replay, s | 0.95 / 0.56 | 1.05 / 0.58 |
+| 200x49 | load peak RSS, MiB | 132.1 / 131.0 | 130.7 / 130.4 |
+
+- **Even at every size.** Every pair overlaps the other side's, and no
+  note went untold on either.
+- At 100x49, idle CPU read 0.01 and 0.11 s on 0.11.1 and 0.17 and 0.15 s
+  on 0.11.2 over 10 s. Six more alternating 20 s idle runs read 0.10, 0.02
+  and 0.02 s on 0.11.2 and 0.03, 0.02 and 0.10 s on 0.11.1. The 0.1 s runs
+  are the same shape on both sides (peak RSS 70 MiB against 54), so this
+  is noise.
+- None of these runs lags: a fresh lookout keeps up with its replay. The
+  loop is shown by the test the change adds. With 0.11.1's start rule, a
+  replay that a lag cuts short every 150 events asks to follow from 100,
+  100, 100, 100 and never goes live. With 0.11.2's it asks from 250, 400,
+  550, 700 and goes live past the news mark.
+
+The Perf workflow's screen of #1481 against main (`bench.perf_gate`,
+GitHub runner): store work per turn is the same. Sonny's lookout rows are
+even or lower: CPU per 1k deltas is 9.4 to 7.5 ms at 10x10 and 5.8 to
+5.4 ms at 10x100, and note p95 is 2156 to 2102 ms at 10x100 and 2195 to
+2312 ms at 100x10. Its one warning, the footprint bench's RSS after a turn
+(41.4 to 50.5 MiB), runs only the daemon binary, which is the same on both
+sides.
+
 ## A faster tier falls back to standard on capacity errors
 
 Measured 2026-11-28 in a 4-CPU cloud container, as the Perf workflow runs
