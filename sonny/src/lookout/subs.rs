@@ -3220,7 +3220,7 @@ mod tests {
                         "author": [{"anything-but": "bot"}]},
                     "digest": "15m", "steer": {"status": ["failed"]}}),
                 _ => json!({"name": format!("mail-{n}"), "sources": ["mail", "slack:deploys"],
-                    "until": "2026-12-01 09:00", "runs": 5}),
+                    "until": "2099-12-01 09:00", "runs": 5}),
             };
             change(&store, "shop.lead", Some(1), Some(&sub), None, &sources).unwrap();
         }
@@ -3255,7 +3255,7 @@ mod tests {
             &json!({"name": "ci-red-1", "sources": ["ci", "prs:1"]}),
             "{line}"
         );
-        assert_eq!(listed["follows"][2]["until"], "2026-12-01 09:00");
+        assert_eq!(listed["follows"][2]["until"], "2099-12-01 09:00");
         assert_eq!(listed["follows"][2]["runs"], 5);
         // A source no longer there is the follow's problem.
         let fewer: Vec<String> = sources.iter().filter(|s| *s != "mail").cloned().collect();
