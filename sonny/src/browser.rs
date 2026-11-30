@@ -788,7 +788,9 @@ fn hold_uploads(session: &str, staged: &[(String, PathBuf)]) {
         runtime.spawn(async {
             loop {
                 tokio::time::sleep(LINK_IDLE).await;
-                if !sweep_uploads() {
+                // Off the tool host's one thread, as staging is.
+                let held = tokio::task::spawn_blocking(sweep_uploads).await;
+                if !held.unwrap_or(false) {
                     UPLOADS_WATCHED.store(false, Ordering::Relaxed);
                     return;
                 }
@@ -798,8 +800,9 @@ fn hold_uploads(session: &str, staged: &[(String, PathBuf)]) {
 }
 
 /// The files of sessions idle past [`LINK_IDLE`] taken away, and any
-/// staged folder no session holds that is as old, left by a Sonny gone
-/// since: whether any are still held.
+/// staged folder as old that no session of this Sonny holds and no other
+/// Sonny still running staged, as one gone since left them: whether any
+/// are still held.
 fn sweep_uploads() -> bool {
     let held: Vec<PathBuf> = {
         let mut uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
@@ -823,8 +826,14 @@ fn sweep_uploads() -> bool {
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let old = (entry.metadata().and_then(|meta| meta.modified()))
             .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LINK_IDLE));
-        let staged = entry.file_name().to_string_lossy().starts_with(UPLOADED);
-        if staged && old && !held.contains(&entry.path()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Whose it is: another Sonny's still running holds its own.
+        let owner = (name.strip_prefix(UPLOADED))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<i32>().ok());
+        let ours = owner.is_some_and(|pid| u32::try_from(pid) == Ok(std::process::id()));
+        let gone = owner.is_some_and(|pid| !ours && !running(pid));
+        if old && (gone || ours && !held.contains(&entry.path())) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -4009,6 +4018,28 @@ mod tests {
         assert!(later.exists());
         let_go_uploads("sonny-test-uploads", &[]);
         assert!(!later.exists());
+        // An old folder of a Sonny gone is swept; one of another still
+        // running, which holds its own, is not.
+        let gone = {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            child.wait().unwrap();
+            child.id()
+        };
+        let alive = std::os::unix::process::parent_id();
+        let old = |pid: u32| {
+            let folder = pictures().unwrap().join(format!("{UPLOADED}{pid}-0"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let an_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+            (std::fs::File::open(&folder).unwrap())
+                .set_modified(an_hour_ago)
+                .unwrap();
+            folder
+        };
+        let (left, others) = (old(gone), old(alive));
+        sweep_uploads();
+        assert!(!left.exists());
+        assert!(others.exists());
+        std::fs::remove_dir_all(others).unwrap();
         // A name that is a path writes nothing outside its folder.
         for name in ["../x", "a/b", "..", ""] {
             let part = json!([{"path": "x", "name": name, "data": ""}]);
