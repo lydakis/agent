@@ -223,12 +223,11 @@ class WindowLimitTests(ModelFixture):
         # A byte a token, and past the window a 400 naming no code.
         self.model.bytes_per_token, self.model.refuse_past = 1, self.WINDOW
 
-    def lead(self, window=None, turns=2, size=2000, instructions=None):
+    def lead(self, window=None, turns=2, size=2000, **create):
         client = self.client(tools='shell',
                              settings={'context_windows': {'openai/*': window or self.WINDOW}})
         client.request('create', bot='Lead', workspace=str(self.path), tools=['shell'],
-                       compaction_instructions='Summarize.',
-                       **({'instructions': instructions} if instructions else {}))
+                       compaction_instructions='Summarize.', **create)
         for n in range(turns):
             turn = client.request('submit', bot='Lead', request_id=f'h{n}',
                                   prompt=f'{n}:' + 'h' * size)['result']['message']
@@ -326,6 +325,26 @@ class WindowLimitTests(ModelFixture):
         self.assertEqual(end['status'], 'completed', end)
         compacted = self.healthy(client, self.sent())
         self.assertTrue(compacted)
+
+    def test_a_summary_has_the_room_of_its_own_models_window(self):
+        # A bot moved to a 60,000-token model with 80 KB turns behind it,
+        # its summarizer a 400,000-token model: each turn goes to the
+        # summarizer whole, as its window takes it.
+        self.model.refuse_past, self.model.models = None, ('synthetic-model', 'big')
+        client = self.lead(window=1_000_000, turns=2, size=80_000, compaction_model='openai/big')
+        self.sent()
+        client.request('configure', bot='Lead', settings={'context_windows': {
+            'openai/big': 400_000, 'openai/*': self.WINDOW}})
+        self.model.refuse_past = lambda request: 400_000 if request['model'] == 'big' else self.WINDOW
+        turn = client.request('submit', bot='Lead', request_id='next', prompt='next')['result']['message']
+        end = client.finished(turn, timeout=60)['data']
+        self.assertEqual(end['status'], 'completed', end)
+        sent = self.sent()
+        self.assertEqual(getattr(self.model, 'refused_long', 0), 0)
+        self.assertLessEqual(max(len(json.dumps(r)) for r in sent if r['model'] != 'big'), self.WINDOW)
+        events = client.request('events', bot='Lead', after=0, limit=256)['result']['events']
+        self.assertFalse([e for e in events if e['event'] in ('compaction_failed', 'retry')])
+        self.assertTrue([e for e in events if e['event'] == 'compacted'])
 
     def test_a_view_no_summary_can_fit_is_not_sent(self):
         # A bot with no summarizer, whose one message alone is past the

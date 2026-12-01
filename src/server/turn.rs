@@ -1095,43 +1095,65 @@ impl Turn {
     /// soft compaction trigger, not a tax on every request's usable
     /// history.
     fn input_limit(&self) -> ContextUsage {
-        self.limit_beside(|instructions, tools| instructions + tools)
+        self.limit_beside(self.window.get().copied(), |instructions, tools| {
+            instructions + tools
+        })
     }
 
-    /// The input limit of a summary's request of its own, which sends the
-    /// summarizer's `instructions` and, in `family`, its own tools rather
-    /// than the bot's: its spans fit what that request leaves of the
-    /// window. A copy of the bot's call sends the bot's, as the view does.
+    /// The input limit of a summary's request of its own to `summarizer`
+    /// (provider/model), which sends the summarizer's `instructions` and,
+    /// in `family`, its own tools rather than the bot's: its spans fit what
+    /// that request leaves of the summarizer's window. A copy of the bot's
+    /// call sends the bot's, as the view does.
     fn summary_limit(
         &self,
         family: agent_runtime::codec::Family,
         instructions: &str,
+        summarizer: &str,
     ) -> Result<ContextUsage> {
         let own = match family {
             agent_runtime::codec::Family::Anthropic => None,
             agent_runtime::codec::Family::Responses => Some(self.no_tools(family)?),
         };
-        Ok(self.limit_beside(|_, tools| instructions.len() + own.unwrap_or(tools)))
+        // A summarizer not bound is refused when the summary is asked for.
+        let (name, model) = split_model(summarizer)?;
+        let window = match self.providers.get(name) {
+            Some(provider) => Some(agent_runtime::provider::context_window(
+                provider,
+                &self.settings().context_windows,
+                model,
+            )),
+            None => self.window.get().copied(),
+        };
+        Ok(self.limit_beside(window, |_, tools| instructions.len() + own.unwrap_or(tools)))
     }
 
-    /// The configured envelope, or less once the model's usable window
-    /// comes first, beside what `overhead` makes of the estimate's
-    /// instructions and tools.
-    fn limit_beside(&self, overhead: impl FnOnce(usize, usize) -> usize) -> ContextUsage {
+    /// The configured envelope, or less once `window`'s usable share comes
+    /// first, beside what `overhead` makes of the estimate's instructions
+    /// and tools.
+    fn limit_beside(
+        &self,
+        window: Option<u64>,
+        overhead: impl FnOnce(usize, usize) -> usize,
+    ) -> ContextUsage {
         let bytes = self.settings().context_bytes();
         ContextUsage {
             bytes: self
-                .window_bytes(overhead)
+                .window_bytes(window, overhead)
                 .map_or(bytes, |window| window.min(bytes)),
             items: self.settings().context_items(),
         }
     }
 
     /// The bytes that, beside what `overhead` makes of the instructions
-    /// and tools, send the model's usable window, by the turn's estimate.
-    /// `None` without one.
-    fn window_bytes(&self, overhead: impl FnOnce(usize, usize) -> usize) -> Option<usize> {
-        let window = u128::from(*self.window.get()?);
+    /// and tools, send `window`'s usable share, by the turn's estimate of
+    /// bytes a token. `None` without both.
+    fn window_bytes(
+        &self,
+        window: Option<u64>,
+        overhead: impl FnOnce(usize, usize) -> usize,
+    ) -> Option<usize> {
+        let window = u128::from(window?);
         let estimate = *self.estimate.lock().unwrap_or_else(|e| e.into_inner());
         let (bytes, counted, instructions, tools) = estimate?;
         let percent = u128::from(self.settings().usable_window_percent());
@@ -2564,6 +2586,7 @@ impl Turn {
                 .compaction_instructions
                 .as_deref()
                 .unwrap_or_default(),
+            &summarizer(record),
         )?;
         let (max_bytes, max_items) = (limit.bytes as i64, limit.items as i64);
         // Nodes are immutable and only this turn moves the bot's head, so
@@ -3254,14 +3277,15 @@ impl Turn {
         stripped: usize,
     ) -> Result<Items> {
         let bot = self.bot.clone();
-        let (family, refused, instructions) = self
+        let (family, refused, instructions, reference) = self
             .store
             .op("inspect", move |db| {
                 let record = db.inspect(&bot)?;
                 Ok((
                     record.family()?,
                     record.thinking,
-                    record.compaction_instructions.unwrap_or_default(),
+                    record.compaction_instructions.clone().unwrap_or_default(),
+                    summarizer(&record),
                 ))
             })
             .await?;
@@ -3286,7 +3310,7 @@ impl Turn {
             plan.summary_bytes,
         )?;
         let total = own_items(family, plan)?.saturating_sub(stripped);
-        let limit = self.summary_limit(family, &instructions)?;
+        let limit = self.summary_limit(family, &instructions, &reference)?;
         if total > limit.bytes
             || plan.ids.len() + 1 + usize::from(plan.previous_summary.is_some()) > limit.items
         {

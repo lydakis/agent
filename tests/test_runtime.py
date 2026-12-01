@@ -171,8 +171,10 @@ class Model(http.server.BaseHTTPRequestHandler):
             full = full(request, user) if full and not is_summary(request) else None
             # A request past `refuse_past` tokens, as `input_tokens` counts
             # them, summary or not: refused in words alone, as Anthropic and
-            # Bedrock refuse a prompt too long, a 400 naming no code.
+            # Bedrock refuse a prompt too long, a 400 naming no code. A
+            # function gives the window of the request's model.
             window = getattr(self.server, 'refuse_past', None)
+            window = window(request) if callable(window) else window
             if window and input_tokens(self.server, request) > window:
                 full = 'words'
             if full == 'words':
