@@ -491,44 +491,63 @@ fn hidden(real: &Path) -> bool {
 }
 
 /// What the browser saved to `staged`, a file of Sonny's own, written to
-/// `goes`, a path in one of `reach`'s folders, and taken away: each folder
-/// below that one opened, or made, without following a link, and the file
-/// itself never written through one, so no link the agent put in the way
-/// since the check leads the write out of its folders.
+/// `goes`, a path in one of `reach`'s folders ([`opened`]), and taken away.
 fn land_staged(reach: &Reach, goes: &str, staged: &Path) -> Result<(), String> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
     let landed = (|| {
-        let goes = Path::new(goes);
-        let root = (reach.roots.iter().flatten())
-            .filter_map(|root| std::fs::canonicalize(root).ok())
-            .filter(|root| goes.starts_with(root))
-            .max_by_key(|root| root.components().count())
-            .ok_or_else(|| format!("{} is outside your folder", goes.display()))?;
-        let rest: Vec<&std::ffi::OsStr> = (goes.strip_prefix(&root).map_err(|e| e.to_string())?)
-            .components()
-            .map(|part| part.as_os_str())
-            .collect();
-        let Some((name, folders)) = rest.split_last() else {
-            return Err(format!("{} is a folder", goes.display()));
-        };
-        let folder = crate::git::folders(&root, folders, true).map_err(|e| e.to_string())?;
-        let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
-        let flags =
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: `name` is NUL-terminated and outlives the call.
-        let fd = unsafe { libc::openat(folder.as_raw_fd(), name.as_ptr(), flags, 0o644) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        // SAFETY: `fd` was just opened, and nothing else owns it.
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut file = opened(reach, goes)?;
         let mut from = std::fs::File::open(staged).map_err(|e| e.to_string())?;
         std::io::copy(&mut from, &mut file).map_err(|e| e.to_string())?;
         Ok(())
     })();
     let _ = std::fs::remove_file(staged);
     landed
+}
+
+/// `goes`, a path in one of `reach`'s folders, opened to be written: each
+/// folder below that one opened, or made, without following a link, and
+/// the file itself never opened through one, so no link the agent put in
+/// the way since the check leads the write out of its folders. For an
+/// agent that runs unconfined, which writes anywhere, its folder made as
+/// it is named.
+fn opened(reach: &Reach, goes: &str) -> Result<std::fs::File, String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let goes = Path::new(goes);
+    let Some(roots) = &reach.roots else {
+        if let Some(folder) = goes.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        }
+        return (std::fs::OpenOptions::new())
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(goes)
+            .map_err(|e| e.to_string());
+    };
+    let root = (roots.iter())
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .filter(|root| goes.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .ok_or_else(|| format!("{} is outside your folder", goes.display()))?;
+    let rest: Vec<&std::ffi::OsStr> = (goes.strip_prefix(&root).map_err(|e| e.to_string())?)
+        .components()
+        .map(|part| part.as_os_str())
+        .collect();
+    let Some((name, folders)) = rest.split_last() else {
+        return Err(format!("{} is a folder", goes.display()));
+    };
+    let folder = crate::git::folders(&root, folders, true).map_err(|e| e.to_string())?;
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    let fd = unsafe { libc::openat(folder.as_raw_fd(), name.as_ptr(), flags, 0o644) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: `fd` was just opened, and nothing else owns it.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 /// The real path of `path`: of its deepest folder that exists, with the
@@ -3181,7 +3200,7 @@ async fn landed(answer: Value, reach: &Reach) -> Value {
             let path = part["path"].as_str().unwrap_or_default();
             if let Err(e) = reach
                 .output(path)
-                .and_then(|file| land(&file, &part["data"]))
+                .and_then(|file| land(&reach, &file, &part["data"]))
             {
                 unsaved.push(format!("{path}: not saved: {e}"));
             }
@@ -3204,25 +3223,16 @@ async fn landed(answer: Value, reach: &Reach) -> Value {
         .unwrap_or_else(|e| Value::String(format!("the files saved were not written: {e}")))
 }
 
-/// The base64 `data` written to `file`, its folder made if need be, never
-/// through a link put in its place.
-fn land(file: &str, data: &Value) -> Result<(), String> {
+/// The base64 `data` written to `file`, a path in one of `reach`'s
+/// folders, as [`opened`] opens it.
+fn land(reach: &Reach, file: &str, data: &Value) -> Result<(), String> {
     use base64::Engine;
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let bytes = (base64::engine::general_purpose::STANDARD
         .decode(data.as_str().unwrap_or_default()))
     .map_err(|e| e.to_string())?;
-    if let Some(folder) = Path::new(file).parent() {
-        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(file)
-        .and_then(|mut opened| opened.write_all(&bytes))
+    opened(reach, file)?
+        .write_all(&bytes)
         .map_err(|e| e.to_string())
 }
 
@@ -3954,7 +3964,39 @@ mod tests {
         assert!(said.contains("/etc/sonny-x: not saved"), "{said}");
         // Never through a link put in a file's place.
         std::os::unix::fs::symlink("/etc/passwd", real.join("trap.png")).unwrap();
-        assert!(land(&real.join("trap.png").to_string_lossy(), &json!(data("x"))).is_err());
+        assert!(
+            land(
+                &writer,
+                &real.join("trap.png").to_string_lossy(),
+                &json!(data("x"))
+            )
+            .is_err()
+        );
+        // Nor through a folder swapped for a link after the check: the
+        // write follows no link out of the agent's folder.
+        let outside = scratch("land-outside");
+        std::fs::create_dir(real.join("swapped")).unwrap();
+        let file = writer.output("swapped/sonny-z").unwrap();
+        let deeper = writer.output("swapped/deeper/sonny-z").unwrap();
+        std::fs::remove_dir(real.join("swapped")).unwrap();
+        std::os::unix::fs::symlink(&outside, real.join("swapped")).unwrap();
+        assert!(land(&writer, &file, &json!(data("x"))).is_err());
+        assert!(!outside.join("sonny-z").exists());
+        // Nor a folder made on the way through one.
+        assert!(land(&writer, &deeper, &json!(data("x"))).is_err());
+        assert!(!outside.join("deeper").exists());
+        // A folder made on the way, where none was, is made inside.
+        let file = writer.output("made/deeper/kept.png").unwrap();
+        land(&writer, &file, &json!(data("kept"))).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(real.join("made/deeper/kept.png")).unwrap(),
+            "kept"
+        );
+        // One that runs unconfined writes anywhere, its folder made.
+        let anywhere = Reach::of(&json!({"workspace": real, "settings": {}}));
+        let file = outside.join("free/page.png").to_string_lossy().into_owned();
+        land(&anywhere, &file, &json!(data("free"))).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "free");
         // A picture shown stays as it came.
         let shown = json!([{"type": "image", "data": "x"}]);
         let kept = tokio::runtime::Runtime::new()
