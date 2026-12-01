@@ -190,6 +190,7 @@ chat keeps to its agent, and `/new` is for the main window only.
 Press `/projects` (or `←` on an empty composer) to browse all projects in place, with the side pane previewing the selected project's agents:
 
 - Rows stay in stable title order; nested projects indent beneath parent folders; `superlead` projects are tagged `superlead`; projects inactive for 7+ days fold into `▸ N idle projects`.
+- A project is a folder's own lead (`shop.lead`). A folder's other leads (`shop.lead.billing`), whatever made them, are listed apart under `▸ N other leads`, between the projects and the idle fold; folded by default, opened and closed like the idle fold, with those quiet for 7+ days folded inside it to `▸ N idle leads`.
 - **Keys:** `↑`/`↓` select, `Enter`/`→` open lead, `←` jump to parent project, `Ctrl+F` filter, `Esc` return.
 - **Pinned agents:** `/pin` in any agent's window (or `p` on a project's row, or on an agent picked in the pane's list) pins it at the top of Projects, numbered; `←` then its number (`1`–`9`) opens it from anywhere. The same again unpins; nine at most.
 - **Fast switching inside a project (empty composer):**
@@ -198,6 +199,8 @@ Press `/projects` (or `←` on an empty composer) to browse all projects in plac
   - `Alt+N` (or click `← ? N` in the footer): jump to the next agent needing your approval or answer across **any** project, landing on its card.
 
 ![Projects at 150, 120, 60 and 44 columns: a superlead with two projects under it, a third outside it, four idle projects folded; the pane shows the picked project's agents where there is room](../docs/sonny/projects-projects.png)
+
+![Projects with four other leads of folders opened below the projects, one of them quiet and folded inside, at 150, 120, 60 and 44 columns; the pane shows the picked lead's agents where there is room](../docs/sonny/projects-other-leads-dark.png)
 
 ![Projects with three agents pinned above the projects, one of them not there any more, and none, at 150, 120, 60 and 44 columns](../docs/sonny/projects-pinned.png)
 
@@ -213,7 +216,14 @@ them. The project you are in is bold. A project whose folder is inside
 another's hangs under it, and a superlead's row says a muted `superlead`.
 Rows keep the order of their titles, so none moves when an agent starts or
 ends a turn. Projects none of whose agents had a turn in seven days fold to
-`▸ N idle projects`. `↑` `↓` pick, `enter` or `→` goes to the picked
+`▸ N idle projects`. A project is a folder's own lead; the folder's other
+leads (`shop.lead.billing`), whatever made them, are not projects: they are
+listed apart, folded to `▸ N other leads` between the projects and the idle
+ones, each row the lead as it is (its title, else `shop lead billing`),
+its mark and counts, with those quiet for seven days folded inside it to
+`▸ N idle leads`. `enter` or `→` opens a fold and `←` or `enter` folds it
+again; the window's own lead opens the folds it is in, and `ctrl+f` finds
+the other leads too, under their fold standing open. `↑` `↓` pick, `enter` or `→` goes to the picked
 project's lead as `/switch` does, `←` goes to the project that holds it,
 `ctrl+f` narrows the rows by title and name, in the find field on the
 row under the page's title, and `esc` puts back the
