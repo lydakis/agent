@@ -428,6 +428,18 @@ pub fn waiting(item: &Value, done: &dyn Fn(&str) -> bool) -> bool {
             .any(|need| !need.as_str().is_some_and(done))
 }
 
+/// Whether `caller` can take `item` now, as a listing shows it (open work
+/// with a need not done shows `waiting`): open, held by nobody, on a board
+/// of its project, and kept for nobody or for it, as `take` checks it. The
+/// listing's filter matches it as `takeable`; `take` still decides, under
+/// the lock, so of two agents taking the same work one is refused.
+pub fn takeable(item: &Value, caller: &Caller) -> bool {
+    item["state"] == "open"
+        && item["holder"].is_null()
+        && (item["board"].as_str()).is_some_and(|board| caller.project == Some(project_of(board)))
+        && is_for(item, caller.name, caller.profile)
+}
+
 /// Work as every answer and listing shows it: open work with a need not
 /// done says `waiting`, so what an agent is told of work is the same
 /// wherever it is told.
@@ -512,7 +524,7 @@ fn items(dir: &Path) -> Vec<(String, Value)> {
 
 /// Work's title, as its board shows it: the short one it was opened
 /// with, else its thread's.
-fn title_of(thread: &Value) -> &str {
+pub(crate) fn title_of(thread: &Value) -> &str {
     (thread["work"]["title"].as_str())
         .or(thread["title"].as_str())
         .unwrap_or_default()
@@ -907,15 +919,12 @@ pub fn reply(
                             "work_not_maker: only {thread}'s maker or the project's lead opens it once paused"
                         ));
                     }
-                    if let Some(same) = same_title(
-                        &items,
-                        board,
-                        title_of(&json!({
-                        "work": it, "title": posts[0]["title"]})),
-                        thread,
-                    ) {
+                    let title =
+                        title_of(&json!({"work": it, "title": posts[0]["title"]})).to_owned();
+                    if let Some(same) = same_title(&items, board, &title, thread) {
                         return Err(format!(
-                            "work_exists: {same} on {board} has its title already"
+                            "work_exists: {same} on {board} is \"{}\" already",
+                            title.trim()
                         ));
                     }
                     // Reopened, it opens once what it needs is done, as new
@@ -2191,6 +2200,7 @@ mod tests {
                 &mut commons::Summaries::new(),
                 &[],
                 Some(&json!({"state": ["open", "taken", "waiting"]})),
+                None,
             )
             .unwrap();
             eprintln!(
@@ -3179,5 +3189,189 @@ mod tests {
         let mut record = store.as_os_str().to_owned();
         record.push(".migrated");
         let _ = std::fs::remove_file(record);
+    }
+    #[test]
+    fn every_refusal_of_a_taken_name_names_the_board_that_holds_it() {
+        let home = home("taken-name");
+        let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
+        lead(work("store", "Type the store errors", json!({}))).unwrap();
+        // Work's name, taken by work: on its board, as its board titles it.
+        let again = lead(
+            json!({"post": {"name": "store", "title": "Type the api errors",
+            "text": "x", "board": "shop/api", "work": true}}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            again,
+            "commons_exists: store on shop/errors is \"Type the store errors\" already; \
+             reply to it, or name yours otherwise"
+        );
+        // A plain thread's name, taken by work.
+        let plain = lead(json!({"post": {"name": "store", "title": "Store talk", "text": "x"}}))
+            .unwrap_err();
+        assert!(
+            plain.starts_with("commons_exists: store on shop/errors is \"Type the store errors\""),
+            "{plain}"
+        );
+        // Taken by a plain thread on a board.
+        lead(
+            json!({"post": {"name": "notes", "title": "Notes on errors", "text": "x",
+            "board": "shop/errors"}}),
+        )
+        .unwrap();
+        let notes = lead(work("notes", "Write the notes", json!({}))).unwrap_err();
+        assert!(
+            notes
+                .starts_with("commons_exists: notes on shop/errors is \"Notes on errors\" already"),
+            "{notes}"
+        );
+        // Taken by a thread outside any board.
+        lead(json!({"post": {"name": "chat", "title": "Chat", "text": "x"}})).unwrap();
+        let chat = lead(work("chat", "Have the chat", json!({}))).unwrap_err();
+        assert_eq!(
+            chat,
+            "commons_exists: chat is \"Chat\" already, a thread outside any board; \
+             reply to it, or name yours otherwise"
+        );
+        // A plain thread made work names it by the title it was given there.
+        lead(json!({"post": {"name": "talk", "title": "A long talk on the cache", "text": "x"}}))
+            .unwrap();
+        lead(
+            json!({"reply": {"thread": "talk", "do": "open", "board": "shop/cache",
+            "title": "Fix the cache"}}),
+        )
+        .unwrap();
+        let talk =
+            lead(json!({"post": {"name": "talk", "title": "Talk", "text": "x"}})).unwrap_err();
+        assert!(
+            talk.starts_with("commons_exists: talk on shop/cache is \"Fix the cache\" already"),
+            "{talk}"
+        );
+        // Work's title, taken on its board: posted, opened, opened again.
+        let title = lead(work("store-2", "type the store errors", json!({}))).unwrap_err();
+        assert_eq!(
+            title,
+            "work_exists: store on shop/errors is \"type the store errors\" already; \
+             take it, or post there"
+        );
+        lead(json!({"post": {"name": "dup", "title": "Type the store errors", "text": "x"}}))
+            .unwrap();
+        let opened = lead(json!({"reply": {"thread": "dup", "do": "open",
+            "board": "shop/errors"}}))
+        .unwrap_err();
+        assert_eq!(
+            opened,
+            "work_exists: store on shop/errors is \"Type the store errors\" already"
+        );
+        lead(work("old", "Type the old errors", json!({}))).unwrap();
+        lead(act("old", "fail")).unwrap();
+        lead(work("old-2", "Type the old errors", json!({}))).unwrap();
+        let reopened = lead(act("old", "open")).unwrap_err();
+        assert_eq!(
+            reopened,
+            "work_exists: old-2 on shop/errors is \"Type the old errors\" already"
+        );
+    }
+
+    #[test]
+    fn takeable_is_open_work_nobody_holds_whose_needs_are_done_kept_for_the_caller() {
+        let home = home("takeable");
+        let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
+        let as_worker = |name: &str, profile: Option<&str>, args| {
+            send(&home, name, "shop", profile, false, args)
+        };
+        lead(work("store", "Type the store errors", json!({}))).unwrap();
+        lead(work(
+            "api",
+            "Type the api errors",
+            json!({"needs": ["store"]}),
+        ))
+        .unwrap();
+        lead(work("held", "Type the held errors", json!({}))).unwrap();
+        as_worker("shop.w1", None, act("held", "take")).unwrap();
+        lead(work("paused", "Type the paused errors", json!({}))).unwrap();
+        lead(act("paused", "pause")).unwrap();
+        lead(work(
+            "review",
+            "Review the errors",
+            json!({"for": ["profile:reviewer"]}),
+        ))
+        .unwrap();
+        lead(work("mine", "Type my errors", json!({"for": ["shop.w2"]}))).unwrap();
+        lead(work("gone", "Type the gone errors", json!({}))).unwrap();
+        lead(act("gone", "fail")).unwrap();
+        lead(
+            json!({"post": {"name": "talk", "title": "Talk", "text": "x",
+            "board": "shop/errors"}}),
+        )
+        .unwrap();
+        let names = |name: &str, project: &str, profile: Option<&str>, filter: Value| {
+            let listed = send(
+                &home,
+                name,
+                project,
+                profile,
+                false,
+                json!({"filter": filter}),
+            )
+            .unwrap();
+            let mut names: Vec<String> = (listed["threads"].as_array().into_iter().flatten())
+                .map(|t| t["thread"].as_str().unwrap().to_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let takeable = json!({"board": ["shop/errors"], "takeable": [true]});
+        assert_eq!(names("shop.w1", "shop", None, takeable.clone()), ["store"]);
+        // Named in an `$or`, as anywhere in a filter.
+        let or =
+            json!({"board": ["shop/errors"], "$or": [{"takeable": [true]}, {"state": ["taken"]}]});
+        assert_eq!(names("shop.w1", "shop", None, or), ["held", "store"]);
+        assert_eq!(
+            names("shop.w2", "shop", None, takeable.clone()),
+            ["mine", "store"]
+        );
+        assert_eq!(
+            names("shop.w3", "shop", Some("reviewer"), takeable.clone()),
+            ["review", "store"]
+        );
+        // The same as the filter agents write by hand, for one kept for nobody.
+        let by_hand =
+            json!({"board": ["shop/errors"], "state": ["open"], "for": [{"exists": false}]});
+        assert_eq!(names("shop.w1", "shop", None, by_hand), ["store"]);
+        // Another project's agent takes none of it; the rest of the work is not takeable.
+        assert!(names("calc.w", "calc", None, takeable.clone()).is_empty());
+        assert_eq!(
+            names(
+                "shop.w1",
+                "shop",
+                None,
+                json!({"board": ["shop/errors"], "takeable": [false]})
+            ),
+            ["api", "gone", "held", "mine", "paused", "review"]
+        );
+        // What it lists, take takes; what it leaves, take refuses.
+        let taken = as_worker("shop.w3", Some("reviewer"), act("review", "take")).unwrap();
+        assert_eq!(taken["work"]["state"], "taken");
+        assert!(as_worker("shop.w1", None, act("api", "take")).is_err());
+        assert!(as_worker("shop.w1", None, act("mine", "take")).is_err());
+        // Its needs done, work opens and is takeable.
+        as_worker("shop.w1", None, act("store", "take")).unwrap();
+        as_worker("shop.w1", None, act("store", "done")).unwrap();
+        assert_eq!(names("shop.w1", "shop", None, takeable.clone()), ["api"]);
+        // A search sees it too.
+        let found = send(
+            &home,
+            "shop.w1",
+            "shop",
+            None,
+            false,
+            json!({"search": "", "filter": takeable}),
+        )
+        .unwrap();
+        let threads: Vec<&str> = (found["threads"].as_array().into_iter().flatten())
+            .filter_map(|t| t["thread"].as_str())
+            .collect();
+        assert_eq!(threads, ["api"], "{found}");
     }
 }

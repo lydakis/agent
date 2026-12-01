@@ -242,7 +242,16 @@ pub fn call_as(
         };
     }
     if let Some(words) = arguments["search"].as_str() {
-        return search(&dir, words, filter, author, reader, from, LIST_BYTES);
+        return search(
+            &dir,
+            words,
+            filter,
+            Some(caller),
+            author,
+            reader,
+            from,
+            LIST_BYTES,
+        );
     }
     let boards = crate::board::on();
     if arguments["post"].is_object() {
@@ -290,12 +299,14 @@ pub fn call_as(
         &mut Summaries::new(),
         &sent(&dir),
         filter,
+        Some(caller),
     )
 }
 
 /// What a post holds that a filter matches: all Sonny wrote of it, and
-/// of work on a board, where it stands (`crate::board::standing`).
-const FIELDS: [&str; 18] = [
+/// of work on a board, where it stands (`crate::board::standing`) and
+/// whether the caller can take it now (`crate::board::takeable`).
+const FIELDS: [&str; 19] = [
     "by",
     "by_id",
     "at",
@@ -314,6 +325,7 @@ const FIELDS: [&str; 18] = [
     "branch",
     "commit",
     "uncommitted",
+    "takeable",
 ];
 
 /// A call's `filter`, an event pattern as the follows tool takes one,
@@ -344,6 +356,15 @@ pub(crate) fn check_filter(filter: &Value, code: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether `filter` names `takeable`, on its own or in an `$or`: only
+/// then is it worked out for each work.
+fn asks_for_takeable(filter: &Value) -> bool {
+    (filter.as_object().into_iter().flatten()).any(|(field, wanted)| {
+        field == "takeable"
+            || (field == "$or" && (wanted.as_array().into_iter().flatten()).any(asks_for_takeable))
+    })
 }
 
 /// `post` as a filter sees it: its fields but its text.
@@ -516,7 +537,8 @@ pub(crate) fn start_locked(
     let path = dir.join(format!("{name}.jsonl"));
     if path.exists() {
         return Err(format!(
-            "commons_exists: a thread {name} exists; reply to it, or name yours otherwise"
+            "commons_exists: {}; reply to it, or name yours otherwise",
+            taken_by(name, &path)
         ));
     }
     let mut first = post.clone();
@@ -545,6 +567,21 @@ pub(crate) fn start_locked(
             json!({"title": title, "golden": golden, "reach": reach, "words": words});
     }
     Ok(started)
+}
+
+/// What holds the name `name` already, the thread at `path`, as a refusal
+/// says it: the board it is on and its title as that board shows it, as
+/// work's refusals name the work that holds a title, or that it is on no
+/// board.
+fn taken_by(name: &str, path: &Path) -> String {
+    let Some(thread) = summary(name, path) else {
+        return format!("a thread {name} exists");
+    };
+    let title = crate::board::title_of(&thread);
+    match (thread["work"]["board"].as_str()).or(thread["board"].as_str()) {
+        Some(board) => format!("{name} on {board} is \"{title}\" already"),
+        None => format!("{name} is \"{title}\" already, a thread outside any board"),
+    }
 }
 
 /// The day an invite counts in, UTC.
@@ -2088,7 +2125,9 @@ pub(crate) fn summary_of(name: &str, text: &[u8]) -> Option<Value> {
 /// The threads from the `from`th newest, as many as `bytes` holds, with
 /// `next` where the rest start; `known` keeps what each read found, and
 /// `sent` is the week's invites, read once by the caller. With `filter`,
-/// only the threads whose first post it matches.
+/// only the threads whose first post it matches, work as `taker` can take
+/// it or not.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn list(
     dir: &Path,
     from: usize,
@@ -2096,6 +2135,7 @@ pub(crate) fn list(
     known: &mut Summaries,
     sent: &[Value],
     filter: Option<&Value>,
+    taker: Option<&crate::board::Caller>,
 ) -> Result<Value, String> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2104,6 +2144,7 @@ pub(crate) fn list(
         entries => entries.map_err(|e| format!("commons_failed: {}: {e}", dir.display()))?,
     };
     let counts = reads(dir);
+    let asks_takeable = filter.is_some_and(asks_for_takeable);
     let mut all = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2151,6 +2192,10 @@ pub(crate) fn list(
                 fields.remove(key);
             }
             fields.extend(item.iter().map(|(key, value)| (key.clone(), value.clone())));
+            if let Some(taker) = taker.filter(|_| asks_takeable) {
+                let can = crate::board::takeable(&thread["work"], taker);
+                fields.insert("takeable".into(), json!(can));
+            }
         }
         if !matched(filter, &opening) {
             continue;
@@ -2210,11 +2255,13 @@ fn search_words(text: &str) -> Vec<String> {
 /// 20 KB, 45 ms for five thousand, measured; an index waits until that
 /// matters. A thread whose every post is shown whole
 /// counts as read by `author`, as `read` from its start does; the rest are
-/// left for `read`.
+/// left for `read`. `filter` sees work as `taker` can take it or not.
+#[allow(clippy::too_many_arguments)]
 fn search(
     dir: &Path,
     text: &str,
     filter: Option<&Value>,
+    taker: Option<&crate::board::Caller>,
     author: &str,
     who: &str,
     from: usize,
@@ -2224,6 +2271,7 @@ fn search(
     if words.is_empty() && filter.is_none() {
         return Err("commons_invalid: search names at least one word, or takes a filter".into());
     }
+    let asks_takeable = filter.is_some_and(asks_for_takeable);
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(json!({"search": words, "threads": []}));
@@ -2278,6 +2326,10 @@ fn search(
                 }
                 for (key, value) in item {
                     fields.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+                if let Some(taker) = taker.filter(|_| asks_takeable) {
+                    let can = crate::board::takeable(&Value::Object(item.clone()), taker);
+                    fields.insert("takeable".into(), json!(can));
                 }
                 matched(filter, &Value::Object(fields))
             }
@@ -3253,7 +3305,7 @@ impl View {
             // The invites file is read once for the budget and the golden
             // tickets both.
             let sent = sent(&dir);
-            let listed = list(&dir, 0, usize::MAX, &mut known, &sent, None);
+            let listed = list(&dir, 0, usize::MAX, &mut known, &sent, None, None);
             let posts = (pages.into_iter())
                 .map(|(name, stamp)| {
                     // Read again only once it changed.
@@ -6256,7 +6308,17 @@ mod tests {
         let edge = format!("needle {}", "x".repeat(SNIPPET_CHARS - 4));
         let post = json!({"post": {"name": "edge", "title": "E", "text": edge}});
         caught_up(home, "a.x", None, None, &post).unwrap();
-        search(&dir(home), "needle", None, "d.w", "d.w", 0, LIST_BYTES).unwrap();
+        search(
+            &dir(home),
+            "needle",
+            None,
+            None,
+            "d.w",
+            "d.w",
+            0,
+            LIST_BYTES,
+        )
+        .unwrap();
         let listed = caught_up(home, "e.v", None, None, &json!({})).unwrap();
         assert_eq!(listed["threads"][0]["reads"], 0);
         std::fs::remove_file(dir(home).join("edge.jsonl")).unwrap();
@@ -6265,12 +6327,22 @@ mod tests {
             let post = json!({"post": {"name": format!("t{n}"), "title": "T", "text": long}});
             caught_up(home, "a.x", None, None, &post).unwrap();
         }
-        let found = search(&dir(home), "needle", None, "d.w", "d.w", 0, 1).unwrap();
+        let found = search(&dir(home), "needle", None, None, "d.w", "d.w", 0, 1).unwrap();
         assert_eq!(found["next"], 1);
         let text = found["threads"][0]["matches"][0]["text"].as_str().unwrap();
         assert_eq!(text.chars().count(), SNIPPET_CHARS + 1);
         assert!(text.ends_with('…'));
-        let rest = search(&dir(home), "needle", None, "d.w", "d.w", 1, LIST_BYTES).unwrap();
+        let rest = search(
+            &dir(home),
+            "needle",
+            None,
+            None,
+            "d.w",
+            "d.w",
+            1,
+            LIST_BYTES,
+        )
+        .unwrap();
         assert_eq!(rest["threads"].as_array().unwrap().len(), 2);
         assert!(rest.get("next").is_none());
         // One thread's matches past a page: how many more, and where to
@@ -6282,6 +6354,7 @@ mod tests {
         let many = search(
             &dir(home),
             "needle",
+            None,
             None,
             "d.w",
             "d.w",

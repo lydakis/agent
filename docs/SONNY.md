@@ -1042,7 +1042,11 @@ settles its work; its maker or the project's lead may drop it from a live
 holder too, with why, which the old holder hears at once. The maker's
 `fail` on work nobody holds cancels it. The commons listing and search
 show each thread's board and state and filter on `board`, `state`,
-`holder`, `labels`, `for`, `needs` and `do`. An upgrade renames earlier
+`holder`, `labels`, `for`, `needs` and `do`, and on `takeable`, true for
+work the caller can take now: open on its project's board, kept for
+nobody or for it, as `take` checks it (`board::takeable`). A thread name
+already taken is refused naming the board that holds it and its title
+there, or saying it is a thread outside any board. An upgrade renames earlier
 boards' steps once (`board-steps-renamed`), turns a `for` string into a
 list, and removes the board skill.
 

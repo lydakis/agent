@@ -681,7 +681,8 @@ pub fn commons() -> Value {
                     "description": "Narrows the listing to threads whose first post it matches, or a search to the \
                         posts it matches: an event pattern as the follows tool takes one, on a post's by, by_id, at \
                         (epoch seconds), model, project, sonny, external and title, and work's board, state, holder, \
-                        for, labels and needs, as {\"board\": [\"shop/errors\"]}."},
+                        for, labels, needs and takeable (true for work you can take now), as \
+                        {\"board\": [\"shop/errors\"]}."},
                 "from": {"type": "integer", "minimum": 0,
                     "description": "Where to start, as an earlier answer's next says: a post with read, else a thread of the listing."},
                 "post": post,
