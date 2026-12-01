@@ -600,6 +600,7 @@ def main():
                         help="give each lead's tasks subscription a filter and steer that match as they would")
     parser.add_argument('--out')
     parser.add_argument('--sonny', help='the sonny binary to measure, as one built from another revision')
+    parser.add_argument('--agent', help='the agent binary to run the daemon from')
     args = parser.parse_args()
     if args.lead_ms:
         os.environ['LS_LEAD_MS'] = str(args.lead_ms)

@@ -528,6 +528,24 @@ impl Client {
     /// daemon does to a lagging follower: it drops the session and tells the
     /// UI `follow_lagged`, and the UI attaches again from its cursor.
     pub async fn connect(socket: &Path) -> Result<(Arc<Self>, Events)> {
+        Self::connected(socket, false).await
+    }
+
+    /// Connect as [`Client::connect`] does, but when the queue fills the
+    /// reader stops reading the socket until the caller takes events, as
+    /// TCP holds a sender back, rather than let the session go. The daemon
+    /// is held back in turn: a replay pages only as fast as the caller
+    /// takes it, and live delivery that outruns the caller is the daemon's
+    /// to end, as it ends any follower that falls behind.
+    ///
+    /// Replies come in order behind the events, so a caller must go on
+    /// taking events while it awaits a reply on this connection: one that
+    /// awaits a request where it takes them waits for itself.
+    pub async fn connect_paced(socket: &Path) -> Result<(Arc<Self>, Events)> {
+        Self::connected(socket, true).await
+    }
+
+    async fn connected(socket: &Path, paced: bool) -> Result<(Arc<Self>, Events)> {
         let unavailable = |error: std::io::Error| {
             Error::with(
                 "daemon_unavailable",
@@ -626,11 +644,27 @@ impl Client {
                             let _ = sender.send(line);
                         }
                     }
-                    None => {
-                        let Ok(size) = u32::try_from(line.len()) else {
-                            lagged = true;
+                    // One line larger than the whole budget never fits,
+                    // waited for or not.
+                    None if line.len() > QUEUE_BYTES => {
+                        lagged = true;
+                        break;
+                    }
+                    None if paced => {
+                        let size = line.len() as u32;
+                        let Ok(bytes) = budget.clone().acquire_many_owned(size).await else {
                             break;
                         };
+                        let notification = Notification {
+                            encoded: line,
+                            _bytes: Some(bytes),
+                        };
+                        if events.send(notification).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let size = line.len() as u32;
                         let Ok(bytes) = budget.clone().try_acquire_many_owned(size) else {
                             lagged = true;
                             break;
@@ -912,6 +946,87 @@ mod tests {
         ] {
             assert_eq!(routed(line), parsed(line), "{line}");
         }
+    }
+
+    /// A daemon that greets, and answers a client's `stats` only after
+    /// `count` notifications, numbered, as a replay ahead of a reply.
+    async fn flooding(count: usize) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("agent-flood-{}-{count}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let id = loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let asked: Value = serde_json::from_str(&line).unwrap();
+                if asked["op"] == "stats" {
+                    break asked["id"].clone();
+                }
+            };
+            for n in 0..count {
+                let event = json!({"event": "tool_started", "n": n, "durable": true});
+                if write
+                    .write_all(format!("{event}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let reply = json!({"id": id, "result": {"sent": count}});
+            let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+            // The session stays open, as a daemon's does.
+            let _held = lines;
+            std::future::pending::<()>().await;
+        });
+        path
+    }
+
+    #[tokio::test]
+    async fn a_paced_client_holds_the_daemon_back_rather_than_let_go() {
+        let count = 2 * QUEUE + 7;
+        let path = flooding(count).await;
+        let (client, mut events) = Client::connect_paced(&path).await.unwrap();
+        let asked = tokio::spawn({
+            let client = client.clone();
+            async move { client.request("stats", json!({})).await }
+        });
+        // Nothing is taken until the queue has filled and the reader waits.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!client.is_closed());
+        for n in 0..count {
+            let event = events.recv().await.unwrap();
+            assert_eq!(event["n"], n, "{event}");
+        }
+        // The reply behind them comes once they are taken.
+        assert_eq!(asked.await.unwrap().unwrap()["sent"], count);
+        assert!(!client.is_closed());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_client_lets_go_of_a_session_whose_queue_fills() {
+        let count = 2 * QUEUE + 7;
+        let path = flooding(count).await;
+        let (client, mut events) = Client::connect(&path).await.unwrap();
+        let asked = client.request("stats", json!({})).await;
+        assert_eq!(asked.unwrap_err().code, "daemon_disconnected");
+        for n in 0..QUEUE {
+            assert_eq!(events.recv().await.unwrap()["n"], n);
+        }
+        let lagged = events.recv().await.unwrap();
+        assert_eq!(lagged["event"], "follow_lagged");
+        assert_eq!(lagged["reason"], "client_lagged");
+        assert!(events.recv().await.is_none());
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

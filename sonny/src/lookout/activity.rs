@@ -542,11 +542,15 @@ pub(super) fn note(data: &Value) -> bool {
         || (data["origin"] == crate::commons::ORIGIN && data["from"]["bot"].is_null())
 }
 
-/// Whether a message is an answer to a question an agent asked, from no
-/// agent: every answer goes under a request id [`crate::asks::request_id`]
-/// gives, from Sonny or a client.
+/// Whether a message is an answer to a question an agent asked, from the
+/// person or a person a client named: every answer goes under a request id
+/// [`crate::asks::request_id`] gives, from Sonny or a client, with neither
+/// an agent's turn nor an origin. A bot's own socket sends under its name
+/// as origin, under any request id it likes: its words are no one's
+/// answer, least of all the person's.
 pub fn answer(data: &Value) -> bool {
     data["from"]["bot"].is_null()
+        && data["origin"].is_null()
         && (data["request_id"].as_str()).is_some_and(|id| id.starts_with(crate::asks::ANSWER))
 }
 
@@ -971,6 +975,35 @@ mod tests {
             1,
         );
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_bot_s_own_message_under_an_answer_s_request_id_answers_nothing_above() {
+        // A bot's own socket sends under its name as origin, and may pick
+        // any request id; a name the lookout keeps for its own senders
+        // would otherwise read as the person's.
+        for bot in ["shop.w1", "automation", "background", "commons"] {
+            let mut activity = Activity::new("home.lead");
+            let above = ["calc.lead".to_owned()];
+            let mut below = |event: Value| reads(activity.below(&event, &above, |_| true, 1));
+            let sent = |delivery: &str| json!({"request_id": "answer-0a1b", "origin": bot, "delivery": delivery, "node": 9});
+            let in_line = |kind: &str, data: Value| json!({"bot": "calc.ui", "turn": null, "message": 4, "event": kind, "data": data});
+            for (kind, delivery) in [("accepted", "queue"), ("queued", "queue")] {
+                let event = in_line(kind, sent(delivery));
+                assert!(!rises(&event), "{bot} {kind}");
+                assert!(below(event).is_empty(), "{bot} {kind}");
+            }
+            let started = ev("calc.ui", 3, "accepted", sent("steer"));
+            assert!(!rises(&started), "{bot}");
+            assert!(below(started).is_empty(), "{bot}");
+            // Steered in after waiting in line: nothing kept to tell.
+            assert!(below(in_line("queued", sent("steer"))).is_empty(), "{bot}");
+            let steered = json!({"message": 4, "node": 11});
+            assert!(
+                below(ev("calc.ui", 5, "steered", steered)).is_empty(),
+                "{bot}"
+            );
+        }
     }
 
     #[test]

@@ -5726,7 +5726,7 @@ fn a_bot_keeps_its_settings_and_a_fork_copies_them() {
     assert_eq!(
         serde_json::to_value(&bob).unwrap()["settings"],
         json!({"context_bytes":4096,"context_items":4096,"note_turns":48,"compact_at":75,
-            "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
+            "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"usable_window_percent":95,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
             "cache_ttl":"1h","speed":"fast","sandbox":null,"writable":[],"network":false,"outputs":null,"trailer":["sender"],
             "quiet_background":false,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
             "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"namespace":null})
@@ -17281,6 +17281,131 @@ fn a_catch_up_step_may_end_before_a_steer_that_follows_a_result() {
     let plan = db.catch_up_plan("Bob", walk).unwrap().unwrap();
     assert_eq!((plan.cut, plan.pinned), (steered, Some(prompt)));
     assert_eq!(plan.ids.last(), Some(&calls[3].1));
+}
+
+/// A running turn whose prompt `count` steers of about two kilobytes
+/// joined at one boundary, before any round: the prompt and the steers.
+fn messages_turn(db: &mut Database, count: usize) -> (i64, Vec<i64>) {
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "long task",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let prompt = db.inspect("Bob").unwrap().head.unwrap();
+    let steer = TurnOptions {
+        delivery: Delivery::Steer,
+        ..TurnOptions::default()
+    };
+    for n in 0..count {
+        db.begin(
+            "Bob",
+            &format!("s{n}"),
+            &format!("note {n} {}", "n".repeat(2000)),
+            true,
+            &steer,
+            allow_provider,
+        )
+        .unwrap();
+    }
+    let absorbed = db
+        .absorb(
+            turn,
+            None,
+            8 << 20,
+            4096,
+            ContextUsage::default(),
+            false,
+            true,
+        )
+        .unwrap();
+    let steers = absorbed
+        .outcomes
+        .iter()
+        .map(|(_, outcome)| outcome["node"].as_i64().unwrap())
+        .collect();
+    (prompt, steers)
+}
+
+#[test]
+fn a_turn_of_messages_and_no_rounds_is_cut_between_two_of_them() {
+    // Eight notes joined the prompt before any call (Nov 30 item 8): no
+    // round starts, yet the summary may take the older notes, the tail
+    // starting at a later one, the prompt kept beside it.
+    let mut db = db();
+    let (prompt, steers) = messages_turn(&mut db, 8);
+    assert_eq!(steers.len(), 8);
+    let plan = compaction_plan(&db, "Bob", 5000, 64 << 10, 256)
+        .unwrap()
+        .unwrap();
+    assert_eq!((plan.cut, plan.pinned), (steers[5], Some(prompt)));
+    assert!(steers[..5].iter().all(|steer| plan.ids.contains(steer)));
+    let limit = ContextUsage {
+        bytes: 64 << 10,
+        items: 256,
+    };
+    db.compact("Bob", &plan, "summary", None, 0, limit, Value::Null)
+        .unwrap();
+    let window = db.window("Bob", 64 << 10, 256).unwrap().unwrap();
+    assert_eq!(window.ids.first(), Some(&prompt));
+    assert_eq!(&window.ids[window.ids.len() - 3..], &steers[5..]);
+}
+
+#[test]
+fn a_catch_up_step_through_a_turn_of_messages_ends_between_two_of_them() {
+    // The notes outgrow what one summary request may carry: the first
+    // step takes the oldest that fit and ends before a later one, keeping
+    // the prompt, and the next step goes on from there, until the view
+    // holds only what the request limit allows.
+    let mut db = db();
+    let (prompt, steers) = messages_turn(&mut db, 12);
+    let limit = ContextUsage {
+        bytes: 8192,
+        items: 256,
+    };
+    let plan = compaction_plan(&db, "Bob", 1, 8192, 256).unwrap().unwrap();
+    assert!(plan.catch_up);
+    assert_eq!(plan.pinned, Some(prompt));
+    let first = steers.iter().position(|steer| *steer == plan.cut).unwrap();
+    assert!(first > 0 && first < steers.len() - 1, "{first}");
+    assert!(steers[..first].iter().all(|steer| plan.ids.contains(steer)));
+    db.compact("Bob", &plan, "summary", None, 0, limit, Value::Null)
+        .unwrap();
+    // Each further step at this head, as an overflow takes them.
+    let again = |db: &Database| match db
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, true)
+        .unwrap()
+    {
+        None => None,
+        Some(Planning::Plan(plan)) => Some(plan),
+        Some(Planning::CatchUp(mut walk)) => {
+            while !walk.done() {
+                db.catch_up_piece(&mut walk, 16).unwrap();
+            }
+            db.catch_up_plan("Bob", walk).unwrap()
+        }
+    };
+    let mut cuts = vec![first];
+    while let Some(plan) = again(&db) {
+        let at = steers.iter().position(|steer| *steer == plan.cut).unwrap();
+        assert!(at > *cuts.last().unwrap());
+        assert_eq!(plan.pinned, Some(prompt));
+        db.compact("Bob", &plan, "summary", None, 0, limit, Value::Null)
+            .unwrap();
+        cuts.push(at);
+        if at == steers.len() - 1 {
+            break;
+        }
+    }
+    assert_eq!(cuts.last(), Some(&(steers.len() - 1)));
+    let window = db.window("Bob", 8192, 256).unwrap().unwrap();
+    assert_eq!(window.ids, [prompt, steers[steers.len() - 1]]);
 }
 
 /// A round of a running turn, then a steer of about a kilobyte absorbed
