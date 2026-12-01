@@ -38,15 +38,14 @@ pub const WORKFLOW: &str = crate::workflow::NAME;
 /// The tools whose calls wait for a verdict wherever the agent's other
 /// calls do: a start runs the folder's setup script and a new project its
 /// lead, outside the agent's sandbox, a removal can
-/// drop work, a follow sends other bots' words to the follower's
-/// reviewer, a script calls MCP servers, which run
+/// drop work, a script calls MCP servers, which run
 /// as the person too, and so do the browser and the desktop. A workflow
 /// starts agents, as a start does. An automation is judged by its parts,
 /// each as the tool it amounts to ([`automation_parts`]), as a script's
-/// calls are, never as a whole.
-pub const GATED: [&str; 8] = [
-    START, REMOVE, PROJECT, FOLLOWS, EXEC, BROWSER, DESKTOP, WORKFLOW,
-];
+/// calls are, never as a whole. A follow changes only what its agent
+/// hears, as posting in the commons follows a thread: it is recorded,
+/// never judged ([`follow`]).
+pub const GATED: [&str; 7] = [START, REMOVE, PROJECT, EXEC, BROWSER, DESKTOP, WORKFLOW];
 
 /// The most of what a call printed that its result holds, under the
 /// daemon's bound on an answer.
@@ -464,7 +463,9 @@ fn follows() -> Value {
             },
             "additionalProperties": false
         },
-        "answered_by": TAG
+        "answered_by": TAG,
+        // Recorded in the audit trail as a step, never judged as a whole.
+        "steps": true
     })
 }
 
@@ -1908,6 +1909,11 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
                                         .await
                                         .map(Value::String)
                                 }
+                                Some(FOLLOWS) => {
+                                    follow(&client, &call, &me, &store, &socket, place)
+                                        .await
+                                        .map(Value::String)
+                                }
                                 _ => answer(&client, &call, &me, &store, &socket, place)
                                     .await
                                     .map(Value::String),
@@ -2509,6 +2515,41 @@ async fn automate(
     for step in allowed {
         steps.ran(step, answered.is_err()).await;
     }
+    answered
+}
+
+/// Answer a `follows` call, told to the agent's daemon first as one step
+/// it records and never judges: a follow changes only what its agent
+/// hears, as posting in the commons follows a thread, so a look and a
+/// change alike run unasked, each kept in the audit trail, a change as a
+/// write.
+async fn follow(
+    client: &Arc<Client>,
+    call: &Value,
+    me: &Path,
+    store: &Path,
+    socket: &Path,
+    place: Place,
+) -> Answer {
+    let arguments = &call["arguments"];
+    let given = |key: &str| arguments.get(key).is_some_and(|value| !value.is_null());
+    let changes = (given("add") && arguments["test"] != true) || given("remove");
+    let steps = crate::exec::Steps::new(
+        client.clone(),
+        str_of(&call["bot"]),
+        call["turn"].as_i64().unwrap_or(0),
+        str_of(&call["call_id"]),
+    );
+    let facts = crate::exec::Facts {
+        kind: "agents",
+        place: None,
+        access: Some(if changes { "write" } else { "read" }),
+    };
+    let step = (steps.ask(FOLLOWS, FOLLOWS, arguments.clone(), facts, false))
+        .await
+        .map_err(|why| ("follow_refused", why))?;
+    let answered = answer(client, call, me, store, socket, place).await;
+    steps.ran(step, answered.is_err()).await;
     answered
 }
 
@@ -4262,6 +4303,44 @@ mod tests {
             "arguments": {"add": add}});
         let none = Path::new("/nowhere");
         automate(client, &call, none, none, none, Place::Free).await
+    }
+
+    #[tokio::test]
+    async fn a_follows_call_is_recorded_never_judged_a_change_as_a_write() {
+        let (client, asked) = steps_daemon(&[]).await;
+        let none = Path::new("/nowhere");
+        let cases = [
+            (json!({}), "read"),
+            (json!({"read": "prs"}), "read"),
+            (json!({"source": "github"}), "read"),
+            (json!({"add": {"name": "prs"}, "test": true}), "read"),
+            (json!({"add": {"name": "prs", "agents": ["a"]}}), "write"),
+            (json!({"remove": "prs"}), "write"),
+        ];
+        for (arguments, _) in &cases {
+            let call = json!({"bot": "watch", "turn": 1, "call_id": "c1", "name": FOLLOWS,
+                "arguments": arguments});
+            let _ = follow(&client, &call, none, none, none, Place::Free).await;
+        }
+        let asked = asked.lock().unwrap();
+        let steps: Vec<&Value> = (asked.iter())
+            .filter(|request| request["op"] == "approve_step")
+            .collect();
+        assert_eq!(steps.len(), cases.len(), "{asked:?}");
+        for (step, (arguments, access)) in steps.iter().zip(&cases) {
+            assert_eq!(step["name"], FOLLOWS);
+            assert_eq!(step["record"], true, "{step}");
+            assert_eq!(step["access"], *access, "{step}");
+            assert_eq!(step["kind"], "agents");
+            assert_eq!(step["arguments"], *arguments);
+        }
+        // Each says how it ended; none waited on a gate.
+        let ended = (asked.iter())
+            .filter(|request| request["op"] == "step_result")
+            .count();
+        assert_eq!(ended, cases.len());
+        assert!(!GATED.contains(&FOLLOWS));
+        assert_eq!(follows()["steps"], true);
     }
 
     #[tokio::test]

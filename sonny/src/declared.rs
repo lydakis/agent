@@ -518,7 +518,7 @@ mod tests {
         assert_eq!(refresh(&current), Ok(None));
         // A task under auto: its new tools are gated as the rest are.
         let mut old: Vec<Value> = tools(a_helper());
-        old.retain(|tool| tool["name"] != crate::served::FOLLOWS);
+        old.retain(|tool| tool["name"] != crate::served::REMOVE);
         let task = json!({"name": "calc.fix", "bot_id": 8, "created_by": "calc.lead",
             "tools": ["shell", "read"], "declared": old,
             "gates": [{"tag": "auto", "tools": ["shell"]}]});
@@ -528,7 +528,7 @@ mod tests {
         assert!(!names(&fields).contains(&crate::served::PROJECT.to_owned()));
         let approve = fields["approve"].as_array().unwrap();
         assert!(approve.iter().any(|tool| tool == "shell"));
-        assert!(approve.iter().any(|tool| tool == crate::served::FOLLOWS));
+        assert!(approve.iter().any(|tool| tool == crate::served::REMOVE));
     }
 
     #[test]

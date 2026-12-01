@@ -1921,7 +1921,6 @@ mod tests {
             "start_task",
             "remove_task",
             "new_project",
-            "follows",
             "workflow"
         ]);
         // `exec`, always there in code mode, is gated as the rest; the
