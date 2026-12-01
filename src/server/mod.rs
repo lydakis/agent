@@ -5343,6 +5343,7 @@ impl Service {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
         };
         let task = Arc::new(task);
         let tails = self.tails.sender.clone();
