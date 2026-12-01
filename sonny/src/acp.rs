@@ -1389,8 +1389,11 @@ impl Session {
                 .map_err(|e| e.to_string())?;
             self.state.lock().await.upto = Some(newest["nodes"][0]["node"].as_i64().unwrap_or(0));
         }
+        // From the start of the oldest work still open, not the bot's
+        // first event: what ended before it leaves nothing to settle.
+        let (since, in_line) = replay_from(&client, &bot).await?;
         client
-            .request("follow", json!({"bot": bot, "after": 0}))
+            .request("follow", json!({"bot": bot, "since_ms": since}))
             .await
             .map_err(|e| e.to_string())?;
         // Calls started before this thread came and not done yet: a task a
@@ -1411,7 +1414,8 @@ impl Session {
         // the events before the cursor: taken in, or ended.
         // And those that came into line there, from whoever sent them.
         let waiting = self.state.lock().await.queued.clone();
-        let (mut joined, mut left) = (HashSet::new(), HashSet::new());
+        // What was in line before the replay starts came into it there.
+        let (mut joined, mut left) = (in_line, HashSet::new());
         let cursor = live(&mut events, |event| {
             let data = &event["data"];
             written = written.max(data["node"].as_i64());
@@ -3427,6 +3431,68 @@ async fn newest_turn(client: &Client, bot: &str) -> Option<i64> {
     newest["nodes"][0]["turn"].as_i64()
 }
 
+/// Where a thread binding `bot` starts its replay, in Unix ms, and the
+/// messages in line as it starts. The replay settles the work still open:
+/// the running turn and its calls, calls lifted out of earlier turns and
+/// still running, and the line. So it starts where the oldest of that
+/// work started, read from the daemon now, as a Kubernetes client lists
+/// what exists and then watches from there rather than from the start of
+/// the log; with none open, from now. The line before that start is read
+/// whole. A bot's first event would replay all it ever did, which for a
+/// long-lived lead takes longer than the bind waits for.
+async fn replay_from(client: &Client, bot: &str) -> Result<(i64, HashSet<i64>), String> {
+    // Read first: what starts after this is in the replay however it ends.
+    let now = now_ms();
+    let record = client
+        .request("inspect", json!({"bot": bot}))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut open: HashSet<i64> = record["running_turn"].as_i64().into_iter().collect();
+    let mut after = Value::Null;
+    loop {
+        let page = client
+            .request("processes", json!({"bot": bot, "after": after}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let processes = page["processes"].as_array().into_iter().flatten();
+        open.extend(processes.filter_map(|process| process["turn"].as_i64()));
+        after = page["next_after"].clone();
+        if after.is_null() {
+            break;
+        }
+    }
+    let mut since = now;
+    for turn in open {
+        let page = client
+            .request("turns", json!({"bot": bot, "after": turn - 1, "limit": 1}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let started = (page["turns"].as_array().into_iter().flatten())
+            .find(|listed| listed["message"].as_i64() == Some(turn))
+            .and_then(|listed| listed["started_ms"].as_i64());
+        // A turn open with no start known: all of the bot's events.
+        since = since.min(started.unwrap_or(0));
+    }
+    let mut in_line = HashSet::new();
+    let mut after = 0;
+    loop {
+        let page = client
+            .request(
+                "messages",
+                json!({"bot": bot, "waiting": true, "after": after, "limit": 256}),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let messages = page["messages"].as_array().into_iter().flatten();
+        in_line.extend(messages.filter_map(|message| message["message"].as_i64()));
+        match page["next_after"].as_i64() {
+            Some(next) => after = next,
+            None => break,
+        }
+    }
+    Ok((since, in_line))
+}
+
 /// How far back a task's question is looked for when a thread comes:
 /// one idle longer has none the person is waited on for, as `sonny ask
 /// list` reads it.
@@ -3811,24 +3877,30 @@ async fn ask(agent: &Arc<Agent>, session: &Arc<Session>, client: &Client, bot: &
 }
 
 /// Handle the events a follow replays, until it is live: the cursor it is
-/// live from.
+/// live from. A replay cut short, dropped or not live in time, ends at the
+/// newest event it handled, as a consumer keeps the offset it read to: the
+/// stream goes on after it, not from the bot's first event.
 async fn live<F, R>(events: &mut Events, mut each: F) -> i64
 where
     F: FnMut(Value) -> R,
     R: std::future::Future<Output = ()>,
 {
+    let handled = std::sync::atomic::AtomicI64::new(0);
     let replay = async {
         while let Some(event) = events.recv().await {
             if event["event"] == "follow_live" {
                 return event["cursor"].as_i64().unwrap_or(0);
             }
+            let cursor = event["cursor"].as_i64();
             each(event).await;
+            if let Some(cursor) = cursor {
+                handled.fetch_max(cursor, std::sync::atomic::Ordering::Relaxed);
+            }
         }
-        0
+        handled.load(std::sync::atomic::Ordering::Relaxed)
     };
-    tokio::time::timeout(std::time::Duration::from_secs(30), replay)
-        .await
-        .unwrap_or(0)
+    let replayed = tokio::time::timeout(std::time::Duration::from_secs(30), replay).await;
+    replayed.unwrap_or_else(|_| handled.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// What a bot this thread comes back to needs running, as when its lead
@@ -5676,6 +5748,85 @@ mod tests {
             (10, 2, call("c0", "Old?")),
         ]);
         history
+    }
+
+    /// A bind replays from the start of the oldest work still open, the
+    /// running turn or the turn of a call lifted out of it that still
+    /// runs, never from the bot's first event; with none open, from the
+    /// moment it looked. What waits in line is read whole, every page.
+    #[tokio::test]
+    async fn a_bind_replays_from_the_oldest_work_still_open() {
+        let open = |running: Value, processes: bool| {
+            crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+                Some("inspect") => json!({"name": "calc.lead", "running_turn": running}),
+                Some("processes") if processes => match asked["after"].is_null() {
+                    true => json!({"processes": [{"turn": 30}],
+                        "next_after": {"bot": "calc.lead", "handle": "proc:1"}}),
+                    false => json!({"processes": [{"turn": 12}]}),
+                },
+                Some("processes") => json!({"processes": []}),
+                Some("turns") => {
+                    let turn = asked["after"].as_i64().unwrap() + 1;
+                    let started = match turn {
+                        40 => json!(5000),
+                        30 => json!(3000),
+                        12 => json!(2000),
+                        _ => Value::Null,
+                    };
+                    json!({"turns": [{"message": turn, "started_ms": started}]})
+                }
+                Some("messages") if asked["waiting"] == true => match asked["after"].as_i64() {
+                    Some(0) => json!({"messages": [{"message": 7}], "next_after": 7}),
+                    _ => json!({"messages": [{"message": 9}], "next_after": null}),
+                },
+                _ => json!({}),
+            })
+        };
+        let client = open(json!(40), true).await;
+        let (since, in_line) = replay_from(&client, "calc.lead").await.unwrap();
+        assert_eq!(since, 2000);
+        assert_eq!(in_line, HashSet::from([7, 9]));
+        // Nothing open: from when it looked, which replays nothing older.
+        let before = now_ms();
+        let client = open(Value::Null, false).await;
+        let (since, _) = replay_from(&client, "calc.lead").await.unwrap();
+        assert!(since >= before && since <= now_ms());
+        // A turn open whose start is not known: the whole history.
+        let client = open(json!(41), false).await;
+        let (since, _) = replay_from(&client, "calc.lead").await.unwrap();
+        assert_eq!(since, 0);
+    }
+
+    /// A replay the daemon lets go of before it is live ends at the newest
+    /// event handled, so the thread follows on from there, not from the
+    /// bot's first event again.
+    #[tokio::test]
+    async fn a_replay_cut_short_ends_at_the_newest_event_it_handled() {
+        use tokio::io::AsyncWriteExt;
+        let dir = std::env::temp_dir().join(crate::unique("acp-cut"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            let mut lines = format!("{ready}\n");
+            for cursor in [4, 9, 12] {
+                let event = json!({"event": "turn_finished", "bot": "calc.lead", "cursor": cursor});
+                lines.push_str(&format!("{event}\n"));
+            }
+            stream.write_all(lines.as_bytes()).await.unwrap();
+            // Let go of before `follow_live`, as for falling behind.
+        });
+        let (_client, mut events) = Client::connect(&socket).await.unwrap();
+        let mut handled = Vec::new();
+        let cursor = live(&mut events, |event| {
+            handled.push(event["cursor"].clone());
+            async {}
+        })
+        .await;
+        assert_eq!(handled, [json!(4), json!(9), json!(12)]);
+        assert_eq!(cursor, 12);
     }
 
     /// A thread that comes is put the questions its lead's newest turn
