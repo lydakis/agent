@@ -765,6 +765,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
         bouncing: HashMap::new(),
         watchers: HashMap::new(),
         rewriting: HashSet::new(),
+        early: Vec::new(),
     };
     say(json!({"event": "watching", "pid": std::process::id()}));
     // Asked to give way, as by another build's lookout: what it still
@@ -930,6 +931,11 @@ struct Service {
     /// The `follows` and `commons` calls under way, by bot, turn and
     /// ID, whose end means the files the lookout reads changed.
     rewriting: HashSet<(String, i64, String)>,
+    /// What sources said while the stream replayed, in order: read off the
+    /// channel so no source waits, and handed to the lookouts once the
+    /// stream is live, when they are the subscribers there are now, not
+    /// ones the replay shows deleted and made again.
+    early: Vec<sources::Said>,
 }
 
 /// Who made whom among the bots the daemon lists, kept as the listing
@@ -1288,11 +1294,14 @@ impl Service {
                 Some(key) = bounce_taken.recv() => {
                     self.bouncing.remove(&key);
                 }
-                // What sources say is news whether or not the stream is
-                // live yet: held till told, as what a digest holds, so no
-                // source waits on a replay to say more or to be reaped.
+                // What sources say is read whether or not the stream is
+                // live yet, so no source waits on a replay to say more or
+                // to be reaped: kept in order till it is.
                 Some(said) = from_sources.recv() => {
-                    self.said(said);
+                    match self.live {
+                        true => self.said(said),
+                        false => self.early.push(said),
+                    }
                 }
                 Some((lead, id, started, pending, read)) = results.recv() => {
                     // From a lookout since deleted.
@@ -2068,6 +2077,10 @@ impl Service {
         for lookout in self.lookouts.values_mut() {
             // One whose own mark is ahead goes live once the stream passes it.
             lookout.live = lookout.told_to.is_none() && lookout.read_to.is_none();
+        }
+        // What sources said meanwhile, as they said it.
+        for said in std::mem::take(&mut self.early) {
+            self.said(said);
         }
     }
 
@@ -4383,9 +4396,11 @@ mod tests {
     }
 
     /// A source says something while the stream replays history: it is
-    /// heard and held now, not left in the channel till the stream is
-    /// live, where every source waited on its next line, its finished run
-    /// never reaped, for as long as the replay took.
+    /// read off the channel now, not left there till the stream is live,
+    /// where every source waited on its next line, its finished run never
+    /// reaped, for as long as the replay took. It reaches the lookouts once
+    /// the stream is live, so a subscriber the replay shows deleted and
+    /// made again still hears it.
     #[tokio::test]
     async fn a_source_is_heard_while_the_stream_still_replays() {
         let dir = std::env::temp_dir().join(format!("lookout-sources-{}", std::process::id()));
@@ -4395,23 +4410,32 @@ mod tests {
         subs::put(&store, "calc.lead", hears("chat")).unwrap();
         let mut service = service(store, &[]);
         // News starts past 5,000: the 2,000 events this connection carries
-        // are history.
+        // are history, calc.lead deleted and made again among them.
         (service.live, service.replay_over) = (false, false);
         (service.resume, service.replay) = (Some(5_000), Some(100));
         let bots = json!([{"name": "calc.lead", "bot_id": 1}]);
-        let filler = |n: i64| {
+        let mut events = vec![
+            json!({"event": "deleted", "bot": "calc.lead"}),
+            json!({"event": "created", "bot": "calc.lead", "data": {"bot_id": 1}}),
+        ];
+        events.extend((0..1_998).map(|n| {
             json!({"event": "turn_finished", "bot": "other", "turn": n,
             "data": {"status": "completed"}})
-        };
+        }));
         let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
         let (sent, mut from_sources) = tokio::sync::mpsc::channel(1);
         sent.send(sources::Said::Event(Box::new(slack("deploy done", false))))
             .await
             .unwrap();
-        let (client, events) = replaying(bots, (0..2_000).map(filler).collect(), asked).await;
+        let (client, events) = replaying(bots, events, asked).await;
         service.watch(client, events, &mut from_sources).await;
         assert_eq!(afters.recv().await, Some(100));
         assert!(!service.live);
+        // Read, so the source could say more; held till the stream is live.
+        assert!(from_sources.try_recv().is_err());
+        assert_eq!(service.early.len(), 1);
+        assert!(service.lookouts["calc.lead"].heard.is_empty());
+        service.go_live();
         let heard = &service.lookouts["calc.lead"].heard;
         assert_eq!(heard.len(), 1);
         assert_eq!(heard[0].event.text, "deploy done");
@@ -4905,6 +4929,7 @@ mod tests {
             bouncing: HashMap::new(),
             watchers: HashMap::new(),
             rewriting: HashSet::new(),
+            early: Vec::new(),
             senders: HashMap::new(),
             askers: HashMap::new(),
         }
