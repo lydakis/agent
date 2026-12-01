@@ -304,6 +304,10 @@ pub struct Screen {
     /// were brought into view, as the footer's `?` does: the tag, the
     /// mark and its pulse.
     beat: Option<(Tag, &'static str, crate::look::Pulse)>,
+    /// The row right under the drawn rows, outside them, is blank and the
+    /// conversation's to mark ([`Screen::spare_row`]): the newest
+    /// message's react mark goes there.
+    spare: bool,
 }
 
 /// What the mark over a message says: its handle, `BOT/N`, the number the
@@ -338,6 +342,16 @@ struct Hovered {
     end: usize,
     /// It is the person's own, which the person does not react to.
     mine: bool,
+}
+
+/// A row hung right under a message, with no blank row apart: the
+/// person's reactions or other agents', or a reply's `└` rows. The
+/// message's react mark goes under them.
+fn hangs(row: &Row) -> bool {
+    matches!(
+        row.tag,
+        Some(Tag::Reactions(_) | Tag::Picked(_) | Tag::SetGoing(_) | Tag::Ran(_))
+    )
 }
 
 /// The place found is to be picked again, the rows having been drawn anew.
@@ -2211,10 +2225,17 @@ impl Screen {
         }
         // An agent's message under the mouse shows the react mark where
         // its reactions go, after any there, muted as the reply mark is.
+        // The row under the last drawn is the screen's while there is
+        // room for it in the area, or it is the spare row under the area.
+        let under = bottom - top < height || self.spare;
         if let Some(hovered) = hovered.filter(|hovered| !hovered.mine)
             && let Some((at, x)) = self.react_spot(&hovered)
-            && (top..bottom).contains(&at)
+            && at >= top
+            && (at < bottom || (at == self.shown.len() && at == bottom && under))
             && x < area.width as usize
+            && buf
+                .area
+                .contains((area.x + x as u16, area.y + (at - top) as u16).into())
         {
             let (y, x) = (area.y + (at - top) as u16, area.x + x as u16);
             buf[(x, y)]
@@ -2251,8 +2272,9 @@ impl Screen {
     /// with the agent's `• ` or the person's `› ` and ends on the row
     /// tagged [`Tag::End`]; a row between another opening and that end (a
     /// call, a note) belongs to no message. The rows right under its end,
-    /// its reactions or the blank row after it, are its too, so the mouse
-    /// reaches the react mark drawn there.
+    /// the rows hung right under it ([`hangs`]) and the blank row after
+    /// them, are its too, as is the spare row under the conversation for
+    /// its newest message, so the mouse reaches the react mark drawn there.
     /// The margin note under the mouse: the first shown line of its
     /// first row, and when it was last put up or changed. Its rows run
     /// from that first row to the empty row over the next note.
@@ -2282,7 +2304,7 @@ impl Screen {
 
     fn hovered(&self) -> Option<Hovered> {
         let (column, row) = self.hover?;
-        if !self.area.contains((column, row).into()) || self.selection.is_some() {
+        if !self.reaches(column, row) || self.selection.is_some() {
             return None;
         }
         let (at, _) = self.spot(column, row)?;
@@ -2294,13 +2316,12 @@ impl Screen {
         let mut row = firsts
             .partition_point(|&first| first <= at)
             .checked_sub(1)?;
-        let under = |row: &Row| matches!(row.tag, Some(Tag::Reactions(_) | Tag::Picked(_)));
         let blank = |row: &Row| row.tag.is_none() && row.line.width() == 0;
-        let ends = |row: &Row| under(row) || matches!(row.tag, Some(Tag::End(_)));
+        let ends = |row: &Row| hangs(row) || matches!(row.tag, Some(Tag::End(_)));
         if row > 0 && blank(&self.rows[row]) && ends(&self.rows[row - 1]) {
             row -= 1;
         }
-        while row > 0 && under(&self.rows[row]) {
+        while row > 0 && hangs(&self.rows[row]) {
             row -= 1;
         }
         let lead = |row: &Row| -> String {
@@ -2341,10 +2362,13 @@ impl Screen {
     }
 
     /// Where the react mark of the agent's message `hovered` goes, as a
-    /// row in `shown` and a column: a space past the pill of its reactions
-    /// when it has some; else on the blank row under it, in the column a
-    /// first reaction's emoji takes inside its pill; else, with no such row
-    /// in the conversation yet, after its last words.
+    /// row in `shown` and a column: always under the message, never
+    /// beside its words. A space past the pill of its reactions when it
+    /// has some; else on the blank row under it and the rows hung right
+    /// under it (its `└` rows), in the column a first reaction's emoji
+    /// takes inside its pill; else, with no row under it in the
+    /// conversation yet, on the row under the conversation's last
+    /// (`shown.len()`), which is drawn only where there is room for it.
     fn react_spot(&self, hovered: &Hovered) -> Option<(usize, usize)> {
         let first = |row: usize| {
             (self.shown.iter().enumerate())
@@ -2358,20 +2382,24 @@ impl Screen {
             let next = first(row + 1).unwrap_or(self.shown.len());
             next.checked_sub(1)
         };
-        match self.rows.get(hovered.end + 1) {
-            Some(row) if row.tag == Some(Tag::Reactions(hovered.node)) => {
-                let at = last(hovered.end + 1)?;
-                Some((at, self.shown[at].line.width() + 1))
+        let mut row = hovered.end + 1;
+        let mut pill = None;
+        while let Some(next) = self.rows.get(row)
+            && hangs(next)
+        {
+            if next.tag == Some(Tag::Reactions(hovered.node)) {
+                pill = Some(row);
             }
-            Some(row) if row.tag.is_none() && row.line.width() == 0 => {
-                Some((first(hovered.end + 1)?, 3))
-            }
+            row += 1;
+        }
+        if let Some(pill) = pill {
+            let at = last(pill)?;
+            return Some((at, self.shown[at].line.width() + 1));
+        }
+        match self.rows.get(row) {
+            Some(next) if next.tag.is_none() && next.line.width() == 0 => Some((first(row)?, 3)),
             Some(_) => None,
-            // The last row: its last shown line, past its words.
-            None => {
-                let at = last(hovered.end)?;
-                Some((at, self.shown[at].line.width() + 2))
-            }
+            None => Some((self.shown.len(), 3)),
         }
     }
 
@@ -2535,6 +2563,22 @@ impl Screen {
         links
     }
 
+    /// Whether a cell is the conversation's to hover: in its area, or on
+    /// the spare row under it.
+    fn reaches(&self, column: u16, row: u16) -> bool {
+        let area = self.area;
+        area.contains((column, row).into())
+            || (self.spare && row == area.bottom() && (area.x..area.right()).contains(&column))
+    }
+
+    /// Whether the row right under the area drawn next is blank and the
+    /// conversation's to mark: the window's open row, while nothing is
+    /// written there. The newest message's react mark goes there when the
+    /// rows fill the area, so it is under the message, never beside it.
+    pub fn spare_row(&mut self, spare: bool) {
+        self.spare = spare;
+    }
+
     /// Where on the screen's rows `(column, row)` falls, the column kept
     /// within the row's text.
     fn spot(&self, column: u16, row: u16) -> Option<Spot> {
@@ -2572,6 +2616,14 @@ impl Screen {
             MouseEventKind::ScrollUp => self.scroll(WHEEL as isize),
             MouseEventKind::ScrollDown => self.scroll(-(WHEEL as isize)),
             MouseEventKind::Moved => self.hover = Some((event.column, event.row)),
+            // The react mark, on the spare row under the rows too: the
+            // message picked for the emoji sent next.
+            MouseEventKind::Down(MouseButton::Left)
+                if let Some(node) = self.react_at(event.column, event.row) =>
+            {
+                self.selection = None;
+                return Some(Action::Open(format!("{BUTTON}react/{node}")));
+            }
             MouseEventKind::Down(MouseButton::Left) if !inside => {
                 self.selection = None;
             }
@@ -2581,13 +2633,6 @@ impl Screen {
             {
                 self.selection = None;
                 return Some(Action::Open(format!("{BUTTON}reply/{node}")));
-            }
-            // The react mark: the message picked for the emoji sent next.
-            MouseEventKind::Down(MouseButton::Left)
-                if let Some(node) = self.react_at(event.column, event.row) =>
-            {
-                self.selection = None;
-                return Some(Action::Open(format!("{BUTTON}react/{node}")));
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let spot = self.spot(event.column, event.row)?;
@@ -3437,12 +3482,15 @@ mod tests {
         let buf = draw(&mut screen);
         assert!(row(&buf, 3).starts_with(REPLY));
         assert!((0..8).all(|y| !row(&buf, y).contains(REACT)));
-        // The newest, with no row under it yet: after its words.
+        // The newest, with no row under it yet: on the row under it all
+        // the same, never beside its words.
         screen.mouse(mouse(MouseEventKind::Moved, 4, 5));
         let buf = draw(&mut screen);
+        assert_eq!(row(&buf, 5).trim_end(), format!("{REPLY} Tagged it."));
+        assert_eq!(row(&buf, 6).trim_end(), format!("   {REACT}"));
         assert_eq!(
-            row(&buf, 5).trim_end(),
-            format!("{REPLY} Tagged it.  {REACT}")
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, 6)),
+            Some(Action::Open(format!("{BUTTON}react/7")))
         );
         // With reactions under it, the mark goes after them.
         let pill = Line::from(vec![Span::raw("  "), Span::raw(" 👍 ")]);
@@ -3460,6 +3508,103 @@ mod tests {
         screen.mouse(mouse(MouseEventKind::Moved, 1, 2));
         let buf = draw(&mut screen);
         assert!(row(&buf, 0).starts_with(REPLY));
+    }
+
+    #[test]
+    fn the_react_mark_goes_under_a_reply_s_hung_rows() {
+        let mut screen = Screen::default();
+        screen.push(vec![Line::from("• Sent it to neg.")]);
+        screen.mark_last(Mark::Tag(Tag::End(5)));
+        // The `└` row its turn hangs right under it, then the next reply.
+        screen.push(vec![Line::from("└ sent to ● neg")]);
+        screen.mark_last(Mark::Tag(Tag::SetGoing(1)));
+        screen.push(vec![Line::default(), Line::from("• Tagged it.")]);
+        screen.mark_last(Mark::Tag(Tag::End(7)));
+        let area = Rect::new(0, 0, 30, 6);
+        let draw = |screen: &mut Screen| {
+            let mut buf = Buffer::empty(area);
+            screen.render(area, &mut buf, |_| None);
+            buf
+        };
+        draw(&mut screen);
+        // On the blank row under the `└` row, not hidden by it.
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        let buf = draw(&mut screen);
+        assert_eq!(row(&buf, 1).trim_end(), "└ sent to ● neg");
+        assert_eq!(row(&buf, 2).trim_end(), format!("   {REACT}"));
+        // The mouse on its way down over the `└` row keeps it.
+        screen.mouse(mouse(MouseEventKind::Moved, 3, 1));
+        let buf = draw(&mut screen);
+        assert!(row(&buf, 0).starts_with(REPLY));
+        assert_eq!(row(&buf, 2).trim_end(), format!("   {REACT}"));
+        screen.mouse(mouse(MouseEventKind::Moved, 3, 2));
+        draw(&mut screen);
+        assert_eq!(
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, 2)),
+            Some(Action::Open(format!("{BUTTON}react/5")))
+        );
+        // With reactions, put right under the message, it goes after them.
+        let pill = Line::from(vec![Span::raw("  "), Span::raw(" 👍 ")]);
+        assert!(screen.put_under(Tag::End(5), Tag::Reactions(5), Some(pill)));
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        let buf = draw(&mut screen);
+        assert_eq!(buf[(7, 1)].symbol(), REACT);
+        assert!((2..6).all(|y| !row(&buf, y).contains(REACT)));
+        // The newest reply's `└` row the last: the mark under that.
+        let mut screen = Screen::default();
+        screen.push(vec![Line::from("• Sent it to neg.")]);
+        screen.mark_last(Mark::Tag(Tag::End(5)));
+        screen.push(vec![Line::from("└ sent to ● neg")]);
+        screen.mark_last(Mark::Tag(Tag::SetGoing(1)));
+        let area = Rect::new(0, 0, 30, 3);
+        let mut buf = Buffer::empty(area);
+        screen.render(area, &mut buf, |_| None);
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        let mut buf = Buffer::empty(area);
+        screen.render(area, &mut buf, |_| None);
+        assert_eq!(row(&buf, 0).trim_end(), format!("{REPLY} Sent it to neg."));
+        assert_eq!(row(&buf, 2).trim_end(), format!("   {REACT}"));
+    }
+
+    #[test]
+    fn the_newest_message_filling_the_area_marks_the_spare_row_under_it() {
+        let mut screen = Screen::default();
+        screen.push(vec![
+            Line::from("• The tests pass."),
+            Line::from("  Merged it."),
+        ]);
+        screen.mark_last(Mark::Tag(Tag::End(5)));
+        // The rows take the whole area; the window's open row under it.
+        let area = Rect::new(0, 0, 30, 2);
+        let whole = Rect::new(0, 0, 30, 3);
+        let draw = |screen: &mut Screen| {
+            let mut buf = Buffer::empty(whole);
+            screen.render(area, &mut buf, |_| None);
+            buf
+        };
+        draw(&mut screen);
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        // With no row for it, none: never beside the words.
+        let buf = draw(&mut screen);
+        assert!((0..3).all(|y| !row(&buf, y).contains(REACT)));
+        // The open row blank, the mark is on it, under the message.
+        screen.spare_row(true);
+        let buf = draw(&mut screen);
+        assert_eq!(row(&buf, 1).trim_end(), "  Merged it.");
+        assert_eq!(row(&buf, 2).trim_end(), format!("   {REACT}"));
+        // The mouse on its way down to it keeps it, and a click picks it.
+        screen.mouse(mouse(MouseEventKind::Moved, 3, 2));
+        let buf = draw(&mut screen);
+        assert_eq!(row(&buf, 2).trim_end(), format!("   {REACT}"));
+        assert_eq!(
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, 2)),
+            Some(Action::Open(format!("{BUTTON}react/5")))
+        );
+        // Words written on the open row again: no mark there.
+        screen.spare_row(false);
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        let buf = draw(&mut screen);
+        assert!((0..3).all(|y| !row(&buf, y).contains(REACT)));
     }
 
     #[test]
