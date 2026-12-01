@@ -90,7 +90,7 @@ pub const FIELDS: [(&str, &str); 16] = [
 type Key = (String, i64);
 
 /// What a pending event still needs read before it is built.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// The words someone wrote, at their history node, or still queued in
     /// their turn's record; `brief` is the node of the subscriber's latest
@@ -131,7 +131,7 @@ pub enum Kind {
 }
 
 /// An event to build once something is read.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Pending {
     pub task: String,
     pub maker: Option<String>,
@@ -150,7 +150,7 @@ pub enum Out {
 }
 
 /// Who asked for a turn, before it is known what it comes to.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Asker {
     /// Named as its end names them.
     By(String),
@@ -159,13 +159,19 @@ enum Asker {
     Note,
 }
 
-/// The agent source's view of the tasks one subscriber watches.
+/// The agent source's view of the tasks one subscriber watches, kept in
+/// the lookout's checkpoint for the next lookout to take up (its `lead`
+/// is the subscriber it is seated for).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Activity {
+    #[serde(skip)]
     lead: String,
     /// Who asked for each turn seen starting, until it ends.
+    #[serde(with = "super::pairs")]
     asked: HashMap<Key, Asker>,
     /// Steers waiting to be taken in, by task and message: who sent it,
     /// `None` for the subscriber.
+    #[serde(with = "super::pairs")]
     steers: HashMap<Key, Option<String>>,
     /// Queued messages whose words were read as they were queued.
     pub queued: HashSet<Key>,
@@ -175,8 +181,10 @@ pub struct Activity {
     /// Turns that closed their task.
     resolving: crate::resolved::Own,
     /// Margin calls under way: the note's id and whether it goes.
+    #[serde(with = "super::pairs")]
     margin_calls: HashMap<(String, String), (String, bool)>,
     /// Ask calls under way: what they asked.
+    #[serde(with = "super::pairs")]
     ask_calls: HashMap<(String, String), crate::asks::Ask>,
     /// Calls told as waiting on the person, so one asked twice is one event.
     approvals: HashSet<(String, String)>,
@@ -198,6 +206,12 @@ impl Activity {
             ask_calls: HashMap::new(),
             approvals: HashSet::new(),
         }
+    }
+
+    /// What a lookout before this one kept for `lead`, taken up as its own.
+    pub fn seated(mut self, lead: &str) -> Self {
+        self.lead = lead.to_owned();
+        self
     }
 
     /// The task under `name` is gone: what was kept for it goes.

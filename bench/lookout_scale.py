@@ -9,6 +9,10 @@ companions in a bot's path: `sonny lookout` and `sonny approver`. Phases:
   lookout and daemon CPU, how late each lead hears that a turn ended, and
   whether the daemon dropped the lookout for falling behind;
 - restart: the lookout started again over the whole log, until it is live;
+  with `--under-way`, one more task of the first project runs one turn
+  from before the load until after the restart, so a lookout that starts
+  again behind it has everything since to take up (as a turn left waiting
+  on the person does);
 - approver: every task makes one gated shell call at once; how many the
   approver allowed, and how many timed out, at a judge that takes J ms.
 
@@ -333,6 +337,12 @@ class Bench:
         self.from_turn = {lead: r['result']['turn'] for lead, r in zip(self.leads(), firsts)}
         while self.busy_tasks():
             time.sleep(.2)
+        if getattr(self.args, 'under_way', False):
+            # Its own name, so the load's rounds never wait on it: a turn
+            # streaming a word a second for a day.
+            self.create(['p0.long'])
+            self.control.request('submit', bot='p0.long', request_id='long', prompt='stream:86400:1000',
+                                 delivery='reject', **{'from': {'bot': 'p0.lead', 'turn': self.from_turn['p0.lead']}})
         self.results['create_s'] = round(time.monotonic() - started, 2)
 
     def log_lines(self):
@@ -584,6 +594,8 @@ def main():
     parser.add_argument('--idle-s', type=float, default=10)
     parser.add_argument('--phases', default='idle,baseline,load,restart')
     parser.add_argument('--gated', type=int, default=0)
+    parser.add_argument('--under-way', action='store_true',
+                        help='keep one turn under way from before the load until after the restart')
     parser.add_argument('--rules', action='store_true',
                         help="give each lead's tasks subscription a filter and steer that match as they would")
     parser.add_argument('--out')

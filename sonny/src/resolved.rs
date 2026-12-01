@@ -50,7 +50,7 @@ pub fn closed(record: &Value) -> bool {
 
 /// Agents' turns that closed themselves, followed in the daemon's events:
 /// a `close_agent` call naming its own agent alone that did not fail.
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Own {
     /// Calls under way, by bot and call.
     calls: HashSet<(String, String)>,

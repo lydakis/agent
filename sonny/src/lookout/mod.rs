@@ -213,7 +213,7 @@ struct Sent {
 /// Who a message that started a turn came from: a bot, the origin it
 /// went with, and whether it was a note ([`activity::note`]: a lookout
 /// note or a commons invite), whose turn's end is no event.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Asked {
     from: Option<String>,
     origin: Option<String>,
@@ -735,6 +735,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
     let mut log = settings.store.as_os_str().to_owned();
     log.push(".lookout.jsonl");
     let (sent, mut from_sources) = tokio::sync::mpsc::channel(256);
+    let (resume, replay) = marks(&settings.store);
     let mut service = Service {
         runner: sources::Runner::new(beside(&settings.store, ".sources"), sent),
         store: settings.store.clone(),
@@ -755,20 +756,24 @@ async fn serve(settings: Settings) -> Result<(), String> {
         replay_over: false,
         cursor: None,
         saved: None,
+        changed: false,
+        restored: HashMap::new(),
+        restored_bounces: None,
         senders: HashMap::new(),
         askers: HashMap::new(),
-        resume: marks(&settings.store).0,
+        resume,
         read: None,
-        replay: marks(&settings.store).1,
+        replay,
         kept: told_marks(&settings.store),
         in_flight: HashMap::new(),
         bouncing: HashMap::new(),
         watchers: HashMap::new(),
         rewriting: HashSet::new(),
     };
+    let from = service.take_up();
     println!(
         "{}",
-        json!({"event": "watching", "pid": std::process::id()})
+        json!({"event": "watching", "pid": std::process::id(), "checkpoint": from})
     );
     // Asked to give way, as by another build's lookout: what it still
     // runs stops first, since that one runs it again.
@@ -899,6 +904,15 @@ struct Service {
     cursor: Option<i64>,
     /// What was saved there last, its subscribers' own marks too.
     saved: Option<String>,
+    /// What the checkpoint holds changed since it was last saved: an event
+    /// was handled, a read ended, or the stream started again.
+    changed: bool,
+    /// What the last lookout's checkpoint held for each subscriber, until
+    /// its lookout is seated at the first listing.
+    restored: HashMap<String, Seat>,
+    /// Just before the oldest turn whose bounce the last lookout had under
+    /// way, read again from there until the stream reaches the present.
+    restored_bounces: Option<i64>,
     /// Each subscriber's own mark, as the last lookout kept it, until its
     /// lookout is seated (`mark_told`).
     kept: HashMap<String, i64>,
@@ -1051,6 +1065,10 @@ impl Service {
         for bot in &bots {
             self.seat(bot);
         }
+        // What the checkpoint held for a subscriber not listed now is no
+        // one's: a bot seated later starts afresh.
+        self.restored.clear();
+        self.changed = true;
         self.resubscribe(true);
         for lookout in self.lookouts.values_mut() {
             // The replay's turns were news then; the live ones are now.
@@ -1084,7 +1102,7 @@ impl Service {
         drop(bots);
         let after = match self.read {
             None => follow_after(self.resume, self.replay),
-            Some(read) => follow_after(Some(read), self.bounces_floor()),
+            Some(read) => follow_after(Some(read), self.all_bounces_floor()),
         };
         let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
         if let Err(error) = client.request("follow", follow).await {
@@ -1145,6 +1163,7 @@ impl Service {
                         println!("{}", json!({"event": "disconnected", "cursor": self.cursor}));
                         return;
                     };
+                    self.changed = true;
                     // Let go of by the daemon, or by this client, for falling
                     // behind: it connects again from its cursor.
                     if event["event"] == "follow_lagged" {
@@ -1242,6 +1261,7 @@ impl Service {
                     // The replay is over: no subscriber's mark is ahead.
                     if event["event"] == "follow_live" {
                         self.replay_over = true;
+                        self.restored_bounces = None;
                         for lookout in self.lookouts.values_mut() {
                             lookout.caught_up();
                         }
@@ -1300,6 +1320,7 @@ impl Service {
                     self.said(said);
                 }
                 Some((lead, id, started, pending, read)) = results.recv() => {
+                    self.changed = true;
                     // From a lookout since deleted.
                     if let Some(lookout) = self.lookouts.get_mut(&lead)
                         && lookout.id == id
@@ -2011,6 +2032,14 @@ impl Service {
         lookout.watch_quiet();
         lookout.roots(&self.records, &self.made);
         lookout.restore(held_file(&self.store, lead));
+        // What the last lookout held in memory for it, unless it held it
+        // for another bot of the name: reads it owed start again once live.
+        if let Some(seat) =
+            (self.restored.remove(lead)).filter(|seat| seat.bot_id == lookout.lead_id)
+        {
+            lookout.activity = seat.activity.seated(lead);
+            lookout.cut_short = seat.reads;
+        }
         lookout.counts = subs::counts(&self.store, lead);
         lookout.counts_file = Some(subs::counts_file(&self.store, lead));
         lookout.counting();
@@ -2183,9 +2212,13 @@ impl Service {
         for (name, mark) in told {
             text.push_str(&format!("{mark} {name}\n"));
         }
-        if self.saved.as_ref() == Some(&text) {
+        if !self.changed && self.saved.as_ref() == Some(&text) {
             return;
         }
+        self.changed = false;
+        // And what the lookout holds now, with the event it holds it up
+        // to: taken on the loop as clones, encoded by the writer.
+        let checkpoint = self.read.map(|offset| self.checkpoint(offset));
         // What the lookouts hold goes to disk first, the runs a note spent
         // with it: the stream never starts again past news whose spending
         // a crash lost.
@@ -2197,9 +2230,61 @@ impl Service {
         self.saved = Some(text.clone());
         held::then(self.store.clone(), move |written| {
             if written {
+                let mut text = text;
+                if let Some(line) = checkpoint.and_then(|c| serde_json::to_string(&c).ok()) {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
                 let _ = write_moved(&partial, &path, &text);
             }
         });
+    }
+
+    /// What the lookout holds in memory, as it reflects the stream up to
+    /// `offset`.
+    fn checkpoint(&self, offset: i64) -> Checkpoint {
+        let lookouts = (self.lookouts.iter())
+            .map(|(name, lookout)| {
+                let mut reads: Vec<activity::Pending> = (lookout.reading.iter())
+                    .map(|(_, pending)| pending)
+                    .chain(&lookout.cut_short)
+                    .chain(&lookout.due)
+                    .cloned()
+                    .collect();
+                reads.sort_by_key(|pending| pending.order);
+                let seat = Seat {
+                    bot_id: lookout.lead_id,
+                    activity: lookout.activity.clone(),
+                    reads,
+                };
+                (name.clone(), seat)
+            })
+            .collect();
+        Checkpoint {
+            offset,
+            bounces: self.all_bounces_floor(),
+            in_flight: self.in_flight.clone(),
+            senders: self.senders.clone(),
+            askers: self.askers.clone(),
+            lookouts,
+        }
+    }
+
+    /// What the last lookout's checkpoint held, as this one's own, where
+    /// its news mark allows: what it handled up to its offset is in
+    /// memory, as after a reconnect, so the stream goes on after it.
+    /// That offset, if any.
+    fn take_up(&mut self) -> Option<i64> {
+        let resume = self.resume;
+        let checkpoint = (checkpoint(&self.store))
+            .filter(|checkpoint| resume.is_some_and(|news| checkpoint.offset >= news))?;
+        self.read = Some(checkpoint.offset);
+        self.restored_bounces = checkpoint.bounces;
+        self.in_flight = checkpoint.in_flight;
+        self.senders = checkpoint.senders;
+        self.askers = checkpoint.askers;
+        self.restored = checkpoint.lookouts;
+        self.read
     }
 
     /// Just before the oldest turn under way that a lookout hears, or
@@ -2218,6 +2303,79 @@ impl Service {
             .min()
             .map(|at| at - 1)
     }
+
+    /// The same, and the last lookout's, until the stream reaches the
+    /// present.
+    fn all_bounces_floor(&self) -> Option<i64> {
+        self.bounces_floor()
+            .into_iter()
+            .chain(self.restored_bounces)
+            .min()
+    }
+}
+
+/// What the lookout holds in memory and the event it holds it up to, kept
+/// as the cursor file's last line: a lookout started again takes it up and
+/// goes on after that event, as a Kafka Streams task restores its state
+/// from its checkpoint and consumes on from the offset that names, rather
+/// than replaying from the oldest turn still under way. A file with none,
+/// or one that does not read, is replayed from there as before.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    /// The newest event handled: what follows reflects the stream up to it.
+    offset: i64,
+    /// Just before the oldest turn whose bounce was under way: read again
+    /// from there, its end news, so its sender is still told.
+    bounces: Option<i64>,
+    #[serde(with = "pairs")]
+    in_flight: HashMap<(String, i64), i64>,
+    #[serde(with = "pairs")]
+    senders: HashMap<(String, i64), Vec<Sender>>,
+    #[serde(with = "pairs")]
+    askers: HashMap<(String, i64), Asked>,
+    /// By subscriber name.
+    lookouts: HashMap<String, Seat>,
+}
+
+/// What one subscriber's lookout held in memory.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Seat {
+    /// Its bot's ID: what was held for another bot of the name is no one's.
+    bot_id: Option<i64>,
+    activity: activity::Activity,
+    /// The reads it owed, under way, cut short or not begun, oldest first.
+    reads: Vec<activity::Pending>,
+}
+
+/// A map whose keys are not strings, as JSON holds one: a list of pairs.
+pub(crate) mod pairs {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::HashMap;
+    use std::hash::Hash;
+
+    pub fn serialize<S: Serializer, K: Serialize, V: Serialize>(
+        map: &HashMap<K, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(map)
+    }
+
+    pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<HashMap<K, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Deserialize<'de> + Eq + Hash,
+        V: Deserialize<'de>,
+    {
+        Vec::<(K, V)>::deserialize(deserializer).map(|pairs| pairs.into_iter().collect())
+    }
+}
+
+/// The checkpoint the last lookout kept, the cursor file's last line, if
+/// it has one that reads.
+fn checkpoint(store: &Path) -> Option<Checkpoint> {
+    let text = std::fs::read_to_string(cursor_path(store)).ok()?;
+    let line = text.lines().last().filter(|line| line.starts_with('{'))?;
+    serde_json::from_str(line).ok()
 }
 
 /// What the last lookout kept: where its news ended, and where its stream
@@ -2234,6 +2392,7 @@ fn marks(store: &Path) -> (Option<i64>, Option<i64>) {
 fn told_marks(store: &Path) -> HashMap<String, i64> {
     let text = std::fs::read_to_string(cursor_path(store)).unwrap_or_default();
     (text.lines().skip(1))
+        .filter(|line| !line.starts_with('{'))
         .filter_map(|line| {
             let (mark, name) = line.split_once(' ')?;
             Some((name.to_owned(), mark.parse().ok()?))
@@ -4371,6 +4530,183 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What a lookout restarted from: the last one's state, after it
+    /// stopped behind a turn long under way. calc.fix's turn 7, which
+    /// shop.lead's message started at 101, is still under way; news was
+    /// told up to 500. calc.lead hears calc.fix, and a read it owed for
+    /// event 480 had not ended.
+    fn stopped_behind_a_turn_under_way(store: &Path) {
+        subs::put(store, "calc.lead", subs::Sub::lead("calc.lead", "calc")).unwrap();
+        let mut first = service(store.to_owned(), &[]);
+        let mut calc = seated();
+        calc.lead_id = Some(1);
+        let started = ev(
+            "calc.fix",
+            7,
+            "accepted",
+            json!({"from": {"bot": "shop.lead", "turn": 1, "bot_id": 3}, "node": 4}),
+        );
+        calc.event(&at(started.clone(), 101), Some("calc.lead"));
+        calc.due.clear();
+        let owed = activity::Pending {
+            task: "calc.fix".into(),
+            maker: Some("calc.lead".into()),
+            turn: 6,
+            order: 480,
+            kind: activity::Kind::Words {
+                from: activity::PERSON.into(),
+                node: Some(2),
+                brief: None,
+            },
+        };
+        calc.reading.push((Instant::now(), owed));
+        first.lookouts.insert("calc.lead".into(), calc);
+        first.track(&at(started.clone(), 101), true, Some(101));
+        first.sent(&at(started, 101), true);
+        (first.cursor, first.read) = (Some(500), Some(500));
+        first.save_cursor();
+        held::written();
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_keeps_what_the_lookout_held_and_where_it_had_read_to() {
+        let dir = std::env::temp_dir().join(format!("lookout-checkpoint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        stopped_behind_a_turn_under_way(&store);
+        // The news mark waits on the read owed; the replay floor on the
+        // turn under way, for a lookout with no checkpoint.
+        assert_eq!(marks(&store), (Some(479), Some(100)));
+        let kept = checkpoint(&store).unwrap();
+        assert_eq!(kept.offset, 500);
+        assert_eq!(kept.bounces, None);
+        assert_eq!(
+            kept.in_flight,
+            HashMap::from([(("calc.fix".to_owned(), 7), 101)])
+        );
+        assert_eq!(
+            kept.senders[&("calc.fix".to_owned(), 7)],
+            vec![("shop.lead".to_owned(), Some(3))]
+        );
+        assert_eq!(
+            kept.askers[&("calc.fix".to_owned(), 7)].from.as_deref(),
+            Some("shop.lead")
+        );
+        assert_eq!(kept.lookouts["calc.lead"].bot_id, Some(1));
+        assert_eq!(kept.lookouts["calc.lead"].reads.len(), 1);
+        let mut again = service(store.clone(), &[]);
+        again.resume = marks(&store).0;
+        assert_eq!(again.take_up(), Some(500));
+        assert_eq!(again.read, Some(500));
+        assert_eq!(again.in_flight, kept.in_flight);
+        // Seated for the bot it was kept for, the lookout holds it again;
+        // for another bot of the name, nothing.
+        again.subscribers = subs::all(&store).into_iter().collect();
+        again.seat(&json!({"name": "calc.lead", "bot_id": 1}));
+        let calc = &again.lookouts["calc.lead"];
+        assert_eq!(
+            calc.cut_short.iter().map(|p| p.order).collect::<Vec<_>>(),
+            [480]
+        );
+        assert_eq!(
+            serde_json::to_value(&calc.activity).unwrap(),
+            serde_json::to_value(&kept.lookouts["calc.lead"].activity).unwrap()
+        );
+        let mut other = service(store.clone(), &[]);
+        other.resume = marks(&store).0;
+        other.take_up();
+        other.subscribers = subs::all(&store).into_iter().collect();
+        other.seat(&json!({"name": "calc.lead", "bot_id": 2}));
+        assert!(other.lookouts["calc.lead"].cut_short.is_empty());
+        // One that does not read, or whose offset is behind the news mark,
+        // is replayed from the turn under way as before.
+        let text = std::fs::read_to_string(cursor_path(&store)).unwrap();
+        let first = text.lines().next().unwrap();
+        for last in [
+            "{\"offset\":",
+            "{\"offset\":400,\"bounces\":null,\"in_flight\":[],\"senders\":[],\"askers\":[],\"lookouts\":{}}",
+        ] {
+            std::fs::write(cursor_path(&store), format!("{first}\n{last}\n")).unwrap();
+            let mut fallback = service(store.clone(), &[]);
+            fallback.resume = marks(&store).0;
+            assert_eq!(fallback.take_up(), None);
+            assert_eq!(fallback.read, None);
+        }
+        // A file from before checkpoints: the same.
+        std::fs::write(cursor_path(&store), format!("{first}\n")).unwrap();
+        let mut before = service(store.clone(), &[]);
+        before.resume = marks(&store).0;
+        assert_eq!(before.take_up(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A restart behind a turn long under way read the stream again from
+    /// that turn's start, every event since history to replay before any
+    /// news: on George's machine, half a million. From a checkpoint it
+    /// goes on after the event the checkpoint reflects, and still knows
+    /// who asked for the turn, and that a sender waits on its end.
+    #[tokio::test]
+    async fn a_restart_from_a_checkpoint_goes_on_after_it_not_from_the_turn_under_way() {
+        let dir = std::env::temp_dir().join(format!("lookout-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        stopped_behind_a_turn_under_way(&store);
+        let bots = json!([{"name": "calc.lead", "bot_id": 1},
+            {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead", "running_turn": 7},
+            {"name": "shop.lead", "bot_id": 3}]);
+        let failed = json!({"event": "turn_finished", "bot": "calc.fix", "turn": 7,
+            "data": {"status": "failed", "error": "provider_http_400"}});
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        // As the next lookout starts.
+        let mut service = service(store.clone(), &[]);
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = marks(&store);
+        service.kept = told_marks(&store);
+        service.subscribers = subs::all(&store).into_iter().collect();
+        assert_eq!(service.take_up(), Some(500));
+        let (client, events) = replaying(bots.clone(), vec![failed], asked.clone()).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(500));
+        // The turn's end, at 501, is news: its sender is told, and the
+        // lead reads its reply knowing who asked, from what was kept.
+        assert!(service.live);
+        assert!(!service.in_flight.contains_key(&("calc.fix".to_owned(), 7)));
+        assert!(!service.senders.contains_key(&("calc.fix".to_owned(), 7)));
+        let calc = &service.lookouts["calc.lead"];
+        let owed: Vec<&activity::Pending> = (calc.reading.iter().map(|(_, p)| p))
+            .chain(&calc.cut_short)
+            .chain(&calc.due)
+            .collect();
+        assert!(owed.iter().any(|p| p.order == 480), "{owed:?}");
+        assert!(
+            owed.iter().any(|p| p.order == 501
+                && matches!(
+                    &p.kind,
+                    activity::Kind::Reply {
+                        asked_by: Some(_),
+                        ..
+                    }
+                )),
+            "{owed:?}"
+        );
+        // Without the checkpoint, the stream starts again before the turn.
+        let text = std::fs::read_to_string(cursor_path(&store)).unwrap();
+        let first = text.lines().next().unwrap().to_owned();
+        std::fs::write(cursor_path(&store), format!("{first}\n")).unwrap();
+        let mut replayed = super::tests::service(store.clone(), &[]);
+        (replayed.live, replayed.replay_over) = (false, false);
+        (replayed.resume, replayed.replay) = marks(&store);
+        replayed.subscribers = subs::all(&store).into_iter().collect();
+        assert_eq!(replayed.take_up(), None);
+        let (client, events) = replaying(bots, Vec::new(), asked).await;
+        replayed.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn lookout() -> Lookout {
         let mut lookout = Lookout::new("calc.lead");
         lookout.subs = vec![subs::Sub::lead("calc.lead", "calc")];
@@ -4850,6 +5186,9 @@ mod tests {
             replay_over: true,
             cursor: None,
             saved: None,
+            changed: false,
+            restored: HashMap::new(),
+            restored_bounces: None,
             kept: HashMap::new(),
             resume: None,
             read: None,
