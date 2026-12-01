@@ -28722,7 +28722,7 @@ mod tests {
     }
 
     /// [`daemon_serving`], with the connection's events.
-    async fn daemon_with_events(
+    pub(crate) async fn daemon_with_events(
         providers: Value,
         answer: impl Fn(&Value) -> Value + Send + 'static,
     ) -> (Arc<Client>, Events) {

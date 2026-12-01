@@ -418,16 +418,10 @@ async fn waiting_call(
 /// call's arguments whole, as the bot's history keeps them; any other event
 /// as it is.
 async fn whole_call(client: &Client, mut event: Value) -> Value {
-    let data = &event["data"];
-    let cut = match data["name"].as_str() {
-        Some(crate::margin::TOOL) => crate::margin::called(data).is_none(),
-        Some(crate::asks::TOOL) => true,
-        _ => false,
-    };
-    if event["event"] != "tool_started" || data["arguments_truncated"] != true || !cut {
+    if !cut_call(&event) {
         return event;
     }
-    let (Some(bot), Some(call)) = (event["bot"].as_str(), data["call_id"].as_str()) else {
+    let (Some(bot), Some(call)) = (event["bot"].as_str(), event["data"]["call_id"].as_str()) else {
         return event;
     };
     let (bot, call) = (bot.to_owned(), call.to_owned());
@@ -436,6 +430,110 @@ async fn whole_call(client: &Client, mut event: Value) -> Value {
         event["data"]["arguments_truncated"] = json!(false);
     }
     event
+}
+
+/// Whether `event` is a call's start whose arguments [`whole_call`] reads
+/// whole.
+fn cut_call(event: &Value) -> bool {
+    let data = &event["data"];
+    let cut = match data["name"].as_str() {
+        Some(crate::margin::TOOL) => crate::margin::called(data).is_none(),
+        Some(crate::asks::TOOL) => true,
+        _ => false,
+    };
+    event["event"] == "tool_started" && data["arguments_truncated"] == true && cut
+}
+
+/// The events taken from the stream ahead of the one the loop waits on:
+/// one replay page.
+const AHEAD: usize = 256;
+
+/// An event taken from the stream, in its order.
+enum Ahead {
+    Taken(Value),
+    /// A call's start whose arguments were cut, as taken, and its
+    /// arguments being read whole.
+    Reading(Value, tokio::task::JoinHandle<Value>),
+}
+
+/// A task that ends with what holds it.
+struct Aborting<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The stream's events, in order, each call's start whose arguments were
+/// cut with them read whole. They are read on a connection of their own,
+/// never the stream's, whose reply would wait behind the events the stream
+/// holds; while one is read, the events after it are taken and held, so
+/// the connection keeps coming.
+struct Stream {
+    events: agent_client::Events,
+    ahead: std::collections::VecDeque<Ahead>,
+    /// The connection is gone: what is held still comes, then nothing.
+    ended: bool,
+    readers: Arc<Readers>,
+    socket: PathBuf,
+}
+
+impl Stream {
+    /// The next event, or `None` once the connection is gone and every
+    /// event it brought came. Dropped while it waits, it loses none.
+    async fn next(&mut self) -> Option<Value> {
+        loop {
+            let room = !self.ended && self.ahead.len() < AHEAD;
+            let took = match self.ahead.front_mut() {
+                Some(Ahead::Taken(_)) => None,
+                Some(Ahead::Reading(_, read)) => tokio::select! {
+                    biased;
+                    whole = read => Some(Err(whole)),
+                    event = self.events.recv(), if room => Some(Ok(event)),
+                },
+                None if self.ended => return None,
+                None => Some(Ok(self.events.recv().await)),
+            };
+            match took {
+                // What leads what is held comes now.
+                None | Some(Err(_)) => {
+                    return match (self.ahead.pop_front(), took) {
+                        (Some(Ahead::Taken(event)), _) => Some(event),
+                        (Some(Ahead::Reading(event, _)), Some(Err(whole))) => {
+                            Some(whole.unwrap_or(event))
+                        }
+                        _ => unreachable!("only what leads is popped"),
+                    };
+                }
+                Some(Ok(Some(event))) if self.ahead.is_empty() && !cut_call(&event) => {
+                    return Some(event);
+                }
+                Some(Ok(Some(event))) => self.hold(event),
+                Some(Ok(None)) => self.ended = true,
+            }
+        }
+    }
+
+    /// Hold `event` behind what is held, its arguments read whole if
+    /// they were cut.
+    fn hold(&mut self, event: Value) {
+        if !cut_call(&event) {
+            self.ahead.push_back(Ahead::Taken(event));
+            return;
+        }
+        let (reader, cut) = (self.readers.beside(), event.clone());
+        let socket = self.socket.clone();
+        let read = tokio::spawn(async move {
+            match reader {
+                Some(reader) => whole_call(&reader, cut).await,
+                None => match Client::connect(&socket).await {
+                    Ok((reader, _)) => whole_call(&reader, cut).await,
+                    Err(_) => cut,
+                },
+            }
+        });
+        self.ahead.push_back(Ahead::Reading(event, read));
+    }
 }
 
 /// The words one history node holds.
@@ -786,7 +884,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
     service.watch_follows();
     let mut gone: Option<Instant> = None;
     loop {
-        if let Ok((client, events)) = Client::connect(&service.socket).await {
+        if let Ok((client, events)) = Client::connect_paced(&service.socket).await {
             gone = None;
             service.watch(client, events, &mut from_sources).await;
         }
@@ -830,6 +928,11 @@ impl Readers {
             main,
             next: Default::default(),
         }
+    }
+
+    /// The next connection of the pool, in turn, if it has one.
+    fn beside(&self) -> Option<Arc<Client>> {
+        (!self.pool.is_empty()).then(|| self.next())
     }
 
     /// The connection for the next read, in turn.
@@ -1019,10 +1122,10 @@ impl Service {
     async fn watch(
         &mut self,
         client: Arc<Client>,
-        mut events: agent_client::Events,
+        events: agent_client::Events,
         from_sources: &mut tokio::sync::mpsc::Receiver<sources::Said>,
     ) {
-        let readers = Readers::connect(&self.socket, client.clone()).await;
+        let readers = Arc::new(Readers::connect(&self.socket, client.clone()).await);
         // Subscriptions written after this are left as they are: a bot
         // made since, which the listing may miss, may have written them.
         let listed_at = std::time::SystemTime::now();
@@ -1086,14 +1189,6 @@ impl Service {
             None => follow_after(self.resume, self.replay),
             Some(read) => follow_after(Some(read), self.bounces_floor()),
         };
-        let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
-        if let Err(error) = client.request("follow", follow).await {
-            println!(
-                "{}",
-                json!({"event": "follow_refused", "error": error.code, "after": after})
-            );
-            return;
-        }
         for lookout in self.lookouts.values_mut() {
             // Reads a dropped connection left under way answer the old
             // channel, never this one: they start again once it is live.
@@ -1125,6 +1220,23 @@ impl Service {
             // channel: what they carried is news again.
             lookout.reconnected();
         }
+        // The connection waits for the loop when the events come faster
+        // than it takes them.
+        let mut stream = Stream {
+            events,
+            ahead: Default::default(),
+            ended: false,
+            readers: readers.clone(),
+            socket: self.socket.clone(),
+        };
+        // Its answer is awaited beside the events too: the replay may come
+        // ahead of it.
+        let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
+        let mut following = Aborting(tokio::spawn({
+            let client = client.clone();
+            async move { client.request("follow", follow).await }
+        }));
+        let mut followed = false;
         // What waits is looked at often; subscription files less often.
         let mut tick = tokio::time::interval(TICK);
         // What waits out a group interval goes soon after it ends, not a tick
@@ -1140,7 +1252,18 @@ impl Service {
             let mut touched: Option<Vec<String>> = None;
             let mut overdue: Vec<(String, Vec<subs::Sub>)> = Vec::new();
             tokio::select! {
-                event = events.recv() => {
+                answer = &mut following.0, if !followed => {
+                    followed = true;
+                    if let Ok(Err(error)) = answer {
+                        println!(
+                            "{}",
+                            json!({"event": "follow_refused", "error": error.code, "after": after})
+                        );
+                        return;
+                    }
+                    touched = Some(Vec::new());
+                }
+                event = stream.next() => {
                     let Some(event) = event else {
                         println!("{}", json!({"event": "disconnected", "cursor": self.cursor}));
                         return;
@@ -1150,7 +1273,6 @@ impl Service {
                     if event["event"] == "follow_lagged" {
                         println!("{}", json!({"event": "lagged", "reason": event["reason"]}));
                     }
-                    let event = whole_call(&client, event).await;
                     // A follow written before the daemon sent this event
                     // was queued by the kernel in the write itself: taken
                     // now, it is live before the event is handled.
@@ -4168,6 +4290,50 @@ mod tests {
             "arguments": whole[..2048], "arguments_truncated": true}});
         let event = whole_call(&client, started).await;
         assert_eq!(event["data"]["arguments"], json!(whole));
+    }
+
+    /// A cut ask's whole arguments are read beside the stream, and the
+    /// events after it come after it, in order, each once.
+    #[tokio::test]
+    async fn the_stream_reads_a_cut_call_beside_it_and_keeps_its_order() {
+        let whole = json!({"question": "Ship?", "why": "x".repeat(3000)}).to_string();
+        let kept = whole.clone();
+        let reader =
+            crate::tests::daemon_with_events(json!({}), move |asked| match asked["op"].as_str() {
+                Some("history_nodes") => json!({"nodes": [{"node": 5}]}),
+                _ => json!({"items": [{"node": 5, "item": {"type": "function_call",
+                "call_id": "c9", "name": crate::asks::TOOL, "arguments": kept}}]}),
+            })
+            .await;
+        let plain = |n: i64| json!({"event": "turn_finished", "bot": "other", "turn": n});
+        let cut = json!({"event": "tool_started", "bot": "calc.quick", "data": {
+            "name": crate::asks::TOOL, "call_id": "c9",
+            "arguments": whole[..2048], "arguments_truncated": true}});
+        let sent = vec![plain(1), cut, plain(2), plain(3)];
+        let (asked, _afters) = tokio::sync::mpsc::unbounded_channel();
+        let (client, events) = replaying(json!([]), sent, asked).await;
+        client.request("follow", json!({"after": 0})).await.unwrap();
+        // The stream's own connection answers no history: the arguments
+        // can only come whole from the reader's.
+        let mut stream = Stream {
+            events,
+            ahead: Default::default(),
+            ended: false,
+            readers: Arc::new(Readers {
+                pool: vec![reader],
+                main: client.clone(),
+                next: Default::default(),
+            }),
+            socket: PathBuf::new(),
+        };
+        let mut got = Vec::new();
+        while let Some(event) = stream.next().await {
+            got.push(event);
+        }
+        let cursors: Vec<i64> = got.iter().filter_map(|e| e["cursor"].as_i64()).collect();
+        assert_eq!(cursors, [1, 2, 3, 4]);
+        assert_eq!(got[1]["data"]["arguments"], json!(whole));
+        assert_eq!(got[1]["data"]["arguments_truncated"], false);
     }
 
     #[test]
