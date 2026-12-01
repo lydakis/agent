@@ -24,6 +24,7 @@
 //!
 //! What a source says is no one's words here: its note goes with an
 //! origin, so the approver never reads it as the person's.
+use super::say;
 use agent_client::config::{COMMONS_SOURCE, Source};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -604,7 +605,7 @@ impl Runner {
             }
             Err(why) => {
                 if self.unreadable.as_ref() != Some(&why) {
-                    println!("{}", json!({"event": "sources_unread", "why": why}));
+                    say(json!({"event": "sources_unread", "why": why}));
                     self.unreadable = Some(why);
                 }
             }
@@ -625,10 +626,7 @@ impl Runner {
             if !keep || changed {
                 task.abort();
                 let why = if changed { "its command changed" } else { "" };
-                println!(
-                    "{}",
-                    json!({"event": "source_stopped", "source": name, "why": why})
-                );
+                say(json!({"event": "source_stopped", "source": name, "why": why}));
             }
             keep && !changed
         });
@@ -639,20 +637,14 @@ impl Runner {
             let every = match every(&source) {
                 Ok(every) => every,
                 Err(why) => {
-                    println!(
-                        "{}",
-                        json!({"event": "source_refused", "source": source.name, "why": why})
-                    );
+                    say(json!({"event": "source_refused", "source": source.name, "why": why}));
                     continue;
                 }
             };
             // A pattern that does not check would mark nothing as it says.
             if let Some(Err(why)) = source.steer.as_ref().map(super::pattern::check) {
-                println!(
-                    "{}",
-                    json!({"event": "source_refused", "source": source.name,
-                        "why": format!("sonny.sources.{}.steer: {why}", source.name)})
-                );
+                say(json!({"event": "source_refused", "source": source.name,
+                        "why": format!("sonny.sources.{}.steer: {why}", source.name)}));
                 continue;
             }
             let dir = self.dir.join(&source.name);
@@ -671,11 +663,8 @@ impl Runner {
                     )
                 });
                 if let Err(e) = written {
-                    println!(
-                        "{}",
-                        json!({"event": "source_refused", "source": source.name,
-                            "why": format!("{} was not written: {e}", file.display())})
-                    );
+                    say(json!({"event": "source_refused", "source": source.name,
+                            "why": format!("{} was not written: {e}", file.display())}));
                     continue;
                 }
             }
@@ -706,10 +695,7 @@ impl Runner {
                     ))
                 }
             };
-            println!(
-                "{}",
-                json!({"event": "source_started", "source": source.name})
-            );
+            say(json!({"event": "source_started", "source": source.name}));
             self.running
                 .insert(source.name.clone(), (source, stamp, task));
         }
@@ -741,9 +727,8 @@ impl Runner {
         for name in &changed {
             if let Some((.., task)) = self.running.remove(name) {
                 task.abort();
-                println!(
-                    "{}",
-                    json!({"event": "source_stopped", "source": name, "why": "what its subscriptions want changed"})
+                say(
+                    json!({"event": "source_stopped", "source": name, "why": "what its subscriptions want changed"}),
                 );
             }
         }
@@ -946,17 +931,13 @@ async fn run(
         let failed = match ran {
             Ok(status) if status.success() => None,
             Ok(status) => {
-                println!(
-                    "{}",
-                    json!({"event": "source_failed", "source": source.name, "status": status.to_string()})
+                say(
+                    json!({"event": "source_failed", "source": source.name, "status": status.to_string()}),
                 );
                 Some(status.to_string())
             }
             Err(why) => {
-                println!(
-                    "{}",
-                    json!({"event": "source_failed", "source": source.name, "why": why})
-                );
+                say(json!({"event": "source_failed", "source": source.name, "why": why}));
                 Some(why)
             }
         };
@@ -1120,9 +1101,8 @@ async fn own(
         if kept {
             let marked = tokio::task::spawn_blocking(move || news.mark_read()).await;
             if !matches!(marked, Ok(true)) {
-                println!(
-                    "{}",
-                    json!({"event": "source_failed", "source": source.name, "why": "its cursor did not save"})
+                say(
+                    json!({"event": "source_failed", "source": source.name, "why": "its cursor did not save"}),
                 );
             }
         }
@@ -1280,10 +1260,7 @@ async fn once(
                 }
                 if logged < STDERR_LINES {
                     logged += 1;
-                    println!(
-                        "{}",
-                        json!({"event": "source_stderr", "source": name, "line": line})
-                    );
+                    say(json!({"event": "source_stderr", "source": name, "line": line}));
                 }
             }
         })
@@ -1299,10 +1276,7 @@ async fn once(
             Read::End => break,
             Read::Line => {}
             Read::Long => {
-                println!(
-                    "{}",
-                    json!({"event": "source_line_skipped", "source": source.name})
-                );
+                say(json!({"event": "source_line_skipped", "source": source.name}));
                 continue;
             }
         }
