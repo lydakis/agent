@@ -934,7 +934,7 @@ struct Service {
     /// What sources said while the stream replayed, in order: read off the
     /// channel so no source waits, and handed to the lookouts once the
     /// stream is live, when they are the subscribers there are now, not
-    /// ones the replay shows deleted and made again.
+    /// ones the replay shows deleted and made again. At most `waiting`.
     early: Vec<sources::Said>,
 }
 
@@ -1296,8 +1296,10 @@ impl Service {
                 }
                 // What sources say is read whether or not the stream is
                 // live yet, so no source waits on a replay to say more or
-                // to be reaped: kept in order till it is.
-                Some(said) = from_sources.recv() => {
+                // to be reaped: kept in order till it is, as many as a
+                // lookout keeps waiting (`sonny.lookout_waiting`, 0 for no
+                // limit), past which sources wait on the channel again.
+                Some(said) = from_sources.recv(), if self.reads_sources() => {
                     match self.live {
                         true => self.said(said),
                         false => self.early.push(said),
@@ -2068,6 +2070,12 @@ impl Service {
 
     fn write(&self, line: &Value) {
         append(&self.log, line);
+    }
+
+    /// Whether what sources say is read now: always once live; while the
+    /// stream replays, till as many wait as a lookout keeps.
+    fn reads_sources(&self) -> bool {
+        self.live || self.waiting == 0 || self.early.len() < self.waiting
     }
 
     /// The replay is over, or has reached what no lookout watched live:
@@ -4442,6 +4450,26 @@ mod tests {
         let heard = &service.lookouts["calc.lead"].heard;
         assert_eq!(heard.len(), 1);
         assert_eq!(heard[0].event.text, "deploy done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While the stream replays, sources are read only as far as a lookout
+    /// keeps waiting: past that they wait on the channel, as before, not
+    /// in the lookout's memory.
+    #[test]
+    fn a_replay_reads_sources_no_further_than_a_lookout_keeps_waiting() {
+        let dir = std::env::temp_dir().join(format!("lookout-early-{}", std::process::id()));
+        let mut service = service(dir.join("state.sqlite"), &[]);
+        (service.live, service.waiting) = (false, 2);
+        let said = || sources::Said::Event(Box::new(slack("news", false)));
+        assert!(service.reads_sources());
+        service.early.extend([said(), said()]);
+        assert!(!service.reads_sources());
+        // No limit, or live: read on.
+        service.waiting = 0;
+        assert!(service.reads_sources());
+        (service.live, service.waiting) = (true, 2);
+        assert!(service.reads_sources());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
