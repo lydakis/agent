@@ -2182,7 +2182,8 @@ pub(crate) fn list(
                 fields.remove(key);
             }
             fields.extend(item.iter().map(|(key, value)| (key.clone(), value.clone())));
-            if let Some(taker) = taker {
+            // Only a filter reads it.
+            if let (Some(taker), Some(_)) = (taker, filter) {
                 let can = crate::board::takeable(&thread["work"], taker);
                 fields.insert("takeable".into(), json!(can));
             }
@@ -2316,7 +2317,7 @@ fn search(
                 for (key, value) in item {
                     fields.entry(key.clone()).or_insert_with(|| value.clone());
                 }
-                if let Some(taker) = taker {
+                if let (Some(taker), Some(_)) = (taker, filter) {
                     let can = crate::board::takeable(&Value::Object(item.clone()), taker);
                     fields.insert("takeable".into(), json!(can));
                 }
