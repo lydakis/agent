@@ -7430,8 +7430,12 @@ struct App {
     /// that loads), and a list it opens instead reads from the key.
     switching_to: Option<(String, Instant)>,
     /// Keys typed while `/switch NAME` reads: the next window's first keys
-    /// once it goes, this one's once it stays, none after Esc.
+    /// once it goes, this one's once it stays, none after Esc. With them,
+    /// what came before this window first drew.
     typed_ahead: Vec<Event>,
+    /// Taking a key of [`App::typed_ahead`]: typed before the person saw
+    /// what it meets, it answers no call waiting on them.
+    keyed_ahead: bool,
     /// When the conversation, cleared to be drawn again, was asked for:
     /// its first row says it is reading until it comes.
     repainting: Option<Instant>,
@@ -9668,6 +9672,7 @@ impl App {
             opening: None,
             switching_to: None,
             typed_ahead: Vec::new(),
+            keyed_ahead: false,
             repainting: None,
             links_written: screen::Written::default(),
             first_node: None,
@@ -9841,6 +9846,13 @@ impl App {
         terminal: &mut Terminal<impl Drawn>,
         events: &mut Events,
     ) -> Result<(), String> {
+        // Keys are read from the start: what is typed before the first
+        // frame is typed ahead ([`App::typed_ahead`]), as is what was
+        // typed while the window before went to this agent, first.
+        let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
+        self.typed_ahead =
+            std::mem::take(&mut *KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner()));
+        tokio::spawn(read_keys(keys_tx));
         term::laid_out().await;
         let _ = terminal.autoresize();
         self.width = terminal.size().map(|s| s.width as usize).unwrap_or(80);
@@ -9957,13 +9969,6 @@ impl App {
         if self.options.land {
             self.landing = Some(Landing::Needs { wait: true });
         }
-        let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
-        // What was typed while the window before went to this agent comes
-        // first, as if typed here.
-        for event in std::mem::take(&mut *KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner())) {
-            let _ = keys_tx.send(event);
-        }
-        tokio::spawn(read_keys(keys_tx));
         self.run(terminal, events, keys).await
     }
 
@@ -10005,6 +10010,7 @@ impl App {
         // tick later: what is read beside the loop (the footer's count,
         // the pane's agents) starts as the window opens.
         self.woken.notify_one();
+        self.typed_before_drawn(&mut keys);
         loop {
             let due = drawn.is_none_or(|at| at.elapsed() >= DRAW_EVERY);
             let wanted = keyed || changed || self.quit;
@@ -10073,13 +10079,12 @@ impl App {
                 self.key(key).await;
                 continue;
             }
-            // What was typed while `/switch NAME` read, the window staying:
-            // taken here, in the order typed, before any key typed after.
+            // What was typed ahead: taken here, in the order typed, before
+            // any key typed after.
             if self.switching_to.is_none() && !self.typed_ahead.is_empty() {
-                let key = self.typed_ahead.remove(0);
                 keyed = true;
                 heard = Instant::now();
-                self.key(key).await;
+                self.key_typed_ahead().await;
                 continue;
             }
             if let Some(at) = reading::next_change() {
@@ -10440,6 +10445,34 @@ impl App {
             self.key(key).await;
         }
         None
+    }
+
+    /// What came before the window first draws, typed ahead with what the
+    /// window before left it ([`App::typed_ahead`]): it meets a window the
+    /// person has not seen yet.
+    fn typed_before_drawn(&mut self, keys: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) {
+        while let Ok(event) = keys.try_recv() {
+            self.typed_ahead.push(event);
+        }
+    }
+
+    /// The first key typed ahead, and the letters after it, as
+    /// [`App::letter_burst`] takes them: typed before the person saw what
+    /// they meet, none answers a call waiting on them. A `y`, `n` or `a`
+    /// is typed into the composer.
+    async fn key_typed_ahead(&mut self) {
+        self.keyed_ahead = true;
+        let key = self.typed_ahead.remove(0);
+        self.key(key).await;
+        while self.lettered
+            && !self.quit
+            && self.switching_to.is_none()
+            && self.typed_ahead.first().is_some_and(is_letter)
+        {
+            let key = self.typed_ahead.remove(0);
+            self.key(key).await;
+        }
+        self.keyed_ahead = false;
     }
 
     /// Whether `event` is over the conversation rather than the pane (the
@@ -20283,6 +20316,7 @@ impl App {
                     KeyCode::Char(c @ ('y' | 'n'))
                         if !ctrl
                             && !alt
+                            && !self.keyed_ahead
                             && let Some(call) = self.waiting()
                             && self.paused.is_none()
                             && self.blank()
@@ -20300,6 +20334,7 @@ impl App {
                     KeyCode::Char('a')
                         if !ctrl
                             && !alt
+                            && !self.keyed_ahead
                             && self.paused.is_none()
                             && self.blank()
                             && !self.new_brief()
@@ -39881,6 +39916,50 @@ mod tests {
         app.approval_left = Some(Instant::now() - LEFT_KEYS);
         app.key(key('y')).await;
         assert_eq!(&*app.input, "y");
+    }
+
+    /// Keys typed before the window showed the call waiting (while going
+    /// to the agent, or before its first frame) never answer it: a `y`,
+    /// `n` or `a` among them is typed, and the call still waits for a key
+    /// pressed once it shows.
+    #[tokio::test]
+    async fn keys_typed_ahead_never_answer_a_call_waiting_on_the_person() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let key = |c| Event::Key(event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        // A prefix no command has: were `a` taken, the rule it keeps
+        // allows nothing.
+        app.approvals
+            .push(json!({"turn": 7, "call_id": "o1", "name": "shell",
+            "gates": ["manual"], "arguments": {"command": "sonny-typed-ahead-test"},
+            "always_allow": ["sonny-typed-ahead-test"]}));
+        // What the window before left, then what came before the first
+        // frame.
+        app.typed_ahead = vec![key('y')];
+        let (keys_tx, mut keys) = tokio::sync::mpsc::unbounded_channel();
+        for c in ['a', 'n'] {
+            keys_tx.send(key(c)).unwrap();
+        }
+        app.typed_before_drawn(&mut keys);
+        assert!(keys.is_empty());
+        while !app.typed_ahead.is_empty() {
+            app.key_typed_ahead().await;
+        }
+        assert_eq!(&*app.input, "yan");
+        assert_eq!(app.approvals.len(), 1, "still waiting");
+        assert!(!app.keyed_ahead);
+        // Each alone, on an empty composer, as `/switch NAME` keeps them.
+        for c in ['y', 'n', 'a'] {
+            app.input.clear();
+            app.typed_ahead = vec![key(c)];
+            app.key_typed_ahead().await;
+            assert_eq!(&*app.input, c.to_string());
+            assert_eq!(app.approvals.len(), 1, "{c} answered it");
+        }
+        // Pressed once it shows, `y` allows it.
+        app.input.clear();
+        app.key(key('y')).await;
+        assert!(app.approvals.is_empty());
+        assert!(app.input.is_empty());
     }
 
     #[tokio::test]
