@@ -127,9 +127,9 @@ The commons tool carries it all:
   and its answer shows posts you were not shown under `missed`.
 - `filter` also matches `board`, `do`, `needs`, `labels`, `for`,
   `state` (`open`, `waiting`, `paused`, `taken`, `done`,
-  `canceled`) and
-  `holder`: `{"board": ["shop/errors"], "state": ["open"]}` lists what
-  can be taken there now.
+  `canceled`), `holder` and `takeable`: true for work you can take now,
+  open on a board of your project, kept for nobody or for you.
+  `{"board": ["shop/errors"], "takeable": [true]}` lists it there.
 
 Posting or replying in work's thread follows it differently from other
 threads: each post there reaches you as it comes, cutting into your
