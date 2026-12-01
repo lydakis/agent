@@ -22530,7 +22530,7 @@ impl App {
         if let Some(ask) = asks::call(&Self::ask_id(turn, id), arguments)
             && !(self.asks.iter().chain(&self.unpinned)).any(|open| open.id == ask.id)
         {
-            let idle = self.chatting && self.blank();
+            let idle = self.chatting && !self.writing();
             self.keep_draft();
             if idle {
                 self.chatting = false;
@@ -22540,17 +22540,23 @@ impl App {
         }
     }
 
-    /// A question about to open: words typed while none was being
-    /// answered stay the person's own, as after Esc, so what was written
-    /// before it was asked never answers it, as Codex keeps its draft
+    /// A question about to open: a message begun while none was being
+    /// answered ([`App::writing`]) stays the person's own, as after Esc,
+    /// so what was written or quoted before it was asked never answers it, as Codex keeps its draft
     /// apart from its questions. The one being answered keeps its focus.
     fn keep_draft(&mut self) {
-        if self.asking().is_none() && (!self.input.trim().is_empty() || !self.quotes.is_empty()) {
+        if self.asking().is_none() && self.writing() {
             self.chatting = true;
         }
         if self.focus.is_none() {
             self.focus = self.asks.first().map(asks::Ask::key);
         }
+    }
+
+    /// Whether a message is begun: words typed, a quote over them, or a
+    /// message to quote still read since its button was pressed.
+    fn writing(&self) -> bool {
+        !self.input.trim().is_empty() || !self.quotes.is_empty() || self.quote_reading.is_some()
     }
 
     /// The open question what is typed answers, unless Esc set them
@@ -22831,7 +22837,7 @@ impl App {
                     // What is typed next answers it, as a number does at
                     // once: words already typed stay the person's own.
                     Some(key) => {
-                        if self.blank() {
+                        if !self.writing() {
                             self.chatting = false;
                         }
                         (key, Vec::new())
@@ -25179,6 +25185,13 @@ impl App {
                 ..history
             };
             if self.projects.is_none() {
+                // The open row right under the conversation, blank while
+                // nothing is written there or while words streaming there
+                // keep their gap, takes the newest message's react mark,
+                // so it is under the message even when the rows fill the
+                // window.
+                self.screen
+                    .spare_row(open_rows.first().is_none_or(|row| row.width() == 0));
                 self.screen.render(history, frame.buffer_mut(), file);
                 // The conversation read again, or read back to its first
                 // row while older rows are read: the sign, muted, on the
@@ -34242,6 +34255,46 @@ mod tests {
         app.asked("c0", Some(1), &json!({"question": "Bump it?"}));
         assert!(app.asking().is_none());
         assert!(app.answering_over(80).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_question_asked_while_a_quote_is_read_leaves_the_reply_the_persons_own() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_items") => json!({"items": [{"node": 9, "item": {"role": "assistant",
+                "content": [{"type": "output_text", "text": "Merged it."}]}}]}),
+            Some("submit") => {
+                seen.lock().unwrap().push(words_sent(asked).to_owned());
+                json!({"message": 12, "turn": 12})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        // The quote button pressed, the message it quotes still read: a
+        // reply begun, as a quote over the composer is.
+        app.press("reply/9").await;
+        assert!(app.quotes.is_empty());
+        let question = json!({"question": "Bump it?"});
+        app.asked("c0", Some(1), &question);
+        // An older page's open question, pinned meanwhile, takes it no
+        // more than one newly asked does.
+        app.commit_call("c1", Some(0), asks::TOOL, &question, "{}", false);
+        app.pin_unless_settled(&asks::id(0, "c1"));
+        app.beside_done().await;
+        assert_eq!(app.quotes.len(), 1);
+        assert_eq!(app.asks.len(), 2);
+        assert!(app.asking().is_none());
+        assert!(app.answering_over(80).is_none());
+        app.submit().await;
+        app.beside_done().await;
+        assert_eq!(*sent.lock().unwrap(), ["> Merged it."]);
+        // After Esc with nothing being written, as ever, the next one
+        // asked is answered.
+        app.chatting = true;
+        app.asked("c2", Some(3), &question);
+        assert_eq!(app.asking().unwrap().id, "ask:3/c2");
     }
 
     #[tokio::test]
