@@ -743,7 +743,13 @@ fn stage_reads(
     hidden: &[PathBuf],
 ) -> Result<(Vec<String>, Copies), String> {
     let mut staged: Copies = Vec::new();
-    if !reach.reads || reach.roots.is_none() || reads.is_empty() {
+    if !reach.reads || reach.roots.is_none() {
+        return Ok((args, staged));
+    }
+    // Each call keeps what the session holds, as a call over a link does:
+    // they go once it has idled, not once it has read no file for a while.
+    if reads.is_empty() {
+        hold_uploads(session, &staged);
         return Ok((args, staged));
     }
     // Where it may write, it could put a link in a copy's place too.
@@ -4260,7 +4266,15 @@ mod tests {
         assert!(copy.starts_with(pictures().unwrap()), "{copy:?}");
         assert_eq!(copy.file_name().unwrap(), "report.pdf");
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "pdf");
-        // Held for its session, whose page may send it in a later call.
+        // Held for its session, whose page may send it in a later call,
+        // and kept by each call of the session, whatever it reads.
+        assert!(UPLOADS.lock().unwrap()[session].1.contains(copy));
+        let before = UPLOADS.lock().unwrap()[session].0;
+        let click = checked("click @e2", &agent).unwrap();
+        let (args, none) =
+            stage_reads(click.args.clone(), &click.reads, &agent, session, hidden).unwrap();
+        assert_eq!((args, none), (click.args, vec![]));
+        assert!(UPLOADS.lock().unwrap()[session].0 > before);
         assert!(UPLOADS.lock().unwrap()[session].1.contains(copy));
         // A file swapped since the check for a link out of the folder, or
         // into a folder kept from agents, is refused as what it opens.
