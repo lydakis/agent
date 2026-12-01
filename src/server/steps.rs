@@ -1674,7 +1674,9 @@ async fn run(
                     providers: &providers,
                     steered: None,
                 };
-                call.agents(&id, &workspace, asked).await
+                // Boxed: its future is large, and inline it would grow
+                // every step's, an echo's too.
+                Box::pin(call.agents(&id, &workspace, asked)).await
             }
             prepared @ (Prepared::Echo(_)
             | Prepared::Read { .. }
