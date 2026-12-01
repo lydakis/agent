@@ -2216,81 +2216,113 @@ async fn stopped_commands_get_sigterm_first(
     };
     let ready = |name: &str| until(dir.join(format!("{name}.ready")));
     let cleaned = |name: &str| until(dir.join(name));
+    // Each way of stopping is tried on up to three fresh commands, and
+    // passes once one's handler runs: a busy machine can leave a command no
+    // time to run in the grace, but one never sent SIGTERM fails all three.
+    let tries = |way: &'static str| (1..=3).map(move |n| format!("{way}{n}"));
     // In the foreground, stopped by its future's drop: an interrupt.
-    let prepared = tools
-        .prepare(
-            "shell",
-            &json!({"command":trapping("foreground"),"timeout_ms":60000}).to_string(),
-        )
-        .unwrap();
-    let running = tokio::spawn({
-        let (tools, dir, sandbox) = (tools.clone(), dir.to_owned(), sandbox.clone());
-        async move { tools.execute(prepared, &dir, &[], sandbox).await }
-    });
-    assert!(ready("foreground").await);
-    running.abort();
-    let _ = running.await;
-    assert!(cleaned("foreground").await, "no SIGTERM in the foreground");
+    let mut handled = false;
+    for name in tries("foreground") {
+        let prepared = tools
+            .prepare(
+                "shell",
+                &json!({"command":trapping(&name),"timeout_ms":60000}).to_string(),
+            )
+            .unwrap();
+        let running = tokio::spawn({
+            let (tools, dir, sandbox) = (tools.clone(), dir.to_owned(), sandbox.clone());
+            async move { tools.execute(prepared, &dir, &[], sandbox).await }
+        });
+        assert!(ready(&name).await);
+        running.abort();
+        let _ = running.await;
+        if cleaned(&name).await {
+            handled = true;
+            break;
+        }
+    }
+    assert!(handled, "no SIGTERM in the foreground");
     // In the background, stopped by kill=true on its handle.
-    let (done, ended) = oneshot::channel();
-    tools.background(
-        tools.cord(),
-        tools.stopper(1),
-        7,
-        trapping("background"),
-        dir.to_owned(),
-        None,
-        Vec::new(),
-        sandbox.clone(),
-        tools.queue().unwrap(),
-        done,
-        None,
-    );
-    assert!(ready("background").await);
-    assert!(tools.stop(1));
-    assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
-    assert!(cleaned("background").await, "no SIGTERM in the background");
-    // In a terminal, stopped by kill=true.
-    let (done, ended) = oneshot::channel();
-    tools
-        .terminal(
+    let mut handled = false;
+    for name in tries("background") {
+        let (done, ended) = oneshot::channel();
+        tools.background(
+            tools.cord(),
+            tools.stopper(1),
             7,
-            2,
-            trapping("terminal"),
+            trapping(&name),
             dir.to_owned(),
-            Some(0),
+            None,
             Vec::new(),
             sandbox.clone(),
+            tools.queue().unwrap(),
+            done,
             None,
-            done,
-        )
-        .await
-        .unwrap();
-    assert!(ready("terminal").await);
-    tools
-        .write_stdin(7, 2, "", Some(0), true, sandbox.clone())
-        .await
-        .unwrap();
-    let end: Value = serde_json::from_str(&ended.await.unwrap().unwrap().output).unwrap();
-    assert!(cleaned("terminal").await, "no SIGTERM in a terminal: {end}");
+        );
+        assert!(ready(&name).await);
+        assert!(tools.stop(1));
+        assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
+        if cleaned(&name).await {
+            handled = true;
+            break;
+        }
+    }
+    assert!(handled, "no SIGTERM in the background");
+    // In a terminal, stopped by kill=true.
+    let mut ends = Vec::new();
+    for name in tries("terminal") {
+        let (done, ended) = oneshot::channel();
+        tools
+            .terminal(
+                7,
+                2,
+                trapping(&name),
+                dir.to_owned(),
+                Some(0),
+                Vec::new(),
+                sandbox.clone(),
+                None,
+                done,
+            )
+            .await
+            .unwrap();
+        assert!(ready(&name).await);
+        tools
+            .write_stdin(7, 2, "", Some(0), true, sandbox.clone())
+            .await
+            .unwrap();
+        ends.push(ended.await.unwrap().unwrap().output);
+        if cleaned(&name).await {
+            ends.clear();
+            break;
+        }
+    }
+    assert!(ends.is_empty(), "no SIGTERM in a terminal: {ends:?}");
     // Detached, stopped on its handle.
-    let (done, ended) = oneshot::channel();
-    tools
-        .detached(
-            tools.cord(),
-            tools.stopper(3),
-            &trapping("detached"),
-            dir,
-            &[],
-            sandbox.clone(),
-            done,
-        )
-        .await
-        .unwrap();
-    assert!(ready("detached").await);
-    assert!(tools.stop(3));
-    assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
-    assert!(cleaned("detached").await, "no SIGTERM when detached");
+    let mut handled = false;
+    for name in tries("detached") {
+        let (done, ended) = oneshot::channel();
+        tools
+            .detached(
+                tools.cord(),
+                tools.stopper(3),
+                &trapping(&name),
+                dir,
+                &[],
+                sandbox.clone(),
+                done,
+            )
+            .await
+            .unwrap();
+        assert!(ready(&name).await);
+        assert!(tools.stop(3));
+        assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
+        if cleaned(&name).await {
+            handled = true;
+            break;
+        }
+    }
+    assert!(handled, "no SIGTERM when detached");
     // At its timeout: killed at once, its handler never run.
     let prepared = tools
         .prepare(

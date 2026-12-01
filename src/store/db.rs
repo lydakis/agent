@@ -411,6 +411,12 @@ pub struct Settings {
     /// leaves only the hard limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_turn_compact_percent: Option<u64>,
+    /// The share of the model's context window a request may send, once
+    /// the bot's last call gives its bytes a token: the input limit when
+    /// it comes before `context_bytes`, the rest headroom for what the
+    /// estimate misses. Codex's `effective_context_window_percent`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usable_window_percent: Option<u64>,
     /// After each of its turns finishes, prune the bot to this many turns'
     /// records; none keeps them until an explicit `prune`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -587,6 +593,9 @@ pub fn compact_threshold(window: u64) -> u64 {
 /// The soft limit's percent of the window unless the bot sets
 /// `post_turn_compact_percent`.
 pub const POST_TURN_COMPACT_PERCENT: u64 = 70;
+/// The share of the window a request may send unless the bot sets
+/// `usable_window_percent`: Codex's default.
+pub const USABLE_WINDOW_PERCENT: u64 = 95;
 const MIN_CONTEXT_ITEMS: usize = 2;
 /// Replies in a row the model's cap may cut short before a turn ends on
 /// the last, unless the bot sets `max_drops`.
@@ -625,6 +634,10 @@ impl Settings {
             .unwrap_or(POST_TURN_COMPACT_PERCENT);
         let hard = self.compact_tokens(window)?;
         (percent > 0).then(|| (window * percent / 100).min(hard))
+    }
+    /// The percent of the model's context window a request may send.
+    pub fn usable_window_percent(&self) -> u64 {
+        self.usable_window_percent.unwrap_or(USABLE_WINDOW_PERCENT)
     }
     /// Model calls a turn may make; unset, more than any turn reaches.
     pub fn max_rounds(&self) -> usize {
@@ -792,6 +805,12 @@ impl Settings {
                 "post_turn_compact_percent is a percentage from 0 to 100; 0 turns it off",
             );
         }
+        if self
+            .usable_window_percent
+            .is_some_and(|n| !(1..=100).contains(&n))
+        {
+            return refuse("usable_window_percent is a percentage from 1 to 100");
+        }
         if self.max_rounds == Some(0) {
             return refuse("max_rounds is at least 1");
         }
@@ -920,6 +939,7 @@ impl Settings {
             "compact_keep":self.compact_keep(),"compact_tokens":self.compact_tokens,
             "post_turn_compact_percent":self.post_turn_compact_percent
                 .unwrap_or(POST_TURN_COMPACT_PERCENT),
+            "usable_window_percent":self.usable_window_percent(),
             "keep_turns":self.keep_turns,"max_rounds":self.max_rounds,
             "max_drops":self.max_drops(),
             // Null when never set: the daemon's own limit applies.
@@ -957,7 +977,7 @@ pub fn web(name: &str) -> bool {
     matches!(name, "web_fetch" | "web_search")
 }
 /// Every setting's name, as `create` and `configure` take it.
-pub const SETTINGS: [&str; 31] = [
+pub const SETTINGS: [&str; 32] = [
     "context_bytes",
     "context_items",
     "note_turns",
@@ -965,6 +985,7 @@ pub const SETTINGS: [&str; 31] = [
     "compact_keep",
     "compact_tokens",
     "post_turn_compact_percent",
+    "usable_window_percent",
     "keep_turns",
     "approval_hold_ms",
     "max_output_tokens",
@@ -2679,6 +2700,36 @@ pub struct ElisionPlan {
     pub results: i64,
     pub saved_bytes: i64,
 }
+/// What a stored item is, for where a cut inside a turn may fall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Result,
+    Message,
+    Output,
+}
+impl Part {
+    fn of(item: &[u8]) -> Part {
+        if super::context::is_tool_result(item) {
+            Part::Result
+        } else if super::context::model_output(item) {
+            Part::Output
+        } else {
+            Part::Message
+        }
+    }
+    /// Whether a cut may fall at `next`, the item after this one: the
+    /// start of a round, after a tool result and not one, so no call is
+    /// parted from its result; or a message someone sent the bot after
+    /// another (a steer or note after the prompt or another), so a turn
+    /// of many messages and no rounds can be split.
+    fn starts(self, next: Part) -> bool {
+        match self {
+            Part::Result => next != Part::Result,
+            Part::Message => next == Part::Message,
+            Part::Output => false,
+        }
+    }
+}
 /// A summary started as `turn` ended, planned while the bot's summary
 /// was `base` and its model and summarizer were `setup`
 /// ([`Bot::summary_setup`]).
@@ -2692,8 +2743,9 @@ pub struct AfterTurn {
 #[derive(Debug, Clone)]
 pub struct CompactionPlan {
     /// Where the verbatim tail starts, the new context start: a turn's
-    /// prompt, or a round start inside a turn: the first item after a tool
-    /// result that is not one, a model output or an absorbed steer.
+    /// prompt, or inside a turn a round start, the first item after a tool
+    /// result that is not one, a model output or an absorbed steer, or a
+    /// message someone sent the bot that follows another.
     pub cut: i64,
     /// For a cut inside a turn, that turn's prompt, sent whole ahead of it.
     pub pinned: Option<i64>,
@@ -7637,22 +7689,22 @@ impl Database {
         // turn's prompt, or, inside any turn the walk covers, a round start:
         // the first item after a tool result that is not one, a model output
         // or an absorbed steer, so no call is parted from its result and a
-        // steer is kept whole. A turn that follows a long one can so still
-        // summarize the long one's rest. Only items near the boundary are
-        // read.
+        // steer is kept whole; or a message someone sent the bot that
+        // follows another, so a turn of many messages and no rounds can be
+        // split. A turn that follows a long one can so still summarize the
+        // long one's rest. Only items near the boundary are read.
         let mut item =
             self.conn
                 .prepare_cached(concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"))?;
-        let mut results: Vec<Option<bool>> = vec![None; rows.len()];
-        let mut result = |index: usize| -> Result<bool> {
-            if let Some(result) = results[index] {
-                return Ok(result);
+        let mut kinds: Vec<Option<Part>> = vec![None; rows.len()];
+        let mut kind = |index: usize| -> Result<Part> {
+            if let Some(kind) = kinds[index] {
+                return Ok(kind);
             }
-            let result = item.query_row([rows[index].0], |r| {
-                Ok(super::context::is_tool_result(r.get_ref(0)?.as_blob()?))
-            })?;
-            results[index] = Some(result);
-            Ok(result)
+            let kind =
+                item.query_row([rows[index].0], |r| Ok(Part::of(r.get_ref(0)?.as_blob()?)))?;
+            kinds[index] = Some(kind);
+            Ok(kind)
         };
         let mut cut = None;
         for (index, (id, _, before, seq, ..)) in rows.iter().enumerate() {
@@ -7663,7 +7715,7 @@ impl Database {
                 cut = Some((index, *id, false));
                 break;
             }
-            if index + 1 < rows.len() && result(index + 1)? && !result(index)? {
+            if index + 1 < rows.len() && kind(index + 1)?.starts(kind(index)?) {
                 cut = Some((index, *id, true));
                 break;
             }
@@ -7839,8 +7891,9 @@ impl Database {
     /// Choose a finished catch-up walk's step: the longest run from the
     /// previous cut whose summarizer request, previous summary included,
     /// fits the budget, cut at the next prompt or, inside the newest turn,
-    /// at the next round that follows a tool result. A turn older than the
-    /// newest that alone exceeds the budget is cut at a round too.
+    /// at the next round that follows a tool result or message that follows
+    /// another. A turn older than the newest that alone exceeds the budget
+    /// is cut at one too.
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
         let bot = self.inspect(name)?;
         if walk.next.is_some() || bot.head != Some(walk.head) {
@@ -7891,15 +7944,13 @@ impl Database {
         let mut item =
             self.conn
                 .prepare_cached(concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"))?;
-        let mut result = |id: i64| -> Result<bool> {
-            Ok(item.query_row([id], |r| {
-                Ok(super::context::is_tool_result(r.get_ref(0)?.as_blob()?))
-            })?)
+        let mut kind = |id: i64| -> Result<Part> {
+            Ok(item.query_row([id], |r| Ok(Part::of(r.get_ref(0)?.as_blob()?)))?)
         };
         // The longest step, newest end first: a prompt child, or a round
-        // start inside the newest turn; failing both, a round start inside
-        // the oldest turn, which alone exceeds the budget. Only items at
-        // candidate ends are read.
+        // start or a message after another inside the newest turn; failing
+        // both, one inside the oldest turn, which alone exceeds the budget.
+        // Only items at candidate ends are read.
         let mut end = None;
         'search: for any_turn in [false, true] {
             for index in (0..fits).rev() {
@@ -7915,8 +7966,7 @@ impl Database {
                 }
                 if let Some(child) = child
                     && (any_turn || depth > newest_depth)
-                    && result(id)?
-                    && !result(child)?
+                    && kind(id)?.starts(kind(child)?)
                 {
                     end = Some((index, true));
                     break 'search;
@@ -7965,27 +8015,30 @@ impl Database {
         }
         Ok(Some(plan))
     }
-    /// The start of the newest round that follows a tool result, walking
-    /// back from `head` no further than `stop`. Rounds are short, so the
-    /// walk reads a few items.
+    /// The newest place a cut inside a turn may fall, walking back from
+    /// `head` no further than `stop`: the start of a round that follows a
+    /// tool result, or a message that follows another ([`Part::starts`]).
+    /// Rounds are short, so the walk reads a few items.
     fn newest_round(&self, head: i64, stop: i64) -> Result<Option<i64>> {
         let mut node = self.conn.prepare_cached(concat!(
             "SELECT parent,",
             unpacked!(),
             " FROM nodes WHERE id=?"
         ))?;
-        let (mut id, mut start) = (head, None);
+        let (mut id, mut after) = (head, None);
         while id != stop {
-            let (parent, is_result) = node.query_row([id], |r| {
+            let (parent, kind) = node.query_row([id], |r| {
                 Ok((
                     r.get::<_, Option<i64>>(0)?,
-                    super::context::is_tool_result(r.get_ref(1)?.as_blob()?),
+                    Part::of(r.get_ref(1)?.as_blob()?),
                 ))
             })?;
-            if is_result && start.is_some() {
-                return Ok(start);
+            if let Some((start, next)) = after
+                && kind.starts(next)
+            {
+                return Ok(Some(start));
             }
-            start = (!is_result).then_some(id);
+            after = Some((id, kind));
             let Some(parent) = parent else { break };
             id = parent;
         }
@@ -25241,6 +25294,7 @@ mod tests {
             compact_keep: Some(1),
             compact_tokens: Some(1),
             post_turn_compact_percent: Some(1),
+            usable_window_percent: Some(1),
             keep_turns: Some(1),
             approval_hold_ms: Some(1),
             max_output_tokens: Some(1),
@@ -25512,6 +25566,18 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(off.compact_tokens(200_000), None);
+    }
+
+    #[test]
+    fn the_usable_window_is_codexs_share_unless_set() {
+        assert_eq!(Settings::default().usable_window_percent(), 95);
+        assert_eq!(Settings::default().resolved()["usable_window_percent"], 95);
+        let all = Settings {
+            usable_window_percent: Some(100),
+            ..Settings::default()
+        };
+        assert_eq!(all.usable_window_percent(), 100);
+        assert_eq!(all.resolved()["usable_window_percent"], 100);
     }
 
     #[test]

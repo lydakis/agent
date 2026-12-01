@@ -14395,6 +14395,64 @@ lower on head.)
   only nodes it changes. It is the request's own schema, which the same
   round already copies into the body, and nothing reaches the store.
 
+## The model's window is the input limit (#1495)
+
+2026-12-01, a 4-CPU cloud container, release builds of main (22cfd15) and
+this change (f6094c3), each run alternating with the other, synthetic model.
+Medians, with the range of the runs.
+
+`bench.fleet_screen` (create, a burst through `--max-active 1024` with 500 ms
+replies, half the agents parked on one anchor, then a kill and restart),
+three rounds at 50 agents and six at 5,000 and 10,000:
+
+| Agents | Measure | Main | This change |
+| --- | --- | ---: | ---: |
+| 50 | turns/s | 80.8 (78.6 to 82.0) | 81.3 (80.5 to 82.0) |
+| | turn p95, ms | 516 (516 to 518) | 516 (516 to 521) |
+| | RSS parked, MiB | 22.4 (22.2 to 22.7) | 22.7 (22.4 to 22.9) |
+| | restart settled, s | 0.42 (0.41 to 0.42) | 0.41 (0.41 to 0.42) |
+| 5,000 | turns/s | 414 (386 to 422) | 400 (373 to 422) |
+| | turn p95, ms | 516 (516 to 555) | 517 (516 to 518) |
+| | RSS parked, MiB | 43.4 (42.5 to 47.4) | 43.8 (41.8 to 45.6) |
+| | parked drain, s | 2.71 (2.52 to 2.86) | 2.88 (2.69 to 3.64) |
+| | restart settled, s | 2.51 (2.17 to 2.74) | 2.61 (2.38 to 2.82) |
+| 10,000 | turns/s | 390 (374 to 409) | 412 (402 to 436) |
+| | turn p95, ms | 518 (516 to 518) | 517 (516 to 517) |
+| | RSS parked, MiB | 43.9 (43.4 to 45.5) | 45.4 (44.4 to 46.8) |
+| | parked drain, s | 5.69 (5.51 to 6.57) | 5.36 (5.06 to 5.82) |
+| | restart settled, s | 2.56 (2.30 to 3.00) | 2.38 (2.04 to 2.83) |
+| | RSS settled, MiB | 38.7 (33.2 to 40.7) | 34.6 (29.6 to 46.0) |
+
+`bench.long_history --items 10000` (64 KiB window), three rounds: a turn
+13.9 ms (13.1 to 14.4) on main, 12.9 ms (10.8 to 15.3) here; a forked turn
+50.9 (50.0 to 51.3) and 51.7 (49.9 to 53.4); the history read 120.1 (120.1
+to 124.1) and 111.4 (111.3 to 117.8).
+
+The Perf workflow's screen passed. Its completion p99 (+6.6%) and written
+to disk per turn (+5.6%) rows were measured again here, three alternating
+rounds of `bench.completion_burst --repeat 5` and `bench.footprint --repeat 2`:
+
+| Measure | Main | This change |
+| --- | ---: | ---: |
+| release to terminal p99, ms | 15.65 (11.00 to 20.77) | 16.04 (11.10 to 23.22) |
+| idle RSS, MiB | 16.16 (16.00 to 16.56) | 16.62 (16.02 to 16.68) |
+| RSS after a turn each, MiB | 33.09 (30.77 to 39.47) | 31.79 (31.00 to 33.95) |
+| CPU per turn, ms | 1.049 (0.933 to 1.191) | 1.077 (0.984 to 1.146) |
+| written to disk per turn, KiB | 48.90 (47.28 to 52.92) | 46.99 (44.61 to 48.32) |
+
+- Every range overlaps main's, and the rows that moved went opposite ways
+  at the two large sizes (turns/s 3% lower at 5,000, 6% higher at 10,000;
+  drain and restart likewise), though the turn's path is the same at both.
+  Store work per turn is unchanged (the gate counts it).
+- What a round adds: one uncontended mutex to store the bot's estimate and
+  one to read it with each limit check, and a few integer operations. A
+  running turn holds 40 bytes more; a parked one holds nothing, so the
+  parked RSS at 10,000 (+1.5 MiB median, ranges overlapping) is not this
+  field, which would be at most 0.2 MiB for every parked agent at once.
+- The cut search reads, at candidate cuts only, whether an item is the
+  model's output beside whether it is a tool result, from the item it
+  already read.
+
 ## Agent tools run as script steps (#1511)
 
 2026-12-01, Linux container (4 cores), release builds of main 9243672 and

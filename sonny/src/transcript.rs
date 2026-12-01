@@ -2183,15 +2183,20 @@ pub fn relead(mut row: Line<'static>, lead: &Line<'static>) -> Line<'static> {
     spans.extend(lead.spans.iter().cloned());
     let mut cut = 2usize;
     for mut span in row.spans.drain(..) {
-        while cut > 0 && !span.content.is_empty() {
-            let c = span.content.chars().next().expect("a character");
-            let columns = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-            cut = cut.saturating_sub(columns.max(1));
-            span.content = span.content[c.len_utf8()..].to_owned().into();
+        // A span the lead takes all of goes; an empty one past it is a
+        // mark, as a table's cell has, and stays.
+        if cut > 0 && !span.content.is_empty() {
+            while cut > 0 && !span.content.is_empty() {
+                let c = span.content.chars().next().expect("a character");
+                let columns = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                cut = cut.saturating_sub(columns.max(1));
+                span.content = span.content[c.len_utf8()..].to_owned().into();
+            }
+            if span.content.is_empty() {
+                continue;
+            }
         }
-        if !span.content.is_empty() {
-            spans.push(span);
-        }
+        spans.push(span);
     }
     Line { spans, ..row }
 }

@@ -453,6 +453,7 @@ fn parse(args: &[String]) -> Result<Options> {
                     | "--compact-keep"
                     | "--compact-tokens"
                     | "--post-turn-compact-percent"
+                    | "--usable-window-percent"
                     | "--max-rounds"
                     | "--max-drops"
                     | "--max-restarts"

@@ -209,5 +209,188 @@ class AnthropicContextFullTests(Overflow, ModelFixture):
                 self.refused_then_summarized(client, bot, form)
 
 
+
+@unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires built Rust runtime')
+class WindowLimitTests(ModelFixture):
+    """The model's window is the input limit (Nov 30 item 8): a view, or a
+    summary request, goes only within 95% of it, Codex's usable window, by
+    the bot's last call's bytes a token. A model that refuses a prompt past
+    its window in words alone, as Anthropic and Bedrock do, never sees one."""
+    WINDOW = 60_000
+
+    def setUp(self):
+        super().setUp()
+        # A byte a token, and past the window a 400 naming no code.
+        self.model.bytes_per_token, self.model.refuse_past = 1, self.WINDOW
+
+    def lead(self, window=None, turns=2, size=2000, **create):
+        client = self.client(tools='shell',
+                             settings={'context_windows': {'openai/*': window or self.WINDOW}})
+        client.request('create', bot='Lead', workspace=str(self.path), tools=['shell'],
+                       compaction_instructions='Summarize.', **create)
+        for n in range(turns):
+            turn = client.request('submit', bot='Lead', request_id=f'h{n}',
+                                  prompt=f'{n}:' + 'h' * size)['result']['message']
+            self.assertEqual(client.finished(turn, timeout=30)['data']['status'], 'completed')
+        return client
+
+    def sent(self):
+        sent = []
+        while not self.model.requests.empty():
+            sent.append(self.model.requests.get_nowait())
+        return sent
+
+    def healthy(self, client, sent):
+        """Nothing went past the window or was refused, and no summary
+        failed."""
+        self.assertEqual(getattr(self.model, 'refused_long', 0), 0)
+        self.assertLessEqual(max(len(json.dumps(r)) for r in sent), self.WINDOW)
+        events = client.request('events', bot='Lead', after=0, limit=256)['result']['events']
+        self.assertFalse([e for e in events if e['event'] in ('compaction_failed', 'retry')])
+        return [e['data'] for e in events if e['event'] == 'compacted']
+
+    def test_a_burst_of_messages_past_the_window_heals_on_the_next_call(self):
+        # A lead's slow call, and meanwhile twelve 8 KB notes, half again
+        # the window: they join at one boundary, after which the summary
+        # takes the older notes too, cut between two of them, and the call
+        # goes within the window. No turn fails.
+        calls = []
+
+        def respond(request, user):
+            if user != 'go' or is_summary(request):
+                return None
+            calls.append(request)
+            return [['shell', {'command': 'sleep 2', 'timeout_ms': 5000}]] if len(calls) == 1 else 'done'
+        self.model.respond = respond
+        client = self.lead()
+        turn = client.request('submit', bot='Lead', request_id='go', prompt='go')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn, timeout=30)
+        notes = [client.request('submit', bot='Lead', request_id=f'n{n}', delivery='steer',
+                                expected_turn=turn,
+                                prompt=f'steer: note {n} ' + 'n' * 8000)['result']['message']
+                 for n in range(12)]
+        end = client.finished(turn, timeout=60)['data']
+        self.assertEqual(end['status'], 'completed', end)
+        self.assertEqual({client.finished(n)['data']['status'] for n in notes}, {'taken'})
+        sent = self.sent()
+        compacted = self.healthy(client, sent)
+        self.assertTrue(compacted)
+        # The newest note goes to the model whole, after the prompt.
+        work = [r for r in sent if not is_summary(r)]
+        texts = [i['content'][0]['text'] for i in work[-1]['input'] if i.get('role') == 'user']
+        self.assertIn('go', texts)
+        self.assertTrue(texts[-1].startswith('steer: note 11 '))
+
+    def test_a_bot_already_past_the_window_recovers_on_its_next_message(self):
+        # A history of 90 KB on a window that held it, then the window is
+        # the 60,000 tokens the model takes: the bot's next message
+        # summarizes in requests that fit, oldest first, and goes on.
+        self.model.refuse_past = None
+        client = self.lead(window=400_000, turns=9, size=10_000)
+        self.sent()
+        client.request('configure', bot='Lead', settings={'context_windows': {'openai/*': self.WINDOW}})
+        self.model.refuse_past = self.WINDOW
+        turn = client.request('submit', bot='Lead', request_id='next', prompt='next')['result']['message']
+        end = client.finished(turn, timeout=60)['data']
+        self.assertEqual(end['status'], 'completed', end)
+        compacted = self.healthy(client, self.sent())
+        self.assertTrue(compacted)
+
+    def test_a_summary_asked_for_on_a_bot_past_the_window_succeeds(self):
+        # As `agent compact` asks: the summary goes in requests that fit.
+        self.model.refuse_past = None
+        client = self.lead(window=400_000, turns=9, size=10_000)
+        self.sent()
+        client.request('configure', bot='Lead', settings={'context_windows': {'openai/*': self.WINDOW}})
+        self.model.refuse_past = self.WINDOW
+        self.assertFalse(client.request('compact', bot='Lead')['result']['duplicate'])
+        turn = client.request('submit', bot='Lead', request_id='next', prompt='next')['result']['message']
+        end = client.finished(turn, timeout=60)['data']
+        self.assertEqual(end['status'], 'completed', end)
+        compacted = self.healthy(client, self.sent())
+        self.assertIn('requested', [c['trigger']['reason'] for c in compacted])
+
+    def test_a_summary_has_the_room_its_own_request_leaves(self):
+        # A bot with 30 KB of instructions and 28 KB messages: no message
+        # fits beside the bot's instructions in a summary sized as the
+        # view, but each fits the summarizer's own request, which sends
+        # its instructions instead.
+        self.model.refuse_past = None
+        client = self.lead(window=400_000, turns=3, size=28_000, instructions='i' * 30_000)
+        self.sent()
+        client.request('configure', bot='Lead', settings={'context_windows': {'openai/*': self.WINDOW}})
+        self.model.refuse_past = self.WINDOW
+        turn = client.request('submit', bot='Lead', request_id='next', prompt='next')['result']['message']
+        end = client.finished(turn, timeout=60)['data']
+        self.assertEqual(end['status'], 'completed', end)
+        compacted = self.healthy(client, self.sent())
+        self.assertTrue(compacted)
+
+    def test_a_summary_has_the_room_of_its_own_models_window(self):
+        # A bot moved to a 60,000-token model with 80 KB turns behind it,
+        # its summarizer a 400,000-token model: each turn goes to the
+        # summarizer whole, as its window takes it.
+        self.model.refuse_past, self.model.models = None, ('synthetic-model', 'big')
+        client = self.lead(window=1_000_000, turns=2, size=80_000, compaction_model='openai/big')
+        self.sent()
+        client.request('configure', bot='Lead', settings={'context_windows': {
+            'openai/big': 400_000, 'openai/*': self.WINDOW}})
+        self.model.refuse_past = lambda request: 400_000 if request['model'] == 'big' else self.WINDOW
+        turn = client.request('submit', bot='Lead', request_id='next', prompt='next')['result']['message']
+        end = client.finished(turn, timeout=60)['data']
+        self.assertEqual(end['status'], 'completed', end)
+        sent = self.sent()
+        self.assertEqual(getattr(self.model, 'refused_long', 0), 0)
+        self.assertLessEqual(max(len(json.dumps(r)) for r in sent if r['model'] != 'big'), self.WINDOW)
+        events = client.request('events', bot='Lead', after=0, limit=256)['result']['events']
+        self.assertFalse([e for e in events if e['event'] in ('compaction_failed', 'retry')])
+        self.assertTrue([e for e in events if e['event'] == 'compacted'])
+
+    def test_a_view_no_summary_can_fit_is_not_sent(self):
+        # A bot with no summarizer, whose one message alone is past the
+        # window: the turn ends as a full window, with no call made.
+        client = self.client(tools='shell', settings={'context_windows': {'openai/*': self.WINDOW}})
+        client.request('create', bot='Lead', workspace=str(self.path), tools=['shell'])
+        turn = client.request('submit', bot='Lead', request_id='0', prompt='hello')['result']['message']
+        self.assertEqual(client.finished(turn, timeout=30)['data']['status'], 'completed')
+        self.sent()
+        turn = client.request('submit', bot='Lead', request_id='1',
+                              prompt='x' * (self.WINDOW + 1000))['result']['message']
+        end = client.finished(turn, timeout=30)['data']
+        self.assertEqual((end['status'], end['error']), ('failed', 'provider_context_full'), end)
+        self.assertEqual(self.sent(), [])
+
+    def test_a_bot_sets_the_share_of_the_window_it_may_send(self):
+        # A 40 KB message on a 60,000-token window: within Codex's 95%, it
+        # goes; at 50%, it is past the usable window, so it does not.
+        for percent, sent in ((None, True), (50, False)):
+            with self.subTest(usable_window_percent=percent):
+                settings = {'context_windows': {'openai/*': self.WINDOW}}
+                if percent:
+                    settings['usable_window_percent'] = percent
+                client = self.client(tools='shell', settings=settings)
+                bot = f'Lead{percent}'
+                client.request('create', bot=bot, workspace=str(self.path), tools=['shell'])
+                expected = 95 if percent is None else percent
+                record = client.request('inspect', bot=bot)['result']
+                self.assertEqual(record['settings']['usable_window_percent'], expected)
+                turn = client.request('submit', bot=bot, request_id='0', prompt='hello')['result']['message']
+                self.assertEqual(client.finished(turn, timeout=30)['data']['status'], 'completed')
+                self.sent()
+                turn = client.request('submit', bot=bot, request_id='1',
+                                      prompt='x' * 40_000)['result']['message']
+                end = client.finished(turn, timeout=30)['data']
+                if sent:
+                    self.assertEqual(end['status'], 'completed', end)
+                    self.assertEqual(len(self.sent()), 1)
+                else:
+                    self.assertEqual((end['status'], end['error']), ('failed', 'provider_context_full'), end)
+                    self.assertEqual(self.sent(), [])
+                client.close()
+        error = self.client().request('create', bot='Bad', workspace=str(self.path),
+                                      settings={'usable_window_percent': 0})['error']
+        self.assertEqual(error, 'invalid_setting')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -279,6 +279,12 @@ pub struct Turn {
     pub ruled: std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>,
     /// The turn's model's context window, as the turn starts.
     pub window: std::sync::OnceLock<u64>,
+    /// The bot's last call's bytes and the input tokens the provider
+    /// counted for them, and the bytes of the instructions and of the
+    /// tools sent beside the view, as the turn last read them: what puts
+    /// the model's window in view bytes ([`Turn::input_limit`]). `None`
+    /// before a first call.
+    pub estimate: std::sync::Mutex<Option<(u64, u64, usize, usize)>>,
     /// The bot's own effort and the levels its model's family takes, when
     /// the turn's model takes a change of effort inside the conversation:
     /// what its windows keep room for ([`Turn::marks_room`]).
@@ -1079,13 +1085,106 @@ impl Turn {
     fn set_ruled(&self, ruled: Option<Arc<agent_runtime::rules::Rules>>) {
         *self.ruled.lock().unwrap_or_else(|e| e.into_inner()) = ruled;
     }
-    /// The configured envelope bounds input. Completion headroom is a soft
-    /// compaction trigger, not a tax on every request's usable history.
+    /// The input limit: the configured envelope, or less once the model's
+    /// usable window comes first: `usable_window_percent` of it (95 unless
+    /// set, Codex's `effective_context_window_percent`), the rest headroom,
+    /// put in view bytes from the bot's last call ([`Turn::estimate`]):
+    /// the bytes it sent against the tokens the provider counted, less the
+    /// instructions and tools sent beside the view. Before a first call
+    /// there is no estimate and bytes alone apply. Completion headroom is a
+    /// soft compaction trigger, not a tax on every request's usable
+    /// history.
     fn input_limit(&self) -> ContextUsage {
+        self.limit_beside(self.window.get().copied(), |instructions, tools| {
+            instructions + tools
+        })
+    }
+
+    /// The input limit of a summary's request of its own to `summarizer`
+    /// (provider/model), which sends the summarizer's `instructions` and,
+    /// in `family`, its own tools rather than the bot's: its spans fit what
+    /// that request leaves of the summarizer's window. A copy of the bot's
+    /// call sends the bot's, as the view does.
+    fn summary_limit(
+        &self,
+        family: agent_runtime::codec::Family,
+        instructions: &str,
+        summarizer: &str,
+    ) -> Result<ContextUsage> {
+        let own = match family {
+            agent_runtime::codec::Family::Anthropic => None,
+            agent_runtime::codec::Family::Responses => Some(self.no_tools(family)?),
+        };
+        // A summarizer not bound is refused when the summary is asked for.
+        let (name, model) = split_model(summarizer)?;
+        let window = match self.providers.get(name) {
+            Some(provider) => Some(agent_runtime::provider::context_window(
+                provider,
+                &self.settings().context_windows,
+                model,
+            )),
+            None => self.window.get().copied(),
+        };
+        Ok(self.limit_beside(window, |_, tools| instructions.len() + own.unwrap_or(tools)))
+    }
+
+    /// The configured envelope, or less once `window`'s usable share comes
+    /// first, beside what `overhead` makes of the estimate's instructions
+    /// and tools.
+    fn limit_beside(
+        &self,
+        window: Option<u64>,
+        overhead: impl FnOnce(usize, usize) -> usize,
+    ) -> ContextUsage {
+        let bytes = self.settings().context_bytes();
         ContextUsage {
-            bytes: self.settings().context_bytes(),
+            bytes: self
+                .window_bytes(window, overhead)
+                .map_or(bytes, |window| window.min(bytes)),
             items: self.settings().context_items(),
         }
+    }
+
+    /// The bytes that, beside what `overhead` makes of the instructions
+    /// and tools, send `window`'s usable share, by the turn's estimate of
+    /// bytes a token. `None` without both.
+    fn window_bytes(
+        &self,
+        window: Option<u64>,
+        overhead: impl FnOnce(usize, usize) -> usize,
+    ) -> Option<usize> {
+        let window = u128::from(window?);
+        let estimate = *self.estimate.lock().unwrap_or_else(|e| e.into_inner());
+        let (bytes, counted, instructions, tools) = estimate?;
+        let percent = u128::from(self.settings().usable_window_percent());
+        let usable = window * percent / 100 * u128::from(bytes) / u128::from(counted);
+        Some(
+            (usable.min(usize::MAX as u128) as usize).saturating_sub(overhead(instructions, tools)),
+        )
+    }
+
+    /// Take the bot's estimate as it is now, with the `tools` its next
+    /// call sends beside the view and its instructions.
+    fn estimate_from(&self, record: &agent_runtime::store::Bot, tools: usize) {
+        let estimate = record
+            .sent
+            .filter(|(_, counted)| *counted > 0)
+            .map(|(bytes, counted)| (bytes, counted, record.instructions.len(), tools));
+        *self.estimate.lock().unwrap_or_else(|e| e.into_inner()) = estimate;
+    }
+
+    /// A view that cannot be sent after every step to make it room: past
+    /// the model's usable window, it ends the turn as a provider's refusal
+    /// of a full window does (`provider_context_full`), with no call made;
+    /// otherwise as it failed.
+    fn unsent(&self, error: Error) -> Error {
+        if self.input_limit().bytes < self.settings().context_bytes() {
+            return Error::with(
+                agent_runtime::provider::CONTEXT_FULL,
+                "the view is past the model's usable window and no summary made it room",
+            );
+        }
+        error
     }
 
     /// The view at the configured budget, fitted to the input limit.
@@ -2479,7 +2578,16 @@ impl Turn {
         (again, asked): (bool, bool),
         sent: Option<Sent<'_>>,
     ) -> Result<Option<Planned<'_>>> {
-        let limit = self.input_limit();
+        // Sized for a request of its own, which a copy is chosen over only
+        // where it fits the bot's limit too.
+        let limit = self.summary_limit(
+            record.family()?,
+            record
+                .compaction_instructions
+                .as_deref()
+                .unwrap_or_default(),
+            &summarizer(record),
+        )?;
         let (max_bytes, max_items) = (limit.bytes as i64, limit.items as i64);
         // Nodes are immutable and only this turn moves the bot's head, so
         // the reader's snapshot plans what the worker would. A catch-up walk
@@ -3128,19 +3236,24 @@ impl Turn {
         Ok(instructions.len()
             + match family {
                 agent_runtime::codec::Family::Anthropic => tools.get().len(),
-                agent_runtime::codec::Family::Responses => self
-                    .registry
-                    .encoded(
-                        family,
-                        Default::default(),
-                        &[],
-                        &Default::default(),
-                        &[],
-                        false,
-                    )?
-                    .get()
-                    .len(),
+                agent_runtime::codec::Family::Responses => self.no_tools(family)?,
             })
+    }
+
+    /// The bytes of the empty tools a Responses summary sends.
+    fn no_tools(&self, family: agent_runtime::codec::Family) -> Result<usize> {
+        Ok(self
+            .registry
+            .encoded(
+                family,
+                Default::default(),
+                &[],
+                &Default::default(),
+                &[],
+                false,
+            )?
+            .get()
+            .len())
     }
 
     /// The thinking bytes a request of its own leaves out of the span.
@@ -3164,11 +3277,16 @@ impl Turn {
         stripped: usize,
     ) -> Result<Items> {
         let bot = self.bot.clone();
-        let (family, refused) = self
+        let (family, refused, instructions, reference) = self
             .store
             .op("inspect", move |db| {
                 let record = db.inspect(&bot)?;
-                Ok((record.family()?, record.thinking))
+                Ok((
+                    record.family()?,
+                    record.thinking,
+                    record.compaction_instructions.clone().unwrap_or_default(),
+                    summarizer(&record),
+                ))
             })
             .await?;
         // A Responses bot's reasoning a provider refused stays out of its
@@ -3192,9 +3310,9 @@ impl Turn {
             plan.summary_bytes,
         )?;
         let total = own_items(family, plan)?.saturating_sub(stripped);
-        if total > self.input_limit().bytes
-            || plan.ids.len() + 1 + usize::from(plan.previous_summary.is_some())
-                > self.input_limit().items
+        let limit = self.summary_limit(family, &instructions, &reference)?;
+        if total > limit.bytes
+            || plan.ids.len() + 1 + usize::from(plan.previous_summary.is_some()) > limit.items
         {
             return fail("compaction_input_limit");
         }
@@ -3646,6 +3764,7 @@ impl Turn {
             }
             let output_bytes = provider.output_byte_estimate(model);
             let budget = self.soft_bytes(&record, record.instructions.len() + tools.get().len());
+            self.estimate_from(&record, tools.get().len());
             let mut made_room = false;
             let mut context = match self
                 .context(
@@ -3681,7 +3800,7 @@ impl Turn {
                         *context
                     }
                     Overflow::Parked(until) => return Ok(Round::Paced(until)),
-                    Overflow::Stuck => return Err(error),
+                    Overflow::Stuck => return Err(self.unsent(error)),
                 },
                 Err(error) => return Err(error),
             };
@@ -3893,7 +4012,7 @@ impl Turn {
                         continue;
                     }
                     Overflow::Parked(until) => return Ok(Round::Paced(until)),
-                    Overflow::Stuck => return Err(error),
+                    Overflow::Stuck => return Err(self.unsent(error)),
                 },
                 Err(error) => return Err(error),
             };
@@ -3993,6 +4112,7 @@ impl Turn {
                 let bytes = context.usage().bytes + record.instructions.len() + tools.get().len();
                 let window = self.window.get().copied().unwrap_or(200_000);
                 record.sent = Some((bytes as u64, window));
+                self.estimate_from(&record, tools.get().len());
                 // Said as a retry when the turn goes on to make room.
                 let retry = (!accounting.refilled).then(|| {
                     json!({"attempt":1,"error":error.code,"detail":error.detail,
@@ -4112,6 +4232,7 @@ impl Turn {
                     (bytes as u64, usage.input_tokens)
                 });
             record.sent = sent.or(record.sent);
+            self.estimate_from(&record, tools.get().len());
             let name = self.bot.clone();
             let rules = self.rules();
             let gated = calls
@@ -9713,6 +9834,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -9904,6 +10026,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -10072,6 +10195,7 @@ mod tests {
                 after: Default::default(),
                 tailing: Default::default(),
                 failed: Default::default(),
+                estimate: Default::default(),
                 identity: 0,
                 bot: name.into(),
                 turn,
@@ -10239,6 +10363,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -10463,6 +10588,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn: 1,
