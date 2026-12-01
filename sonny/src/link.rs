@@ -1835,7 +1835,7 @@ async fn dial(
     loop {
         tokio::select! {
             said = stdout.recv() => {
-                let Some(Ok(said)) = said else { break };
+                let Some(Ok(mut said)) = said else { break };
                 if let Some(hello) = said.get("hello") {
                     if hello["protocol"].as_u64() != Some(PROTOCOL) {
                         refused = Some(format!(
@@ -1854,7 +1854,7 @@ async fn dial(
                     continue;
                 }
                 let Some(id) = said["id"].as_u64() else { continue };
-                if let Some(called) = said.get("call") {
+                if let Some(called) = said.get_mut("call") {
                     while running.try_join_next().is_some() {}
                     calls.retain(|_, job| !job.is_finished());
                     // Those let go count no more, though their tasks may
@@ -1872,11 +1872,12 @@ async fn dial(
                         verdicts: verdicts.clone(),
                         seq: AtomicU64::new(0),
                     };
+                    // Taken, not copied: it may carry a file's whole bytes.
                     let (called, link, hub, out, key) =
-                        (called.clone(), link.clone(), hub.clone(), out.clone(), key.to_owned());
+                        (called.take(), link.clone(), hub.clone(), out.clone(), key.to_owned());
                     let job = running.spawn(async move {
                         out.tell(&json!({"id": id, "ack": true}));
-                        let answer = lend(&key, &link, &hub, &called, asker).await;
+                        let answer = lend(&key, &link, &hub, called, asker).await;
                         out.send(&json!({"id": id, "done": done(answer)})).await;
                     });
                     calls.insert(id, job);
@@ -2071,10 +2072,11 @@ async fn lend(
     key: &str,
     link: &agent_client::config::Link,
     hub: &crate::mcp::Hub,
-    called: &Value,
+    mut called: Value,
     asker: Asker,
 ) -> Result<Value, Failed> {
-    let payload = &called["payload"];
+    let mut payload = called["payload"].take();
+    let payload = &mut payload;
     let steps = Steps::over(asker);
     let left = Duration::from_millis(payload["timeout_ms"].as_u64().unwrap_or(600_000));
     match called["tool"].as_str() {

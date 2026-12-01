@@ -1823,7 +1823,7 @@ pub async fn answer(
 /// a browser started from `profile`, with that agent's gate asked what
 /// agent-browser confirms.
 pub async fn lent(
-    payload: &Value,
+    payload: &mut Value,
     key: &str,
     from: &str,
     profile: &str,
@@ -1855,7 +1855,8 @@ pub async fn lent(
     // What it uploads, its machine sent with the call, as it checked it.
     // Written, and what idles swept, off the tool host's one thread.
     let staging = tokio::task::spawn_blocking({
-        let (uploads, session) = (payload["uploads"].clone(), session.clone());
+        // Taken, not copied, off the tool host's one thread.
+        let (uploads, session) = (payload["uploads"].take(), session.clone());
         move || {
             let staged = stage_uploads(&uploads)?;
             hold_uploads(&session, &staged);
