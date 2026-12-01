@@ -2642,7 +2642,19 @@ fn cut_off(tool: &str) -> String {
 
 /// How a script's evaluation failed, read off its context.
 fn caught(ctx: &rquickjs::Ctx<'_>, error: rquickjs::Error) -> Ended {
-    let thrown = ctx.catch();
+    told(ctx.catch(), error)
+}
+
+/// How a queued job failed: the runtime keeps its exception aside.
+fn job_failed(ctx: &rquickjs::Ctx<'_>, failed: &rquickjs::JobError) -> Ended {
+    match failed.into_value(ctx) {
+        Ok(thrown) => told(thrown, rquickjs::Error::Exception),
+        Err(error) => Ended::Failed(error.to_string()),
+    }
+}
+
+/// How a script failed, from what it threw.
+fn told(thrown: rquickjs::Value<'_>, error: rquickjs::Error) -> Ended {
     let text = match thrown.as_exception() {
         Some(exception) => {
             let message = exception.message().unwrap_or_default();
@@ -2669,7 +2681,7 @@ impl Run {
         let (halt, clock) = (Arc::clone(&self.halt), Arc::clone(&self.clock));
         runtime.set_interrupt_handler(Some(Box::new(move || halt.is_stopped() || clock.check())));
         let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-        let ended = self.drive(&runtime, &context, &code).await;
+        let ended = self.drive(&context, &code).await;
         Ok(match ended {
             // An interrupt ends the evaluation as an uncatchable error.
             Ended::Failed(_) if self.halt.is_stopped() => {
@@ -2686,7 +2698,7 @@ impl Run {
     /// run's results come first, from the journal, checked against the
     /// calls it makes again; then those of the calls a restart cut off,
     /// as errors; then the live ones as they come.
-    async fn drive(&self, runtime: &Runtime, context: &Context, code: &str) -> Ended {
+    async fn drive(&self, context: &Context, code: &str) -> Ended {
         let begun = context.with(|ctx| {
             self.globals(&ctx)
                 .and_then(|()| ctx.eval::<(), _>(PRELUDE))
@@ -2711,16 +2723,10 @@ impl Run {
         // more results wait outside the script than calls may fly.
         let mut held: Option<Place> = None;
         loop {
-            loop {
-                match runtime.execute_pending_job() {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(failed) => {
-                        return failed
-                            .0
-                            .with(|ctx| caught(&ctx, rquickjs::Error::Exception));
-                    }
-                }
+            let drained =
+                context.with(|ctx| ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed)));
+            if let Err(ended) = drained {
+                return ended;
             }
             if let Some(ended) = self.shared.ended.lock().unwrap().take() {
                 return match ended {
@@ -4158,6 +4164,18 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
         assert!(syntax.contains("Script error:\nSyntaxError"), "{syntax}");
         let thrown = ran(&hub, &dir, "throw {code: 7};").await;
         assert!(thrown.ends_with("Script error:\n{\"code\":7}"), "{thrown}");
+        // A queued job that throws ends the script with what it threw.
+        let queued = ran(
+            &hub,
+            &dir,
+            "queueMicrotask(() => { throw new TypeError('queued'); }); await null; text('after');",
+        )
+        .await;
+        assert!(
+            queued.starts_with("Script failed")
+                && queued.contains("Script error:\nTypeError: queued"),
+            "{queued}"
+        );
         let exited = ran(&hub, &dir, "text(1); exit(); text(2);").await;
         assert!(
             exited.starts_with("Script completed") && exited.ends_with("Output:\n1"),
