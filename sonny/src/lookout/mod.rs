@@ -1294,9 +1294,10 @@ impl Service {
                 Some(key) = bounce_taken.recv() => {
                     self.bouncing.remove(&key);
                 }
-                // What sources say is news once the stream is live; until
-                // then it waits in the channel.
-                Some(said) = from_sources.recv(), if self.live => {
+                // What sources say is news whether or not the stream is
+                // live yet: held till told, as what a digest holds, so no
+                // source waits on a replay to say more or to be reaped.
+                Some(said) = from_sources.recv() => {
                     self.said(said);
                 }
                 Some((lead, id, started, pending, read)) = results.recv() => {
@@ -4380,6 +4381,42 @@ mod tests {
             .collect();
         orders.sort_unstable();
         assert_eq!(orders, (101..=850).collect::<Vec<i64>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source says something while the stream replays history: it is
+    /// heard and held now, not left in the channel till the stream is
+    /// live, where every source waited on its next line, its finished run
+    /// never reaped, for as long as the replay took.
+    #[tokio::test]
+    async fn a_source_is_heard_while_the_stream_still_replays() {
+        let dir = std::env::temp_dir().join(format!("lookout-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        subs::put(&store, "calc.lead", hears("chat")).unwrap();
+        let mut service = service(store, &[]);
+        // News starts past 5,000: the 2,000 events this connection carries
+        // are history.
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = (Some(5_000), Some(100));
+        let bots = json!([{"name": "calc.lead", "bot_id": 1}]);
+        let filler = |n: i64| {
+            json!({"event": "turn_finished", "bot": "other", "turn": n,
+            "data": {"status": "completed"}})
+        };
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        sent.send(sources::Said::Event(Box::new(slack("deploy done", false))))
+            .await
+            .unwrap();
+        let (client, events) = replaying(bots, (0..2_000).map(filler).collect(), asked).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(100));
+        assert!(!service.live);
+        let heard = &service.lookouts["calc.lead"].heard;
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].event.text, "deploy done");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
