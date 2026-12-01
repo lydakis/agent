@@ -25180,10 +25180,12 @@ impl App {
             };
             if self.projects.is_none() {
                 // The open row right under the conversation, blank while
-                // nothing is written there, takes the newest message's
-                // react mark, so it is under the message even when the
-                // rows fill the window.
-                self.screen.spare_row(open_rows.is_empty());
+                // nothing is written there or while words streaming there
+                // keep their gap, takes the newest message's react mark,
+                // so it is under the message even when the rows fill the
+                // window.
+                self.screen
+                    .spare_row(open_rows.first().is_none_or(|row| row.width() == 0));
                 self.screen.render(history, frame.buffer_mut(), file);
                 // The conversation read again, or read back to its first
                 // row while older rows are read: the sign, muted, on the

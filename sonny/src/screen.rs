@@ -2573,7 +2573,7 @@ impl Screen {
 
     /// Whether the row right under the area drawn next is blank and the
     /// conversation's to mark: the window's open row, while nothing is
-    /// written there. The newest message's react mark goes there when the
+    /// written there or it is the gap over words streaming. The newest message's react mark goes there when the
     /// rows fill the area, so it is under the message, never beside it.
     pub fn spare_row(&mut self, spare: bool) {
         self.spare = spare;
