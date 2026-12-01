@@ -775,29 +775,38 @@ static UPLOADS_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// `staged` held for `session`, which calls now; what idle sessions held
 /// goes, and a task sweeps again while any is held.
 fn hold_uploads(session: &str, staged: &[(String, PathBuf)]) {
-    {
+    // Whether a task watches is told under the lock that holds them, so
+    // one that ends as this holds more is never left to watch nothing.
+    let watch = {
         let mut uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
         let held = (uploads.entry(session.to_owned()))
             .or_insert_with(|| (std::time::Instant::now(), Vec::new()));
         held.0 = std::time::Instant::now();
         held.1.extend(staged.iter().map(|(_, file)| file.clone()));
-    }
+        !UPLOADS_WATCHED.swap(true, Ordering::Relaxed)
+    };
     sweep_uploads();
-    if !UPLOADS_WATCHED.swap(true, Ordering::Relaxed)
-        && let Ok(runtime) = tokio::runtime::Handle::try_current()
-    {
-        runtime.spawn(async {
-            loop {
-                tokio::time::sleep(LINK_IDLE).await;
-                // Off the tool host's one thread, as staging is.
-                let held = tokio::task::spawn_blocking(sweep_uploads).await;
-                if !held.unwrap_or(false) {
-                    UPLOADS_WATCHED.store(false, Ordering::Relaxed);
-                    return;
-                }
-            }
-        });
+    if !watch {
+        return;
     }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        UPLOADS_WATCHED.store(false, Ordering::Relaxed);
+        return;
+    };
+    runtime.spawn(async {
+        loop {
+            tokio::time::sleep(LINK_IDLE).await;
+            // Off the tool host's one thread, as staging is.
+            if matches!(tokio::task::spawn_blocking(sweep_uploads).await, Ok(true)) {
+                continue;
+            }
+            let uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+            if uploads.is_empty() {
+                UPLOADS_WATCHED.store(false, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
 }
 
 /// The files of sessions idle past [`LINK_IDLE`] taken away, and any
@@ -1773,8 +1782,10 @@ pub async fn answer(
             Ok(allowed) => allowed,
             Err(why) => return Ok(Value::String(why)),
         };
-        let lent = json!({"commands": lines, "bot": call["bot"], "bot_id": record["bot_id"],
-            "store": client.store().unwrap_or_default(), "carry": true, "uploads": sent});
+        let mut lent = json!({"commands": lines, "bot": call["bot"], "bot_id": record["bot_id"],
+            "store": client.store().unwrap_or_default(), "carry": true});
+        // Moved in, not copied: `json!` would copy its bytes on this thread.
+        lent["uploads"] = Value::Array(sent);
         let answer = crate::link::call(machine, NAME, lent, Some(&steps)).await;
         if let Some(step) = allowed {
             steps.ran(step, answer.is_err()).await;
