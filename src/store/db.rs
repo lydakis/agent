@@ -2679,6 +2679,36 @@ pub struct ElisionPlan {
     pub results: i64,
     pub saved_bytes: i64,
 }
+/// What a stored item is, for where a cut inside a turn may fall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Result,
+    Message,
+    Output,
+}
+impl Part {
+    fn of(item: &[u8]) -> Part {
+        if super::context::is_tool_result(item) {
+            Part::Result
+        } else if super::context::model_output(item) {
+            Part::Output
+        } else {
+            Part::Message
+        }
+    }
+    /// Whether a cut may fall at `next`, the item after this one: the
+    /// start of a round, after a tool result and not one, so no call is
+    /// parted from its result; or a message someone sent the bot after
+    /// another (a steer or note after the prompt or another), so a turn
+    /// of many messages and no rounds can be split.
+    fn starts(self, next: Part) -> bool {
+        match self {
+            Part::Result => next != Part::Result,
+            Part::Message => next == Part::Message,
+            Part::Output => false,
+        }
+    }
+}
 /// A summary started as `turn` ended, planned while the bot's summary
 /// was `base` and its model and summarizer were `setup`
 /// ([`Bot::summary_setup`]).
@@ -2692,8 +2722,9 @@ pub struct AfterTurn {
 #[derive(Debug, Clone)]
 pub struct CompactionPlan {
     /// Where the verbatim tail starts, the new context start: a turn's
-    /// prompt, or a round start inside a turn: the first item after a tool
-    /// result that is not one, a model output or an absorbed steer.
+    /// prompt, or inside a turn a round start, the first item after a tool
+    /// result that is not one, a model output or an absorbed steer, or a
+    /// message someone sent the bot that follows another.
     pub cut: i64,
     /// For a cut inside a turn, that turn's prompt, sent whole ahead of it.
     pub pinned: Option<i64>,
@@ -7637,22 +7668,22 @@ impl Database {
         // turn's prompt, or, inside any turn the walk covers, a round start:
         // the first item after a tool result that is not one, a model output
         // or an absorbed steer, so no call is parted from its result and a
-        // steer is kept whole. A turn that follows a long one can so still
-        // summarize the long one's rest. Only items near the boundary are
-        // read.
+        // steer is kept whole; or a message someone sent the bot that
+        // follows another, so a turn of many messages and no rounds can be
+        // split. A turn that follows a long one can so still summarize the
+        // long one's rest. Only items near the boundary are read.
         let mut item =
             self.conn
                 .prepare_cached(concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"))?;
-        let mut results: Vec<Option<bool>> = vec![None; rows.len()];
-        let mut result = |index: usize| -> Result<bool> {
-            if let Some(result) = results[index] {
-                return Ok(result);
+        let mut kinds: Vec<Option<Part>> = vec![None; rows.len()];
+        let mut kind = |index: usize| -> Result<Part> {
+            if let Some(kind) = kinds[index] {
+                return Ok(kind);
             }
-            let result = item.query_row([rows[index].0], |r| {
-                Ok(super::context::is_tool_result(r.get_ref(0)?.as_blob()?))
-            })?;
-            results[index] = Some(result);
-            Ok(result)
+            let kind =
+                item.query_row([rows[index].0], |r| Ok(Part::of(r.get_ref(0)?.as_blob()?)))?;
+            kinds[index] = Some(kind);
+            Ok(kind)
         };
         let mut cut = None;
         for (index, (id, _, before, seq, ..)) in rows.iter().enumerate() {
@@ -7663,7 +7694,7 @@ impl Database {
                 cut = Some((index, *id, false));
                 break;
             }
-            if index + 1 < rows.len() && result(index + 1)? && !result(index)? {
+            if index + 1 < rows.len() && kind(index + 1)?.starts(kind(index)?) {
                 cut = Some((index, *id, true));
                 break;
             }
@@ -7839,8 +7870,9 @@ impl Database {
     /// Choose a finished catch-up walk's step: the longest run from the
     /// previous cut whose summarizer request, previous summary included,
     /// fits the budget, cut at the next prompt or, inside the newest turn,
-    /// at the next round that follows a tool result. A turn older than the
-    /// newest that alone exceeds the budget is cut at a round too.
+    /// at the next round that follows a tool result or message that follows
+    /// another. A turn older than the newest that alone exceeds the budget
+    /// is cut at one too.
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
         let bot = self.inspect(name)?;
         if walk.next.is_some() || bot.head != Some(walk.head) {
@@ -7891,15 +7923,13 @@ impl Database {
         let mut item =
             self.conn
                 .prepare_cached(concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"))?;
-        let mut result = |id: i64| -> Result<bool> {
-            Ok(item.query_row([id], |r| {
-                Ok(super::context::is_tool_result(r.get_ref(0)?.as_blob()?))
-            })?)
+        let mut kind = |id: i64| -> Result<Part> {
+            Ok(item.query_row([id], |r| Ok(Part::of(r.get_ref(0)?.as_blob()?)))?)
         };
         // The longest step, newest end first: a prompt child, or a round
-        // start inside the newest turn; failing both, a round start inside
-        // the oldest turn, which alone exceeds the budget. Only items at
-        // candidate ends are read.
+        // start or a message after another inside the newest turn; failing
+        // both, one inside the oldest turn, which alone exceeds the budget.
+        // Only items at candidate ends are read.
         let mut end = None;
         'search: for any_turn in [false, true] {
             for index in (0..fits).rev() {
@@ -7915,8 +7945,7 @@ impl Database {
                 }
                 if let Some(child) = child
                     && (any_turn || depth > newest_depth)
-                    && result(id)?
-                    && !result(child)?
+                    && kind(id)?.starts(kind(child)?)
                 {
                     end = Some((index, true));
                     break 'search;
@@ -7965,27 +7994,30 @@ impl Database {
         }
         Ok(Some(plan))
     }
-    /// The start of the newest round that follows a tool result, walking
-    /// back from `head` no further than `stop`. Rounds are short, so the
-    /// walk reads a few items.
+    /// The newest place a cut inside a turn may fall, walking back from
+    /// `head` no further than `stop`: the start of a round that follows a
+    /// tool result, or a message that follows another ([`Part::starts`]).
+    /// Rounds are short, so the walk reads a few items.
     fn newest_round(&self, head: i64, stop: i64) -> Result<Option<i64>> {
         let mut node = self.conn.prepare_cached(concat!(
             "SELECT parent,",
             unpacked!(),
             " FROM nodes WHERE id=?"
         ))?;
-        let (mut id, mut start) = (head, None);
+        let (mut id, mut after) = (head, None);
         while id != stop {
-            let (parent, is_result) = node.query_row([id], |r| {
+            let (parent, kind) = node.query_row([id], |r| {
                 Ok((
                     r.get::<_, Option<i64>>(0)?,
-                    super::context::is_tool_result(r.get_ref(1)?.as_blob()?),
+                    Part::of(r.get_ref(1)?.as_blob()?),
                 ))
             })?;
-            if is_result && start.is_some() {
-                return Ok(start);
+            if let Some((start, next)) = after
+                && kind.starts(next)
+            {
+                return Ok(Some(start));
             }
-            start = (!is_result).then_some(id);
+            after = Some((id, kind));
             let Some(parent) = parent else { break };
             id = parent;
         }

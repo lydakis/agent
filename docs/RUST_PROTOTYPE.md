@@ -2949,8 +2949,10 @@ the full input allowance of `context_bytes` and `context_items`. Completion
 headroom can advance the compaction trigger; it does not reduce the hard input
 allowance. The allowance counts the encoded summary, retained prompts,
 omission item, transcript items, and JSON separators. These are runtime
-conversation-byte/item bounds; system instructions, tool schemas, provider JSON
-framing, and model token limits are separate, not inferred from byte counts.
+conversation-byte/item bounds; system instructions, tool schemas and provider
+JSON framing are separate. Once the bot's last call gives its bytes a token,
+the model's usable window bounds input too, when it comes first
+([Compaction](#compaction)).
 A picture counts at its weight, not its size: four bytes for each token it is
 estimated to cost (width × height / 750 once its longest side fits 1,568
 pixels, at most 1,600 tokens, Anthropic's rule; OpenAI's high detail counts
@@ -4830,7 +4832,27 @@ view that sends `compact_tokens`, so `compact_keep` and elision's own
 threshold and saving scale with it. Before a bot's first call, or after one
 whose provider ran fallbacks, there is no estimate yet and only bytes apply;
 when instructions and tools alone pass the threshold, no summary can help
-and only bytes apply too. The input limit stays the byte envelope.
+and only bytes apply too.
+
+The input limit is the byte envelope or, once the estimate puts the model's
+window under it, the window: Codex's usable window, 95% of the model's
+(`effective_context_window_percent`), the rest left as headroom for what the
+estimate misses, in view bytes by the bot's last call less the instructions
+and tools sent beside the view. No reply reserve comes off it: a reply the
+model ends at its window is [refused as one](#views-past-the-models-window).
+Before a first call only bytes apply, as for the threshold. Everything that
+measures what fits a request uses it: the view sent, the spans a summary
+plans (so a summary request fits the window too, a backlog past it
+summarized oldest first in several steps, never dropped), the room for a
+page of a result, and the room a new summary must leave the active turn. A
+view still past it once every step to make room has run, elision and the
+summaries, or with no summarizer, is not sent: the turn ends with
+`provider_context_full`, as for a provider's refusal, with no call made, and
+the bot's next message summarizes before its first call. Before, the limit
+was the byte envelope alone, about two million tokens at its default: a lead
+on a 1M-token model sent a burst of notes on top of 700,000 tokens, each
+summary of it went in one request past the window, and Bedrock refused every
+call since in words alone, which no typed code reads (Nov 30 item 8).
 
 A client may also ask for a summary with `compact` (protocol 17;
 `agent compact --bot NAME`,
@@ -5249,9 +5271,13 @@ and stubs keep growing. So a turn offers more boundaries than its
 prompt: every model round after a completed tool exchange. This holds for
 every turn the walk back from the head passes, not only the newest, so a
 short turn that follows a long one whose earlier cut was inside it can
-still summarize the long one's rest at a round. The newest
-boundary whose tail reaches the keep target wins, whether a prompt or a
-round, so compaction leaves about `compact_keep` percent verbatim however
+still summarize the long one's rest at a round. A message sent to the turn
+that follows another, a steer or note after the prompt or after another
+such message, is a boundary too, so a turn of many messages and no rounds
+can be split (a lead sent a burst of notes it had not yet answered, Nov 30
+item 8). The newest
+boundary whose tail reaches the keep target wins, whether a prompt, a
+round or a message, so compaction leaves about `compact_keep` percent verbatim however
 the view is split into turns; a turn smaller than that is never cut. The
 summarizer reads the span up to the cut, which ends with a whole exchange:
 every call in it has its result, and the tail begins with the model's

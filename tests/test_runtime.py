@@ -169,6 +169,23 @@ class Model(http.server.BaseHTTPRequestHandler):
             # response with it.
             full = getattr(self.server, 'context_full', None)
             full = full(request, user) if full and not is_summary(request) else None
+            # A request past `refuse_past` tokens, as `input_tokens` counts
+            # them, summary or not: refused in words alone, as Anthropic and
+            # Bedrock refuse a prompt too long, a 400 naming no code.
+            window = getattr(self.server, 'refuse_past', None)
+            if window and input_tokens(self.server, request) > window:
+                full = 'words'
+            if full == 'words':
+                body = json.dumps({'error': {
+                    'message': 'prompt is too long', 'type': 'invalid_request_error'}}).encode()
+                self.server.refused_long = getattr(self.server, 'refused_long', 0) + 1
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
             if full == 'http':
                 body = json.dumps({'error': {
                     'message': 'Your input exceeds the context window of this model.',

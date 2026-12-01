@@ -74,6 +74,10 @@ const CATCH_UP_PIECE_NODES: i64 = 1024;
 /// A window budget no view reaches, for reading one whole from its saved
 /// start.
 const UNBOUNDED: i64 = i64::MAX / 4;
+/// The share of the model's window a view may send, Codex's
+/// `effective_context_window_percent`: the rest is headroom for what the
+/// byte estimate misses.
+const USABLE_WINDOW_PERCENT: u128 = 95;
 /// Read-ahead while a body streams: a batch stops at either bound, so the
 /// memory held per in-flight request is a number, not a function of item
 /// sizes. An item larger than the byte bound travels alone.
@@ -279,6 +283,11 @@ pub struct Turn {
     pub ruled: std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>,
     /// The turn's model's context window, as the turn starts.
     pub window: std::sync::OnceLock<u64>,
+    /// The bot's last call's bytes and the input tokens the provider
+    /// counted for them, and the instructions and tools sent beside the
+    /// view, as the turn last read them: what puts the model's window in
+    /// view bytes ([`Turn::input_limit`]). `None` before a first call.
+    pub estimate: std::sync::Mutex<Option<(u64, u64, usize)>>,
     /// The bot's own effort and the levels its model's family takes, when
     /// the turn's model takes a change of effort inside the conversation:
     /// what its windows keep room for ([`Turn::marks_room`]).
@@ -1079,13 +1088,60 @@ impl Turn {
     fn set_ruled(&self, ruled: Option<Arc<agent_runtime::rules::Rules>>) {
         *self.ruled.lock().unwrap_or_else(|e| e.into_inner()) = ruled;
     }
-    /// The configured envelope bounds input. Completion headroom is a soft
-    /// compaction trigger, not a tax on every request's usable history.
+    /// The input limit: the configured envelope, or less once the model's
+    /// usable window comes first. That is Codex's, 95% of the window
+    /// (`effective_context_window_percent`), the rest left as headroom,
+    /// put in view bytes from the bot's last call ([`Turn::estimate`]):
+    /// the bytes it sent against the tokens the provider counted, less the
+    /// instructions and tools sent beside the view. Before a first call
+    /// there is no estimate and bytes alone apply. Completion headroom is a
+    /// soft compaction trigger, not a tax on every request's usable
+    /// history.
     fn input_limit(&self) -> ContextUsage {
+        let bytes = self.settings().context_bytes();
         ContextUsage {
-            bytes: self.settings().context_bytes(),
+            bytes: self
+                .window_bytes()
+                .map_or(bytes, |window| window.min(bytes)),
             items: self.settings().context_items(),
         }
+    }
+
+    /// The view bytes that, with the instructions and tools, send the
+    /// model's usable window, by the turn's estimate. `None` without one.
+    fn window_bytes(&self) -> Option<usize> {
+        let window = u128::from(*self.window.get()?);
+        let estimate = *self.estimate.lock().unwrap_or_else(|e| e.into_inner());
+        let (bytes, counted, overhead) = estimate?;
+        let usable = window * USABLE_WINDOW_PERCENT / 100 * u128::from(bytes) / u128::from(counted);
+        Some((usable.min(usize::MAX as u128) as usize).saturating_sub(overhead))
+    }
+
+    /// Take the bot's estimate as it is now, with `overhead`, the
+    /// instructions and tools its next call sends beside the view.
+    fn estimate_from(&self, record: &agent_runtime::store::Bot, overhead: usize) {
+        let estimate = record
+            .sent
+            .filter(|(_, counted)| *counted > 0)
+            .map(|(bytes, counted)| (bytes, counted, overhead));
+        *self.estimate.lock().unwrap_or_else(|e| e.into_inner()) = estimate;
+    }
+
+    /// A view that cannot be sent after every step to make it room: past
+    /// the model's usable window, it ends the turn as a provider's refusal
+    /// of a full window does (`provider_context_full`), with no call made;
+    /// otherwise as it failed.
+    fn unsent(&self, error: Error) -> Error {
+        if self
+            .window_bytes()
+            .is_some_and(|window| window < self.settings().context_bytes())
+        {
+            return Error::with(
+                agent_runtime::provider::CONTEXT_FULL,
+                "the view is past the model's usable window and no summary made it room",
+            );
+        }
+        error
     }
 
     /// The view at the configured budget, fitted to the input limit.
@@ -3646,6 +3702,7 @@ impl Turn {
             }
             let output_bytes = provider.output_byte_estimate(model);
             let budget = self.soft_bytes(&record, record.instructions.len() + tools.get().len());
+            self.estimate_from(&record, record.instructions.len() + tools.get().len());
             let mut made_room = false;
             let mut context = match self
                 .context(
@@ -3681,7 +3738,7 @@ impl Turn {
                         *context
                     }
                     Overflow::Parked(until) => return Ok(Round::Paced(until)),
-                    Overflow::Stuck => return Err(error),
+                    Overflow::Stuck => return Err(self.unsent(error)),
                 },
                 Err(error) => return Err(error),
             };
@@ -3893,7 +3950,7 @@ impl Turn {
                         continue;
                     }
                     Overflow::Parked(until) => return Ok(Round::Paced(until)),
-                    Overflow::Stuck => return Err(error),
+                    Overflow::Stuck => return Err(self.unsent(error)),
                 },
                 Err(error) => return Err(error),
             };
@@ -3993,6 +4050,7 @@ impl Turn {
                 let bytes = context.usage().bytes + record.instructions.len() + tools.get().len();
                 let window = self.window.get().copied().unwrap_or(200_000);
                 record.sent = Some((bytes as u64, window));
+                self.estimate_from(&record, record.instructions.len() + tools.get().len());
                 // Said as a retry when the turn goes on to make room.
                 let retry = (!accounting.refilled).then(|| {
                     json!({"attempt":1,"error":error.code,"detail":error.detail,
@@ -4112,6 +4170,7 @@ impl Turn {
                     (bytes as u64, usage.input_tokens)
                 });
             record.sent = sent.or(record.sent);
+            self.estimate_from(&record, record.instructions.len() + tools.get().len());
             let name = self.bot.clone();
             let rules = self.rules();
             let gated = calls
@@ -9637,6 +9696,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -9828,6 +9888,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -9996,6 +10057,7 @@ mod tests {
                 after: Default::default(),
                 tailing: Default::default(),
                 failed: Default::default(),
+                estimate: Default::default(),
                 identity: 0,
                 bot: name.into(),
                 turn,
@@ -10163,6 +10225,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn,
@@ -10387,6 +10450,7 @@ mod tests {
             after: Default::default(),
             tailing: Default::default(),
             failed: Default::default(),
+            estimate: Default::default(),
             identity: 0,
             bot: "Bob".into(),
             turn: 1,
