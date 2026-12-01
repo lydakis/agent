@@ -1598,12 +1598,14 @@ async fn read_projects(
             })
             .max()
             .unwrap_or(0);
-        // A lead's own title, else its project's.
+        // A lead's own title, else its project's where it is the
+        // project's own lead: another lead of the folder with none is
+        // called by its name (`shop lead billing`), not its project's.
         let title = (read.rows.iter())
             .find(|row| row.bot == lead.name)
             .map(|row| row.title.clone())
             .filter(|title| !title.is_empty())
-            .or(read.title.clone())
+            .or(read.title.clone().filter(|_| lead.name.ends_with(".lead")))
             .unwrap_or_default();
         let called = match lead.name.ends_with(".lead") {
             true => name.to_owned(),

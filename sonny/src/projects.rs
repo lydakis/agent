@@ -2,7 +2,10 @@
 //! project, so the person goes from one lead to another without a
 //! multiplexer. A project is its lead. Projects nest as their folders do,
 //! keep the order of their titles whatever their agents do, and those
-//! quiet for a week fold to one last row. The pane beside it shows the
+//! quiet for a week fold to one last row. A folder's other leads
+//! (`shop.lead.billing`, whatever made them) are not projects: they are
+//! listed apart, in a section of their own between the projects and the
+//! idle ones' fold, folded to one row. The pane beside it shows the
 //! picked project's agents, as it shows a project's own at rest.
 //!
 //! Above the projects, under a muted `Pinned`, the agents the person
@@ -73,6 +76,13 @@ impl Project {
     fn found(&self, query: &str) -> bool {
         crate::find::says(query, &self.title) || crate::find::says(query, &self.name)
     }
+
+    /// Whether it is a project: its folder's own lead (`shop.lead`), the
+    /// superlead among them. Any other lead of a folder is not, whatever
+    /// made it, a superlead's folder's included.
+    pub fn is_project(&self) -> bool {
+        self.lead.ends_with(".lead")
+    }
 }
 
 /// The state of the most pressing of `rows`, in **States**' order, the
@@ -85,22 +95,44 @@ pub fn pressing(rows: &[status::Row]) -> String {
         .unwrap_or_else(|| crate::started::IDLE.to_owned())
 }
 
+/// A row that folds what is under it to one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fold {
+    /// The folders' other leads: `▸ N other leads`.
+    Others,
+    /// Inside it, the other leads quiet for a week: `▸ N idle leads`.
+    OthersIdle,
+    /// The projects quiet for a week: `▸ N idle projects`, the last row.
+    Idle,
+}
+
+impl Fold {
+    /// The fold that holds this one's row, if any.
+    fn holder(self) -> Option<Fold> {
+        match self {
+            Fold::OthersIdle => Some(Fold::Others),
+            Fold::Others | Fold::Idle => None,
+        }
+    }
+}
+
 /// What a row of the page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
-    /// The project at this index of the page's projects, this deep.
+    /// The project at this index of the page's projects (or another lead
+    /// of a folder), this deep.
     Project(usize, usize),
-    /// The idle projects, folded to one row: how many, and whether open.
-    Fold(usize, bool),
+    /// A fold: which, how many it holds, and whether open.
+    Fold(Fold, usize, bool),
 }
 
 /// Where the pick is: on a project by its lead, so it stays on that
-/// project however the rows change, on the fold, or on a pinned agent by
+/// project however the rows change, on a fold, or on a pinned agent by
 /// its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
     Project(String),
-    Fold,
+    Fold(Fold),
     Pin(String),
 }
 
@@ -148,8 +180,9 @@ pub struct View {
     /// The agent the window shows: its lead, or one of its tasks.
     window: String,
     pick: Option<Pick>,
-    /// Whether the idle projects are listed in place of their fold.
-    fold_open: bool,
+    /// Which folds are listed open: the idle projects', the other leads'
+    /// and, inside it, their idle ones'.
+    open: Folds,
     /// What `ctrl+f` narrows the rows to, while finding, and the pick
     /// as it was before.
     pub finding: Option<crate::find::Find<Option<Pick>>>,
@@ -178,12 +211,38 @@ pub struct View {
     linked: Vec<(usize, std::ops::Range<usize>, String)>,
 }
 
-/// The leads of `projects` in the order the page lists them, the idle
-/// ones' fold open: where `alt+n` goes once this project has no one.
+/// Which folds are open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Folds {
+    idle: bool,
+    others: bool,
+    others_idle: bool,
+}
+
+impl Folds {
+    fn of(&mut self, fold: Fold) -> &mut bool {
+        match fold {
+            Fold::Idle => &mut self.idle,
+            Fold::Others => &mut self.others,
+            Fold::OthersIdle => &mut self.others_idle,
+        }
+    }
+
+    fn is(mut self, fold: Fold) -> bool {
+        *self.of(fold)
+    }
+}
+
+/// The leads of `projects` in the order the page lists them, every fold
+/// open: where `alt+n` goes once this project has no one.
 pub fn order(projects: Vec<Project>, now: u64) -> Vec<String> {
     let view = View {
         projects,
-        fold_open: true,
+        open: Folds {
+            idle: true,
+            others: true,
+            others_idle: true,
+        },
         read: true,
         ..Default::default()
     };
@@ -217,8 +276,8 @@ impl View {
 
     /// The projects as read now. The pick stays on its project; where
     /// that project is gone, on the first row. The first read that lists
-    /// the project the window is in opens the fold when that project is
-    /// in it, so the pick can start there.
+    /// the project the window is in opens the folds it is in, so the pick
+    /// can start there.
     pub fn set(&mut self, projects: Vec<Project>, now: u64) {
         self.projects = projects;
         self.read = true;
@@ -226,8 +285,13 @@ impl View {
             && let Some(at) = self.at(&self.here)
         {
             self.here_read = true;
-            if self.idle(now)[at] {
-                self.fold_open = true;
+            let idle = self.idle(now)[at];
+            match self.projects[at].is_project() {
+                true => self.open.idle |= idle,
+                false => {
+                    self.open.others = true;
+                    self.open.others_idle |= idle;
+                }
             }
         }
         let rows = self.rows(now);
@@ -351,14 +415,20 @@ impl View {
     }
 
     /// Each project's holder: the project whose folder is the nearest
-    /// one its own folder is inside of.
+    /// one its own folder is inside of. Another lead of a folder holds
+    /// nothing and is held by nothing: it is listed in its own section.
     fn holders(&self) -> Vec<Option<usize>> {
+        let projects: Vec<usize> = (0..self.projects.len())
+            .filter(|at| self.projects[*at].is_project())
+            .collect();
         (self.projects.iter())
             .map(|project| {
-                (self.projects.iter().enumerate())
-                    .filter(|(_, other)| inside(&project.folder, &other.folder))
-                    .max_by_key(|(_, other)| other.folder.len())
-                    .map(|(at, _)| at)
+                if !project.is_project() {
+                    return None;
+                }
+                (projects.iter().copied())
+                    .filter(|at| inside(&project.folder, &self.projects[*at].folder))
+                    .max_by_key(|at| self.projects[*at].folder.len())
             })
             .collect()
     }
@@ -366,7 +436,11 @@ impl View {
     /// Which projects fold away: none of whose agents had a turn in seven
     /// days, and that hold no project that had.
     fn idle(&self, now: u64) -> Vec<bool> {
-        let holders = self.holders();
+        self.idle_held(&self.holders(), now)
+    }
+
+    /// [`View::idle`], each project's holder known.
+    fn idle_held(&self, holders: &[Option<usize>], now: u64) -> Vec<bool> {
         let mut idle: Vec<bool> = (self.projects.iter())
             .map(|project| now.saturating_sub(project.last) >= IDLE_AFTER_MS)
             .collect();
@@ -387,11 +461,15 @@ impl View {
     }
 
     /// The rows in order: the projects nested by folder, each holder's in
-    /// the order of their titles, then the idle ones' fold. While finding,
-    /// the projects that match and those that hold them, with no fold.
+    /// the order of their titles; the other leads' fold, holding them in
+    /// the order of their titles and their idle ones' fold; then the idle
+    /// projects' fold. While finding, the projects that match and those
+    /// that hold them, then the other leads that match under their fold
+    /// standing open, and no other fold.
     pub fn shown(&self, now: u64) -> Vec<Shown> {
         let holders = self.holders();
-        let idle = self.idle(now);
+        let idle = self.idle_held(&holders, now);
+        let project: Vec<bool> = self.projects.iter().map(Project::is_project).collect();
         let keep: Vec<bool> = match (self.finding.as_ref())
             .map(|find| find.query.as_str())
             .filter(|q| !q.is_empty())
@@ -422,38 +500,82 @@ impl View {
             })
         };
         let mut rows = Vec::new();
-        // The active projects, nested; then the idle ones, nested among
-        // themselves, under the fold.
+        // The active projects, nested; then the other leads' section; then
+        // the idle projects, nested among themselves, under the fold.
         for folded in [false, true] {
-            let member = |at: usize| keep[at] && (finding || idle[at] == folded);
-            let mut tops: Vec<usize> = (0..self.projects.len())
-                .filter(|at| member(*at))
-                .filter(|at| holders[*at].is_none_or(|holder| !member(holder)))
-                .collect();
+            if folded {
+                rows.extend(self.others_shown(&keep, &idle, finding));
+            }
+            let member = |at: usize| project[at] && keep[at] && (finding || idle[at] == folded);
+            // Each member's members under it, gathered in one pass.
+            let mut tops = Vec::new();
+            let mut under: Vec<Vec<usize>> = vec![Vec::new(); self.projects.len()];
+            for at in (0..self.projects.len()).filter(|at| member(*at)) {
+                match holders[at].filter(|holder| member(*holder)) {
+                    Some(holder) => under[holder].push(at),
+                    None => tops.push(at),
+                }
+            }
             order(&mut tops);
             let mut listed = Vec::new();
             let mut stack: Vec<(usize, usize)> = tops.into_iter().rev().map(|at| (at, 0)).collect();
             while let Some((at, depth)) = stack.pop() {
                 listed.push(Shown::Project(at, depth + usize::from(folded)));
-                let mut children: Vec<usize> = (0..self.projects.len())
-                    .filter(|child| member(*child) && holders[*child] == Some(at))
-                    .collect();
+                let mut children = std::mem::take(&mut under[at]);
                 order(&mut children);
                 stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
             }
             if finding {
                 rows.extend(listed);
+                rows.extend(self.others_shown(&keep, &idle, finding));
                 break;
             }
             match folded {
                 false => rows.extend(listed),
                 true if listed.is_empty() => {}
                 true => {
-                    rows.push(Shown::Fold(listed.len(), self.fold_open));
-                    if self.fold_open {
+                    rows.push(Shown::Fold(Fold::Idle, listed.len(), self.open.idle));
+                    if self.open.idle {
                         rows.extend(listed);
                     }
                 }
+            }
+        }
+        rows
+    }
+
+    /// The other leads' section: its fold, then where open the active
+    /// ones in the order of their titles and the idle ones' fold. While
+    /// finding, those that match, under the fold standing open.
+    fn others_shown(&self, keep: &[bool], idle: &[bool], finding: bool) -> Vec<Shown> {
+        let mut others: Vec<usize> = (0..self.projects.len())
+            .filter(|at| !self.projects[*at].is_project() && keep[*at])
+            .collect();
+        if others.is_empty() {
+            return Vec::new();
+        }
+        others.sort_by_cached_key(|at| {
+            let lead = &self.projects[*at];
+            (lead.called().to_lowercase(), lead.lead.clone())
+        });
+        let mut rows = Vec::with_capacity(others.len() + 2);
+        if finding {
+            rows.push(Shown::Fold(Fold::Others, others.len(), true));
+            rows.extend(others.into_iter().map(|at| Shown::Project(at, 1)));
+            return rows;
+        }
+        rows.push(Shown::Fold(Fold::Others, others.len(), self.open.others));
+        if !self.open.others {
+            return rows;
+        }
+        let (quiet, active): (Vec<usize>, Vec<usize>) =
+            others.into_iter().partition(|at| idle[*at]);
+        rows.extend(active.into_iter().map(|at| Shown::Project(at, 1)));
+        if !quiet.is_empty() {
+            let open = self.open.others_idle;
+            rows.push(Shown::Fold(Fold::OthersIdle, quiet.len(), open));
+            if open {
+                rows.extend(quiet.into_iter().map(|at| Shown::Project(at, 2)));
             }
         }
         rows
@@ -464,7 +586,7 @@ impl View {
             (Row::Shown(Shown::Project(at, _)), Pick::Project(lead)) => {
                 self.projects[*at].lead == *lead
             }
-            (Row::Shown(Shown::Fold(..)), Pick::Fold) => true,
+            (Row::Shown(Shown::Fold(fold, ..)), Pick::Fold(picked)) => fold == picked,
             (Row::Pin(at), Pick::Pin(name)) => self.pins[*at] == *name,
             _ => false,
         }
@@ -473,7 +595,7 @@ impl View {
     fn pick_of(&self, row: Row) -> Pick {
         match row {
             Row::Shown(Shown::Project(at, _)) => Pick::Project(self.projects[at].lead.clone()),
-            Row::Shown(Shown::Fold(..)) => Pick::Fold,
+            Row::Shown(Shown::Fold(fold, ..)) => Pick::Fold(fold),
             Row::Pin(at) => Pick::Pin(self.pins[at].clone()),
         }
     }
@@ -484,13 +606,18 @@ impl View {
         rows.iter().position(|row| self.is(row, pick))
     }
 
-    /// Whether the idle projects' fold is open and the pick is in it.
-    fn in_fold(&self, rows: &[Row]) -> bool {
-        let Some(at) = self.picked_row(rows) else {
-            return false;
-        };
-        let fold = (rows.iter()).position(|row| matches!(row, Row::Shown(Shown::Fold(..))));
-        self.fold_open && fold.is_some_and(|fold| at >= fold)
+    /// The fold the row at `at` is in: for a fold's own row, the fold
+    /// holding it; for any other, the last fold drawn above it, since
+    /// what a fold holds is drawn right under it and the projects come
+    /// before every fold.
+    fn fold_of(rows: &[Row], at: usize) -> Option<Fold> {
+        if let Row::Shown(Shown::Fold(fold, ..)) = rows[at] {
+            return fold.holder();
+        }
+        rows[..at].iter().rev().find_map(|row| match row {
+            Row::Shown(Shown::Fold(fold, ..)) => Some(*fold),
+            _ => None,
+        })
     }
 
     /// Where pressing a pinned agent's number, or `enter` on its row,
@@ -542,11 +669,13 @@ impl View {
                 Act::Stay
             }
             KeyCode::Enter | KeyCode::Right => match at.map(|at| rows[at]) {
-                Some(Row::Shown(Shown::Fold(_, open))) => {
+                // While finding, a fold stands open.
+                Some(Row::Shown(Shown::Fold(..))) if self.finding.is_some() => Act::Stay,
+                Some(Row::Shown(Shown::Fold(fold, _, open))) => {
                     if !open {
-                        self.fold_open = true;
+                        *self.open.of(fold) = true;
                     } else if key.code == KeyCode::Enter {
-                        self.fold_open = false;
+                        *self.open.of(fold) = false;
                     }
                     Act::Stay
                 }
@@ -561,12 +690,21 @@ impl View {
                 None => Act::Stay,
             },
             KeyCode::Left => {
-                // In the opened fold, it folds; else to the holder. On a
-                // pinned agent, nothing.
-                if self.in_fold(&rows) {
-                    self.fold_open = false;
-                    self.pick = Some(Pick::Fold);
-                    return Act::Stay;
+                // On an open fold, it folds; in one, it folds that and the
+                // pick goes to its row; else to the holder. On a pinned
+                // agent, nothing; while finding, no fold moves.
+                if let Some(at) = at.filter(|_| self.finding.is_none()) {
+                    if let Row::Shown(Shown::Fold(fold, _, true)) = rows[at] {
+                        *self.open.of(fold) = false;
+                        return Act::Stay;
+                    }
+                    if let Some(fold) = Self::fold_of(&rows, at)
+                        && self.open.is(fold)
+                    {
+                        *self.open.of(fold) = false;
+                        self.pick = Some(Pick::Fold(fold));
+                        return Act::Stay;
+                    }
                 }
                 if let Some(Row::Shown(Shown::Project(at, _))) = at.map(|at| rows[at]) {
                     let holders = self.holders();
@@ -824,12 +962,20 @@ impl View {
                 }
                 Body::Shown(i) => {
                     let line = match shown[i] {
-                        Shown::Fold(n, open) => {
+                        Shown::Fold(fold, n, open) => {
                             let sign = if open { "▾" } else { "▸" };
-                            let noun = if n == 1 { "project" } else { "projects" };
+                            let one = n == 1;
+                            let (indent, said) = match fold {
+                                Fold::Idle if one => ("", "idle project"),
+                                Fold::Idle => ("", "idle projects"),
+                                Fold::Others if one => ("", "other lead"),
+                                Fold::Others => ("", "other leads"),
+                                Fold::OthersIdle if one => ("  ", "idle lead"),
+                                Fold::OthersIdle => ("  ", "idle leads"),
+                            };
                             Line::from(vec![
-                                Span::raw(" "),
-                                Span::raw(format!("{sign} {n} idle {noun}")).dim(),
+                                Span::raw(format!(" {indent}")),
+                                Span::raw(format!("{sign} {n} {said}")).dim(),
                             ])
                         }
                         Shown::Project(at, depth) => self.row(at, depth, column, room),
@@ -1192,14 +1338,14 @@ mod tests {
         for _ in 0..3 {
             view.key(&key(KeyCode::Down), NOW);
         }
-        assert_eq!(view.pick, Some(Pick::Fold));
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Idle)));
         view.key(&key(KeyCode::Right), NOW);
         assert!(text(&mut view, 70).contains(&" ▾ 4 idle projects".to_owned()));
         view.key(&key(KeyCode::Down), NOW);
         assert_eq!(view.picked().unwrap().lead, "a.lead");
         assert_eq!(text(&mut view, 70)[9], "   ○ a");
         view.key(&key(KeyCode::Left), NOW);
-        assert_eq!(view.pick, Some(Pick::Fold));
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Idle)));
         assert_eq!(text(&mut view, 70).len(), 9);
         assert_eq!(view.key(&key(KeyCode::Tab), NOW), Act::Stay);
         assert_eq!(view.key(&key(KeyCode::Esc), NOW), Act::Close);
@@ -1225,7 +1371,7 @@ mod tests {
         for _ in 0..3 {
             view.key(&KeyEvent::from(KeyCode::Up), NOW);
         }
-        view.fold_open = true;
+        view.open.idle = true;
         assert_eq!(view.picked().unwrap().lead, "books.lead");
         let rows = |view: &mut View| -> Vec<String> {
             (view.lines(70, 8, NOW).iter())
@@ -1536,7 +1682,7 @@ mod tests {
         for _ in 0..2 {
             key(&mut view, KeyCode::Down);
         }
-        assert_eq!(view.pick, Some(Pick::Fold));
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Idle)));
         assert_eq!(key(&mut view, KeyCode::Char('p')), Act::Stay);
     }
 
@@ -1672,5 +1818,211 @@ mod tests {
         assert_eq!(row.spans.last().unwrap().style.fg, None);
         assert_eq!(view.links().len(), 2);
         assert_eq!(key(&mut view, KeyCode::Char('1')), Act::Close);
+    }
+
+    /// The Rulebook's screen with three other leads of folders: two of
+    /// the site's, one quiet for a week, and one of the books' in a
+    /// folder inside the ledger's.
+    fn with_others(here: &str) -> View {
+        let mut projects = rulebook().projects().to_vec();
+        let quiet = NOW - IDLE_AFTER_MS;
+        for (lead, folder, counts, last) in [
+            ("site.lead.billing", "/h/site", (1, 0, 0), NOW),
+            ("site.lead.support", "/h/site", (0, 0, 1), NOW),
+            ("books.lead.ops", "/h/books/ledger/ops", (0, 0, 0), quiet),
+        ] {
+            let mut other = project(lead, "", folder, counts);
+            other.name = lead.replace('.', " ");
+            other.last = last;
+            // A lead of a superlead's folder is a superlead too.
+            other.superlead = lead.starts_with("books.");
+            projects.push(other);
+        }
+        let mut view = View::new(here);
+        view.set(projects, NOW);
+        view
+    }
+
+    #[test]
+    fn other_leads_are_not_projects_and_fold_to_one_row_between_the_projects_and_the_idle_ones() {
+        let mut view = with_others("tally.lead");
+        assert_eq!(
+            text(&mut view, 70),
+            [
+                " projects   ↑↓ pick · enter open · ctrl+f find · esc close",
+                "",
+                " every project · 3 need you · 4 working",
+                "",
+                " ○ Bookkeeping  superlead",
+                "   ● Ledger import         ● 1",
+                "   ? Tally invoices        ? 1  ● 2",
+                " ? Site redesign           ? 1",
+                " ▸ 3 other leads",
+                " ▸ 4 idle projects",
+            ]
+        );
+        // The same rows in whatever order the read lists them.
+        let mut made = with_others("tally.lead");
+        let mut projects = made.projects().to_vec();
+        projects.reverse();
+        made.set(projects, NOW);
+        assert_eq!(text(&mut made, 70), text(&mut view, 70));
+    }
+
+    #[test]
+    fn the_other_leads_open_and_fold_with_the_idle_fold_s_keys_their_quiet_ones_folded_inside() {
+        let mut view = with_others("tally.lead");
+        let key = |view: &mut View, code| view.key(&KeyEvent::from(code), NOW);
+        for _ in 0..2 {
+            key(&mut view, KeyCode::Down);
+        }
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Others)));
+        key(&mut view, KeyCode::Right);
+        let drawn = text(&mut view, 70);
+        assert_eq!(
+            &drawn[8..],
+            [
+                " ▾ 3 other leads",
+                "   ? site lead billing     ? 1",
+                "   ● site lead support     ● 1",
+                "   ▸ 1 idle lead",
+                " ▸ 4 idle projects",
+            ]
+        );
+        // enter on one goes to it; the pane shows its agents.
+        key(&mut view, KeyCode::Down);
+        assert_eq!(view.picked().unwrap().lead, "site.lead.billing");
+        assert_eq!(
+            key(&mut view, KeyCode::Enter),
+            Act::Go("site.lead.billing".into())
+        );
+        // → on the quiet ones' fold opens it, inside the section.
+        for _ in 0..2 {
+            key(&mut view, KeyCode::Down);
+        }
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::OthersIdle)));
+        key(&mut view, KeyCode::Right);
+        let drawn = text(&mut view, 70);
+        assert_eq!(drawn[11], "   ▾ 1 idle lead");
+        assert_eq!(drawn[12], "     ○ books lead ops  superlead");
+        assert_eq!(drawn[13], " ▸ 4 idle projects");
+        // ← inside folds the quiet ones, ← again the section, the pick
+        // on each fold's row in turn.
+        key(&mut view, KeyCode::Down);
+        assert_eq!(view.picked().unwrap().lead, "books.lead.ops");
+        key(&mut view, KeyCode::Left);
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::OthersIdle)));
+        assert_eq!(text(&mut view, 70)[11], "   ▸ 1 idle lead");
+        key(&mut view, KeyCode::Left);
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Others)));
+        assert_eq!(text(&mut view, 70).len(), 10);
+        // enter on an open fold folds it, as on the idle projects'.
+        key(&mut view, KeyCode::Enter);
+        assert_eq!(text(&mut view, 70)[8], " ▾ 3 other leads");
+        key(&mut view, KeyCode::Enter);
+        assert_eq!(text(&mut view, 70)[8], " ▸ 3 other leads");
+        // The idle projects' fold is the last row, as before.
+        key(&mut view, KeyCode::Down);
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Idle)));
+    }
+
+    #[test]
+    fn another_lead_the_window_is_on_opens_the_folds_it_is_in() {
+        let mut view = with_others("site.lead.support");
+        assert_eq!(view.picked().unwrap().lead, "site.lead.support");
+        let drawn = text(&mut view, 70);
+        assert_eq!(drawn[8], " ▾ 3 other leads");
+        assert_eq!(drawn[10], "   ● site lead support     ● 1");
+        assert_eq!(drawn[11], "   ▸ 1 idle lead");
+        let mut view = with_others("books.lead.ops");
+        assert_eq!(view.picked().unwrap().lead, "books.lead.ops");
+        let drawn = text(&mut view, 70);
+        assert_eq!(drawn[11], "   ▾ 1 idle lead");
+        assert_eq!(drawn[12], "     ○ books lead ops  superlead");
+        // It is bold, as the project the window is in is.
+        let lines = view.lines(70, 40, NOW);
+        let bold = lines[12].spans[2].style.add_modifier;
+        assert!(bold.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn find_finds_other_leads_under_their_fold_standing_open() {
+        let mut view = with_others("tally.lead");
+        view.key(
+            &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            NOW,
+        );
+        view.paste("site", NOW);
+        assert_eq!(
+            &text(&mut view, 70)[4..],
+            [
+                " ? Site redesign        ? 1",
+                " ▾ 2 other leads",
+                "   ? site lead billing  ? 1",
+                "   ● site lead support  ● 1",
+            ]
+        );
+        assert_eq!(view.picked().unwrap().lead, "site.lead");
+        view.key(&KeyEvent::from(KeyCode::Esc), NOW);
+        // A quiet one is found too, and keys on the fold move nothing.
+        view.key(
+            &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            NOW,
+        );
+        view.paste("ops", NOW);
+        let drawn = text(&mut view, 70);
+        assert_eq!(
+            &drawn[4..],
+            [" ▾ 1 other lead", "   ○ books lead ops  superlead"]
+        );
+        assert_eq!(view.picked().unwrap().lead, "books.lead.ops");
+        view.key(&KeyEvent::from(KeyCode::Left), NOW);
+        view.key(&KeyEvent::from(KeyCode::Up), NOW);
+        assert_eq!(view.pick, Some(Pick::Fold(Fold::Others)));
+        assert_eq!(view.key(&KeyEvent::from(KeyCode::Enter), NOW), Act::Stay);
+        assert_eq!(text(&mut view, 70), drawn);
+        // Dropped, the section is folded as it was.
+        view.key(&KeyEvent::from(KeyCode::Esc), NOW);
+        assert!(text(&mut view, 70).contains(&" ▸ 3 other leads".to_owned()));
+    }
+
+    #[test]
+    fn another_lead_inside_a_project_s_folder_neither_hangs_under_it_nor_keeps_it_awake() {
+        let mut view = with_others("tally.lead");
+        let mut projects = view.projects().to_vec();
+        // The ledger's project quiet; the other lead in its folder works.
+        projects[2].last = 0;
+        projects[2].counts.working = 0;
+        let ops = (projects.iter_mut())
+            .find(|p| p.lead == "books.lead.ops")
+            .unwrap();
+        ops.last = NOW;
+        view.set(projects, NOW);
+        let drawn = text(&mut view, 70);
+        assert!(!drawn.iter().any(|line| line.contains("Ledger import")));
+        assert!(drawn.contains(&" ▸ 5 idle projects".to_owned()));
+        assert!(drawn.contains(&" ▸ 3 other leads".to_owned()));
+    }
+
+    #[test]
+    fn alt_n_s_order_has_the_projects_then_the_other_leads_then_the_idle_ones() {
+        let view = with_others("tally.lead");
+        let projects = view.projects().to_vec();
+        assert_eq!(
+            order(projects, NOW),
+            [
+                "books.lead",
+                "ledger.lead",
+                "tally.lead",
+                "site.lead",
+                "site.lead.billing",
+                "site.lead.support",
+                "books.lead.ops",
+                "a.lead",
+                "b.lead",
+                "c.lead",
+                "d.lead",
+            ]
+        );
     }
 }
