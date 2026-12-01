@@ -1616,7 +1616,7 @@ approval_mode = "approve"
 Instead of dumping dozens of individual MCP tool schemas into every model prompt, Sonny gives agents **one `exec` tool** running JavaScript in sandboxed QuickJS (no filesystem, network, or timers):
 
 - Call MCP tools via `await tools.mcp__SERVER__TOOL(args)`, filter/transform in JS, and return only what matters via `text(...)` and `image(...)` (up to 20 images / 5 MiB; PNG/JPEG/GIF/WebP auto-scaled to 1568px).
-- **Code mode (`[sonny] code_mode = true`, default):** Exposes the agent's built-in tools (`tools.shell`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch`, `tools.web_fetch`) inside `exec` as well, hiding raw tool schemas via `steps_only`.
+- **Code mode (`[sonny] code_mode = true`, default):** Exposes the agent's built-in tools (`tools.shell`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch`, `tools.web_fetch`) inside `exec` as well, hiding raw tool schemas via `steps_only`, and the agent tools (`tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent`), which stay direct calls too.
 - **Tool discovery & limits:** `ALL_TOOLS` and `tools.tool_search(query)` find tools beyond the 3,000-token TypeScript header; `store`/`load` persist small values between scripts. Limits: 256 MiB heap, 10m timeout (overridable with `// @exec: {"max_output_tokens": 1000, "timeout_ms": 60000}`), 10k-token return (full output saved to disk up to 1 GiB for 7 days), 8 concurrent in-script calls, 16 MiB per call result.
 - **Shared server pool:** `sonny-tool-host` maintains one connection per server across all agents (started on first call, stopped after 10 idle minutes) and caches tool schemas in `~/.agent/sonny/mcp`.
 - **Outside agents (`sonny mcp exec SCRIPT`, or `-` for stdin):** Runs one such script as the person, each `text()` a line on stdout as it is said, every call on one connection to each server for the whole script, so a lookout source pages a server that keeps cursors per session ([Lookout](LOOKOUT.md#sources-that-call-mcp-tools)).
@@ -1766,7 +1766,9 @@ script the agent's own tools too: `tools.shell`, `tools.read`,
 `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as
 far as the agent has them, and its model is shown `exec` in their place
 (the daemon's `steps_only` setting, `"*"`, on every agent Sonny makes or
-opens). The daemon runs each such call as a step of the `exec` call, decided
+opens). Its agent tools are on `tools` as well, `tools.send_message`,
+`tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent` and
+`tools.close_agent`, and stay direct calls too. The daemon runs each such call as a step of the `exec` call, decided
 as the same call from the model would be: the agent's rules, sandbox and
 approvals, its audit row and its stop. A command runs in the foreground,
 and one of them runs at a time. The script's result names its calls by

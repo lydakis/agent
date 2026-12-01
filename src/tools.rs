@@ -31,9 +31,28 @@ mod schema;
 mod terminal;
 pub use patch::Patch;
 /// The daemon's tools a script may run as daemon steps (`run_step`): every
-/// one but those [`Tool::direct_only`] keeps for the model's own calls. A
-/// bot's `steps_only` entry `"*"` stands for these.
-pub const STEP_TOOLS: [&str; 8] = [
+/// one but those [`Tool::direct_only`] keeps for the model's own calls.
+pub const STEP_TOOLS: [&str; 13] = [
+    "shell",
+    "echo",
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "web_fetch",
+    "write_stdin",
+    "send_message",
+    "list_agents",
+    "pause_agents",
+    "spawn_agent",
+    "close_agent",
+];
+/// The step tools a bot's `steps_only` entry `"*"` stands for: its shell
+/// and file tools, which code mode keeps for scripts. Its agent tools,
+/// steps too, stay shown as direct calls, as Codex's multi-agent tools
+/// stay direct when its code mode reaches them
+/// (`multi_agent_tools_in_code_mode`).
+pub const STAR_TOOLS: [&str; 8] = [
     "shell",
     "echo",
     "read",
@@ -122,7 +141,9 @@ enum Tool {
 impl Tool {
     /// Why the tool is a direct call only and never a step of a script: the
     /// class Codex keeps out of its scripts (`ToolExposure`,
-    /// codex-rs/tools/src/tool_executor.rs). Every other tool is a step.
+    /// codex-rs/tools/src/tool_executor.rs). Every other tool is a step,
+    /// the agent tools too, as Codex's are with
+    /// `multi_agent_tools_in_code_mode`.
     fn direct_only(self) -> Option<&'static str> {
         match self {
             Tool::Wait => {
@@ -134,8 +155,8 @@ impl Tool {
             | Tool::ListAgents
             | Tool::PauseAgents
             | Tool::SpawnAgent
-            | Tool::CloseAgent => Some("an agent tool, as Codex's agents namespace"),
-            Tool::Echo
+            | Tool::CloseAgent
+            | Tool::Echo
             | Tool::Shell
             | Tool::Read
             | Tool::Write
@@ -5298,6 +5319,18 @@ mod tests {
             );
         }
         assert!(STEP_TOOLS.iter().all(|name| Tool::parse(name).is_some()));
+        // `"*"` stands for steps only, and never the agent tools.
+        assert!(STAR_TOOLS.iter().all(|name| STEP_TOOLS.contains(name)));
+        for agents in [
+            Tool::SendMessage,
+            Tool::ListAgents,
+            Tool::PauseAgents,
+            Tool::SpawnAgent,
+            Tool::CloseAgent,
+        ] {
+            assert!(STEP_TOOLS.contains(&agents.name()));
+            assert!(!STAR_TOOLS.contains(&agents.name()));
+        }
     }
 
     #[test]

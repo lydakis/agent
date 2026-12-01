@@ -113,11 +113,14 @@ Some nested tools may be omitted from this description. They are still available
 
 Use `await tools.tool_search({query: "...", limit: 8})` for BM25-ranked discovery of tools, a tool named exactly first (up to `limit` matches; 8 by default). It returns `{tools: [{name, description}]}` with callable names and full TypeScript declarations. Print results with `text()` and inspect unfamiliar declarations before calling `tools[result.name](arguments)` in a later execution."#;
 
-/// In code mode, the agent's own tools, which its model is shown only
-/// here: the daemon runs each call as a step of the `exec` call, decided
-/// and recorded as the same call from the model would be.
+/// In code mode, the agent's own tools on `tools`: its shell and file
+/// tools, which its model is shown only here, and its agent tools, which
+/// it keeps as direct calls too. The daemon runs each call as a step of
+/// the `exec` call, decided and recorded as the same call from the model
+/// would be.
 const DAEMON_TOOLS: &str = r#"# This agent's own tools
 Your shell and file tools are on `tools` too, and only there: `tools.shell`, `tools.write_stdin`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as far as you have them. Each runs as its own call would, in your folder, under the same rules, sandbox and approvals, and resolves to a `CallToolResult` whose text is what the tool returns (`tools.shell`'s is JSON with `stdout`, `stderr` and `exit_code`, each stream whole: one too large for the reply is `null`, and `stdout_file` or `stderr_file` names the file that holds it, or `stdout_artifact` or `stderr_artifact` its copy for `tools.read`'s `artifact`, with `stdout_dropped` or `stderr_dropped` counting the bytes none holds); one that fails resolves with `isError: true`. A command runs until it exits, unless its `timeout_ms` ends it, and the script's time stops meanwhile; one runs at a time. With `background: true` it starts apart and resolves at once to its `proc:N` handle, which you `wait` on as a direct call's: hand the handle back with `text()`. With `detach: true` it resolves at once to its handle and `pid`, and outlives your turn. With `tty: true` it runs in a terminal and resolves to what it wrote within `yield_time_ms`, with its handle while it runs, which `tools.write_stdin` types into, reads or kills. `ALL_TOOLS` has their full declarations and descriptions.
+Your agent tools are on `tools` too: `tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent` and `tools.close_agent`, as far as you have them. Each is the same call as its direct one, which you still have.
 ```ts
 declare const tools: {
   {SHELL}
@@ -127,6 +130,11 @@ declare const tools: {
   edit(args: { path: string; old: string; new: string; replace_all?: boolean }): Promise<CallToolResult>;
   apply_patch(args: { input: string }): Promise<CallToolResult>;
   web_fetch(args: { url: string }): Promise<CallToolResult>;
+  send_message(args: { to: string; message: string; interrupt?: boolean; schema?: { [key: string]: unknown }; quote?: string[]; replaces?: string; request_id?: string }): Promise<CallToolResult>;
+  list_agents(args: { name?: string; running?: boolean; closed?: boolean; approvals?: boolean; after?: string | number; limit?: number }): Promise<CallToolResult>;
+  pause_agents(args: { reason: string }): Promise<CallToolResult>;
+  spawn_agent(args: { name: string; message: string; instructions?: string; agents?: boolean; profile?: string; model?: string; effort?: string; fork?: boolean; checkpoint?: number; expire_ms?: number; workspace?: string; settings?: { [key: string]: unknown }; budget_tokens?: number; budget_counts?: "tokens" | "work"; turn_budget_tokens?: number; compaction_instructions?: string; compaction_model?: string; fallback?: string; approve?: string[]; approver?: string; approve_expire_ms?: number; quote?: string[]; schema?: { [key: string]: unknown }; request_id?: string }): Promise<CallToolResult>;
+  close_agent(args: { name?: string; names?: string[]; no_turn_since_ms?: number; after?: string; limit?: number }): Promise<CallToolResult>;
 };
 ```"#;
 
@@ -160,7 +168,7 @@ pub fn code_mode() -> bool {
 }
 
 /// The `steps_only` setting `config` gives Sonny's agents: in code mode,
-/// every daemon tool that runs as a step, kept for `exec`; otherwise none,
+/// the daemon's shell and file tools, kept for `exec`; otherwise none,
 /// so an agent made by one in code mode shows its tools again.
 pub fn steps_only(config: &agent_client::config::Config) -> Value {
     match config.sonny.code_mode {

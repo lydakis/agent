@@ -225,6 +225,8 @@ struct Running {
     store: Store,
     /// What starts a background command and records its end, as a turn's.
     lifts: turn::Lifts,
+    /// What an agent tool's step makes a new agent on, as its turn would.
+    providers: Arc<HashMap<String, agent_runtime::provider::Provider>>,
 }
 
 impl Steps {
@@ -816,6 +818,7 @@ impl Service {
                 handles: self.handles.clone(),
                 failures: self.background_failures.clone(),
             },
+            providers: self.providers.clone(),
         };
         let (registry, serial) = (self.registry.clone(), flight.serial);
         self.steps.jobs.spawn(async move {
@@ -1265,6 +1268,7 @@ async fn run(
         id,
         store,
         lifts,
+        providers,
     } = running;
     let mut stopping = futures_util::FutureExt::fuse(stopping);
     let bot = &capture.bot;
@@ -1656,6 +1660,21 @@ async fn run(
                     .ok_or(Error::new("artifact_not_found"))?,
                 };
                 Ok(Outcome::text(page))
+            }
+            // As the same call made directly: the bot's request of the
+            // daemon, as itself, sent from this turn, keyed by the step.
+            Prepared::Agents(asked) => {
+                let call = turn::AgentCall {
+                    bot: &bot.name,
+                    bot_id: bot.bot_id,
+                    turn,
+                    settings: &bot.settings,
+                    store: &store,
+                    registry: &registry,
+                    providers: &providers,
+                    steered: None,
+                };
+                call.agents(&id, &workspace, asked).await
             }
             prepared @ (Prepared::Echo(_)
             | Prepared::Read { .. }
