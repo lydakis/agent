@@ -418,16 +418,17 @@ impl View {
     /// one its own folder is inside of. Another lead of a folder holds
     /// nothing and is held by nothing: it is listed in its own section.
     fn holders(&self) -> Vec<Option<usize>> {
+        let projects: Vec<usize> = (0..self.projects.len())
+            .filter(|at| self.projects[*at].is_project())
+            .collect();
         (self.projects.iter())
             .map(|project| {
                 if !project.is_project() {
                     return None;
                 }
-                (self.projects.iter().enumerate())
-                    .filter(|(_, other)| other.is_project())
-                    .filter(|(_, other)| inside(&project.folder, &other.folder))
-                    .max_by_key(|(_, other)| other.folder.len())
-                    .map(|(at, _)| at)
+                (projects.iter().copied())
+                    .filter(|at| inside(&project.folder, &self.projects[*at].folder))
+                    .max_by_key(|at| self.projects[*at].folder.len())
             })
             .collect()
     }
@@ -435,7 +436,11 @@ impl View {
     /// Which projects fold away: none of whose agents had a turn in seven
     /// days, and that hold no project that had.
     fn idle(&self, now: u64) -> Vec<bool> {
-        let holders = self.holders();
+        self.idle_held(&self.holders(), now)
+    }
+
+    /// [`View::idle`], each project's holder known.
+    fn idle_held(&self, holders: &[Option<usize>], now: u64) -> Vec<bool> {
         let mut idle: Vec<bool> = (self.projects.iter())
             .map(|project| now.saturating_sub(project.last) >= IDLE_AFTER_MS)
             .collect();
@@ -463,7 +468,8 @@ impl View {
     /// standing open, and no other fold.
     pub fn shown(&self, now: u64) -> Vec<Shown> {
         let holders = self.holders();
-        let idle = self.idle(now);
+        let idle = self.idle_held(&holders, now);
+        let project: Vec<bool> = self.projects.iter().map(Project::is_project).collect();
         let keep: Vec<bool> = match (self.finding.as_ref())
             .map(|find| find.query.as_str())
             .filter(|q| !q.is_empty())
@@ -500,21 +506,22 @@ impl View {
             if folded {
                 rows.extend(self.others_shown(&keep, &idle, finding));
             }
-            let member = |at: usize| {
-                self.projects[at].is_project() && keep[at] && (finding || idle[at] == folded)
-            };
-            let mut tops: Vec<usize> = (0..self.projects.len())
-                .filter(|at| member(*at))
-                .filter(|at| holders[*at].is_none_or(|holder| !member(holder)))
-                .collect();
+            let member = |at: usize| project[at] && keep[at] && (finding || idle[at] == folded);
+            // Each member's members under it, gathered in one pass.
+            let mut tops = Vec::new();
+            let mut under: Vec<Vec<usize>> = vec![Vec::new(); self.projects.len()];
+            for at in (0..self.projects.len()).filter(|at| member(*at)) {
+                match holders[at].filter(|holder| member(*holder)) {
+                    Some(holder) => under[holder].push(at),
+                    None => tops.push(at),
+                }
+            }
             order(&mut tops);
             let mut listed = Vec::new();
             let mut stack: Vec<(usize, usize)> = tops.into_iter().rev().map(|at| (at, 0)).collect();
             while let Some((at, depth)) = stack.pop() {
                 listed.push(Shown::Project(at, depth + usize::from(folded)));
-                let mut children: Vec<usize> = (0..self.projects.len())
-                    .filter(|child| member(*child) && holders[*child] == Some(at))
-                    .collect();
+                let mut children = std::mem::take(&mut under[at]);
                 order(&mut children);
                 stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
             }
