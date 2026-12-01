@@ -590,7 +590,7 @@ pub fn main(settings: Settings) -> Result<(), String> {
         None => replace(&settings.store, "lookout")?,
     };
     let Some(_held) = held else {
-        println!("{}", json!({"event": "already_watching"}));
+        say(json!({"event": "already_watching"}));
         return Ok(());
     };
     // Which Sonny this is, for the next one to start to tell.
@@ -766,10 +766,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
         watchers: HashMap::new(),
         rewriting: HashSet::new(),
     };
-    println!(
-        "{}",
-        json!({"event": "watching", "pid": std::process::id()})
-    );
+    say(json!({"event": "watching", "pid": std::process::id()}));
     // Asked to give way, as by another build's lookout: what it still
     // runs stops first, since that one runs it again.
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -793,7 +790,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
         // A daemon restarting is back within moments; one shut down is not,
         // and the client that starts the next daemon starts its lookout.
         if gone.get_or_insert_with(Instant::now).elapsed() >= GONE_AFTER {
-            println!("{}", json!({"event": "daemon_gone"}));
+            say(json!({"event": "daemon_gone"}));
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1088,10 +1085,7 @@ impl Service {
         };
         let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
         if let Err(error) = client.request("follow", follow).await {
-            println!(
-                "{}",
-                json!({"event": "follow_refused", "error": error.code, "after": after})
-            );
+            say(json!({"event": "follow_refused", "error": error.code, "after": after}));
             return;
         }
         for lookout in self.lookouts.values_mut() {
@@ -1142,13 +1136,13 @@ impl Service {
             tokio::select! {
                 event = events.recv() => {
                     let Some(event) = event else {
-                        println!("{}", json!({"event": "disconnected", "cursor": self.cursor}));
+                        say(json!({"event": "disconnected", "cursor": self.cursor}));
                         return;
                     };
                     // Let go of by the daemon, or by this client, for falling
                     // behind: it connects again from its cursor.
                     if event["event"] == "follow_lagged" {
-                        println!("{}", json!({"event": "lagged", "reason": event["reason"]}));
+                        say(json!({"event": "lagged", "reason": event["reason"]}));
                     }
                     let event = whole_call(&client, event).await;
                     // A follow written before the daemon sent this event
@@ -1681,7 +1675,7 @@ impl Service {
         let watched = make_dir(&folder).and_then(|()| watch::Folder::new(&folder));
         match watched {
             Ok(watch) => {
-                println!("{}", json!({"event": "follows_watched"}));
+                say(json!({"event": "follows_watched"}));
                 self.unwatched_why = None;
                 self.follows = Some(watch);
             }
@@ -1689,11 +1683,8 @@ impl Service {
                 // Said once, not at each try on the timer.
                 let why = error.to_string();
                 if self.unwatched_why.as_ref() != Some(&why) {
-                    println!(
-                        "{}",
-                        json!({"event": "follows_unwatched", "why": why,
-                            "rereads_every_s": REREAD.as_secs()})
-                    );
+                    say(json!({"event": "follows_unwatched", "why": why,
+                            "rereads_every_s": REREAD.as_secs()}));
                     self.unwatched_why = Some(why);
                 }
                 self.follows = None;
@@ -1704,7 +1695,7 @@ impl Service {
     /// The folder's watch ended, as when the folder was removed: watched
     /// again if it can be, else read on the timer.
     fn unwatched(&mut self) {
-        println!("{}", json!({"event": "follows_watch_ended"}));
+        say(json!({"event": "follows_watch_ended"}));
         self.follows = None;
         self.watch_follows();
     }
@@ -4013,6 +4004,13 @@ fn gone(had: &[subs::Sub], now: &[subs::Sub]) -> Vec<String> {
         .filter(|had| !now.contains(had))
         .map(|had| had.name.clone())
         .collect()
+}
+
+/// One line of the lookout's own log on its output, with when it
+/// happened: what a lag, a disconnect or a source did is read in time.
+pub(crate) fn say(mut line: Value) {
+    line["at_ms"] = json!(epoch_ms() as u64);
+    println!("{line}");
 }
 
 fn epoch_ms() -> u128 {
