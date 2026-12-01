@@ -982,6 +982,30 @@ class DaemonStepTests(ModelFixture):
         ran = self.reply(client, request, timeout=15)['result']
         self.assertEqual(json.loads(ran['output'])['stdout'], 'lifted\n')
 
+    def test_a_yielded_script_spawns_and_messages_past_its_turn(self):
+        # A script yielded past its turn still makes agents, at the model and
+        # effort its call captured, and sends as the turn it ran in.
+        daemon = 'echo,shell,' + ','.join(AGENT_TOOLS)
+        client = self.client(daemon, settings={'approval_hold_ms': 0})
+        client.request('create', bot='Peer', workspace=str(self.path), tools=['echo'])
+        client, turn = self.script(client=client, tool=dict(EXEC, yields=True),
+                                   bot_tools=['echo', 'shell', *AGENT_TOOLS])
+        lead = client.request('inspect', bot='Lead')['result']
+        self.assertIn('result', client.request('yield_call', bot='Lead', turn=turn, call_id='script-0',
+                                               output='so far'))
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        made = self.step(client, turn, step='s', name='spawn_agent',
+                         arguments={'name': 'Helper', 'message': 'start'})['result']
+        self.assertFalse(made['failed'], made)
+        helper = client.request('inspect', bot='Helper')['result']
+        self.assertEqual((helper['created_by'], helper['provider'], helper['model'], helper['effort']),
+                         ('Lead', lead['provider'], lead['model'], lead['effort']))
+        sent = self.step(client, turn, step='m', name='send_message',
+                         arguments={'to': 'Peer', 'message': 'after the turn'})['result']
+        self.assertFalse(sent['failed'], sent)
+        [message] = client.request('messages', bot='Peer', after=0)['result']['messages']
+        self.assertEqual(message['from'], {'bot': 'Lead', 'turn': turn})
+
     def test_a_step_of_a_call_a_message_lifted_waits_past_its_turn(self):
         # A message lifts the call while its step waits on a gate; the turn
         # then ends. The step waits on, as the lifted call does and as a

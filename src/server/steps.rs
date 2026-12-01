@@ -1673,6 +1673,7 @@ async fn run(
                     registry: &registry,
                     providers: &providers,
                     steered: None,
+                    captured: Some((&capture.model, capture.effort.as_deref())),
                 };
                 // Boxed: its future is large, and inline it would grow
                 // every step's, an echo's too.

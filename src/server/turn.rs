@@ -6415,6 +6415,7 @@ impl Turn {
             registry: &self.registry,
             providers: &self.providers,
             steered: Some(&self.lift.notify),
+            captured: None,
         }
     }
 
@@ -6444,6 +6445,10 @@ pub(super) struct AgentCall<'a> {
     /// What ends a wait on a folder that never answers: a turn's steer.
     /// A step has none; its stop ends the wait.
     pub steered: Option<&'a Notify>,
+    /// The model and effort a step's call captured at its first step,
+    /// which a script yielded past its turn still runs at. A direct call
+    /// has none: it reads its running turn's.
+    pub captured: Option<(&'a str, Option<&'a str>)>,
 }
 
 impl AgentCall<'_> {
@@ -6647,15 +6652,21 @@ impl AgentCall<'_> {
                 } else {
                     // Its record, at this turn's own model and effort.
                     let mut me = request(json!({"op":"inspect","bot":self.bot})).await?;
-                    let (bot, turn) = (self.bot.to_owned(), self.turn);
-                    let (_, context) = (self.store)
-                        .op("context", move |db| db.running_context(&bot, turn))
-                        .await?;
-                    if let Some((provider, model)) = context.model.split_once('/') {
+                    let (turn_model, turn_effort) = match self.captured {
+                        Some((model, effort)) => (model.to_owned(), effort.map(str::to_owned)),
+                        None => {
+                            let (bot, turn) = (self.bot.to_owned(), self.turn);
+                            let (_, context) = (self.store)
+                                .op("context", move |db| db.running_context(&bot, turn))
+                                .await?;
+                            (context.model, context.effort)
+                        }
+                    };
+                    if let Some((provider, model)) = turn_model.split_once('/') {
                         me["provider"] = json!(provider);
                         me["model"] = json!(model);
                     }
-                    me["effort"] = json!(context.effort);
+                    me["effort"] = json!(turn_effort);
                     // What the call set itself, which a resend must match;
                     // the rest the daemon derives, from files that may change.
                     let mut asked: Vec<String> = made.keys().cloned().collect();

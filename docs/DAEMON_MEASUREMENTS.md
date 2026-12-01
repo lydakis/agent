@@ -14394,3 +14394,52 @@ lower on head.)
   that schema (at most `MAX_OUTPUT_SCHEMA_BYTES`) and walks it once, copying
   only nodes it changes. It is the request's own schema, which the same
   round already copies into the body, and nothing reaches the store.
+
+## Agent tools run as script steps (#1511)
+
+2026-12-01, Linux container (4 cores), release builds of main 9243672 and
+this branch, alternating. `send_message`, `list_agents`, `pause_agents`,
+`spawn_agent` and `close_agent` now run as steps. Every step's task holds
+one more `Arc` (the providers map), and an agent tool step's call is boxed,
+so it does not grow every other step's future. Objective: a script reaches
+the agent tools as its direct calls do. Guardrails: echo steps and fleet
+step throughput unchanged; the store unchanged; the perf gate set even.
+
+Perf gate set, two alternating rounds per side (medians):
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 38.688 | 37.845 | -2.2% |
+| admission | burst submit p99, ms | 6.186 | 4.982 | -19.5% |
+| completion | release to terminal p99, ms | 12.128 | 13.967 | +15.2% |
+| footprint | idle RSS, MiB | 17.725 | 17.932 | +1.2% |
+| footprint | per idle bot, KiB | 1.952 | 1.882 | -3.6% |
+| footprint | RSS after a turn each, MiB | 34.062 | 34.348 | +0.8% |
+| footprint | CPU per turn, ms | 0.92 | 0.936 | +1.7% |
+| footprint | written to disk per turn, KiB | 44.904 | 46.206 | +2.9% |
+| lifecycle | CPU, s | 0.62 | 0.59 | -4.8% |
+| lifecycle | p95 turn, ms | 594.239 | 581.137 | -2.2% |
+| lifecycle | peak RSS, MiB | 27.961 | 27.867 | -0.3% |
+
+`bench.steps_fleet`, 5 echo steps an agent (medians, per-run range):
+
+| Agents | Measure | Main | Head |
+| ---: | --- | ---: | ---: |
+| 50 | step p50 / p99, ms | 11.0 / 25.0, 9.4 / 25.9 | 9.5 / 26.4, 10.9 / 24.8 |
+| 5,000 | step p50, ms (12 and 8 runs) | 779 (716 to 898) | 791 (728 to 886) |
+| 5,000 | step p99, ms | 1,025 (921 to 1,209) | 1,077 (980 to 1,168) |
+| 5,000 | steps/s | 5,935 (5,272 to 6,322) | 5,711 (5,236 to 6,372) |
+| 10,000 | step p50 / p99, ms (4 runs) | 1,524 / 1,710 | 1,553 / 1,764 |
+| 10,000 | steps/s | 6,145 | 6,068 |
+
+- **The completion and disk rows are noise:** their per-run ranges overlap
+  (completion p99 10.8 to 17.2 on main, 10.2 to 19.1 on head; written per
+  turn 43.4 to 46.0 against 44.2 to 47.2), the store's size is the same,
+  and neither path changed.
+- **The fleet's lean toward main is noise too.** Two copies of the same
+  main binary, alternated with head, four rounds each at 5,000 agents, read
+  p50 816 and 782 ms, p99 1,072 and 997 ms, 5,725 and 6,060 steps/s; head
+  read 764, 1,077 and 5,875, between the two copies on every measure. The
+  run is bound by the store thread (75% of a core in every run, both
+  sides), which does the same 2.0 store jobs a step on both; the runtime
+  thread's share is 36 to 39% on both.
