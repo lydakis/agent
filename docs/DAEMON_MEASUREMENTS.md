@@ -14097,6 +14097,97 @@ Four alternating rounds (`bench.perf_gate`).
   clock tick per run: 0.39 or about 0.78 ms/s, and head drew three of the
   higher reading where base drew two.
 
+## Release 0.11.3 against 0.11.2
+
+0.11.3 is a patch release: 26 pull requests since 0.11.2. Two change
+the daemon: the model's window as the input limit (#1495) and the agent
+tools as code-mode steps (#1511, protocol 107 to 108). The rest change
+Sonny, most of them the lookout (#1490, #1500, #1507, #1509). No schema
+change (116). This measures v0.11.2 (ffa85f4) against the release commit
+25a65e8. Release builds (glibc) on one 4-core Linux container, each side
+its own daemon and Sonny, base and head alternated, and the page cache
+dropped before each run. Each side made its own 10,000-agent seed. The
+benchmark ran right after the release was published.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.11.2 | 0.11.3 |
+| --- | ---: | ---: |
+| window start, s | 0.098 / 0.09 / 0.099 / 0.089 / 0.116 / 0.088 | 0.12 / 0.092 / 0.098 / 0.11 / 0.096 / 0.093 |
+| key p99, ms | 2.71 / 3.18 / 1.46 / 1.19 / 0.94 / 1.54 | 1.78 / 1.87 / 1.29 / 0.88 / 0.91 / 1.02 |
+| turn p50, ms | 48.5 / 48.98 / 48.05 / 48.09 / 48.04 / 48.02 | 49.27 / 48.1 / 48.09 / 48.07 / 48.14 / 48.2 |
+| turn p99, ms | 52.46 / 53.87 / 53.05 / 53.91 / 50.59 / 48.85 | 60.1 / 89.61 / 51.82 / 49.43 / 58.21 / 60.59 |
+| idle daemon PSS, MiB | 18.1 / 18.7 / 18.9 / 18.4 / 18.5 / 18.1 | 18.4 / 18.8 / 18.3 / 19.0 / 18.4 / 18.4 |
+| idle window PSS, MiB | 16.6 / 16.9 / 16.3 / 16.8 / 16.7 / 17.3 | 16.6 / 17.0 / 17.1 / 16.6 / 17.0 / 17.1 |
+| idle window wakeups, /s | 4.5 / 4.5 / 4.6 / 4.5 / 4.5 / 4.6 | 4.6 / 4.6 / 4.5 / 4.6 / 4.5 / 4.7 |
+
+- **Turn p99 is the slowest of 30 turns**, so one slow turn sets it. Four
+  of 0.11.3's first six read above every one of 0.11.2's, so six more
+  rounds a side ran, with each half of the change alone: 0.11.2's Sonny on
+  #1495's daemon (b442af9), and #1507's Sonny (c16597b8) on 0.11.2's
+  daemon. Over twelve rounds 0.11.2 read 48.9 to 69.1 ms (median 53.1) and
+  0.11.3 49.4 to 89.6 (median 57.0); Mann-Whitney z = 1.44, p about 0.15,
+  so within noise. The daemon alone read 51.6 to 53.8 (median 52.4) and
+  the Sonny alone 51.7 to 56.0 (median 54.8) over six rounds. Turn p50 is
+  48 ms on every build.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, two rounds a side.
+
+| Measure | 0.11.2 | 0.11.3 |
+| --- | ---: | ---: |
+| turns finished | 8036 / 7983 | 7837 / 8141 |
+| scripts finished | 957 / 945 | 936 / 973 |
+| windows CPU, % | 4.79 / 4.94 | 5.28 / 4.54 |
+| windows PSS, MiB | 188.1 / 189.6 | 190.5 / 190.5 |
+| daemon CPU, % | 135.47 / 135.36 | 131.44 / 134.44 |
+| daemon PSS, MiB | 37.9 / 36.7 | 36.9 / 37.6 |
+| key p50, ms | 1.35 / 1.2 | 1.27 / 1.24 |
+| key p99, ms | 9.58 / 10.24 | 11.34 / 8.18 |
+| window start p50, ms | 17.17 / 13.49 | 15.56 / 15.21 |
+| window start p99, ms | 87.25 / 90.18 | 90.05 / 76.09 |
+
+Even: every pair overlaps the other side's.
+
+### Lookout
+
+`bench/lookout_scale.py --phases idle,load,restart --load-s 20 --deltas 10
+--delta-ms 50`, as projects x tasks: 5x9 (50 agents), 100x49 (5,000) and
+200x49 (10,000).
+
+| Size | Measure | 0.11.2 | 0.11.3 |
+| --- | --- | ---: | ---: |
+| 5x9 | start, s | 0.1 / 0.1 | 0.1 / 0.1 |
+| 5x9 | lookout CPU over load, s | 0.21 / 0.21 | 0.22 / 0.21 |
+| 5x9 | note delay p95, ms | 1965 / 2079 | 2085 / 1922 |
+| 5x9 | restart replay, s | 0.1 / 0.1 | 0.1 / 0.1 |
+| 100x49 | start, s | 0.7 / 0.7 | 0.7 / 0.8 |
+| 100x49 | lookout CPU over load, s | 3.17 / 3.19 / 2.88 / 2.93 / 3.22 | 3.26 / 3.21 / 3.12 / 2.79 |
+| 100x49 | note delay p95, ms | 3039 / 3032 / 3471 / 3548 / 3385 | 3541 / 3344 / 3690 / 3519 |
+| 100x49 | restart replay, s | 0.34 / 0.34 | 0.35 / 0.34 |
+| 100x49 | daemon CPU over load, s | 33.21 / 33.44 | 32.68 / 32.86 |
+| 200x49 | start, s | 1.91 / 2.02 | 2.01 / 2.01 |
+| 200x49 | lookout CPU over load, s | 2.68 / 3.74 | 2.75 / 2.78 |
+| 200x49 | note delay p95, ms | 4048 / 3704 | 3734 / 3775 |
+| 200x49 | restart replay, s | 1.16 / 0.68 | 1.2 / 1.16 |
+| 200x49 | load peak RSS, MiB | 98.0 / 98.0 | 98.0 / 98.7 |
+| 200x49 | daemon CPU over load, s | 26.84 / 38.28 | 26.56 / 27.05 |
+
+- No note went untold on either side.
+- At 100x49 the first two rounds put 0.11.3's note delay p95 above
+  0.11.2's, so three more ran a side (one of 0.11.3's stopped at setup
+  with `bot_exists` and is left out). The ranges overlap (3032 to 3548
+  against 3344 to 3690), and each run's submit p95, the load's own wait on
+  the daemon, is within 25 ms of its delay: the delay is the load's
+  submits, not the lookout's telling.
+- These runs never lag, so they don't show #1507's checkpoint or #1509's
+  paced replay: a fresh lookout keeps up, and the restart here replays a
+  log it wrote itself. Their own PRs measure them (#1509: 84 reconnects in
+  178 s to none in 7 s on a 500,000-event replay with slow reads).
+
 ## Release 0.11.2 against 0.11.1
 
 0.11.2 is a patch release with one Sonny change (#1481): a lookout's
