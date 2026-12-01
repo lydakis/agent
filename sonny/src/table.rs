@@ -280,7 +280,14 @@ fn grid(
                     Align::Right => (fill, 0),
                     Align::Center => (fill / 2, fill - fill / 2),
                 };
-                spans.push(Span::raw(" ".repeat(before + 1)));
+                spans.push(Span::raw(" "));
+                // A word cut at the end of the cell above goes on here.
+                if line.alignment == Some(crate::transcript::CUT) {
+                    spans.extend(crate::links::cell_cut(widths[c]));
+                }
+                if before > 0 {
+                    spans.push(Span::raw(" ".repeat(before)));
+                }
                 spans.extend(line.spans);
                 spans.push(Span::raw(" ".repeat(after + 1)));
                 spans.push(Span::raw("│").dim());
@@ -295,11 +302,15 @@ fn grid(
     out
 }
 
-/// A cell's text wrapped to `width`, each row's ends trimmed.
+/// A cell's text wrapped to `width`, each row's ends trimmed, a row a
+/// word was cut onto still saying so.
 fn fitted(cell: &Line<'static>, width: usize) -> Vec<Line<'static>> {
     crate::transcript::wrap_cell(cell.clone(), width)
         .into_iter()
-        .map(|line| Line::from(trim_start(line.spans)))
+        .map(|line| Line {
+            alignment: line.alignment,
+            ..Line::from(trim_start(line.spans))
+        })
         .collect()
 }
 

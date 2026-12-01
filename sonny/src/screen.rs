@@ -2440,7 +2440,14 @@ impl Screen {
         if drawn.height == 0 {
             return Vec::new();
         }
-        let cut = |row: usize| self.cut(row);
+        // A row a word goes on in from the row above: in a table's cell
+        // too.
+        let cut = |row: usize| {
+            self.cut(row)
+                || !crate::links::Goes::of(&self.shown[row].line)
+                    .cells
+                    .is_empty()
+        };
         let (top, bottom) = (self.top, self.top + drawn.height as usize);
         let mut from = top;
         while from > 0 && top - from < LINK_ROWS && cut(from) {
@@ -2454,9 +2461,11 @@ impl Screen {
         for (y, shown) in self.shown[from..to].iter().enumerate() {
             rows.set_line(0, y as u16, &shown.line, drawn.width);
         }
-        let cuts: Vec<bool> = (from..to).map(cut).collect();
+        let goes: Vec<crate::links::Goes> = (self.shown[from..to].iter())
+            .map(|shown| crate::links::Goes::of(&shown.line))
+            .collect();
         let mut links: Vec<(u16, u16, u16, String)> = Vec::new();
-        for (x, y, cell) in crate::links::cells(&rows, &cuts, file) {
+        for (x, y, cell) in crate::links::cells(&rows, &goes, file) {
             let row = from + y as usize;
             if !(top..bottom).contains(&row) {
                 continue;
@@ -2485,9 +2494,17 @@ impl Screen {
                 .collect();
             let from = text.width() - text.trim_start().width();
             let to = text.trim_end().width().min(drawn.width as usize);
-            links.retain(|link| link.0 != y || link.3.starts_with(crate::links::AGENT));
+            let (words, others): (Vec<_>, Vec<_>) = (links.drain(..))
+                .partition(|link| link.0 == y && !link.3.starts_with(crate::links::AGENT));
+            links = others;
             if from < to {
                 links.push((y, drawn.x + from as u16, drawn.x + to as u16, url.clone()));
+            }
+            // A button's row keeps the addresses in its words, after it: a
+            // click does what the button does, and the terminal's own link
+            // click opens the address, whole however it was cut.
+            if url.starts_with(BUTTON) {
+                links.extend(words);
             }
         }
         // A picture opens what it was drawn from, bigger, in the pane.
@@ -4859,5 +4876,70 @@ mod tests {
         assert_eq!(screen.links()[1].as_deref(), Some("sonny:fold/1"));
         assert!(screen.put_under(Tag::End(1), Tag::Reactions(1), Some(Line::from("  👍"))));
         assert_eq!(screen.texts()[1], "  👍");
+    }
+
+    #[test]
+    fn an_address_cut_over_a_cards_rows_opens_whole_from_every_part() {
+        // A decision's card, as a lead's window draws it: the question a
+        // button that brings it to the composer, a bar down every row.
+        let url = "https://example.com/lydakis/agent/pull/1489/files#diff-0123456789abcdef";
+        let ask = crate::asks::call(
+            "1/c1",
+            &serde_json::json!({
+                "question": format!("Merge it? See {url} first"),
+                "why": format!("The diff is at {url} and it is long"),
+                "options": [{"label": "Merge", "explanation": format!("Look at {url} then go")}],
+            }),
+        )
+        .unwrap();
+        let card = crate::asks::card(&ask, &crate::asks::State::Open, false, 60);
+        let mut marks: Vec<(usize, Mark)> = (card.question.clone())
+            .map(|row| (row, Mark::Link(format!("{BUTTON}card/1"))))
+            .collect();
+        marks.extend(
+            (card.hangs.into_iter().enumerate()).map(|(row, hang)| (row, Mark::Hangs(hang))),
+        );
+        let mut screen = Screen::default();
+        screen.push_marked(card.rows, marks);
+        let area = Rect::new(0, 0, 60, 12);
+        let mut buf = Buffer::empty(area);
+        screen.render(area, &mut buf, |_| None);
+        let row = |y: u16| (0..60).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(
+            row(1).trim_end(),
+            "┃ https://example.com/lydakis/agent/pull/1489/files#diff-012"
+        );
+        assert_eq!(row(2).trim_end(), "┃ 3456789abcdef first");
+        // Each part of each address, the question's, the why's and the
+        // option's, opens the whole of it; the bar is no part of it.
+        let cells = screen.link_cells(&buf);
+        let mut opened: Vec<(u16, u16, &str)> = (cells.iter())
+            .filter_map(|(x, y, cell)| {
+                let rest = cell.symbol().strip_prefix("\x1b]8;;")?;
+                Some((*x, *y, rest.split('\x1b').next().unwrap()))
+            })
+            .collect();
+        opened.sort_by_key(|(x, y, _)| (*y, *x));
+        assert_eq!(
+            opened.iter().map(|(x, y, _)| (*x, *y)).collect::<Vec<_>>(),
+            [(2, 1), (2, 2), (2, 4), (2, 5), (5, 9), (5, 10)],
+            "{opened:?}"
+        );
+        assert!(opened.iter().all(|(.., opens)| *opens == url), "{opened:?}");
+        // A click on the question still brings it to the composer, on its
+        // address too.
+        for (x, y) in [(5, 0), (10, 2)] {
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+            assert_eq!(
+                screen.mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y)),
+                Some(Action::Open(format!("{BUTTON}card/1")))
+            );
+        }
+        // A click on the why's address opens it, whole.
+        screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4, 5));
+        assert_eq!(
+            screen.mouse(mouse(MouseEventKind::Up(MouseButton::Left), 4, 5)),
+            Some(Action::Open(url.into()))
+        );
     }
 }
