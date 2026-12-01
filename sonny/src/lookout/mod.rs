@@ -3439,6 +3439,11 @@ impl Lookout {
             }
         }
         self.told_subs.retain(|name, _| !gone.contains(name));
+        // What it keeps names its subscriptions: written again when they
+        // changed, not when a reconnect read the same again.
+        if subs != self.subs {
+            self.keep();
+        }
         self.subs = subs;
         self.watch_quiet();
         self.counting();
@@ -3554,19 +3559,26 @@ impl Lookout {
     /// Events still waiting, told through the subscriptions that hear
     /// them now: a source no longer heard is dropped.
     fn rehear(&mut self) {
+        let mut changed = false;
+        let mut rehear = |held: &mut Vec<sources::Heard>, lookout: &Self| {
+            held.retain_mut(|heard| {
+                let subs = lookout.hearing(&heard.event);
+                changed |= subs != heard.subs;
+                heard.subs = subs;
+                !heard.subs.is_empty()
+            });
+        };
         let mut heard = std::mem::take(&mut self.heard);
-        heard.retain_mut(|heard| {
-            heard.subs = self.hearing(&heard.event);
-            !heard.subs.is_empty()
-        });
+        rehear(&mut heard, self);
         self.heard = heard;
         let mut resend = std::mem::take(&mut self.resend);
-        resend.retain_mut(|heard| {
-            heard.subs = self.hearing(&heard.event);
-            !heard.subs.is_empty()
-        });
+        rehear(&mut resend, self);
         self.resend = resend;
-        self.keep();
+        // Written again only when what it holds changed: a reconnect reads
+        // every subscription again, and most hear just what they did.
+        if changed {
+            self.keep();
+        }
     }
 
     /// What waits to be told, or when each source was last told, has
@@ -6161,6 +6173,35 @@ mod tests {
             ..slack("x", false)
         };
         assert_eq!(lookout.hearing(&untopical), ["all"]);
+    }
+
+    /// A reconnect reads every subscription again: a lookout whose
+    /// subscriptions and what it holds are the same writes nothing, so a
+    /// reconnect never rewrites every lead's file; one whose changed does.
+    #[test]
+    fn what_it_holds_is_written_again_only_when_it_changed() {
+        let mut lookout = lookout();
+        lookout.subs.push(hears("chat"));
+        lookout.held = Some(PathBuf::from("/nonexistent/calc.lead.json"));
+        lookout.heard_from(&slack("one", false));
+        assert!(std::mem::take(&mut lookout.dirty));
+        // The same again, as every reconnect reads them.
+        lookout.resubscribed(lookout.subs.clone());
+        lookout.rehear();
+        assert!(!lookout.dirty);
+        assert_eq!(lookout.heard.len(), 1);
+        // Another that hears it too: what waits is heard by both.
+        let mut more = lookout.subs.clone();
+        more.push(hears("also"));
+        lookout.resubscribed(more);
+        lookout.rehear();
+        assert!(std::mem::take(&mut lookout.dirty));
+        assert_eq!(lookout.heard[0].subs, ["chat", "also"]);
+        // None that hears it: it goes.
+        lookout.resubscribed(Vec::new());
+        assert!(std::mem::take(&mut lookout.dirty));
+        lookout.rehear();
+        assert!(lookout.dirty && lookout.heard.is_empty());
     }
 
     #[test]
