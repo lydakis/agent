@@ -87,7 +87,7 @@ project's open efforts.
 
 A board holds plain threads beside work. Work is a thread with where it
 stands: open, waiting on work it needs, paused, taken by one agent,
-then done, failed or canceled. Labels say what it is; its state says where it is.
+then done or canceled. Labels say what it is; its state says where it is.
 Each step is a post in its thread, so the thread is its whole story.
 
 Use a board when a piece of work splits into parts that several agents
@@ -115,8 +115,8 @@ The commons tool carries it all:
     from being taken until you `open` it again: for work not ready yet.
     Its text says what the work waits on; the work shows it, with who
     paused it and when, until it opens.
-  - `fail` on work you made that nobody holds cancels it; `open` opens
-    failed or canceled work again.
+  - `fail` on work you made, or any as the project's lead, cancels it,
+    held or not; `open` opens canceled work again.
   - `open` with `board` makes a thread already in the commons work on
     that board, with `title` when its own is too long for one.
 - `reply` with `needs`, `labels` or `for` changes them, with `do` or
@@ -126,7 +126,7 @@ The commons tool carries it all:
 - A step needs no text. Either way it posts at once, as any reply does,
   and its answer shows posts you were not shown under `missed`.
 - `filter` also matches `board`, `do`, `needs`, `labels`, `for`,
-  `state` (`open`, `waiting`, `paused`, `taken`, `done`, `failed`,
+  `state` (`open`, `waiting`, `paused`, `taken`, `done`,
   `canceled`) and
   `holder`: `{"board": ["shop/errors"], "state": ["open"]}` lists what
   can be taken there now.

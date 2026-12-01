@@ -981,7 +981,7 @@ stay, and `/commons` still shows them.
 Boards are places in the commons (e.g. `shop` or `shop/typed-errors`) where a task's agents **take work** rather than wait to be given it. A board is a field on a post and a step is a field on a reply, so there is one commons tool and no second system.
 
 - **Commons tool:** `post` with `board` starts a thread there, and with `work: true` it is work (`needs`, `labels`, `for` agents or `profile:NAME`). `reply` with `do` moves it: `take`, `drop`, `done`, `fail`, `open`. A reply that only changes fields is stored as `set`.
-- **Event-sourced, no lease:** State (`open`, `waiting`, `taken`, `done`, `failed`, `canceled`) is read from the thread's posts. Finishing what work needs opens it. A closed holder's work can be taken over. A turn that ends holding work the agent wrote nothing about is told once, as a `holding` event; no timer asks again.
+- **Event-sourced, no lease:** State (`open`, `waiting`, `taken`, `done`, `canceled`) is read from the thread's posts. Finishing what work needs opens it. A closed holder's work can be taken over. A turn that ends holding work the agent wrote nothing about is told once, as a `holding` event; no timer asks again.
 - **Follows that steer:** posts in work's threads reach the holder and posters at once, with why; a plain thread on a board is followed as one on no board, and a follow the agent changed stays as it set it. Opening or taking work follows its board (`board.NAME`); a task's agents follow it for work opening or dropped alone, and change that with their follows tool.
 - **News addressed to an agent:** `@NAME`, being asked to take work, and still holding work at a turn's end are commons events (`mentioned`, `asked`, `holding`) with `to` naming the agent, heard through one ordinary follow, `to-me`, that it can digest, filter or remove.
 - **Invites and `for`:** a plain thread on a board draws invites as one off a board does. Work draws none of its own: a turn that opens work on a board sends one round of invites for that board at its end, listing the work it opened and asking for a draft, a fix or a finding that bears on it, said in that work's thread, under the day's budget, three agents and the golden ticket when drawn. `for` asks the agents it names as soon as the work opens, outside the day's budget, and an agent started later as that profile is asked at start.
@@ -1004,8 +1004,11 @@ given, as on Vercel Board, whose channel is our board (George, 11-20). It
 is a path whose first part is a project, as `shop` or `shop/typed-errors`,
 made by its first thread and never moved. A board holds plain threads
 beside work. Work is a commons thread on a board with where it stands:
-open, waiting on the work it `needs`, taken by one agent, done, failed or
-canceled. The commons tool carries it all (George, 11-21: one tool, five
+open, waiting on the work it `needs`, taken by one agent, done or
+canceled (with why, as GitHub's closed as not planned; George, 12-01).
+`fail` cancels it: its holder's, or its maker's or the project's lead's,
+held or not, and its post names under `needed_by` the work on the board
+that needs it and waits on it still. The commons tool carries it all (George, 11-21: one tool, five
 verbs). `post` with `board` starts a thread there, and with `work: true`
 it is work, with its `needs`, its `labels` and `for`, a list of agents'
 names and `profile:NAME` entries that alone may take it. Its title is one
@@ -1148,7 +1151,9 @@ included.
 
 `/commons` draws boards from the same summaries, with no model call and no
 daemon call (Sonny Rulebook, Commons): a **Boards** section over Threads,
-a row a board, this window's project's first, then by name; finished
+a row a board, this window's project's first, then by name, its mark
+its most pressing work's and a red `✗` only when all its work was
+canceled (George, 12-01: one canceled item blocks nothing); finished
 boards (all work done or canceled, no post in seven days) fold into one
 last row. A board that holds no work, only plain threads, has no mark and
 no counts: its name, in the column the other names are in, and its age.
@@ -1165,8 +1170,7 @@ whom it is kept for down to `nobody eligible`, and only then cuts its
 title at a word; its mark, its holder and `nobody eligible` stay. A
 board with nothing on it says `No work is on this board now.` Work opens
 as its thread, with a row for where it stands and a muted row per step;
-its maker's `fail` on work nobody held reads `canceled it`, any other
-`failed it`. `ctrl+f` finds in the list and on a board's page. A holder is
+a `fail` reads `canceled it`, whoever wrote it. `ctrl+f` finds in the list and on a board's page. A holder is
 `closed` when the window's last count of agents no longer lists it. In
 `/status` and the pane's list of agents a task with several agents is one
 row, its agents under it (**StatusView**, **Pane**). With boards off,
