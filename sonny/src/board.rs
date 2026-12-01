@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// What an agent does to work, as a reply's `do`: open it, take it, drop
-/// it back, close it done or failed, or pause it until it is opened again.
+/// it back, close it done or canceled, or pause it until it is opened again.
 pub const VERBS: [&str; 6] = ["open", "take", "drop", "done", "fail", "pause"];
 
 /// The most of work's title, as of a task's: its verb first.
@@ -45,6 +45,10 @@ pub const PAUSE_NOTE: &str = "Nothing reopens this for you. Follow what it waits
 
 /// Names a label never takes: what Sonny writes of work.
 pub const PROTECTED: [&str; 7] = ["state", "holder", "board", "by", "project", "at", "do"];
+
+/// What a `fail` post names: the work on its board that needs the work it
+/// canceled, open or paused, which waits on it still.
+pub const NEEDED_BY: &str = "needed_by";
 
 /// How `for` names a profile rather than an agent.
 pub const PROFILE: &str = "profile:";
@@ -89,8 +93,8 @@ pub fn valid_board(board: &str) -> Result<(), String> {
 /// a board in its `event`: work opening (new, open again, or its needs
 /// met), taken, dropped, settling, a plain thread starting there, the
 /// board's last work settling, and work paused.
-pub const EVENTS: [&str; 9] = [
-    "opened", "taken", "dropped", "done", "failed", "canceled", "posted", "emptied", "paused",
+pub const EVENTS: [&str; 8] = [
+    "opened", "taken", "dropped", "done", "canceled", "posted", "emptied", "paused",
 ];
 
 /// A pattern every event of the commons matches, as a steer: each post,
@@ -262,10 +266,7 @@ pub fn event_of(posts: &[Value], n: usize, thread: &str) -> &'static str {
         Some("drop") => "dropped",
         Some("done") => "done",
         Some("pause") => "paused",
-        Some("fail") => match standing(&posts[..=n]).is_some_and(|it| it["state"] == "canceled") {
-            true => "canceled",
-            false => "failed",
-        },
+        Some("fail") => "canceled",
         Some("open" | "set") if opens => "opened",
         Some("open") => "waiting",
         Some(_) => "set",
@@ -305,13 +306,14 @@ pub fn valid_title(title: &str) -> Result<(), String> {
 
 /// Where the work a thread's posts make stands, from its marked posts in
 /// order: None for a thread no `open` made work. Its `state` is open,
-/// paused, taken, done, failed or canceled; whether an open one waits on its
+/// paused, taken, done or canceled; whether an open one waits on its
 /// needs is [`waiting`]'s, which knows the other work.
 ///
 /// `{board, state, by, by_id?, at, labels, needs, for?, title?, holder?, holder_id?, result?,
 /// branch?, commit?, uncommitted?, paused_by?, paused_at?, paused_why?}`: `by` made it, as the
 /// daemon knew it by `by_id`, `at` is its last step's time, `holder` holds taken work and did done
-/// or failed work, `result` is a closing post's text, `branch`, `commit` and `uncommitted` the
+/// work, or held canceled work as it was canceled, `result` is a closing post's text (why, for
+/// canceled work), `branch`, `commit` and `uncommitted` the
 /// checkout a done post recorded ([`MADE`]), `paused_by`, `paused_at` and `paused_why` who paused
 /// paused work, when, and what its pause post said ([`PAUSED`]), and `title` is the short one a
 /// reply opening a thread already there gave it.
@@ -341,10 +343,6 @@ pub fn standing(posts: &[Value]) -> Option<Value> {
         let Some(it) = item.as_mut().and_then(Value::as_object_mut) else {
             continue;
         };
-        let unheld = matches!(
-            it.get("state").and_then(Value::as_str),
-            Some("open" | "paused")
-        );
         let mut set = |key: &str, value: Value| _ = it.insert(key.to_owned(), value);
         match action {
             "open" if !made => {
@@ -374,9 +372,9 @@ pub fn standing(posts: &[Value]) -> Option<Value> {
                 set("paused_at", post["at"].clone());
                 set("paused_why", post["text"].clone());
             }
-            // Its maker's fail while nobody holds it takes it back.
+            // Work that won't be done, with why: one state, whoever fails it.
             "fail" => {
-                set("state", json!(if unheld { "canceled" } else { "failed" }));
+                set("state", json!("canceled"));
                 set("result", post["text"].clone());
             }
             _ => {}
@@ -419,25 +417,6 @@ pub fn standing(posts: &[Value]) -> Option<Value> {
         it.retain(|_, value| !value.is_null());
     }
     item
-}
-
-/// For each of a thread's posts, whether it is a `fail` that canceled
-/// its work: its maker's, while no one held it, as [`standing`] reads it.
-/// One pass, so a long thread's page asks no more than its posts.
-pub fn cancels(posts: &[Value]) -> Vec<bool> {
-    let mut unheld: Option<bool> = None;
-    (posts.iter())
-        .map(|post| {
-            let action = post["do"].as_str();
-            let canceled = action == Some("fail") && unheld == Some(true);
-            unheld = match (unheld, action) {
-                (_, Some("open" | "drop")) => Some(true),
-                (Some(_), Some("take" | "done" | "fail")) => Some(false),
-                (now, _) => now,
-            };
-            canceled
-        })
-        .collect()
 }
 
 /// Whether `item` waits: open, with a need that `done` says is not done.
@@ -917,9 +896,9 @@ pub fn reply(
                     if !ours(board) {
                         return Err(not_ours(board, "open work"));
                     }
-                    if !matches!(state, "failed" | "canceled" | "paused") {
+                    if !matches!(state, "canceled" | "paused") {
                         return Err(format!(
-                            "work_invalid: {thread} is {state}; open only paused, failed or canceled work"
+                            "work_invalid: {thread} is {state}; open only paused or canceled work"
                         ));
                     }
                     // Who paused it says when it is ready: its maker or the lead.
@@ -1048,12 +1027,33 @@ pub fn reply(
                     }
                 }
                 Some("fail") => {
-                    let unheld = matches!(state, "open" | "paused");
-                    if !(holds || (unheld && made_it)) {
+                    // Work that won't be done: its holder says so, or its
+                    // maker or a lead of the board's project, held or not.
+                    if !matches!(state, "open" | "paused" | "taken") {
+                        return Err(format!("work_closed: {thread} is {state}"));
+                    }
+                    if !(holds || made_it || leads) {
                         return Err(format!(
-                            "work_not_holder: only {thread}'s holder fails it, or its maker while nobody holds it{}",
-                            holder.map_or(String::new(), |h| format!("; {h} holds it"))
+                            "work_not_holder: only {thread}'s holder{}, its maker or the project's lead cancels it",
+                            holder.map_or(String::new(), |h| format!(", {h},"))
                         ));
+                    }
+                    // The work on its board that needs it, which waits on
+                    // it still: its post names them, so who follows hears.
+                    let mut needed: Vec<&str> = (items.iter())
+                        .filter(|(name, item)| {
+                            let item = &item["work"];
+                            name != thread
+                                && item["board"] == board
+                                && matches!(item["state"].as_str(), Some("open" | "paused"))
+                                && (item["needs"].as_array().into_iter().flatten())
+                                    .any(|need| need == thread)
+                        })
+                        .map(|(name, _)| name.as_str())
+                        .collect();
+                    needed.sort_unstable();
+                    if !needed.is_empty() {
+                        post[NEEDED_BY] = json!(needed);
                     }
                 }
                 Some(_) => unreachable!("do is one of VERBS"),
@@ -1302,8 +1302,7 @@ pub const STEPS_RENAMED: &str = "board-steps-renamed";
 
 /// Every step post in `~/.agents/commons` says it with today's verbs, once
 /// for this HOME: `add`, `item` and `reopen` are `open`, `claim` is
-/// `take`, `release` is `drop`, `cancel` is `fail` (which its maker's on
-/// work nobody holds is), `label` and `assign` are `set`, and a `for`
+/// `take`, `release` is `drop`, `cancel` is `fail`, `label` and `assign` are `set`, and a `for`
 /// naming one agent or profile is the list naming both as they are named
 /// now. The board skill, in the commons skill now, goes. A thread that
 /// will not be written is tried again next time.
@@ -1751,7 +1750,7 @@ mod tests {
         let home = home("thread");
         send(
             &home,
-            "shop.lead",
+            "shop.w2",
             "shop",
             None,
             false,
@@ -1766,15 +1765,8 @@ mod tests {
         assert_eq!(w1(open.clone()).unwrap()["work"]["state"], "open");
         assert!(w1(open).unwrap_err().starts_with("work_invalid"));
         // Its maker, w1, cancels it; the thread's starter does not.
-        let lead = send(
-            &home,
-            "shop.lead",
-            "shop",
-            None,
-            false,
-            act("flaky", "fail"),
-        );
-        assert!(lead.unwrap_err().starts_with("work_not_holder"));
+        let starter = send(&home, "shop.w2", "shop", None, false, act("flaky", "fail"));
+        assert!(starter.unwrap_err().starts_with("work_not_holder"));
         assert_eq!(
             w1(act("flaky", "fail")).unwrap()["work"]["state"],
             "canceled"
@@ -1804,14 +1796,19 @@ mod tests {
     }
 
     #[test]
-    fn failed_work_opens_again_and_dropped_work_is_open() {
+    fn canceled_work_opens_again_and_dropped_work_is_open() {
         let home = home("reopen");
         let w1 = |args| send(&home, "shop.w1", "shop", None, false, args);
         w1(work("store", "Type the store errors", json!({}))).unwrap();
         w1(act("store", "take")).unwrap();
         assert_eq!(w1(act("store", "drop")).unwrap()["work"]["state"], "open");
         w1(act("store", "take")).unwrap();
-        assert_eq!(w1(act("store", "fail")).unwrap()["work"]["state"], "failed");
+        let mut fail = act("store", "fail");
+        fail["reply"]["text"] = json!("The API refuses it.");
+        let canceled = w1(fail).unwrap();
+        assert_eq!(canceled["work"]["state"], "canceled");
+        assert_eq!(canceled["work"]["result"], "The API refuses it.");
+        assert_eq!(canceled["work"]["holder"], "shop.w1");
         assert!(open_names(&home).is_empty());
         assert_eq!(w1(act("store", "open")).unwrap()["work"]["state"], "open");
         assert_eq!(open_names(&home), ["store"]);
@@ -2136,7 +2133,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_work_opens_again_only_while_no_other_holds_its_title() {
+    fn canceled_work_opens_again_only_while_no_other_holds_its_title() {
         let home = home("reopen-title");
         let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
         lead(work("store", "Type the store errors", json!({}))).unwrap();
@@ -2367,6 +2364,120 @@ mod tests {
         let _ = news.mark_read();
         assert!(commons::news(&home, &cursor).lines.is_empty());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn its_holder_maker_or_lead_cancels_work_held_or_not_and_no_one_else() {
+        let home = home("fail-who");
+        let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
+        let w1 = |args| send(&home, "shop.w1", "shop", None, false, args);
+        let w2 = |args| send(&home, "shop.w2", "shop", None, false, args);
+        // Its maker cancels it from a live holder, saying why.
+        w1(work("store", "Type the store errors", json!({}))).unwrap();
+        w2(act("store", "take")).unwrap();
+        let mut fail = act("store", "fail");
+        fail["reply"]["text"] = json!("No longer needed.");
+        let canceled = w1(fail).unwrap();
+        assert_eq!(canceled["work"]["state"], "canceled", "{canceled}");
+        assert_eq!(canceled["work"]["result"], "No longer needed.");
+        // The project's lead does too, work it did not make.
+        w1(work("api", "Type the api errors", json!({}))).unwrap();
+        w2(act("api", "take")).unwrap();
+        assert_eq!(
+            lead(act("api", "fail")).unwrap()["work"]["state"],
+            "canceled"
+        );
+        // Another agent of the project neither holds nor made it.
+        w1(work("cli", "Type the cli errors", json!({}))).unwrap();
+        w1(act("cli", "take")).unwrap();
+        let refused = w2(act("cli", "fail")).unwrap_err();
+        assert!(refused.starts_with("work_not_holder"), "{refused}");
+        assert!(refused.contains("shop.w1"), "{refused}");
+        // Nor does a lead of another project.
+        let other = send(&home, "mail.lead", "mail", None, false, act("cli", "fail"));
+        assert!(other.unwrap_err().starts_with("work_not_holder"));
+        // Done work is over: no one fails it after.
+        w1(act("cli", "done")).unwrap();
+        let closed = lead(act("cli", "fail")).unwrap_err();
+        assert!(closed.starts_with("work_closed"), "{closed}");
+        let again = lead(act("store", "fail")).unwrap_err();
+        assert!(again.starts_with("work_closed"), "{again}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_fail_names_the_work_that_needs_it_and_leaves_that_work_be() {
+        let home = home("needed-by");
+        let cursor = home.join("cursor");
+        let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
+        lead(work("store", "Type the store errors", json!({}))).unwrap();
+        lead(work("api", "Type the api errors", json!({}))).unwrap();
+        lead(work(
+            "enum",
+            "Remove the enum",
+            json!({"needs": ["store", "api"]}),
+        ))
+        .unwrap();
+        lead(work("docs", "Write the docs", json!({"needs": ["store"]}))).unwrap();
+        lead(act("docs", "pause")).unwrap();
+        lead(work(
+            "cli",
+            "Type the cli errors",
+            json!({"needs": ["api"]}),
+        ))
+        .unwrap();
+        let _ = commons::news(&home, &cursor).mark_read();
+        let w1 = |args| send(&home, "shop.w1", "shop", None, false, args);
+        w1(act("store", "take")).unwrap();
+        let mut fail = act("store", "fail");
+        fail["reply"]["text"] = json!("The schema is gone.");
+        w1(fail).unwrap();
+        let posts = commons::posts(&commons::dir(&home).join("store.jsonl")).unwrap();
+        // Waiting and paused work that needs it, not work that needs other work.
+        assert_eq!(posts.last().unwrap()[NEEDED_BY], json!(["docs", "enum"]));
+        let news = commons::news(&home, &cursor);
+        let line: Value = (news.lines.iter())
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|line| line["event"] == "canceled")
+            .unwrap();
+        assert_eq!(line["topic"], "store");
+        assert_eq!(line[NEEDED_BY], json!(["docs", "enum"]));
+        let text = line["text"].as_str().unwrap();
+        assert!(
+            text.ends_with("The schema is gone.\nneeded by docs, enum"),
+            "{text}"
+        );
+        let _ = news.mark_read();
+        // That work stays as it was: nothing reopens or settles it.
+        let enum_ = commons::posts(&commons::dir(&home).join("enum.jsonl")).unwrap();
+        assert_eq!(standing(&enum_).unwrap()["state"], "open");
+        let docs = commons::posts(&commons::dir(&home).join("docs.jsonl")).unwrap();
+        assert_eq!(standing(&docs).unwrap()["state"], "paused");
+        // Nothing waits on it: the post names nothing.
+        lead(act("api", "fail")).unwrap();
+        let api = commons::posts(&commons::dir(&home).join("api.jsonl")).unwrap();
+        assert_eq!(api.last().unwrap()[NEEDED_BY], json!(["cli", "enum"]));
+        lead(act("cli", "fail")).unwrap();
+        let cli = commons::posts(&commons::dir(&home).join("cli.jsonl")).unwrap();
+        assert!(cli.last().unwrap()[NEEDED_BY].is_null());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_holder_s_fail_written_before_reads_canceled() {
+        // As a store before this change has it: the holder failed it.
+        let posts = [
+            json!({"by": "shop.lead", "at": 1, "title": "Fix it", "text": "x",
+                "board": "shop/errors", "do": "open", "needs": []}),
+            json!({"by": "shop.w1", "at": 2, "text": "mine", "do": "take"}),
+            json!({"by": "shop.w1", "at": 3, "text": "The API refuses it.", "do": "fail"}),
+        ];
+        let work = standing(&posts).unwrap();
+        assert_eq!(work["state"], "canceled");
+        assert_eq!(work["result"], "The API refuses it.");
+        assert_eq!(work["holder"], "shop.w1");
+        assert_eq!(event_of(&posts, 2, "fix"), "canceled");
+        assert!(!EVENTS.contains(&"failed"));
     }
 
     #[test]
@@ -2845,7 +2956,9 @@ mod tests {
         assert_eq!(named("commons.store").quiet, None);
         assert_eq!(
             named("board.shop.errors").filter,
-            follow("shop/errors", None).filter
+            Some(json!({"board": ["shop/errors"],
+                "event": ["opened", "taken", "dropped", "done", "failed", "canceled",
+                    "posted", "emptied", "paused"]}))
         );
         assert_eq!(named("commons.idea").quiet.as_deref(), Some("1h"));
         // Once: a follow written afterwards as before stays as it is.
