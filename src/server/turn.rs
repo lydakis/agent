@@ -74,10 +74,6 @@ const CATCH_UP_PIECE_NODES: i64 = 1024;
 /// A window budget no view reaches, for reading one whole from its saved
 /// start.
 const UNBOUNDED: i64 = i64::MAX / 4;
-/// The share of the model's window a view may send, Codex's
-/// `effective_context_window_percent`: the rest is headroom for what the
-/// byte estimate misses.
-const USABLE_WINDOW_PERCENT: u128 = 95;
 /// Read-ahead while a body streams: a batch stops at either bound, so the
 /// memory held per in-flight request is a number, not a function of item
 /// sizes. An item larger than the byte bound travels alone.
@@ -1089,8 +1085,8 @@ impl Turn {
         *self.ruled.lock().unwrap_or_else(|e| e.into_inner()) = ruled;
     }
     /// The input limit: the configured envelope, or less once the model's
-    /// usable window comes first. That is Codex's, 95% of the window
-    /// (`effective_context_window_percent`), the rest left as headroom,
+    /// usable window comes first: `usable_window_percent` of it (95 unless
+    /// set, Codex's `effective_context_window_percent`), the rest headroom,
     /// put in view bytes from the bot's last call ([`Turn::estimate`]):
     /// the bytes it sent against the tokens the provider counted, less the
     /// instructions and tools sent beside the view. Before a first call
@@ -1113,7 +1109,8 @@ impl Turn {
         let window = u128::from(*self.window.get()?);
         let estimate = *self.estimate.lock().unwrap_or_else(|e| e.into_inner());
         let (bytes, counted, overhead) = estimate?;
-        let usable = window * USABLE_WINDOW_PERCENT / 100 * u128::from(bytes) / u128::from(counted);
+        let percent = u128::from(self.settings().usable_window_percent());
+        let usable = window * percent / 100 * u128::from(bytes) / u128::from(counted);
         Some((usable.min(usize::MAX as u128) as usize).saturating_sub(overhead))
     }
 

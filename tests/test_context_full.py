@@ -324,6 +324,37 @@ class WindowLimitTests(ModelFixture):
         self.assertEqual((end['status'], end['error']), ('failed', 'provider_context_full'), end)
         self.assertEqual(self.sent(), [])
 
+    def test_a_bot_sets_the_share_of_the_window_it_may_send(self):
+        # A 40 KB message on a 60,000-token window: within Codex's 95%, it
+        # goes; at 50%, it is past the usable window, so it does not.
+        for percent, sent in ((None, True), (50, False)):
+            with self.subTest(usable_window_percent=percent):
+                settings = {'context_windows': {'openai/*': self.WINDOW}}
+                if percent:
+                    settings['usable_window_percent'] = percent
+                client = self.client(tools='shell', settings=settings)
+                bot = f'Lead{percent}'
+                client.request('create', bot=bot, workspace=str(self.path), tools=['shell'])
+                expected = 95 if percent is None else percent
+                record = client.request('inspect', bot=bot)['result']
+                self.assertEqual(record['settings']['usable_window_percent'], expected)
+                turn = client.request('submit', bot=bot, request_id='0', prompt='hello')['result']['message']
+                self.assertEqual(client.finished(turn, timeout=30)['data']['status'], 'completed')
+                self.sent()
+                turn = client.request('submit', bot=bot, request_id='1',
+                                      prompt='x' * 40_000)['result']['message']
+                end = client.finished(turn, timeout=30)['data']
+                if sent:
+                    self.assertEqual(end['status'], 'completed', end)
+                    self.assertEqual(len(self.sent()), 1)
+                else:
+                    self.assertEqual((end['status'], end['error']), ('failed', 'provider_context_full'), end)
+                    self.assertEqual(self.sent(), [])
+                client.close()
+        error = self.client().request('create', bot='Bad', workspace=str(self.path),
+                                      settings={'usable_window_percent': 0})['error']
+        self.assertEqual(error, 'invalid_setting')
+
 
 if __name__ == '__main__':
     unittest.main()

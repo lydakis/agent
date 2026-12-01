@@ -411,6 +411,12 @@ pub struct Settings {
     /// leaves only the hard limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_turn_compact_percent: Option<u64>,
+    /// The share of the model's context window a request may send, once
+    /// the bot's last call gives its bytes a token: the input limit when
+    /// it comes before `context_bytes`, the rest headroom for what the
+    /// estimate misses. Codex's `effective_context_window_percent`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usable_window_percent: Option<u64>,
     /// After each of its turns finishes, prune the bot to this many turns'
     /// records; none keeps them until an explicit `prune`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -587,6 +593,9 @@ pub fn compact_threshold(window: u64) -> u64 {
 /// The soft limit's percent of the window unless the bot sets
 /// `post_turn_compact_percent`.
 pub const POST_TURN_COMPACT_PERCENT: u64 = 70;
+/// The share of the window a request may send unless the bot sets
+/// `usable_window_percent`: Codex's default.
+pub const USABLE_WINDOW_PERCENT: u64 = 95;
 const MIN_CONTEXT_ITEMS: usize = 2;
 /// Replies in a row the model's cap may cut short before a turn ends on
 /// the last, unless the bot sets `max_drops`.
@@ -625,6 +634,10 @@ impl Settings {
             .unwrap_or(POST_TURN_COMPACT_PERCENT);
         let hard = self.compact_tokens(window)?;
         (percent > 0).then(|| (window * percent / 100).min(hard))
+    }
+    /// The percent of the model's context window a request may send.
+    pub fn usable_window_percent(&self) -> u64 {
+        self.usable_window_percent.unwrap_or(USABLE_WINDOW_PERCENT)
     }
     /// Model calls a turn may make; unset, more than any turn reaches.
     pub fn max_rounds(&self) -> usize {
@@ -792,6 +805,12 @@ impl Settings {
                 "post_turn_compact_percent is a percentage from 0 to 100; 0 turns it off",
             );
         }
+        if self
+            .usable_window_percent
+            .is_some_and(|n| !(1..=100).contains(&n))
+        {
+            return refuse("usable_window_percent is a percentage from 1 to 100");
+        }
         if self.max_rounds == Some(0) {
             return refuse("max_rounds is at least 1");
         }
@@ -920,6 +939,7 @@ impl Settings {
             "compact_keep":self.compact_keep(),"compact_tokens":self.compact_tokens,
             "post_turn_compact_percent":self.post_turn_compact_percent
                 .unwrap_or(POST_TURN_COMPACT_PERCENT),
+            "usable_window_percent":self.usable_window_percent(),
             "keep_turns":self.keep_turns,"max_rounds":self.max_rounds,
             "max_drops":self.max_drops(),
             // Null when never set: the daemon's own limit applies.
@@ -957,7 +977,7 @@ pub fn web(name: &str) -> bool {
     matches!(name, "web_fetch" | "web_search")
 }
 /// Every setting's name, as `create` and `configure` take it.
-pub const SETTINGS: [&str; 31] = [
+pub const SETTINGS: [&str; 32] = [
     "context_bytes",
     "context_items",
     "note_turns",
@@ -965,6 +985,7 @@ pub const SETTINGS: [&str; 31] = [
     "compact_keep",
     "compact_tokens",
     "post_turn_compact_percent",
+    "usable_window_percent",
     "keep_turns",
     "approval_hold_ms",
     "max_output_tokens",
@@ -25273,6 +25294,7 @@ mod tests {
             compact_keep: Some(1),
             compact_tokens: Some(1),
             post_turn_compact_percent: Some(1),
+            usable_window_percent: Some(1),
             keep_turns: Some(1),
             approval_hold_ms: Some(1),
             max_output_tokens: Some(1),
@@ -25544,6 +25566,18 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(off.compact_tokens(200_000), None);
+    }
+
+    #[test]
+    fn the_usable_window_is_codexs_share_unless_set() {
+        assert_eq!(Settings::default().usable_window_percent(), 95);
+        assert_eq!(Settings::default().resolved()["usable_window_percent"], 95);
+        let all = Settings {
+            usable_window_percent: Some(100),
+            ..Settings::default()
+        };
+        assert_eq!(all.usable_window_percent(), 100);
+        assert_eq!(all.resolved()["usable_window_percent"], 100);
     }
 
     #[test]

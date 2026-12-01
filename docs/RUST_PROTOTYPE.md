@@ -701,6 +701,7 @@ when it sets either.
 | `compact_keep` (`--compact-keep`) | Target percent of either context envelope kept verbatim: as newest whole turns by compaction, as newest items by elision. Reduced when pinned context leaves less room. Must be below `compact_at`. | 25 |
 | `compact_tokens` (`--compact-tokens`) | Input tokens per request that start elision and compaction too, whichever of this and `compact_at` comes first (see [compaction](#compaction)). 0 leaves only `compact_at`; otherwise at least 1,024. | from the model's context window |
 | `post_turn_compact_percent` (`--post-turn-compact-percent`) | The soft limit: percent of the model's context window at which a turn that ends on its reply is summarized then, [after the turn](#summaries-after-the-turn), rather than mid-turn once a call reaches `compact_tokens`, the hard limit. At most the hard limit; like `compact_tokens` it needs the view's token estimate. 0 to 100; 0 leaves only the hard limit. Codex's `model_post_turn_compact_threshold_percent`. | 70 |
+| `usable_window_percent` (`--usable-window-percent`) | The share of the model's context window a request may send once the bot's last call gives its bytes a token: the input limit when it comes before `context_bytes`, the rest headroom for what the estimate misses (see [compaction](#compaction)). Codex's `effective_context_window_percent`. From 1 to 100. | 95 |
 | `max_rounds` (`--max-rounds`) | Model calls each turn may make; the last goes with no tool call allowed, and the turn fails `tool_round_limit` past it. | none |
 | `max_drops` (`--max-drops`) | Replies in a row the model's own output cap may cut short in a turn; each before the last is dropped and the model told, and the last ends the turn `provider_incomplete`. | 3 |
 | `max_restarts` (`--max-restarts`) | Times in a row the daemon's process may end unplanned while one of its turns runs, with nothing recorded for it between, before the next start ends that turn `process_interrupted` rather than continuing it ([Durable state and recovery](#durable-state-and-recovery)). 0 continues it always. | the daemon's `--restarts` (5) |
@@ -4835,8 +4836,8 @@ when instructions and tools alone pass the threshold, no summary can help
 and only bytes apply too.
 
 The input limit is the byte envelope or, once the estimate puts the model's
-window under it, the window: Codex's usable window, 95% of the model's
-(`effective_context_window_percent`), the rest left as headroom for what the
+window under it, the window: `usable_window_percent` of the model's (95 unless set, Codex's
+`effective_context_window_percent`), the rest left as headroom for what the
 estimate misses, in view bytes by the bot's last call less the instructions
 and tools sent beside the view. No reply reserve comes off it: a reply the
 model ends at its window is [refused as one](#views-past-the-models-window).
