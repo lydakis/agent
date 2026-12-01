@@ -121,12 +121,21 @@ pub fn cells(
             })
     };
     let mut links: Vec<(Vec<Part>, String)> = Vec::new();
-    // Where each row's search starts: past the part of an address above.
-    let mut from_x = vec![0; rows.len()];
+    // The columns of each row read already as the rest of a word above:
+    // the row's search passes over them, and over them alone, as a
+    // table's row has words of other cells either side.
+    let mut taken: Vec<Vec<(usize, usize)>> = vec![Vec::new(); rows.len()];
     for y in 0..rows.len() {
         let row = &rows[y];
-        let mut x = from_x[y];
+        let mut x = 0;
         while let Some(start) = (x..row.len()).find(|&at| run(row, at) > at) {
+            if let Some(&(_, to)) = taken[y]
+                .iter()
+                .find(|(from, to)| (*from..*to).contains(&start))
+            {
+                x = to;
+                continue;
+            }
             let end = run(row, start);
             x = end;
             let mut parts = vec![(y, start, end)];
@@ -145,7 +154,7 @@ pub fn cells(
                 word.push_str(&next[from..to].concat());
                 parts.push((last_row + 1, from, to));
                 (last_row, last_start, last_end) = (last_row + 1, from, to);
-                from_x[last_row] = to;
+                taken[last_row].push((from, to));
             }
             if !ends(&rows[last_row], last_end) {
                 continue;
@@ -810,6 +819,15 @@ mod tests {
             links(&buf, &goes),
             [(3, 11, 47, url.to_owned()), (4, 11, 44, url.to_owned())]
         );
+        // A word cut in a later cell leaves an address in an earlier one
+        // on the row it goes on in.
+        let (buf, goes) = reply(
+            "| a | b |\n|---|---|\n| some explanation https://a.io | abcdefghijklmnopqrstuvwxyz0123 |",
+            49,
+        );
+        let found = links(&buf, &goes);
+        let urls: Vec<&str> = found.iter().map(|link| link.3.as_str()).collect();
+        assert_eq!(urls, ["https://a.io"], "{found:?}");
         // A word that fits its cell, the next row's another: two links,
         // each its own.
         let (buf, goes) = reply("| a |\n|---|\n| https://a.io/xyz https://b.io |", 21);
