@@ -3323,6 +3323,10 @@ mod tests {
         };
         let takeable = json!({"board": ["shop/errors"], "takeable": [true]});
         assert_eq!(names("shop.w1", "shop", None, takeable.clone()), ["store"]);
+        // Named in an `$or`, as anywhere in a filter.
+        let or =
+            json!({"board": ["shop/errors"], "$or": [{"takeable": [true]}, {"state": ["taken"]}]});
+        assert_eq!(names("shop.w1", "shop", None, or), ["held", "store"]);
         assert_eq!(
             names("shop.w2", "shop", None, takeable.clone()),
             ["mine", "store"]

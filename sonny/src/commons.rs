@@ -358,6 +358,15 @@ pub(crate) fn check_filter(filter: &Value, code: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `filter` names `takeable`, on its own or in an `$or`: only
+/// then is it worked out for each work.
+fn asks_for_takeable(filter: &Value) -> bool {
+    (filter.as_object().into_iter().flatten()).any(|(field, wanted)| {
+        field == "takeable"
+            || (field == "$or" && (wanted.as_array().into_iter().flatten()).any(asks_for_takeable))
+    })
+}
+
 /// `post` as a filter sees it: its fields but its text.
 fn matched(filter: Option<&Value>, post: &Value) -> bool {
     let Some(filter) = filter else { return true };
@@ -2135,6 +2144,7 @@ pub(crate) fn list(
         entries => entries.map_err(|e| format!("commons_failed: {}: {e}", dir.display()))?,
     };
     let counts = reads(dir);
+    let asks_takeable = filter.is_some_and(asks_for_takeable);
     let mut all = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2182,8 +2192,7 @@ pub(crate) fn list(
                 fields.remove(key);
             }
             fields.extend(item.iter().map(|(key, value)| (key.clone(), value.clone())));
-            // Only a filter reads it.
-            if let (Some(taker), Some(_)) = (taker, filter) {
+            if let Some(taker) = taker.filter(|_| asks_takeable) {
                 let can = crate::board::takeable(&thread["work"], taker);
                 fields.insert("takeable".into(), json!(can));
             }
@@ -2262,6 +2271,7 @@ fn search(
     if words.is_empty() && filter.is_none() {
         return Err("commons_invalid: search names at least one word, or takes a filter".into());
     }
+    let asks_takeable = filter.is_some_and(asks_for_takeable);
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(json!({"search": words, "threads": []}));
@@ -2317,7 +2327,7 @@ fn search(
                 for (key, value) in item {
                     fields.entry(key.clone()).or_insert_with(|| value.clone());
                 }
-                if let (Some(taker), Some(_)) = (taker, filter) {
+                if let Some(taker) = taker.filter(|_| asks_takeable) {
                     let can = crate::board::takeable(&Value::Object(item.clone()), taker);
                     fields.insert("takeable".into(), json!(can));
                 }
