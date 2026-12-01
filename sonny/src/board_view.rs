@@ -13,11 +13,10 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 /// Where an item stands, in the order every list of items takes: what
-/// broke, what is worked on, what waits to be taken, what cannot start
-/// yet, what its maker paused, what is over.
+/// is worked on, what waits to be taken, what cannot start yet, what its
+/// maker paused, what is over: done, or canceled, which won't be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum State {
-    Failed,
     Taken,
     Open,
     Waiting,
@@ -27,8 +26,7 @@ pub enum State {
 }
 
 impl State {
-    pub const ALL: [State; 7] = [
-        State::Failed,
+    pub const ALL: [State; 6] = [
         State::Taken,
         State::Open,
         State::Waiting,
@@ -39,7 +37,6 @@ impl State {
 
     fn parse(word: &str) -> Option<Self> {
         Some(match word {
-            "failed" => State::Failed,
             "taken" => State::Taken,
             "open" => State::Open,
             "waiting" => State::Waiting,
@@ -53,7 +50,6 @@ impl State {
     /// The state in words, as a count and a row say it.
     pub fn word(self) -> &'static str {
         match self {
-            State::Failed => "failed",
             State::Taken => "taken",
             State::Open => "open",
             State::Waiting => "waiting",
@@ -65,7 +61,6 @@ impl State {
 
     fn heading(self) -> &'static str {
         match self {
-            State::Failed => "Failed",
             State::Taken => "Taken",
             State::Open => "Open",
             State::Waiting => "Waiting",
@@ -84,7 +79,6 @@ impl State {
     /// for an item.
     pub fn sign(self) -> Span<'static> {
         match self {
-            State::Failed => Span::raw("✗").fg(Color::Red),
             State::Taken => Span::raw("●").fg(Color::Cyan),
             State::Open => Span::raw("○").dim(),
             State::Waiting => Span::raw("◌").dim(),
@@ -109,7 +103,7 @@ pub struct Item {
     pub kept_for: Vec<String>,
     /// The threads of the items it needs.
     pub needs: Vec<String>,
-    /// The closing post's text: a done one's result, a failed one's why.
+    /// The closing post's text: a done one's result, a canceled one's why.
     pub result: Option<String>,
     /// When its last post was written, in seconds.
     pub at: i64,
@@ -181,7 +175,7 @@ pub struct Board {
     pub items: Vec<usize>,
     /// When its newest post was written, in seconds.
     pub last: i64,
-    counts: [usize; 7],
+    counts: [usize; 6],
 }
 
 impl Board {
@@ -189,9 +183,9 @@ impl Board {
         self.counts[state as usize]
     }
 
-    /// The state of its most pressing work, which its mark is: none for
-    /// a board that holds only plain threads, which has nothing whose
-    /// state a mark could say.
+    /// The state of its most pressing work, which its mark is, canceled
+    /// only when all of it is: none for a board that holds only plain
+    /// threads, which has nothing whose state a mark could say.
     pub fn state(&self) -> Option<State> {
         if self.items.is_empty() {
             return None;
@@ -199,6 +193,15 @@ impl Board {
         (State::ALL.into_iter())
             .find(|state| *state != State::Canceled && self.count(*state) > 0)
             .or(Some(State::Canceled))
+    }
+
+    /// Its mark on its row: its state's, but a red `✗` when all its work
+    /// was canceled, none of it done; none with no work.
+    pub fn sign(&self) -> Option<Span<'static>> {
+        Some(match self.state()? {
+            State::Canceled => Span::raw("✗").fg(Color::Red),
+            state => state.sign(),
+        })
     }
 
     /// Every item done or canceled, and no post in seven days.
@@ -221,7 +224,7 @@ pub fn boards(items: &[Item], plain: &[(&str, i64)], here: &str) -> Vec<Board> {
                 name: name.to_owned(),
                 items: Vec::new(),
                 last: 0,
-                counts: [0; 7],
+                counts: [0; 6],
             });
             out.len() - 1
         })
@@ -374,7 +377,7 @@ pub fn board_row(board: &Board, column: usize, width: usize, now: i64) -> Line<'
     let pad = column.saturating_sub(crate::title::width(&name));
     let lead = vec![
         Span::raw(" "),
-        board.state().map_or(Span::raw(" "), State::sign),
+        board.sign().unwrap_or(Span::raw(" ")),
         Span::raw(" "),
         Span::raw(name).bold(),
         Span::raw(" ".repeat(pad)),
@@ -602,8 +605,8 @@ pub fn plain_row(
 }
 
 /// What hangs under an item's row on its board's page, if anything: what
-/// a waiting item needs, by title, then `+N`; why a failed one failed;
-/// a done one's result's first line; what a paused one waits on, as its
+/// a waiting item needs, by title, then `+N`; why a canceled one won't
+/// be done; a done one's result's first line; what a paused one waits on, as its
 /// pause said.
 pub fn page_detail(
     item: &Item,
@@ -628,7 +631,7 @@ pub fn page_detail(
                 n => format!("needs {first} +{}", n - 1),
             }
         }
-        State::Failed | State::Done => crate::status::plain_line(item.result.as_deref()?),
+        State::Canceled | State::Done => crate::status::plain_line(item.result.as_deref()?),
         State::Paused => crate::status::plain_line(item.paused_why.as_deref()?),
         _ => return None,
     };
@@ -673,10 +676,10 @@ pub fn found_on_page(item: &Item, query: &str) -> bool {
 }
 
 /// What one step post did to its work, in words: `took it`, `dropped it`,
-/// `took it over from errors-2, closed`; a `fail` that `canceled` it, its
-/// maker's while no one held it, `canceled it`. None for a post that is
-/// no step, or the first post opening work, which is the work's text.
-pub fn action_words(post: &Value, first: bool, canceled: bool, here: &str) -> Option<String> {
+/// `took it over from errors-2, closed`, `canceled it`. None for a post
+/// that is no step, or the first post opening work, which is the work's
+/// text.
+pub fn action_words(post: &Value, first: bool, here: &str) -> Option<String> {
     let did = post["do"].as_str()?;
     let mut said = match did {
         "open" if first => return None,
@@ -691,8 +694,7 @@ pub fn action_words(post: &Value, first: bool, canceled: bool, here: &str) -> Op
         "drop" => "dropped it".to_owned(),
         "pause" => "paused it".to_owned(),
         "done" => "done".to_owned(),
-        "fail" if canceled => "canceled it".to_owned(),
-        "fail" => "failed it".to_owned(),
+        "fail" => "canceled it".to_owned(),
         "set" => String::new(),
         other => other.to_owned(),
     };
@@ -969,7 +971,7 @@ pub(crate) mod tests {
     }
 
     /// shop's typed errors: two claimed, one open with a label, two
-    /// waiting, one done; shop's release, all open; docs' pages, failed
+    /// waiting, one done; shop's release, all open; docs' pages, canceled
     /// and done; and one thread on no board.
     pub(crate) fn commons(name: &str) -> PathBuf {
         let home = home(name);
@@ -1097,8 +1099,10 @@ pub(crate) mod tests {
         assert!(row.contains("● 2  ○ 1  ◌ 2  ✓ 1"), "{row:?}");
         // Seconds old: written as the test began, however slow the machine.
         assert!(seconds_old(row.trim_end()), "{row:?}");
-        assert!(lines[at("docs/api-pages")].starts_with(" ✗ docs/api-pages"));
-        assert!(lines[at("docs/api-pages")].contains("✗ 1  ✓ 1"));
+        // One canceled beside one done: done's mark, and canceled uncounted.
+        let docs = &lines[at("docs/api-pages")];
+        assert!(docs.starts_with(" ✓ docs/api-pages"), "{docs:?}");
+        assert!(docs.contains("  ✓ 1") && !docs.contains('–'), "{docs:?}");
         // An item is no row among the threads.
         assert!(
             !lines.iter().any(|l| l.contains("Add typed errors")),
@@ -1141,18 +1145,8 @@ pub(crate) mod tests {
         for thread in ["pages", "links"] {
             age_by(home, thread, FINISHED_AFTER + 60);
         }
-        // Failed is not over: a board stays while one failed.
+        // Done and canceled work is all over: the board is finished.
         let mut view = View::open(home, "shop".into());
-        assert!(
-            card(&mut view, 80)
-                .iter()
-                .any(|l| l.contains("docs/api-pages"))
-        );
-        act(home, "docs.pager", "pages", "open", "again");
-        act(home, "docs.pager", "pages", "take", "mine");
-        act(home, "docs.pager", "pages", "done", "Drawn.");
-        age_by(home, "pages", FINISHED_AFTER + 60);
-        view.reload();
         let lines = card(&mut view, 80);
         assert!(lines.iter().any(|l| l.contains("Boards · 2")), "{lines:#?}");
         let fold = lines
@@ -1218,9 +1212,9 @@ pub(crate) mod tests {
             .iter()
             .position(|l| l.contains("Draw the api pages"))
             .unwrap();
-        assert!(lines[pages].starts_with("✗ "));
+        assert!(lines[pages].starts_with("– "));
         assert!(
-            lines[pages + 1].starts_with("  docs/api-pages · failed · "),
+            lines[pages + 1].starts_with("  docs/api-pages · canceled · "),
             "{:?}",
             lines[pages + 1]
         );
@@ -1473,12 +1467,12 @@ pub(crate) mod tests {
         let mut view = View::open(home, "shop".into());
         view.open_thread("pages");
         let lines = card(&mut view, 80);
-        assert_eq!(lines[2], "work on docs/api-pages · failed");
-        let failed = lines
+        assert_eq!(lines[2], "work on docs/api-pages · canceled");
+        let canceled = lines
             .iter()
-            .position(|l| l.starts_with("docs.pager · failed it · "))
+            .position(|l| l.starts_with("docs.pager · canceled it · "))
             .unwrap();
-        assert_eq!(lines[failed + 1], "  The generator is gone.");
+        assert_eq!(lines[canceled + 1], "  The generator is gone.");
         // A take of a closed holder's work takes it over.
         let caller = crate::board::Caller {
             name: "shop.errors-4",
@@ -2258,7 +2252,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn work_its_maker_took_back_says_canceled_it() {
+    fn work_its_maker_or_its_holder_fails_says_canceled_it() {
         let home = &home("canceled-it");
         add(
             home,
@@ -2288,33 +2282,59 @@ pub(crate) mod tests {
             .position(|l| l.starts_with("shop.lead · canceled it · ")))
         .unwrap_or_else(|| panic!("{lines:#?}"));
         assert_eq!(lines[did + 1], "  Not needed after all.");
-        assert!(!lines.iter().any(|l| l.contains("failed it")), "{lines:#?}");
-        // Its holder's fail is a failure, said as one.
+        assert!(!lines.iter().any(|l| l.contains("failed")), "{lines:#?}");
+        // Its holder's fail cancels it too, with why.
         view.open_thread("broke");
         let lines = card(&mut view, 80);
-        assert!(
-            lines.iter().any(|l| l.starts_with("shop.w · failed it · ")),
-            "{lines:#?}"
-        );
-        // Dropped, then its maker's: taken back.
-        let posts = [
-            json!({"do": "open", "board": "shop/x"}),
-            json!({"do": "take"}),
-            json!({"do": "drop"}),
-            json!({"do": "fail"}),
-            json!({"do": "open"}),
-            json!({"do": "take"}),
-            json!({"do": "fail"}),
-        ];
+        assert_eq!(lines[2], "work on shop/x · canceled");
+        let did = (lines.iter())
+            .position(|l| l.starts_with("shop.w · canceled it · "))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        assert_eq!(lines[did + 1], "  It cannot be fixed here.");
+        assert!(!lines.iter().any(|l| l.contains("failed")), "{lines:#?}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_board_is_red_only_when_all_its_work_was_canceled() {
+        let home = &home("board-mark");
+        let mark = |view: &mut View, board: &str| {
+            let lines = card(view, 80);
+            let row = (lines.iter())
+                .find(|l| l.contains(board))
+                .unwrap_or_else(|| panic!("{lines:#?}"))
+                .clone();
+            row.chars().nth(1).unwrap()
+        };
+        for (thread, title) in [("a", "Fix a"), ("b", "Fix b"), ("c", "Fix c")] {
+            add(home, "shop.lead", "shop/x", thread, title, json!({}));
+        }
+        act(home, "shop.lead", "a", "fail", "Not needed.");
+        act(home, "shop.w", "b", "take", "mine");
+        let mut view = View::open(home, "shop".into());
+        // One canceled among open and taken work: the taken's mark.
+        assert_eq!(mark(&mut view, "shop/x"), '●');
+        act(home, "shop.w", "b", "done", "Fixed.");
+        act(home, "shop.lead", "c", "fail", "Not needed.");
+        view.reload();
+        // Canceled beside done: done's.
+        assert_eq!(mark(&mut view, "shop/x"), '✓');
+        for (thread, title) in [("d", "Fix d"), ("e", "Fix e")] {
+            add(home, "shop.lead", "shop/y", thread, title, json!({}));
+            act(home, "shop.lead", thread, "fail", "Not needed.");
+        }
+        view.reload();
+        // All of it canceled, none done: red.
+        let (lines, _) = view.card(80);
+        let y = (lines.iter()).find(|l| text(l).contains("shop/y")).unwrap();
+        assert!(text(y).starts_with(" ✗ shop/y"), "{:?}", text(y));
+        assert_eq!(y.spans[1].style.fg, Some(Color::Red));
+        // Its work's rows keep canceled's own mark.
         assert_eq!(
-            crate::board::cancels(&posts),
-            [false, false, false, true, false, false, false]
+            State::Canceled.sign().content,
+            "–",
+            "a canceled item is no failure"
         );
-        assert_eq!(
-            crate::board::standing(&posts[..4]).unwrap()["state"],
-            "canceled"
-        );
-        assert_eq!(crate::board::standing(&posts).unwrap()["state"], "failed");
         let _ = std::fs::remove_dir_all(home);
     }
 }

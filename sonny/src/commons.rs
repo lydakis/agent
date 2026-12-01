@@ -2746,7 +2746,19 @@ pub fn news(home: &Path, cursor: &Path) -> News {
                 (_, Some(done)) => format!("{done} in {thread}, \"{title}\"{text}"),
                 (_, None) => format!("reply in {thread}, \"{title}\"{text}"),
             };
+            // A fail names the work that needs what it canceled.
+            let needed: Vec<&str> = (post[crate::board::NEEDED_BY].as_array().into_iter())
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let text = match needed.is_empty() {
+                true => text,
+                false => format!("{text}\nneeded by {}", needed.join(", ")),
+            };
             let mut line = json!({"id": format!("{thread}/{n}"), "topic": thread, "text": text});
+            if !needed.is_empty() {
+                line[crate::board::NEEDED_BY] = json!(needed);
+            }
             if let Some(by) = post["by"].as_str() {
                 line["from"] = json!(by);
             }
@@ -4418,8 +4430,6 @@ impl View {
             }
             out.extend(rows);
         }
-        // Which `fail` took its work back, in one pass over the posts.
-        let cancels = crate::board::cancels(posts);
         for (at, post) in posts.iter().enumerate() {
             out.push(Line::default());
             let by = post["by"].as_str().unwrap_or_default();
@@ -4427,9 +4437,7 @@ impl View {
             // What an agent did to the work: who, what, when, one muted
             // row; a closing one, or a pause saying why, has its text
             // under it, as any post.
-            if let Some(did) =
-                crate::board_view::action_words(post, at == 0, cancels[at], &self.project)
-            {
+            if let Some(did) = crate::board_view::action_words(post, at == 0, &self.project) {
                 out.push(Line::from(format!("{by} · {did} · {when}")).dim());
                 let closes = matches!(post["do"].as_str(), Some("done" | "fail" | "pause"));
                 let text = post["text"].as_str().unwrap_or_default();
