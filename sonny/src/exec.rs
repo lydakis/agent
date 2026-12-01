@@ -3617,14 +3617,19 @@ mod tests {
     }
 
     async fn hub(dir: &Path) -> Hub {
+        hub_with(dir, []).await
+    }
+
+    /// `hub`, its server started with `env` too.
+    async fn hub_with<const N: usize>(dir: &Path, env: [(&str, &Path); N]) -> Hub {
         let server = McpServer {
             command: Some("python3".into()),
             args: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/mcp_server.py").into()],
-            env: [(
-                "MCP_STARTS".to_owned(),
-                dir.join("starts").display().to_string(),
-            )]
-            .into(),
+            env: [("MCP_STARTS", dir.join("starts").as_path())]
+                .into_iter()
+                .chain(env)
+                .map(|(name, path)| (name.to_owned(), path.display().to_string()))
+                .collect(),
             enabled: true,
             ..McpServer::default()
         };
@@ -4548,24 +4553,35 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
     #[tokio::test]
     async fn scripts_run_at_once_however_many() {
         let dir = scratch("running");
-        let hub = hub(&dir).await;
-        let slept = "await tools.mcp__test__slow({ms: 400}); text('done');";
-        let started = Instant::now();
+        let calls = dir.join("calls");
+        let hub = hub_with(&dir, [("MCP_CALLS", calls.as_path())]).await;
+        // Each waits in its call until all 16 calls have reached the
+        // server: one that waited for another to finish never would.
+        let go = dir.join("go");
+        let waits = format!(
+            "await tools.mcp__test__slow({{until: {}}}); text('done');",
+            json!(go.display().to_string())
+        );
         let mut running = tokio::task::JoinSet::new();
         for _ in 0..16 {
-            let (hub, dir) = (hub.clone(), dir.clone());
-            running.spawn(async move { ran(&hub, &dir, slept).await });
+            let (hub, dir, waits) = (hub.clone(), dir.clone(), waits.clone());
+            running.spawn(async move { ran(&hub, &dir, &waits).await });
         }
+        let arrived = || std::fs::read_to_string(&calls).map_or(0, |calls| calls.lines().count());
+        let started = Instant::now();
+        while arrived() < 16 {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{} of 16 calls in flight at once",
+                arrived()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::write(&go, "").unwrap();
         let all = running.join_all().await;
         assert!(
             all.iter().all(|said| said.ends_with("Output:\ndone")),
             "{all:?}"
-        );
-        // None waited for another to finish.
-        assert!(
-            started.elapsed() < Duration::from_millis(800),
-            "{:?}",
-            started.elapsed()
         );
         hub.stop().await;
     }
