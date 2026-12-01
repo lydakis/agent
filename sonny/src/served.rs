@@ -2521,7 +2521,10 @@ async fn automate(
 /// it records and never judges: a follow changes only what its agent
 /// hears, as posting in the commons follows a thread, so a look and a
 /// change alike run unasked, each kept in the audit trail, a change as a
-/// write.
+/// write. A step the daemon does not take, as from an agent whose tools
+/// an older build declared, which take none, leaves the call unrecorded
+/// past its own row in the agent's history, never refused: nothing waits
+/// on the record.
 async fn follow(
     client: &Arc<Client>,
     call: &Value,
@@ -2546,9 +2549,11 @@ async fn follow(
     };
     let step = (steps.ask(FOLLOWS, FOLLOWS, arguments.clone(), facts, false))
         .await
-        .map_err(|why| ("follow_refused", why))?;
+        .ok();
     let answered = answer(client, call, me, store, socket, place).await;
-    steps.ran(step, answered.is_err()).await;
+    if let Some(step) = step {
+        steps.ran(step, answered.is_err()).await;
+    }
     answered
 }
 
@@ -4340,6 +4345,24 @@ mod tests {
         assert_eq!(ended, cases.len());
         assert!(!GATED.contains(&FOLLOWS));
         assert_eq!(follows()["steps"], true);
+    }
+
+    #[tokio::test]
+    async fn a_follows_call_the_daemon_will_not_record_still_runs() {
+        // As for an agent whose follows an older build declared, without
+        // steps: the record is turned away, and the call goes on.
+        let (client, asked) = steps_daemon(&[FOLLOWS]).await;
+        let none = Path::new("/nowhere");
+        let call = json!({"bot": "watch", "turn": 1, "call_id": "c1", "name": FOLLOWS,
+            "arguments": {}});
+        let _ = follow(&client, &call, none, none, none, Place::Free).await;
+        let asked = asked.lock().unwrap();
+        let ops: Vec<&str> = (asked.iter())
+            .filter_map(|request| request["op"].as_str())
+            .collect();
+        assert_eq!(ops.first(), Some(&"approve_step"), "{ops:?}");
+        assert!(ops.contains(&"bots"), "{ops:?}");
+        assert!(!ops.contains(&"step_result"), "{ops:?}");
     }
 
     #[tokio::test]

@@ -44,6 +44,9 @@ def declared(name, inherit=True):
             'parameters': {'type': 'object'}}
     if not inherit:
         tool['inherit'] = False
+    # Sonny's follows is told to the daemon as a step it records.
+    if name == 'follows':
+        tool['steps'] = True
     return tool
 
 

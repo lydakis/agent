@@ -343,7 +343,7 @@ class LookoutTests(ModelFixture):
     def test_a_bot_that_is_no_lead_hears_what_it_subscribed_to(self):
         # It subscribes with the tool Sonny gives it, which the tool host
         # answers, to its own file only.
-        tool = {'name': 'follows', 'description': 'Follow.', 'answered_by': 'sonny',
+        tool = {'name': 'follows', 'description': 'Follow.', 'answered_by': 'sonny', 'steps': True,
                 'parameters': {'type': 'object', 'properties': {'add': {'type': 'object'}}}}
         self.make('reviewer', declare=[tool])
         self.make('ops.deploy')
@@ -400,7 +400,7 @@ class LookoutTests(ModelFixture):
         self.assertIsNotNone(listed[0].get('closed_ms'), listed)
 
     def test_a_changed_subscription_is_said_once_read_and_its_listing_says_when(self):
-        tool = {'name': 'follows', 'description': 'Follow.', 'answered_by': 'sonny',
+        tool = {'name': 'follows', 'description': 'Follow.', 'answered_by': 'sonny', 'steps': True,
                 'parameters': {'type': 'object', 'properties': {'add': {'type': 'object'}}}}
         self.make('reviewer', declare=[tool])
         self.make('ops.deploy')
