@@ -4247,9 +4247,14 @@ kept output by its `TURN/CALL/STREAM` reference, paged in lines as the
 model's own read pages it; not a recorded result), `write`, `edit`, `apply_patch`, `web_fetch`, and `echo`.
 Since protocol 86 every daemon tool is a step but those Codex keeps out of
 its scripts, each refused `invalid_step` with its class: `wait`, the script
-tool's second half; `history`, a history reader; `web_search`, which its
-provider runs inside the model call; and the agent tools, `send_message`,
-`list_agents`, `pause_agents`, `spawn_agent` and `close_agent`. It must be
+tool's second half; `history`, a history reader; and `web_search`, which its
+provider runs inside the model call. Since protocol 108 the agent tools,
+`send_message`, `list_agents`, `pause_agents`, `spawn_agent` and
+`close_agent`, are steps too, as Codex's are with
+`multi_agent_tools_in_code_mode`: each is the request its direct call
+makes, as the calling bot and from its turn (a message's sender is
+`{bot, turn}`), keyed by the step's id `CALL/STEP` where the call names no
+`request_id`. It must be
 one the bot may call (`tool_not_available`, as `web_fetch` is for a bot its
 sandbox keeps off the network); the call's tool must take steps, and the
 bot must have a workspace. A command, and a confined change to files
@@ -4332,8 +4337,12 @@ not ask for steps.
 Protocol version 81 lets a client keep tools for its scripts. A bot's
 setting `steps_only` lists tools left out of what its model is shown and
 callable only as steps of a script: each by name, the daemon's or one its
-client declared, and `"*"` for every one of the daemon's tools that runs as
-a daemon step. `"*"` hides nothing while the bot has no declared tool that
+client declared, and `"*"` for the daemon's shell and file tools: `shell`,
+`echo`, `read`, `write`, `edit`, `apply_patch`, `web_fetch` and
+`write_stdin` (until protocol 108, every tool that ran as a step, which
+those were). The agent tools, steps since protocol 108, stay shown under
+`"*"`, as Codex keeps its multi-agent tools direct when its code mode
+reaches them. `"*"` hides nothing while the bot has no declared tool that
 takes steps (`"steps": true`). A direct call of a hidden tool is
 `tool_not_available`, with no one asked, and a step of it runs as before.
 A bot made by another takes its creator's `steps_only` unless its client

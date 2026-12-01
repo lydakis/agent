@@ -5630,8 +5630,8 @@ impl Turn {
                     Err(error) => failure(error),
                 },
                 Ok(Prepared::Agents(asked)) => {
-                    match self
-                        .agents(&call.call_id, record.bot_id, workspace, asked)
+                    match (self.agent_call(record.bot_id))
+                        .agents(&call.call_id, workspace, asked)
                         .await
                     {
                         Ok(outcome) => outcome,
@@ -6525,16 +6525,68 @@ impl Turn {
         }
     }
 
+    /// This turn's bot, `bot_id`, making an agent tool's call.
+    fn agent_call(&self, bot_id: i64) -> AgentCall<'_> {
+        AgentCall {
+            bot: &self.bot,
+            bot_id,
+            turn: self.turn,
+            settings: self.settings(),
+            store: &self.store,
+            registry: &self.registry,
+            providers: &self.providers,
+            steered: Some(&self.lift.notify),
+            captured: None,
+        }
+    }
+
+    /// `read` on the person's file system, ended by a steer for this turn
+    /// ([`AgentCall::on_folder`]).
+    #[cfg(test)]
+    async fn on_folder<T: Send + 'static>(
+        &self,
+        folder: &str,
+        read: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        on_folder(Some(&self.lift.notify), folder, read).await
+    }
+}
+
+/// An agent tool's call, as the bot that makes it: `bot` in `turn`, with
+/// its settings as the call was taken, and the daemon parts it asks. A
+/// turn's direct call and a script's step make the same requests.
+pub(super) struct AgentCall<'a> {
+    pub bot: &'a str,
+    pub bot_id: i64,
+    pub turn: i64,
+    pub settings: &'a Settings,
+    pub store: &'a Store,
+    pub registry: &'a Registry,
+    pub providers: &'a HashMap<String, Provider>,
+    /// What ends a wait on a folder that never answers: a turn's steer.
+    /// A step has none; its stop ends the wait.
+    pub steered: Option<&'a Notify>,
+    /// The model and effort a step's call captured at its first step,
+    /// which a script yielded past its turn still runs at. A direct call
+    /// has none: it reads its running turn's.
+    pub captured: Option<(&'a str, Option<&'a str>)>,
+}
+
+impl AgentCall<'_> {
+    fn settings(&self) -> &Settings {
+        self.settings
+    }
+
     /// What the bot asked of the daemon with its own tools, made as the
     /// bot on a session of its own ([`Registry::request`]), so the bot's
     /// own socket's limits hold, and its answer as the call's result.
-    async fn agents(
+    pub(super) async fn agents(
         &self,
         call_id: &str,
-        bot_id: i64,
         workspace: &std::path::Path,
         asked: Agents,
     ) -> Result<Outcome> {
+        let bot_id = self.bot_id;
         let request = |request: Value| self.registry.request(bot_id, request);
         let answer = match asked {
             Agents::Send {
@@ -6721,15 +6773,21 @@ impl Turn {
                 } else {
                     // Its record, at this turn's own model and effort.
                     let mut me = request(json!({"op":"inspect","bot":self.bot})).await?;
-                    let (bot, turn) = (self.bot.clone(), self.turn);
-                    let (_, context) = (self.store)
-                        .op("context", move |db| db.running_context(&bot, turn))
-                        .await?;
-                    if let Some((provider, model)) = context.model.split_once('/') {
+                    let (turn_model, turn_effort) = match self.captured {
+                        Some((model, effort)) => (model.to_owned(), effort.map(str::to_owned)),
+                        None => {
+                            let (bot, turn) = (self.bot.to_owned(), self.turn);
+                            let (_, context) = (self.store)
+                                .op("context", move |db| db.running_context(&bot, turn))
+                                .await?;
+                            (context.model, context.effort)
+                        }
+                    };
+                    if let Some((provider, model)) = turn_model.split_once('/') {
                         me["provider"] = json!(provider);
                         me["model"] = json!(model);
                     }
-                    me["effort"] = json!(context.effort);
+                    me["effort"] = json!(turn_effort);
                     // What the call set itself, which a resend must match;
                     // the rest the daemon derives, from files that may change.
                     let mut asked: Vec<String> = made.keys().cloned().collect();
@@ -7008,10 +7066,7 @@ impl Turn {
                     .collect()
             }
         };
-        let mut settings = (self.settings.get())
-            .map(serde_json::to_value)
-            .transpose()?
-            .unwrap_or_else(|| json!({}));
+        let mut settings = serde_json::to_value(self.settings)?;
         // The profile's sandbox over this agent's, never looser. One looser
         // is asked for as it is, so the daemon refuses a new agent and a
         // resend still finds the one it made; why is said in the profile's
@@ -7056,48 +7111,7 @@ impl Turn {
         folder: &str,
         read: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let steered = self.lift.notify.notified();
-        tokio::pin!(steered);
-        steered.as_mut().enable();
-        let since = std::time::Instant::now();
-        let hold = FolderHold::new(folder);
-        let entry = &hold.entry;
-        let unanswered = || {
-            let at = (entry
-                .waiting
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone())
-            .map_or_else(|| folder.to_owned(), |path| path.display().to_string());
-            Err(Error::with(
-                "folder_unanswered",
-                format!(
-                    "{at} had not answered after {} ms when a message for this agent ended the wait; nothing was made, and the call can be made again",
-                    since.elapsed().as_millis()
-                ),
-            ))
-        };
-        let turn = tokio::select! {
-            biased;
-            turn = entry.one.clone().acquire_owned() => turn.expect("a folder's turn is never closed"),
-            () = &mut steered => return unanswered(),
-        };
-        // The read holds the folder until it ends, though this call may
-        // stop waiting on it first.
-        let reading = hold.again();
-        let read = tokio::task::spawn_blocking(move || {
-            let noted = reading.entry.waiting.clone();
-            let done = agent_client::policy::noting(noted, read);
-            // The turn ends before the hold does.
-            drop(turn);
-            drop(reading);
-            done
-        });
-        tokio::select! {
-            biased;
-            done = read => done.map_err(|_| Error::new("folder_read_failed"))?,
-            () = &mut steered => unanswered(),
-        }
+        on_folder(self.steered, folder, read).await
     }
 
     /// The bots in this one's namespace, as a name pattern, or every bot
@@ -7105,7 +7119,69 @@ impl Turn {
     fn namespace_agents(&self) -> Option<String> {
         (self.settings().namespace.as_ref()).map(|namespace| format!("{namespace}.*"))
     }
+}
 
+/// `read` on the person's file system, as [`AgentCall::on_folder`] waits
+/// on it: ended by `steered`, a turn's steer, when one is given; a step's,
+/// given none, by its stop alone, which drops the wait.
+async fn on_folder<T: Send + 'static>(
+    steered: Option<&Notify>,
+    folder: &str,
+    read: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let mut steered = steered.map(|notify| Box::pin(notify.notified()));
+    if let Some(steered) = steered.as_mut() {
+        steered.as_mut().enable();
+    }
+    let steered = async move {
+        match steered {
+            Some(steered) => steered.await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(steered);
+    let since = std::time::Instant::now();
+    let hold = FolderHold::new(folder);
+    let entry = &hold.entry;
+    let unanswered = || {
+        let at = (entry
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+        .map_or_else(|| folder.to_owned(), |path| path.display().to_string());
+        Err(Error::with(
+            "folder_unanswered",
+            format!(
+                "{at} had not answered after {} ms when a message for this agent ended the wait; nothing was made, and the call can be made again",
+                since.elapsed().as_millis()
+            ),
+        ))
+    };
+    let turn = tokio::select! {
+        biased;
+        turn = entry.one.clone().acquire_owned() => turn.expect("a folder's turn is never closed"),
+        () = &mut steered => return unanswered(),
+    };
+    // The read holds the folder until it ends, though this call may
+    // stop waiting on it first.
+    let reading = hold.again();
+    let read = tokio::task::spawn_blocking(move || {
+        let noted = reading.entry.waiting.clone();
+        let done = agent_client::policy::noting(noted, read);
+        // The turn ends before the hold does.
+        drop(turn);
+        drop(reading);
+        done
+    });
+    tokio::select! {
+        biased;
+        done = read => done.map_err(|_| Error::new("folder_read_failed"))?,
+        () = &mut steered => unanswered(),
+    }
+}
+
+impl Turn {
     async fn history_audit(
         &self,
         call_id: &str,

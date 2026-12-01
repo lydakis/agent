@@ -532,8 +532,8 @@ pub struct Settings {
     pub approval_policy: Option<ApprovalPolicy>,
     /// Tools left out of what its model is shown and callable only as
     /// steps of a script: each by name, the daemon's or its client's, and
-    /// `"*"` for every one of the daemon's tools that runs as a step
-    /// ([`crate::tools::STEP_TOOLS`]). `"*"` hides nothing while the bot
+    /// `"*"` for the daemon's shell and file tools
+    /// ([`crate::tools::STAR_TOOLS`]). `"*"` hides nothing while the bot
     /// has no declared tool that takes steps. A bot made by another takes
     /// its creator's unless its client sets one; an empty list hides
     /// nothing. Unset, every tool is shown.
@@ -1527,8 +1527,8 @@ impl Bot {
     }
     /// Whether `name` is left out of what its model is shown, callable only
     /// as a step of a script: named in its `steps_only`, or one of the
-    /// daemon's step tools under `"*"` while it has a declared tool that
-    /// takes steps. A direct call of it is `tool_not_available`.
+    /// daemon's shell and file tools under `"*"` while it has a declared
+    /// tool that takes steps. A direct call of it is `tool_not_available`.
     pub fn steps_only(&self, name: &str) -> bool {
         let Some(names) = &self.settings.steps_only else {
             return false;
@@ -1539,7 +1539,7 @@ impl Bot {
         // What is shown, not what the bot may call: a fork that `allow`
         // narrows is shown its source's tools, as its prompt cache is.
         names.iter().any(|hidden| hidden == "*")
-            && crate::tools::STEP_TOOLS.contains(&name)
+            && crate::tools::STAR_TOOLS.contains(&name)
             && !(self.declared.iter()).any(|tool| tool.name == name)
             && (self.declared.iter()).any(|tool| tool.steps)
     }
