@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod pages;
+
 pub const NAME: &str = "browser";
 
 /// The program, as Homebrew and npm install it.
@@ -451,7 +453,8 @@ impl Reach {
     /// machine. A file page it opens anywhere, as the agent's sandbox reads
     /// anywhere, Codex's as well; over a link, none. Read as the browser reads it, so `%2e%2e`,
     /// `file:/`, a host or a tab inside the scheme mean to the check what
-    /// they mean to it.
+    /// they mean to it. A confined agent's, Sonny serves ([`pages`]), so
+    /// the page loads no `file://` the browser would read as the person.
     fn url(&self, url: &str) -> Result<String, String> {
         // One with no scheme agent-browser opens as https.
         let Ok(parsed) = url::Url::parse(url) else {
@@ -478,9 +481,14 @@ impl Reach {
         if self.roots.is_some() && hidden(&real(&path)) {
             return Err(format!("{url} is kept unreadable from agents"));
         }
-        url::Url::from_file_path(real(&path))
-            .map(String::from)
-            .map_err(|()| format!("{url} names no file"))
+        let mut file =
+            url::Url::from_file_path(real(&path)).map_err(|()| format!("{url} names no file"))?;
+        if self.roots.is_none() {
+            return Ok(file.into());
+        }
+        file.set_query(parsed.query());
+        file.set_fragment(parsed.fragment());
+        pages::served(&file)
     }
 }
 
@@ -596,6 +604,9 @@ struct Checked {
     /// handed it: here, its real path; over a link, the file of Sonny's
     /// own that holds what was sent.
     uploads: Vec<(String, String)>,
+    /// Each file the browser reads, its uploads among them: where in
+    /// `args` it is, and as its agent named it ([`stage_reads`]).
+    reads: Vec<(usize, String)>,
 }
 
 /// How a session's browser starts: the actions it confirms, and the
@@ -678,34 +689,13 @@ fn sent_uploads(
 ) -> Result<Vec<Value>, String> {
     use base64::Engine;
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     let mut sent: Vec<Value> = Vec::new();
     let mut sent_bytes = 0;
     for (path, file) in uploads {
         if sent.iter().any(|part| part["path"] == path.as_str()) {
             continue;
         }
-        // A pipe opened without O_NONBLOCK would hold the call up.
-        let opened = (std::fs::OpenOptions::new().read(true))
-            .custom_flags(libc::O_NONBLOCK)
-            .open(file)
-            .map_err(|e| format!("{path}: {e}"))?;
-        if !opened.metadata().is_ok_and(|meta| meta.is_file()) {
-            return Err(format!("{path} is not a file"));
-        }
-        if let Some(roots) = &reach.roots {
-            if agent_client::hidden::holds(hidden, &opened) {
-                return Err(format!("{path} is kept unreadable from agents"));
-            }
-            let inside = agent_client::hidden::opened(&opened).is_some_and(|at| {
-                roots.iter().any(|root| {
-                    at.starts_with(std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
-                })
-            });
-            if !inside {
-                return Err(format!("{path} is outside your folder"));
-            }
-        }
+        let opened = opened_input(path, file, reach, hidden)?;
         // Never more read than the call may still carry, and one byte.
         let room = CARRIED_BYTES - sent_bytes;
         let mut bytes = Vec::new();
@@ -727,6 +717,139 @@ fn sent_uploads(
     Ok(sent)
 }
 
+/// `file`, what the agent named `path`, as [`checked`] found it in
+/// `reach`, opened to be read for it outside its sandbox. What was opened
+/// is judged, not the path, so a link put in the way since the check leads
+/// nowhere a confined agent's browser would not read: it is a file, not in
+/// a folder kept from agents (`hidden`), and inside the agent's.
+fn opened_input(
+    path: &str,
+    file: &str,
+    reach: &Reach,
+    hidden: &[PathBuf],
+) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // A pipe opened without O_NONBLOCK would hold the call up.
+    let opened = (std::fs::OpenOptions::new().read(true))
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file)
+        .map_err(|e| format!("{path}: {e}"))?;
+    if !opened.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("{path} is not a file"));
+    }
+    if let Some(roots) = &reach.roots {
+        if agent_client::hidden::holds(hidden, &opened) {
+            return Err(format!("{path} is kept unreadable from agents"));
+        }
+        let inside = agent_client::hidden::opened(&opened).is_some_and(|at| {
+            roots.iter().any(|root| {
+                at.starts_with(std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+            })
+        });
+        if !inside {
+            return Err(format!("{path} is outside your folder"));
+        }
+    }
+    Ok(opened)
+}
+
+/// The command line `args`, with each file of `reads` it reads (where in
+/// `args` it is, and as its agent named it) handed to the browser as a
+/// file of Sonny's own that holds what it held when opened
+/// ([`opened_input`]), for a confined agent on this machine; with each
+/// such file, as named. The browser reads as the person, following
+/// whatever link the agent puts in the checked path's place, however
+/// long after the check, so it is never handed the path. They are held
+/// for `session`, whose page may send an upload in a later call
+/// ([`hold_uploads`]); `hidden`, the folders kept from agents.
+fn stage_reads(
+    mut args: Vec<String>,
+    reads: &[(usize, String)],
+    reach: &Reach,
+    session: &str,
+    hidden: &[PathBuf],
+) -> Result<(Vec<String>, Copies), String> {
+    let mut staged: Copies = Vec::new();
+    if !reach.reads || reach.roots.is_none() {
+        return Ok((args, staged));
+    }
+    // Each call keeps what the session holds, as a call over a link does:
+    // they go once it has idled, not once it has read no file for a while.
+    if reads.is_empty() {
+        hold_uploads(session, &staged);
+        return Ok((args, staged));
+    }
+    // Where it may write, it could put a link in a copy's place too.
+    let dir = pictures()?;
+    if reach.holds(&dir) {
+        return Err(format!(
+            "the browser reads a copy of each file, kept in {}, where you write",
+            dir.display()
+        ));
+    }
+    let staging = (|| {
+        for (at, named) in reads {
+            let Some(file) = args.get(*at) else {
+                continue;
+            };
+            let mut opened = opened_input(named, file, reach, hidden)?;
+            let name = (Path::new(file).file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .ok_or_else(|| format!("{named} names no file"))?;
+            let copy = staged_file(named, &name, |out| {
+                std::io::copy(&mut opened, out).map(|_| ())
+            })?;
+            args[*at] = copy.to_string_lossy().into_owned();
+            staged.push((named.clone(), copy));
+        }
+        Ok(())
+    })();
+    match staging {
+        Ok(()) => {
+            hold_uploads(session, &staged);
+            Ok((args, staged))
+        }
+        Err(e) => {
+            unstage(staged.iter().map(|(_, file)| file));
+            Err(e)
+        }
+    }
+}
+
+/// Files of Sonny's own, each with what its agent named the file it holds.
+type Copies = Vec<(String, PathBuf)>;
+
+/// A file of Sonny's own named `name`, alone in a folder of its own in
+/// [`pictures`], written by `write`, for what its agent named `path`:
+/// taken away again if it can't be.
+fn staged_file(
+    path: &str,
+    name: &str,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let folder = pictures()?.join(format!(
+        "{UPLOADED}{}-{}",
+        std::process::id(),
+        PICTURES.fetch_add(1, Ordering::Relaxed),
+    ));
+    (std::fs::DirBuilder::new().mode(0o700))
+        .create(&folder)
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
+    let file = folder.join(name);
+    let written = (std::fs::OpenOptions::new().write(true).create_new(true))
+        .mode(0o600)
+        .open(&file)
+        .and_then(|mut opened| write(&mut opened));
+    match written {
+        Ok(()) => Ok(file),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&folder);
+            Err(format!("{path}: {e}"))
+        }
+    }
+}
+
 /// The files another machine's agent sent with a call for its `upload`s
 /// ([`sent_uploads`]), each written here to a folder of Sonny's own,
 /// under the name it has there, which the page is given with it: each as
@@ -734,7 +857,6 @@ fn sent_uploads(
 fn stage_uploads(sent: &Value) -> Result<Vec<(String, PathBuf)>, String> {
     use base64::Engine;
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let mut staged: Vec<(String, PathBuf)> = Vec::new();
     let staging = (|| {
         for part in sent.as_array().into_iter().flatten() {
@@ -747,21 +869,8 @@ fn stage_uploads(sent: &Value) -> Result<Vec<(String, PathBuf)>, String> {
             let bytes = (base64::engine::general_purpose::STANDARD)
                 .decode(part["data"].as_str().unwrap_or_default())
                 .map_err(|e| format!("{path}: {e}"))?;
-            let folder = pictures()?.join(format!(
-                "{UPLOADED}{}-{}",
-                std::process::id(),
-                PICTURES.fetch_add(1, Ordering::Relaxed),
-            ));
-            (std::fs::DirBuilder::new().mode(0o700))
-                .create(&folder)
-                .map_err(|e| format!("{}: {e}", folder.display()))?;
-            let file = folder.join(name);
-            staged.push((path.to_owned(), file.clone()));
-            (std::fs::OpenOptions::new().write(true).create_new(true))
-                .mode(0o600)
-                .open(&file)
-                .and_then(|mut opened| opened.write_all(&bytes))
-                .map_err(|e| format!("{path}: {e}"))?;
+            let file = staged_file(path, name, |opened| opened.write_all(&bytes))?;
+            staged.push((path.to_owned(), file));
         }
         Ok(())
     })();
@@ -912,6 +1021,7 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
     let refused = |why: &str| Err(format!("`{command}` {why}"));
     let mut carried = Vec::new();
     let mut record = None;
+    let mut reads = Vec::new();
     // Its flags, each checked, and its other words, in order.
     let mut args = vec![command.clone()];
     let mut words = words.into_iter().skip(1);
@@ -970,8 +1080,10 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
             let file = reach.saved(&value(&mut words)?, &mut carried)?;
             args.extend([flag, file]);
         } else if ["-b", "--baseline"].contains(&flag.as_str()) {
-            let file = reach.file(&value(&mut words)?)?;
+            let named = value(&mut words)?;
+            let file = reach.file(&named)?;
             args.extend([flag, file]);
+            reads.push((args.len() - 1, named));
         } else {
             return Err(format!(
                 "{flag} is not a flag the browser tool passes: it may start programs, load code, \
@@ -1086,7 +1198,8 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
             for n in 1..rest.len() {
                 let path = word!(n).unwrap_or_default().to_owned();
                 let file = reach.upload(&path)?;
-                uploads.push((path, file.clone()));
+                uploads.push((path.clone(), file.clone()));
+                reads.extend(rest.get(n).map(|&at| (at, path)));
                 set!(n, file);
             }
         }
@@ -1121,7 +1234,8 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
         },
         "diff" => match word!(0) {
             Some("snapshot" | "screenshot") => {
-                // Its baseline is read and its output written, wherever.
+                // Its baseline is read and its output written, wherever: its
+                // baseline read as a flag first, and noted there.
                 for n in 1..rest.len() {
                     let file = match word!(n) {
                         Some("-b" | "--baseline") => word!(n + 1).map(|path| reach.file(path)),
@@ -1145,7 +1259,10 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
                 };
                 let file = match how {
                     "save" => reach.saved(path, &mut carried)?,
-                    _ => reach.file(path)?,
+                    _ => {
+                        reads.extend(rest.get(1).map(|&at| (at, path.to_owned())));
+                        reach.file(path)?
+                    }
                 };
                 set!(1, file);
             }
@@ -1202,6 +1319,7 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
         carried,
         record,
         uploads,
+        reads,
     })
 }
 
@@ -2952,15 +3070,40 @@ async fn drive(
         // its gate when it asks, else recorded in its audit trail.
         let verb = command.args.first().map(String::as_str);
         let mut ran_it = false;
+        // What it reads, each as a file of Sonny's own, for a confined
+        // agent here: as named, with that file.
+        let mut staged = Vec::new();
         let mut ran = match steps
             .ask(NAME, NAME, json!({"command": line}), facts(verb), asks)
             .await
         {
             Ok(step) => {
-                let ran = run(&session, &command.args, &launch).await;
-                steps.ran(step, !ran.ok).await;
-                ran_it = true;
-                ran
+                // Opened, judged and copied off the tool host's one thread.
+                let staging = tokio::task::spawn_blocking({
+                    let (args, reads) = (command.args.clone(), command.reads.clone());
+                    let (reach, session) = (reach.clone(), session.clone());
+                    move || {
+                        let hidden = agent_client::hidden::known();
+                        stage_reads(args, &reads, &reach, &session, &hidden)
+                    }
+                });
+                match staging.await.map_err(|e| e.to_string()).and_then(|r| r) {
+                    Ok((args, files)) => {
+                        staged = files;
+                        let ran = run(&session, &args, &launch).await;
+                        steps.ran(step, !ran.ok).await;
+                        ran_it = true;
+                        ran
+                    }
+                    Err(said) => {
+                        steps.ran(step, true).await;
+                        Ran {
+                            said,
+                            ok: false,
+                            confirmation: None,
+                        }
+                    }
+                }
             }
             Err(why) => Ran {
                 said: why,
@@ -2994,11 +3137,19 @@ async fn drive(
             }
         }
         let (mut said, ok) = (ran.said, ran.ok);
-        // Over a link, an uploaded file as its agent named it.
+        // Over a link, an uploaded file as its agent named it; here, each
+        // file read.
         if !reach.reads {
             for (named, handed) in &command.uploads {
                 said = said.replace(handed.as_str(), named);
             }
+        }
+        for (named, handed) in &staged {
+            said = said.replace(&*handed.to_string_lossy(), named);
+        }
+        // A file page Sonny served, as the file it is.
+        if let Some(served) = pages::prefix().filter(|_| reach.reads && reach.roots.is_some()) {
+            said = said.replace(&served, "file://");
         }
         if reach.carry {
             for (path, file) in carried(&session, command, ok) {
@@ -3788,7 +3939,8 @@ mod tests {
         assert!(args("fill @e2 \"-你好\"", &real).is_err());
         // File pages it opens anywhere, as its sandbox reads anywhere, by
         // the path the browser would read: encoded parents mean to it what
-        // they mean to the browser.
+        // they mean to the browser. Sonny serves them, so they load no
+        // file:// the browser reads as the person.
         for line in [
             "open file:///etc/passwd",
             "open file:/etc/passwd",
@@ -3798,10 +3950,19 @@ mod tests {
             let passwd = std::fs::canonicalize("/etc/passwd").unwrap();
             assert_eq!(
                 args(line, &real).unwrap()[1],
-                format!("file://{}", passwd.display()),
+                format!("{}{}", pages::prefix().unwrap(), passwd.display()),
                 "{line}"
             );
         }
+        let page = format!("open 'file://{}/a b.html?x=1#top'", real.display());
+        assert_eq!(
+            args(&page, &real).unwrap()[1],
+            format!(
+                "{}{}/a%20b.html?x=1#top",
+                pages::prefix().unwrap(),
+                real.display()
+            )
+        );
         let up = format!("open file://{}/%2e%2e/%2E%2E/etc/passwd", real.display());
         let opened = args(&up, &real).unwrap();
         assert!(
@@ -3818,7 +3979,12 @@ mod tests {
         let free =
             Reach::of(&json!({"workspace": real, "settings": {"sandbox": "danger-full-access"}}));
         assert!(checked("pdf /tmp/page.pdf", &free).is_ok());
-        assert!(checked("open file:///tmp/page.html", &free).is_ok());
+        // Its file pages open as they are.
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        assert_eq!(
+            checked("open file:///tmp/page.html", &free).unwrap().args[1],
+            format!("file://{}/page.html", tmp.display())
+        );
         // A read-only agent's browser reads its folder and writes nothing.
         let reader = Reach::of(&json!({"workspace": real, "settings": {"sandbox": "read-only"}}));
         for line in [
@@ -4005,8 +4171,13 @@ mod tests {
         assert_eq!(kept, shown);
     }
 
+    /// Held by each test that holds files for sessions and sweeps them, so
+    /// none sweeps another's.
+    static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn an_upload_over_a_link_carries_the_file_from_the_agent_s_folder() {
+        let _held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         let real = scratch("uploads");
         std::fs::write(real.join("report.pdf"), "pdf").unwrap();
         let agent = reach(&real);
@@ -4106,6 +4277,141 @@ mod tests {
             checked("upload @e1 report.pdf", &agent).unwrap().args[2],
             real.join("report.pdf").to_string_lossy()
         );
+    }
+
+    #[test]
+    fn a_confined_agent_s_browser_reads_the_file_that_was_judged() {
+        let _held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let real = scratch("reads");
+        std::fs::write(real.join("report.pdf"), "pdf").unwrap();
+        std::fs::write(real.join("state.json"), "{}").unwrap();
+        std::fs::write(real.join("base.png"), "png").unwrap();
+        let kept = real.join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("key"), "secret").unwrap();
+        let hidden = std::slice::from_ref(&kept);
+        let agent = reach(&real);
+        let session = "sonny-test-reads";
+        // Each file the browser reads, as the agent named it.
+        for (line, reads) in [
+            (
+                "upload @e1 report.pdf base.png",
+                vec![(2, "report.pdf"), (3, "base.png")],
+            ),
+            ("state load state.json", vec![(2, "state.json")]),
+            ("diff screenshot -b base.png", vec![(3, "base.png")]),
+            ("diff screenshot --baseline=base.png", vec![(3, "base.png")]),
+            (
+                "diff snapshot --baseline base.png -o d.txt",
+                vec![(3, "base.png")],
+            ),
+            ("open file:///etc/passwd", vec![]),
+        ] {
+            let command = checked(line, &agent).unwrap();
+            let named: Vec<(usize, &str)> = command
+                .reads
+                .iter()
+                .map(|(at, path)| (*at, path.as_str()))
+                .collect();
+            assert_eq!(named, reads, "{line}");
+        }
+        // The browser is handed a file of Sonny's own, by the name it had,
+        // holding what the agent's file held when opened, never its path.
+        let command = checked("upload @e1 report.pdf", &agent).unwrap();
+        assert_eq!(command.args[2], real.join("report.pdf").to_string_lossy());
+        let (args, staged) = stage_reads(
+            command.args.clone(),
+            &command.reads,
+            &agent,
+            session,
+            hidden,
+        )
+        .unwrap();
+        let [(named, copy)] = staged.as_slice() else {
+            panic!("{staged:?}");
+        };
+        assert_eq!(named, "report.pdf");
+        assert_eq!(args[2], copy.to_string_lossy());
+        assert!(copy.starts_with(pictures().unwrap()), "{copy:?}");
+        assert_eq!(copy.file_name().unwrap(), "report.pdf");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "pdf");
+        // Held for its session, whose page may send it in a later call,
+        // and kept by each call of the session, whatever it reads.
+        assert!(UPLOADS.lock().unwrap()[session].1.contains(copy));
+        let before = UPLOADS.lock().unwrap()[session].0;
+        let click = checked("click @e2", &agent).unwrap();
+        let (args, none) =
+            stage_reads(click.args.clone(), &click.reads, &agent, session, hidden).unwrap();
+        assert_eq!((args, none), (click.args, vec![]));
+        assert!(UPLOADS.lock().unwrap()[session].0 > before);
+        assert!(UPLOADS.lock().unwrap()[session].1.contains(copy));
+        // A file swapped since the check for a link out of the folder, or
+        // into a folder kept from agents, is refused as what it opens.
+        let swap = |line: &str, file: &str, to: &Path| {
+            let command = checked(line, &agent).unwrap();
+            std::fs::remove_file(real.join(file)).unwrap();
+            std::os::unix::fs::symlink(to, real.join(file)).unwrap();
+            let refused = stage_reads(
+                command.args.clone(),
+                &command.reads,
+                &agent,
+                session,
+                hidden,
+            )
+            .unwrap_err();
+            std::fs::remove_file(real.join(file)).unwrap();
+            std::fs::write(real.join(file), "again").unwrap();
+            refused
+        };
+        let refused = swap(
+            "upload @e1 report.pdf",
+            "report.pdf",
+            Path::new("/etc/passwd"),
+        );
+        assert!(refused.contains("outside your folder"), "{refused}");
+        let refused = swap("state load state.json", "state.json", &kept.join("key"));
+        assert!(refused.contains("kept unreadable from agents"), "{refused}");
+        let refused = swap("diff screenshot -b base.png", "base.png", &kept.join("key"));
+        assert!(refused.contains("kept unreadable from agents"), "{refused}");
+        // One refused takes away the copies made before it.
+        std::fs::write(real.join("first-of-two.pdf"), "pdf").unwrap();
+        let command = checked("upload @e1 first-of-two.pdf base.png", &agent).unwrap();
+        std::fs::remove_file(real.join("base.png")).unwrap();
+        std::os::unix::fs::symlink(kept.join("key"), real.join("base.png")).unwrap();
+        assert!(
+            stage_reads(
+                command.args.clone(),
+                &command.reads,
+                &agent,
+                session,
+                hidden
+            )
+            .is_err()
+        );
+        let left = (std::fs::read_dir(pictures().unwrap()).unwrap().flatten())
+            .any(|entry| entry.path().join("first-of-two.pdf").exists());
+        assert!(!left);
+        // An unconfined agent's browser, and one over a link, which reads
+        // what was sent, are handed the files as they are.
+        let free =
+            Reach::of(&json!({"workspace": real, "settings": {"sandbox": "danger-full-access"}}));
+        let command = checked("upload @e1 /etc/passwd", &free).unwrap();
+        let (args, staged) =
+            stage_reads(command.args.clone(), &command.reads, &free, session, hidden).unwrap();
+        assert_eq!((args, staged), (command.args, vec![]));
+        let lent = Reach::lent(false, vec![("r.pdf".to_owned(), real.join("report.pdf"))]);
+        let command = checked("upload @e1 r.pdf", &lent).unwrap();
+        let (args, staged) =
+            stage_reads(command.args.clone(), &command.reads, &lent, session, hidden).unwrap();
+        assert_eq!((args, staged), (command.args, vec![]));
+        // Nor where the agent writes, which could swap the copy in turn.
+        let home = Reach::of(&json!({"workspace": real, "settings":
+            {"sandbox": "workspace-write", "writable": [pictures().unwrap()]}}));
+        let command = checked("state load state.json", &home).unwrap();
+        let refused =
+            stage_reads(command.args.clone(), &command.reads, &home, session, hidden).unwrap_err();
+        assert!(refused.contains("where you write"), "{refused}");
+        assert!(!sweep_uploads_after(Duration::ZERO));
     }
 
     #[test]
