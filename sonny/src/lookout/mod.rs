@@ -3568,9 +3568,12 @@ impl Lookout {
         let mut rehear = |held: &mut Vec<sources::Heard>, lookout: &Self| {
             held.retain_mut(|heard| {
                 let subs = lookout.hearing(&heard.event);
-                changed |= subs != heard.subs;
+                // Dropped is a change too, though it was read back from
+                // the file with no subscriptions named.
+                let kept = !subs.is_empty();
+                changed |= !kept || subs != heard.subs;
                 heard.subs = subs;
-                !heard.subs.is_empty()
+                kept
             });
         };
         let mut heard = std::mem::take(&mut self.heard);
@@ -6260,6 +6263,15 @@ mod tests {
         // None that hears it: it goes.
         lookout.resubscribed(Vec::new());
         assert!(std::mem::take(&mut lookout.dirty));
+        lookout.rehear();
+        assert!(lookout.dirty && lookout.heard.is_empty());
+        // One read back from its file names no subscriptions: dropped as
+        // no longer heard, the file is written again all the same.
+        lookout.subs.push(hears("chat"));
+        lookout.heard_from(&slack("two", false));
+        lookout.subs.clear();
+        lookout.heard[0].subs.clear();
+        lookout.dirty = false;
         lookout.rehear();
         assert!(lookout.dirty && lookout.heard.is_empty());
     }
