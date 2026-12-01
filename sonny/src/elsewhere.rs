@@ -25,7 +25,11 @@
 //! is set aside, while a call it holds for the person still waits), a fork
 //! made (it keeps its source's history, and any question open in it), and
 //! an agent made (the event names who made it, so who is above whom is
-//! known with nothing read). The
+//! known with nothing read). A copy made to expire, such as a side chat
+//! or the copy that writes the sky's haiku or the composer's guess, is no
+//! agent of a project, as `/status` leaves it out ([`copy`]): the question
+//! open in the history it keeps is its source's, which shows already, and
+//! a card for the copy would put it to the person again. The
 //! rest of an agent's events, its calls ending and its turn's end, are
 //! followed only while it waits or runs a turn begun before the follow
 //! ([`NARROW`]), from that event on, so nothing is missed
@@ -789,6 +793,14 @@ pub fn other(bot: &str, named_as_sides: &HashSet<String>) -> bool {
         && (crate::side_source(bot).is_none() || named_as_sides.contains(bot))
 }
 
+/// Whether `event` makes a copy that expires once idle, as a side chat
+/// and the copies that write the sky's haiku and the composer's guess
+/// are made: no agent of a project, as `/status` and the fleet count none.
+fn copy(event: &Value) -> bool {
+    matches!(event["event"].as_str(), Some("created" | "forked"))
+        && !event["data"]["expire_ms"].is_null()
+}
+
 /// The project `bot` is an agent of: the longest start of its name that
 /// names one of `projects`, as a window finds its own, so `shop.web.page`
 /// is `shop.web`'s where both projects are; else up to its first dot.
@@ -820,12 +832,14 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         mut needs,
         mut order,
         named_as_sides,
+        mut copies,
         mut seen_of,
         running,
         mut closed,
         mut made_by,
     } = seeded;
-    let theirs = |bot: &str| other(bot, &named_as_sides);
+    let theirs =
+        |bot: &str, copies: &HashSet<String>| other(bot, &named_as_sides) && !copies.contains(bot);
     // The agents followed narrowly, and whether each has waited since:
     // those that wait now, and those whose turn runs, to its end.
     let mut narrow: HashMap<String, bool> = HashMap::new();
@@ -865,7 +879,11 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             continue;
         };
         let bot = bot.to_owned();
-        let ours = theirs(&bot);
+        // A copy made to expire is no project's from its making on.
+        if copy(&event) {
+            copies.insert(bot.clone());
+        }
+        let ours = theirs(&bot, &copies);
         match event["event"].as_str() {
             // Who made it, as it was made: a name made again is another's.
             Some("created") => {
@@ -878,6 +896,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             Some("deleted") => {
                 closed.remove(&bot);
                 made_by.gone(&bot);
+                copies.remove(&bot);
             }
             // A wait from an agent closed waits all the same: the daemon
             // holds the call for the person, and their answer runs it, as
@@ -1109,6 +1128,8 @@ struct Seeded {
     order: HashMap<String, usize>,
     /// The tasks listed with a side chat's name that are not side chats.
     named_as_sides: HashSet<String>,
+    /// The copies listed that expire ([`copy`]): no project's agents.
+    copies: HashSet<String>,
     /// What the history of each agent with a question open said, kept to
     /// read again when a lead marks it done.
     seen_of: HashMap<String, Seen>,
@@ -1136,7 +1157,11 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         })
         .map(|bot| bot.name.clone())
         .collect();
-    let theirs = |bot: &str| other(bot, &named_as_sides);
+    let copies: HashSet<String> = (listed.iter())
+        .filter(|bot| bot.expire_ms.is_some())
+        .map(|bot| bot.name.clone())
+        .collect();
+    let theirs = |bot: &str| other(bot, &named_as_sides) && !copies.contains(bot);
     // A call held for the person waits on them whether its agent is
     // closed or not: the daemon holds it, and their answer runs it, as the
     // agent's own window and the sky show it. The listing is in the order
@@ -1226,6 +1251,7 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         needs,
         order,
         named_as_sides,
+        copies,
         seen_of,
         running,
         closed,
@@ -2320,6 +2346,124 @@ mod tests {
             .map(|(_, _, bot)| bot.clone())
             .collect();
         assert_eq!(bots, ["site.help"]);
+        drop(open);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A copy made to expire, as the sky's haiku and the composer's guess
+    /// are written by, keeps its source's history and the question open in
+    /// it, but is no agent of a project: the question shows once, as its
+    /// source's, never again as the copy's, whether the copy was there
+    /// when the follow began or made after. A fork an agent made to keep
+    /// is an agent like any other, and its question shows.
+    #[tokio::test]
+    async fn a_copy_made_to_expire_puts_no_question_of_its_sources_again() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("elsewhere-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (go, gone) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let gone = Arc::new(tokio::sync::Mutex::new(gone));
+        // Every agent's history: the task's open question, which a copy or
+        // a fork keeps.
+        let ask = json!({"type": "function_call", "name": crate::asks::TOOL, "call_id": "q1",
+            "arguments": json!({"question": "Ship 2.4.0 today?", "why": "The build is green.",
+                "options": [{"label": "Now", "explanation": "Out within the hour."},
+                    {"label": "Later", "explanation": "It waits until Monday."}],
+                "recommended": 1, "one_way": true}).to_string()});
+        let taken = json!({"type": "function_call_output", "call_id": "q1",
+            "output": json!({"id": "ask:7/q1", "if_unanswered": "wait"}).to_string()});
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let gone = gone.clone();
+                let (ask, taken) = (ask.clone(), taken.clone());
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+                    let ready = format!("{ready}\n");
+                    write.write_all(ready.as_bytes()).await.unwrap();
+                    let mut lines = BufReader::new(read).lines();
+                    let mut gone = gone.lock().await;
+                    loop {
+                        tokio::select! {
+                            line = lines.next_line() => {
+                                let Ok(Some(line)) = line else { return };
+                                let request: Value = serde_json::from_str(&line).unwrap();
+                                let result = match request["op"].as_str() {
+                                    Some("bots") if request["active"] == true => {
+                                        json!({"bots": []})
+                                    }
+                                    // The task, and a copy of it the sky's
+                                    // haiku is being written by.
+                                    Some("bots") => json!({"bots": [
+                                        {"name": "site.fix", "bot_id": 3, "head": 2,
+                                            "created_by": "site.lead"},
+                                        {"name": "site.fix.haiku-0abc12", "bot_id": 4,
+                                            "head": 2, "expire_ms": 120_000},
+                                        {"name": "site.lead", "bot_id": 2}], "cursor": 1}),
+                                    Some("approvals") => json!({"approvals": []}),
+                                    Some("history_nodes") if request["bot"] != "site.lead" => {
+                                        json!({"nodes": [{"node": 2, "turn": 7},
+                                            {"node": 1, "turn": 7}]})
+                                    }
+                                    Some("history_items") => json!({"items": [
+                                        {"node": 2, "item": taken},
+                                        {"node": 1, "item": ask}]}),
+                                    _ => json!({}),
+                                };
+                                let out = json!({"id": request["id"], "result": result});
+                                write.write_all(format!("{out}\n").as_bytes()).await.unwrap();
+                                if request["op"] == "follow" {
+                                    let live = json!({"event": "follow_live",
+                                        "bot": request["bot"], "cursor": 0});
+                                    write.write_all(format!("{live}\n").as_bytes()).await.unwrap();
+                                }
+                            }
+                            Some(mut event) = gone.recv() => {
+                                if (event["event"].as_str()).is_some_and(|kind| WIDE.contains(&kind)) {
+                                    event["following"] = json!("*.*");
+                                }
+                                write.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let store = dir.join("state.sqlite");
+        let open = Elsewhere::start(socket, store, "home".into(), Arc::new(Notify::new()));
+        let mut waiting = open.waiting.clone();
+        let wait = std::time::Duration::from_secs(5);
+        tokio::time::timeout(wait, waiting.wait_for(|shared| !shared.asks.is_empty()))
+            .await
+            .unwrap()
+            .unwrap();
+        // The copy there from the start puts none.
+        let asking = |shared: &Shared| shared.asks.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(asking(&waiting.borrow()), ["site.fix"]);
+        // A copy made after, for the composer's guess, puts none either;
+        // the task's own fork, made to keep, does.
+        let forked = |cursor: i64, bot: &str, data: Value| json!({"cursor": cursor, "bot": bot, "event": "forked", "data": data});
+        go.send(forked(
+            5,
+            "site.fix.suggest-1f",
+            json!({"source": "site.fix", "expire_ms": 120_000}),
+        ))
+        .unwrap();
+        go.send(forked(
+            6,
+            "site.fix.try",
+            json!({"source": "site.fix", "created_by": "site.fix"}),
+        ))
+        .unwrap();
+        tokio::time::timeout(wait, waiting.wait_for(|shared| shared.asks.len() > 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asking(&waiting.borrow()), ["site.fix", "site.fix.try"]);
         drop(open);
         std::fs::remove_dir_all(dir).unwrap();
     }
