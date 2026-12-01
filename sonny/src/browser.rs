@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod pages;
+
 pub const NAME: &str = "browser";
 
 /// The program, as Homebrew and npm install it.
@@ -451,7 +453,8 @@ impl Reach {
     /// machine. A file page it opens anywhere, as the agent's sandbox reads
     /// anywhere, Codex's as well; over a link, none. Read as the browser reads it, so `%2e%2e`,
     /// `file:/`, a host or a tab inside the scheme mean to the check what
-    /// they mean to it.
+    /// they mean to it. A confined agent's, Sonny serves ([`pages`]), so
+    /// the page loads no `file://` the browser would read as the person.
     fn url(&self, url: &str) -> Result<String, String> {
         // One with no scheme agent-browser opens as https.
         let Ok(parsed) = url::Url::parse(url) else {
@@ -478,9 +481,14 @@ impl Reach {
         if self.roots.is_some() && hidden(&real(&path)) {
             return Err(format!("{url} is kept unreadable from agents"));
         }
-        url::Url::from_file_path(real(&path))
-            .map(String::from)
-            .map_err(|()| format!("{url} names no file"))
+        let mut file =
+            url::Url::from_file_path(real(&path)).map_err(|()| format!("{url} names no file"))?;
+        if self.roots.is_none() {
+            return Ok(file.into());
+        }
+        file.set_query(parsed.query());
+        file.set_fragment(parsed.fragment());
+        pages::served(&file)
     }
 }
 
@@ -3120,6 +3128,10 @@ async fn drive(
         for (named, handed) in &staged {
             said = said.replace(&*handed.to_string_lossy(), named);
         }
+        // A file page Sonny served, as the file it is.
+        if let Some(served) = pages::prefix().filter(|_| reach.reads && reach.roots.is_some()) {
+            said = said.replace(&served, "file://");
+        }
         if reach.carry {
             for (path, file) in carried(&session, command, ok) {
                 // Never more read than the call may still carry, and one
@@ -3917,7 +3929,8 @@ mod tests {
         assert!(args("fill @e2 \"-你好\"", &real).is_err());
         // File pages it opens anywhere, as its sandbox reads anywhere, by
         // the path the browser would read: encoded parents mean to it what
-        // they mean to the browser.
+        // they mean to the browser. Sonny serves them, so they load no
+        // file:// the browser reads as the person.
         for line in [
             "open file:///etc/passwd",
             "open file:/etc/passwd",
@@ -3927,10 +3940,19 @@ mod tests {
             let passwd = std::fs::canonicalize("/etc/passwd").unwrap();
             assert_eq!(
                 args(line, &real).unwrap()[1],
-                format!("file://{}", passwd.display()),
+                format!("{}{}", pages::prefix().unwrap(), passwd.display()),
                 "{line}"
             );
         }
+        let page = format!("open 'file://{}/a b.html?x=1#top'", real.display());
+        assert_eq!(
+            args(&page, &real).unwrap()[1],
+            format!(
+                "{}{}/a%20b.html?x=1#top",
+                pages::prefix().unwrap(),
+                real.display()
+            )
+        );
         let up = format!("open file://{}/%2e%2e/%2E%2E/etc/passwd", real.display());
         let opened = args(&up, &real).unwrap();
         assert!(
@@ -3947,7 +3969,12 @@ mod tests {
         let free =
             Reach::of(&json!({"workspace": real, "settings": {"sandbox": "danger-full-access"}}));
         assert!(checked("pdf /tmp/page.pdf", &free).is_ok());
-        assert!(checked("open file:///tmp/page.html", &free).is_ok());
+        // Its file pages open as they are.
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        assert_eq!(
+            checked("open file:///tmp/page.html", &free).unwrap().args[1],
+            format!("file://{}/page.html", tmp.display())
+        );
         // A read-only agent's browser reads its folder and writes nothing.
         let reader = Reach::of(&json!({"workspace": real, "settings": {"sandbox": "read-only"}}));
         for line in [
