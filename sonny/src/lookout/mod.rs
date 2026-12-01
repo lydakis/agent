@@ -688,7 +688,7 @@ pub fn main(settings: Settings) -> Result<(), String> {
         None => replace(&settings.store, "lookout")?,
     };
     let Some(_held) = held else {
-        println!("{}", json!({"event": "already_watching"}));
+        say(json!({"event": "already_watching"}));
         return Ok(());
     };
     // Which Sonny this is, for the next one to start to tell.
@@ -863,11 +863,9 @@ async fn serve(settings: Settings) -> Result<(), String> {
         bouncing: HashMap::new(),
         watchers: HashMap::new(),
         rewriting: HashSet::new(),
+        early: Vec::new(),
     };
-    println!(
-        "{}",
-        json!({"event": "watching", "pid": std::process::id()})
-    );
+    say(json!({"event": "watching", "pid": std::process::id()}));
     // Asked to give way, as by another build's lookout: what it still
     // runs stops first, since that one runs it again.
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -891,7 +889,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
         // A daemon restarting is back within moments; one shut down is not,
         // and the client that starts the next daemon starts its lookout.
         if gone.get_or_insert_with(Instant::now).elapsed() >= GONE_AFTER {
-            println!("{}", json!({"event": "daemon_gone"}));
+            say(json!({"event": "daemon_gone"}));
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1036,6 +1034,11 @@ struct Service {
     /// The `follows` and `commons` calls under way, by bot, turn and
     /// ID, whose end means the files the lookout reads changed.
     rewriting: HashSet<(String, i64, String)>,
+    /// What sources said while the stream replayed, in order: read off the
+    /// channel so no source waits, and handed to the lookouts once the
+    /// stream is live, when they are the subscribers there are now, not
+    /// ones the replay shows deleted and made again. At most `waiting`.
+    early: Vec<sources::Said>,
 }
 
 /// Who made whom among the bots the daemon lists, kept as the listing
@@ -1255,23 +1258,20 @@ impl Service {
                 answer = &mut following.0, if !followed => {
                     followed = true;
                     if let Ok(Err(error)) = answer {
-                        println!(
-                            "{}",
-                            json!({"event": "follow_refused", "error": error.code, "after": after})
-                        );
+                        say(json!({"event": "follow_refused", "error": error.code, "after": after}));
                         return;
                     }
                     touched = Some(Vec::new());
                 }
                 event = stream.next() => {
                     let Some(event) = event else {
-                        println!("{}", json!({"event": "disconnected", "cursor": self.cursor}));
+                        say(json!({"event": "disconnected", "cursor": self.cursor}));
                         return;
                     };
                     // Let go of by the daemon, or by this client, for falling
                     // behind: it connects again from its cursor.
                     if event["event"] == "follow_lagged" {
-                        println!("{}", json!({"event": "lagged", "reason": event["reason"]}));
+                        say(json!({"event": "lagged", "reason": event["reason"]}));
                     }
                     // A follow written before the daemon sent this event
                     // was queued by the kernel in the write itself: taken
@@ -1416,10 +1416,16 @@ impl Service {
                 Some(key) = bounce_taken.recv() => {
                     self.bouncing.remove(&key);
                 }
-                // What sources say is news once the stream is live; until
-                // then it waits in the channel.
-                Some(said) = from_sources.recv(), if self.live => {
-                    self.said(said);
+                // What sources say is read whether or not the stream is
+                // live yet, so no source waits on a replay to say more or
+                // to be reaped: kept in order till it is, as many as a
+                // lookout keeps waiting (`sonny.lookout_waiting`, 0 for no
+                // limit), past which sources wait on the channel again.
+                Some(said) = from_sources.recv(), if self.reads_sources() => {
+                    match self.live {
+                        true => self.said(said),
+                        false => self.early.push(said),
+                    }
                 }
                 Some((lead, id, started, pending, read)) = results.recv() => {
                     // From a lookout since deleted.
@@ -1802,7 +1808,7 @@ impl Service {
         let watched = make_dir(&folder).and_then(|()| watch::Folder::new(&folder));
         match watched {
             Ok(watch) => {
-                println!("{}", json!({"event": "follows_watched"}));
+                say(json!({"event": "follows_watched"}));
                 self.unwatched_why = None;
                 self.follows = Some(watch);
             }
@@ -1810,11 +1816,8 @@ impl Service {
                 // Said once, not at each try on the timer.
                 let why = error.to_string();
                 if self.unwatched_why.as_ref() != Some(&why) {
-                    println!(
-                        "{}",
-                        json!({"event": "follows_unwatched", "why": why,
-                            "rereads_every_s": REREAD.as_secs()})
-                    );
+                    say(json!({"event": "follows_unwatched", "why": why,
+                            "rereads_every_s": REREAD.as_secs()}));
                     self.unwatched_why = Some(why);
                 }
                 self.follows = None;
@@ -1825,7 +1828,7 @@ impl Service {
     /// The folder's watch ended, as when the folder was removed: watched
     /// again if it can be, else read on the timer.
     fn unwatched(&mut self) {
-        println!("{}", json!({"event": "follows_watch_ended"}));
+        say(json!({"event": "follows_watch_ended"}));
         self.follows = None;
         self.watch_follows();
     }
@@ -2191,6 +2194,12 @@ impl Service {
         append(&self.log, line);
     }
 
+    /// Whether what sources say is read now: always once live; while the
+    /// stream replays, till as many wait as a lookout keeps.
+    fn reads_sources(&self) -> bool {
+        self.live || self.waiting == 0 || self.early.len() < self.waiting
+    }
+
     /// The replay is over, or has reached what no lookout watched live:
     /// news from here on.
     fn go_live(&mut self) {
@@ -2198,6 +2207,10 @@ impl Service {
         for lookout in self.lookouts.values_mut() {
             // One whose own mark is ahead goes live once the stream passes it.
             lookout.live = lookout.told_to.is_none() && lookout.read_to.is_none();
+        }
+        // What sources said meanwhile, as they said it.
+        for said in std::mem::take(&mut self.early) {
+            self.said(said);
         }
     }
 
@@ -3561,6 +3574,11 @@ impl Lookout {
             }
         }
         self.told_subs.retain(|name, _| !gone.contains(name));
+        // What it keeps names its subscriptions: written again when they
+        // changed, not when a reconnect read the same again.
+        if subs != self.subs {
+            self.keep();
+        }
         self.subs = subs;
         self.watch_quiet();
         self.counting();
@@ -3676,19 +3694,29 @@ impl Lookout {
     /// Events still waiting, told through the subscriptions that hear
     /// them now: a source no longer heard is dropped.
     fn rehear(&mut self) {
+        let mut changed = false;
+        let mut rehear = |held: &mut Vec<sources::Heard>, lookout: &Self| {
+            held.retain_mut(|heard| {
+                let subs = lookout.hearing(&heard.event);
+                // Dropped is a change too, though it was read back from
+                // the file with no subscriptions named.
+                let kept = !subs.is_empty();
+                changed |= !kept || subs != heard.subs;
+                heard.subs = subs;
+                kept
+            });
+        };
         let mut heard = std::mem::take(&mut self.heard);
-        heard.retain_mut(|heard| {
-            heard.subs = self.hearing(&heard.event);
-            !heard.subs.is_empty()
-        });
+        rehear(&mut heard, self);
         self.heard = heard;
         let mut resend = std::mem::take(&mut self.resend);
-        resend.retain_mut(|heard| {
-            heard.subs = self.hearing(&heard.event);
-            !heard.subs.is_empty()
-        });
+        rehear(&mut resend, self);
         self.resend = resend;
-        self.keep();
+        // Written again only when what it holds changed: a reconnect reads
+        // every subscription again, and most hear just what they did.
+        if changed {
+            self.keep();
+        }
     }
 
     /// What waits to be told, or when each source was last told, has
@@ -4124,6 +4152,13 @@ fn gone(had: &[subs::Sub], now: &[subs::Sub]) -> Vec<String> {
         .collect()
 }
 
+/// One line of the lookout's own log on its output, with when it
+/// happened: what a lag, a disconnect or a source did is read in time.
+pub(crate) fn say(mut line: Value) {
+    line["at_ms"] = json!(epoch_ms() as u64);
+    println!("{line}");
+}
+
 fn epoch_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4534,6 +4569,73 @@ mod tests {
             .collect();
         orders.sort_unstable();
         assert_eq!(orders, (101..=850).collect::<Vec<i64>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source says something while the stream replays history: it is
+    /// read off the channel now, not left there till the stream is live,
+    /// where every source waited on its next line, its finished run never
+    /// reaped, for as long as the replay took. It reaches the lookouts once
+    /// the stream is live, so a subscriber the replay shows deleted and
+    /// made again still hears it.
+    #[tokio::test]
+    async fn a_source_is_heard_while_the_stream_still_replays() {
+        let dir = std::env::temp_dir().join(format!("lookout-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        subs::put(&store, "calc.lead", hears("chat")).unwrap();
+        let mut service = service(store, &[]);
+        // News starts past 5,000: the 2,000 events this connection carries
+        // are history, calc.lead deleted and made again among them.
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = (Some(5_000), Some(100));
+        let bots = json!([{"name": "calc.lead", "bot_id": 1}]);
+        let mut events = vec![
+            json!({"event": "deleted", "bot": "calc.lead"}),
+            json!({"event": "created", "bot": "calc.lead", "data": {"bot_id": 1}}),
+        ];
+        events.extend((0..1_998).map(|n| {
+            json!({"event": "turn_finished", "bot": "other", "turn": n,
+            "data": {"status": "completed"}})
+        }));
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        sent.send(sources::Said::Event(Box::new(slack("deploy done", false))))
+            .await
+            .unwrap();
+        let (client, events) = replaying(bots, events, asked).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(100));
+        assert!(!service.live);
+        // Read, so the source could say more; held till the stream is live.
+        assert!(from_sources.try_recv().is_err());
+        assert_eq!(service.early.len(), 1);
+        assert!(service.lookouts["calc.lead"].heard.is_empty());
+        service.go_live();
+        let heard = &service.lookouts["calc.lead"].heard;
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].event.text, "deploy done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While the stream replays, sources are read only as far as a lookout
+    /// keeps waiting: past that they wait on the channel, as before, not
+    /// in the lookout's memory.
+    #[test]
+    fn a_replay_reads_sources_no_further_than_a_lookout_keeps_waiting() {
+        let dir = std::env::temp_dir().join(format!("lookout-early-{}", std::process::id()));
+        let mut service = service(dir.join("state.sqlite"), &[]);
+        (service.live, service.waiting) = (false, 2);
+        let said = || sources::Said::Event(Box::new(slack("news", false)));
+        assert!(service.reads_sources());
+        service.early.extend([said(), said()]);
+        assert!(!service.reads_sources());
+        // No limit, or live: read on.
+        service.waiting = 0;
+        assert!(service.reads_sources());
+        (service.live, service.waiting) = (true, 2);
+        assert!(service.reads_sources());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5024,6 +5126,7 @@ mod tests {
             bouncing: HashMap::new(),
             watchers: HashMap::new(),
             rewriting: HashSet::new(),
+            early: Vec::new(),
             senders: HashMap::new(),
             askers: HashMap::new(),
         }
@@ -6327,6 +6430,44 @@ mod tests {
             ..slack("x", false)
         };
         assert_eq!(lookout.hearing(&untopical), ["all"]);
+    }
+
+    /// A reconnect reads every subscription again: a lookout whose
+    /// subscriptions and what it holds are the same writes nothing, so a
+    /// reconnect never rewrites every lead's file; one whose changed does.
+    #[test]
+    fn what_it_holds_is_written_again_only_when_it_changed() {
+        let mut lookout = lookout();
+        lookout.subs.push(hears("chat"));
+        lookout.held = Some(PathBuf::from("/nonexistent/calc.lead.json"));
+        lookout.heard_from(&slack("one", false));
+        assert!(std::mem::take(&mut lookout.dirty));
+        // The same again, as every reconnect reads them.
+        lookout.resubscribed(lookout.subs.clone());
+        lookout.rehear();
+        assert!(!lookout.dirty);
+        assert_eq!(lookout.heard.len(), 1);
+        // Another that hears it too: what waits is heard by both.
+        let mut more = lookout.subs.clone();
+        more.push(hears("also"));
+        lookout.resubscribed(more);
+        lookout.rehear();
+        assert!(std::mem::take(&mut lookout.dirty));
+        assert_eq!(lookout.heard[0].subs, ["chat", "also"]);
+        // None that hears it: it goes.
+        lookout.resubscribed(Vec::new());
+        assert!(std::mem::take(&mut lookout.dirty));
+        lookout.rehear();
+        assert!(lookout.dirty && lookout.heard.is_empty());
+        // One read back from its file names no subscriptions: dropped as
+        // no longer heard, the file is written again all the same.
+        lookout.subs.push(hears("chat"));
+        lookout.heard_from(&slack("two", false));
+        lookout.subs.clear();
+        lookout.heard[0].subs.clear();
+        lookout.dirty = false;
+        lookout.rehear();
+        assert!(lookout.dirty && lookout.heard.is_empty());
     }
 
     #[test]

@@ -1934,7 +1934,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   no provider, region or vendor prefix. Esc goes back, then closes. Your
   reading there is not counted as an agent's.
   Boards, work in the commons that agents take, sit over the threads in a
-  **Boards** section: a row a board, its most pressing state's mark, its
+  **Boards** section: a row a board, its most pressing state's mark (a
+  red `✗` only when all its work was canceled), its
   name whole, a count for each state it has any of (`2 taken · 1 open ·
   2 waiting · 1 done`), and the age of its last post. This window's
   project's boards come first, then the rest by name; a row never moves
@@ -1951,7 +1952,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   `→` on a board opens its page: a head that counts its work in words,
   one section a state (Done and Canceled folded), each its mark, title,
   labels, holder (a link) and age, and a `└` row under it for the work it
-  waits on, a failure's reason or a done one's result, then a **Threads**
+  waits on, why canceled work won't be done or a done one's result, then a **Threads**
   section for the board's plain threads, each with who wrote last, a
   link as a holder is, and when. Short of room, a row of work gives up
   its labels, then its age, then whom it is kept for down to `nobody
@@ -1961,8 +1962,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   Work kept for agents or profiles the window's last count doesn't list
   says so: `for profile:reviewer, nobody eligible`. Work opens as its
   thread, with a row under its name that says where it stands and one
-  muted row for each take, drop, done, label and the rest; its maker
-  taking back work nobody held reads `canceled it`, not `failed it`. `←` goes back a page, the pick on what you left. `ctrl+f`
+  muted row for each take, drop, done, label and the rest; a `fail`
+  reads `canceled it`. `←` goes back a page, the pick on what you left. `ctrl+f`
   finds by typing: in the list it reads boards, work and threads; on a
   board's page, titles, holders and labels. A holder whose agent the
   window's last count no longer lists reads `closed`, from what Sonny
