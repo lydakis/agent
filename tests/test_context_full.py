@@ -223,11 +223,12 @@ class WindowLimitTests(ModelFixture):
         # A byte a token, and past the window a 400 naming no code.
         self.model.bytes_per_token, self.model.refuse_past = 1, self.WINDOW
 
-    def lead(self, window=None, turns=2, size=2000):
+    def lead(self, window=None, turns=2, size=2000, instructions=None):
         client = self.client(tools='shell',
                              settings={'context_windows': {'openai/*': window or self.WINDOW}})
         client.request('create', bot='Lead', workspace=str(self.path), tools=['shell'],
-                       compaction_instructions='Summarize.')
+                       compaction_instructions='Summarize.',
+                       **({'instructions': instructions} if instructions else {}))
         for n in range(turns):
             turn = client.request('submit', bot='Lead', request_id=f'h{n}',
                                   prompt=f'{n}:' + 'h' * size)['result']['message']
@@ -309,6 +310,22 @@ class WindowLimitTests(ModelFixture):
         self.assertEqual(end['status'], 'completed', end)
         compacted = self.healthy(client, self.sent())
         self.assertIn('requested', [c['trigger']['reason'] for c in compacted])
+
+    def test_a_summary_has_the_room_its_own_request_leaves(self):
+        # A bot with 30 KB of instructions and 28 KB messages: no message
+        # fits beside the bot's instructions in a summary sized as the
+        # view, but each fits the summarizer's own request, which sends
+        # its instructions instead.
+        self.model.refuse_past = None
+        client = self.lead(window=400_000, turns=3, size=28_000, instructions='i' * 30_000)
+        self.sent()
+        client.request('configure', bot='Lead', settings={'context_windows': {'openai/*': self.WINDOW}})
+        self.model.refuse_past = self.WINDOW
+        turn = client.request('submit', bot='Lead', request_id='next', prompt='next')['result']['message']
+        end = client.finished(turn, timeout=60)['data']
+        self.assertEqual(end['status'], 'completed', end)
+        compacted = self.healthy(client, self.sent())
+        self.assertTrue(compacted)
 
     def test_a_view_no_summary_can_fit_is_not_sent(self):
         # A bot with no summarizer, whose one message alone is past the
