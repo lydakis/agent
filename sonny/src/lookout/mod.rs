@@ -2228,7 +2228,9 @@ impl Service {
         let path = cursor_path(&self.store);
         let partial = path.with_extension(format!("cursor.{}.partial", std::process::id()));
         self.saved = Some(text.clone());
-        held::then(self.store.clone(), move |written| {
+        // Only the newest waits for a slow disk: each holds what the
+        // lookout held then, written over by the next.
+        held::then_newest(self.store.clone(), path.clone(), move |written| {
             if written {
                 let mut text = text;
                 if let Some(line) = checkpoint.and_then(|c| serde_json::to_string(&c).ok()) {
@@ -4044,6 +4046,9 @@ mod held {
     struct Mailbox {
         writes: HashMap<PathBuf, Body>,
         done: Vec<(PathBuf, Then)>,
+        /// What to call once the writes before it are done, only the newest
+        /// for each key: by key, with its store.
+        newest: HashMap<PathBuf, (PathBuf, Then)>,
     }
 
     fn mailbox() -> &'static (Mutex<Mailbox>, Condvar) {
@@ -4055,9 +4060,16 @@ mod held {
                 // newer body for the file came since.
                 let mut failed: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
                 loop {
-                    let Mailbox { writes, done } = {
+                    let Mailbox {
+                        writes,
+                        done,
+                        newest,
+                    } = {
                         let mut waiting = mailbox.lock().unwrap_or_else(|e| e.into_inner());
-                        while waiting.writes.is_empty() && waiting.done.is_empty() {
+                        while waiting.writes.is_empty()
+                            && waiting.done.is_empty()
+                            && waiting.newest.is_empty()
+                        {
                             waiting = wake.wait(waiting).unwrap_or_else(|e| e.into_inner());
                         }
                         std::mem::take(&mut *waiting)
@@ -4076,7 +4088,7 @@ mod held {
                     }
                     // Another store's write failing is not this one's: one
                     // process holds one store, but tests hold many at once.
-                    for (store, then) in done {
+                    for (store, then) in newest.into_values().chain(done) {
                         let store = store.as_os_str().as_encoded_bytes();
                         then(
                             !failed
@@ -4130,6 +4142,19 @@ mod held {
         wake.notify_one();
     }
 
+    /// As `then`, in place of the one under `key` still waiting, if any:
+    /// handed after it, it is called after the writes that one waited on.
+    pub fn then_newest(store: PathBuf, key: PathBuf, then: impl FnOnce(bool) + Send + 'static) {
+        let (mailbox, wake) = mailbox();
+        let replaced = {
+            let mut waiting = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            waiting.newest.insert(key, (store, Box::new(then)))
+        };
+        wake.notify_one();
+        // Let go of outside the lock.
+        drop(replaced);
+    }
+
     /// The bodies waiting for the writer, for a test to see they stay one
     /// a file.
     #[cfg(test)]
@@ -4137,6 +4162,16 @@ mod held {
         let waiting = mailbox().0.lock().unwrap_or_else(|e| e.into_inner());
         (waiting.writes.keys())
             .filter(|path| path.starts_with(store))
+            .count()
+    }
+
+    /// What waits to be called once its writes are done, of `store`.
+    #[cfg(test)]
+    pub fn calls_waiting(store: &std::path::Path) -> usize {
+        let waiting = mailbox().0.lock().unwrap_or_else(|e| e.into_inner());
+        (waiting.done.iter().map(|(of, _)| of))
+            .chain(waiting.newest.values().map(|(of, _)| of))
+            .filter(|of| *of == store)
             .count()
     }
 
@@ -5296,6 +5331,37 @@ mod tests {
             1_999u32.to_be_bytes().repeat(16 * 1024)
         );
         assert_eq!(live.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slow_disk_holds_one_checkpoint_and_the_newest_lands() {
+        let dir =
+            std::env::temp_dir().join(format!("sonny-slow-checkpoint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        let mut service = service(store.clone(), &[]);
+        service.lookouts.insert("calc.lead".into(), seated());
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let (stalling, writer) = std::sync::mpsc::channel();
+        held::then(PathBuf::new(), move |_| {
+            let _ = stalling.send(());
+            let _ = stalled.recv();
+        });
+        writer.recv().unwrap();
+        // A tick a checkpoint, many ticks while the disk is stalled: each
+        // waits in place of the one before, the clone it holds let go.
+        for tick in 1..=500 {
+            (service.cursor, service.read) = (Some(tick), Some(tick));
+            service.changed = true;
+            service.save_cursor();
+        }
+        assert_eq!(held::calls_waiting(&store), 1);
+        release.send(()).unwrap();
+        held::written();
+        assert_eq!(checkpoint(&store).unwrap().offset, 500);
+        assert_eq!(marks(&store), (Some(500), Some(500)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
