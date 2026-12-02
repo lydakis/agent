@@ -381,14 +381,14 @@ class StoreDownTest(unittest.TestCase):
 
     def packed_copy(self):
         """The store as it is now, copied and packed as the daemon keeps
-        its copy before it migrates: STORE.schema-116.backup.zst."""
+        its copy before it migrates: STORE.schema-117.backup.zst."""
         plain = self.store + ".plain"
         conn = sqlite3.connect(self.store)
         try:
             conn.execute("VACUUM INTO ?", (plain,))
         finally:
             conn.close()
-        copy = self.store + ".schema-116.backup.zst"
+        copy = self.store + ".schema-117.backup.zst"
         try:
             from compression import zstd
         except ImportError:
@@ -415,12 +415,12 @@ class StoreDownTest(unittest.TestCase):
         conn.commit()
         conn.close()
         out = self.down("--restore", copy)
-        self.assertEqual((out["schema"], out["dry_run"]), (116, False))
+        self.assertEqual((out["schema"], out["dry_run"]), (117, False))
         self.assertEqual(self.read("SELECT id,item FROM nodes ORDER BY id"), before)
         self.assertEqual(self.read("PRAGMA integrity_check"), [("ok",)])
         self.assertEqual(stat.S_IMODE(os.stat(self.store).st_mode), 0o640)
         # The store as it was is aside, the later work in it.
-        [aside] = glob.glob(self.store + ".schema-116.*.backup")
+        [aside] = glob.glob(self.store + ".schema-117.*.backup")
         self.assertTrue(os.path.samefile(out["store_copy"], aside))
         with sqlite3.connect(aside) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM nodes WHERE id=?", (self.original,)).fetchone(),
@@ -436,7 +436,7 @@ class StoreDownTest(unittest.TestCase):
         conn.execute("DELETE FROM nodes WHERE id=?", (self.original,))
         conn.commit()
         conn.close()
-        self.assertEqual(self.down("--restore", copy)["schema"], 116)
+        self.assertEqual(self.down("--restore", copy)["schema"], 117)
         self.assertEqual(self.read("SELECT id,item FROM nodes ORDER BY id"), before)
 
     @unittest.skipUnless(store_down.unpacked_file(), "needs Python 3.14, or the zstandard module")
@@ -457,7 +457,7 @@ class StoreDownTest(unittest.TestCase):
         copy = self.packed_copy()
         before = Path(self.store).read_bytes()
         out = self.down("--restore", copy, "--dry-run")
-        self.assertEqual((out["schema"], out["store_copy"], out["dry_run"]), (116, None, True))
+        self.assertEqual((out["schema"], out["store_copy"], out["dry_run"]), (117, None, True))
         self.assertEqual(Path(self.store).read_bytes(), before)
         self.assertEqual(glob.glob(self.store + ".*.backup"), [])
         self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
@@ -471,7 +471,7 @@ class StoreDownTest(unittest.TestCase):
         self.store = store
         copy = self.packed_copy()
         out = self.down("--restore", copy)
-        self.assertEqual((out["schema"], out["dry_run"]), (116, False))
+        self.assertEqual((out["schema"], out["dry_run"]), (117, False))
         self.assertEqual(self.read("PRAGMA integrity_check"), [("ok",)])
 
     def test_an_empty_copy_is_refused_and_changes_nothing(self):
