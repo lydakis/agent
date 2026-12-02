@@ -4876,7 +4876,10 @@ page of a result, and the room a new summary must leave the active turn. A
 view still past it once every step to make room has run, elision and the
 summaries, or with no summarizer, is not sent: the turn ends with
 `provider_context_full`, as for a provider's refusal, with no call made, and
-the bot's next message summarizes before its first call. Before, the limit
+the bot's next message summarizes before its first call. That is only when
+the window is what the view is past: one past the configured envelope too, by
+its bytes or its items, ends with `context_limit`, as it would on a model with
+no known window. Before, the limit
 was the byte envelope alone, about two million tokens at its default: a lead
 on a 1M-token model sent a burst of notes on top of 700,000 tokens, each
 summary of it went in one request past the window, and Bedrock refused every

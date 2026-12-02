@@ -1173,18 +1173,34 @@ impl Turn {
         *self.estimate.lock().unwrap_or_else(|e| e.into_inner()) = estimate;
     }
 
-    /// A view that cannot be sent after every step to make it room: past
-    /// the model's usable window, it ends the turn as a provider's refusal
-    /// of a full window does (`provider_context_full`), with no call made;
-    /// otherwise as it failed.
-    fn unsent(&self, error: Error) -> Error {
-        if self.input_limit().bytes < self.settings().context_bytes() {
-            return Error::with(
+    /// A view that cannot be sent after every step to make it room: when
+    /// it would fit the configured envelope, so the model's usable window
+    /// is what it is past, it ends the turn as a provider's refusal of a
+    /// full window does (`provider_context_full`), with no call made;
+    /// otherwise as it failed, on the configured limit it is past.
+    async fn unsent(&self, error: Error) -> Result<Error> {
+        let configured = ContextUsage {
+            bytes: self.settings().context_bytes(),
+            items: self.settings().context_items(),
+        };
+        if self.input_limit().bytes >= configured.bytes {
+            return Ok(error);
+        }
+        let fits = match self
+            .context(configured.bytes, configured.items, configured.bytes * 2 / 3)
+            .await
+        {
+            Ok(context) => self.fit_context(context, configured).await,
+            Err(error) => Err(error),
+        };
+        match fits {
+            Ok(_) => Ok(Error::with(
                 agent_runtime::provider::CONTEXT_FULL,
                 "the view is past the model's usable window and no summary made it room",
-            );
+            )),
+            Err(past) if past.code == "context_limit" => Ok(error),
+            Err(other) => Err(other),
         }
-        error
     }
 
     /// The view at the configured budget, fitted to the input limit.
@@ -3793,7 +3809,7 @@ impl Turn {
                         *context
                     }
                     Overflow::Parked(until) => return Ok(Round::Paced(until)),
-                    Overflow::Stuck => return Err(self.unsent(error)),
+                    Overflow::Stuck => return Err(self.unsent(error).await?),
                 },
                 Err(error) => return Err(error),
             };
@@ -4005,7 +4021,7 @@ impl Turn {
                         continue;
                     }
                     Overflow::Parked(until) => return Ok(Round::Paced(until)),
-                    Overflow::Stuck => return Err(self.unsent(error)),
+                    Overflow::Stuck => return Err(self.unsent(error).await?),
                 },
                 Err(error) => return Err(error),
             };
