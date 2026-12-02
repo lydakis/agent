@@ -1112,11 +1112,12 @@ impl std::fmt::Debug for Capabilities {
 /// folders at its top, a worktree's own git folder when it is inside the
 /// root, and the daemon's store and socket.
 fn root(path: &Path, daemon: &Daemon, others: &[known::Known], own: Option<&Path>) -> Result<Root> {
-    // A root is taken by its real path on Linux ([`mounted`]). Elsewhere
-    // one reached through a link is refused, as Codex's Seatbelt refuses
-    // one: a link swapped in since, perhaps by a bot that may write the
-    // folder above it, would carry the sandbox wherever it points.
-    if real(path).is_some_and(|real| real != path) {
+    // A root is taken by its real path on Linux ([`mounted`]), so no
+    // second look is needed there. Elsewhere one reached through a link is
+    // refused, as Codex's Seatbelt refuses one: a link swapped in since,
+    // perhaps by a bot that may write the folder above it, would carry the
+    // sandbox wherever it points.
+    if !cfg!(target_os = "linux") && real(path).is_some_and(|real| real != path) {
         return fail_with(
             "sandbox_unavailable",
             format!(
