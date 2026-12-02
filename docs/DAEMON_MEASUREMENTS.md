@@ -14592,3 +14592,44 @@ Perf gate set, two alternating rounds per side (medians):
   run is bound by the store thread (75% of a core in every run, both
   sides), which does the same 2.0 store jobs a step on both; the runtime
   thread's share is 36 to 39% on both.
+
+## Writable folders kept as named, taken per command (#1520)
+
+2026-12-02. A writable folder not made yet is kept as named instead of
+refused, and each command takes its roots as it finds them: on Linux one
+not there is skipped (one `lstat`, which main already did for a root gone
+since it was named), on macOS it is a Seatbelt rule all the same; one that
+has turned into a link since is refused on both, as main refused it. Each
+command's policy does the same file system work as main's. Objective: a
+folder missing when an agent's sandbox was set is written once it is made,
+with no reconfigure. Guardrails: the perf gate set even; the store
+unchanged.
+
+Perf gate set, the Perf workflow on GitHub's runner, base main b775bb4
+against head 52e28ea, alternating rounds (medians):
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 26.763 | 26.548 | -0.8% |
+| admission | burst submit p99, ms | 2.783 | 2.721 | -2.2% |
+| completion | release to terminal p99, ms | 6.493 | 6.733 | +3.7% |
+| footprint | idle RSS, MiB | 18.303 | 18.361 | +0.3% |
+| footprint | per idle bot, KiB | 1.946 | 1.944 | -0.1% |
+| footprint | RSS after a turn each, MiB | 47.256 | 46.494 | -1.6% |
+| footprint | CPU per turn, ms | 0.618 | 0.63 | +1.9% |
+| footprint | written to disk per turn, KiB | 55.872 | 53.512 | -4.2% |
+| lifecycle | CPU, s | 0.37 | 0.335 | -9.5% |
+| lifecycle | p95 turn, ms | 833.215 | 574.341 | -31.1% |
+| lifecycle | peak RSS, MiB | 27.914 | 26.645 | -4.5% |
+| sonny | quiet window CPU, ms/s | 0.585 | 0.78 | +33.3% |
+
+- **The gate passed with no warning**, so on every row the head's best run
+  is within the base's runs. The completion and per-turn CPU rows move by
+  under 4% with overlapping runs; neither path changed.
+- **Sonny's quiet window** (0.2 ms/s apart, overlapping runs) is noise:
+  the only Sonny code changed runs when an agent's permissions are set or
+  checked (`approvals::regate`, `sandboxed_as`), never in a quiet window.
+- An earlier build of this change resolved each root to its real path on
+  Linux and then looked again for a link, which cost about 2 µs a policy
+  with one root and 35 µs with 20 (`Policy::new` timed alone, release,
+  2,000 builds a sample). The build measured here does main's work.
