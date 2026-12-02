@@ -128,6 +128,7 @@ enum Due {
     Wait(Waiter, u64),
     Step(i64),
     Lifted(i64),
+    Command(u64),
 }
 struct Retained {
     value: Arc<Value>,
@@ -159,6 +160,10 @@ struct Inner {
     lifted: HashMap<i64, u64>,
     /// Lifted calls whose time came, by command, for the run loop to check.
     lifted_due: Vec<i64>,
+    /// Each command's own call's time on the schedule, by its number.
+    commands: HashMap<u64, u64>,
+    /// Commands' calls whose time came, for the run loop to check.
+    commands_due: Vec<u64>,
     /// Answered calls that ended, by turn and id, for the run loop to stop
     /// their daemon steps.
     ended: Vec<(i64, String)>,
@@ -254,6 +259,25 @@ impl Handles {
         }
     }
 
+    /// Put the time a command's own call (`serial`) runs out on the
+    /// schedule, in place of any it had: none once it ended, or while a
+    /// step of it stops its clock.
+    pub fn command_lapses(&self, serial: u64, at: Option<u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(old) = inner.commands.remove(&serial) {
+            inner.schedule.remove(&(old, Due::Command(serial)));
+        }
+        if let Some(at) = at {
+            inner.commands.insert(serial, at);
+            Self::schedule_locked(&mut inner, &self.sooner, at, Due::Command(serial));
+        }
+    }
+
+    /// The commands' calls whose time came, for the run loop to check.
+    pub fn take_commands_due(&self) -> Vec<u64> {
+        std::mem::take(&mut self.inner.lock().unwrap().commands_due)
+    }
+
     /// The lifted calls whose time came, for the run loop to check.
     pub fn take_lifted(&self) -> Vec<i64> {
         std::mem::take(&mut self.inner.lock().unwrap().lifted_due)
@@ -337,6 +361,10 @@ impl Handles {
                 Due::Lifted(process) => {
                     inner.lifted.remove(&process);
                     inner.lifted_due.push(process);
+                }
+                Due::Command(serial) => {
+                    inner.commands.remove(&serial);
+                    inner.commands_due.push(serial);
                 }
             }
         }

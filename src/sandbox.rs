@@ -2134,6 +2134,10 @@ where
     let ours = unsafe { tokio::io::unix::AsyncFd::register(ours) }.map_err(std::io::Error::from)?;
     runtime.spawn(async move {
         let mut byte = [0u8; 1];
+        // Each connection handed and not yet held, oldest first: answers
+        // are taken in the order they were given, so each `HELD` lets the
+        // oldest go. Whatever is left goes with the descriptor.
+        let mut handed = std::collections::VecDeque::new();
         loop {
             let Ok(mut ready) = ours.readable().await else {
                 return;
@@ -2158,11 +2162,18 @@ where
                     }
                     continue;
                 }
+                _ if byte[0] == agent_client::socket::HELD => {
+                    handed.pop_front();
+                    continue;
+                }
                 _ => {}
             }
             let stream = answer().await;
             let fd = ours.get_ref().as_raw_fd();
-            let _ = agent_client::socket::hand(fd, stream.as_ref().map(|s| s.as_raw_fd()));
+            let sent = agent_client::socket::hand(fd, stream.as_ref().map(|s| s.as_raw_fd()));
+            if let (Ok(()), Some(stream)) = (sent, stream) {
+                handed.push_back(stream);
+            }
         }
     });
     Ok(Some(theirs))
@@ -4642,6 +4653,7 @@ mod tests {
                     asked = socket.socket(fileno=int(os.environ['AGENT_SOCKET_FD']))\n\
                     asked.send(b'?')\n\
                     _, fds, _, _ = socket.recv_fds(asked, 1, 1)\n\
+                    asked.send(b'\\x01')\n\
                     print(socket.socket(fileno=fds[0]).makefile().readline().strip())\n";
         for call in ["script-0", "script-0.1"] {
             let opened = call.to_owned();
@@ -4661,6 +4673,93 @@ mod tests {
             let output = sandboxed.current_dir(&base).output().await.unwrap();
             assert!(output.status.success(), "{output:?}");
             assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), call);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A connection handed to a command is the daemon's to keep until the
+    /// command says it holds it (`HELD`), as macOS's socket garbage
+    /// collector would otherwise flush one only a message holds; once
+    /// held, it is the command's alone, and closing it ends it while the
+    /// command still runs. One never said held is kept until the command
+    /// lets the descriptor go.
+    #[tokio::test]
+    async fn a_handed_connection_is_the_command_s_alone_once_it_says_it_holds_it() {
+        use std::io::Read;
+        let python = [
+            "/usr/bin/python3",
+            "/usr/local/bin/python3",
+            "/opt/homebrew/bin/python3",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).exists());
+        let (Ok(()), Some(python)) = (available(), python) else {
+            return;
+        };
+        let base =
+            std::env::temp_dir().join(format!("agent-sandbox-handed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let own = base.join("own.sock");
+        let _listening = std::os::unix::net::UnixListener::bind(&own).unwrap();
+        let policy = Policy {
+            capability: Some(own),
+            ..Policy::new(
+                Some(Mode::WorkspaceWrite),
+                Some(&base),
+                &[],
+                false,
+                &protecting(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        for (says, ended_while_running) in [(true, true), (false, false)] {
+            let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let keeping = kept.clone();
+            let launched = Policy {
+                launched: Some(Opener(std::sync::Arc::new(move || {
+                    let keeping = keeping.clone();
+                    Box::pin(async move {
+                        let (ours, theirs) = std::os::unix::net::UnixStream::pair().ok()?;
+                        *keeping.lock().unwrap() = Some(ours);
+                        Some(theirs)
+                    })
+                }))),
+                ..policy.clone()
+            };
+            let held = if says { "asked.send(b'\\x01')\n" } else { "" };
+            let script = format!(
+                "import os, socket, time\n\
+                 asked = socket.socket(fileno=int(os.environ['AGENT_SOCKET_FD']))\n\
+                 asked.send(b'?')\n\
+                 _, fds, _, _ = socket.recv_fds(asked, 1, 1)\n\
+                 {held}\
+                 os.close(fds[0])\n\
+                 time.sleep(3)\n"
+            );
+            let (mut sandboxed, _ended) =
+                command(&launched, python, &["-I", "-c", &script], false).unwrap();
+            let mut child = sandboxed.current_dir(&base).spawn().unwrap();
+            let started = std::time::Instant::now();
+            let ours = loop {
+                if let Some(ours) = kept.lock().unwrap().take() {
+                    break ours;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            let read = tokio::task::spawn_blocking(move || {
+                let mut ours = ours;
+                ours.set_read_timeout(Some(std::time::Duration::from_millis(1500)))
+                    .unwrap();
+                ours.read(&mut [0u8; 1])
+            })
+            .await
+            .unwrap();
+            assert_eq!(matches!(read, Ok(0)), ended_while_running, "{read:?}");
+            assert!(child.wait().await.unwrap().success());
         }
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -19,6 +19,7 @@ def connect():
     broker = socket.socket(fileno=os.dup(int(os.environ['AGENT_SOCKET_FD'])))
     broker.send(b'\0')
     _, fds, _, _ = socket.recv_fds(broker, 1, 1)
+    broker.send(b'\x01')  # held: the daemon may let its copy go
     return socket.socket(fileno=fds[0])
 
 

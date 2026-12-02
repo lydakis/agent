@@ -3588,7 +3588,11 @@ network on or off. On Linux, where the command makes no Unix socket, the
 daemon hands it connections, as a broker does: `AGENT_SOCKET_FD` names a
 descriptor the command inherits, and each byte written to it is answered
 with a connection to the bot's own socket, passed over it, or none when
-that socket is gone. A command run confined in the foreground of a call
+that socket is gone. The byte 1 says instead that the asker now holds the
+oldest connection it was handed: the daemon keeps its own copy of each
+until then, or until the command lets the descriptor go, since macOS's
+socket garbage collector flushes a socket that only a message in flight
+holds, and one whose sender let go first can arrive empty and shut. A command run confined in the foreground of a call
 gets that descriptor on macOS too, and its connections are sessions the
 daemon opens bound to that call (`call`, under Declared tools). Like
 make's jobserver descriptors, it reaches only the processes that keep it: a launcher that closes what it didn't open,

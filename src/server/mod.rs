@@ -3603,6 +3603,9 @@ pub async fn run(config: Configuration) -> Result<()> {
                     service.check_steps(due, false);
                     let lifted = service.handles.take_lifted();
                     service.check_lifted(lifted);
+                    for serial in service.handles.take_commands_due() {
+                        service.look_at_command_call(serial);
+                    }
                     service.calls_ended();
                     service.steps_polled();
                 }
@@ -3646,14 +3649,8 @@ pub async fn run(config: Configuration) -> Result<()> {
                     let ended = service.called.left(turn, &call);
                     service.end_command_calls(ended, CommandEnd::Left);
                 }
-                // A command's call ran out of time unanswered.
-                Some(lapse) = service.called.lapsed() => match lapse {
-                    called::Lapse::Check(key) => service.watch_lapse(key),
-                    called::Lapse::Due(key) => {
-                        let ended = service.called.take(&key).map(|waiter| (key, waiter));
-                        service.end_command_calls(ended.into_iter().collect(), CommandEnd::Lapsed);
-                    }
-                },
+                // What a look at a command's call's time found.
+                Some((key, left)) = service.called.looked() => service.command_call_looked(key, left),
                 // A client's write landed: answer it, and take its session's
                 // next request.
                 Some((session, write, done)) = service.writing.lane.next(), if !service.writing.lane.is_empty() => {
@@ -5056,6 +5053,7 @@ impl Service {
         id: Value,
         launch: Arc<agent_runtime::sandbox::Launch>,
         call_id: String,
+        expires_ms: Option<u64>,
     ) {
         let key = (launch.turn, call_id);
         let waiter = called::Waiter {
@@ -5064,21 +5062,23 @@ impl Service {
             id,
             launch: launch.clone(),
             sending: Default::default(),
+            serial: 0,
         };
-        self.called.wait(key.clone(), waiter);
+        let serial = self.called.wait(key.clone(), waiter);
         if !launch.called() {
             let waiter = self.called.take(&key).into_iter();
             self.end_command_calls(waiter.map(|w| (key.clone(), w)).collect(), CommandEnd::Left);
             return;
         }
-        // Its time runs out as the model's call's does, a step waiting on
-        // a gate stopping its clock: once it does, unanswered, it ends.
-        self.watch_lapse(key);
+        // Its time runs out as the model's call's does, on the run loop's
+        // one schedule: once it does, unanswered, it ends.
+        self.handles.command_lapses(serial, expires_ms);
     }
     /// A command's call answered: the command waiting on it is given the
     /// result, after every line its client sent before.
     fn call_answered_to_command(&mut self, turn: i64, call_id: String, result: Result<Value>) {
         if let Some(waiter) = self.called.take(&(turn, call_id)) {
+            self.handles.command_lapses(waiter.serial, None);
             tokio::spawn(async move {
                 let _ = waiter.output.respond(waiter.id, result).await;
             });
@@ -5087,33 +5087,54 @@ impl Service {
     /// End the calls commands wait on that their commands no longer wait
     /// for: it left the foreground (`told`, and the command is told why),
     /// or its session closed.
-    /// Look at how long `key`'s call may still wait: the run loop is told
-    /// once its time ran out, or to look again when it may have. The watch
-    /// holds the store only while it looks, never while it sleeps.
-    fn watch_lapse(&mut self, key: called::Key) {
-        if !self.called.waits(&key) {
+    /// Look, in the store, at how long the call a command waits on may
+    /// still wait: its time came on the schedule, or a step of it was
+    /// decided, which may have started its clock again. The run loop hears
+    /// what it found.
+    fn look_at_command_call(&mut self, serial: u64) {
+        let Some(key) = self.called.key(serial) else {
             return;
-        }
-        let (store, lapses) = (self.store.clone(), self.called.lapses());
+        };
+        let (store, looks) = (self.store.clone(), self.called.looks());
         tokio::spawn(async move {
             let (turn, id) = key.clone();
-            let due = store
+            let left = store
                 .op("call_due", move |db| {
                     db.command_call_due(turn, &id, now_ms())
                 })
                 .await;
-            drop(store);
-            match due {
-                Ok(Some(0)) => {
-                    let _ = lapses.send(called::Lapse::Due(key));
-                }
-                Ok(Some(wait_ms)) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                    let _ = lapses.send(called::Lapse::Check(key));
-                }
-                Ok(None) | Err(_) => {}
-            }
+            // An error looks no further: the call ends with its command.
+            let _ = looks.send((key, left.unwrap_or(None)));
         });
+    }
+    /// What a look at a command's call's time found: it ran out, it is
+    /// put back on the schedule, or a step of it stops its clock until
+    /// that step is decided.
+    fn command_call_looked(&mut self, key: called::Key, left: called::Left) {
+        let Some(serial) = self.called.serial(&key) else {
+            return;
+        };
+        match left {
+            // Answered meanwhile: its answer is on its way.
+            None => {}
+            Some(Some(0)) => {
+                let ended = self.called.take(&key).map(|waiter| (key, waiter));
+                self.end_command_calls(ended.into_iter().collect(), CommandEnd::Lapsed);
+            }
+            Some(left) => {
+                let at = left.map(|left| now_ms().saturating_add(left));
+                self.handles.command_lapses(serial, at);
+            }
+        }
+    }
+    /// A step of `turn`'s call `step` names was decided: a command waiting
+    /// on that call has its time looked at, as it may run again.
+    fn command_call_stepped(&mut self, turn: i64, step: &str) {
+        let serial = (step.rsplit_once('/'))
+            .and_then(|(call, _)| self.called.serial(&(turn, call.to_owned())));
+        if let Some(serial) = serial {
+            self.look_at_command_call(serial);
+        }
     }
     fn end_command_calls(&mut self, ended: Vec<(called::Key, called::Waiter)>, why: CommandEnd) {
         let (code, reason) = match why {
@@ -5123,6 +5144,7 @@ impl Service {
         };
         let told = why != CommandEnd::Gone;
         for ((turn, call_id), waiter) in ended {
+            self.handles.command_lapses(waiter.serial, None);
             // A session gone writes nothing more: a line on its way to it
             // fails now, so its call's client is not held back.
             if !told {
@@ -5240,6 +5262,7 @@ impl Service {
             };
             self.handles.step_lapses(approval, None);
             let stepping = self.stepping.remove(&approval).expect("a waiting step");
+            self.command_call_stepped(stepping.turn, &stepping.id);
             if let Some(key) = stepping.daemon {
                 self.step_gated(key, result);
                 continue;
@@ -8959,8 +8982,16 @@ async fn answer_write(
     done: Option<Written>,
 ) -> Result<()> {
     let Write { output, id, then } = write;
-    if let (Then::Called(launch, call_id), Some(Written::Value(Ok(_)))) = (&then, &done) {
-        service.command_waits(session, output, id, launch.clone(), call_id.clone());
+    if let (Then::Called(launch, call_id), Some(Written::Value(Ok(called)))) = (&then, &done) {
+        let expires_ms = called["expires_ms"].as_u64();
+        service.command_waits(
+            session,
+            output,
+            id,
+            launch.clone(),
+            call_id.clone(),
+            expires_ms,
+        );
         service.writing.credits.remove(&session);
         return Ok(());
     }

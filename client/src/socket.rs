@@ -90,6 +90,13 @@ pub fn default_socket(store: &Path) -> Result<PathBuf> {
 /// for connections on, where its sandbox lets it make no Unix socket.
 pub const HANDED: &str = "AGENT_SOCKET_FD";
 
+/// The byte an asker writes once it holds a connection it was handed
+/// ([`ask`]); any other byte asks for one. The daemon keeps its own copy
+/// of each connection until then: macOS's socket garbage collector flushes
+/// a socket whose only references ride in messages, so one whose sender
+/// let go before the receiver held it can arrive empty and shut.
+pub const HELD: u8 = 1;
+
 /// How long a command waits for the daemon to hand it a connection.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const HANDED_WAIT_MS: i32 = 5000;
@@ -165,6 +172,10 @@ pub fn ask(fd: i32) -> std::io::Result<std::os::unix::net::UnixStream> {
         }
         match received(fd)? {
             Received::Stream(stream) => {
+                // Held now: the daemon may let its copy go. A daemon gone
+                // keeps none to let go.
+                // SAFETY: the byte outlives the call.
+                unsafe { libc::send(fd, [HELD].as_ptr().cast(), 1, NO_SIGNAL) };
                 // SAFETY: the descriptor came over SCM_RIGHTS and is ours.
                 return Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(stream) });
             }

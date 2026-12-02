@@ -184,6 +184,34 @@ class CommandCallTests(ModelFixture):
         self.assertEqual(row['outcome'], 'denied')
         self.assertEqual(client.request('take_call', **self.key(call))['error'], 'stale_turn')
 
+    def test_a_step_waiting_on_its_gate_stops_its_call_s_clock_until_decided(self):
+        client = self.daemon()
+        created = client.request('create', bot='Lead', workspace=str(self.path),
+                                 declare=[dict(EXEC, expire_ms=1000)], tools=['echo', 'shell'],
+                                 approve=['exec'], approver='manual')
+        self.assertIn('result', created, created)
+        self.model.call_script = [asking('out.txt')]
+        turn = client.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
+        [call] = self.made(client, 1)
+        client.request('take_call', **self.key(call))
+        asked = self.send(client, 'approve_step', **self.key(call), step='1', name='mcp__srv__write',
+                          arguments={})
+        self.events(client).receive(lambda m: m.get('event') == 'approval_requested')
+        # Twice its time passes while its step waits on its gate: the clock
+        # is stopped, so the step is decided as asked, not withdrawn.
+        time.sleep(2)
+        client.request('answer', bot='Lead', turn=call['turn'], call_id=f"{call['call_id']}/1",
+                       request=1, decision='allow', by='test')
+        decided_at = time.monotonic()
+        decided = self.reply(client, asked, timeout=5)
+        self.assertEqual(decided['result']['decision'], 'allow', decided)
+        # Its clock runs again from where it stopped: unanswered, it ends.
+        ended = self.events(client).receive(lambda m: m.get('event') == 'tool_completed'
+                                            and m['data'].get('call_id') == call['call_id'], timeout=10)
+        self.assertEqual(ended['data']['error'], 'tool_unserved')
+        self.assertGreater(time.monotonic() - decided_at, .5)
+        self.assertEqual(client.finished(turn, timeout=20)['data']['status'], 'completed')
+
     def test_a_reader_that_stops_draining_holds_its_call_back_until_a_cancel_frees_it(self):
         client, turn = self.start([asking('out.txt', stall=60)])
         [call] = self.made(client, 1)

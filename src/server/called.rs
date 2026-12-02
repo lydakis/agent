@@ -25,6 +25,9 @@ pub struct Waiter {
     /// that stops reading holds one line of its call's, not as many as
     /// its client sends.
     pub sending: Arc<AtomicBool>,
+    /// Its call's number, which its time on the run loop's schedule goes
+    /// by: given when it starts to wait.
+    pub serial: u64,
 }
 
 /// A line's place on its way to the command it goes to, given back once
@@ -40,54 +43,62 @@ impl Drop for Sending {
 /// A call a command made: its turn and its id.
 pub type Key = (i64, String);
 
-/// What a call's watch over its time says: look at its time again, or it
-/// ran out unanswered.
-pub enum Lapse {
-    Check(Key),
-    Due(Key),
-}
+/// What a look at a call's time found: `None` once it was answered or
+/// ended, `Some(None)` while a step of it stops its clock, and otherwise
+/// how long it may still wait.
+pub type Left = Option<Option<u64>>;
 
 pub struct Called {
     /// The sessions a command's broker opened, with what launched it.
     launched: HashMap<u64, Arc<Launch>>,
     /// The calls commands wait on.
     waiting: HashMap<Key, Waiter>,
+    /// Each waiting call, by its number, and the last number given.
+    serials: HashMap<u64, Key>,
+    serial: u64,
     /// The last number a command's call was given: unique for the
     /// daemon's life, as a turn's calls are.
     next: u64,
-    /// What the watches over calls' time say, for the run loop; the
-    /// sender is kept here, so the channel never closes.
-    lapses: mpsc::UnboundedSender<Lapse>,
-    lapsed: mpsc::UnboundedReceiver<Lapse>,
+    /// What looks at calls' time found, for the run loop; the sender is
+    /// kept here, so the channel never closes.
+    looks: mpsc::UnboundedSender<(Key, Left)>,
+    looked: mpsc::UnboundedReceiver<(Key, Left)>,
 }
 
 impl Default for Called {
     fn default() -> Self {
-        let (lapses, lapsed) = mpsc::unbounded_channel();
+        let (looks, looked) = mpsc::unbounded_channel();
         Called {
             launched: HashMap::new(),
             waiting: HashMap::new(),
+            serials: HashMap::new(),
+            serial: 0,
             next: 0,
-            lapses,
-            lapsed,
+            looks,
+            looked,
         }
     }
 }
 
 impl Called {
-    /// Where a call's watch over its time says what it found.
-    pub fn lapses(&self) -> mpsc::UnboundedSender<Lapse> {
-        self.lapses.clone()
+    /// Where a look at a call's time says what it found.
+    pub fn looks(&self) -> mpsc::UnboundedSender<(Key, Left)> {
+        self.looks.clone()
     }
 
-    /// What a watch over a call's time found next.
-    pub async fn lapsed(&mut self) -> Option<Lapse> {
-        self.lapsed.recv().await
+    /// What a look at a call's time found next.
+    pub async fn looked(&mut self) -> Option<(Key, Left)> {
+        self.looked.recv().await
     }
 
-    /// Whether a command still waits on `key`.
-    pub fn waits(&self, key: &Key) -> bool {
-        self.waiting.contains_key(key)
+    /// The number of the call a command still waits on.
+    pub fn serial(&self, key: &Key) -> Option<u64> {
+        self.waiting.get(key).map(|waiter| waiter.serial)
+    }
+
+    /// The call a command still waits on, by its number.
+    pub fn key(&self, serial: u64) -> Option<Key> {
+        self.serials.get(&serial).cloned()
     }
 
     /// A session a command's broker opened for `launch`.
@@ -111,7 +122,7 @@ impl Called {
             .map(|(key, _)| key.clone())
             .collect();
         gone.into_iter()
-            .filter_map(|key| self.waiting.remove(&key).map(|waiter| (key, waiter)))
+            .filter_map(|key| self.take(&key).map(|waiter| (key, waiter)))
             .collect()
     }
 
@@ -121,12 +132,19 @@ impl Called {
         format!("{}/c{}", launch.call, self.next)
     }
 
-    pub fn wait(&mut self, key: Key, waiter: Waiter) {
+    /// `key`'s command waits on it now: its number.
+    pub fn wait(&mut self, key: Key, mut waiter: Waiter) -> u64 {
+        self.serial += 1;
+        waiter.serial = self.serial;
+        self.serials.insert(self.serial, key.clone());
         self.waiting.insert(key, waiter);
+        self.serial
     }
 
     pub fn take(&mut self, key: &Key) -> Option<Waiter> {
-        self.waiting.remove(key)
+        let waiter = self.waiting.remove(key)?;
+        self.serials.remove(&waiter.serial);
+        Some(waiter)
     }
 
     /// The command of `turn`'s call or step `call` left the foreground:
@@ -137,7 +155,7 @@ impl Called {
             .map(|(key, _)| key.clone())
             .collect();
         keys.into_iter()
-            .filter_map(|key| self.waiting.remove(&key).map(|waiter| (key, waiter)))
+            .filter_map(|key| self.take(&key).map(|waiter| (key, waiter)))
             .collect()
     }
 

@@ -13562,7 +13562,10 @@ impl Database {
         data["expires_ms"] = json!(expires_ms);
         event(&tx, &bot.name, Some(turn), "tool_started", data)?;
         tx.commit()?;
-        Ok(json!({"bot":bot.name,"turn":turn,"call_id":call_id,"parent":parent}))
+        Ok(
+            json!({"bot":bot.name,"turn":turn,"call_id":call_id,"parent":parent,
+            "expires_ms":expires_ms}),
+        )
     }
     /// A client's answer to a command's call: recorded, its row in the
     /// audit trail ended, and its result given to the command waiting on
@@ -13663,10 +13666,14 @@ impl Database {
         Ok(true)
     }
     /// How long a command's own call may still wait for its answer: `0`
-    /// once its time ran out, a second at a time while a step of it waits
-    /// on a gate (which stops its clock), and none once it is answered or
-    /// gone.
-    pub fn command_call_due(&self, turn: i64, call_id: &str, now_ms: u64) -> Result<Option<u64>> {
+    /// once its time ran out; `Some(None)` while a step of it waits on a
+    /// gate, which stops its clock; and none once it is answered or gone.
+    pub fn command_call_due(
+        &self,
+        turn: i64,
+        call_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<Option<u64>>> {
         let row: Option<(i64, bool)> = self
             .conn
             .prepare_cached(
@@ -13675,9 +13682,8 @@ impl Database {
             )?
             .query_row(params![turn, call_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        Ok(row.map(|(expires_ms, paused)| match paused {
-            true => 1000,
-            false => (expires_ms.max(0) as u64).saturating_sub(now_ms),
+        Ok(row.map(|(expires_ms, paused)| {
+            (!paused).then(|| (expires_ms.max(0) as u64).saturating_sub(now_ms))
         }))
     }
     /// Answered calls still waiting for the client `tag` names, oldest
