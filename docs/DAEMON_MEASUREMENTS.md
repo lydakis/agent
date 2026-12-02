@@ -14860,6 +14860,12 @@ repeated the same workload to reduce the effect of host timing variation.
 The release integration test also ran eight 1 MiB replies over a 2 MiB/s
 simulated link. An unrelated approval arrived in 0.09 s and the eight replies
 finished in 3.85 s. The screen measures one local relay and includes the
-synthetic peer's copy and validation time in elapsed time. SSH encryption,
-WAN latency, multi-link scaling and live heap allocations were outside this
-measurement.
+synthetic peer's copy and validation time in elapsed time.
+
+A second matched run carried the same bulk frames through OpenSSH over loopback
+TCP. The benchmark launched each relay through an SSH client and kept the
+Unix-socket caller and challenge probe on the relay host. Median independent
+challenge p99 was 2.54 ms on base and 0.78 ms on head. Five calls took 4.47 s
+and 4.33 s respectively. CPU and RSS in that setup belong to the SSH client,
+so only latency and elapsed time are compared. WAN latency, multi-link scaling
+and live heap allocations were outside these measurements.

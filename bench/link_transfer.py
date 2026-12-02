@@ -92,6 +92,7 @@ def run(binary, size, calls):
                 end = process.cpu_times()
                 stop.set()
                 samples = results.recv()
+                server.stdin.close()  # EOF lets the relay finish its session.
             finally:
                 stop.set()
                 if probe.pid:
@@ -101,7 +102,10 @@ def run(binary, size, calls):
                         probe.join()
                 child.close()
                 results.close()
-                server.terminate()
+                # Popen.terminate polls first and can reap a relay that
+                # already exited. Keep its status and peak RSS for wait4.
+                if not server.stdin.closed:
+                    os.kill(server.pid, signal.SIGTERM)
                 _, status, usage = os.wait4(server.pid, 0)
                 server.returncode = os.waitstatus_to_exitcode(status)
     return dict(binary=str(binary), payload_bytes=size, calls=calls, seconds=elapsed,
