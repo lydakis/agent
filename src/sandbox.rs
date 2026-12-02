@@ -4685,7 +4685,7 @@ mod tests {
     /// lets the descriptor go.
     #[tokio::test]
     async fn a_handed_connection_is_the_command_s_alone_once_it_says_it_holds_it() {
-        use std::io::Read;
+        use tokio::io::AsyncReadExt;
         let python = [
             "/usr/bin/python3",
             "/usr/local/bin/python3",
@@ -4750,15 +4750,16 @@ mod tests {
                 assert!(started.elapsed() < std::time::Duration::from_secs(10));
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             };
-            let read = tokio::task::spawn_blocking(move || {
-                let mut ours = ours;
-                ours.set_read_timeout(Some(std::time::Duration::from_millis(1500)))
-                    .unwrap();
-                ours.read(&mut [0u8; 1])
-            })
-            .await
-            .unwrap();
-            assert_eq!(matches!(read, Ok(0)), ended_while_running, "{read:?}");
+            // Read without a socket timeout: macOS refuses to set one on a
+            // socket whose peer already closed.
+            ours.set_nonblocking(true).unwrap();
+            let mut ours = tokio::net::UnixStream::from_std(ours).unwrap();
+            let read = tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                ours.read(&mut [0u8; 1]),
+            )
+            .await;
+            assert_eq!(matches!(read, Ok(Ok(0))), ended_while_running, "{read:?}");
             assert!(child.wait().await.unwrap().success());
         }
         let _ = std::fs::remove_dir_all(&base);
