@@ -96,7 +96,9 @@ uploads acquire a slot before the files are read. Saves stay on disk until
 the commands finish and their reply has a slot. Fitting that reply counts
 base64 lengths and includes the notices for files left out.
 The [link transfer screen](../bench/link_transfer.py) times independent socket
-challenges while the relay forwards synthetic uploads and saves.
+challenges while the relay forwards synthetic uploads and saves. With 40 MiB
+in each direction, challenge p99 fell from 1.88 ms to 0.63 ms on Linux.
+[Matched measurements and workload](DAEMON_MEASUREMENTS.md#sonny-link-transfers-1492).
 
 The [Prime Intellect investigation](PRIME_INTELLECT.md) adds Prime Agent as a
 long-history reference and Verifiers v1 as a candidate evaluation adapter. It

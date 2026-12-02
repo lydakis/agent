@@ -14749,3 +14749,38 @@ against head 52e28ea, alternating rounds (medians):
   Linux and then looked again for a link, which cost about 2 µs a policy
   with one root and 35 µs with 20 (`Policy::new` timed alone, release,
   2,000 builds a sample). The build measured here does main's work.
+
+## Sonny link transfers (#1492)
+
+On 2026-12-02, the [link transfer screen](../bench/link_transfer.py) compared
+release binaries from `255301ac` and `038fdfa6` on the same four-vCPU x86-64
+Linux host with Rust 1.100.0. The base link source matches main at `17556cc9`.
+Each run used a fresh relay, one warm-up call, synthetic file contents, the
+real local Unix socket and a peer on the SSH process's stdio boundary. A
+separate process timed socket challenges during transfers. Each call checked
+the exact bytes of both the outgoing request and the returned result.
+
+Medians across three runs per build, ordered base/head, head/base, base/head.
+The bulk run forwarded 40 MiB in each direction per call.
+
+| Measurement | Base | #1492 |
+| --- | ---: | ---: |
+| Independent challenge p99 during bulk transfers | 1.88 ms | 0.63 ms |
+| Longest challenge in a bulk run | 141 ms | 32 ms |
+| Wall time for five bulk calls | 4.19 s | 3.95 s |
+| Relay CPU for five bulk calls | 2.15 s | 2.02 s |
+| Relay peak RSS during bulk transfers | 135.2 MiB | 96.9 MiB |
+| Wall time for 10,000 calls carrying 1 KiB each way | 2.54 s | 2.57 s |
+| Relay CPU for those 10,000 calls | 1.47 s | 1.46 s |
+| Independent challenge p99 during those calls | 0.49 ms | 1.34 ms |
+
+Small-only challenge latency increased on this host. A shorter screen of 1,000
+small calls took 0.252 s on base and 0.291 s on head. The longer run above
+repeated the same workload to reduce the effect of host timing variation.
+
+The release integration test also ran eight 1 MiB replies over a 2 MiB/s
+simulated link. An unrelated approval arrived in 0.09 s and the eight replies
+finished in 3.85 s. The screen measures one local relay and includes the
+synthetic peer's copy and validation time in elapsed time. SSH encryption,
+WAN latency, multi-link scaling and live heap allocations were outside this
+measurement.
