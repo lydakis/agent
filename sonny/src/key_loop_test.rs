@@ -1459,3 +1459,114 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
+
+/// A busy lead's tab: 12,000 rows, and a row under a reply near the top
+/// changed again and again (the person's reactions, as a client over ACP
+/// writes them) while the person types. Only the rows that changed are
+/// laid out again, so no key waits on the 12,000 under them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
+    let (client, mut events, _tell, _asked, socket) =
+        held_daemon(Duration::from_millis(10), kept("Done"), json!([])).await;
+    let mut app = window(client, socket);
+    // The rows, long ones wrapping, and a reply near the top.
+    const NODE: i64 = 1_000_000;
+    let lines: Vec<Line<'static>> = (0..12_000)
+        .map(|i| match i % 3 {
+            0 => Line::from(format!("• Row {i} of the lead's long day, ").repeat(3)),
+            1 => Line::from(format!("  row {i}")),
+            _ => Line::default(),
+        })
+        .collect();
+    // How long laying the whole tab out once takes on this machine now:
+    // what a key waited each time a row changed, when every row under a
+    // change was laid out again.
+    let mut whole = screen::Screen::default();
+    whole.push(lines.clone());
+    let began = Instant::now();
+    whole.height(100);
+    let whole = began.elapsed();
+    app.screen
+        .push_marked(lines, vec![(4, screen::Mark::Tag(screen::Tag::End(NODE)))]);
+    // The person's reactions, in the file a client over ACP writes too.
+    let home = std::env::temp_dir().join(format!("sonny-busy-tab-{}", std::process::id()));
+    let file = home.join(".agent/sonny/reactions/busy.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{}").unwrap();
+    app.reactions = reactions::Reactions::kept(&home, "busy").unwrap();
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+    let drive = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut sent: Vec<(Instant, String)> = Vec::new();
+        let mut typed = String::new();
+        let mut written = 0;
+        let began = Instant::now();
+        let mut wrote = began;
+        let word = "the tallies look right ";
+        // Six seconds of typing; the reaction put on and taken off every
+        // 300 ms, the window reading it as often as it looks (each second).
+        while began.elapsed() < Duration::from_secs(6) {
+            for c in word.chars() {
+                typed.push(c);
+                sent.push((press(&keys, key(KeyCode::Char(c))), typed.clone()));
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if wrote.elapsed() >= Duration::from_millis(300) {
+                    written += 1;
+                    let on = match written % 2 {
+                        1 => json!({NODE.to_string(): ["👍"]}),
+                        _ => json!({}),
+                    };
+                    std::fs::write(&file, on.to_string()).unwrap();
+                    wrote = Instant::now();
+                }
+            }
+            for _ in word.chars() {
+                typed.pop();
+                sent.push((press(&keys, key(KeyCode::Backspace)), typed.clone()));
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        // Last put on, and read before the window quits.
+        std::fs::write(&file, json!({NODE.to_string(): ["🎉"]}).to_string()).unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for c in "/quit".chars() {
+            keys.send(key(KeyCode::Char(c))).unwrap();
+        }
+        keys.send(key(KeyCode::Enter)).unwrap();
+        (sent, written)
+    };
+    let (ran, (sent, written)) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+    })
+    .await
+    .expect("the window quit");
+    ran.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let frames = frames.lock().unwrap().clone();
+    let mut waited = latencies(&sent, &frames);
+    waited.sort();
+    let worst = *waited.last().unwrap();
+    eprintln!(
+        "rows {}, laid out whole in {whole:?}; reactions written {written} times; \
+         keys {} p50 {:?} p99 {:?} worst {:?}",
+        app.screen.rows(),
+        waited.len(),
+        percentile(&waited, 0.5),
+        percentile(&waited, 0.99),
+        worst,
+    );
+    // The rows are all there, the last reaction under the reply.
+    let texts = app.screen.texts();
+    assert!(texts.len() > 12_000, "{}", texts.len());
+    assert!(texts[5].contains('🎉'), "{:?}", &texts[..8]);
+    assert!(
+        worst < whole / 2,
+        "a key waited {worst:?}, the whole tab laid out in {whole:?}"
+    );
+}
