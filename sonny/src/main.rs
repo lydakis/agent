@@ -45557,6 +45557,11 @@ mod tests {
         let same = json!({"kind": "pinned", "id": "n13", "markdown": "-"});
         let again = margin::answer(&client, &store, "calc.add.side-1", ("c98", &same));
         assert_eq!(again.await, Ok(margin::UNCHANGED.into()));
+        // Not as a call still waiting on its answer left it: that one may
+        // yet be refused.
+        let waiting = json!({"kind": "pinned", "id": "n17", "markdown": "-"});
+        let again = margin::answer(&client, &store, "calc.add.side-1", ("c97", &waiting));
+        assert_eq!(again.await, Ok("In the margin.".into()));
         let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".agent/sonny/margin");
         let kept: Value = serde_json::from_slice(
             &std::fs::read(home.join(format!("{key}.answered.json"))).unwrap(),

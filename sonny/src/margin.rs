@@ -306,7 +306,9 @@ pub async fn answer(
     if let Some((code, why)) = held.refusal(arguments) {
         return Err((code, why));
     }
-    if held.unchanged(arguments) {
+    // Only as the margin stands with every call before it answered: one
+    // still waiting on its answer may yet be refused.
+    if margin.unchanged(arguments) && held.unchanged(arguments) {
         return Ok(UNCHANGED.into());
     }
     match live(arguments) {
