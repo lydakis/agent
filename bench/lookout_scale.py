@@ -76,6 +76,11 @@ async def respond(request, writer, judge_ms):
     elif re.match(r'stream:\d+:\d+', text) and not after_tool:
         count, ms = re.match(r'stream:(\d+):(\d+)', text).groups()
         deltas, gap = ['word '] * int(count), int(ms) / 1000
+    elif text.startswith('detach:') and not after_tool:
+        # A command left running past its turn, as a lead's standing loop.
+        deltas = []
+        output = [{'type': 'function_call', 'name': 'shell', 'call_id': 'detach-1',
+                   'arguments': json.dumps({'command': text[7:], 'detach': True})}]
     elif re.match(r'shell(@\d+)?:', text) and not after_tool:
         # `shell@<ms>:` sets the command's timeout; plain `shell:` gives 5 s.
         timeout, command = re.match(r'shell(?:@(\d+))?:(.*)', text, re.S).groups()

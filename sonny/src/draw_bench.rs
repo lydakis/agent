@@ -195,3 +195,57 @@ fn draw_bench_switch() {
         });
     }
 }
+
+/// A tab of `count` rows, long ones wrapping, a lead's task list tagged
+/// at `tasks`, drawn once at 100 columns.
+fn tab(count: usize, tasks: usize) -> crate::screen::Screen {
+    use ratatui::text::Line;
+    let lines: Vec<Line<'static>> = (0..count)
+        .map(|i| match i % 3 {
+            0 => Line::from(format!("• Row {i} of the lead's long day, ").repeat(3)),
+            1 => Line::from(format!("  row {i}")),
+            _ => Line::default(),
+        })
+        .collect();
+    let mut screen = crate::screen::Screen::default();
+    let tag = crate::screen::Mark::Tag(crate::screen::Tag::Tasks(1));
+    screen.push_marked(lines, vec![(tasks, tag)]);
+    drawn(&mut screen);
+    screen
+}
+
+fn drawn(screen: &mut crate::screen::Screen) {
+    let area = ratatui::layout::Rect::new(0, 0, 100, 30);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    screen.render(area, &mut buf, |_| None);
+    std::hint::black_box(buf);
+}
+
+/// A tagged row's change in a tab of 50, 2,000 and 12,000 rows, as a
+/// lead's task states read again every 3 s change it, then the frame:
+/// near the top of the tab, and at its newest rows. The column says rows.
+#[test]
+#[ignore]
+fn draw_bench_relay() {
+    use ratatui::text::Line;
+    for count in [50, 2_000, 12_000] {
+        for (name, at) in [("relay_far_up", 4), ("relay_newest", count - 2)] {
+            let mut screen = tab(count, at);
+            let mut open = false;
+            timed(name, count, || {
+                open = !open;
+                let lines = match open {
+                    true => vec![
+                        Line::from("• Started 2 tasks ▾"),
+                        Line::from("  a: working on the tallies"),
+                        Line::from("  b: done"),
+                    ],
+                    false => vec![Line::from("• Started 2 tasks ▸")],
+                };
+                let tag = crate::screen::Tag::Tasks(1);
+                assert!(screen.replace_tagged(tag, lines, Vec::new()));
+                drawn(&mut screen);
+            });
+        }
+    }
+}

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import tempfile
@@ -377,6 +378,123 @@ class StoreDownTest(unittest.TestCase):
         self.assertTrue(self.down("106", "--dry-run")["dry_run"])
         self.assertEqual(Path(self.store).read_bytes(), before)
         self.assertEqual(glob.glob(self.store + ".*.backup"), [])
+
+    def packed_copy(self):
+        """The store as it is now, copied and packed as the daemon keeps
+        its copy before it migrates: STORE.schema-116.backup.zst."""
+        plain = self.store + ".plain"
+        conn = sqlite3.connect(self.store)
+        try:
+            conn.execute("VACUUM INTO ?", (plain,))
+        finally:
+            conn.close()
+        copy = self.store + ".schema-116.backup.zst"
+        try:
+            from compression import zstd
+        except ImportError:
+            import zstandard
+            with open(plain, "rb") as source, open(copy, "wb") as out:
+                zstandard.ZstdCompressor(level=3, write_checksum=True).copy_stream(source, out)
+        else:
+            options = {zstd.CompressionParameter.compression_level: 3,
+                       zstd.CompressionParameter.checksum_flag: 1}
+            with open(plain, "rb") as source, zstd.open(copy, "wb", options=options) as out:
+                shutil.copyfileobj(source, out)
+        os.unlink(plain)
+        return copy
+
+    @unittest.skipUnless(store_down.unpacked_file(), "needs Python 3.14, or the zstandard module")
+    def test_a_packed_copy_takes_the_stores_place_and_the_store_is_kept_aside(self):
+        os.chmod(self.store, 0o640)
+        before = self.read("SELECT id,item FROM nodes ORDER BY id")
+        copy = self.packed_copy()
+        # Work the daemon did after the copy, which the copy does not hold.
+        conn = sqlite3.connect(self.store)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("DELETE FROM nodes WHERE id=?", (self.original,))
+        conn.commit()
+        conn.close()
+        out = self.down("--restore", copy)
+        self.assertEqual((out["schema"], out["dry_run"]), (116, False))
+        self.assertEqual(self.read("SELECT id,item FROM nodes ORDER BY id"), before)
+        self.assertEqual(self.read("PRAGMA integrity_check"), [("ok",)])
+        self.assertEqual(stat.S_IMODE(os.stat(self.store).st_mode), 0o640)
+        # The store as it was is aside, the later work in it.
+        [aside] = glob.glob(self.store + ".schema-116.*.backup")
+        self.assertTrue(os.path.samefile(out["store_copy"], aside))
+        with sqlite3.connect(aside) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM nodes WHERE id=?", (self.original,)).fetchone(),
+                             (0,))
+        self.assertTrue(os.path.exists(copy))
+        self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
+
+    def test_an_unpacked_copy_from_an_older_release_is_put_back_too(self):
+        before = self.read("SELECT id,item FROM nodes ORDER BY id")
+        copy = self.store + ".schema-115.backup"
+        conn = sqlite3.connect(self.store)
+        conn.execute("VACUUM INTO ?", (copy,))
+        conn.execute("DELETE FROM nodes WHERE id=?", (self.original,))
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.down("--restore", copy)["schema"], 116)
+        self.assertEqual(self.read("SELECT id,item FROM nodes ORDER BY id"), before)
+
+    @unittest.skipUnless(store_down.unpacked_file(), "needs Python 3.14, or the zstandard module")
+    def test_a_copy_that_does_not_unpack_whole_changes_nothing(self):
+        copy = self.packed_copy()
+        data = Path(copy).read_bytes()
+        # A byte flipped in the middle: the frame's checksum fails.
+        Path(copy).write_bytes(data[:len(data) // 2] + bytes([data[len(data) // 2] ^ 1]) + data[len(data) // 2 + 1:])
+        before = Path(self.store).read_bytes()
+        with self.assertRaises(Exception):
+            self.down("--restore", copy)
+        self.assertEqual(Path(self.store).read_bytes(), before)
+        self.assertEqual(glob.glob(self.store + ".*.backup"), [])
+        self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
+
+    @unittest.skipUnless(store_down.unpacked_file(), "needs Python 3.14, or the zstandard module")
+    def test_a_dry_restore_checks_the_copy_and_changes_nothing(self):
+        copy = self.packed_copy()
+        before = Path(self.store).read_bytes()
+        out = self.down("--restore", copy, "--dry-run")
+        self.assertEqual((out["schema"], out["store_copy"], out["dry_run"]), (116, None, True))
+        self.assertEqual(Path(self.store).read_bytes(), before)
+        self.assertEqual(glob.glob(self.store + ".*.backup"), [])
+        self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
+
+    @unittest.skipUnless(store_down.unpacked_file(), "needs Python 3.14, or the zstandard module")
+    def test_a_copy_in_a_folder_whose_name_means_something_in_a_uri_is_put_back(self):
+        folder = os.path.join(self.folder, "stores #1 ?a=b %20")
+        os.mkdir(folder)
+        store = os.path.join(folder, "state.sqlite")
+        os.rename(self.store, store)
+        self.store = store
+        copy = self.packed_copy()
+        out = self.down("--restore", copy)
+        self.assertEqual((out["schema"], out["dry_run"]), (116, False))
+        self.assertEqual(self.read("PRAGMA integrity_check"), [("ok",)])
+
+    def test_an_empty_copy_is_refused_and_changes_nothing(self):
+        copy = self.store + ".schema-115.backup"
+        Path(copy).write_bytes(b"")
+        before = Path(self.store).read_bytes()
+        with self.assertRaisesRegex(SystemExit, "is not a store the daemon kept"):
+            self.down("--restore", copy)
+        self.assertEqual(Path(self.store).read_bytes(), before)
+        self.assertEqual(glob.glob(self.store + ".*.backup"), [copy])
+        self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
+
+    def test_a_restore_onto_a_held_store_is_refused(self):
+        copy = self.store + ".schema-115.backup"
+        conn = sqlite3.connect(self.store)
+        conn.execute("VACUUM INTO ?", (copy,))
+        conn.close()
+        before = Path(self.store).read_bytes()
+        with open(self.store + ".owner-lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(SystemExit, "a daemon holds this store"):
+                self.down("--restore", copy)
+        self.assertEqual(Path(self.store).read_bytes(), before)
 
     def test_a_held_store_or_a_schema_out_of_reach_is_refused(self):
         with open(self.store + ".owner-lock", "a") as lock:

@@ -354,6 +354,49 @@ fn hangs(row: &Row) -> bool {
     )
 }
 
+/// The rows `row` is drawn on at `width`, put after those in `shown`.
+fn lay(row: &Row, width: usize, shown: &mut Vec<Shown>) {
+    let line = row.line.clone();
+    // A picture's row is cut at the edge, not wrapped into pieces:
+    // Kitty's placeholders, or one drawn in half blocks. So is a
+    // rule, a last span of nothing but "─" after its words: its
+    // line just ends sooner. Text that only ends in "──" still wraps.
+    let picture = (line.spans.iter()).any(|span| {
+        span.content.starts_with(crate::image::PLACEHOLDER) || span.content.contains(['▀', '▄'])
+    }) || (line.spans.last())
+        .is_some_and(|span| !span.content.is_empty() && span.content.chars().all(|c| c == '─'));
+    let link = row.link.clone();
+    let bar = row.bar;
+    let (rows, buttons) = match line.width() <= width || picture {
+        true => (vec![line], vec![row.buttons.clone()]),
+        false => {
+            let rest = row.rest.clone().unwrap_or(Line::from("    "));
+            let lead = rest.width();
+            let rows: Vec<Arc<Line<'static>>> =
+                (crate::transcript::wrap_lines((*line).clone(), width, Line::default(), rest))
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect();
+            let buttons = spread(&line, &rows, lead, &row.buttons);
+            (rows, buttons)
+        }
+    };
+    for (at, (line, buttons)) in rows.into_iter().zip(buttons).enumerate() {
+        let joins = crate::transcript::lead(&line);
+        let opens = crate::transcript::opens(&line).unwrap_or(0);
+        let first = at == 0;
+        shown.push(Shown {
+            line,
+            link: link.clone(),
+            joins,
+            opens,
+            first,
+            buttons,
+            bar,
+        });
+    }
+}
+
 /// The place found is to be picked again, the rows having been drawn anew.
 const AGAIN: usize = usize::MAX;
 
@@ -706,7 +749,7 @@ impl Screen {
         let shown = self.shown_at(from);
         self.grow_page(from, -((to - from) as isize));
         self.rows.drain(from..to);
-        self.relay(from, shown);
+        self.relay(from, to - from, 0, shown);
         true
     }
 
@@ -723,7 +766,7 @@ impl Screen {
         self.pages[at].rows = 1;
         self.pages[at].drawn = false;
         self.placed = None;
-        self.relay(span.start, shown);
+        self.relay(span.start, span.len(), 1, shown);
     }
 
     /// The rows of the page the row `row` is in, or the newest rows'.
@@ -800,10 +843,11 @@ impl Screen {
         };
         let shown = self.shown_at(at);
         let there = (self.rows.get(at)).is_some_and(|row| row.tag == Some(tag));
-        match (line, there) {
+        let (gone, put) = match (line, there) {
             (Some(line), true) => {
                 self.rows[at].line = Arc::new(line);
                 self.rows[at].buttons = buttons;
+                (1, 1)
             }
             (Some(line), false) => {
                 let mut row = Row::new(line);
@@ -813,14 +857,16 @@ impl Screen {
                 row.bar = self.rows[at - 1].bar;
                 self.rows.insert(at, row);
                 self.grow_page(at - 1, 1);
+                (0, 1)
             }
             (None, true) => {
                 self.rows.remove(at);
                 self.grow_page(at - 1, -1);
+                (1, 0)
             }
             (None, false) => return true,
-        }
-        self.relay(at, shown);
+        };
+        self.relay(at, gone, put, shown);
         true
     }
 
@@ -853,10 +899,11 @@ impl Screen {
             row.tag = Some(tag);
             row.bar = row.bar.or(bar);
         }
-        let grown = fresh.rows.len() as isize - (end - first) as isize;
+        let put = fresh.rows.len();
+        let grown = put as isize - (end - first) as isize;
         self.rows.splice(first..end, fresh.rows);
         self.grow_page(first, grown);
-        self.relay(first, shown);
+        self.relay(first, end - first, put, shown);
         true
     }
 
@@ -912,10 +959,10 @@ impl Screen {
                 }
                 _ => fresh.iter_mut().for_each(|row| row.tag = tag),
             }
-            let grown = fresh.len() as isize - 1;
+            let put = fresh.len();
             self.rows.splice(at..at + 1, fresh);
-            self.grow_page(at, grown);
-            self.relay(at, shown);
+            self.grow_page(at, put as isize - 1);
+            self.relay(at, 1, put, shown);
         }
         any
     }
@@ -979,11 +1026,13 @@ impl Screen {
         })
     }
 
-    /// The rows from `row` on laid out again, as they changed: those
-    /// drawn from `shown` on taken off first. The view stays on the rows
-    /// above a change in it or under it, and on the newest rows when it
-    /// was there.
-    fn relay(&mut self, row: usize, shown: Option<usize>) {
+    /// The `gone` rows at `row` replaced by the `put` rows there now,
+    /// laid out again: those drawn from `shown` on for the rows that went
+    /// taken off, and the rows put laid out in their place, so the rows
+    /// under them keep how they were drawn and only move. The view stays
+    /// on the rows above a change in it or under it, and on the newest
+    /// rows when it was there.
+    fn relay(&mut self, row: usize, gone: usize, put: usize, shown: Option<usize>) {
         // A selection above the rows laid out again stays, as one above a
         // streamed line does (`unlay`): only one reaching them is let go.
         if (self.selection.as_ref())
@@ -1000,12 +1049,40 @@ impl Screen {
         };
         let before = self.shown.len();
         let hold = self.back > 0 && at >= self.top;
-        self.shown.truncate(at);
-        self.wrapped = row;
         if self.width == 0 {
+            self.shown.truncate(at);
+            self.wrapped = row;
             return;
         }
         let back = std::mem::take(&mut self.back);
+        match row + gone <= self.wrapped {
+            // The rows that went were all laid out: theirs swapped for
+            // the rows put, laid out alone.
+            true => {
+                let mut firsts = 0;
+                let end = match gone {
+                    0 => at,
+                    _ => (self.shown[at + 1..].iter())
+                        .position(|shown| {
+                            firsts += usize::from(shown.first);
+                            firsts == gone
+                        })
+                        .map_or(self.shown.len(), |n| at + 1 + n),
+                };
+                let mut laid = Vec::new();
+                for new in &self.rows[row..row + put] {
+                    lay(new, self.width, &mut laid);
+                }
+                self.shown.splice(at..end, laid);
+                self.wrapped = self.wrapped + put - gone;
+            }
+            // Some were not laid out yet: from them on, all is laid out.
+            false => {
+                self.shown.truncate(at);
+                self.wrapped = row;
+            }
+        }
+        // And the newest rows not laid out yet, as before.
         self.wrap(self.width);
         self.back = match hold {
             true => (back + self.shown.len()).saturating_sub(before),
@@ -1601,51 +1678,7 @@ impl Screen {
         let before = self.shown.len();
         self.laid += usize::from(self.wrapped < self.rows.len());
         for row in &self.rows[self.wrapped..] {
-            let line = row.line.clone();
-            // A picture's row is cut at the edge, not wrapped into pieces:
-            // Kitty's placeholders, or one drawn in half blocks. So is a
-            // rule, a last span of nothing but "─" after its words: its
-            // line just ends sooner. Text that only ends in "──" still wraps.
-            let picture = (line.spans.iter()).any(|span| {
-                span.content.starts_with(crate::image::PLACEHOLDER)
-                    || span.content.contains(['▀', '▄'])
-            }) || (line.spans.last()).is_some_and(|span| {
-                !span.content.is_empty() && span.content.chars().all(|c| c == '─')
-            });
-            let link = row.link.clone();
-            let bar = row.bar;
-            let (rows, buttons) = match line.width() <= width || picture {
-                true => (vec![line], vec![row.buttons.clone()]),
-                false => {
-                    let rest = row.rest.clone().unwrap_or(Line::from("    "));
-                    let lead = rest.width();
-                    let rows: Vec<Arc<Line<'static>>> = (crate::transcript::wrap_lines(
-                        (*line).clone(),
-                        width,
-                        Line::default(),
-                        rest,
-                    ))
-                    .into_iter()
-                    .map(Arc::new)
-                    .collect();
-                    let buttons = spread(&line, &rows, lead, &row.buttons);
-                    (rows, buttons)
-                }
-            };
-            for (at, (line, buttons)) in rows.into_iter().zip(buttons).enumerate() {
-                let joins = crate::transcript::lead(&line);
-                let opens = crate::transcript::opens(&line).unwrap_or(0);
-                let first = at == 0;
-                self.shown.push(Shown {
-                    line,
-                    link: link.clone(),
-                    joins,
-                    opens,
-                    first,
-                    buttons,
-                    bar,
-                });
-            }
+            lay(row, width, &mut self.shown);
         }
         self.wrapped = self.rows.len();
         let relaid = std::mem::take(&mut self.relaid);
@@ -4827,6 +4860,134 @@ mod tests {
         assert!(screen.put_under(Tag::End(5), Tag::Reactions(5), pill()));
         assert_eq!(draw(&mut screen)[4], "row 19");
         assert!(!screen.put_under(Tag::End(99), Tag::Reactions(99), pill()));
+    }
+
+    /// What each row drawn is, to compare two layouts of the same rows.
+    fn laid_out(screen: &Screen) -> Vec<String> {
+        (screen.shown.iter())
+            .map(|shown| {
+                let text = crate::transcript::seen(&shown.line);
+                format!(
+                    "{text}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+                    shown.link, shown.joins, shown.opens, shown.first, shown.buttons, shown.bar
+                )
+            })
+            .collect()
+    }
+
+    /// The same rows laid out from nothing at `width`.
+    fn laid_afresh(screen: &Screen, width: usize) -> Vec<String> {
+        let mut fresh = Screen {
+            rows: (screen.rows.iter())
+                .map(|row| Row {
+                    line: row.line.clone(),
+                    rest: row.rest.clone(),
+                    link: row.link.clone(),
+                    tag: row.tag,
+                    buttons: row.buttons.clone(),
+                    opens: row.opens,
+                    over: row.over,
+                    bar: row.bar,
+                    written: row.written,
+                })
+                .collect(),
+            ..Screen::default()
+        };
+        fresh.wrap(width);
+        laid_out(&fresh)
+    }
+
+    #[test]
+    fn rows_changed_far_up_are_laid_out_alone_and_the_rest_only_move() {
+        // Long rows wrap: what is laid out again must wrap as afresh.
+        let long = |i: usize| Line::from(format!("row {i} {}", "words that wrap ".repeat(i % 4)));
+        let mut lines: Vec<Line<'static>> = (0..400).map(long).collect();
+        lines[3] = Line::from("• Started a ▸");
+        let mut screen = Screen::default();
+        screen.push_marked(
+            lines,
+            vec![
+                (3, Mark::Tag(Tag::Tasks(1))),
+                (7, Mark::Tag(Tag::End(7))),
+                (9, Mark::Tag(Tag::Group(2))),
+            ],
+        );
+        let (width, height) = (24, 10);
+        let area = Rect::new(0, 0, width, height);
+        screen.render(area, &mut Buffer::empty(area), |_| None);
+        let width = usize::from(width);
+        assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        // The rows under a change are the very rows drawn before, moved:
+        // none of them laid out again.
+        let under = |screen: &Screen, from: usize| -> Vec<*const Line<'static>> {
+            let at = screen.shown_at(from).unwrap();
+            screen.shown[at..]
+                .iter()
+                .map(|s| Arc::as_ptr(&s.line))
+                .collect()
+        };
+        let before = under(&screen, 20);
+        let open = vec![
+            Line::from("• Started a ▾"),
+            Line::from("  a: working, a long line of its state that wraps"),
+            Line::from("  b: done"),
+        ];
+        assert!(screen.replace_tagged(Tag::Tasks(1), open, Vec::new()));
+        assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        assert_eq!(under(&screen, 22), before, "grown by two");
+        assert!(screen.replace_tagged(Tag::Tasks(1), vec!["• Started a ▸".into()], Vec::new()));
+        assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        assert_eq!(under(&screen, 20), before, "back as it was");
+        // Put under, changed in place and taken off.
+        let pill = |s: &str| Some(Line::from(format!("  {s}")));
+        for put in [
+            pill("👍"),
+            pill("👍 a much longer row of reactions that wraps"),
+            None,
+        ] {
+            assert!(screen.put_under(Tag::End(7), Tag::Reactions(7), put));
+            assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        }
+        assert_eq!(under(&screen, 20), before);
+        // Cut out, with the blank rows over it.
+        assert!(screen.cut_tagged(Tag::Group(2)));
+        assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        assert_eq!(under(&screen, 19), before);
+        // The newest rows written meanwhile are laid out too.
+        screen.push(vec![long(3), long(2)]);
+        assert!(screen.replace_tagged(Tag::Tasks(1), vec!["• Started a ▾".into()], Vec::new()));
+        assert_eq!(laid_out(&screen), laid_afresh(&screen, width));
+        assert_eq!(screen.wrapped, screen.rows.len());
+    }
+
+    #[test]
+    fn a_change_far_up_keeps_the_view_scrolled_on_the_same_rows() {
+        let (mut screen, _) = screen(rows(0..200), 20, 5);
+        screen.push_marked(vec![Line::from("x")], vec![(0, Mark::Tag(Tag::Tasks(1)))]);
+        screen.push(rows(201..400));
+        let area = Rect::new(0, 0, 20, 5);
+        let draw = |screen: &mut Screen| {
+            let mut buf = Buffer::empty(area);
+            screen.render(area, &mut buf, |_| None);
+            row(&buf, 0).trim_end().to_owned()
+        };
+        draw(&mut screen);
+        // Scrolled up under the change: the view stays on its rows.
+        screen.hold(50);
+        let top = draw(&mut screen);
+        let three = vec!["a".into(), "b".into(), "c".into()];
+        assert!(screen.replace_tagged(Tag::Tasks(1), three, Vec::new()));
+        assert_eq!(draw(&mut screen), top);
+        // Scrolled up over it, to rows the change is under: the same.
+        screen.hold(screen.back() + 300);
+        let top = draw(&mut screen);
+        assert!(screen.replace_tagged(Tag::Tasks(1), vec!["x".into()], Vec::new()));
+        assert_eq!(draw(&mut screen), top);
+        // At the newest rows: still there.
+        screen.latest();
+        let newest = draw(&mut screen);
+        assert!(screen.replace_tagged(Tag::Tasks(1), vec!["y".into(), "z".into()], Vec::new()));
+        assert_eq!(draw(&mut screen), newest);
     }
 
     #[test]

@@ -14593,6 +14593,122 @@ Perf gate set, two alternating rounds per side (medians):
   sides), which does the same 2.0 store jobs a step on both; the runtime
   thread's share is 36 to 39% on both.
 
+## The copy taken before a migration is kept packed
+
+2026-12-02, Linux container (4 cores), release builds of main b775bb4 and
+this branch, alternating, three rounds each. Before it migrates, the daemon
+now packs its `VACUUM INTO` copy as one zstd frame (level 3, with its
+checksum, on every core as `zstd -T0` does), reads it back against the
+copy, and keeps only `<store>.schema-N.backup.zst`. Objective: the two
+copies kept beside the store take a fraction of the disk. Guardrails:
+nothing lost (the packed copy reads back byte for byte before the plain
+one goes, and `store_down.py --restore` checks it again); the first start
+after an upgrade stays within seconds per GB; no change on any turn's path.
+
+The store: 5,000 agents, 38,277 coding-shaped turns grown by
+`bench.grow_store` (1.37 GB), taken back to schema 115 with
+`release/store_down.py`, so each start migrates one step.
+
+| Measure | Main | This change |
+| --- | ---: | ---: |
+| Copy kept beside the store | 1,361 MB (`.backup`) | 382 MB (`.backup.zst`, 3.6x smaller) |
+| First start after the upgrade, ready | 5.8 s (5.7 to 6.1) | 10.1 s (9.5 to 10.2) |
+| Daemon CPU over that start | 4.0 s | 11.0 s |
+| Peak RSS over that start | 22 MiB | 100 MiB |
+| RSS 12 s after ready | 22 MiB | 27 MiB |
+| Bytes written over that start (`wchar`) | 1,362 MB | 1,744 MB |
+
+- **Where the 4.3 s go:** packing this copy alone takes 1.4 s on four
+  workers and 4.9 s on one, and unpacking it 1.9 s (Python's `zstandard`
+  on the same file, same level); the rest is reading the plain copy beside
+  it to compare, and writing. A first build that packed on one worker
+  started in 14.3 s. At these rates a 17.7 GB store's first start after an
+  upgrade takes about a minute more on four cores, less with more of them.
+- **Memory:** the packing workers hold their buffers only while they pack,
+  about 19 MiB each here (78 MiB over four), so the peak grows with the
+  cores (about 1.2 GB on 64, extrapolated, for those seconds); 12 s after
+  ready the daemon holds 5 MiB more than main, kept by the allocator until
+  it restarts.
+- **Disk:** while the copy is packed the plain one is still there, so the
+  peak during the start is the store, the plain copy and the packed one;
+  after it, only the packed copy stays. Copies older releases kept plain
+  stay as they are and count toward the two kept, so they go as packed
+  ones replace them; packing them too would add their whole read and pack
+  to the next start, for space the next two upgrades free anyway.
+- `zstd` gains its `zstdmt` feature (libzstd's own threads); no new
+  dependency. Item packing (`pack::pack`) stays on one worker.
+- **Packing after the start instead** (the plain copy kept until its
+  packed one reads back), measured as a separate process packing and
+  reading back the same 1.37 GB copy 20 s into a run with 40 agents' turns
+  back to back (2 rounds each, alternating; turn time less the model's
+  delays, for turns finished while it packed, against the same seconds
+  with nothing packing):
+
+  | packing beside turns | lasted | turns/s | p50 | p99 |
+  | --- | --- | --- | --- | --- |
+  | nothing | | 97-105 | 84-94 ms | 367-380 ms |
+  | 1 worker | 7.2-7.7 s | 69-76 | 172-202 ms | 736-857 ms |
+  | 4 workers | 4.4-4.5 s | 61-62 | 218-237 ms | 698-742 ms |
+
+  The start would be back to main's, and the same seconds of work would
+  land on the first turns after it instead, at about twice their p99. On
+  this box the synthetic model shares the four CPUs, which makes turns
+  more sensitive to it than turns waiting on a real model.
+
+
+## The loop never waits on a parked turn's claim (Dec 1 feedback, item 11c)
+
+2026-12-02, a 4-CPU cloud container, release builds of main (b775bb4) and
+this change, each run alternating with the other, synthetic model.
+
+Held writer: `tests/test_daemon.py`
+`test_a_claim_on_a_slow_disk_holds_only_the_requests_that_look_at_its_turn`
+with `bench/held/slow_sync.c` holding every sync for 1 s or 3 s. A gated
+call is answered, its turn's claim goes to the store, and one session sends
+`interrupt` (which looks at every running turn) while the claim's commit is
+on its way. Another session's `inspect` sent 0.2 s later, three runs each:
+
+| Sync held | Main | This change |
+| --- | ---: | ---: |
+| 1 s | 1,605 to 1,606 ms | 1 ms |
+| 3 s | 5,606 to 5,609 ms | 2 ms |
+
+On main the read waits for the claim to land and then for the interrupt's
+own write; here the interrupt is set aside until the claim lands, the read
+is answered at once, and the interrupt still finds the claimed turn running
+and stops it, as on main. The interrupt's session's next request and a
+`stats` sent after it from a third session are answered after it, in order.
+
+`bench.fleet_screen --max-active 32` (create, a burst, half the agents
+parked on one anchor then drained through their claims, a kill and
+restart), five rounds at each size:
+
+| Agents | Measure | Main | This change |
+| --- | --- | ---: | ---: |
+| 50 | turns/s | 47.9 (47.8 to 48.1) | 47.9 (47.3 to 48.1) |
+| | turn p95, ms | 508 (508 to 509) | 509 (508 to 514) |
+| | RSS parked, MiB | 24.1 (24.0 to 24.5) | 24.0 (23.9 to 24.1) |
+| | restart settled, s | 0.37 (0.36 to 0.39) | 0.37 (0.36 to 0.38) |
+| 5,000 | turns/s | 62.9 (62.8 to 62.9) | 62.8 (62.8 to 62.9) |
+| | turn p95, ms | 508 (508 to 509) | 508 (508 to 508) |
+| | RSS parked, MiB | 28.8 (28.5 to 29.2) | 28.4 (28.4 to 28.8) |
+| | park, s | 4.07 (4.04 to 4.13) | 4.08 (4.03 to 4.10) |
+| | parked drain, s | 4.07 (3.92 to 4.09) | 4.10 (4.00 to 4.25) |
+| | restart settled, s | 0.37 (0.37 to 0.37) | 0.37 (0.37 to 0.38) |
+
+The Perf workflow's four daemon benches, two alternating rounds, medians:
+admission lone submit CPU 29.6 and 30.5 ms, burst submit p99 3.70 and 3.67
+ms; completion p99 8.71 and 9.40 ms; idle RSS 18.2 and 18.1 MiB, per idle
+bot 1.84 and 2.05 KiB, CPU per turn 0.750 and 0.757 ms, written per turn
+46.4 and 45.2 KiB; lifecycle CPU 0.505 and 0.470 s, p95 turn 579 and 577
+ms. Store work per turn is the same (the gate counts it).
+
+- Nothing a bot holds changed: an idle bot keeps nothing new (the per-bot
+  row moves with the runner, as earlier screens found). What is set aside
+  is one queue entry per request or timer while a claim is on its way.
+- The checks on the hot path read the claims on their way (a handful at
+  most) and the work set aside, empty but for a stalled writer.
+
 ## `sonny mcp exec` through the agent's own exec (#1527)
 
 2026-12-02, Linux container (4 cores), release builds of main 53d5bec and

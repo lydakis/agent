@@ -3435,14 +3435,22 @@ async fn newest_turn(client: &Client, bot: &str) -> Option<i64> {
 }
 
 /// Where a thread binding `bot` starts its replay, in Unix ms, and the
-/// messages in line as it starts. The replay settles the work still open:
-/// the running turn and its calls, calls lifted out of earlier turns and
-/// still running, and the line. So it starts where the oldest of that
-/// work started, read from the daemon now, as a Kubernetes client lists
-/// what exists and then watches from there rather than from the start of
-/// the log; with none open, from now. The line before that start is read
-/// whole. A bot's first event would replay all it ever did, which for a
-/// long-lived lead takes longer than the bind waits for.
+/// messages in line as it starts. The replay settles the work still open
+/// that the thread shows: the running turn and its calls, calls lifted
+/// out of earlier turns that still wait on a verdict or an answer, and
+/// the line. So it starts where the oldest of that work started, read
+/// from the daemon now, as a Kubernetes client lists what exists and then
+/// watches from there rather than from the start of the log; with none
+/// open, from now. The line before that start is read whole. A bot's
+/// first event would replay all it ever did, which for a long-lived lead
+/// takes longer than the bind waits for.
+///
+/// A command an ended turn left running, background, terminal or
+/// detached (a lifted call its gate allowed runs as one too), is not
+/// work the thread shows: its call ended with its handle, and its end
+/// is the bot's to hear, never an event of that call. So its turn does
+/// not set the start, however old: a lead's standing loop would replay
+/// every day it has run.
 async fn replay_from(client: &Client, bot: &str) -> Result<(i64, HashSet<i64>), String> {
     // Read first: what starts after this is in the replay however it ends.
     let now = now_ms();
@@ -3458,7 +3466,11 @@ async fn replay_from(client: &Client, bot: &str) -> Result<(i64, HashSet<i64>), 
             .await
             .map_err(|e| e.to_string())?;
         let processes = page["processes"].as_array().into_iter().flatten();
-        open.extend(processes.filter_map(|process| process["turn"].as_i64()));
+        open.extend(
+            processes
+                .filter(|process| shown_open(process))
+                .filter_map(|process| process["turn"].as_i64()),
+        );
         after = page["next_after"].clone();
         if after.is_null() {
             break;
@@ -3494,6 +3506,14 @@ async fn replay_from(client: &Client, bot: &str) -> Result<(i64, HashSet<i64>), 
         }
     }
     Ok((since, in_line))
+}
+
+/// Whether `process`, as the daemon's `processes` lists it, is work a
+/// thread shows open: a call a message lifted that still waits on its
+/// verdict or its client's answer (`kind` `call`). A command running,
+/// background, terminal or detached, is not.
+fn shown_open(process: &Value) -> bool {
+    process["kind"].as_str().unwrap_or("call") == "call"
 }
 
 /// How far back a task's question is looked for when a thread comes:
@@ -5753,24 +5773,34 @@ mod tests {
         history
     }
 
-    /// A bind replays from the start of the oldest work still open, the
-    /// running turn or the turn of a call lifted out of it that still
-    /// runs, never from the bot's first event; with none open, from the
-    /// moment it looked. What waits in line is read whole, every page.
+    /// A bind replays from the start of the oldest work still open that
+    /// the thread shows, the running turn or the turn of a call lifted out
+    /// of it that still waits, never from the bot's first event; with none
+    /// open, from the moment it looked. A command an older turn left
+    /// running, a lead's standing loop, is not that work, however old.
+    /// What waits in line is read whole, every page.
     #[tokio::test]
     async fn a_bind_replays_from_the_oldest_work_still_open() {
         let open = |running: Value, processes: bool| {
             crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
                 Some("inspect") => json!({"name": "calc.lead", "running_turn": running}),
                 Some("processes") if processes => match asked["after"].is_null() {
-                    true => json!({"processes": [{"turn": 30}],
-                        "next_after": {"bot": "calc.lead", "handle": "proc:1"}}),
-                    false => json!({"processes": [{"turn": 12}]}),
+                    true => json!({"processes": [
+                            {"turn": 2, "kind": "detached", "started_ms": 200},
+                            {"turn": 30, "kind": "call"}],
+                        "next_after": {"bot": "calc.lead", "handle": "proc:9"}}),
+                    false => json!({"processes": [
+                        {"turn": 12, "kind": "call"},
+                        {"turn": 3, "kind": "background", "started_ms": 300},
+                        {"turn": 4, "kind": "terminal", "started_ms": 400}]}),
                 },
+                Some("processes") if running == json!(50) => json!({"processes": [
+                    {"turn": 2, "kind": "detached", "started_ms": 200}]}),
                 Some("processes") => json!({"processes": []}),
                 Some("turns") => {
                     let turn = asked["after"].as_i64().unwrap() + 1;
                     let started = match turn {
+                        50 => json!(6000),
                         40 => json!(5000),
                         30 => json!(3000),
                         12 => json!(2000),
@@ -5798,6 +5828,23 @@ mod tests {
         let client = open(json!(41), false).await;
         let (since, _) = replay_from(&client, "calc.lead").await.unwrap();
         assert_eq!(since, 0);
+        // A lead whose detached loop has run since its turn 2: a thread on
+        // it replays from its running turn, as one on any other lead does.
+        let client = open(json!(50), false).await;
+        let (since, _) = replay_from(&client, "calc.lead").await.unwrap();
+        assert_eq!(since, 6000);
+        // And with no turn running, from when it looked.
+        let before = now_ms();
+        let client = crate::tests::daemon_answering(|asked| match asked["op"].as_str() {
+            Some("inspect") => json!({"name": "calc.lead", "running_turn": null}),
+            Some("processes") => json!({"processes": [
+                {"turn": 2, "kind": "detached", "started_ms": 200}]}),
+            Some("turns") => json!({"turns": [{"message": 2, "started_ms": 100}]}),
+            _ => json!({}),
+        })
+        .await;
+        let (since, _) = replay_from(&client, "calc.lead").await.unwrap();
+        assert!(since >= before && since <= now_ms());
     }
 
     /// A replay the daemon lets go of before it is live ends at the newest

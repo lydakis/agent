@@ -154,6 +154,10 @@ const DESCRIPTION: &str = "Keep state beside the conversation, in the margin the
          a note may point to it, with opens naming the agent that asked, and never repeats its \
          text.";
 
+/// What a call is answered that puts a note up again just as it stands:
+/// the margin shows nothing new.
+pub const UNCHANGED: &str = "In the margin, unchanged.";
+
 /// The `margin` tool as Sonny declares it on a bot.
 pub fn tool() -> Value {
     json!({
@@ -301,6 +305,11 @@ pub async fn answer(
     }
     if let Some((code, why)) = held.refusal(arguments) {
         return Err((code, why));
+    }
+    // Only as the margin stands with every call before it answered: one
+    // still waiting on its answer may yet be refused.
+    if margin.unchanged(arguments) && held.unchanged(arguments) {
+        return Ok(UNCHANGED.into());
     }
     match live(arguments) {
         Some(template) if shown_as_template(arguments) => {
@@ -522,6 +531,66 @@ impl Kept {
                 .filter_map(|(id, text)| Some((id.clone(), text.as_str()?.to_owned())))
                 .collect(),
         }
+    }
+}
+
+/// `note` as the call `arguments` leaves it: what the call says taken,
+/// what it does not say kept as it was.
+fn as_told(mut note: Note, arguments: &Value) -> Option<Note> {
+    let title = arguments["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if let Some(title) = title {
+        note.title = title.to_owned();
+    }
+    if let Some(body) = note_body(arguments, &note.body) {
+        note.body = body;
+    }
+    // An agent's name, or none for an empty one; unsaid, as it was.
+    if let Some(opens) = arguments["opens"].as_str().map(str::trim) {
+        note.opens = Some(opens.to_owned()).filter(|name| is_agent(name));
+    }
+    note.kind = kind(arguments)?;
+    Some(note)
+}
+
+/// What the call `arguments` says a note shows, over what it showed
+/// (`had`); none when it says nothing of it.
+fn note_body(arguments: &Value, had: &Body) -> Option<Body> {
+    match (
+        arguments["from"].as_str().and_then(from),
+        arguments["file"].as_str(),
+        live(arguments),
+        arguments["markdown"].as_str(),
+    ) {
+        // The same note again keeps what was read of it.
+        (Some((bot, id)), ..) => Some(match had {
+            Body::From {
+                bot: b,
+                id: i,
+                title,
+                shown,
+                folder,
+            } if *b == bot && *i == id => Body::From {
+                bot,
+                id,
+                title: title.clone(),
+                shown: shown.clone(),
+                folder: folder.clone(),
+            },
+            _ => Body::From {
+                bot,
+                id,
+                title: None,
+                shown: None,
+                folder: None,
+            },
+        }),
+        (_, Some(file), ..) if !file.trim().is_empty() => Some(Body::File(file.trim().to_owned())),
+        (_, _, Some(template), _) => Some(Body::Template(cut(template, NOTE_BYTES).to_owned())),
+        (.., Some(markdown)) => Some(Body::Markdown(cut(markdown, NOTE_BYTES).to_owned())),
+        _ => None,
     }
 }
 
@@ -1164,8 +1233,14 @@ impl Margin {
             return None;
         }
         let change = self.change(id, call, arguments, after, turn, written);
-        if matches!(change, Some(Change::Posted(_) | Change::Updated(_))) {
-            self.posted += 1;
+        match change {
+            Some(Change::Posted(_) | Change::Updated(_)) => self.posted += 1,
+            // Nothing shows otherwise: only the call kept as applied.
+            None => {
+                self.keep();
+                return None;
+            }
+            Some(Change::Removed(_)) => {}
         }
         self.save();
         change
@@ -1203,84 +1278,41 @@ impl Margin {
             let note = self.kept.notes.remove(at?);
             return Some(Change::Removed(note.title));
         }
-        let title = arguments["title"]
-            .as_str()
-            .map(str::trim)
-            .filter(|t| !t.is_empty());
-        // An agent's name, or none for an empty one; unsaid, as it was.
-        let opens = arguments["opens"]
-            .as_str()
-            .map(str::trim)
-            .map(|name| Some(name.to_owned()).filter(|name| is_agent(name)));
-        let had = at.map(|at| &self.kept.notes[at].body);
-        let body = match (
-            arguments["from"].as_str().and_then(from),
-            arguments["file"].as_str(),
-            live(arguments),
-            arguments["markdown"].as_str(),
-        ) {
-            // The same note again keeps what was read of it.
-            (Some((bot, id)), ..) => Some(match had {
-                Some(Body::From {
-                    bot: b,
-                    id: i,
-                    title,
-                    shown,
-                    folder,
-                }) if *b == bot && *i == id => Body::From {
-                    bot,
-                    id,
-                    title: title.clone(),
-                    shown: shown.clone(),
-                    folder: folder.clone(),
-                },
-                _ => Body::From {
-                    bot,
-                    id,
-                    title: None,
-                    shown: None,
-                    folder: None,
-                },
-            }),
-            (_, Some(file), ..) if !file.trim().is_empty() => {
-                Some(Body::File(file.trim().to_owned()))
-            }
-            (_, _, Some(template), _) => Some(Body::Template(cut(template, NOTE_BYTES).to_owned())),
-            (.., Some(markdown)) => Some(Body::Markdown(cut(markdown, NOTE_BYTES).to_owned())),
-            _ => None,
+        let Some(at) = at else {
+            let blank = Note {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                kind: kind(arguments)?,
+                body: Body::Markdown(String::new()),
+                call: call.to_owned(),
+                after,
+                turn: None,
+                opens: None,
+                written,
+            };
+            self.kept.notes.push(as_told(blank, arguments)?);
+            return Some(Change::Posted(id.to_owned()));
         };
-        match at {
-            Some(at) => {
-                let note = &mut self.kept.notes[at];
-                if let Some(title) = title {
-                    note.title = title.to_owned();
-                }
-                if let Some(body) = body {
-                    note.body = body;
-                }
-                if let Some(opens) = opens {
-                    note.opens = opens;
-                }
-                note.kind = kind(arguments)?;
-                note.turn = turn;
-                note.written = written;
-                Some(Change::Updated(id.to_owned()))
-            }
-            None => {
-                self.kept.notes.push(Note {
-                    id: id.to_owned(),
-                    title: title.unwrap_or(id).to_owned(),
-                    kind: kind(arguments)?,
-                    body: body.unwrap_or(Body::Markdown(String::new())),
-                    call: call.to_owned(),
-                    after,
-                    turn: None,
-                    opens: opens.flatten(),
-                    written,
-                });
-                Some(Change::Posted(id.to_owned()))
-            }
+        let next = as_told(self.kept.notes[at].clone(), arguments)?;
+        let note = &mut self.kept.notes[at];
+        // Put up again just as it stands: nothing to show again.
+        if next == *note {
+            return None;
         }
+        *note = next;
+        note.turn = turn;
+        note.written = written;
+        Some(Change::Updated(id.to_owned()))
+    }
+
+    /// Whether the call `arguments` leaves the margin as it stands: it puts
+    /// a note up again just as it is, as a PUT of the same content does.
+    pub fn unchanged(&self, arguments: &Value) -> bool {
+        let id = arguments["id"].as_str().map(str::trim);
+        arguments["remove"] != true
+            && (self.kept.notes.iter())
+                .find(|note| Some(note.id.as_str()) == id)
+                .is_some_and(|note| as_told(note.clone(), arguments).as_ref() == Some(note))
     }
 
     /// The note `id` taken away by the person: from here as they ask
@@ -1308,6 +1340,12 @@ impl Margin {
 
     fn save(&mut self) {
         self.changes += 1;
+        self.keep();
+    }
+
+    /// The margin kept for the next window, as [`Margin::save`] keeps it,
+    /// with nothing here to draw again.
+    fn keep(&self) {
         let Some(file) = &self.file else {
             return;
         };
@@ -2354,6 +2392,77 @@ mod tests {
     }
 
     #[test]
+    fn a_note_put_up_again_just_as_it_stands_changes_nothing() {
+        let mut margin = margin();
+        let post = json!({"kind": "pinned", "id": "flow", "title": "Flow", "file": "src/flow.rs"});
+        assert!(
+            margin
+                .apply("c1", &post, Some(7), Some(3), Some(100))
+                .is_some()
+        );
+        let (changes, posted) = (margin.changes(), margin.posted());
+        // Again whole, or saying only its id and kind: nothing new shows.
+        for (call, again) in [
+            ("c2", post.clone()),
+            ("c3", json!({"kind": "pinned", "id": "flow"})),
+            (
+                "c4",
+                json!({"kind": "pinned", "id": "flow", "title": " Flow ", "file": "src/flow.rs "}),
+            ),
+        ] {
+            assert!(margin.unchanged(&again), "{again}");
+            assert_eq!(
+                margin.apply(call, &again, Some(9), Some(5), Some(200)),
+                None
+            );
+        }
+        assert_eq!((margin.changes(), margin.posted()), (changes, posted));
+        let note = margin.note("flow").unwrap();
+        // Last changed when it last changed.
+        assert_eq!((note.turn, note.written), (None, Some(100)));
+        // Read again, the calls stay applied.
+        let kept = Kept::read(&margin.kept.json());
+        assert!(kept.seen.iter().any(|seen| seen == "c4"));
+        // Any difference at all is a change, as before.
+        for (call, changed) in [
+            (
+                "c5",
+                json!({"kind": "pinned", "id": "flow", "file": "src/flows.rs"}),
+            ),
+            ("c6", json!({"kind": "waits", "id": "flow"})),
+            (
+                "c7",
+                json!({"kind": "waits", "id": "flow", "title": "Flow!"}),
+            ),
+            (
+                "c8",
+                json!({"kind": "waits", "id": "flow", "opens": "calc.task.fix"}),
+            ),
+            (
+                "c9",
+                json!({"kind": "waits", "id": "flow", "markdown": "src/flows.rs"}),
+            ),
+        ] {
+            assert!(!margin.unchanged(&changed), "{changed}");
+            assert_eq!(
+                margin.apply(call, &changed, None, Some(6), None),
+                Some(Change::Updated("flow".into())),
+                "{changed}"
+            );
+        }
+        assert_eq!(margin.posted(), posted + 5);
+        // The same words in another note, or as a template, are new.
+        let other = json!({"kind": "waits", "id": "flows", "markdown": "src/flows.rs"});
+        assert!(!margin.unchanged(&other));
+        assert!(margin.apply("c10", &other, None, None, None).is_some());
+        let live = json!({"kind": "waits", "id": "flow", "markdown": "src/flows.rs", "live": true});
+        assert!(!margin.unchanged(&live));
+        // Taking a note away, or one not there, is no re-post.
+        assert!(!margin.unchanged(&json!({"id": "flow", "remove": true})));
+        assert!(!margin.unchanged(&json!({"kind": "waits", "id": "gone"})));
+    }
+
+    #[test]
     fn a_margin_holds_the_history_it_was_brought_up_to() {
         let mut margin = margin();
         assert_eq!(margin.through(), None);
@@ -2910,10 +3019,12 @@ mod tests {
             })
         };
         assert_eq!(written(&mut margin), Some(1_000));
-        // Changed, the time it was changed; the same call again changes
-        // nothing.
-        margin.apply("c2", &post, None, None, Some(2_000));
-        margin.apply("c2", &post, None, None, Some(3_000));
+        // Changed, the time it was changed; the same call again, or the
+        // same note put up again, changes nothing.
+        let change = json!({"kind": "waits", "id": "pr", "markdown": "Merge #13."});
+        margin.apply("c2", &change, None, None, Some(2_000));
+        margin.apply("c2", &change, None, None, Some(3_000));
+        margin.apply("c3", &change, None, None, Some(4_000));
         assert_eq!(written(&mut margin), Some(2_000));
         // The next window reads it where this one kept it.
         let mut next = Margin {
@@ -2938,7 +3049,7 @@ mod tests {
         assert!(!lines[1].to_string().contains("live"));
         margin.apply(
             "c2",
-            &json!({"kind": "pinned", "id": "repro", "markdown": "one"}),
+            &json!({"kind": "pinned", "id": "repro", "markdown": "one, two"}),
             None,
             Some(2),
             None,

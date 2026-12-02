@@ -358,9 +358,9 @@ each request waited for the loop from its line's read to its dispatch.
 One map entry per op the daemon has seen, touched only by the loop, so no
 lock. `loop` reports the same holds for the loop's own work between
 requests: `reap` (a turn's task ended), `start_ready`, `claimed` (a
-parked turn's claim landed and its turn started), `resume` (the loop
-waiting for claims on their way to land before work that looks at running
-turns), `admission` (a queued admission answered), `lapse`, `holds`,
+parked turn's claim landed and its turn started), `resume` (as the
+daemon stops, the claims on their way landing before the running turns
+stop), `admission` (a queued admission answered), `lapse`, `holds`,
 `expire` and `reload`. `writes` and `claims` count the clients' writes and
 the parked turns' claims that landed (`landed`), and how long they waited
 after landing for the loop to take them up, behind an older one still on
@@ -381,10 +381,21 @@ with its `session` id, `program`, `label` when it gave one, and its own
 `count`, `held_ms`, `waited_ms` and `delivered`; a session's row goes as it
 closes, and `programs` keeps counting every session's requests, open or
 closed, so the list is as long as the sessions open. `slow` lists the last
-100 operations that took a second or more, newest first: a store job's or a
-commit's run (`kind` `store`) or the loop's hold on a request or a chore
-(`loop`, with the request's `program` and `label`), each with `at_ms` (when
-it ended), `op` and `ms`.
+100 store jobs and commits that took a second or more (`kind` `store`) and,
+kept apart so a stalled store's never push them out, the last 100 holds of
+the loop of a second or more on a request or a chore (`loop`, with the
+request's `program` and `label`), together, newest first, each with `at_ms`
+(when it ended), `op` and `ms`.
+
+The loop never waits for a parked turn's claim to land. Work that may look
+at running turns (a request that ends or holds turns or names no one bot,
+one for a bot whose claim is on its way, the expiry, lapse and hold timers,
+a pool's place for a parked turn) is set aside while a claim it would see
+is on its way, its session parked, and taken once those claims land, in
+the order it was set aside; whatever comes later and looks at the same
+turns waits behind it, and no claim is made until the last is taken. Reads,
+recorded writes, `wait`s and work for other bots are answered meanwhile. A
+request set aside counts the time under its op's `waited`.
 `runtime` reports the async runtime's `workers`, `busy_ms` (time
 they ran rather than parked), `parks`, `alive_tasks` and `queued_tasks`,
 kept by tokio as it runs. `hub` counts the events published (`durable`,
@@ -2500,13 +2511,20 @@ open. The schema version lives in SQLite's `user_version`; a store created
 before versioning is refused with `store_schema_unsupported`, one written by a
 newer binary with `store_schema_newer`, and an older versioned store is
 migrated inside the opening transaction when its data can be converted without
-guessing. Before it migrates, the store is copied with `VACUUM INTO` to
-`<store>.schema-<version>.backup` beside it, with the store's permissions,
-and the copy is checked (it opens, passes `PRAGMA integrity_check`, and is at
-that version); the two newest copies are kept. A store that cannot be copied,
-for a full disk say, is not migrated: opening fails with
-`store_backup_failed`, which says why, and the store stays as it was. To go
-back a release, stop the daemon and put the copy in the store's place, or
+guessing. Before it migrates, the store is copied with `VACUUM INTO` beside
+it, with the store's permissions, and the copy is checked (it opens, passes
+`PRAGMA integrity_check`, and is at that version), then packed as one zstd
+frame (level 3, with its checksum, on every core as `zstd -T0` does) to `<store>.schema-<version>.backup.zst`
+and read back against the copy before the plain copy goes, so no full plain
+copy stays on the disk. Two copies are kept: the one just taken, and the
+most recently written copy of another schema, packed or a plain
+`<store>.schema-<version>.backup` an older release left; so a store taken back
+to an older release keeps the copy that undoes its next migration. A store that
+cannot be copied or packed, for a full disk say, is not migrated: opening
+fails with `store_backup_failed`, which says why, and the store stays as it
+was. To go back a release, stop the daemon and put the copy in the store's
+place with `release/store_down.py STORE --restore COPY` (it unpacks the copy
+beside the store, checks it, and copies the store as it is aside first), or
 keep what changed since with `release/store_down.py STORE N`: on a store no
 daemon holds, it copies the store beside itself, with the store's
 permissions as the daemon's copy has them, and takes it back to schema N

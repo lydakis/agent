@@ -2,11 +2,14 @@
 """Take a stopped daemon's store back to an older release's schema.
 
     store_down.py STORE SCHEMA [--dry-run]
+    store_down.py STORE --restore COPY [--dry-run]
 
 The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    117 -> 116  calls sandboxed commands made of their agents' tools go,
+                answered or not; their audit rows stay
     116 -> 115  messages and turns no longer name the speed they asked for;
                 each runs at its agent's own
     115 -> 114  the notes stopped turns left stay in history, no longer
@@ -31,6 +34,16 @@ the store's own permissions, then taken back in one transaction, so a
 failure leaves it as it was. Every schema change adds its way back here,
 with its step in src/store/db.rs.
 
+--restore puts one of the daemon's own copies in the store's place instead,
+losing what changed since it was taken. Before the daemon migrates a store
+it keeps a copy of it beside it, STORE.schema-N.backup.zst (packed with
+zstd; an older release's is STORE.schema-N.backup, not packed). The
+copy is unpacked beside the store and checked (it opens, passes SQLite's
+integrity check, and is a versioned store with its agents), the store as
+it is now is copied to STORE.schema-AT.TIME.backup as above, and only then
+does the copy take the store's place, with the store's permissions. A packed copy needs Python
+3.14+, or the zstandard module. A release that knows schema N opens it.
+
 Every release installs this script with its helper, store_lift_yields.py:
 PREFIX/opt/sonny/libexec/ from the Linux tarball, $(brew --prefix
 agent)/libexec/ from Homebrew. Run the one of the release being left, since
@@ -39,10 +52,12 @@ only it knows that release's steps.
 
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import sys
 import time
+from pathlib import Path
 
 # Its helper is beside it wherever it is installed, which it leaves as it was.
 sys.dont_write_bytecode = True
@@ -87,6 +102,23 @@ def unpacker():
         return None
     unpack = zstandard.ZstdDecompressor()
     return lambda packed, size: unpack.decompress(packed, max_output_size=size)
+
+
+def unpacked_file():
+    """What opens a packed copy to read it unpacked as a stream, its
+    frame's checksum checked as it ends: Python's own zstd from 3.14, else
+    the zstandard module; None with neither."""
+    try:
+        from compression import zstd
+    except ImportError:
+        pass
+    else:
+        return lambda path: zstd.open(path, "rb")
+    try:
+        import zstandard
+    except ImportError:
+        return None
+    return lambda path: zstandard.open(path, "rb")
 
 
 def back_117(conn):
@@ -287,17 +319,99 @@ def down(store, to, dry=False):
         lock.close()
 
 
+def private(path, like):
+    """`path` made empty for writing, readable by no one else whatever the
+    umask, then given `like`'s permissions before a byte goes in."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, stat.S_IMODE(os.stat(like).st_mode))
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "wb")
+
+
+def restore(store, copy, dry=False):
+    """Put the daemon's copy `copy` in `store`'s place: unpacked beside it
+    and checked, the store as it is copied aside, then the copy renamed
+    over it. Gives the schema the copy is at and where the store was
+    copied (None on a dry run, which changes nothing)."""
+    store = os.path.realpath(store)
+    if not os.path.isfile(store):
+        raise SystemExit(f"no store at {store}")
+    if not os.path.isfile(copy):
+        raise SystemExit(f"no copy at {copy}")
+    if copy.endswith(".zst"):
+        opener = unpacked_file()
+        if opener is None:
+            raise SystemExit("a packed copy needs Python 3.14 or later, or the zstandard module")
+    else:
+        opener = lambda path: open(path, "rb")  # noqa: E731
+    lock = store_lift_yields.held(store)
+    partial = store + ".restore.partial"
+    try:
+        if os.path.isfile(partial) and not os.path.islink(partial):
+            os.unlink(partial)
+        with private(partial, store) as out:
+            with opener(copy) as source:
+                shutil.copyfileobj(source, out, 1 << 20)
+            out.flush()
+            os.fsync(out.fileno())
+        conn = sqlite3.connect(Path(partial).as_uri() + "?mode=ro", uri=True)
+        try:
+            check = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            at = conn.execute("PRAGMA user_version").fetchone()[0]
+            bots = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='bots'").fetchone()[0]
+        finally:
+            conn.close()
+        if check != "ok":
+            raise SystemExit(f"the copy {copy} did not check out: integrity {check}")
+        # An empty file opens as a new database, which checks out too.
+        if at < 1 or not bots:
+            raise SystemExit(f"the copy {copy} is not a store the daemon kept (schema {at})")
+        if dry:
+            return at, None
+        conn = sqlite3.connect(store, isolation_level=None)
+        try:
+            was = conn.execute("PRAGMA user_version").fetchone()[0]
+            aside = f"{store}.schema-{was}.{int(time.time())}.backup"
+            back_up(conn, store, aside)
+            # Everything the log holds goes into the file it copies, so no
+            # log is left to be read into the copy that replaces it.
+            busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        finally:
+            conn.close()
+        log = store + "-wal"
+        if busy or (os.path.exists(log) and os.path.getsize(log)):
+            raise SystemExit(f"the store's log {log} could not be emptied; the store is as it was")
+        for sidecar in (log, store + "-shm"):
+            if os.path.exists(sidecar):
+                os.unlink(sidecar)
+        os.replace(partial, store)
+        return at, aside
+    finally:
+        if os.path.isfile(partial) and not os.path.islink(partial):
+            os.unlink(partial)
+        lock.close()
+
+
 def main(argv):
     if argv in (["--help"], ["-h"]):
         print(__doc__.strip())
         return
     args = [arg for arg in argv if arg != "--dry-run"]
+    dry = len(args) != len(argv)
+    if len(args) == 3 and args[1] == "--restore":
+        at, aside = restore(args[0], args[2], dry=dry)
+        print(json.dumps({"store": os.path.realpath(args[0]), "restored": os.path.realpath(args[2]),
+                          "schema": at, "store_copy": aside, "dry_run": dry}))
+        return
     if len(args) != 2 or not args[1].isdigit():
         raise SystemExit(__doc__)
     store, to = args[0], int(args[1])
-    at = down(store, to, dry=len(args) != len(argv))
+    at = down(store, to, dry=dry)
     print(json.dumps({"store": os.path.realpath(store), "from": at, "schema": to,
-                      "dry_run": len(args) != len(argv)}))
+                      "dry_run": dry}))
 
 
 if __name__ == "__main__":
