@@ -1051,17 +1051,6 @@ impl Provider {
     pub fn grammars(&self) -> bool {
         self.family == Family::Responses && self.url.host_str() == Some("api.openai.com")
     }
-    /// How this endpoint's tools are declared. Bedrock's OpenAI routes
-    /// list `maxLength` among the JSON Schema keywords they do not support
-    /// and refuse a request whose tools name a long one (2026-11-29), so
-    /// there strings are declared without it, as Codex declares them
-    /// everywhere.
-    pub fn declares(&self) -> crate::codec::Declares {
-        crate::codec::Declares {
-            grammars: self.grammars(),
-            lengthless: self.family == Family::Responses && self.bedrock,
-        }
-    }
     pub fn family(&self) -> Family {
         self.family
     }
@@ -1555,18 +1544,8 @@ impl Provider {
                         .reasoning
                         .map(|effort| json!({"effort":effort,"summary":"auto"})),
                     // Strict, as Codex sends a turn's output schema: the
-                    // reply follows the schema exactly. Where tools go
-                    // without `maxLength` ([`Self::declares`]), so does
-                    // the reply's schema.
+                    // reply follows the schema exactly.
                     text: request.output_schema.map(|schema| {
-                        let unbounded = (self.declares().lengthless)
-                            .then(|| serde_json::from_str::<Value>(schema.get()).ok())
-                            .flatten()
-                            .and_then(|parsed| crate::codec::unbounded(&parsed));
-                        let schema = match &unbounded {
-                            Some(unbounded) => json!(unbounded),
-                            None => json!(schema),
-                        };
                         json!({"format":{"type":"json_schema","name":"output",
                             "schema":schema,"strict":true}})
                     }),
@@ -3519,7 +3498,7 @@ mod tests {
                 .unwrap()
                 .encoded(
                     family,
-                    Default::default(),
+                    false,
                     &["echo".into()],
                     &Default::default(),
                     &[],
@@ -3571,69 +3550,6 @@ mod tests {
         }
     }
 
-    /// Bedrock's OpenAI routes are declared tools without `maxLength`;
-    /// OpenAI's own API and Claude on Bedrock get schemas as written, and
-    /// every call is still checked against the schema as written.
-    #[test]
-    fn bedrock_gpt_is_declared_strings_without_max_length() {
-        let transport = Transport::new(64, 1).unwrap();
-        let note: crate::tools::Declared = serde_json::from_value(json!({
-            "name":"note","description":"d","parameters":{"type":"object","properties":{
-                "markdown":{"type":"string","minLength":1,"maxLength":65536}}}}))
-        .unwrap();
-        let declared = crate::tools::ToolList::new(vec![note.clone()]).unwrap();
-        let registry = crate::tools::Registry::all().unwrap();
-        for (family, base, lengthless) in [
-            (
-                Family::Responses,
-                "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
-                true,
-            ),
-            (
-                Family::Responses,
-                "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
-                true,
-            ),
-            (Family::Responses, "https://api.openai.com/v1", false),
-            (
-                Family::Anthropic,
-                "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1",
-                false,
-            ),
-            (
-                Family::Anthropic,
-                "https://bedrock-runtime.us-east-1.amazonaws.com",
-                false,
-            ),
-        ] {
-            let provider = Provider::new(transport.clone(), family, base, None).unwrap();
-            assert_eq!(provider.declares().lengthless, lengthless, "{base}");
-            let encoded = registry
-                .encoded(
-                    family,
-                    provider.declares(),
-                    &["spawn_agent".into()],
-                    &declared,
-                    &[],
-                    false,
-                )
-                .unwrap();
-            let text = encoded.get();
-            assert_eq!(!text.contains("maxLength"), lengthless, "{base}");
-            let sent: Value = serde_json::from_str(text).unwrap();
-            let schema = match family {
-                Family::Responses => &sent[1]["parameters"],
-                Family::Anthropic => &sent[1]["input_schema"],
-            };
-            assert_eq!(schema["properties"]["markdown"]["minLength"], 1, "{base}");
-        }
-        // The call is held to the bound the model was not told.
-        let long = json!({"markdown": "x".repeat(65_537)}).to_string();
-        assert!(crate::tools::check_declared(&note, &long).is_err());
-        let fits = json!({"markdown": "x".repeat(65_536)}).to_string();
-        assert!(crate::tools::check_declared(&note, &fits).is_ok());
-    }
-
     /// A turn's output schema goes as each family's structured output,
     /// beside the effort and the tools; without one the request is as
     /// before.
@@ -3653,7 +3569,7 @@ mod tests {
             let schemas = tools
                 .encoded(
                     family,
-                    Default::default(),
+                    false,
                     &["echo".into()],
                     &Default::default(),
                     &[],
@@ -3709,63 +3625,6 @@ mod tests {
                     assert!(plain.get("text").is_none());
                 }
             }
-        }
-    }
-
-    /// A turn's output schema on Bedrock's OpenAI routes goes without
-    /// `maxLength`, as their tools do; OpenAI's own API gets it as written.
-    #[test]
-    fn bedrock_gpt_is_asked_for_a_reply_without_max_length() {
-        let transport = Transport::new(64, 1).unwrap();
-        let schema = RawValue::from_string(
-            r#"{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","maxLength":65536},"b":{"type":"array","items":{"type":"string","minLength":1,"maxLength":20000}}}}"#
-                .into(),
-        )
-        .unwrap();
-        let written: Value = serde_json::from_str(schema.get()).unwrap();
-        let tools = RawValue::from_string("[]".into()).unwrap();
-        for (base, lengthless) in [
-            ("https://bedrock-mantle.us-east-1.api.aws/openai/v1", true),
-            (
-                "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
-                true,
-            ),
-            ("https://api.openai.com/v1", false),
-        ] {
-            let provider = Provider::new(transport.clone(), Family::Responses, base, None).unwrap();
-            let mut prefix = provider
-                .prefix(&Request {
-                    model: "openai.gpt-6-sol",
-                    instructions: "i",
-                    reasoning: None,
-                    tools: &tools,
-                    allow_tool_calls: true,
-                    output_schema: Some(&*schema),
-                    web_search: false,
-                    fallback_credit: None,
-                    effort_marks: false,
-                    asker: Asker::Waits,
-                    cache_key: None,
-                    items: Items::empty(),
-                    chain: None,
-                    route: None,
-                    sent: None,
-                })
-                .unwrap();
-            prefix.extend_from_slice(b"]}");
-            let sent: Value = serde_json::from_slice(&prefix).unwrap();
-            let expected = match lengthless {
-                true => json!({"type":"object","additionalProperties":false,"required":["a","b"],
-                    "properties":{"a":{"type":"string"},
-                        "b":{"type":"array","items":{"type":"string","minLength":1}}}}),
-                false => written.clone(),
-            };
-            assert_eq!(
-                sent["text"],
-                json!({"format":{"type":"json_schema","name":"output",
-                    "schema":expected,"strict":true}}),
-                "{base}"
-            );
         }
     }
 

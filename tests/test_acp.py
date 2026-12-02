@@ -463,6 +463,56 @@ class AcpTests(ModelFixture):
         self.assertEqual(again['params']['subject']['toolCall']['toolCallId'],
                          asked['params']['subject']['toolCall']['toolCallId'])
 
+    def test_a_standing_loop_the_lead_left_running_does_not_set_where_a_thread_replays_from(self):
+        """A lead keeps a detached loop running through many turns, as an
+        hourly measure loop does. A thread that comes replays from its
+        running turn or from now, not from the loop's turn; the loop's end
+        still reaches the thread as the turn the lead takes on hearing it."""
+        repo = self.repo()
+        self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',
+                            instructions='Lead.', tools=['echo', 'shell'])
+
+        def run(request_id, prompt):
+            self.daemon.request('submit', bot='calc.lead', request_id=request_id, prompt=prompt,
+                                delivery='queue')
+            deadline = time.monotonic() + 30
+            while self.daemon.request('inspect', bot='calc.lead')['result'].get('running_turn') is not None or \
+                    self.daemon.request('messages', bot='calc.lead', waiting=True, limit=1)['result']['messages']:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+
+        run('loop', 'detach:while [ ! -f stop ]; do sleep 0.1; done')
+        [loop] = self.daemon.request('processes', bot='calc.lead')['result']['processes']
+        self.assertEqual(loop['kind'], 'detached')
+        for n in range(30):
+            run(f'more-{n}', f'more {n}')
+        # The events from the loop's turn on, which a replay from there
+        # would deliver.
+        since_loop, after = 0, 0
+        while True:
+            page = self.daemon.request('events', bot='calc.lead', after=after, limit=256)['result']
+            since_loop += sum(1 for e in page['events'] if (e.get('turn') or 0) >= loop['turn'])
+            if not page['events']:
+                break
+            after = page['next_cursor']
+        self.assertGreater(since_loop, 100)
+        before = {row['session'] for row in self.daemon.request('stats')['result']['connections']}
+        thread, session = self.open(repo)
+        self.adopt(thread, session)
+        delivered = sum(row['delivered'] for row in self.daemon.request('stats')['result']['connections']
+                        if row['session'] not in before and row['program'] == 'unnamed')
+        # The thread's own words make two turns' worth at most.
+        self.assertLess(delivered, 20, since_loop)
+        # The loop ends: the lead is told and takes a turn on it, which the
+        # thread shows.
+        (repo / 'stop').write_text('')
+        seen = thread.until(lambda m: m.get('params', {}).get('update', {}).get('state') == 'idle', timeout=60)
+        updates = [m['params']['update'] for m in seen]
+        [said] = [u for u in updates if u['sessionUpdate'] == 'user_message']
+        self.assertIn(loop['handle'], json.dumps(said['content']))
+        self.assertEqual(updates[-1]['stopReason'], 'end_turn')
+        self.assertEqual(self.daemon.request('processes', bot='calc.lead')['result']['processes'], [])
+
     def test_a_thread_that_opens_leaves_the_tool_host_another_build_runs_and_its_scripts(self):
         """Row 29 of code mode: a client of a newer build started the tool
         host; a thread opening on this build adds what is missing and

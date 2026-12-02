@@ -2349,11 +2349,77 @@ struct Settling {
     /// session's admissions (`own_admissions_only`).
     ordered: bool,
 }
-/// What the loop takes next: a request whose admissions were answered, or
-/// what came in.
+/// What the loop takes next: the oldest work set aside for claims, once
+/// they landed; a request whose admissions were answered; or what came in.
 enum Taken {
+    Landed,
     Again(Settling),
     Inbound(Option<Inbound>),
+}
+
+/// Work that may look at running turns, set aside while a parked turn's
+/// claim it would see is on its way, so it finds the claimed turn running,
+/// as when each claim was awaited in turn. The loop goes on with the rest
+/// meanwhile: a slow commit holds the writer, not the loop (as Redis parks
+/// a blocked client and serves the others). Each is taken in the order it
+/// was set aside, and whatever comes later and looks at the same turns
+/// waits behind it; no claim is made until the last is taken, so each
+/// waits only for those on their way when it came.
+enum Landing {
+    /// A request, its session parked until it is taken, and whether it was
+    /// taken again after its admissions were answered.
+    Request(Box<Settling>, bool),
+    /// The loop's timers that look at every running turn.
+    Expire,
+    Lapse,
+    Holds,
+    /// A pool's place for a turn parked on its ramp (`pool_wake`).
+    PoolWake(String, i64),
+}
+
+impl Landing {
+    /// The bots whose running turns it may look at; any, for `None`.
+    fn bots(&self) -> Option<Vec<&str>> {
+        match self {
+            Landing::Request(waiting, _) => turns_seen(&waiting.request),
+            Landing::PoolWake(bot, _) => Some(vec![bot]),
+            Landing::Expire | Landing::Lapse | Landing::Holds => None,
+        }
+    }
+}
+
+/// The bots whose running turns a request may look at (any, for `None`):
+/// one that did not parse is answered after every claim on its way, as
+/// any request naming no one bot is.
+fn turns_seen(request: &Result<Request>) -> Option<Vec<&str>> {
+    request
+        .as_ref()
+        .ok()
+        .and_then(|request| request.command.turns_seen())
+}
+
+/// Whether work looking at the running turns of `a` may look at one of
+/// `b`'s: `None` is any bot.
+fn overlaps(a: Option<&[&str]>, b: Option<&[&str]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (None, Some(bots)) | (Some(bots), None) => !bots.is_empty(),
+        (Some(a), Some(b)) => a.iter().any(|bot| b.contains(bot)),
+    }
+}
+
+/// Whether work looking at the running turns of `bots` (any, for `None`)
+/// is set aside: a claim on its way for one of them, or work already set
+/// aside that looks at one of them, which it stays behind.
+fn waits_for_claims(
+    service: &Service,
+    landing: &std::collections::VecDeque<Landing>,
+    bots: Option<&[&str]>,
+) -> bool {
+    service.claim_pending(bots)
+        || landing
+            .iter()
+            .any(|entry| overlaps(entry.bots().as_deref(), bots))
 }
 
 /// A queued admission and whom to answer.
@@ -2986,6 +3052,9 @@ pub async fn run(config: Configuration) -> Result<()> {
     // in that order.
     let mut settling: std::collections::VecDeque<Settling> = std::collections::VecDeque::new();
     let mut again: std::collections::VecDeque<Settling> = std::collections::VecDeque::new();
+    // Work set aside while claims it would see are on their way, in the
+    // order it came (`Landing`).
+    let mut landing: std::collections::VecDeque<Landing> = std::collections::VecDeque::new();
     let (stdout, stdout_writer) = Output::stdout();
     let stdio_owner = config.socket.is_none();
     let mut socket_owner = None;
@@ -3296,7 +3365,7 @@ pub async fn run(config: Configuration) -> Result<()> {
         // turn to run.
         let (mut pack_from, mut pack_on_quiet) = (0, false);
         loop {
-            if service.draining() && service.active.is_empty() && service.claims.is_empty() {
+            if service.draining() && service.active.is_empty() && service.claims.is_empty() && landing.is_empty() {
                 break;
             }
             if pack_on_quiet && service.active.is_empty() {
@@ -3311,6 +3380,10 @@ pub async fn run(config: Configuration) -> Result<()> {
             let holds = service.holds;
             let ramp_lapse = ramp_lapses.keys().next().copied();
             let step_retry = service.steps.retry_at;
+            // The oldest work set aside for claims goes once none it would
+            // see is on its way; until the last is taken, no claim is made.
+            let landed = landing.front().is_some_and(|entry| !service.claim_pending(entry.bots().as_deref()));
+            let claiming = landing.is_empty();
             tokio::select! {
                 _ = stdout_closed.wait_for(|closed| *closed), if stdio_owner => return fail("output_closed"),
                 Some(error) = failures.recv() => return Err(error),
@@ -3390,7 +3463,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                     // the next start.
                     let running = service.store.op("running_processes", |db| db.running_processes()).await?;
                     let clients = sessions.keys().any(|id| !companion_sessions.contains(id));
-                    if !clients && service.active.is_empty() && service.claims.is_empty() && service.admissions.is_empty() && running == 0 && service.tails.running.is_empty() {
+                    if !clients && service.active.is_empty() && service.claims.is_empty() && landing.is_empty() && service.admissions.is_empty() && running == 0 && service.tails.running.is_empty() {
                         if last_activity.elapsed() >= idle_exit.unwrap() { break; }
                     } else {
                         last_activity = std::time::Instant::now();
@@ -3398,8 +3471,11 @@ pub async fn run(config: Configuration) -> Result<()> {
                 }
                 Some(woken) = pool_wakes.recv() => match woken {
                     agent_runtime::provider::pace::Woken::Turn(bot, turn) => {
-                        service.land_claims_of(&[&bot]).await?;
-                        service.pool_wake(bot, turn);
+                        if waits_for_claims(&service, &landing, Some(&[&bot])) {
+                            landing.push_back(Landing::PoolWake(bot, turn));
+                        } else {
+                            service.pool_wake(bot, turn);
+                        }
                     }
                     agent_runtime::provider::pace::Woken::Lapse(at, pace) => ramp_lapses.entry(at).or_default().push(pace),
                 },
@@ -3410,7 +3486,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                 }
                 // A parked turn goes on: its claim goes to the store, and the
                 // turn starts once it lands.
-                Some((bot, turn)) = resumes.recv(), if service.has_capacity() => {
+                Some((bot, turn)) = resumes.recv(), if claiming && service.has_capacity() => {
                     service.claim(bot, turn, false);
                 }
                 Some(((bot, turn, due), done)) = service.claims.next(), if !service.claims.is_empty() => {
@@ -3436,45 +3512,37 @@ pub async fn run(config: Configuration) -> Result<()> {
                 // Idle bots whose time ran out are deleted, here and not on a
                 // client's request, so a client that stopped leaves none.
                 _ = tokio::time::sleep_until(expiry.unwrap_or_else(tokio::time::Instant::now)), if expiry.is_some() && !service.draining() => {
-                    service.land_claims().await?;
-                    let chore = std::time::Instant::now();
-                    service.expire().await?;
-                    service.chores.count("expire", chore);
+                    if waits_for_claims(&service, &landing, None) {
+                        service.expiry = None;
+                        if !landing.iter().any(|entry| matches!(entry, Landing::Expire)) { landing.push_back(Landing::Expire); }
+                    } else {
+                        service.expire_now().await?;
+                    }
                 }
                 // Attached messages that waited as long as they may go as
                 // steers. A drain leaves them for the next daemon.
                 _ = tokio::time::sleep_until(lapses.unwrap_or_else(tokio::time::Instant::now)), if lapses.is_some() && !service.draining() => {
-                    // A store refusing writes leaves them attached and due,
-                    // looked at again after a backoff, as ready turns are.
-                    service.land_claims().await?;
-                    let chore = std::time::Instant::now();
-                    match service.lapse().await {
-                        Err(error) if error.code == "storage_error" => {
-                            let delay = service.storage_retry();
-                            service.lapses = Some(tokio::time::Instant::now() + delay);
-                        }
-                        lapsed => lapsed?,
+                    if waits_for_claims(&service, &landing, None) {
+                        service.lapses = None;
+                        if !landing.iter().any(|entry| matches!(entry, Landing::Lapse)) { landing.push_back(Landing::Lapse); }
+                    } else {
+                        service.lapse_now().await?;
                     }
-                    service.chores.count("lapse", chore);
                 }
                 // Turns held in line on a cause are tried again.
                 _ = tokio::time::sleep_until(holds.unwrap_or_else(tokio::time::Instant::now)), if holds.is_some() && !service.draining() => {
-                    service.land_claims().await?;
-                    let chore = std::time::Instant::now();
-                    match service.holds_due().await {
-                        Err(error) if error.code == "storage_error" => {
-                            let delay = service.storage_retry();
-                            service.holds = Some(tokio::time::Instant::now() + delay);
-                        }
-                        due => due?,
+                    if waits_for_claims(&service, &landing, None) {
+                        service.holds = None;
+                        if !landing.iter().any(|entry| matches!(entry, Landing::Holds)) { landing.push_back(Landing::Holds); }
+                    } else {
+                        service.holds_now().await?;
                     }
-                    service.chores.count("holds", chore);
                 }
                 // A parked turn's time comes due (a pool reopens, a gate lapses,
                 // a lost wake-up is retried): resume it like any parked turn,
                 // capacity permitting; a stale entry (deleted, or its name
                 // reused) is dropped.
-                _ = tokio::time::sleep(wake_delay), if wake_due && service.has_capacity() => {
+                _ = tokio::time::sleep(wake_delay), if wake_due && claiming && service.has_capacity() => {
                     if let Some((bot, turn, due)) = service.wakes.pop() {
                         service.claim(bot, turn, due);
                     }
@@ -3541,21 +3609,43 @@ pub async fn run(config: Configuration) -> Result<()> {
                 // What came in, or a request whose admissions were answered:
                 // those go first, in the order they came.
                 taken = async {
+                    if landed {
+                        return Taken::Landed;
+                    }
                     match again.pop_front() {
                         Some(waited) => Taken::Again(waited),
                         None => Taken::Inbound(inbound.recv().await),
                     }
                 } => {
-                    let (waited, retaken) = match taken {
-                        Taken::Again(waited) => {
-                            // A request that may look at a running turn finds
-                            // it running if its claim is on its way.
+                    let (waited, retaken, set_aside) = match taken {
+                        // The claims it waited for have landed: it goes on
+                        // as it would have when it came.
+                        Taken::Landed => {
                             service.claims_landed().await?;
-                            match waited.request.as_ref().map(|r| r.command.turns_seen()) {
-                                Ok(Some(bots)) => service.land_claims_of(&bots).await?,
-                                _ => service.land_claims().await?,
+                            match landing.pop_front().expect("landed work is set aside") {
+                                Landing::Request(waited, retaken) => (*waited, retaken, true),
+                                // A drain leaves the timers for the next daemon.
+                                Landing::Expire => {
+                                    if !service.draining() { service.expire_now().await?; }
+                                    continue;
+                                }
+                                Landing::Lapse => {
+                                    if !service.draining() { service.lapse_now().await?; }
+                                    continue;
+                                }
+                                Landing::Holds => {
+                                    if !service.draining() { service.holds_now().await?; }
+                                    continue;
+                                }
+                                Landing::PoolWake(bot, turn) => {
+                                    service.pool_wake(bot, turn);
+                                    continue;
+                                }
                             }
-                            (waited, true)
+                        }
+                        Taken::Again(waited) => {
+                            service.claims_landed().await?;
+                            (waited, true, false)
                         }
                         Taken::Inbound(message) => {
                     let Some(message) = message else { break };
@@ -3600,13 +3690,8 @@ pub async fn run(config: Configuration) -> Result<()> {
                         // up, or a write's once it lands.
                         Inbound::Request(id, request, credit, read) => {
                             let Some(output) = sessions.get(&id).cloned() else { continue };
-                            // A request that may look at a running turn finds
-                            // it running if its claim is on its way.
+                            // Claims already landed start their turns first.
                             service.claims_landed().await?;
-                            match request.as_ref().map(|r| r.command.turns_seen()) {
-                                Ok(Some(bots)) => service.land_claims_of(&bots).await?,
-                                _ => service.land_claims().await?,
-                            }
                             // A bad id is refused like a malformed line, after the
                             // admissions queued before it.
                             let request = request.and_then(|request| match &request.id {
@@ -3626,11 +3711,21 @@ pub async fn run(config: Configuration) -> Result<()> {
                             };
                             let bound = request.as_ref().map_or(Bound::default(), |r| service.admission_sends(&r.command, &r.id, id));
                             let ordered = !request.as_ref().is_ok_and(|r| own_admissions_only(&r.command));
-                            (Settling { session: id, output, request, refused, bound, credit, read, ordered }, false)
+                            (Settling { session: id, output, request, refused, bound, credit, read, ordered }, false, false)
                         }
                     }
                         }
                     };
+                    // A request that may look at a running turn finds it
+                    // running: one a claim on its way would start, or that
+                    // looks at the turns of work already set aside, is set
+                    // aside too, its session parked, and the loop goes on
+                    // with the rest.
+                    if !set_aside && waits_for_claims(&service, &landing, turns_seen(&waited.request).as_deref()) {
+                        inbound.park(waited.session);
+                        landing.push_back(Landing::Request(Box::new(waited), retaken));
+                        continue;
+                    }
                     // Everything but an admission with room waits for the
                     // admissions already queued, keeping request order: its
                     // session is parked meanwhile, as a read's is, and the
@@ -3650,7 +3745,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                         }
                         continue;
                     }
-                    if retaken { inbound.unpark(waited.session); }
+                    if retaken || set_aside { inbound.unpark(waited.session); }
                     let Settling { session: id, output, request, refused, bound, credit, read, .. } = waited;
                     // Even with none queued, an admission waits for the events
                     // of those answered before it when they and it would not
@@ -3776,6 +3871,9 @@ pub async fn run(config: Configuration) -> Result<()> {
     // their turns are stopped below like any other.
     let landed = service.land_claims().await;
     let served = served.and(landed);
+    // Work still set aside goes unanswered, as the daemon stops: its
+    // outputs go with it, or joining stdout below would wait on them.
+    drop(landing);
     answer_queued(&mut service, &mut sessions, stdio_owner).await;
     // Stopping, however it was asked: a write landing now starts nothing.
     (service.draining).store(true, std::sync::atomic::Ordering::Relaxed);
@@ -5133,24 +5231,18 @@ impl Service {
         Ok(())
     }
 
-    /// Wait for the claims on their way to land when one is for a bot in
-    /// `bots`, and start their turns.
-    async fn land_claims_of(&mut self, bots: &[&str]) -> Result<()> {
-        if self
-            .claims
-            .pending()
-            .any(|(bot, _, _)| bots.contains(&bot.as_str()))
-        {
-            self.land_claims().await?;
+    /// Whether a claim is on its way for a bot in `bots`, or for any bot
+    /// (`None`): work that may look at those bots' running turns is set
+    /// aside until it lands (`Landing`).
+    fn claim_pending(&self, bots: Option<&[&str]>) -> bool {
+        match bots {
+            None => !self.claims.is_empty(),
+            Some(bots) => (self.claims.pending()).any(|(bot, _, _)| bots.contains(&bot.as_str())),
         }
-        Ok(())
     }
 
-    /// Start every turn claimed so far, once its claim lands: what may
-    /// look at any running turn (a request that ends or holds turns or
-    /// names no one bot, the loop's timers) sees each claimed turn
-    /// running, as when each claim was awaited in turn. Its own store work
-    /// would queue behind the claims anyway.
+    /// Start every turn claimed so far, once its claim lands: as the
+    /// daemon stops, so those turns are stopped like any other.
     async fn land_claims(&mut self) -> Result<()> {
         if self.claims.is_empty() {
             return Ok(());
@@ -5168,6 +5260,45 @@ impl Service {
     async fn resume(&mut self, bot: String, turn: i64, due: bool) -> Result<()> {
         self.claim(bot, turn, due);
         self.land_claims().await
+    }
+
+    /// Delete idle bots whose time ran out (`expire`), timed as a chore.
+    async fn expire_now(&mut self) -> Result<()> {
+        let chore = std::time::Instant::now();
+        self.expire().await?;
+        self.chores.count("expire", chore);
+        Ok(())
+    }
+
+    /// Send the attached messages whose wait ran out (`lapse`). A store
+    /// refusing writes leaves them attached and due, looked at again after
+    /// a backoff, as ready turns are.
+    async fn lapse_now(&mut self) -> Result<()> {
+        let chore = std::time::Instant::now();
+        match self.lapse().await {
+            Err(error) if error.code == "storage_error" => {
+                let delay = self.storage_retry();
+                self.lapses = Some(tokio::time::Instant::now() + delay);
+            }
+            lapsed => lapsed?,
+        }
+        self.chores.count("lapse", chore);
+        Ok(())
+    }
+
+    /// Try the turns held in line again (`holds_due`), or after a backoff
+    /// while the store refuses writes.
+    async fn holds_now(&mut self) -> Result<()> {
+        let chore = std::time::Instant::now();
+        match self.holds_due().await {
+            Err(error) if error.code == "storage_error" => {
+                let delay = self.storage_retry();
+                self.holds = Some(tokio::time::Instant::now() + delay);
+            }
+            due => due?,
+        }
+        self.chores.count("holds", chore);
+        Ok(())
     }
 
     /// The wait after the store refused to start a turn: doubling from
@@ -10973,6 +11104,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn work_set_aside_for_claims_holds_back_only_what_looks_at_the_same_turns() {
+        let any: Option<&[&str]> = None;
+        // Reads, recorded writes and waits look at no running turn.
+        assert!(!overlaps(any, Some(&[])));
+        assert!(!overlaps(Some(&[]), any));
+        assert!(overlaps(any, any));
+        assert!(overlaps(any, Some(&["Bob"])));
+        assert!(overlaps(Some(&["Ann", "Bob"]), Some(&["Bob"])));
+        assert!(!overlaps(Some(&["Ann"]), Some(&["Bob"])));
+        // The loop's timers look at every turn; a pool's place at its bot's.
+        assert_eq!(Landing::Expire.bots(), None);
+        assert_eq!(Landing::Holds.bots(), None);
+        assert_eq!(Landing::Lapse.bots(), None);
+        assert_eq!(Landing::PoolWake("Bob".into(), 1).bots(), Some(vec!["Bob"]));
+        // One that did not parse is answered after every claim on its way.
+        assert_eq!(turns_seen(&fail_with("invalid_request", "x")), None);
+    }
+
     #[tokio::test]
     async fn a_parked_turn_s_claim_goes_to_the_store_beside_the_run_loop() {
         let dir = scratch("claim-beside");
@@ -11027,12 +11177,12 @@ mod tests {
             .unwrap();
         assert_eq!((asker.session, sent), (1, true));
         // A request for another bot, or what the store answered before
-        // the claim, does not wait for it.
-        let other = service.land_claims_of(&["Zed"]);
-        tokio::time::timeout(Duration::from_secs(5), other)
-            .await
-            .expect("not held by Bob's claim")
-            .unwrap();
+        // the claim, does not wait for it; one for Bob, or for any bot, is
+        // set aside until it lands.
+        assert!(!service.claim_pending(Some(&["Zed"])));
+        assert!(!service.claim_pending(Some(&[])));
+        assert!(service.claim_pending(Some(&["Bob"])));
+        assert!(service.claim_pending(None));
         service.claims_landed().await.unwrap();
         assert_eq!(service.claims.len(), 1);
         // The turn starts only once its claim lands.
@@ -11041,8 +11191,9 @@ mod tests {
         assert!(service.active.is_empty());
         gate.send(()).unwrap();
         held.await.unwrap();
-        // A request for Bob waits for it, and finds the turn running.
-        service.land_claims_of(&["Bob"]).await.unwrap();
+        // Once it lands, a request for Bob finds the turn running.
+        service.land_claims().await.unwrap();
+        assert!(!service.claim_pending(Some(&["Bob"])));
         assert!(service.claims.is_empty());
         assert!(service.active.contains_key("Bob"));
         assert_eq!(service.claims.behind.count, 1);
