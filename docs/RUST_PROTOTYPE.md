@@ -4398,7 +4398,9 @@ holds; `yield_call` is `call_not_yieldable`. Before answering, the client
 may send lines, `{"op":"call_output","bot","turn","call_id","text"}`, each
 answered once the command's session took it as a `call_output` event, so a
 command that reads slowly holds its client back by no more than its
-session's output room. The answer, `{"output","failed"}`, comes after every
+session's output room. One line of a call is on its way at a time: one
+sent before the line ahead of it was answered is refused
+`call_output_pending`. The answer, `{"output","failed"}`, comes after every
 line; the model never reads it, and a finished call ends with
 `tool_completed` naming `parent`. Refused at once, never queued: `no_call`
 on any other session or once the command left the foreground. When the
