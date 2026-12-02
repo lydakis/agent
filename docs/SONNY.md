@@ -22,10 +22,10 @@ Sonny's agents manage their own automations via the `automations` tool (`add`, `
 ~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] \
   [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
 
-~/.agent/automation ls [--after NAME]
+~/.agent/automation list [--after NAME]
 ~/.agent/automation show NAME
 ~/.agent/automation run NAME
-~/.agent/automation rm NAME
+~/.agent/automation remove NAME
 ```
 
 Every CLI reply is one JSON value on stdout; failures print `{"error": CODE, "detail": ...}` on stderr with exit `1`. View, run (`r`), or remove (`x`) automations interactively in Sonny with `/background`.
@@ -119,10 +119,10 @@ sandbox. For people, scripts and other harnesses, Sonny writes
 ```sh
 ~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
   WHEN: --every 30m | --in 45m | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO
-~/.agent/automation ls [--after NAME]
+~/.agent/automation list [--after NAME]
 ~/.agent/automation show NAME
 ~/.agent/automation run NAME
-~/.agent/automation rm NAME
+~/.agent/automation remove NAME
 ```
 
 Every reply is one JSON value on stdout; a failure is one
@@ -224,13 +224,13 @@ otherwise. `add` with a name in use and the same definition changes nothing
 and returns that automation with `"duplicate": true`, so a retried `add` is
 safe; with another definition it is refused as `automation_exists`, whose
 `field` names the first that differs (`when`, `bot`, `message`, `if`,
-`runs`, `until`, `by`, `commit`, `dir`, `daemon`, `store_id`): `rm` it
+`runs`, `until`, `by`, `commit`, `dir`, `daemon`, `store_id`): `remove` it
 first. A name differing from another only in case is refused
-(`name_taken`), since macOS folders would give both one file, and `rm` finds
-an automation only by the name as stored; `rm` of a name not there is
-`automation_not_found`. `ls` returns 64 automations per page, with `next_after`
+(`name_taken`), since macOS folders would give both one file, and `remove` finds
+an automation only by the name as stored; `remove` of a name not there is
+`automation_not_found`. `list` returns 64 automations per page, with `next_after`
 for `--after NAME`; only the current page's messages are retained. `run NAME` asks for a run and returns
-`{"name", "ran": true}`; what the run did shows in `ls`. An ask is a file
+`{"name", "ran": true}`; what the run did shows in `list`. An ask is a file
 in the automation's queue folder, `~/.agent/automations/NAME.asks`, and a ring
 of the scheduler's doorbell: the scheduler runs the automation's run while an
 ask is there, one at a time, and runs it again when a run ends with one
@@ -275,7 +275,7 @@ after it is that entry's next year: it sends nothing and ends as `missed`.
 What the run did (`sent` with the turn and any `reply`, `skipped`, `gone`,
 `missed` or `failed` with why), with the times its schedule came and the
 messages sent so far, and the commit it saw, is kept in `~/.agent/automations/NAME.json`,
-which `ls` and `show` return. Automations are local to this machine. Only
+which `list` and `show` return. Automations are local to this machine. Only
 the scheduler starts a run, so no two of one automation ever run at once.
 
 An automation's state is two things: its definition and its state file. Every
@@ -285,7 +285,7 @@ can leave is listed and removable:
 - **Adding** writes the definition and rings the scheduler. When no
   scheduler can run (no user manager on Linux), the definition goes again
   and `add` refuses with `automations_unsupported`. A definition there
-  already, readable or not, is never replaced: `rm` first. Each
+  already, readable or not, is never replaced: `remove` first. Each
   installation has a generation ID, and listing and runs only use a state
   file of the current generation, so an automation made again under an ended
   one's name starts afresh.
@@ -301,7 +301,7 @@ can leave is listed and removable:
   `last.turn_error` until it is removed, as systemd keeps a failed unit
   until `reset-failed`. One that ends without delivering (its agent
   gone, the daemon unreachable, `missed`) loses its definition but keeps
-  its last result, so `ls` lists it as not delivered, and why,
+  its last result, so `list` lists it as not delivered, and why,
   until it is removed. When that result cannot be written, the definition
   stays, listed, rather than ending with no trace. A one-off its `--if`
   says no to at its time leaves nothing, its result included: nothing came
@@ -313,11 +313,11 @@ can leave is listed and removable:
 - **Listing** shows a one-off still there two days after its time as
   `missed: true` (the scheduler did not run it, as when the machine was
   off, or its end was cut short), and a
-  definition that cannot be read as a row with its `problem`, which `rm`
+  definition that cannot be read as a row with its `problem`, which `remove`
   removes.
 
 The files are written, synced, renamed and their folder synced; deletions
-sync their folder too. `add`, `rm`, `run`, a run's result and end, and
+sync their folder too. `add`, `remove`, `run`, a run's result and end, and
 Sonny's refresh take a lock (`~/.agent/automations/.lock`) around their
 changes, and the refresh reads each definition again under it. Sonny's
 start removes the temporary of a write that died before its rename: every
@@ -375,7 +375,7 @@ show` of the unit's `LoadState`, `ActiveState`, `SubState`, `Result` and
 and when the job does not run the automations' heading has one line under
 it in the service manager's own words, `✗ scheduler not running · failed
 (Result: resources) · restart counter is at 5`. A listing of automations
-(the `automations` tool, `sonny automation ls`) that lists any adds
+(the `automations` tool, `sonny automation list`) that lists any adds
 `scheduler_not_running` with the same words. Nothing is started, restarted
 or alerted, and the person's own drop-ins are not read.
 
@@ -1626,8 +1626,8 @@ Instead of dumping dozens of individual MCP tool schemas into every model prompt
 - Call MCP tools via `await tools.mcp__SERVER__TOOL(args)`, filter/transform in JS, and return only what matters via `text(...)` and `image(...)` (up to 20 images / 5 MiB; PNG/JPEG/GIF/WebP auto-scaled to 1568px).
 - **Code mode (`[sonny] code_mode = true`, default):** Exposes the agent's built-in tools (`tools.shell`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch`, `tools.web_fetch`) inside `exec` as well, hiding raw tool schemas via `steps_only`, and the agent tools (`tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent`), which stay direct calls too.
 - **Tool discovery & limits:** `ALL_TOOLS` and `tools.tool_search(query)` find tools beyond the 3,000-token TypeScript header; `store`/`load` persist small values between scripts. Limits: 256 MiB heap, 10m timeout (overridable with `// @exec: {"max_output_tokens": 1000, "timeout_ms": 60000}`), 10k-token return (full output saved to disk up to 1 GiB for 7 days), 8 concurrent in-script calls, 16 MiB per call result.
-- **Shared server pool:** `sonny-tool-host` maintains one connection per server across all agents (started on first call, stopped after 10 idle minutes) and caches tool schemas in `~/.agent/sonny/mcp`.
-- **Outside agents (`sonny mcp exec SCRIPT`, or `-` for stdin):** Runs one such script as the person, each `text()` a line on stdout as it is said, every call on one connection to each server for the whole script, so a lookout source pages a server that keeps cursors per session ([Lookout](LOOKOUT.md#sources-that-call-mcp-tools)).
+- **Shared server pool:** `sonny-tool-host` maintains one connection per server across all agents (started on first call, stopped after 10 idle minutes) and caches tool schemas in `~/.agent/sonny/mcp`. A script's tools come from those listings: a server is started to list it only when it has none, and one whose last start on its config failed is known by that failure, so scripts do not wait on it again; a call of one of its tools, `sonny mcp list` or `sonny mcp add`, or a changed config starts it again. A stdio server stopped gets 2 s after its stdin closes, then is killed.
+- **Outside agents (`sonny mcp exec SCRIPT`, or `-` for stdin):** Runs one such script as the person, each `text()` a line on stdout as it is said, every call on one connection to each server for the whole script, so a lookout source pages a server that keeps cursors per session ([Lookout](LOOKOUT.md#sources-that-call-mcp-tools)). Its servers run in the command's process group, so whatever stops the command stops them, and the command, ending, stops every one it started, all at once.
 
 ![The every-tool-call view: a lead's script ran shell once as a step of its exec call, its result under the row](sonny/code-mode-script.png)
 
