@@ -5609,7 +5609,8 @@ impl Sky {
     }
 }
 
-/// How often `sonny sky` draws: smooth enough for a spark's flight.
+/// How often `sonny sky` draws: smooth enough for a spark's flight. A
+/// frame that shows what the screen shows already is not written.
 const FRAME: Duration = Duration::from_millis(60);
 /// How often the sky looks for what it read while it opens.
 const OPENING: Duration = Duration::from_millis(4);
@@ -5654,62 +5655,58 @@ pub fn watch(
         cursor::Hide,
         event::EnableMouseCapture
     );
-    let backend = crate::frames::Backend::new(std::io::stdout());
-    let drawn = ratatui::Terminal::new(backend)
-        .map_err(|e| e.to_string())
-        .and_then(|mut terminal| {
-            let mut down_since: Option<Instant> = None;
-            loop {
-                view.drain();
-                // Gone: tried again a little later, the sky drawn anew.
-                match (view.down(), down_since) {
-                    (false, _) => down_since = None,
-                    (true, None) => down_since = Some(Instant::now()),
-                    (true, Some(at)) if at.elapsed() >= RETRY => {
-                        view.resume();
-                        down_since = None;
-                    }
-                    (true, Some(_)) => {}
+    let mut backend = crate::frames::Backend::screen();
+    let drawn = (|| -> Result<(), String> {
+        let mut down_since: Option<Instant> = None;
+        let mut shown = Shown::default();
+        loop {
+            view.drain();
+            // Gone: tried again a little later, the sky drawn anew.
+            match (view.down(), down_since) {
+                (false, _) => down_since = None,
+                (true, None) => down_since = Some(Instant::now()),
+                (true, Some(at)) if at.elapsed() >= RETRY => {
+                    view.resume();
+                    down_since = None;
                 }
-                terminal
-                    .draw(|frame| {
-                        frame.render_widget(&mut view, frame.area());
-                        crate::look::Look::now().finish(frame.buffer_mut());
-                    })
-                    .map_err(|e| e.to_string())?;
-                // Opening, the reads are taken as they land, not a frame
-                // late each: the sky shows the moment they are all in.
-                let wait = if view.opening() { OPENING } else { FRAME };
-                if !event::poll(wait).map_err(|e| e.to_string())? {
-                    continue;
-                }
-                match event::read().map_err(|e| e.to_string())? {
-                    // The terminal answering: its colors, or its light and
-                    // dark, drawn with on the next frame.
-                    event::Event::Reply(reply) => crate::term::heard(&reply),
-                    event::Event::Key(key) if key.kind != event::KeyEventKind::Release => {
-                        // Ctrl+C leaves at once, never taken for `c`; Esc
-                        // lets go of the pick and the center before it
-                        // leaves. Other keys with Ctrl are the terminal's.
-                        let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
-                        if (ctrl && quits(&key)) || (!ctrl && !view.press(key.code) && quits(&key))
-                        {
-                            return Ok(());
-                        }
-                    }
-                    // A star or a name centred on: the card is drawn a
-                    // column in and two rows down, under the title.
-                    event::Event::Mouse(mouse)
-                        if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left)
-                            && mouse.column > 0
-                            && mouse.row > 1 =>
-                    {
-                        view.click(usize::from(mouse.row - 2), usize::from(mouse.column - 1));
-                    }
-                    _ => {}
-                }
+                (true, Some(_)) => {}
             }
-        });
+            // Written whole in one synchronized update, as every
+            // window's frame is ([`crate::frames`]).
+            crate::frames::frame(|| shown.draw(&mut backend, &mut view).map(drop))
+                .map_err(|e| e.to_string())?;
+            // Opening, the reads are taken as they land, not a frame
+            // late each: the sky shows the moment they are all in.
+            let wait = if view.opening() { OPENING } else { FRAME };
+            if !event::poll(wait).map_err(|e| e.to_string())? {
+                continue;
+            }
+            match event::read().map_err(|e| e.to_string())? {
+                // The terminal answering: its colors, or its light and
+                // dark, drawn with on the next frame.
+                event::Event::Reply(reply) => crate::term::heard(&reply),
+                event::Event::Key(key) if key.kind != event::KeyEventKind::Release => {
+                    // Ctrl+C leaves at once, never taken for `c`; Esc
+                    // lets go of the pick and the center before it
+                    // leaves. Other keys with Ctrl are the terminal's.
+                    let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
+                    if (ctrl && quits(&key)) || (!ctrl && !view.press(key.code) && quits(&key)) {
+                        return Ok(());
+                    }
+                }
+                // A star or a name centred on: the card is drawn a
+                // column in and two rows down, under the title.
+                event::Event::Mouse(mouse)
+                    if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left)
+                        && mouse.column > 0
+                        && mouse.row > 1 =>
+                {
+                    view.click(usize::from(mouse.row - 2), usize::from(mouse.column - 1));
+                }
+                _ => {}
+            }
+        }
+    })();
     crate::term::follow(false);
     let _ = execute!(
         std::io::stdout(),
@@ -5720,6 +5717,48 @@ pub fn watch(
     crate::term::restore();
     let _ = terminal::disable_raw_mode();
     drawn
+}
+
+/// What `sonny sky` shows: the frame on the screen, and the next one drawn
+/// beside it. The sky is drawn every frame, as its stars move, breathe and
+/// fade by the clock; only the cells that differ from the screen's are
+/// written, and a frame that changes none writes nothing at all, so a sky
+/// left open where nothing moves gives its terminal no work.
+#[derive(Default)]
+struct Shown {
+    screen: ratatui::buffer::Buffer,
+    next: ratatui::buffer::Buffer,
+}
+
+impl Shown {
+    /// `view` drawn, and the cells that changed written to `backend`:
+    /// whether any did.
+    fn draw<B: ratatui::backend::Backend>(
+        &mut self,
+        backend: &mut B,
+        view: &mut View,
+    ) -> Result<bool, B::Error> {
+        use ratatui::widgets::Widget;
+        let size = backend.size()?;
+        let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+        // A window resized is cleared, and its frame written whole.
+        if self.screen.area != area {
+            backend.clear_region(ratatui::backend::ClearType::All)?;
+            self.screen = ratatui::buffer::Buffer::empty(area);
+        }
+        self.next.resize(area);
+        self.next.reset();
+        view.render(area, &mut self.next);
+        crate::look::Look::now().finish(&mut self.next);
+        let mut changed = self.screen.diff_iter(&self.next).peekable();
+        if changed.peek().is_none() {
+            return Ok(false);
+        }
+        backend.draw(changed)?;
+        ratatui::backend::Backend::flush(backend)?;
+        std::mem::swap(&mut self.screen, &mut self.next);
+        Ok(true)
+    }
 }
 
 /// Esc and Ctrl+C leave `sonny sky`, Esc once nothing is picked or
@@ -6765,6 +6804,54 @@ mod tests {
         assert!(key(KeyCode::Esc, KeyModifiers::NONE));
         assert!(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(!key(KeyCode::Char('c'), KeyModifiers::NONE));
+    }
+
+    #[tokio::test]
+    async fn sonny_sky_writes_a_frame_only_when_it_changed() {
+        use ratatui::backend::TestBackend;
+        let (mut view, send) = view();
+        send.send(Feed::Roll(vec![
+            json!({"name": "shop.lead"}),
+            json!({"name": "shop.cart", "created_by": "shop.lead"}),
+        ]))
+        .unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        let mut screen = TestBackend::new(80, 30);
+        let mut shown = Shown::default();
+        // The first frame is written; the same sky again is not, however
+        // often it is drawn.
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(true));
+        for _ in 0..3 {
+            view.drain();
+            assert_eq!(shown.draw(&mut screen, &mut view), Ok(false));
+        }
+        // What the terminal shows is the sky drawn whole.
+        let whole = |view: &mut View, width, height| {
+            use ratatui::widgets::Widget;
+            let area = ratatui::layout::Rect::new(0, 0, width, height);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            view.render(area, &mut buf);
+            crate::look::Look::now().finish(&mut buf);
+            buf
+        };
+        screen.assert_buffer(&whole(&mut view, 80, 30));
+        // A key that changes what shows and a window of another size are
+        // each written once, and leave the terminal showing the sky as
+        // drawn whole; an event that lands is written too.
+        assert!(view.press(ratatui::crossterm::event::KeyCode::Char('z')));
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(true));
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(false));
+        screen.assert_buffer(&whole(&mut view, 80, 30));
+        screen.resize(100, 24);
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(true));
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(false));
+        screen.assert_buffer(&whole(&mut view, 100, 24));
+        assert!(view.press(ratatui::crossterm::event::KeyCode::Char('z')));
+        let event = json!({"cursor": 1, "event": "deleted", "bot": "shop.cart", "data": {}});
+        send.send(Feed::Live(event)).unwrap();
+        view.drain();
+        assert_eq!(shown.draw(&mut screen, &mut view), Ok(true));
     }
 
     #[tokio::test]
