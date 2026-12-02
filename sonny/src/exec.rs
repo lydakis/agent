@@ -1384,7 +1384,17 @@ pub async fn streamed(
     hub.follow_config().await?;
     let dir = home_dir();
     let whole = Whole::Streamed(lines);
-    run_keeping(hub, dir.as_deref(), &whole, bot, input, left, Some(steps), None).await
+    run_keeping(
+        hub,
+        dir.as_deref(),
+        &whole,
+        bot,
+        input,
+        left,
+        Some(steps),
+        None,
+    )
+    .await
 }
 
 /// Run a script against the servers `hub` serves, keeping what it saves
@@ -2048,7 +2058,8 @@ fn said(
     head.push_str("Output:\n");
     if let (Ended::Completed, Some(broken)) = (ended, &output.broken) {
         head.push_str(&format!("Script error:\n{broken}"));
-    } else if let (Ended::Failed(error), Sink::Printed | Sink::Streamed(_)) = (ended, &output.sink) {
+    } else if let (Ended::Failed(error), Sink::Printed | Sink::Streamed(_)) = (ended, &output.sink)
+    {
         head.push_str(&format!("Script error:\n{error}"));
     } else if let Ended::Failed(error) = ended {
         if output.total > 0 {

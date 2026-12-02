@@ -1008,6 +1008,20 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         println!("{USAGE}");
         return Ok(());
     }
+    match args {
+        // A script against the servers, outside any agent, as a source's
+        // command runs one: each server on one connection for the whole
+        // script. From stdin when it is `-`. A command its agent's sandbox
+        // runs in the foreground of a call runs it as its agent's own
+        // `exec` instead, each call put to the agent's gate, with no HOME
+        // of its own needed. `--read-only` shows it only the tools a
+        // server marks read-only.
+        [verb, flag, script] if verb == "exec" && flag == "--read-only" => {
+            return exec_cli(script, true);
+        }
+        [verb, script] if verb == "exec" => return exec_cli(script, false),
+        _ => {}
+    }
     let path = agent_client::config::path().ok_or("no HOME")?;
     match args.split_first() {
         Some((verb, rest)) if verb == "list" => {
@@ -1092,16 +1106,6 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         Some((verb, [name, config @ ..])) if verb == "events" && config.len() <= 1 => {
             crate::mcp_events::cli(name, config.first().map(String::as_str))
         }
-        // A script against the servers, outside any agent, as a source's
-        // command runs one: each server on one connection for the whole
-        // script. From stdin when it is `-`. A command its agent's sandbox
-        // runs in the foreground of a call runs it as its agent's own
-        // `exec` instead, each call put to the agent's gate.
-        // `--read-only` shows it only the tools a server marks read-only.
-        Some((verb, [flag, script])) if verb == "exec" && flag == "--read-only" => {
-            exec_cli(script, true)
-        }
-        Some((verb, [script])) if verb == "exec" => exec_cli(script, false),
         Some((verb, [name])) if verb == "remove" => {
             let servers = agent_client::config::read(&path)?.sonny.mcp_servers;
             if !servers.contains_key(name) {

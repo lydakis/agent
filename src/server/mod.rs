@@ -4053,7 +4053,13 @@ fn own_requests(
                 .map_err(|error| Error::with("invalid_request", error.to_string()));
             let gone = || Error::new("daemon_draining");
             sender
-                .send(session::Inbound::Open(session, output, Some(bot), None, None))
+                .send(session::Inbound::Open(
+                    session,
+                    output,
+                    Some(bot),
+                    None,
+                    None,
+                ))
                 .await
                 .map_err(|_| gone())?;
             // Closed however the call ends, a turn cancelled while it waits
@@ -7765,8 +7771,7 @@ impl Service {
                 self.run_step(session, output, id, ask, prepared)
             }
             Command::Call { tool, arguments } => {
-                let Some(launch) = self.called.launch(session).filter(|l| l.in_foreground())
-                else {
+                let Some(launch) = self.called.launch(session).filter(|l| l.in_foreground()) else {
                     return fail_with(
                         "no_call",
                         "only a command its bot's sandbox runs in the foreground of a call may call a declared tool",
@@ -7789,15 +7794,29 @@ impl Service {
                 let call_id = self.called.next_id(&launch);
                 let (bot, turn, parent) = (launch.bot, launch.turn, launch.call.clone());
                 let (store, made) = (store.clone(), call_id.clone());
-                self.write(session, output, id, Then::Called(launch, call_id), async move {
-                    Written::Value(
-                        store
-                            .op("call", move |db| {
-                                db.command_call(bot, turn, &parent, &made, &tool, &arguments, now_ms())
-                            })
-                            .await,
-                    )
-                })
+                self.write(
+                    session,
+                    output,
+                    id,
+                    Then::Called(launch, call_id),
+                    async move {
+                        Written::Value(
+                            store
+                                .op("call", move |db| {
+                                    db.command_call(
+                                        bot,
+                                        turn,
+                                        &parent,
+                                        &made,
+                                        &tool,
+                                        &arguments,
+                                        now_ms(),
+                                    )
+                                })
+                                .await,
+                        )
+                    },
+                )
             }
             Command::CallOutput {
                 bot,

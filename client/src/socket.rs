@@ -217,7 +217,11 @@ fn handing(fd: i32) -> bool {
         let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         let got = unsafe {
-            libc::getsockname(fd, (&mut address as *mut libc::sockaddr_storage).cast(), &mut length)
+            libc::getsockname(
+                fd,
+                (&mut address as *mut libc::sockaddr_storage).cast(),
+                &mut length,
+            )
         };
         got == 0 && libc::c_int::from(address.ss_family) == libc::AF_UNIX
     };
@@ -256,11 +260,11 @@ fn received(fd: i32) -> std::io::Result<Received> {
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = std::mem::size_of_val(&control) as _;
-    // SAFETY: every buffer the header names outlives the call.
     #[cfg(target_os = "linux")]
     let flags = libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
     #[cfg(target_os = "macos")]
     let flags = libc::MSG_DONTWAIT;
+    // SAFETY: every buffer the header names outlives the call.
     let read = unsafe { libc::recvmsg(fd, &mut message, flags) };
     if read < 0 {
         let error = std::io::Error::last_os_error();

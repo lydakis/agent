@@ -27,6 +27,7 @@ import unittest
 from pathlib import Path
 
 from bench.targets import clean_env
+from tests import test_served
 from tests.test_served import ServedFixture
 
 IDLE = int(os.environ.get('IDLE', '0'))
@@ -42,6 +43,8 @@ def percentile(values, share):
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
 class McpExecThrough(ServedFixture):
+    call = test_served.ServedToolTests.call
+
     def idle(self, count):
         """`count` bots that never run a turn, made in batches."""
         made = socket.socket(socket.AF_UNIX)
@@ -73,7 +76,8 @@ class McpExecThrough(ServedFixture):
         made = time.monotonic() - began
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', declare=[tool], tools=['shell'],
-                            settings={'sandbox': 'workspace-write'})
+                            settings={'sandbox': 'workspace-write'}, approve=['shell', 'exec'],
+                            approver='manual')
         self.host()
         (self.path / 'probe.js').write_text(SCRIPT)
         sonny = f'HOME={self.path} {self.sonny} mcp exec - < probe.js'

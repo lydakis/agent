@@ -12,6 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
+from bench.runtime_client import PROTECTING
+from bench.socket_client import SocketClient
 from tests.test_runtime import ModelFixture
 from tests.test_steps import EXEC
 
@@ -35,14 +37,25 @@ def asking(out, arguments=None, stall=None, timeout_ms=None):
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
 class CommandCallTests(ModelFixture):
+    def daemon(self, extra=()):
+        """A daemon on a socket, as only one has commands' connections to
+        hand: its control connection, and what follows the bot `Lead`."""
+        client = SocketClient(self.binary, self.path / 'state.sqlite', self.url, 'echo,shell',
+                              extra=(*PROTECTING, *extra), settings=SANDBOX)
+        self.addCleanup(client.close)
+        return client
+
     def start(self, rounds, extra=(), **create):
-        client = self.client('echo,shell', extra=extra, settings=SANDBOX)
+        client = self.daemon(extra)
         created = client.request('create', bot='Lead', workspace=str(self.path), declare=[EXEC],
                                  tools=['echo', 'shell'], **create)
         self.assertIn('result', created, created)
         self.model.call_script = rounds
         turn = client.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
         return client, turn
+
+    def events(self, client):
+        return client.followers['Lead']
 
     def made(self, client, count, timeout=10):
         """The calls commands made, once `count` wait for the client."""
@@ -56,13 +69,13 @@ class CommandCallTests(ModelFixture):
 
     def send(self, client, op, **params):
         """A request sent without waiting for its reply: its id."""
-        client.next_id += 1
-        client.process.stdin.write(json.dumps({'id': client.next_id, 'op': op, **params}) + '\n')
-        client.process.stdin.flush()
-        return client.next_id
+        control = client.control
+        control.next_id += 1
+        control.socket.sendall((json.dumps({'id': control.next_id, 'op': op, **params}) + '\n').encode())
+        return control.next_id
 
     def reply(self, client, request, timeout=5):
-        return client.receive(lambda m: m.get('id') == request, timeout)
+        return client.control.receive(lambda m: m.get('id') == request, timeout)
 
     def read(self, name, timeout=10, until=None):
         path = self.path / name
@@ -79,7 +92,7 @@ class CommandCallTests(ModelFixture):
         return [r for r in client.request('audit', bot='Lead')['result']['rows'] if r['tool'] == 'exec']
 
     def test_a_command_outside_a_call_s_foreground_has_no_call_to_make(self):
-        client = self.client('echo,shell', settings=SANDBOX)
+        client = self.daemon()
         self.assertEqual(client.request('call', tool='exec', arguments={'code': 'x'})['error'], 'no_call')
 
     def test_two_commands_of_one_bot_each_get_their_own_lines_and_parent(self):
@@ -107,7 +120,8 @@ class CommandCallTests(ModelFixture):
     def test_a_line_reaches_the_command_s_pipe_before_its_call_ends(self):
         client, turn = self.start([asking('out.txt')])
         [call] = self.made(client, 1)
-        started = client.receive(lambda m: m.get('event') == 'tool_started' and 'parent' in m.get('data', {}))
+        started = self.events(client).receive(lambda m: m.get('event') == 'tool_started'
+                                              and 'parent' in m.get('data', {}))
         self.assertEqual((started['data']['parent'], started['data']['answered_by']), ('script-0', 'sonny'))
         client.request('take_call', **self.key(call))
         client.request('call_output', **self.key(call), text='early')
@@ -120,7 +134,8 @@ class CommandCallTests(ModelFixture):
         [row] = self.rows(client)
         self.assertEqual((row['call_id'], row['outcome']), ('script-0', 'failed'))
         # The model never reads it: only its own call's result is in the turn.
-        completed = [m for m in client.saved if m.get('event') == 'tool_completed' and m.get('turn') == turn]
+        completed = [m for m in self.events(client).durable
+                     if m.get('event') == 'tool_completed' and m.get('turn') == turn]
         self.assertEqual({m['data']['call_id'] for m in completed if 'parent' not in m['data']}, {'script-0'})
 
     def test_leaving_the_foreground_withdraws_what_its_call_waits_on(self):
@@ -129,13 +144,13 @@ class CommandCallTests(ModelFixture):
         client.request('take_call', **self.key(call))
         asked = self.send(client, 'approve_step', **self.key(call), step='1', name='mcp__srv__write',
                           arguments={})
-        client.receive(lambda m: m.get('event') == 'approval_requested')
+        self.events(client).receive(lambda m: m.get('event') == 'approval_requested')
         # Past its timeout the command moves to the background: what its
         # call waits on is withdrawn, and the client is told to stop.
         decided = self.reply(client, asked, timeout=10)
         self.assertEqual(decided['result']['decision'], 'deny', decided)
         self.assertEqual(decided['result']['reason'], 'its command left the foreground')
-        ended = client.receive(lambda m: m.get('event') == 'tool_completed'
+        ended = self.events(client).receive(lambda m: m.get('event') == 'tool_completed'
                                and m['data'].get('call_id') == call['call_id'])
         self.assertEqual((ended['data']['error'], ended['data']['parent']), ('command_left_foreground', 'script-0'))
         self.assertEqual(client.finished(turn, timeout=20)['data']['status'], 'completed')
@@ -144,9 +159,9 @@ class CommandCallTests(ModelFixture):
         self.assertEqual(rows[('script-0', call['call_id'][len('script-0/'):])], 'interrupted')
         steps = [r for r in client.request('audit', bot='Lead')['result']['rows'] if r['call_id'] == call['call_id']]
         self.assertEqual([(r['step'], r['outcome']) for r in steps], [('1', 'denied')])
-        # Answered late, it is answered already.
+        # Answered late, it is answered already, its turn over.
         late = client.request('tool_result', **self.key(call), output='late')
-        self.assertEqual(late['error'], 'call_already_answered')
+        self.assertEqual(late['error'], 'stale_turn')
 
     def test_a_reader_that_stops_draining_holds_its_call_back_until_a_cancel_frees_it(self):
         client, turn = self.start([asking('out.txt', stall=60)])
@@ -164,7 +179,7 @@ class CommandCallTests(ModelFixture):
         held = list(sent)
         for request in sent:
             try:
-                client.receive(lambda m, r=request: m.get('id') == r, timeout=.05)
+                self.reply(client, request, timeout=.05)
                 held.remove(request)
             except queue.Empty:
                 pass
@@ -172,16 +187,28 @@ class CommandCallTests(ModelFixture):
         started = time.monotonic()
         client.request('interrupt', bot='Lead', turn=turn)
         for request in held:
-            client.receive(lambda m, r=request: m.get('id') == r, timeout=10)
+            self.reply(client, request, timeout=10)
         self.assertLess(time.monotonic() - started, 10)
         client.finished(turn, timeout=20)
         steps = [r for r in client.request('audit', bot='Lead')['result']['rows'] if r['call_id'] == call['call_id']]
         self.assertEqual([(r['step'], r['outcome']) for r in steps], [('1', 'completed')])
 
     def test_two_slots_held_by_waiting_parents_never_hold_their_calls_back(self):
-        client, turn = self.start([[asking('one.txt'), asking('two.txt')]], extra=('--max-processes', '2'))
-        calls = self.made(client, 2)
-        for n, call in enumerate(calls):
+        # Every process slot held by a command waiting on its call: one bot
+        # runs one command at a time under a budget of two, so two bots.
+        client = self.daemon(('--max-processes', '2'))
+        self.model.call_script = [asking('out.txt')]
+        turns = {}
+        for bot in ('Lead', 'Other'):
+            (self.path / bot).mkdir()
+            created = client.request('create', bot=bot, workspace=str(self.path / bot), declare=[EXEC],
+                                     tools=['echo', 'shell'])
+            self.assertIn('result', created, created)
+            turns[bot] = client.request('submit', bot=bot, request_id='t', prompt='script')['result']['message']
+        calls = sorted(self.made(client, 2), key=lambda c: c['bot'])
+        self.assertEqual([c['bot'] for c in calls], ['Lead', 'Other'])
+        self.assertEqual(client.request('stats')['result']['steps']['commands'], 0)
+        for call in calls:
             client.request('take_call', **self.key(call))
             began = time.monotonic()
             # A step of its client's own runs at once.
@@ -198,11 +225,11 @@ class CommandCallTests(ModelFixture):
                                    arguments={'command': 'echo no'})
             self.assertEqual(asked['error'], 'invalid_step', asked)
             self.assertLess(time.monotonic() - began, 2)
-            client.request('call_output', **self.key(call), text=f'ok {n}')
+            client.request('call_output', **self.key(call), text=f"ok {call['bot']}")
             client.request('tool_result', **self.key(call), output='Script completed')
-        self.assertEqual(client.finished(turn, timeout=20)['data']['status'], 'completed')
-        self.assertEqual(self.read('one.txt'), 'ok 0\n')
-        self.assertEqual(self.read('two.txt'), 'ok 1\n')
+        for bot, turn in turns.items():
+            self.assertEqual(client.finished(turn, timeout=20)['data']['status'], 'completed')
+            self.assertEqual(self.read(f'{bot}/out.txt'), f'ok {bot}\n')
 
 
 if __name__ == '__main__':

@@ -1192,8 +1192,7 @@ pub struct Opener(
     pub  std::sync::Arc<
         dyn Fn() -> std::pin::Pin<
                 Box<
-                    dyn std::future::Future<Output = Option<std::os::unix::net::UnixStream>>
-                        + Send,
+                    dyn std::future::Future<Output = Option<std::os::unix::net::UnixStream>> + Send,
                 >,
             > + Send
             + Sync,
@@ -2095,8 +2094,7 @@ where
         return Err(std::io::Error::last_os_error().into());
     }
     // SAFETY: both are new and owned here alone.
-    let (ours, theirs) =
-        unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
     // Ours never blocks; the command's end blocks, and each asker waits on
     // it as it chooses. Both closed on exec, until a command lets its own
     // through; on macOS neither raises SIGPIPE, as Linux's MSG_NOSIGNAL
@@ -2122,8 +2120,7 @@ where
     }
     // SAFETY: the OwnedFd is open, and it keeps the one descriptor
     // until the AsyncFd that owns it drops.
-    let ours =
-        unsafe { tokio::io::unix::AsyncFd::register(ours) }.map_err(std::io::Error::from)?;
+    let ours = unsafe { tokio::io::unix::AsyncFd::register(ours) }.map_err(std::io::Error::from)?;
     runtime.spawn(async move {
         let mut byte = [0u8; 1];
         loop {
@@ -4528,6 +4525,67 @@ mod tests {
                 std::fs::read_to_string(worktrees.join("mine/commondir")).unwrap(),
                 "../..\n"
             );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Two commands run for two calls: each asks its descriptor for a
+    /// connection and gets one bound to its own call, never the other's,
+    /// on Linux and macOS alike. The opener stands in for the daemon's: its
+    /// end says which call it was opened for. Needs python3 for its
+    /// `recv_fds`.
+    #[tokio::test]
+    async fn each_command_run_for_a_call_is_handed_connections_bound_to_it() {
+        use std::io::Write;
+        let python = ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"]
+            .into_iter()
+            .find(|path| Path::new(path).exists());
+        let (Ok(()), Some(python)) = (available(), python) else {
+            return;
+        };
+        let base =
+            std::env::temp_dir().join(format!("agent-sandbox-launched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        // The bot's own socket, which a command run for no call reaches.
+        let own = base.join("own.sock");
+        let _listening = std::os::unix::net::UnixListener::bind(&own).unwrap();
+        let policy = Policy {
+            capability: Some(own),
+            ..Policy::new(
+                Some(Mode::WorkspaceWrite),
+                Some(&base),
+                &[],
+                false,
+                &protecting(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let asks = "import os, socket\n\
+                    asked = socket.socket(fileno=int(os.environ['AGENT_SOCKET_FD']))\n\
+                    asked.send(b'?')\n\
+                    _, fds, _, _ = socket.recv_fds(asked, 1, 1)\n\
+                    print(socket.socket(fileno=fds[0]).makefile().readline().strip())\n";
+        for call in ["script-0", "script-0.1"] {
+            let opened = call.to_owned();
+            let launched = Policy {
+                launched: Some(Opener(std::sync::Arc::new(move || {
+                    let opened = opened.clone();
+                    Box::pin(async move {
+                        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().ok()?;
+                        ours.write_all(format!("{opened}\n").as_bytes()).ok()?;
+                        Some(theirs)
+                    })
+                }))),
+                ..policy.clone()
+            };
+            let (mut sandboxed, _ended) =
+                command(&launched, python, &["-I", "-c", asks], false).unwrap();
+            let output = sandboxed.current_dir(&base).output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), call);
         }
         let _ = std::fs::remove_dir_all(&base);
     }

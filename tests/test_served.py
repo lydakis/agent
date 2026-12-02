@@ -450,7 +450,7 @@ class ServedToolTests(ServedFixture):
                                            check=True, capture_output=True, text=True).stdout)
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', declare=[script], tools=['shell'],
-                            settings={'sandbox': 'workspace-write'})
+                            settings={'sandbox': 'workspace-write'}, approve=['shell', 'exec'], approver='manual')
         self.host()
         # Its MCP tools only: the agent's own are not on `tools`, which a
         # script made outside any agent never has either.

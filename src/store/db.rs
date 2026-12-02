@@ -13430,7 +13430,9 @@ impl Database {
     fn command_parent(&self, turn: i64, call_id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
-            .prepare_cached("SELECT parent FROM answers WHERE turn=? AND call_id=? AND parent IS NOT NULL")?
+            .prepare_cached(
+                "SELECT parent FROM answers WHERE turn=? AND call_id=? AND parent IS NOT NULL",
+            )?
             .query_row(params![turn, call_id], |r| r.get(0))
             .optional()?)
     }
@@ -13489,7 +13491,8 @@ impl Database {
         else {
             return Err(Error::with("tool_not_available", tool));
         };
-        let (Some(tag), Some(expires_ms)) = (declared.answered_by.clone(), declared.answer_by(now_ms))
+        let (Some(tag), Some(expires_ms)) =
+            (declared.answered_by.clone(), declared.answer_by(now_ms))
         else {
             return Err(Error::with(
                 "tool_not_available",
@@ -13543,7 +13546,16 @@ impl Database {
             "INSERT INTO answers(turn,call_id,tag,name,arguments,expires_ms,parent,audit)
              VALUES (?,?,?,?,?,?,?,?)",
         )?
-        .execute(params![turn, call_id, tag, tool, arguments, expires_ms as i64, parent, row])?;
+        .execute(params![
+            turn,
+            call_id,
+            tag,
+            tool,
+            arguments,
+            expires_ms as i64,
+            parent,
+            row
+        ])?;
         let mut data = started(&call);
         data["parent"] = json!(parent);
         data["answered_by"] = json!(tag);
@@ -13643,7 +13655,8 @@ impl Database {
                 }
             }
         }
-        let data = json!({"call_id":call_id,"parent":parent,"failed":true,"error":code,"reason":reason});
+        let data =
+            json!({"call_id":call_id,"parent":parent,"failed":true,"error":code,"reason":reason});
         event(&tx, &bot.name, Some(turn), "tool_completed", data)?;
         tx.commit()?;
         self.call_ended(turn, call_id);
@@ -23481,7 +23494,11 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
                 |r| r.get(0),
             )?;
             if !has {
-                let kind = if column == "parent" { "TEXT" } else { "INTEGER" };
+                let kind = if column == "parent" {
+                    "TEXT"
+                } else {
+                    "INTEGER"
+                };
                 conn.execute_batch(&format!("ALTER TABLE answers ADD COLUMN {column} {kind};"))?;
             }
         }

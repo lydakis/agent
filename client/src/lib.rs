@@ -554,7 +554,9 @@ impl Client {
         };
         // Only a sandbox broker (Linux, or macOS for a command run for a
         // call) can require a blocking read.
-        let handed = if cfg!(any(target_os = "linux", target_os = "macos")) && std::env::var_os(socket::HANDED).is_some() {
+        let handed = if cfg!(any(target_os = "linux", target_os = "macos"))
+            && std::env::var_os(socket::HANDED).is_some()
+        {
             let path = socket.to_owned();
             tokio::task::spawn_blocking(move || socket::handed(&path))
                 .await

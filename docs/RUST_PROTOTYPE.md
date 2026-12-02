@@ -3572,8 +3572,8 @@ descriptor the command inherits, and each byte written to it is answered
 with a connection to the bot's own socket, passed over it, or none when
 that socket is gone. A command run confined in the foreground of a call
 gets that descriptor on macOS too, and its connections are sessions the
-daemon opens bound to that call (`call`, under Declared tools). Like make's jobserver descriptors, it reaches only
-the processes that keep it: a launcher that closes what it didn't open,
+daemon opens bound to that call (`call`, under Declared tools). Like
+make's jobserver descriptors, it reaches only the processes that keep it: a launcher that closes what it didn't open,
 as Python's `subprocess` does, passes it on (`pass_fds`), or the client
 says which descriptor went missing. The bot's socket is also bound over the daemon's in
 the sandbox, and the folder of the bots' sockets is hidden. Either way the
