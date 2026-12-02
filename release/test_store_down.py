@@ -441,6 +441,16 @@ class StoreDownTest(unittest.TestCase):
         self.assertEqual(glob.glob(self.store + ".*.backup"), [])
         self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
 
+    def test_an_empty_copy_is_refused_and_changes_nothing(self):
+        copy = self.store + ".schema-115.backup"
+        Path(copy).write_bytes(b"")
+        before = Path(self.store).read_bytes()
+        with self.assertRaisesRegex(SystemExit, "is not a store the daemon kept"):
+            self.down("--restore", copy)
+        self.assertEqual(Path(self.store).read_bytes(), before)
+        self.assertEqual(glob.glob(self.store + ".*.backup"), [copy])
+        self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
+
     def test_a_restore_onto_a_held_store_is_refused(self):
         copy = self.store + ".schema-115.backup"
         conn = sqlite3.connect(self.store)

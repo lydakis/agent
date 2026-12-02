@@ -36,10 +36,10 @@ with its step in src/store/db.rs.
 losing what changed since it was taken. Before the daemon migrates a store
 it keeps a copy of it beside it, STORE.schema-N.backup.zst (packed with
 zstd; an older release's is STORE.schema-N.backup, not packed). The
-copy is unpacked beside the store and checked (it opens and passes
-SQLite's integrity check), the store as it is now is copied to
-STORE.schema-AT.TIME.backup as above, and only then does the copy take the
-store's place, with the store's permissions. A packed copy needs Python
+copy is unpacked beside the store and checked (it opens, passes SQLite's
+integrity check, and is a versioned store with its agents), the store as
+it is now is copied to STORE.schema-AT.TIME.backup as above, and only then
+does the copy take the store's place, with the store's permissions. A packed copy needs Python
 3.14+, or the zstandard module. A release that knows schema N opens it.
 
 Every release installs this script with its helper, store_lift_yields.py:
@@ -350,10 +350,14 @@ def restore(store, copy, dry=False):
         try:
             check = conn.execute("PRAGMA integrity_check").fetchone()[0]
             at = conn.execute("PRAGMA user_version").fetchone()[0]
+            bots = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='bots'").fetchone()[0]
         finally:
             conn.close()
         if check != "ok":
             raise SystemExit(f"the copy {copy} did not check out: integrity {check}")
+        # An empty file opens as a new database, which checks out too.
+        if at < 1 or not bots:
+            raise SystemExit(f"the copy {copy} is not a store the daemon kept (schema {at})")
         if dry:
             return at, None
         conn = sqlite3.connect(store, isolation_level=None)
