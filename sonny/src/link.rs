@@ -1328,9 +1328,20 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
         send(&mut write, done(Err(why))).await?;
         // A caller writes its request before reading the refusal. Drain it
         // without allocating a payload or cutting the socket out from under it.
-        use tokio::io::AsyncReadExt;
-        let mut drain = (&mut read).take(LINE_BYTES as u64);
-        let _ = tokio::time::timeout(ACK, drain.skip_until(b'\n')).await;
+        let drain = async {
+            let mut left = LINE_BYTES;
+            while left > 0 {
+                let buf = read.fill_buf().await?;
+                if buf.is_empty() || buf.contains(&b'\n') {
+                    break;
+                }
+                let n = left.min(buf.len());
+                read.consume(n);
+                left -= n;
+            }
+            std::io::Result::Ok(())
+        };
+        let _ = tokio::time::timeout(ACK, drain).await;
         return Ok(());
     }
     // Acknowledge local admission before waiting for input capacity. Only
