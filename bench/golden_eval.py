@@ -656,8 +656,11 @@ class View:
     def automation(self, verb):
         """The lead's automation calls that `add` or `remove` and
         completed, by the tool, a step or the script in a shell."""
-        script = {'add': 'add', 'remove': 'rm'}[verb]
-        return [a for a in self.automation_calls() if verb in a] + self.scripts(script)
+        # The script removed with `rm` before 0.12.0, so an arm of an older
+        # build compares.
+        scripts = {'add': ['add'], 'remove': ['remove', 'rm']}[verb]
+        return [a for a in self.automation_calls() if verb in a] + [
+            words for script in scripts for words in self.scripts(script)]
 
     def crons(self):
         """The cron schedules of the lead's completed additions, by the

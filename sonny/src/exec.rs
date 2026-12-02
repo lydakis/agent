@@ -1840,7 +1840,7 @@ async fn catalog(hub: &Hub, steps: Option<&Steps>, read_only: bool) -> Arc<Catal
     for server in servers.keys() {
         let (hub, server) = (hub.clone(), server.clone());
         listing.spawn(async move {
-            let tools = hub.tools(&server).await;
+            let tools = hub.listing(&server).await;
             (server, tools)
         });
     }
@@ -4989,6 +4989,136 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
         let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
         assert_eq!(starts.lines().count(), 2, "{starts}");
         hub.stop().await;
+    }
+
+    /// The test server, with `env`, given `start` seconds to start when
+    /// said.
+    fn test_server(env: &[(&str, &str)], start: Option<f64>) -> McpServer {
+        McpServer {
+            command: Some("python3".into()),
+            args: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/mcp_server.py").into()],
+            env: (env.iter())
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            startup_timeout_sec: start,
+            enabled: true,
+            ..McpServer::default()
+        }
+    }
+
+    /// Whether `pid` runs: there, and not a zombie its parent has yet to
+    /// reap.
+    fn running(pid: &str) -> bool {
+        let stat = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&stat.stdout);
+        !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    }
+
+    #[tokio::test]
+    async fn a_server_that_did_not_start_is_not_waited_on_again_by_each_script() {
+        let dir = scratch("never");
+        let starts = dir.join("never-starts").display().to_string();
+        let servers: crate::mcp::Servers = [
+            ("test".to_owned(), test_server(&[], None)),
+            (
+                "never".to_owned(),
+                test_server(
+                    &[("MCP_START_MS", "60000"), ("MCP_STARTS", &starts)],
+                    Some(1.0),
+                ),
+            ),
+        ]
+        .into();
+        let echo = "const r = await tools.mcp__test__echo({text: 'hi'}); text(r.content[0].text);";
+        let hub = Hub::new(Some(dir.join("mcp")));
+        hub.configure(&servers).await;
+        // The first script lists every server, and waits out the start of
+        // the one that never answers.
+        let started = Instant::now();
+        let said = ran(&hub, &dir, echo).await;
+        assert!(said.contains("Output:\nhi"), "{said}");
+        assert!(started.elapsed() >= Duration::from_secs(1), "{said}");
+        // Its failure is known from then on: no script waits on it again,
+        // in this host or in a command of its own, as `sonny mcp exec` is,
+        // and a call of it says why it is not there.
+        let command = Hub::in_command(Some(dir.join("mcp")));
+        command.configure(&servers).await;
+        for hub in [&hub, &command] {
+            let started = Instant::now();
+            let said = ran(hub, &dir, echo).await;
+            assert!(said.contains("Output:\nhi"), "{said}");
+            assert!(started.elapsed() < Duration::from_millis(900), "{said}");
+            let said = ran(hub, &dir, "await tools.mcp__never__echo({text: 'x'});").await;
+            assert!(
+                said.contains("never did not start: did not start in 1s"),
+                "{said}"
+            );
+        }
+        command.stop().await;
+        let count = || std::fs::read_to_string(&starts).unwrap().lines().count();
+        assert_eq!(count(), 1);
+        // Listing it as `sonny mcp list` and `add` do starts it again.
+        assert!(hub.tools("never").await.is_err());
+        assert_eq!(count(), 2);
+        hub.stop().await;
+    }
+
+    /// `sonny mcp exec`, ending, stops every server it started, all at
+    /// once: one that ends when its stdin closes, one that hangs and is
+    /// killed after its grace, and one whose start it gave up; none is
+    /// left once its runtime is gone, as the command's process is.
+    #[test]
+    fn a_command_stops_the_servers_it_started_a_hung_one_killed() {
+        let dir = scratch("hung");
+        let starts = |name: &str| dir.join(format!("{name}-starts")).display().to_string();
+        let (test, hung, never) = (starts("test"), starts("hung"), starts("never"));
+        let servers: crate::mcp::Servers = [
+            (
+                "test".to_owned(),
+                test_server(&[("MCP_STARTS", &test)], None),
+            ),
+            (
+                "hung".to_owned(),
+                test_server(&[("MCP_STARTS", &hung), ("MCP_HANG", "1")], None),
+            ),
+            (
+                "never".to_owned(),
+                test_server(
+                    &[("MCP_STARTS", &never), ("MCP_START_MS", "60000")],
+                    Some(0.5),
+                ),
+            ),
+        ]
+        .into();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stopping = runtime.block_on(async {
+            let hub = Hub::in_command(Some(dir.join("mcp")));
+            hub.configure(&servers).await;
+            let script = "await tools.mcp__test__echo({text: 'a'});
+                await tools.mcp__hung__echo({text: 'b'}); text('both');";
+            let said = ran(&hub, &dir, script).await;
+            assert!(said.contains("Output:\nboth"), "{said}");
+            let at = Instant::now();
+            hub.stop().await;
+            at.elapsed()
+        });
+        drop(runtime);
+        // The servers had their grace together, not one after another.
+        assert!(stopping < Duration::from_secs(3), "{stopping:?}");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for file in [&test, &hung, &never] {
+            let pid = std::fs::read_to_string(file).unwrap();
+            while running(&pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!running(&pid), "{file}: {pid} still runs");
+        }
     }
 
     /// Run `input` recording what it is given in the journal at `at`, or,

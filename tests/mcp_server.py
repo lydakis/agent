@@ -12,9 +12,11 @@ it read (each poll's params appended to $MCP_POLLS when set); and
 on it at once (`bad` is refused). A request of the extension that does not
 say the client takes it is refused, as the extension says. With
 $MCP_NO_TOOLS set too it offers events alone: no tools, and `tools/list`
-refused."""
+refused. With $MCP_HANG set it hangs once its stdin closes, SIGTERM
+ignored, as a server that never ends unless killed."""
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -133,3 +135,8 @@ for line in sys.stdin:
             daemon=True).start()
     else:
         send({'jsonrpc': '2.0', 'id': request, 'result': {}})
+
+if os.environ.get('MCP_HANG'):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    while True:
+        time.sleep(60)
