@@ -694,8 +694,7 @@ pub fn parse(input: &str) -> Result<Script, String> {
     if rest.trim().is_empty() {
         return Err("exec pragma must be followed by JavaScript source on subsequent lines".into());
     }
-    let fields =
-        "supported fields `yield_time_ms`, `max_output_tokens`, `timeout_ms` and `machine`";
+    let fields = "supported fields `yield_time_ms`, `max_output_tokens`, `timeout_ms`, `machine` and `read_only`";
     let options: Value = serde_json::from_str(options.trim())
         .map_err(|e| format!("exec pragma must be valid JSON with {fields}: {e}"))?;
     let options = options

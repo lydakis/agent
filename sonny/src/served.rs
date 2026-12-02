@@ -2466,17 +2466,26 @@ async fn commanded(
         })
         .map_err(|e| ("exec_refused", e.to_string()))?;
     let base = json!({"bot": call["bot"], "turn": call["turn"], "call_id": call["call_id"]});
-    let sent = async {
+    // A line the command never got fails the call, whatever the script
+    // said after it: dropping `taken` ends the script's lines too.
+    let sent = async move {
         while let Some(text) = taken.recv().await {
             let mut line = base.clone();
             line["text"] = json!(text);
-            if client.request("call_output", line).await.is_err() {
-                break;
+            if let Err(error) = client.request("call_output", line).await {
+                return Err(error.to_string());
             }
         }
+        Ok(())
     };
     let ran = crate::exec::streamed(hub, bot, input, running(call), steps, lines);
-    let (answer, ()) = tokio::join!(ran, sent);
+    let (answer, sent) = tokio::join!(ran, sent);
+    if let Err(error) = sent {
+        return Err((
+            "exec_refused",
+            format!("a line did not reach the command: {error}"),
+        ));
+    }
     answer.map_err(|e| ("exec_refused", e))
 }
 

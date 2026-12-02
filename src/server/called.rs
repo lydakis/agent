@@ -12,6 +12,7 @@ use agent_runtime::sandbox::Launch;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The command session waiting on a call it made.
 pub struct Waiter {
@@ -19,6 +20,20 @@ pub struct Waiter {
     pub output: Output,
     pub id: Value,
     pub launch: Arc<Launch>,
+    /// A line on its way to the command: one at a time, so a command
+    /// that stops reading holds one line of its call's, not as many as
+    /// its client sends.
+    pub sending: Arc<AtomicBool>,
+}
+
+/// A line's place on its way to the command it goes to, given back once
+/// the command's session took it or refused it.
+pub struct Sending(Arc<AtomicBool>);
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// A call a command made: its turn and its id.
@@ -88,9 +103,14 @@ impl Called {
     }
 
     /// Where a line of a call goes: the output of the command waiting on
-    /// it.
-    pub fn output_of(&self, key: &Key) -> Option<Output> {
-        (self.waiting.get(key)).map(|waiter| waiter.output.clone())
+    /// it, and the line's place on its way there; `Err(())` while the line
+    /// before it is still on its way, `None` when no command waits.
+    pub fn output_of(&self, key: &Key) -> Option<Result<(Output, Sending), ()>> {
+        let waiter = self.waiting.get(key)?;
+        Some(match waiter.sending.swap(true, Ordering::AcqRel) {
+            true => Err(()),
+            false => Ok((waiter.output.clone(), Sending(waiter.sending.clone()))),
+        })
     }
 
     /// How many calls commands wait on: for `stats`.

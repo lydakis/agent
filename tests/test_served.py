@@ -460,8 +460,11 @@ class ServedToolTests(ServedFixture):
                 ' catch (e) { text("refused: " + e.message); }\n'
                 'text(ALL_TOOLS.map(t => t.name).join(","));')
         (self.path / 'probe.js').write_text(code)
+        # A line past what one event holds fails the call, never dropped.
+        (self.path / 'big.js').write_text('text("x".repeat(1 << 20));\ntext("after");')
         command = (f'{self.sonny} mcp exec - < probe.js > out.txt 2> err.txt; echo "exit=$?" >> err.txt; '
-                   f'{self.sonny} mcp exec --read-only - < probe.js > read.txt 2>> err.txt')
+                   f'{self.sonny} mcp exec --read-only - < probe.js > read.txt 2>> err.txt; '
+                   f'{self.sonny} mcp exec - < big.js > big.txt 2> big.err; echo "exit=$?" >> big.err')
         said = json.loads(self.call('calc.lead', 'shell', {'command': command}, wait=30))
         self.assertEqual(said['exit_code'], 0, said)
         out = (self.path / 'out.txt').read_text().splitlines()
@@ -469,15 +472,20 @@ class ServedToolTests(ServedFixture):
         self.assertTrue(out[2].startswith('refused: '), out)
         self.assertIn('mcp__test__add', out[3])
         self.assertIn('exit=0', (self.path / 'err.txt').read_text())
+        self.assertEqual((self.path / 'big.txt').read_text(), '')
+        big = (self.path / 'big.err').read_text()
+        self.assertIn('a line did not reach the command', big)
+        self.assertIn('exit=1', big)
         # Read-only, only what a server marks so.
         self.assertEqual((self.path / 'read.txt').read_text().splitlines()[-1], 'mcp__test__echo')
         # Through the warm server the host keeps, not one of the command's.
         self.assertEqual(len((self.path / 'starts').read_text().splitlines()), 1)
         rows = self.daemon.request('audit', bot='calc.lead')['result']['rows']
         made = [r for r in rows if r['tool'] == 'exec']
-        self.assertEqual(len(made), 2)
+        self.assertEqual(len(made), 3)
         parent = made[0]['call_id']
-        self.assertEqual({(r['call_id'], r['outcome']) for r in made}, {(parent, 'completed')})
+        self.assertEqual(sorted(r['outcome'] for r in made), ['completed', 'completed', 'failed'])
+        self.assertEqual({r['call_id'] for r in made}, {parent})
         echoed = [r for r in rows if r['tool'] == 'mcp__test__echo']
         self.assertEqual(len(echoed), 2)
         self.assertTrue(all(r['call_id'].startswith(parent + '/c') for r in echoed), echoed)

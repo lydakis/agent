@@ -4537,9 +4537,13 @@ mod tests {
     #[tokio::test]
     async fn each_command_run_for_a_call_is_handed_connections_bound_to_it() {
         use std::io::Write;
-        let python = ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"]
-            .into_iter()
-            .find(|path| Path::new(path).exists());
+        let python = [
+            "/usr/bin/python3",
+            "/usr/local/bin/python3",
+            "/opt/homebrew/bin/python3",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).exists());
         let (Ok(()), Some(python)) = (available(), python) else {
             return;
         };

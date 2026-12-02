@@ -5041,6 +5041,7 @@ impl Service {
             output,
             id,
             launch: launch.clone(),
+            sending: Default::default(),
         };
         self.called.wait(key.clone(), waiter);
         if !launch.called() {
@@ -7956,16 +7957,26 @@ impl Service {
                 text,
             } => {
                 let _ = bot;
-                let Some(command) = self.called.output_of(&(turn, call_id.clone())) else {
-                    return fail_with("no_pending_call", "no command waits on this call");
+                let (command, sending) = match self.called.output_of(&(turn, call_id.clone())) {
+                    Some(Ok(on_its_way)) => on_its_way,
+                    Some(Err(())) => {
+                        return fail_with(
+                            "call_output_pending",
+                            "this call's line before it is still on its way to its command; \
+                             send the next once it is answered",
+                        );
+                    }
+                    None => return fail_with("no_pending_call", "no command waits on this call"),
                 };
                 let host = output.clone();
                 // Answered once the command's session took the line: a
                 // command that reads slowly holds its call's client back,
-                // by no more than its session's output room.
+                // by no more than its session's output room and the one
+                // line on its way.
                 tokio::spawn(async move {
                     let line = json!({"event":"call_output","call_id":call_id,"text":text});
                     let result = command.send(line).await.map(|()| json!({}));
+                    drop(sending);
                     let _ = host.respond(id, result).await;
                 });
                 Err(Error::new("deferred"))

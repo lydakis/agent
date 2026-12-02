@@ -173,21 +173,24 @@ class CommandCallTests(ModelFixture):
         self.assertEqual(recorded['result']['decision'], 'allow', recorded)
         client.request('step_result', **self.key(call), step='1')
         line = 'x' * (256 << 10)
-        sent = [self.send(client, 'call_output', **self.key(call), text=line) for _ in range(48)]
-        # Past what its session holds, a line waits for the reader.
-        time.sleep(2)
-        held = list(sent)
-        for request in sent:
+        # Lines one at a time, each once the one before was answered, until
+        # one waits for the reader: past what its session holds.
+        held = None
+        for _ in range(48):
+            request = self.send(client, 'call_output', **self.key(call), text=line)
             try:
-                self.reply(client, request, timeout=.05)
-                held.remove(request)
+                self.reply(client, request, timeout=1)
             except queue.Empty:
-                pass
-        self.assertTrue(held, 'every line went, with no reader')
+                held = request
+                break
+        self.assertIsNotNone(held, 'every line went, with no reader')
+        # While it waits, the next is refused at once: one line of a call
+        # on its way, however many its client sends.
+        pending = client.request('call_output', **self.key(call), text='more')
+        self.assertEqual(pending['error'], 'call_output_pending', pending)
         started = time.monotonic()
         client.request('interrupt', bot='Lead', turn=turn)
-        for request in held:
-            self.reply(client, request, timeout=10)
+        self.reply(client, held, timeout=10)
         self.assertLess(time.monotonic() - started, 10)
         client.finished(turn, timeout=20)
         steps = [r for r in client.request('audit', bot='Lead')['result']['rows'] if r['call_id'] == call['call_id']]
