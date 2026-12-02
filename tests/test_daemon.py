@@ -3,6 +3,7 @@ import json
 import http.server
 import threading
 import os
+import signal
 from pathlib import Path
 import socket
 import sqlite3
@@ -437,6 +438,104 @@ class DaemonTests(ModelFixture):
         self.assertEqual([r['id'] for r in replies], [1, 2])
         for reply in replies:
             self.assertIn('result', reply, reply)
+
+    def test_a_claim_on_a_slow_disk_holds_only_the_requests_that_look_at_its_turn(self):
+        # A disk whose syncs take as long as a file says (bench/held).
+        shim, held = self.path/'slow_sync.so', self.path/'sync-ms'
+        source = Path(__file__).resolve().parents[1]/'bench/held/slow_sync.c'
+        subprocess.run(['cc', '-O2', '-shared', '-fPIC', '-o', str(shim), str(source), '-ldl'], check=True)
+        held.write_text('0')
+        client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo',
+                              env={**clean_env(), 'LD_PRELOAD': str(shim), 'SLOW_SYNC_FILE': str(held)})
+        self.addCleanup(client.close)
+        # Bob's call waits for a person's verdict, so his turn parks.
+        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'],
+                                               approve=['shell'], approver='manual',
+                                               settings={'approval_hold_ms': 100}))
+        self.assertIn('result', client.request('create', bot='Ann', workspace=str(self.path), tools=['echo']))
+        turn = client.request('submit', bot='Bob', request_id='t', prompt='shell:printf late')['result']['message']
+        deadline = time.monotonic() + 5
+        while (stats := client.request('stats')['result'])['active_turns'] or not stats['waiting_turns']:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        [approval] = client.request('approvals')['result']['approvals']
+        answering, stopping, behind, reading = (Connection(client.socket_path) for _ in range(4))
+        for connection in (answering, stopping, behind, reading):
+            self.addCleanup(connection.close)
+        sync_ms = 2000
+        held.write_text(str(sync_ms))
+        line = lambda n, **request: json.dumps(dict(id=n, **request)) + '\n'
+        # The verdict commits; the turn's claim, a commit as long, goes on
+        # once it lands.
+        self.assertIn('result', answering.request('answer', bot='Bob', turn=turn, call_id=approval['call_id'],
+                                                  request=approval['request'], decision='allow', by='test'))
+        time.sleep(.2)
+        # An interrupt looks at every running turn: it waits for the claim,
+        # and so does the read its session sent behind it, and `stats`,
+        # which also looks at every turn, from a session sent after it.
+        sent = time.monotonic()
+        stopping.socket.sendall((line(1, op='interrupt', bot='Bob', turn=turn)
+                                 + line(2, op='inspect', bot='Bob')).encode())
+        time.sleep(.1)
+        behind.socket.sendall(line(1, op='stats').encode())
+        time.sleep(.1)
+        # Every other session is answered meanwhile.
+        began = time.monotonic()
+        self.assertIn('result', reading.request('inspect', bot='Ann'))
+        self.assertIn('result', reading.request('turns', bot='Bob'))
+        self.assertLess(time.monotonic() - began, sync_ms / 2000)
+        replies = []
+        for n, (connection, ids) in enumerate(((stopping, 2), (behind, 1))):
+            for _ in range(ids):
+                reply = connection.receive(lambda e: 'id' in e and 'event' not in e, timeout=4 * sync_ms / 1000)
+                replies.append((connection, reply['id'], reply, time.monotonic()))
+        held.write_text('0')
+        [(_, _, interrupted, _), (_, _, inspected, _), (_, _, counted, _)] = replies
+        self.assertEqual([r[1] for r in replies], [1, 2, 1])
+        # The interrupt found the claimed turn running, as when the claim
+        # held the loop: it stopped it, and the read behind it saw that.
+        self.assertIn('result', interrupted, interrupted)
+        self.assertGreaterEqual(replies[0][3] - sent, sync_ms / 1000 * .5)
+        self.assertEqual(client.finished(turn)['data']['status'], 'interrupted')
+        events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
+        self.assertEqual(len([e for e in events if e['event'] == 'turn_resumed' and e['turn'] == turn]), 1)
+        self.assertIn('result', inspected, inspected)
+        self.assertNotEqual(inspected['result']['status'], 'waiting')
+        # `stats` came after the interrupt and was answered after it.
+        self.assertIn('result', counted, counted)
+        self.assertLessEqual(replies[0][3], replies[2][3])
+        self.assertEqual(counted['result']['waiting_turns'], 0)
+
+    def test_a_stdio_daemon_stopped_while_a_request_waits_for_a_claim_exits(self):
+        shim, held = self.path/'slow_sync.so', self.path/'sync-ms'
+        source = Path(__file__).resolve().parents[1]/'bench/held/slow_sync.c'
+        subprocess.run(['cc', '-O2', '-shared', '-fPIC', '-o', str(shim), str(source), '-ldl'], check=True)
+        held.write_text('0')
+        client = Client(self.binary, self.path/'state.db', self.url, 'shell',
+                        env={**clean_env(), 'LD_PRELOAD': str(shim), 'SLOW_SYNC_FILE': str(held)})
+        self.addCleanup(lambda: client.close(kill=True))
+        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path), approve=['shell'],
+                                               approver='manual', settings={'approval_hold_ms': 100}))
+        turn = client.request('submit', bot='Bob', request_id='t', prompt='shell:printf late')['result']['message']
+        deadline = time.monotonic() + 5
+        while (stats := client.request('stats')['result'])['active_turns'] or not stats['waiting_turns']:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        [approval] = client.request('approvals')['result']['approvals']
+        held.write_text('1000')
+        # The verdict commits, then the turn's claim; the interrupt behind
+        # them is set aside until the claim lands.
+        answer = dict(id=100, op='answer', bot='Bob', turn=turn, call_id=approval['call_id'],
+                      request=approval['request'], decision='allow', by='test')
+        client.process.stdin.write(json.dumps(answer) + '\n'
+                                   + json.dumps(dict(id=101, op='interrupt', bot='Bob', turn=turn)) + '\n')
+        client.process.stdin.flush()
+        self.assertIn('result', client.receive(lambda m: m.get('id') == 100))
+        time.sleep(.2)
+        client.process.send_signal(signal.SIGTERM)
+        # Its output is let go with the rest, so the stdout worker ends.
+        self.assertEqual(client.process.wait(timeout=15), 0)
+        held.write_text('0')
 
     def test_large_creations_sent_together_all_answer(self):
         client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo')
