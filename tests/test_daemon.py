@@ -3,6 +3,7 @@ import json
 import http.server
 import threading
 import os
+import signal
 from pathlib import Path
 import socket
 import sqlite3
@@ -504,6 +505,37 @@ class DaemonTests(ModelFixture):
         self.assertIn('result', counted, counted)
         self.assertLessEqual(replies[0][3], replies[2][3])
         self.assertEqual(counted['result']['waiting_turns'], 0)
+
+    def test_a_stdio_daemon_stopped_while_a_request_waits_for_a_claim_exits(self):
+        shim, held = self.path/'slow_sync.so', self.path/'sync-ms'
+        source = Path(__file__).resolve().parents[1]/'bench/held/slow_sync.c'
+        subprocess.run(['cc', '-O2', '-shared', '-fPIC', '-o', str(shim), str(source), '-ldl'], check=True)
+        held.write_text('0')
+        client = Client(self.binary, self.path/'state.db', self.url, 'shell',
+                        env={**clean_env(), 'LD_PRELOAD': str(shim), 'SLOW_SYNC_FILE': str(held)})
+        self.addCleanup(lambda: client.close(kill=True))
+        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path), approve=['shell'],
+                                               approver='manual', settings={'approval_hold_ms': 100}))
+        turn = client.request('submit', bot='Bob', request_id='t', prompt='shell:printf late')['result']['message']
+        deadline = time.monotonic() + 5
+        while (stats := client.request('stats')['result'])['active_turns'] or not stats['waiting_turns']:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        [approval] = client.request('approvals')['result']['approvals']
+        held.write_text('1000')
+        # The verdict commits, then the turn's claim; the interrupt behind
+        # them is set aside until the claim lands.
+        answer = dict(id=100, op='answer', bot='Bob', turn=turn, call_id=approval['call_id'],
+                      request=approval['request'], decision='allow', by='test')
+        client.process.stdin.write(json.dumps(answer) + '\n'
+                                   + json.dumps(dict(id=101, op='interrupt', bot='Bob', turn=turn)) + '\n')
+        client.process.stdin.flush()
+        self.assertIn('result', client.receive(lambda m: m.get('id') == 100))
+        time.sleep(.2)
+        client.process.send_signal(signal.SIGTERM)
+        # Its output is let go with the rest, so the stdout worker ends.
+        self.assertEqual(client.process.wait(timeout=15), 0)
+        held.write_text('0')
 
     def test_large_creations_sent_together_all_answer(self):
         client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo')

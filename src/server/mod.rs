@@ -3868,6 +3868,9 @@ pub async fn run(config: Configuration) -> Result<()> {
     // their turns are stopped below like any other.
     let landed = service.land_claims().await;
     let served = served.and(landed);
+    // Work still set aside goes unanswered, as the daemon stops: its
+    // outputs go with it, or joining stdout below would wait on them.
+    drop(landing);
     answer_queued(&mut service, &mut sessions, stdio_owner).await;
     // Stopping, however it was asked: a write landing now starts nothing.
     (service.draining).store(true, std::sync::atomic::Ordering::Relaxed);
