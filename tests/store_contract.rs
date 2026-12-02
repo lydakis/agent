@@ -3954,10 +3954,17 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
     }
     let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     drop(db);
-    // The copy is the store as it was: schema 77, its bot, no column the
+    // The copy is kept packed, one zstd frame with its checksum; unpacked,
+    // it is the store as it was: schema 77, its bot, no column the
     // migration added, and it passes SQLite's integrity check.
-    let copy = folder.join("state.sqlite.schema-77.backup");
-    let copied = Connection::open(&copy).unwrap();
+    let copy = folder.join("state.sqlite.schema-77.backup.zst");
+    let unpacked = folder.join("unpacked.sqlite");
+    std::io::copy(
+        &mut zstd::stream::read::Decoder::new(std::fs::File::open(&copy).unwrap()).unwrap(),
+        &mut std::fs::File::create(&unpacked).unwrap(),
+    )
+    .unwrap();
+    let copied = Connection::open(&unpacked).unwrap();
     let at: i32 = copied
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
@@ -3975,13 +3982,16 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
         )
         .unwrap();
     assert_eq!((at, check.as_str(), bots, held), (77, "ok", 1, false));
+    drop(copied);
+    std::fs::remove_file(&unpacked).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the copy is as private as the store");
     }
-    // The two newest copies are kept.
+    // The two newest copies are kept, packed or from before copies were;
+    // no plain copy is left beside the packed one.
     let mut left: Vec<String> = std::fs::read_dir(&folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -3992,7 +4002,7 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
         left,
         [
             "state.sqlite.schema-75.backup",
-            "state.sqlite.schema-77.backup"
+            "state.sqlite.schema-77.backup.zst"
         ]
     );
     // A store at the current schema is not copied again.
@@ -4027,6 +4037,37 @@ fn a_store_that_cannot_be_copied_is_not_migrated() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(at, 77);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_copy_that_cannot_be_packed_leaves_no_plain_copy_and_no_migration() {
+    let path = store_at_77("backup-pack-fails");
+    let folder = path.parent().unwrap().to_path_buf();
+    // The copy is taken and checked, but something stands where it is packed.
+    std::fs::create_dir(folder.join("state.sqlite.schema-77.backup.zst.partial")).unwrap();
+    let Err(failed) = Database::initialize(Connection::open(&path).unwrap()) else {
+        panic!("a store whose copy could not be packed was opened");
+    };
+    assert_eq!(failed.code, "store_backup_failed");
+    assert!(
+        failed
+            .detail
+            .unwrap()
+            .ends_with("the store was left at schema 77"),
+        "it says the store is as it was"
+    );
+    let at: i32 = Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(at, 77);
+    assert!(
+        !folder
+            .join("state.sqlite.schema-77.backup.partial")
+            .exists()
+    );
+    assert!(!folder.join("state.sqlite.schema-77.backup.zst").exists());
     std::fs::remove_dir_all(folder).unwrap();
 }
 
