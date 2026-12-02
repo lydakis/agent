@@ -723,7 +723,9 @@ fn sent_uploads(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        sent.push(json!({"path": path, "name": name, "data": data}));
+        let mut part = json!({"path": path, "name": name});
+        part["data"] = Value::String(data);
+        sent.push(part);
     }
     Ok(sent)
 }
@@ -1940,33 +1942,42 @@ pub async fn answer(
                 ),
             ));
         }
-        let sent = match uploads.is_empty() {
-            true => Vec::new(),
-            false => {
-                let reach = reach.clone();
-                let read = tokio::task::spawn_blocking(move || {
-                    sent_uploads(&uploads, &reach, &agent_client::hidden::known())
-                });
-                (read.await)
-                    .map_err(|e| e.to_string())
-                    .and_then(|sent| sent)
-                    .map_err(|e| ("browser_refused", e))?
-            }
-        };
         let allowed = match offline(&reach, &lines, &steps).await {
             Ok(allowed) => allowed,
             Err(why) => return Ok(Value::String(why)),
+        };
+        let (sent, slot) = if uploads.is_empty() {
+            (Vec::new(), None)
+        } else {
+            let slot = crate::link::output_slot().await;
+            let reach = reach.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                sent_uploads(&uploads, &reach, &agent_client::hidden::known())
+                    .map(|sent| (sent, Some(slot)))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            match read {
+                Ok(sent) => sent,
+                Err(why) => {
+                    if let Some(step) = allowed {
+                        steps.ran(step, true).await;
+                    }
+                    return Err(("browser_refused", why));
+                }
+            }
         };
         let mut lent = json!({"commands": lines, "bot": call["bot"], "bot_id": record["bot_id"],
             "store": client.store().unwrap_or_default(), "carry": true});
         // Moved in, not copied: `json!` would copy its bytes on this thread.
         lent["uploads"] = Value::Array(sent);
-        let answer = crate::link::call(machine, NAME, lent, Some(&steps)).await;
+        let answer = crate::link::call_admitted(machine, NAME, lent, Some(&steps), slot).await;
         if let Some(step) = allowed {
             steps.ran(step, answer.is_err()).await;
         }
         return match answer {
-            Ok(answer) => Ok(landed(answer, &reach).await),
+            Ok((answer, slot)) => Ok(landed(answer, &reach, slot).await),
             Err(failed) => Err(failed),
         };
     }
@@ -2001,7 +2012,9 @@ pub async fn answer(
     // a side copy's, its source's.
     let bot = call["bot"].as_str().unwrap_or_default();
     let owner = crate::side_copy(&record).unwrap_or(bot);
-    drive(&lines, &reach, &session, owner, Browser::Own, &steps).await
+    Ok(drive(&lines, &reach, &session, owner, Browser::Own, &steps)
+        .await?
+        .0)
 }
 
 /// Answer a `browser` call the agent `bot` of the machine `from` made over
@@ -2015,7 +2028,8 @@ pub async fn lent(
     profile: &str,
     signins: BrowserSignins,
     steps: &crate::exec::Steps,
-) -> Result<Value, (&'static str, String)> {
+    slot: Option<crate::link::BulkSlot>,
+) -> Result<crate::link::Received, (&'static str, String)> {
     let lines = lines_of(&payload["commands"])?;
     if let Err(why) = crate::trusted::program(PROGRAM) {
         return Err(("browser_refused", why));
@@ -2044,6 +2058,7 @@ pub async fn lent(
         // Taken, not copied, off the tool host's one thread.
         let (uploads, session) = (payload["uploads"].take(), session.clone());
         move || {
+            let _slot = slot;
             let staged = stage_uploads(&uploads)?;
             hold_uploads(&session, &staged);
             Ok(staged)
@@ -3001,7 +3016,7 @@ async fn drive(
     owner: &str,
     browser: Browser,
     steps: &crate::exec::Steps,
-) -> Result<Value, (&'static str, String)> {
+) -> Result<crate::link::Received, (&'static str, String)> {
     let session = session.to_owned();
     let checked: Vec<Checked> = lines
         .iter()
@@ -3025,7 +3040,7 @@ async fn drive(
     // allow first, as a command of its that would reach it is.
     let allowed = match offline(reach, lines, steps).await {
         Ok(step) => step,
-        Err(why) => return Ok(Value::String(why)),
+        Err(why) => return Ok((Value::String(why), None)),
     };
     // A link's Chrome, found or started under the session's lock, as the
     // session takes a tab in it, so its own close in another call never
@@ -3067,7 +3082,7 @@ async fn drive(
     let mut parts: Vec<Value> = Vec::new();
     let mut text = String::new();
     let mut shown = 0;
-    let mut carried_bytes = 0;
+    let mut saves = PendingSaves::default();
     for (n, (line, command)) in lines.iter().zip(&checked).enumerate() {
         if lines.len() > 1 {
             text.push_str(&format!("$ {line}\n"));
@@ -3197,41 +3212,9 @@ async fn drive(
         }
         if reach.carry {
             for (path, file) in carried(&session, command, ok) {
-                // Never more read than the call may still carry, and one
-                // byte, whatever the file's size.
-                let room = CARRIED_BYTES - carried_bytes;
-                let read = tokio::task::spawn_blocking({
-                    let file = file.clone();
-                    move || {
-                        use std::io::Read;
-                        let mut bytes = Vec::new();
-                        let read = std::fs::File::open(&file).and_then(|opened| {
-                            opened.take(room as u64 + 1).read_to_end(&mut bytes)
-                        });
-                        let _ = std::fs::remove_file(&file);
-                        read.map(|_| bytes)
-                    }
-                });
                 said = said.replace(&*file.to_string_lossy(), &path);
-                match read
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()))
-                {
-                    Ok(bytes) if carried_bytes + bytes.len() > CARRIED_BYTES => {
-                        said.push_str(&format!(
-                            "\n{path}: not saved: a call carries back {} MB at most",
-                            CARRIED_BYTES >> 20
-                        ))
-                    }
-                    Ok(bytes) => {
-                        use base64::Engine;
-                        carried_bytes += bytes.len();
-                        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                        parts.push(json!({"type": "file", "path": path, "data": data}));
-                    }
-                    Err(e) => said.push_str(&format!("\n{path}: not saved: {e}")),
-                }
+                saves.0.push((parts.len(), path, file));
+                parts.push(Value::Null);
             }
         } else {
             for (goes, file) in carried(&session, command, ok) {
@@ -3302,17 +3285,70 @@ async fn drive(
     }
     let text = text.trim_end().to_owned();
     if parts.is_empty() {
-        return Ok(Value::String(text));
+        return Ok((Value::String(text), None));
     }
     if !text.is_empty() {
         parts.push(json!({"type": "text", "text": text}));
     }
     // Over a link, the whole answer is one line of it: past the longest
     // line, the other end would drop the link, not land the files.
-    if reach.carry && carried_bytes > 0 {
-        return Ok(fitted(parts, ANSWER_BYTES));
+    if saves.0.is_empty() {
+        return Ok((Value::Array(parts), None));
     }
-    Ok(Value::Array(parts))
+    // The commands and their gates are finished. The saved files stay on
+    // disk until there is room to materialize this reply.
+    drop(policy);
+    let slot = crate::link::output_slot().await;
+    tokio::task::spawn_blocking(move || {
+        saves.fill(&mut parts);
+        fitted(parts, ANSWER_BYTES).map(|value| (value, Some(slot)))
+    })
+    .await
+    .map_err(|e| ("browser_refused", e.to_string()))?
+    .map_err(|e| ("browser_refused", e.to_owned()))
+}
+
+#[derive(Default)]
+struct PendingSaves(Vec<(usize, String, PathBuf)>);
+
+impl PendingSaves {
+    fn fill(mut self, parts: &mut [Value]) {
+        use base64::Engine;
+        use std::io::Read;
+        let mut room = CARRIED_BYTES;
+        for (index, path, file) in self.0.drain(..) {
+            let mut bytes = Vec::new();
+            let read = std::fs::File::open(&file)
+                .and_then(|opened| opened.take(room as u64 + 1).read_to_end(&mut bytes));
+            let _ = std::fs::remove_file(file);
+            let why = match read {
+                Ok(n) if n <= room => {
+                    room -= n;
+                    let mut part = json!({"type": "file", "path": path});
+                    part["data"] =
+                        Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+                    parts[index] = part;
+                    continue;
+                }
+                Ok(_) => format!("a call carries back {} MB at most", CARRIED_BYTES >> 20),
+                Err(e) => e.to_string(),
+            };
+            parts[index] = json!({"type":"text", "text":format!("{path}: not saved: {why}")});
+        }
+    }
+}
+
+impl Drop for PendingSaves {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let abandoned = std::mem::take(&mut self.0);
+            tokio::task::spawn_blocking(move || {
+                for (_, _, file) in abandoned {
+                    let _ = std::fs::remove_file(file);
+                }
+            });
+        }
+    }
 }
 
 /// The most bytes of an answer that goes back over a link, with room for
@@ -3322,25 +3358,69 @@ const ANSWER_BYTES: usize = crate::link::LINE_BYTES - (64 << 10);
 /// `parts`, an answer carrying files back over a link, within `most`
 /// bytes as JSON: the last files it carries left out until it fits, each
 /// said not saved.
-fn fitted(mut parts: Vec<Value>, most: usize) -> Value {
-    let size = |parts: &Vec<Value>| serde_json::to_vec(parts).map_or(usize::MAX, |json| json.len());
-    let mut left_out = Vec::new();
-    while size(&parts) > most {
-        let Some(at) = parts.iter().rposition(|part| part["type"] == "file") else {
-            break;
-        };
-        let part = parts.remove(at);
-        left_out.push(format!(
+fn fitted(mut parts: Vec<Value>, most: usize) -> Result<Value, &'static str> {
+    // Count metadata and text once. File and image data are Sonny's own
+    // standard base64 strings: each byte adds one unescaped JSON byte.
+    let mut files = Vec::new();
+    let mut size = 1; // '['; each part's byte below pays for its comma or ']'.
+    for (index, part) in parts.iter_mut().enumerate() {
+        let data = part
+            .get_mut("data")
+            .map(|field| std::mem::replace(field, Value::String(String::new())));
+        let mut bytes = json_bytes(part) + 1;
+        if let Some(data) = data {
+            bytes += data.as_str().expect("browser part has base64 data").len();
+            part["data"] = data;
+        }
+        size += bytes;
+        if part["type"] == "file" {
+            files.push((index, bytes));
+        }
+    }
+    let mut omitted = Vec::new();
+    while size > most {
+        let (index, bytes) = files
+            .pop()
+            .ok_or("browser answer and its omitted-file notices exceed the link limit")?;
+        let part = parts[index].take();
+        let notice = format!(
             "{}: not saved: with the rest of the answer it is more than the link carries ({} MB)",
             part["path"].as_str().unwrap_or_default(),
             most >> 20
-        ));
+        );
+        size -= bytes;
+        size += if omitted.is_empty() {
+            json_bytes(&json!({"type": "text", "text": ""})) + 1
+        } else {
+            2
+        }; // escaped newline
+        size += json_bytes(&notice) - 2; // content between quotes
+        omitted.push(notice);
     }
-    if !left_out.is_empty() {
-        left_out.reverse();
-        parts.push(json!({"type": "text", "text": left_out.join("\n")}));
+    if !omitted.is_empty() {
+        parts.retain(|part| !part.is_null());
+        omitted.reverse();
+        let mut part = json!({"type": "text"});
+        part["text"] = Value::String(omitted.join("\n"));
+        parts.push(part);
     }
-    Value::Array(parts)
+    Ok(Value::Array(parts))
+}
+
+fn json_bytes(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).expect("browser part is JSON");
+    count.0
 }
 
 /// The files `command`, which ran in `session` over a link that carries
@@ -3376,7 +3456,7 @@ fn carried(session: &str, command: &Checked, ok: bool) -> Vec<(String, PathBuf)>
 /// `answer`, from another machine, with the files it carried back written
 /// where this agent named them, as far as its own reach lets it write
 /// them, and taken out of it: what it says, as a call here would.
-async fn landed(answer: Value, reach: &Reach) -> Value {
+async fn landed(answer: Value, reach: &Reach, slot: Option<crate::link::BulkSlot>) -> Value {
     let Value::Array(parts) = answer else {
         return answer;
     };
@@ -3385,6 +3465,7 @@ async fn landed(answer: Value, reach: &Reach) -> Value {
     }
     let reach = reach.clone();
     let landed = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         let mut kept = Vec::new();
         let mut unsaved = Vec::new();
         for part in parts {
@@ -3765,7 +3846,7 @@ mod tests {
         let file = |path: &str, size: usize| json!({"type": "file", "path": path, "data": "x".repeat(size)});
         let text = json!({"type": "text", "text": "✓ saved"});
         let parts = vec![text.clone(), file("a.pdf", 600), file("b.pdf", 600)];
-        let fitted = fitted(parts.clone(), 1_000);
+        let fitted = fitted(parts.clone(), 1_000).unwrap();
         let fitted = fitted.as_array().unwrap();
         assert_eq!(fitted[0], text);
         assert_eq!(fitted[1]["path"], "a.pdf");
@@ -3781,8 +3862,53 @@ mod tests {
         assert_eq!(fitted_all(parts.clone()), Value::Array(parts));
     }
 
+    #[test]
+    fn pending_saves_fill_their_original_parts_and_remove_the_staged_files() {
+        let dir = scratch("carry-parts");
+        let file = dir.join("first");
+        std::fs::write(&file, b"a").unwrap();
+        let mut parts = vec![
+            Value::Null,
+            json!({"type":"text","text":"between"}),
+            Value::Null,
+        ];
+        PendingSaves(vec![
+            (0, "a.pdf".into(), file.clone()),
+            (2, "b.pdf".into(), dir.join("missing")),
+        ])
+        .fill(&mut parts);
+        assert_eq!(
+            parts[0],
+            json!({"type":"file","path":"a.pdf","data":"YQ=="})
+        );
+        assert_eq!(parts[1]["text"], "between");
+        assert!(
+            parts[2]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("b.pdf: not saved:")
+        );
+        assert!(!file.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn omitted_file_names_and_base64_padding_count_toward_the_link_limit() {
+        let files: Vec<_> = (0..3)
+            .map(
+                |n| json!({"type":"file", "path": format!("file{n}\""), "data":"YQ==".repeat(100)}),
+            )
+            .collect();
+        let answer = fitted(files.clone(), 700).unwrap();
+        let bytes = serde_json::to_vec(&answer).unwrap().len();
+        assert_eq!(answer.as_array().unwrap().len(), 2);
+        assert_eq!(fitted(files.clone(), bytes).unwrap(), answer);
+        assert_ne!(fitted(files.clone(), bytes - 1).unwrap(), answer);
+        assert!(fitted(files, 10).is_err());
+    }
+
     fn fitted_all(parts: Vec<Value>) -> Value {
-        fitted(parts, ANSWER_BYTES)
+        fitted(parts, ANSWER_BYTES).unwrap()
     }
 
     #[test]
@@ -4160,7 +4286,7 @@ mod tests {
         ]);
         let said = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(landed(answer, &writer));
+            .block_on(landed(answer, &writer, None));
         assert_eq!(
             std::fs::read_to_string(real.join("shots/page.png")).unwrap(),
             "png"
@@ -4209,9 +4335,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "free");
         // A picture shown stays as it came.
         let shown = json!([{"type": "image", "data": "x"}]);
-        let kept = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(landed(shown.clone(), &writer));
+        let kept =
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(landed(shown.clone(), &writer, None));
         assert_eq!(kept, shown);
     }
 

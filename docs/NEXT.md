@@ -87,11 +87,16 @@ performance regression fixture. Human-readable logs remain a thin optional view.
 
 ## Immediate queue
 
-Sonny links (#1492, 2026-12-02): requests and replies carry their owned JSON
-payloads through the local socket and SSH envelopes. Blocking workers measure
-and encode payload lines so the tool host can route other calls during a browser
-upload or save. Long lines reserve their wire size before encoding and hold
-that space until written.
+Sonny links (#1492, 2026-12-02): the runtime routes owned call and reply
+payloads through the local socket and SSH envelopes. Small lines encode and
+decode inline. Large lines share up to two codec workers per process. A
+sender reserves space before encoding and charges the queued buffer until it
+is written. Both ends enforce the 48 MiB limit including the newline. Browser
+uploads acquire a slot before the files are read. Saves stay on disk until
+the commands finish and their reply has a slot. Fitting that reply counts
+base64 lengths and includes the notices for files left out.
+The [link transfer screen](../bench/link_transfer.py) times independent socket
+challenges while the relay forwards synthetic uploads and saves.
 
 The [Prime Intellect investigation](PRIME_INTELLECT.md) adds Prime Agent as a
 long-history reference and Verifiers v1 as a candidate evaluation adapter. It
