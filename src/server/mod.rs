@@ -1911,11 +1911,14 @@ fn confine(settings: &mut Settings, resolve: bool) -> Result<()> {
     settings.unix_sockets.dedup();
     Ok(())
 }
-/// Each of `paths` by its real path, as the sandbox sees it.
+/// Each of `paths` by its real path, as the sandbox sees it: what exists
+/// of it resolved and the rest appended, so a folder not made yet is kept
+/// as named, as Codex keeps a writable root it would skip, and each
+/// command takes it once it is there.
 fn writable_real(paths: &mut [String]) -> Result<()> {
     for path in paths {
-        let real = std::fs::canonicalize(&*path)
-            .map_err(|_| Error::with("path_not_found", path.clone()))?;
+        let real = agent_client::files::real(std::path::Path::new(&*path))
+            .ok_or_else(|| Error::with("path_not_found", path.clone()))?;
         *path = real
             .to_str()
             .ok_or(Error::with("path_not_utf8", path.clone()))?

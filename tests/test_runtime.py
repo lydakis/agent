@@ -1572,13 +1572,19 @@ class AnthropicRuntimeTests(unittest.TestCase):
         turn = client.request('submit', bot='Bob', request_id='f2', prompt='hello')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         self.assertEqual(model.requests.get(timeout=5)['max_tokens'], 4096)
-        # A writable folder gone since fails only a change to the sandbox.
+        # A writable folder gone since is kept as named, as Codex keeps a
+        # writable root it skips, through any change to the sandbox; one
+        # that can't be known without making it is refused.
         if shutil.which('bwrap') or sys.platform == 'darwin':
             gone = Path(tempfile.mkdtemp(dir=path))
             configure(settings={'sandbox': 'workspace-write', 'writable': [str(gone)]})
+            kept = inspect()['settings']['writable']
             gone.rmdir()
             self.assertEqual(configure(settings={'keep_turns': 2})['result']['changed'], ['keep_turns'])
-            self.assertEqual(configure(settings={'network': True})['error'], 'path_not_found')
+            self.assertEqual(configure(settings={'network': True})['result']['changed'], ['sandbox'])
+            self.assertEqual(inspect()['settings']['writable'], kept)
+            unknown = configure(settings={'writable': [f'{gone}/../x']})
+            self.assertEqual(unknown['error'], 'path_not_found')
 
     def test_what_a_declined_request_added_goes_on_as_a_note(self):
         client, model, path = self.start()
