@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::mpsc;
 
 /// The command session waiting on a call it made.
 pub struct Waiter {
@@ -39,7 +40,13 @@ impl Drop for Sending {
 /// A call a command made: its turn and its id.
 pub type Key = (i64, String);
 
-#[derive(Default)]
+/// What a call's watch over its time says: look at its time again, or it
+/// ran out unanswered.
+pub enum Lapse {
+    Check(Key),
+    Due(Key),
+}
+
 pub struct Called {
     /// The sessions a command's broker opened, with what launched it.
     launched: HashMap<u64, Arc<Launch>>,
@@ -48,9 +55,41 @@ pub struct Called {
     /// The last number a command's call was given: unique for the
     /// daemon's life, as a turn's calls are.
     next: u64,
+    /// What the watches over calls' time say, for the run loop; the
+    /// sender is kept here, so the channel never closes.
+    lapses: mpsc::UnboundedSender<Lapse>,
+    lapsed: mpsc::UnboundedReceiver<Lapse>,
+}
+
+impl Default for Called {
+    fn default() -> Self {
+        let (lapses, lapsed) = mpsc::unbounded_channel();
+        Called {
+            launched: HashMap::new(),
+            waiting: HashMap::new(),
+            next: 0,
+            lapses,
+            lapsed,
+        }
+    }
 }
 
 impl Called {
+    /// Where a call's watch over its time says what it found.
+    pub fn lapses(&self) -> mpsc::UnboundedSender<Lapse> {
+        self.lapses.clone()
+    }
+
+    /// What a watch over a call's time found next.
+    pub async fn lapsed(&mut self) -> Option<Lapse> {
+        self.lapsed.recv().await
+    }
+
+    /// Whether a command still waits on `key`.
+    pub fn waits(&self, key: &Key) -> bool {
+        self.waiting.contains_key(key)
+    }
+
     /// A session a command's broker opened for `launch`.
     pub fn open(&mut self, session: u64, launch: Arc<Launch>) {
         self.launched.insert(session, launch);

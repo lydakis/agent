@@ -4419,9 +4419,11 @@ still waits on ends: a step waiting on a gate is denied ("its command left
 the foreground"), the call's client is told with `tool_completed` carrying
 `error` (`command_left_foreground` or `caller_gone`) to stop, the command
 is answered that error, and the call's row in the trail ends `interrupted`
-once taken, `denied` before. A step its client already ran keeps its own
-row; one whose end never comes stays `unknown`. A bot's own socket may not
-send `call_output`. Schema 117 adds `answers.parent` and `answers.audit`;
+once taken, `denied` before. A call its client leaves unanswered past its
+time (the declared tool's `expire_ms`, its clock stopped while a step
+waits on a gate) ends the same way as `tool_unserved`. A step its client
+already ran keeps its own row; one whose end never comes stays `unknown`.
+A bot's own socket may not send `call_output`. Schema 117 adds `answers.parent` and `answers.audit`;
 `release/store_down.py` takes it back, dropping commands' calls.
 
 Protocol version 83 says who holds a call a turn parked on, and since when.

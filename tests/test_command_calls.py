@@ -163,6 +163,27 @@ class CommandCallTests(ModelFixture):
         late = client.request('tool_result', **self.key(call), output='late')
         self.assertEqual(late['error'], 'stale_turn')
 
+    def test_a_call_its_client_never_answers_ends_when_its_time_runs_out(self):
+        client = self.daemon()
+        created = client.request('create', bot='Lead', workspace=str(self.path),
+                                 declare=[dict(EXEC, expire_ms=1000)], tools=['echo', 'shell'])
+        self.assertIn('result', created, created)
+        self.model.call_script = [asking('out.txt')]
+        turn = client.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
+        [call] = self.made(client, 1)
+        # Never taken: past its time, the command is told, as the model
+        # is of a call of its own.
+        ended = self.events(client).receive(lambda m: m.get('event') == 'tool_completed'
+                                            and m['data'].get('call_id') == call['call_id'], timeout=10)
+        self.assertEqual(ended['data']['error'], 'tool_unserved')
+        self.assertEqual(client.finished(turn, timeout=20)['data']['status'], 'completed')
+        err = self.read('out.txt.err', until='exit=')
+        self.assertIn('tool_unserved', err)
+        self.assertIn('exit=2', err)
+        [row] = self.rows(client)
+        self.assertEqual(row['outcome'], 'denied')
+        self.assertEqual(client.request('take_call', **self.key(call))['error'], 'stale_turn')
+
     def test_a_reader_that_stops_draining_holds_its_call_back_until_a_cancel_frees_it(self):
         client, turn = self.start([asking('out.txt', stall=60)])
         [call] = self.made(client, 1)

@@ -1774,6 +1774,17 @@ struct Writing {
     credits: HashMap<u64, session::Credit>,
 }
 
+/// Why a command's own call ended before its client answered it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandEnd {
+    /// Its command left its call's foreground.
+    Left,
+    /// Its command's session closed.
+    Gone,
+    /// Its time ran out unanswered.
+    Lapsed,
+}
+
 /// Whom a client's write answers, and what the run loop does once it lands.
 struct Write {
     output: Output,
@@ -3633,8 +3644,16 @@ pub async fn run(config: Configuration) -> Result<()> {
                 // what it still waits on ends, and it is told why.
                 Some((turn, call)) = left_foreground.recv() => {
                     let ended = service.called.left(turn, &call);
-                    service.end_command_calls(ended, true);
+                    service.end_command_calls(ended, CommandEnd::Left);
                 }
+                // A command's call ran out of time unanswered.
+                Some(lapse) = service.called.lapsed() => match lapse {
+                    called::Lapse::Check(key) => service.watch_lapse(key),
+                    called::Lapse::Due(key) => {
+                        let ended = service.called.take(&key).map(|waiter| (key, waiter));
+                        service.end_command_calls(ended.into_iter().collect(), CommandEnd::Lapsed);
+                    }
+                },
                 // A client's write landed: answer it, and take its session's
                 // next request.
                 Some((session, write, done)) = service.writing.lane.next(), if !service.writing.lane.is_empty() => {
@@ -3729,7 +3748,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                             service.abandon_steps(id);
                             service.steps_session_closed(id);
                             let gone = service.called.close(id);
-                            service.end_command_calls(gone, false);
+                            service.end_command_calls(gone, CommandEnd::Gone);
                             if id == 0 && stdio_owner { break; }
                             continue;
                         }
@@ -5049,8 +5068,12 @@ impl Service {
         self.called.wait(key.clone(), waiter);
         if !launch.called() {
             let waiter = self.called.take(&key).into_iter();
-            self.end_command_calls(waiter.map(|w| (key.clone(), w)).collect(), true);
+            self.end_command_calls(waiter.map(|w| (key.clone(), w)).collect(), CommandEnd::Left);
+            return;
         }
+        // Its time runs out as the model's call's does, a step waiting on
+        // a gate stopping its clock: once it does, unanswered, it ends.
+        self.watch_lapse(key);
     }
     /// A command's call answered: the command waiting on it is given the
     /// result, after every line its client sent before.
@@ -5064,11 +5087,41 @@ impl Service {
     /// End the calls commands wait on that their commands no longer wait
     /// for: it left the foreground (`told`, and the command is told why),
     /// or its session closed.
-    fn end_command_calls(&mut self, ended: Vec<(called::Key, called::Waiter)>, told: bool) {
-        let (code, reason) = match told {
-            true => ("command_left_foreground", "its command left the foreground"),
-            false => ("caller_gone", "its command's session closed"),
+    /// Look at how long `key`'s call may still wait: the run loop is told
+    /// once its time ran out, or to look again when it may have. The watch
+    /// holds the store only while it looks, never while it sleeps.
+    fn watch_lapse(&mut self, key: called::Key) {
+        if !self.called.waits(&key) {
+            return;
+        }
+        let (store, lapses) = (self.store.clone(), self.called.lapses());
+        tokio::spawn(async move {
+            let (turn, id) = key.clone();
+            let due = store
+                .op("call_due", move |db| {
+                    db.command_call_due(turn, &id, now_ms())
+                })
+                .await;
+            drop(store);
+            match due {
+                Ok(Some(0)) => {
+                    let _ = lapses.send(called::Lapse::Due(key));
+                }
+                Ok(Some(wait_ms)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                    let _ = lapses.send(called::Lapse::Check(key));
+                }
+                Ok(None) | Err(_) => {}
+            }
+        });
+    }
+    fn end_command_calls(&mut self, ended: Vec<(called::Key, called::Waiter)>, why: CommandEnd) {
+        let (code, reason) = match why {
+            CommandEnd::Left => ("command_left_foreground", "its command left the foreground"),
+            CommandEnd::Gone => ("caller_gone", "its command's session closed"),
+            CommandEnd::Lapsed => ("tool_unserved", "its client did not answer it in time"),
         };
+        let told = why != CommandEnd::Gone;
         for ((turn, call_id), waiter) in ended {
             // A session gone writes nothing more: a line on its way to it
             // fails now, so its call's client is not held back.

@@ -13662,6 +13662,24 @@ impl Database {
         self.call_ended(turn, call_id);
         Ok(true)
     }
+    /// How long a command's own call may still wait for its answer: `0`
+    /// once its time ran out, a second at a time while a step of it waits
+    /// on a gate (which stops its clock), and none once it is answered or
+    /// gone.
+    pub fn command_call_due(&self, turn: i64, call_id: &str, now_ms: u64) -> Result<Option<u64>> {
+        let row: Option<(i64, bool)> = self
+            .conn
+            .prepare_cached(
+                "SELECT expires_ms,paused_ms IS NOT NULL FROM answers
+                 WHERE turn=? AND call_id=? AND parent IS NOT NULL AND output IS NULL",
+            )?
+            .query_row(params![turn, call_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(row.map(|(expires_ms, paused)| match paused {
+            true => 1000,
+            false => (expires_ms.max(0) as u64).saturating_sub(now_ms),
+        }))
+    }
     /// Answered calls still waiting for the client `tag` names, oldest
     /// first: at most `limit` and 256 KiB of them (or the one call, when it
     /// alone is larger). `next_after` continues the listing.
