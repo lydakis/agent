@@ -90,17 +90,26 @@ pub fn default_socket(store: &Path) -> Result<PathBuf> {
 /// for connections on, where its sandbox lets it make no Unix socket.
 pub const HANDED: &str = "AGENT_SOCKET_FD";
 
+/// The byte an asker writes once it holds a connection it was handed
+/// ([`ask`]); any other byte asks for one. The daemon keeps its own copy
+/// of each connection until then: macOS's socket garbage collector flushes
+/// a socket whose only references ride in messages, so one whose sender
+/// let go before the receiver held it can arrive empty and shut.
+pub const HELD: u8 = 1;
+
 /// How long a command waits for the daemon to hand it a connection.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const HANDED_WAIT_MS: i32 = 5000;
 
 /// A connection to the daemon at `socket` that it handed this command: in
 /// a Linux sandbox, whose seccomp filter refuses a command a Unix socket
 /// of its own, the daemon passes each command a descriptor (`HANDED`) on
 /// which it answers every request with a connection to the bot's own
-/// socket, as a broker hands a sandboxed renderer its channels. `None`
-/// when this command has none, or `socket` is not its daemon's.
-#[cfg(target_os = "linux")]
+/// socket, as a broker hands a sandboxed renderer its channels; on Linux
+/// and macOS alike, a command it runs for a call gets connections bound to
+/// that call this way. `None` when this command has none, or `socket` is
+/// not its daemon's.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn handed(socket: &Path) -> std::io::Result<Option<std::os::unix::net::UnixStream>> {
     let Some(fd) = (std::env::var(HANDED).ok()).and_then(|fd| fd.parse::<i32>().ok()) else {
         return Ok(None);
@@ -130,11 +139,11 @@ pub fn handed(socket: &Path) -> std::io::Result<Option<std::os::unix::net::UnixS
 
 /// A connection asked for on `fd`, a descriptor that answers each byte
 /// with one ([`hand`]): the daemon's, or its proxy's.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn ask(fd: i32) -> std::io::Result<std::os::unix::net::UnixStream> {
     use std::os::fd::FromRawFd;
     // SAFETY: the byte outlives the call.
-    let sent = unsafe { libc::send(fd, [0u8].as_ptr().cast(), 1, libc::MSG_NOSIGNAL) };
+    let sent = unsafe { libc::send(fd, [0u8].as_ptr().cast(), 1, NO_SIGNAL) };
     if sent < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -163,6 +172,10 @@ pub fn ask(fd: i32) -> std::io::Result<std::os::unix::net::UnixStream> {
         }
         match received(fd)? {
             Received::Stream(stream) => {
+                // Held now: the daemon may let its copy go. A daemon gone
+                // keeps none to let go.
+                // SAFETY: the byte outlives the call.
+                unsafe { libc::send(fd, [HELD].as_ptr().cast(), 1, NO_SIGNAL) };
                 // SAFETY: the descriptor came over SCM_RIGHTS and is ours.
                 return Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(stream) });
             }
@@ -173,9 +186,23 @@ pub fn ask(fd: i32) -> std::io::Result<std::os::unix::net::UnixStream> {
     }
 }
 
-/// Whether `fd` is still the descriptor the daemon hands connections on:
-/// a Unix socket of packets. Once closed, its number may name anything.
+/// What keeps a write to a peer gone from raising SIGPIPE: a flag on
+/// Linux; on macOS the daemon set `SO_NOSIGPIPE` on the descriptor.
 #[cfg(target_os = "linux")]
+const NO_SIGNAL: libc::c_int = libc::MSG_NOSIGNAL;
+#[cfg(target_os = "macos")]
+const NO_SIGNAL: libc::c_int = 0;
+
+/// The kind of socket the daemon hands connections on: packets on Linux,
+/// a stream on macOS, which has no packets for a Unix socket.
+#[cfg(target_os = "linux")]
+const HANDING: libc::c_int = libc::SOCK_SEQPACKET;
+#[cfg(target_os = "macos")]
+const HANDING: libc::c_int = libc::SOCK_STREAM;
+
+/// Whether `fd` is still the descriptor the daemon hands connections on:
+/// a Unix socket of its kind. Once closed, its number may name anything.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn handing(fd: i32) -> bool {
     let option = |name| {
         let mut value: libc::c_int = 0;
@@ -192,17 +219,33 @@ fn handing(fd: i32) -> bool {
         };
         (got == 0).then_some(value)
     };
-    option(libc::SO_DOMAIN) == Some(libc::AF_UNIX)
-        && option(libc::SO_TYPE) == Some(libc::SOCK_SEQPACKET)
+    // macOS has no SO_DOMAIN: its socket's address family says.
+    #[cfg(target_os = "linux")]
+    let unix = option(libc::SO_DOMAIN) == Some(libc::AF_UNIX);
+    #[cfg(target_os = "macos")]
+    let unix = {
+        // SAFETY: a zeroed sockaddr_storage and its length, for the call.
+        let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let got = unsafe {
+            libc::getsockname(
+                fd,
+                (&mut address as *mut libc::sockaddr_storage).cast(),
+                &mut length,
+            )
+        };
+        got == 0 && libc::c_int::from(address.ss_family) == libc::AF_UNIX
+    };
+    unix && option(libc::SO_TYPE) == Some(HANDING)
 }
 
 /// Elsewhere a sandbox reaches the bot's own socket by its path.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn handed(_socket: &Path) -> std::io::Result<Option<std::os::unix::net::UnixStream>> {
     Ok(None)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum Received {
     Stream(i32),
     /// An answer without a connection: the daemon could not open one.
@@ -213,7 +256,7 @@ enum Received {
 }
 
 /// One answer on `fd`, without waiting.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn received(fd: i32) -> std::io::Result<Received> {
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec {
@@ -228,14 +271,12 @@ fn received(fd: i32) -> std::io::Result<Received> {
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = std::mem::size_of_val(&control) as _;
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let flags = libc::MSG_DONTWAIT;
     // SAFETY: every buffer the header names outlives the call.
-    let read = unsafe {
-        libc::recvmsg(
-            fd,
-            &mut message,
-            libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC,
-        )
-    };
+    let read = unsafe { libc::recvmsg(fd, &mut message, flags) };
     if read < 0 {
         let error = std::io::Error::last_os_error();
         return match error.kind() {
@@ -254,6 +295,9 @@ fn received(fd: i32) -> std::io::Result<Received> {
             && (*header).cmsg_type == libc::SCM_RIGHTS
         {
             let stream = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<i32>());
+            // macOS takes no MSG_CMSG_CLOEXEC: closed on exec here.
+            #[cfg(target_os = "macos")]
+            libc::fcntl(stream, libc::F_SETFD, libc::FD_CLOEXEC);
             return Ok(Received::Stream(stream));
         }
     }
@@ -262,7 +306,7 @@ fn received(fd: i32) -> std::io::Result<Received> {
 
 /// Answer one request on `fd` with `stream`, or, with none, an answer that
 /// says the daemon could not open one.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn hand(fd: i32, stream: Option<i32>) -> std::io::Result<()> {
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec {
@@ -287,7 +331,7 @@ pub fn hand(fd: i32, stream: Option<i32>) -> std::io::Result<()> {
         }
     }
     // SAFETY: every buffer the header names outlives the call.
-    let sent = unsafe { libc::sendmsg(fd, &message, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+    let sent = unsafe { libc::sendmsg(fd, &message, NO_SIGNAL | libc::MSG_DONTWAIT) };
     if sent < 0 {
         return Err(std::io::Error::last_os_error());
     }

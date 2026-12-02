@@ -144,7 +144,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 108;
+pub const PROTOCOL: u64 = 109;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -552,8 +552,11 @@ impl Client {
                 &format!("{}: {error}", socket.display()),
             )
         };
-        // Only the Linux sandbox broker can require a blocking read.
-        let handed = if cfg!(target_os = "linux") && std::env::var_os(socket::HANDED).is_some() {
+        // Only a sandbox broker (Linux, or macOS for a command run for a
+        // call) can require a blocking read.
+        let handed = if cfg!(any(target_os = "linux", target_os = "macos"))
+            && std::env::var_os(socket::HANDED).is_some()
+        {
             let path = socket.to_owned();
             tokio::task::spawn_blocking(move || socket::handed(&path))
                 .await

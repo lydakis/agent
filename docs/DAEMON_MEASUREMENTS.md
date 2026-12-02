@@ -14749,3 +14749,82 @@ against head 52e28ea, alternating rounds (medians):
   Linux and then looked again for a link, which cost about 2 µs a policy
   with one root and 35 µs with 20 (`Policy::new` timed alone, release,
   2,000 builds a sample). The build measured here does main's work.
+
+## `sonny mcp exec` through the agent's own exec (#1527)
+
+2026-12-02, Linux container (4 cores), release builds of main 53d5bec and
+this branch, alternating. A command an agent's sandbox runs in the
+foreground of a call now reaches the daemon by sessions bound to that
+call, and `sonny mcp exec` in it runs its script as the agent's own
+`exec` (the daemon's `call`), in the tool host, on the servers the host
+keeps warm. Objective: a sandboxed command's script reaches its agent's
+MCP servers at all, gated and recorded as the model's `exec` is, and no
+slower than the command starting them itself. Guardrails: the perf gate
+set even, the store's work per turn unchanged.
+
+`bench.mcp_exec_through`: one sandboxed bot's foreground `shell` call
+runs a one-call script (`mcp__test__echo`) 20 times each way, alternating,
+timed inside the sandbox from the command's start to its exit. Through:
+the agent's `exec`. Own: `AGENT_SOCKET_FD` unset, so the command starts
+the test server itself and lists from the listing it keeps, as
+`sonny mcp exec` did before. The first run of each way warms what it
+keeps and is not counted.
+
+| Idle agents beside it | Way | p50, ms | p90, ms | Range, ms |
+| ---: | --- | ---: | ---: | ---: |
+| 0 (3 runs) | through | 20.4, 20.5, 22.6 | 21.7, 23.3, 25.7 | 17.8 to 42.8 |
+| 0 (3 runs) | own | 36.7, 38.4, 37.7 | 45.3, 43.8, 48.7 | 33.0 to 59.9 |
+| 5,000 (2 runs) | through | 16.7, 16.8 | 19.9, 21.1 | 14.4 to 30.5 |
+| 5,000 (2 runs) | own | 36.5, 36.4 | 46.4, 47.8 | 32.0 to 57.9 |
+
+- **Through is about half the own run's time**, and 5,000 idle agents
+  beside it change neither (the faster through runs at 5,000 are the
+  machine, not the fleet: no step of the path looks at other bots).
+- **The own run here is the best case.** The test server is a Python
+  script that answers at once. A real server's start (an `npx` package,
+  a Python virtualenv, a container) is paid by every own run, and by the
+  through run only when the host first starts it; the round trip through
+  the agent stays where it is.
+- What a through run is: the `sonny` process, one byte on the broker and
+  a session the daemon opens for it, `call` decided and recorded (one
+  `answers` row and one audit row, deleted and kept as a step), the host's
+  take, its script on its warm server, a `call_output` relayed to the
+  command, the answer.
+
+Perf gate set, two alternating rounds per side (medians):
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 48.947 | 47.693 | -2.6% |
+| admission | burst submit p99, ms | 6.334 | 5.728 | -9.6% |
+| completion | release to terminal p99, ms | 14.01 | 15.56 | +11.1% |
+| footprint | idle RSS, MiB | 18.223 | 18.355 | +0.7% |
+| footprint | per idle bot, KiB | 1.768 | 1.884 | +6.6% |
+| footprint | RSS after a turn each, MiB | 33.166 | 33.719 | +1.7% |
+| footprint | CPU per turn, ms | 0.961 | 0.972 | +1.1% |
+| footprint | written to disk per turn, KiB | 43.05 | 44.312 | +2.9% |
+| sonny | lookout CPU per 1k deltas at 10x1, ms | 50.0 | 37.5 | -25.0% |
+| sonny | lookout CPU per 1k deltas at 10x10, ms | 9.375 | 8.125 | -13.3% |
+| sonny | lookout CPU per 1k deltas at 10x100, ms | 5.25 | 4.875 | -7.1% |
+| sonny | lookout CPU per 1k deltas at 100x10, ms | 7.44 | 7.56 | +1.6% |
+| sonny | lookout seated at 100x10, s | 0.1 | 0.1 | +0.0% |
+| sonny | lookout note p95 at 10x100, ms | 2156.5 | 2121.5 | -1.6% |
+| sonny | lookout note p95 at 100x10, ms | 2166.5 | 2247.0 | +3.7% |
+| sonny | quiet window CPU, ms/s | 0.58 | 0.58 | +0.0% |
+| sonny | quiet window RSS, MiB | 33.35 | 32.2 | -3.4% |
+| sonny | sky replay CPU per 1k lines, ms | 11.81 | 12.055 | +2.1% |
+| sonny | sky replay RSS, MiB | 78.25 | 78.75 | +0.6% |
+| lifecycle | CPU, s | 0.725 | 0.695 | -4.1% |
+| lifecycle | p95 turn, ms | 593.949 | 593.389 | -0.1% |
+| lifecycle | peak RSS, MiB | 27.752 | 27.516 | -0.9% |
+
+- **No store work changed:** the gate's per-turn counts are equal on every
+  bench. What a command that makes no call costs now: a sandboxed
+  foreground command of a bot with a socket of its own carries an opener
+  bound to its call and a hold on the foreground (two `Arc`s and a flag);
+  an unsandboxed one, or one with no daemon socket, carries nothing new.
+- **The completion, per-bot and disk rows are noise**; their per-run
+  ranges overlap: completion p99 11.8 to 17.6 on main, 11.9 to 17.2 on
+  head; per idle bot 1.66 to 2.04 against 1.76 to 1.95 KiB; written per
+  turn 41.4 to 43.9 against 41.6 to 47.8 KiB.
+- The daemon binary is 156 KiB larger (26.92 to 27.08 MB), Sonny's 66 KiB.

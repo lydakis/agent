@@ -16104,6 +16104,9 @@ impl App {
                     };
                 }
             }
+            // A call a command made shows as its command does: its own
+            // lines go to that command.
+            "tool_started" | "tool_completed" if data["parent"].is_string() => {}
             "tool_started" if data["name"] == reactions::TOOL => {
                 // Counted once it completes, and drawn when the turn ends,
                 // so one taken off again is never drawn; one naming another

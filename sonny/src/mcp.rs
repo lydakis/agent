@@ -998,7 +998,7 @@ sonny mcp add NAME --url URL [--bearer-token-env-var VAR | --sigv4 SERVICE --reg
 sonny mcp remove NAME
 sonny mcp import [--yes | --json]
 sonny mcp tool
-sonny mcp exec (SCRIPT | -)
+sonny mcp exec [--read-only] (SCRIPT | -)
 sonny mcp events NAME [CONFIG]";
 
 /// `sonny mcp`: the person's servers, as `codex mcp` keeps Codex's, in
@@ -1007,6 +1007,20 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     if asks_help(args) {
         println!("{USAGE}");
         return Ok(());
+    }
+    match args {
+        // A script against the servers, outside any agent, as a source's
+        // command runs one: each server on one connection for the whole
+        // script. From stdin when it is `-`. A command its agent's sandbox
+        // runs in the foreground of a call runs it as its agent's own
+        // `exec` instead, each call put to the agent's gate, with no HOME
+        // of its own needed. `--read-only` shows it only the tools a
+        // server marks read-only.
+        [verb, flag, script] if verb == "exec" && flag == "--read-only" => {
+            return exec_cli(script, true);
+        }
+        [verb, script] if verb == "exec" => return exec_cli(script, false),
+        _ => {}
     }
     let path = agent_client::config::path().ok_or("no HOME")?;
     match args.split_first() {
@@ -1092,30 +1106,6 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         Some((verb, [name, config @ ..])) if verb == "events" && config.len() <= 1 => {
             crate::mcp_events::cli(name, config.first().map(String::as_str))
         }
-        // A script against the servers, outside any agent, as a source's
-        // command runs one: each server on one connection for the whole
-        // script. From stdin when it is `-`.
-        Some((verb, [script])) if verb == "exec" => {
-            let script = match script.as_str() {
-                "-" => {
-                    let mut read = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut read)
-                        .map_err(|e| format!("reading the script: {e}"))?;
-                    read
-                }
-                script => script.to_owned(),
-            };
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?
-                .block_on(async {
-                    let hub = Hub::for_command();
-                    let ran = crate::exec::printed(&hub, &script).await;
-                    hub.stop().await;
-                    ran
-                })
-        }
         Some((verb, [name])) if verb == "remove" => {
             let servers = agent_client::config::read(&path)?.sonny.mcp_servers;
             if !servers.contains_key(name) {
@@ -1127,6 +1117,39 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// `sonny mcp exec`: `script`, or stdin's when it is `-`, run through the
+/// agent's own `exec` when a command of its sandbox asks in the foreground
+/// of a call, else against the servers here; shown only the tools a server
+/// marks read-only when `read_only`.
+fn exec_cli(script: &str, read_only: bool) -> Result<(), String> {
+    let script = match script {
+        "-" => {
+            let mut read = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut read)
+                .map_err(|e| format!("reading the script: {e}"))?;
+            read
+        }
+        script => script.to_owned(),
+    };
+    let script = match read_only {
+        true => crate::exec::read_only(&script)?,
+        false => script,
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(async {
+            if let Some(ran) = crate::exec::through_agent(&script).await {
+                return ran;
+            }
+            let hub = Hub::for_command();
+            let ran = crate::exec::printed(&hub, &script).await;
+            hub.stop().await;
+            ran
+        })
 }
 
 /// Whether `args` ask for the usage: `--help` or `-h` before any `--`,

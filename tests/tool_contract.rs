@@ -1762,6 +1762,7 @@ async fn a_terminal_takes_typed_input_and_reports_its_end() {
         socket: None,
         capability: None,
         listening: None,
+        launched: None,
         helper: None,
         sockets: Vec::new(),
         walled: Vec::new(),

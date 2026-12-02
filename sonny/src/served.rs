@@ -1689,6 +1689,13 @@ impl Server {
                     }
                 }
             }
+            // A command's call it ended: its command left the foreground
+            // or went, so what the call runs stops.
+            Some("tool_completed")
+                if event["data"]["parent"].is_string() && event["data"]["error"].is_string() =>
+            {
+                self.serving.lock().unwrap().stop(&key());
+            }
             // A call of Sonny's a message lifted waits on past its turn.
             Some("call_lifted") if event["data"]["waits_for"] == "answer" => {
                 self.serving.lock().unwrap().lifted.insert(key());
@@ -2393,6 +2400,10 @@ async fn script(
         call["turn"].as_i64().unwrap_or(0),
         str_of(&call["call_id"]),
     );
+    // A command's, through `sonny mcp exec`: its lines go to it.
+    if call["parent"].is_string() {
+        return commanded(hub, client, call, &bot, input, steps.of_command()).await;
+    }
     // On the machine its options line names, against that machine's
     // servers, with this agent's gate asked what they ask first.
     if let Ok(crate::exec::Script {
@@ -2421,6 +2432,63 @@ async fn script(
     crate::exec::answer(hub, &bot, input, running(call), Some(steps), journal)
         .await
         .map_err(|e| ("exec_refused", e))
+}
+
+/// Lines of a command's script held on their way to it, beyond the one
+/// its daemon is sending: a command that reads slowly holds its script
+/// back this far behind.
+const COMMAND_LINES: usize = 16;
+
+/// Answer an `exec` call a command made through `sonny mcp exec`: the
+/// script's tools are the MCP servers' alone, and each line it says is
+/// sent to the command through the daemon as it is said, the next waiting
+/// until the command's session took this one. Stopping the call stops
+/// the script, whatever it waits on.
+async fn commanded(
+    hub: &crate::mcp::Hub,
+    client: &Arc<Client>,
+    call: &Value,
+    bot: &str,
+    input: &str,
+    steps: crate::exec::Steps,
+) -> Result<Value, (&'static str, String)> {
+    let (lines, said) = std::sync::mpsc::sync_channel::<String>(COMMAND_LINES);
+    let (sender, mut taken) = tokio::sync::mpsc::channel::<String>(1);
+    // The script says its lines on a thread of its own, off any runtime
+    // it could wait in: this one hands them on, and goes once either end
+    // does, which ends the other's wait.
+    std::thread::Builder::new()
+        .name("exec-lines".into())
+        .spawn(move || {
+            while let Ok(line) = said.recv() {
+                if sender.blocking_send(line).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| ("exec_refused", e.to_string()))?;
+    let base = json!({"bot": call["bot"], "turn": call["turn"], "call_id": call["call_id"]});
+    // A line the command never got fails the call, whatever the script
+    // said after it: dropping `taken` ends the script's lines too.
+    let sent = async move {
+        while let Some(text) = taken.recv().await {
+            let mut line = base.clone();
+            line["text"] = json!(text);
+            if let Err(error) = client.request("call_output", line).await {
+                return Err(error.to_string());
+            }
+        }
+        Ok(())
+    };
+    let ran = crate::exec::streamed(hub, bot, input, running(call), steps, lines);
+    let (answer, sent) = tokio::join!(ran, sent);
+    if let Err(error) = sent {
+        return Err((
+            "exec_refused",
+            format!("a line did not reach the command: {error}"),
+        ));
+    }
+    answer.map_err(|e| ("exec_refused", e))
 }
 
 /// Answer a `browser` call in the host, whose browsers stay up between
