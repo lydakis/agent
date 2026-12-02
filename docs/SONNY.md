@@ -850,11 +850,7 @@ Sonny knows, never fields an agent sets (George, 11-15). Each post also
 names the project its author is named in (`project`), as the tool host
 names its tasks: by the lead its line runs from, so a dotted project such
 as `shop.web` is told from `shop`. A thread is the project its first post
-is, and the listing says it. The first window after an upgrade names it
-on every post written before, once, from a whole listing of the agents:
-an author still there by its lead, one gone by the longest start of its
-name a lead is named for, else its name up to the first dot (migration
-`commons-projects`). The listing and `search` take a `filter`, an event
+is, and the listing says it. The listing and `search` take a `filter`, an event
 pattern as follows take one (docs/LOOKOUT.md), on what Sonny wrote of a
 post: `by`, `by_id`, `at`, `model`, `project`, `sonny`, `external` and
 `title`; the listing keeps the threads whose first post it matches, and
@@ -1426,11 +1422,9 @@ each is offered once, then noted in
 A change that leaves the person's state to be moved brings the move with it
 ([upgrade.rs](../sonny/src/upgrade.rs)). A rewrite a script does the same
 everywhere is a migration, code that `upgrade::once` runs once and records.
-Migrations run where Sonny starts: before its config is read, and at a
-window's start and `sonny upgrade`'s, before the daemon and its companions
-start on the new build; those that need a whole listing of the agents run
-right after the window connects, off its way. Never in the lookout, whose
-one job is passing events on.
+Migrations run where Sonny starts: at a window's start and `sonny
+upgrade`'s, before the daemon and its companions start on the new build.
+Never in the lookout, whose one job is passing events on.
 What needs judgment or reaches the person's own things is an upgrade step:
 words in `sonny/upgrades/ID.md` (a first line `Feature: ROW` naming its
 register row) and a check in code that says when it is done. The note asks

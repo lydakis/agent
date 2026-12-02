@@ -29,18 +29,11 @@ const KEYS: [&str; 13] = [
     "task_in",
     "subfolders",
 ];
-/// The migration that renames a project file's `threads_*` keys, as
-/// 0.9 wrote them, to the `task_*` they are since 0.10.0 (`rename_task_keys`):
-/// Sonny runs it once for each file, before it first reads it, until it
-/// retires (Sonny's `upgrade::MIGRATIONS`).
-pub const TASK_KEYS: &str = "project-task-keys";
-/// The migration that renames a project file's `coordinator` key, as
-/// 0.9 and the first 0.10.0 builds wrote it, to `lead` (`rename_lead_key`),
-/// run as [`TASK_KEYS`] is.
-pub const LEAD_KEY: &str = "project-lead-key";
-/// The key before, and its name since.
+/// The lead's key before 0.10.0, and its name since, which a read of the
+/// old key names.
 const LEAD_RENAMED: [(&str, &str); 1] = [("coordinator", "lead")];
-/// Each key before 0.10.0, and its name since.
+/// Each task key before 0.10.0, and its name since, which a read of the
+/// old key names.
 const RENAMED: [(&str, &str); 5] = [
     ("threads_model", "task_model"),
     ("threads_effort", "task_effort"),
@@ -48,74 +41,6 @@ const RENAMED: [(&str, &str); 5] = [
     ("threads_profile", "task_profile"),
     ("threads_in", "task_in"),
 ];
-
-/// `text`, the project file parsed as `table`, with the keys `keys`
-/// names renamed in place, comments and order kept; none when it has
-/// none, or when the renamed file would not read as the same settings
-/// (a key in quotes, a line the rename does not find), which is then
-/// refused as an unknown key.
-fn renamed_keys(text: &str, table: &toml::Table, keys: &[(&str, &str)]) -> Option<String> {
-    if !keys.iter().any(|(old, _)| table.contains_key(*old)) {
-        return None;
-    }
-    let renamed: String = (text.split_inclusive('\n'))
-        .map(|line| {
-            let start = line.len() - line.trim_start().len();
-            let rest = &line[start..];
-            let found = keys.iter().find(|(old, _)| {
-                rest.strip_prefix(old)
-                    .is_some_and(|after| after.trim_start().starts_with('='))
-            });
-            match found {
-                Some((old, new)) => format!("{}{new}{}", &line[..start], &rest[old.len()..]),
-                None => line.to_owned(),
-            }
-        })
-        .collect();
-    let after: toml::Table = renamed.parse().ok()?;
-    let mut expected = table.clone();
-    for (old, new) in keys {
-        if let Some(value) = expected.remove(*old)
-            && expected.insert((*new).to_owned(), value).is_some()
-        {
-            return None;
-        }
-    }
-    (after == expected).then_some(renamed)
-}
-
-/// The project file in `dir` with its `threads_*` keys renamed `task_*`
-/// (`TASK_KEYS`), written in place: whether it renamed them. A file with
-/// none renames nothing; one that does not parse, or would not read as the
-/// same settings renamed, is left as it is, for `read` to refuse.
-pub fn rename_task_keys(dir: &Path) -> bool {
-    rename_keys(dir, &RENAMED)
-}
-
-/// The project file in `dir` with its `coordinator` key renamed `lead`
-/// (`LEAD_KEY`), as [`rename_task_keys`] renames.
-pub fn rename_lead_key(dir: &Path) -> bool {
-    rename_keys(dir, &LEAD_RENAMED)
-}
-
-fn rename_keys(dir: &Path, renamed: &[(&str, &str)]) -> bool {
-    let path = dir.join(FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    let Ok(table) = text.parse::<toml::Table>() else {
-        return false;
-    };
-    let Some(renamed) = renamed_keys(&text, &table, renamed) else {
-        return false;
-    };
-    let temp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-    let written = std::fs::write(&temp, &renamed).and_then(|()| std::fs::rename(&temp, &path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    written.is_ok()
-}
 
 /// Where a project's tasks work: each in its own worktree, or all in
 /// the project folder.
@@ -1118,46 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn a_files_threads_keys_become_task_keys_in_their_own_step() {
-        let dir = root("task-keys");
-        std::fs::create_dir_all(dir.join(".agents")).unwrap();
-        // No file yet: nothing to rename.
-        assert!(!rename_task_keys(&dir));
-        let before = "# mine\nname = \"demo\"\n  threads_model = \"a/b\" # pinned\nthreads_effort=\"high\"\nthreads_in = \"project\"\n";
-        std::fs::write(dir.join(FILE), before).unwrap();
-        // Reading alone renames nothing: the old key is refused by name.
-        let error = read(&dir).unwrap_err();
-        assert!(
-            error.contains("unknown key threads_effort: it is called task_effort now"),
-            "{error}"
-        );
-        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), before);
-        assert!(rename_task_keys(&dir));
-        assert_eq!(
-            std::fs::read_to_string(dir.join(FILE)).unwrap(),
-            "# mine\nname = \"demo\"\n  task_model = \"a/b\" # pinned\ntask_effort=\"high\"\ntask_in = \"project\"\n"
-        );
-        let info = read(&dir).unwrap();
-        assert_eq!(
-            (&info["task_model"], &info["task_effort"], &info["task_in"]),
-            (&json!("a/b"), &json!("high"), &json!("project"))
-        );
-        // A renamed file has nothing left to rename.
-        assert!(!rename_task_keys(&dir));
-        // Both names at once read as two settings: left as it was.
-        let both = "name = \"demo\"\nthreads_model = \"a/b\"\ntask_model = \"c/d\"\n";
-        std::fs::write(dir.join(FILE), both).unwrap();
-        assert!(!rename_task_keys(&dir));
-        assert!(
-            read(&dir)
-                .unwrap_err()
-                .contains("unknown key threads_model")
-        );
-        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), both);
-        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
-    }
-
-    #[test]
     fn an_invalid_file_is_an_error_not_the_defaults() {
         let dir = root("invalid");
         std::fs::create_dir_all(dir.join(".agents")).unwrap();
@@ -1223,22 +1108,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read(&dir).unwrap()["model"], "alpha/one");
-        // The key the lead had before says its new name, and is renamed
-        // in its own step.
-        let before = "name = \"demo\"\ncoordinator = \"demo.lead\"\n";
-        std::fs::write(dir.join(FILE), before).unwrap();
+        // The keys the lead and tasks had before 0.10.0 say their new
+        // names.
+        std::fs::write(
+            dir.join(FILE),
+            "name = \"demo\"\ncoordinator = \"demo.lead\"\n",
+        )
+        .unwrap();
         assert!(
             read(&dir)
                 .unwrap_err()
                 .ends_with("unknown key coordinator: it is called lead now")
         );
-        assert!(rename_lead_key(&dir));
-        assert_eq!(
-            std::fs::read_to_string(dir.join(FILE)).unwrap(),
-            "name = \"demo\"\nlead = \"demo.lead\"\n"
+        std::fs::write(
+            dir.join(FILE),
+            "name = \"demo\"\nthreads_effort = \"high\"\n",
+        )
+        .unwrap();
+        assert!(
+            read(&dir)
+                .unwrap_err()
+                .ends_with("unknown key threads_effort: it is called task_effort now")
         );
-        assert_eq!(read(&dir).unwrap()["lead"], "demo.lead");
-        assert!(!rename_lead_key(&dir));
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 }

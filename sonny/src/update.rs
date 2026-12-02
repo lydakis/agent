@@ -536,7 +536,7 @@ fn finish(last: Last, store: &Path, socket: &Path) -> Result<(), String> {
     let installed = matches!(last, Last::From(_));
     // Sonny's own files migrated before the daemon and its companions
     // start on this build.
-    crate::upgrade::at_start(store);
+    crate::upgrade::at_start();
     let (replaced, failing) = runtime.block_on(switch_daemon(store, socket, installed))?;
     // Sonny's own agent-browser and agent-desktop at the versions this
     // build's tools list, before the skills they serve are written again.

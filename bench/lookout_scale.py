@@ -327,7 +327,7 @@ class Bench:
         folder = Path(str(self.store) + '.lookout')
         folder.mkdir(exist_ok=True)
         for p in range(self.args.projects):
-            tasks = {'name': 'tasks', 'tasks_of': [f'p{p}.lead'], 'bots': [f'p{p}.*']}
+            tasks = {'name': 'tasks', 'tasks_of': [f'p{p}.lead'], 'agents': [f'p{p}.*']}
             # Benches that set up through this one may say nothing of rules.
             if getattr(self.args, 'rules', False):
                 # Every event built and matched, none held or dropped: the
