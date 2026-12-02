@@ -27,6 +27,9 @@ pub const IDLE: Duration = Duration::from_secs(600);
 /// unless its config says otherwise.
 const START: Duration = Duration::from_secs(30);
 const CALL: Duration = Duration::from_secs(60);
+/// How long a stdio server has to end once its stdin is closed before it
+/// is killed.
+const GRACE: Duration = Duration::from_secs(2);
 /// The last lines a stdio server wrote to stderr, for when it fails, and
 /// the bytes of each kept: a server that writes megabytes with no newline
 /// costs no more than one that writes a line.
@@ -93,8 +96,9 @@ struct Live {
     /// The events it offers, as `events/list` gives them.
     events: Arc<[Value]>,
     instructions: Option<String>,
-    /// A stdio server's process group, stopped with it.
-    group: Option<u32>,
+    /// What ends a stdio server: its process group, or its process alone
+    /// when it runs in its command's group.
+    group: Option<Target>,
 }
 
 /// What is known of a server: its tools and instructions, from its last
@@ -126,11 +130,17 @@ impl Hub {
 
     /// The person's servers for a command, `sonny mcp exec`: each stdio
     /// server in the command's own process group, so whatever stops the
-    /// command stops them, as a source's command is stopped by its group.
+    /// command stops them, as a source's command is stopped by its group;
+    /// and the command, ending, stops each it started.
     pub fn for_command() -> Hub {
+        Hub::in_command(cache_dir())
+    }
+
+    /// `for_command`, its listings kept in `cache`.
+    pub(crate) fn in_command(cache: Option<PathBuf>) -> Hub {
         Hub(Arc::new(Inner {
             slots: Mutex::default(),
-            cache: cache_dir(),
+            cache,
             catalogs: Mutex::default(),
             config: Mutex::default(),
             grouped: false,
@@ -247,6 +257,28 @@ impl Hub {
         Ok(tools)
     }
 
+    /// `server`'s tools for a script's catalog: what is known of it, the
+    /// server started only when nothing is. A server whose last start on
+    /// this config failed is known by that failure, so a script that may
+    /// never call it does not wait on it again; a call of one of its tools,
+    /// `sonny mcp list` or `sonny mcp add`, or a changed config starts it
+    /// again. One listed with no tools has none to start it for.
+    pub async fn listing(&self, server: &str) -> Result<Arc<[Value]>, String> {
+        let slot = self.slot(server)?;
+        if let Some(live) = slot.live.lock().await.as_ref() {
+            return Ok(live.tools.clone());
+        }
+        match self.cached(&slot) {
+            Some(Known {
+                tools,
+                error: Some(error),
+                ..
+            }) if tools.is_empty() => Err(error),
+            Some(known) => Ok(known.tools),
+            None => self.tools(server).await,
+        }
+    }
+
     /// Call `tool` of `server`, starting it if need be: its whole
     /// `CallToolResult`, or why there is none.
     pub async fn call(&self, server: &str, tool: &str, arguments: Value) -> Result<Called, String> {
@@ -311,12 +343,14 @@ impl Hub {
         }
     }
 
-    /// Stop every server.
+    /// Stop every server, all at once: each has its grace together.
     pub async fn stop(&self) {
         let slots: Vec<Arc<Slot>> = self.0.slots.lock().unwrap().values().cloned().collect();
+        let mut stopping = tokio::task::JoinSet::new();
         for slot in slots {
-            slot.stop().await;
+            stopping.spawn(async move { slot.stop().await });
         }
+        while stopping.join_next().await.is_some() {}
     }
 
     async fn start<'a>(&self, slot: &Slot, live: &'a mut Option<Live>) -> Result<&'a Live, String> {
@@ -428,12 +462,20 @@ impl Slot {
 }
 
 impl Live {
+    /// Close its stdin and give it `GRACE` to end, as the MCP spec stops a
+    /// stdio server, then kill it.
     async fn stop(self) {
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.client.cancel()).await;
-        // What a wrapper such as npx started goes with it.
-        if let Some(group) = self.group {
-            GROUPS.lock().unwrap().retain(|g| *g != group);
-            kill(group);
+        let ended = tokio::time::timeout(GRACE, self.client.cancel())
+            .await
+            .is_ok();
+        if let Some(target) = self.group {
+            GROUPS.lock().unwrap().retain(|g| *g != target);
+            // A group goes whole, so what a wrapper such as npx started goes
+            // with it. A process alone goes only while it runs: one that
+            // ended was waited for, and its number may be another's now.
+            if target.0 < 0 || !ended {
+                kill(target);
+            }
         }
     }
 }
@@ -464,20 +506,25 @@ fn parse_kept(bytes: &[u8], config: &McpServer) -> Option<Known> {
     })
 }
 
-/// The process groups of the stdio servers running, which `kill_all` ends.
-static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// What ends a stdio server, as `kill` takes it: its process group's
+/// number negated, or its process's own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Target(libc::pid_t);
+
+/// The stdio servers running, which `kill_all` ends.
+static GROUPS: Mutex<Vec<Target>> = Mutex::new(Vec::new());
 
 /// Stop every stdio server at once, as a tool host that exits does.
 pub fn kill_all() {
-    for group in std::mem::take(&mut *GROUPS.lock().unwrap()) {
-        kill(group);
+    for target in std::mem::take(&mut *GROUPS.lock().unwrap()) {
+        kill(target);
     }
 }
 
-fn kill(group: u32) {
-    // SAFETY: a signal to the group a server's process leads.
+fn kill(target: Target) {
+    // SAFETY: a signal to a server's process group, or its process.
     unsafe {
-        libc::kill(-(group as libc::pid_t), libc::SIGKILL);
+        libc::kill(target.0, libc::SIGKILL);
     }
 }
 
@@ -582,10 +629,7 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("{command}: {e}"))?;
-            let group = match grouped {
-                true => Group::of(transport.id()),
-                false => Group(None),
-            };
+            let group = Group::of(transport.id(), grouped);
             let tail = Arc::new(Mutex::new(VecDeque::new()));
             if let Some(stderr) = stderr {
                 tokio::spawn(collect(stderr, Arc::clone(&tail)));
@@ -766,30 +810,35 @@ pub fn sources(servers: &Servers) -> Vec<agent_client::config::Source> {
         .collect()
 }
 
-/// A stdio server's process group while it starts, stopped if it never
-/// does: when it fails, and when its start is given up, as a script whose
-/// time runs out gives it up.
-pub(crate) struct Group(Option<u32>);
+/// A stdio server while it starts, killed if it never does: when it
+/// fails, and when its start is given up, as a script whose time runs out
+/// gives it up. Its process group when it leads one of its own, else its
+/// process alone.
+pub(crate) struct Group(Option<Target>);
 
 impl Group {
-    fn of(group: Option<u32>) -> Group {
-        if let Some(group) = group {
-            GROUPS.lock().unwrap().push(group);
+    fn of(process: Option<u32>, grouped: bool) -> Group {
+        let target = process.map(|process| match grouped {
+            true => Target(-(process as libc::pid_t)),
+            false => Target(process as libc::pid_t),
+        });
+        if let Some(target) = target {
+            GROUPS.lock().unwrap().push(target);
         }
-        Group(group)
+        Group(target)
     }
 
-    /// Started: the group is the server's, stopped with it.
-    fn keep(mut self) -> Option<u32> {
+    /// Started: the server's, stopped with it.
+    fn keep(mut self) -> Option<Target> {
         self.0.take()
     }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if let Some(group) = self.0.take() {
-            GROUPS.lock().unwrap().retain(|g| *g != group);
-            kill(group);
+        if let Some(target) = self.0.take() {
+            GROUPS.lock().unwrap().retain(|g| *g != target);
+            kill(target);
         }
     }
 }
@@ -955,6 +1004,10 @@ sonny mcp events NAME [CONFIG]";
 /// `sonny mcp`: the person's servers, as `codex mcp` keeps Codex's, in
 /// `[sonny.mcp_servers]` of ~/.agent/config.toml.
 pub fn cli(args: &[String]) -> Result<(), String> {
+    if asks_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let path = agent_client::config::path().ok_or("no HOME")?;
     match args.split_first() {
         Some((verb, rest)) if verb == "list" => {
@@ -1074,6 +1127,14 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// Whether `args` ask for the usage: `--help` or `-h` before any `--`,
+/// after which the words are a server's command and its own.
+pub(crate) fn asks_help(args: &[String]) -> bool {
+    (args.iter())
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--help" || arg == "-h")
 }
 
 /// The keys `sonny mcp add`'s flags name.
@@ -1204,6 +1265,37 @@ mod tests {
             "--url https://x --sigv4 execute-api --region us-east-1 --bearer-token-env-var T",
         ));
         assert!(both.unwrap_err().contains("one or the other"));
+    }
+
+    /// `--help` or `-h` prints the usage and does nothing else, before a
+    /// `--`: after it, the words are a server's command.
+    #[test]
+    fn help_is_asked_before_any_double_dash_and_does_nothing_else() {
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        for asked in [
+            "--help",
+            "-h",
+            "add --help",
+            "add -h",
+            "exec --help",
+            "exec -h",
+            "add s --env A=1 --help -- server",
+        ] {
+            assert!(asks_help(&words(asked)), "{asked}");
+        }
+        for not in [
+            "list",
+            "exec -",
+            "add s -- server --help",
+            "add s -- server -h",
+        ] {
+            assert!(!asks_help(&words(not)), "{not}");
+        }
+        // Answered before the config is read, or a script run.
+        assert_eq!(cli(&words("add --help")), Ok(()));
+        assert_eq!(cli(&words("exec --help")), Ok(()));
+        assert_eq!(crate::trigger::cli(&words("list --help")), 0);
+        assert_eq!(crate::trigger::cli(&words("remove -h")), 0);
     }
 
     #[test]

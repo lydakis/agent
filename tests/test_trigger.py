@@ -509,7 +509,7 @@ class TriggerFireTests(ModelFixture):
         automation('add', '--agent', 'p.task', '--name', 'gated', '--every', '30m', '--if', 'true', '--', 'look')
         written = json.loads(job(self.home, 'gated').read_text())
         self.assertEqual(written['environment']['AGENT_BIN'], str(self.binary))
-        (row,) = automation('ls')['automations']
+        (row,) = automation('list')['automations']
         self.assertNotIn('if_cannot_run', row)
         # Made an agent's, its Agent gone: its row says so before any fire finds it.
         args = program(job(self.home, 'gated').read_text())
@@ -518,10 +518,10 @@ class TriggerFireTests(ModelFixture):
         gone = self.path / 'gone/agent'
         written.update(program=args, environment={**written['environment'], 'AGENT_BIN': str(gone)})
         job(self.home, 'gated').write_text(json.dumps(written))
-        (row,) = automation('ls')['automations']
+        (row,) = automation('list')['automations']
         # Each place it looked: the definition's, then beside the Sonny it runs.
         self.assertTrue(row['if_cannot_run'].startswith(f"--if: Agent's binary was not found at {gone}, "), row)
-        automation('rm', 'gated')
+        automation('remove', 'gated')
 
     def test_a_gate_that_says_no_costs_no_turn(self):
         self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
@@ -676,7 +676,7 @@ class TriggerFireTests(ModelFixture):
         self.assertTrue(job(self.home, name).exists())
         self.assertTrue(self.until(lambda: len(self.turns('p.task')) == 2, 150), 'the scheduler did not fire it')
         self.assertTrue(self.until(lambda: not job(self.home, name).exists(), 30), 'it did not end itself')
-        ended = json.loads(trigger('ls').stdout)['automations']
+        ended = json.loads(trigger('list').stdout)['automations']
         self.assertEqual([(r['name'], r['ended'], r['last']['outcome']) for r in ended], [(name, True, 'sent')])
         # A file trigger: a write to the file fires it; the same add again is that trigger.
         watched = self.path / 'notes.md'
@@ -699,10 +699,10 @@ class TriggerFireTests(ModelFixture):
         trigger('add', '--agent', 'p.task', '--name', 'p.next', '--every', '30m', '--', 'look')
         trigger('add', '--agent', 'p.task', '--name', 'p.next', '--every', '30m', '--replace', '--', 'look again')
         self.assertIn('look again', job(self.home, 'p.next').read_text())
-        trigger('rm', name)
-        trigger('rm', 'p.next')
+        trigger('remove', name)
+        trigger('remove', 'p.next')
         self.assertEqual(jobs(self.home), [])
-        self.assertEqual(json.loads(trigger('rm', name, ok=False).stderr)['error'], 'automation_not_found')
+        self.assertEqual(json.loads(trigger('remove', name, ok=False).stderr)['error'], 'automation_not_found')
         self.assertIsNone(running.poll())
 
     def test_a_scheduler_whose_home_is_gone_lets_its_job_go(self):
@@ -795,7 +795,7 @@ class TriggerFireTests(ModelFixture):
             trigger('add', '--agent', 'p.task', '--name', 'p.next', '--every', '30m', '--replace', '--', message)
         self.assertEqual(job_file.stat().st_mtime_ns, written)
         self.assertTrue(self.until(lambda: len(self.turns('p.task')) == 2, 150), 'the scheduler did not fire it')
-        trigger('rm', 'p.next')
+        trigger('remove', 'p.next')
         self.assertEqual(job_file.stat().st_mtime_ns, written)
 
 if __name__ == '__main__':
