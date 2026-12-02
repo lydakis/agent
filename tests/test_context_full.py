@@ -360,6 +360,34 @@ class WindowLimitTests(ModelFixture):
         self.assertEqual((end['status'], end['error']), ('failed', 'provider_context_full'), end)
         self.assertEqual(self.sent(), [])
 
+    def test_a_turn_past_its_item_limit_ends_on_that_limit(self):
+        # Astra's 0.11.3 repro: five tiny echo calls against a four-item
+        # limit, on a window their bytes come nowhere near. The turn ends on
+        # the item limit it is past, not as a full window; with room for
+        # the items, the same turn completes on the same window.
+        calls = []
+
+        def respond(request, user):
+            if user != 'go':
+                return None
+            calls.append(request)
+            return [['echo', {'text': str(n)}] for n in range(5)] if len(calls) == 1 else 'done'
+        self.model.respond = respond
+        for items, ended, answered in ((4, ('failed', 'context_limit'), 1),
+                                       (16, ('completed', None), 2)):
+            with self.subTest(context_items=items):
+                calls.clear()
+                client = self.client(settings={'context_windows': {'openai/*': self.WINDOW},
+                                               'context_items': items})
+                bot = f'Lead{items}'
+                client.request('create', bot=bot, workspace=str(self.path))
+                turn = client.request('submit', bot=bot, request_id='go', prompt='go')['result']['message']
+                end = client.finished(turn, timeout=30)['data']
+                client.close()
+                self.assertEqual((end['status'], end.get('error')), ended, end)
+                self.assertEqual(len(calls), answered)
+                self.assertLess(max(len(json.dumps(r)) for r in self.sent()), self.WINDOW // 10)
+
     def test_a_bot_sets_the_share_of_the_window_it_may_send(self):
         # A 40 KB message on a 60,000-token window: within Codex's 95%, it
         # goes; at 50%, it is past the usable window, so it does not.
