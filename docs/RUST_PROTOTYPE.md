@@ -2505,8 +2505,10 @@ it, with the store's permissions, and the copy is checked (it opens, passes
 `PRAGMA integrity_check`, and is at that version), then packed as one zstd
 frame (level 3, with its checksum, on every core as `zstd -T0` does) to `<store>.schema-<version>.backup.zst`
 and read back against the copy before the plain copy goes, so no full plain
-copy stays on the disk; the two newest copies are kept, counting plain
-`<store>.schema-<version>.backup` ones older releases left. A store that
+copy stays on the disk. Two copies are kept: the one just taken, and the
+most recently written copy of another schema, packed or a plain
+`<store>.schema-<version>.backup` an older release left; so a store taken back
+to an older release keeps the copy that undoes its next migration. A store that
 cannot be copied or packed, for a full disk say, is not migrated: opening
 fails with `store_backup_failed`, which says why, and the store stays as it
 was. To go back a release, stop the daemon and put the copy in the store's

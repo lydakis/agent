@@ -21510,7 +21510,8 @@ const BACKUPS: usize = 2;
 /// passes SQLite's integrity check and is at `version`), then packed as one
 /// zstd frame (level 3, with its checksum) and read back against the copy;
 /// only the packed file is kept, so no full plain copy stays on the disk.
-/// Only the newest [`BACKUPS`] are kept, packed or not. A store that cannot
+/// [`BACKUPS`] copies are kept: this one, and the newest of each other
+/// schema, packed or not. A store that cannot
 /// be copied is not migrated: `store_backup_failed` says why.
 fn back_up(conn: &Connection, version: i32) -> Result<()> {
     let Some(store) = conn
@@ -21599,27 +21600,38 @@ fn back_up(conn: &Connection, version: i32) -> Result<()> {
             "{why}; the store was left at schema {version}"
         )));
     }
-    // The newest copies by the schema they were taken at, packed or from
-    // before copies were packed; the rest go.
+    // The copy just taken is kept, then the newest copy (by when it was
+    // written) of each other schema, packed or from before copies were
+    // packed, until [`BACKUPS`] are kept; the rest go. A store taken back
+    // to an older schema keeps the copy it needs to undo its next
+    // migration, and an older copy of the same schema never takes a place.
     let prefix = format!("{name}.schema-");
-    let mut kept: Vec<(i32, std::path::PathBuf)> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let file = entry.file_name().to_string_lossy().into_owned();
-            let file = file.strip_prefix(&prefix)?;
-            let at = file
-                .strip_suffix(".backup.zst")
-                .or_else(|| file.strip_suffix(".backup"))?
-                .parse()
-                .ok()?;
-            Some((at, entry.path()))
-        })
-        .collect();
-    kept.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    for (_, old) in kept.into_iter().skip(BACKUPS) {
-        let _ = std::fs::remove_file(old);
+    let mut others: Vec<(std::time::SystemTime, i32, std::path::PathBuf)> =
+        std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path() != copy)
+            .filter_map(|entry| {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                let file = file.strip_prefix(&prefix)?;
+                let at: i32 = file
+                    .strip_suffix(".backup.zst")
+                    .or_else(|| file.strip_suffix(".backup"))?
+                    .parse()
+                    .ok()?;
+                let written = entry.metadata().ok()?.modified().ok()?;
+                Some((written, at, entry.path()))
+            })
+            .collect();
+    others.sort_by_key(|(written, _, _)| std::cmp::Reverse(*written));
+    let mut schemas = vec![version];
+    for (_, at, old) in others {
+        if schemas.len() < BACKUPS && !schemas.contains(&at) {
+            schemas.push(at);
+        } else {
+            let _ = std::fs::remove_file(old);
+        }
     }
     Ok(())
 }

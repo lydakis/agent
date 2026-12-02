@@ -55,6 +55,7 @@ import sqlite3
 import stat
 import sys
 import time
+from pathlib import Path
 
 # Its helper is beside it wherever it is installed, which it leaves as it was.
 sys.dont_write_bytecode = True
@@ -346,7 +347,7 @@ def restore(store, copy, dry=False):
                 shutil.copyfileobj(source, out, 1 << 20)
             out.flush()
             os.fsync(out.fileno())
-        conn = sqlite3.connect(f"file:{partial}?mode=ro", uri=True)
+        conn = sqlite3.connect(Path(partial).as_uri() + "?mode=ro", uri=True)
         try:
             check = conn.execute("PRAGMA integrity_check").fetchone()[0]
             at = conn.execute("PRAGMA user_version").fetchone()[0]

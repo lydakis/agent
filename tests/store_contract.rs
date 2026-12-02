@@ -3935,6 +3935,53 @@ fn store_at_77(name: &str) -> std::path::PathBuf {
     path
 }
 
+/// An empty file at `path`, as if written `hours` ago.
+fn written_before(path: &std::path::Path, hours: u64) {
+    let file = std::fs::File::create(path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600))
+        .unwrap();
+}
+
+/// A store taken back to an older schema keeps the copy that undoes its
+/// next migration, whatever schemas the copies beside it were taken at,
+/// and an older copy of its own schema does not take the other place.
+#[test]
+fn the_copy_just_taken_and_the_newest_of_another_schema_are_kept() {
+    let path = store_at_77("backup-kept");
+    let folder = path.parent().unwrap().to_path_buf();
+    // Copies at 78 and 79 from before the store went back, and a plain one
+    // at 77 an older release took.
+    for (file, hours) in [
+        ("state.sqlite.schema-78.backup.zst", 3),
+        ("state.sqlite.schema-79.backup.zst", 2),
+        ("state.sqlite.schema-77.backup", 1),
+    ] {
+        written_before(&folder.join(file), hours);
+    }
+    drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
+    let mut left: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".backup"))
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "state.sqlite.schema-77.backup.zst",
+            "state.sqlite.schema-79.backup.zst"
+        ]
+    );
+    // The one kept at 77 is the copy just taken, not the plain one.
+    assert!(
+        std::fs::metadata(folder.join("state.sqlite.schema-77.backup.zst"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_kept() {
     let path = store_at_77("backup");
@@ -3944,13 +3991,12 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    // Copies from two earlier upgrades are there already.
-    for old in [70, 75] {
-        std::fs::write(
-            folder.join(format!("state.sqlite.schema-{old}.backup")),
-            b"",
-        )
-        .unwrap();
+    // Copies from two earlier upgrades are there already, 75's the later.
+    for (old, hours) in [(70, 2), (75, 1)] {
+        written_before(
+            &folder.join(format!("state.sqlite.schema-{old}.backup")),
+            hours,
+        );
     }
     let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     drop(db);

@@ -400,7 +400,7 @@ class StoreDownTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(self.store).st_mode), 0o640)
         # The store as it was is aside, the later work in it.
         [aside] = glob.glob(self.store + ".schema-116.*.backup")
-        self.assertEqual(out["store_copy"], aside)
+        self.assertTrue(os.path.samefile(out["store_copy"], aside))
         with sqlite3.connect(aside) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM nodes WHERE id=?", (self.original,)).fetchone(),
                              (0,))
@@ -440,6 +440,18 @@ class StoreDownTest(unittest.TestCase):
         self.assertEqual(Path(self.store).read_bytes(), before)
         self.assertEqual(glob.glob(self.store + ".*.backup"), [])
         self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
+
+    @unittest.skipUnless(store_down.unpacked_file(), "needs Python 3.14, or the zstandard module")
+    def test_a_copy_in_a_folder_whose_name_means_something_in_a_uri_is_put_back(self):
+        folder = os.path.join(self.folder, "stores #1 ?a=b %20")
+        os.mkdir(folder)
+        store = os.path.join(folder, "state.sqlite")
+        os.rename(self.store, store)
+        self.store = store
+        copy = self.packed_copy()
+        out = self.down("--restore", copy)
+        self.assertEqual((out["schema"], out["dry_run"]), (116, False))
+        self.assertEqual(self.read("PRAGMA integrity_check"), [("ok",)])
 
     def test_an_empty_copy_is_refused_and_changes_nothing(self):
         copy = self.store + ".schema-115.backup"
