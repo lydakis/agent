@@ -604,9 +604,20 @@ struct Checked {
     /// handed it: here, its real path; over a link, the file of Sonny's
     /// own that holds what was sent.
     uploads: Vec<(String, String)>,
-    /// Each file the browser reads, its uploads among them: where in
-    /// `args` it is, and as its agent named it ([`stage_reads`]).
-    reads: Vec<(usize, String)>,
+    /// Each file the browser reads, its uploads among them ([`stage_reads`]).
+    reads: Vec<Read>,
+}
+
+/// A file a command has the browser read.
+#[derive(Clone, Debug, PartialEq)]
+struct Read {
+    /// Where in the command's `args` it is.
+    at: usize,
+    /// As its agent named it.
+    named: String,
+    /// Whether it is an `upload`'s, which its page sends in a later
+    /// command or call, so it is read after the command that names it.
+    upload: bool,
 }
 
 /// How a session's browser starts: the actions it confirms, and the
@@ -753,31 +764,31 @@ fn opened_input(
     Ok(opened)
 }
 
-/// The command line `args`, with each file of `reads` it reads (where in
-/// `args` it is, and as its agent named it) handed to the browser as a
-/// file of Sonny's own that holds what it held when opened
-/// ([`opened_input`]), for a confined agent on this machine; with each
-/// such file, as named. The browser reads as the person, following
-/// whatever link the agent puts in the checked path's place, however
-/// long after the check, so it is never handed the path. They are held
-/// for `session`, whose page may send an upload in a later call
-/// ([`hold_uploads`]); `hidden`, the folders kept from agents.
+/// The command line `args`, with each file of `reads` it reads handed to
+/// the browser as a file of Sonny's own that holds what it held when
+/// opened ([`opened_input`]), for a confined agent on this machine; with
+/// each such file, as named, and those of them taken away once the
+/// command is done ([`unstage`]). The browser reads as the person,
+/// following whatever link the agent puts in the checked path's place,
+/// however long after the check, so it is never handed the path. An
+/// upload's is held for `session` instead, whose page may send it in a
+/// later call ([`hold_uploads`]); `hidden`, the folders kept from agents.
 fn stage_reads(
     mut args: Vec<String>,
-    reads: &[(usize, String)],
+    reads: &[Read],
     reach: &Reach,
     session: &str,
     hidden: &[PathBuf],
-) -> Result<(Vec<String>, Copies), String> {
+) -> Result<(Vec<String>, Copies, Vec<PathBuf>), String> {
     let mut staged: Copies = Vec::new();
     if !reach.reads || reach.roots.is_none() {
-        return Ok((args, staged));
+        return Ok((args, staged, Vec::new()));
     }
     // Each call keeps what the session holds, as a call over a link does:
     // they go once it has idled, not once it has read no file for a while.
     if reads.is_empty() {
         hold_uploads(session, &staged);
-        return Ok((args, staged));
+        return Ok((args, staged, Vec::new()));
     }
     // Where it may write, it could put a link in a copy's place too.
     let dir = pictures()?;
@@ -787,8 +798,9 @@ fn stage_reads(
             dir.display()
         ));
     }
+    let mut passing = Vec::new();
     let staging = (|| {
-        for (at, named) in reads {
+        for Read { at, named, upload } in reads {
             let Some(file) = args.get(*at) else {
                 continue;
             };
@@ -800,14 +812,21 @@ fn stage_reads(
                 std::io::copy(&mut opened, out).map(|_| ())
             })?;
             args[*at] = copy.to_string_lossy().into_owned();
+            if !upload {
+                passing.push(copy.clone());
+            }
             staged.push((named.clone(), copy));
         }
         Ok(())
     })();
     match staging {
         Ok(()) => {
-            hold_uploads(session, &staged);
-            Ok((args, staged))
+            let held: Copies = (staged.iter())
+                .filter(|(_, copy)| !passing.contains(copy))
+                .cloned()
+                .collect();
+            hold_uploads(session, &held);
+            Ok((args, staged, passing))
         }
         Err(e) => {
             unstage(staged.iter().map(|(_, file)| file));
@@ -886,34 +905,38 @@ fn stage_uploads(sent: &Value) -> Result<Vec<(String, PathBuf)>, String> {
 /// How the folders of [`stage_uploads`] begin, in [`pictures`].
 const UPLOADED: &str = "sonny-upload-";
 
-/// Each session's files staged for its uploads over a link, with when it
-/// last called. A page reads an uploaded file when it sends it, in a
-/// later command or call, so they stay until the session has not called
-/// for as long as its browser stays ([`LINK_IDLE`]), whatever it closed
-/// in between: a call of its own may be waiting to upload them.
+/// Each session's files staged for its uploads, over a link or for a
+/// confined agent here, with when it last called. A page reads an
+/// uploaded file when it sends it, in a later command or call, so they
+/// stay until the session has not called for as long as its browser
+/// stays ([`LINK_IDLE`]), whatever it closed in between: a call of its
+/// own may be waiting to upload them.
 static UPLOADS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Staged>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// A session's files staged for its uploads, with when it last called.
 type Staged = (std::time::Instant, Vec<PathBuf>);
 
-/// Whether a task sweeps [`UPLOADS`] while it holds any.
+/// Whether a task sweeps the staged folders ([`sweep_uploads`]).
 static UPLOADS_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `staged` held for `session`, which calls now; what idle sessions held
-/// goes, and a task sweeps again while any is held.
+/// `staged` held for `session`, which calls now, and a task that sweeps
+/// what idles every [`LINK_IDLE`] for as long as any is staged. The
+/// folder is swept by that task alone, never by the call.
 fn hold_uploads(session: &str, staged: &[(String, PathBuf)]) {
     // Whether a task watches is told under the lock that holds them, so
     // one that ends as this holds more is never left to watch nothing.
     let watch = {
         let mut uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
-        let held = (uploads.entry(session.to_owned()))
-            .or_insert_with(|| (std::time::Instant::now(), Vec::new()));
-        held.0 = std::time::Instant::now();
-        held.1.extend(staged.iter().map(|(_, file)| file.clone()));
+        if let Some(held) = uploads.get_mut(session) {
+            held.0 = std::time::Instant::now();
+            held.1.extend(staged.iter().map(|(_, file)| file.clone()));
+        } else if !staged.is_empty() {
+            let files = staged.iter().map(|(_, file)| file.clone()).collect();
+            uploads.insert(session.to_owned(), (std::time::Instant::now(), files));
+        }
         !UPLOADS_WATCHED.swap(true, Ordering::Relaxed)
     };
-    sweep_uploads();
     if !watch {
         return;
     }
@@ -940,7 +963,7 @@ fn hold_uploads(session: &str, staged: &[(String, PathBuf)]) {
 /// The files of sessions idle past [`LINK_IDLE`] taken away, and any
 /// staged folder as old that no session of this Sonny holds and no other
 /// Sonny still running staged, as one gone since left them: whether any
-/// are still held.
+/// folder of this Sonny's is still staged, held or not yet taken away.
 fn sweep_uploads() -> bool {
     sweep_uploads_after(LINK_IDLE)
 }
@@ -966,6 +989,7 @@ fn sweep_uploads_after(idle: Duration) -> bool {
     let Ok(dir) = pictures() else {
         return !held.is_empty();
     };
+    let mut left = !held.is_empty();
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let old = (entry.metadata().and_then(|meta| meta.modified()))
             .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > idle));
@@ -978,9 +1002,11 @@ fn sweep_uploads_after(idle: Duration) -> bool {
         let gone = owner.is_some_and(|pid| !ours && !running(pid));
         if old && (gone || ours && !held.contains(&entry.path())) {
             let _ = std::fs::remove_dir_all(entry.path());
+        } else if ours {
+            left = true;
         }
     }
-    !held.is_empty()
+    left
 }
 
 /// The folders of [`stage_uploads`] that hold `files` taken away.
@@ -1083,7 +1109,11 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
             let named = value(&mut words)?;
             let file = reach.file(&named)?;
             args.extend([flag, file]);
-            reads.push((args.len() - 1, named));
+            reads.push(Read {
+                at: args.len() - 1,
+                named,
+                upload: false,
+            });
         } else {
             return Err(format!(
                 "{flag} is not a flag the browser tool passes: it may start programs, load code, \
@@ -1199,7 +1229,11 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
                 let path = word!(n).unwrap_or_default().to_owned();
                 let file = reach.upload(&path)?;
                 uploads.push((path.clone(), file.clone()));
-                reads.extend(rest.get(n).map(|&at| (at, path)));
+                reads.extend(rest.get(n).map(|&at| Read {
+                    at,
+                    named: path,
+                    upload: true,
+                }));
                 set!(n, file);
             }
         }
@@ -1260,7 +1294,11 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
                 let file = match how {
                     "save" => reach.saved(path, &mut carried)?,
                     _ => {
-                        reads.extend(rest.get(1).map(|&at| (at, path.to_owned())));
+                        reads.extend(rest.get(1).map(|&at| Read {
+                            at,
+                            named: path.to_owned(),
+                            upload: false,
+                        }));
                         reach.file(path)?
                     }
                 };
@@ -3071,8 +3109,9 @@ async fn drive(
         let verb = command.args.first().map(String::as_str);
         let mut ran_it = false;
         // What it reads, each as a file of Sonny's own, for a confined
-        // agent here: as named, with that file.
-        let mut staged = Vec::new();
+        // agent here: as named, with that file; and those but an upload's,
+        // taken away once it is done.
+        let (mut staged, mut passing) = (Vec::new(), Vec::new());
         let mut ran = match steps
             .ask(NAME, NAME, json!({"command": line}), facts(verb), asks)
             .await
@@ -3088,8 +3127,9 @@ async fn drive(
                     }
                 });
                 match staging.await.map_err(|e| e.to_string()).and_then(|r| r) {
-                    Ok((args, files)) => {
+                    Ok((args, files, read)) => {
                         staged = files;
+                        passing = read;
                         let ran = run(&session, &args, &launch).await;
                         steps.ran(step, !ran.ok).await;
                         ran_it = true;
@@ -3146,6 +3186,10 @@ async fn drive(
         }
         for (named, handed) in &staged {
             said = said.replace(&*handed.to_string_lossy(), named);
+        }
+        // Read while it ran: only an upload's is sent later, by its page.
+        if !passing.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || unstage(&passing)).await;
         }
         // A file page Sonny served, as the file it is.
         if let Some(served) = pages::prefix().filter(|_| reach.reads && reach.roots.is_some()) {
@@ -4292,26 +4336,30 @@ mod tests {
         let hidden = std::slice::from_ref(&kept);
         let agent = reach(&real);
         let session = "sonny-test-reads";
-        // Each file the browser reads, as the agent named it.
+        // Each file the browser reads, as the agent named it, and whether
+        // it is an upload's, which its page sends later.
         for (line, reads) in [
             (
                 "upload @e1 report.pdf base.png",
-                vec![(2, "report.pdf"), (3, "base.png")],
+                vec![(2, "report.pdf", true), (3, "base.png", true)],
             ),
-            ("state load state.json", vec![(2, "state.json")]),
-            ("diff screenshot -b base.png", vec![(3, "base.png")]),
-            ("diff screenshot --baseline=base.png", vec![(3, "base.png")]),
+            ("state load state.json", vec![(2, "state.json", false)]),
+            ("diff screenshot -b base.png", vec![(3, "base.png", false)]),
+            (
+                "diff screenshot --baseline=base.png",
+                vec![(3, "base.png", false)],
+            ),
             (
                 "diff snapshot --baseline base.png -o d.txt",
-                vec![(3, "base.png")],
+                vec![(3, "base.png", false)],
             ),
             ("open file:///etc/passwd", vec![]),
         ] {
             let command = checked(line, &agent).unwrap();
-            let named: Vec<(usize, &str)> = command
+            let named: Vec<(usize, &str, bool)> = command
                 .reads
                 .iter()
-                .map(|(at, path)| (*at, path.as_str()))
+                .map(|read| (read.at, read.named.as_str(), read.upload))
                 .collect();
             assert_eq!(named, reads, "{line}");
         }
@@ -4319,7 +4367,7 @@ mod tests {
         // holding what the agent's file held when opened, never its path.
         let command = checked("upload @e1 report.pdf", &agent).unwrap();
         assert_eq!(command.args[2], real.join("report.pdf").to_string_lossy());
-        let (args, staged) = stage_reads(
+        let (args, staged, passing) = stage_reads(
             command.args.clone(),
             &command.reads,
             &agent,
@@ -4330,6 +4378,7 @@ mod tests {
         let [(named, copy)] = staged.as_slice() else {
             panic!("{staged:?}");
         };
+        assert_eq!(passing, Vec::<PathBuf>::new());
         assert_eq!(named, "report.pdf");
         assert_eq!(args[2], copy.to_string_lossy());
         assert!(copy.starts_with(pictures().unwrap()), "{copy:?}");
@@ -4339,12 +4388,48 @@ mod tests {
         // and kept by each call of the session, whatever it reads.
         assert!(UPLOADS.lock().unwrap()[session].1.contains(copy));
         let before = UPLOADS.lock().unwrap()[session].0;
+        // A call sweeps nothing: an old folder of this Sonny's that no
+        // session holds stays until the timer's sweep.
+        let stale = pictures()
+            .unwrap()
+            .join(format!("{UPLOADED}{}-stale", std::process::id()));
+        std::fs::create_dir_all(&stale).unwrap();
+        (std::fs::File::open(&stale).unwrap())
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
         let click = checked("click @e2", &agent).unwrap();
-        let (args, none) =
+        let (args, none, passing) =
             stage_reads(click.args.clone(), &click.reads, &agent, session, hidden).unwrap();
-        assert_eq!((args, none), (click.args, vec![]));
+        assert_eq!((args, none, passing), (click.args, vec![], vec![]));
         assert!(UPLOADS.lock().unwrap()[session].0 > before);
         assert!(UPLOADS.lock().unwrap()[session].1.contains(copy));
+        assert!(stale.exists());
+        // A state or a baseline is read while its command runs: its copy is
+        // the command's own, held for no session, taken away once it is done.
+        for line in ["state load state.json", "diff screenshot -b base.png"] {
+            let command = checked(line, &agent).unwrap();
+            let (_, staged, passing) = stage_reads(
+                command.args.clone(),
+                &command.reads,
+                &agent,
+                session,
+                hidden,
+            )
+            .unwrap();
+            let [(_, read)] = staged.as_slice() else {
+                panic!("{staged:?}");
+            };
+            assert_eq!(passing, std::slice::from_ref(read), "{line}");
+            assert!(read.exists(), "{line}");
+            let held = UPLOADS.lock().unwrap()[session].1.clone();
+            assert!(!held.contains(read) && held.contains(copy), "{line}");
+            unstage(&passing);
+            assert!(!read.parent().unwrap().exists(), "{line}");
+        }
+        // The timer's sweep takes the stale folder, never a held one.
+        assert!(sweep_uploads());
+        assert!(!stale.exists());
+        assert!(copy.exists());
         // A file swapped since the check for a link out of the folder, or
         // into a folder kept from agents, is refused as what it opens.
         let swap = |line: &str, file: &str, to: &Path| {
@@ -4396,12 +4481,12 @@ mod tests {
         let free =
             Reach::of(&json!({"workspace": real, "settings": {"sandbox": "danger-full-access"}}));
         let command = checked("upload @e1 /etc/passwd", &free).unwrap();
-        let (args, staged) =
+        let (args, staged, _) =
             stage_reads(command.args.clone(), &command.reads, &free, session, hidden).unwrap();
         assert_eq!((args, staged), (command.args, vec![]));
         let lent = Reach::lent(false, vec![("r.pdf".to_owned(), real.join("report.pdf"))]);
         let command = checked("upload @e1 r.pdf", &lent).unwrap();
-        let (args, staged) =
+        let (args, staged, _) =
             stage_reads(command.args.clone(), &command.reads, &lent, session, hidden).unwrap();
         assert_eq!((args, staged), (command.args, vec![]));
         // Nor where the agent writes, which could swap the copy in turn.
