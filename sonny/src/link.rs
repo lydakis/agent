@@ -426,7 +426,7 @@ async fn receive<R: AsyncBufRead + Unpin>(
     max: usize,
     heard: Option<&AtomicU64>,
 ) -> std::io::Result<Option<Received>> {
-    match read_line(reader, max, heard, &INCOMING).await? {
+    match read_line(reader, max, heard, &INCOMING, None).await? {
         Some(bytes) => bytes.decode(heard).await.map(Some),
         None => Ok(None),
     }
@@ -472,12 +472,16 @@ async fn read_line<R: AsyncBufRead + Unpin>(
     max: usize,
     heard: Option<&AtomicU64>,
     slots: &'static tokio::sync::Semaphore,
+    idle: Option<Duration>,
 ) -> std::io::Result<Option<WireLine>> {
     let mut slot = None;
     let mut read = Vec::new();
     let mut since_yield = 0;
     loop {
-        let available = reader.fill_buf().await?;
+        let available = match idle {
+            Some(idle) => tokio::time::timeout(idle, reader.fill_buf()).await??,
+            None => reader.fill_buf().await?,
+        };
         if let Some(heard) = heard {
             heard.store(now_ms(), Ordering::Relaxed);
         }
@@ -757,7 +761,8 @@ async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &[u8]) -> std::
 }
 
 async fn send<W: AsyncWrite + Unpin>(writer: &mut W, value: Value) -> std::io::Result<()> {
-    send_with_slot(writer, value, None).await
+    let (line, _slot) = socket_frame(value, None).await?;
+    write_line(writer, &line).await
 }
 
 pub(crate) async fn output_slot() -> BulkSlot {
@@ -765,13 +770,12 @@ pub(crate) async fn output_slot() -> BulkSlot {
     OUTGOING.acquire().await.unwrap()
 }
 
-async fn send_with_slot<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+async fn socket_frame(
     value: Value,
     slot: Option<BulkSlot>,
-) -> std::io::Result<()> {
+) -> std::io::Result<(Vec<u8>, Option<BulkSlot>)> {
     match Frame::prepare(value)? {
-        Frame::Small(line) => write_line(writer, &line).await,
+        Frame::Small(line) => Ok((line, slot)),
         Frame::Large {
             value,
             initial,
@@ -781,8 +785,7 @@ async fn send_with_slot<W: AsyncWrite + Unpin>(
                 Some(slot) => slot,
                 None => output_slot().await,
             };
-            let (line, _slot) = codec::large(value, initial, reserve, slot).await?;
-            write_line(writer, &line).await
+            codec::large(value, initial, reserve, Some(slot)).await
         }
     }
 }
@@ -919,6 +922,13 @@ async fn call_in(
             },
         ));
     }
+    // Do not start the local proof/read deadlines while waiting for a worker
+    // or an output slot. Once connected, this caller has its full frame.
+    let mut called = json!({"call": {"tool": tool}});
+    called["call"]["payload"] = payload;
+    let frame = socket_frame(called, slot)
+        .await
+        .map_err(|e| ("link_refused", e.to_string()))?;
     let socket = dir.join(format!("{machine}.sock"));
     let stream =
         (tokio::net::UnixStream::connect(&socket).await).map_err(|_| not_connected(machine))?;
@@ -945,17 +955,8 @@ async fn call_in(
     write_line(&mut write, &encode_line(&json!({"proof": challenge}), 0))
         .await
         .map_err(gone)?;
-    let mut called = json!({"call": {"tool": tool}});
-    called["call"]["payload"] = payload;
-    send_with_slot(&mut write, called, slot)
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::InvalidData {
-                ("link_refused", e.to_string())
-            } else {
-                not_connected(machine)
-            }
-        })?;
+    write_line(&mut write, &frame.0).await.map_err(gone)?;
+    drop(frame);
     // Queued at once while the machine is there, however long the call
     // then takes to carry, and behind whatever else is on its way.
     let first = tokio::time::timeout(ACK, receive(&mut read, LINE_BYTES, None)).await;
@@ -1305,45 +1306,52 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
     if !proved {
         return Ok(());
     }
-    // Once proved, a local caller may wait for bulk capacity before it
-    // writes. The remote acknowledgement clock starts at the writer gate.
-    let Some(bytes) = read_line(&mut read, LINE_BYTES, None, &LOCAL_CALLS).await? else {
-        return Ok(());
-    };
     let standing = ready.lock().unwrap().clone();
-    if let Some(Err(why)) = standing {
-        return send(&mut write, done(Err(("link_refused", why)))).await;
-    }
-    // Not there: nothing heard from it in longer than it goes between
-    // pings, and a little.
     let quiet = now_ms().saturating_sub(heard.load(Ordering::Relaxed));
-    if quiet > (PING + ACK).as_millis() as u64 {
-        let gone = done(Err(not_connected(machine)));
-        return send(&mut write, gone).await;
-    }
     let id = next.fetch_add(1, Ordering::SeqCst);
-    let mut read = lines(read, LINE_BYTES, None);
     let (to, mut from) = mpsc::unbounded_channel();
-    // No more waiting at once than the machine takes.
     let most = calls.load(Ordering::Relaxed);
-    let full = {
+    let refused = {
         let mut waiting = waiting.lock().unwrap();
-        let full = waiting.len() as u64 >= most;
-        if !full {
+        if let Some(Err(why)) = standing {
+            Some(("link_refused", why))
+        } else if quiet > (PING + ACK).as_millis() as u64 {
+            Some(not_connected(machine))
+        } else if waiting.len() as u64 >= most {
+            Some(busy(machine, most))
+        } else {
             waiting.insert(id, to);
+            None
         }
-        full
     };
-    if full {
-        let refused = done(Err(busy(machine, most)));
-        return send(&mut write, refused).await;
+    if let Some(why) = refused {
+        send(&mut write, done(Err(why))).await?;
+        // A caller writes its request before reading the refusal. Drain it
+        // without allocating a payload or cutting the socket out from under it.
+        use tokio::io::AsyncReadExt;
+        let mut drain = (&mut read).take(LINE_BYTES as u64);
+        let _ = tokio::time::timeout(ACK, drain.skip_until(b'\n')).await;
+        return Ok(());
     }
-    // Queued at once, though a long call may wait for room on a slow link,
-    // its caller watched the while: one gone takes it back before it goes.
-    let mut queued = write_line(&mut write, b"{\"queued\":true}\n").await.is_ok();
+    // Acknowledge local admission before waiting for input capacity. Only
+    // time waiting for the caller's bytes counts against its read deadline.
+    let bytes = async {
+        write_line(&mut write, b"{\"queued\":true}\n").await?;
+        read_line(&mut read, LINE_BYTES, None, &LOCAL_CALLS, Some(ACK)).await
+    }
+    .await;
+    let bytes = match bytes {
+        Ok(Some(bytes)) => bytes,
+        other => {
+            waiting.lock().unwrap().remove(&id);
+            return other.map(|_| ());
+        }
+    };
+    let mut read = lines(read, LINE_BYTES, None);
+    let mut queued = true;
     let mut early = Vec::new();
     let mut gated = None;
-    if queued {
+    {
         let sending = async {
             let (mut called, _slot) = bytes.decode(None).await?;
             let mut call = json!({"id": id});
@@ -3404,7 +3412,7 @@ mod tests {
         let wire = encode_line(&Value::String("x".repeat(SMALL)), 0);
         let mut held = Vec::new();
         for _ in 0..2 {
-            let bytes = read_line(&mut wire.as_slice(), LINE_BYTES, None, &SLOTS)
+            let bytes = read_line(&mut wire.as_slice(), LINE_BYTES, None, &SLOTS, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3416,7 +3424,9 @@ mod tests {
         for _ in 0..64 {
             let mut bytes = wire.as_slice();
             let mut read =
-                Box::pin(async move { read_line(&mut bytes, LINE_BYTES, None, &SLOTS).await });
+                Box::pin(
+                    async move { read_line(&mut bytes, LINE_BYTES, None, &SLOTS, None).await },
+                );
             tokio::select! {
                 biased;
                 _ = &mut read => panic!("reader grew past SMALL without a slot"),
@@ -3425,7 +3435,7 @@ mod tests {
             reads.push(read);
         }
         assert!(
-            read_line(&mut b"{}\n".as_slice(), LINE_BYTES, None, &SLOTS)
+            read_line(&mut b"{}\n".as_slice(), LINE_BYTES, None, &SLOTS, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -3579,6 +3589,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_input_admission_does_not_start_the_remote_ack_deadline() {
+        let mut lab = Lab::new(true);
+        let slots = LOCAL_CALLS.acquire_many(2).await.unwrap();
+        let call = lab.call(Value::String("x".repeat(SMALL)));
+        tokio::time::timeout(ACK, async {
+            while lab.waiting.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(ACK + Duration::from_millis(100)).await;
+        assert!(!call.is_finished());
+        drop(slots);
+        let (sent, _slot) = lab.machine.recv().await.unwrap().unwrap();
+        let id = sent["id"].as_u64().unwrap();
+        lab.waiting.lock().unwrap()[&id]
+            .send((done(Ok(json!("ok"))), None))
+            .unwrap();
+        assert_eq!(call.await.unwrap().unwrap(), "ok");
+    }
+
+    #[tokio::test]
     async fn a_call_sent_to_a_machine_gone_quiet_ends_unknown_within_ack_and_is_let_go() {
         let mut lab = Lab::new(true);
         let call = lab.call(json!({}));
@@ -3620,7 +3653,7 @@ mod tests {
     async fn a_link_gone_after_the_machine_took_the_call_leaves_its_outcome_unknown() {
         let mut lab = Lab::new(true);
         let call = lab.call(json!({}));
-        lab.machine.recv().await.unwrap().unwrap().0;
+        lab.machine.recv().await.unwrap().unwrap();
         let to = lab.waiting.lock().unwrap().get(&1).cloned().unwrap();
         to.send((json!({"ack": true}), None)).unwrap();
         // Long past `ACK`: a machine that took the call is waited for.

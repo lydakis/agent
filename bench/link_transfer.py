@@ -21,6 +21,8 @@ import time
 
 import psutil
 
+from bench.targets import clean_env
+
 
 def probes(path, stop, pipe):
     samples = []
@@ -47,7 +49,7 @@ def run(binary, mib, calls):
         link = Path(home) / '.agent/links'
         path = str(link / 'm.sock')
         with subprocess.Popen([binary, 'link', 'serve', 'm'], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, env={**os.environ, 'HOME': home}) as server:
+                              stdout=subprocess.PIPE, env={**clean_env(), 'HOME': home}) as server:
             def transfer(n):
                 which = str(n).encode()
                 with socket.socket(socket.AF_UNIX) as conn:
