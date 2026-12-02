@@ -1147,6 +1147,13 @@ impl Service {
         // made since, which the listing may miss, may have written them.
         let listed_at = std::time::SystemTime::now();
         let (bots, complete) = listed(&client).await;
+        // A listing cut short leaves out bots the checkpoint and the
+        // subscriptions still hold, with reads they are owed: nothing
+        // changes on it, and the next connection lists them again.
+        if !complete {
+            say(json!({"event": "listing_cut_short", "listed": bots.len()}));
+            return;
+        }
         self.records = (bots.iter())
             .filter_map(|b| Some((b["name"].as_str()?.to_owned(), b.clone())))
             .collect();
@@ -1154,8 +1161,8 @@ impl Service {
         let revisions = subs::revisions(&self.store);
         self.subscribers = subs::all(&self.store).into_iter().collect();
         // Bots deleted while it was away: their subscriptions end now, as
-        // ones it hears deleted do. Only from a whole listing.
-        if complete && self.unheld(listed_at) {
+        // ones it hears deleted do.
+        if self.unheld(listed_at) {
             self.subscribers = subs::all(&self.store).into_iter().collect();
         }
         // And bots closed while it was away, or before it first watched.
@@ -4940,6 +4947,96 @@ mod tests {
         let (client, events) = replaying(bots, Vec::new(), asked).await;
         replayed.watch(client, events, &mut from_sources).await;
         assert_eq!(afters.recv().await, Some(100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon that answers the first page of the listing, `page`, and
+    /// drops on the next request; each one asked goes to `asked`.
+    async fn listing_cut_short(
+        page: Value,
+        asked: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> (Arc<Client>, agent_client::Events) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("lookout-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let mut pages = 0;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let _ = asked.send(request["op"].as_str().unwrap_or_default().to_owned());
+                pages += 1;
+                if pages > 1 {
+                    return;
+                }
+                let result = json!({"bots": page, "next_after": "calc.fix"});
+                let answer = json!({"id": request["id"], "result": result});
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        Client::connect(&socket).await.unwrap()
+    }
+
+    /// The daemon drops while a restart lists the bots: what the listing
+    /// missed, calc.lead, was let go, its checkpoint seat with the read it
+    /// owed for 480 cleared, while the stream went on after 500, past it.
+    /// Nothing changes on a listing cut short: the next connection lists
+    /// the bots again, and the read is still owed.
+    #[tokio::test]
+    async fn a_listing_cut_short_at_a_restart_keeps_the_reads_owed() {
+        let dir = std::env::temp_dir().join(format!("lookout-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        stopped_behind_a_turn_under_way(&store);
+        let fix = json!({"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead",
+            "running_turn": 7});
+        let bots = json!([{"name": "calc.lead", "bot_id": 1}, fix,
+            {"name": "shop.lead", "bot_id": 3}]);
+        let (asked, mut afters) = tokio::sync::mpsc::unbounded_channel();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        let mut service = service(store.clone(), &[]);
+        (service.live, service.replay_over) = (false, false);
+        (service.resume, service.replay) = marks(&store);
+        service.kept = told_marks(&store);
+        service.subscribers = subs::all(&store).into_iter().collect();
+        assert_eq!(service.take_up(), Some(500));
+        let (ops, mut asked_ops) = tokio::sync::mpsc::unbounded_channel();
+        let (client, events) = listing_cut_short(json!([fix]), ops).await;
+        service.watch(client, events, &mut from_sources).await;
+        // Nothing followed, seated or let go of.
+        let mut ops = Vec::new();
+        while let Some(op) = asked_ops.recv().await {
+            ops.push(op);
+        }
+        assert_eq!(ops, ["bots", "bots"]);
+        assert!(service.lookouts.is_empty());
+        assert!(service.restored.contains_key("calc.lead"));
+        assert_eq!(service.read, Some(500));
+        assert!(service.in_flight.contains_key(&("calc.fix".to_owned(), 7)));
+        let (client, events) = replaying(bots, Vec::new(), asked).await;
+        service.watch(client, events, &mut from_sources).await;
+        assert_eq!(afters.recv().await, Some(500));
+        let calc = &service.lookouts["calc.lead"];
+        let owed: Vec<i64> = (calc.reading.iter().map(|(_, p)| p))
+            .chain(&calc.cut_short)
+            .chain(&calc.due)
+            .map(|p| p.order)
+            .collect();
+        assert!(owed.contains(&480), "{owed:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
