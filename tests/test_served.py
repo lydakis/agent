@@ -439,6 +439,49 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(refused['error'], 'exec_refused')
         self.assertIn('`wait`', refused['detail'])
 
+    @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
+    def test_sonny_mcp_exec_in_an_agent_s_sandbox_runs_as_its_own_exec(self):
+        server = Path(__file__).with_name('mcp_server.py')
+        (self.path / '.agent').mkdir(exist_ok=True)
+        (self.path / '.agent/config.toml').write_text(
+            f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
+            f'env = {{ MCP_STARTS = {json.dumps(str(self.path / "starts"))} }}\n')
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', declare=[script], tools=['shell'],
+                            settings={'sandbox': 'workspace-write'})
+        self.host()
+        # Its MCP tools only: the agent's own are not on `tools`, which a
+        # script made outside any agent never has either.
+        code = ('text("first");\n'
+                'text((await tools.mcp__test__echo({text: "hi"})).content[0].text);\n'
+                'try { await tools.shell({command: "echo no"}); text("ran"); }'
+                ' catch (e) { text("refused: " + e.message); }\n'
+                'text(ALL_TOOLS.map(t => t.name).join(","));')
+        (self.path / 'probe.js').write_text(code)
+        command = (f'{self.sonny} mcp exec - < probe.js > out.txt 2> err.txt; echo "exit=$?" >> err.txt; '
+                   f'{self.sonny} mcp exec --read-only - < probe.js > read.txt 2>> err.txt')
+        said = json.loads(self.call('calc.lead', 'shell', {'command': command}, wait=30))
+        self.assertEqual(said['exit_code'], 0, said)
+        out = (self.path / 'out.txt').read_text().splitlines()
+        self.assertEqual(out[:2], ['first', 'hi'], out)
+        self.assertTrue(out[2].startswith('refused: '), out)
+        self.assertIn('mcp__test__add', out[3])
+        self.assertIn('exit=0', (self.path / 'err.txt').read_text())
+        # Read-only, only what a server marks so.
+        self.assertEqual((self.path / 'read.txt').read_text().splitlines()[-1], 'mcp__test__echo')
+        # Through the warm server the host keeps, not one of the command's.
+        self.assertEqual(len((self.path / 'starts').read_text().splitlines()), 1)
+        rows = self.daemon.request('audit', bot='calc.lead')['result']['rows']
+        made = [r for r in rows if r['tool'] == 'exec']
+        self.assertEqual(len(made), 2)
+        parent = made[0]['call_id']
+        self.assertEqual({(r['call_id'], r['outcome']) for r in made}, {(parent, 'completed')})
+        echoed = [r for r in rows if r['tool'] == 'mcp__test__echo']
+        self.assertEqual(len(echoed), 2)
+        self.assertTrue(all(r['call_id'].startswith(parent + '/c') for r in echoed), echoed)
+
     def events_server(self, tools=True):
         """The test server, offering events, and its tools unless not
         `tools`, as the person's server `test`."""

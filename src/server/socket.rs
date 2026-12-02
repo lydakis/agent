@@ -17,13 +17,66 @@ const LISTEN_GRACE: Duration = Duration::from_secs(30);
 /// or running commands holds a share, and closed a grace after the last one
 /// goes, as systemd's socket activation keeps a unit's socket, or when the
 /// bot is deleted. Connections already accepted keep their sessions.
-/// A connection on it is a session answered as that bot.
+/// A connection on it is a session answered as that bot. A command run for
+/// a call is handed connections bound to that call instead, opened inside
+/// the daemon ([`launch`]); `left` is told of each such command that leaves
+/// the foreground once a call it made was taken up.
 pub fn capabilities(
     socket: &Path,
     sender: super::session::Sender,
     next: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    left: tokio::sync::mpsc::UnboundedSender<(i64, String)>,
 ) -> agent_runtime::sandbox::Capabilities {
-    capabilities_with(socket, sender, next, LISTEN_GRACE)
+    let mut capabilities = capabilities_with(socket, sender.clone(), next.clone(), LISTEN_GRACE);
+    capabilities.launch = Some(launch(sender, next, left));
+    capabilities
+}
+
+/// What binds a command's connections to the call it runs for: for each
+/// command, a [`Launch`](agent_runtime::sandbox::Launch) and what opens
+/// each connection it asks for, a pair whose daemon end is a session of
+/// that launch's own, as a broker opens a renderer's channel already bound
+/// to it. `left` hears of the command leaving the foreground by its turn
+/// and call.
+#[allow(clippy::type_complexity)]
+fn launch(
+    sender: super::session::Sender,
+    next: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    left: tokio::sync::mpsc::UnboundedSender<(i64, String)>,
+) -> std::sync::Arc<
+    dyn Fn(
+            i64,
+            i64,
+            String,
+        ) -> (
+            agent_runtime::sandbox::Opener,
+            agent_runtime::sandbox::Foreground,
+        ) + Send
+        + Sync,
+> {
+    let sender = std::sync::Arc::new(sender);
+    std::sync::Arc::new(move |bot, turn, call| {
+        let left = left.clone();
+        let launch = agent_runtime::sandbox::Launch::new(bot, turn, call, move |launch| {
+            let _ = left.send((launch.turn, launch.call.clone()));
+        });
+        let (sender, next, bound) = (sender.clone(), next.clone(), launch.clone());
+        let opener = agent_runtime::sandbox::Opener(std::sync::Arc::new(move || {
+            let (sender, next, launch) = (sender.clone(), next.clone(), bound.clone());
+            Box::pin(async move {
+                let (ours, theirs) = UnixStream::pair().ok()?;
+                if !super::session::open_launched(ours, &sender, &next, launch).await {
+                    return None;
+                }
+                // Handed blocking, as a connection made in the command
+                // would be.
+                let theirs = theirs.into_std().ok()?;
+                theirs.set_nonblocking(false).ok()?;
+                Some(theirs)
+            })
+        }));
+        (opener, agent_runtime::sandbox::Foreground(launch))
+    })
 }
 
 /// One bot's listening socket, and the share that keeps it open.
@@ -200,6 +253,7 @@ fn capabilities_with(
             );
             Ok((path, agent_runtime::sandbox::Listening(held)))
         }),
+        launch: None,
     }
 }
 

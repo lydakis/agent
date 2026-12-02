@@ -552,6 +552,9 @@ pub const NAMESPACE_BYTES: usize = 128;
 /// The most names a bot's `steps_only` lists.
 pub const STEPS_ONLY_NAMES: usize = 256;
 /// Why a call that would need approval fails on a bot that never asks.
+/// Why a command's call takes no step of the bot's own tools.
+pub const COMMAND_STEPS: &str =
+    "a command's call runs only its client's own steps: the command is one already";
 pub const NEVER_ASKS: &str =
     "approval_policy is never: this call would need approval, and no one is asked";
 /// How a bot's gated calls are decided, by Codex's `approval_policy`
@@ -2528,6 +2531,9 @@ pub struct Answered {
     /// The background command of a call a message lifted that this may
     /// have decided or answered: its caller checks it.
     pub lifted: Option<i64>,
+    /// A command's call that this answered: its id, and the result the
+    /// command waiting on it is given.
+    pub called: Option<(String, Value)>,
 }
 /// The fields of a stored item that say which calls it plans, in either
 /// encoding: a Responses `function_call` or `custom_tool_call`, or an Anthropic message's
@@ -4154,7 +4160,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 116;
+    pub const SCHEMA: i32 = 117;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -4611,7 +4617,8 @@ impl Database {
             CREATE TABLE IF NOT EXISTS answers(id INTEGER PRIMARY KEY AUTOINCREMENT, turn INTEGER NOT NULL REFERENCES turns(id),
                 call_id TEXT NOT NULL, tag TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL,
                 expires_ms INTEGER NOT NULL, output TEXT, failed INTEGER NOT NULL DEFAULT 0, paused_ms INTEGER,
-                parts TEXT, taken_ms INTEGER, process INTEGER, yielded INTEGER NOT NULL DEFAULT 0);
+                parts TEXT, taken_ms INTEGER, process INTEGER, yielded INTEGER NOT NULL DEFAULT 0,
+                parent TEXT, audit INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS answers_call ON answers(turn,call_id);
             CREATE INDEX IF NOT EXISTS answers_waiting ON answers(tag,id) WHERE output IS NULL;
             CREATE INDEX IF NOT EXISTS answers_paused ON answers(turn) WHERE paused_ms IS NOT NULL;
@@ -12059,6 +12066,12 @@ impl Database {
         let Some(name) = name else {
             return fail("no_pending_call");
         };
+        if self.command_parent(turn, call_id)?.is_some() {
+            return fail_with(
+                "call_not_yieldable",
+                "a command's call is never handed back: only its answer ends it",
+            );
+        }
         let yields = self
             .inspect(bot)?
             .declared(&name)
@@ -12089,6 +12102,7 @@ impl Database {
             notify,
             resume,
             lifted: None,
+            called: None,
         })
     }
     fn record_answer(
@@ -12108,6 +12122,9 @@ impl Database {
         let Some((_, status)) = owner.filter(|(owner, _)| owner == bot) else {
             return fail("turn_not_found");
         };
+        if let Some(parent) = self.command_parent(turn, call_id)? {
+            return self.command_answer(bot, turn, call_id, &parent, outcome, now_ms);
+        }
         type Call = (bool, Option<String>, i64, bool, Option<i64>, bool);
         let call: Option<Call> = self
             .conn
@@ -12170,6 +12187,7 @@ impl Database {
                 notify: None,
                 resume: false,
                 lifted: process,
+                called: None,
             });
         }
         match status.as_str() {
@@ -12182,6 +12200,7 @@ impl Database {
                     notify: Some(live.notify.clone()),
                     resume: false,
                     lifted: None,
+                    called: None,
                 })
             }
             "waiting" => {
@@ -12204,6 +12223,7 @@ impl Database {
                     notify: None,
                     resume,
                     lifted: None,
+                    called: None,
                 })
             }
             _ => Err(Error::with(
@@ -12289,7 +12309,10 @@ impl Database {
         if answered || held {
             return fail("call_already_answered");
         }
-        if status.as_deref() != Some("executing") && !lifted {
+        if status.as_deref() != Some("executing")
+            && !lifted
+            && self.command_parent(turn, call_id)?.is_none()
+        {
             return fail_with("no_pending_call", "the call ended unanswered");
         }
         // A step waiting on a gate stops the call's time; a yielded call
@@ -12299,6 +12322,9 @@ impl Database {
         }
         if !bot.declared(&parent).is_some_and(|tool| tool.steps) {
             return fail_with("invalid_step", format!("{parent} does not take steps"));
+        }
+        if self.command_parent(turn, call_id)?.is_some() && tool != parent && own_step(&bot, tool) {
+            return fail_with("invalid_step", COMMAND_STEPS);
         }
         let id = format!("{call_id}/{step}");
         if self.request(turn, &id)?.is_some() {
@@ -12813,6 +12839,11 @@ impl Database {
         let Some((parent, answered, status, expires_ms, untimed, lifted)) = call else {
             return fail("no_pending_call");
         };
+        // A command's call runs no step of the bot's own tools, so it
+        // never waits on a place its launching command may hold.
+        if self.command_parent(turn, call_id)?.is_some() {
+            return fail_with("invalid_step", COMMAND_STEPS);
+        }
         // A running turn's answer is held, or taken by the turn, and not
         // yet stored.
         let held = self
@@ -13103,7 +13134,8 @@ impl Database {
             .conn
             .prepare_cached(
                 "SELECT a.id,a.approved,a.outcome FROM audit a
-                 WHERE a.id>(SELECT audit FROM tools WHERE turn=?1 AND call_id=?2)
+                 WHERE a.id>COALESCE((SELECT audit FROM tools WHERE turn=?1 AND call_id=?2),
+                                     (SELECT audit FROM answers WHERE turn=?1 AND call_id=?2 AND parent IS NOT NULL))
                    AND a.turn=?1 AND a.call_id=?2 AND a.step=?3
                  ORDER BY a.id DESC LIMIT 1",
             )?
@@ -13372,7 +13404,10 @@ impl Database {
         if stored || held {
             return fail("call_already_answered");
         }
-        if tool.as_deref() != Some("executing") && !lifted {
+        if tool.as_deref() != Some("executing")
+            && !lifted
+            && self.command_parent(turn, call_id)?.is_none()
+        {
             return fail_with("no_pending_call", "the call ended unanswered");
         }
         if !paused && now_ms >= expires_ms.max(0) as u64 {
@@ -13390,6 +13425,230 @@ impl Database {
             .execute(params![now_ms as i64, turn, call_id])?;
         Ok(json!({"bot":bot,"turn":turn,"call_id":call_id,"taken_ms":now_ms}))
     }
+    /// The call or step that launched the command that made `call_id`,
+    /// when a command made it ([`Database::command_call`]).
+    fn command_parent(&self, turn: i64, call_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT parent FROM answers WHERE turn=? AND call_id=? AND parent IS NOT NULL")?
+            .query_row(params![turn, call_id], |r| r.get(0))
+            .optional()?)
+    }
+    /// A sandboxed command's call of one of its bot's declared tools, made
+    /// while `parent`, the call or step (`CALL/STEP`) that launched the
+    /// command, runs it in the foreground: decided as the same call from
+    /// the model would be, recorded in the audit trail as a step of the
+    /// launching call, and handed to the tool's client as any of its calls
+    /// is, under `call_id`. Refused at once when it cannot run, never
+    /// queued: its bot is not `bot_id`, the launching call no longer runs,
+    /// the bot may not call the tool, its arguments do not fit, or a rule
+    /// or gate holds it. A call its gates would put to a person is
+    /// refused `call_gated`: a command's own call waits on no one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn command_call(
+        &mut self,
+        bot_id: i64,
+        turn: i64,
+        parent: &str,
+        call_id: &str,
+        tool: &str,
+        arguments: &str,
+        now_ms: u64,
+    ) -> Result<Value> {
+        let no_call = || {
+            fail_with(
+                "no_call",
+                "the command that asked no longer runs in its call's foreground",
+            )
+        };
+        let launcher = parent.split('/').next().unwrap_or(parent);
+        let name: Option<String> = self
+            .conn
+            .prepare_cached("SELECT bot FROM turns WHERE id=? AND status IN ('running','waiting')")?
+            .query_row([turn], |r| r.get(0))
+            .optional()?;
+        let Some(name) = name else {
+            return no_call();
+        };
+        let bot = self.inspect(&name)?;
+        if bot.bot_id != bot_id || bot.running_turn != Some(turn) {
+            return no_call();
+        }
+        let executing: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM tools WHERE turn=? AND call_id=? AND status='executing')",
+            )?
+            .query_row(params![turn, launcher], |r| r.get(0))?;
+        if !executing {
+            return no_call();
+        }
+        let Some(declared) = bot
+            .declared(tool)
+            .filter(|_| bot.may_call(tool) && !bot.steps_only(tool))
+        else {
+            return Err(Error::with("tool_not_available", tool));
+        };
+        let (Some(tag), Some(expires_ms)) = (declared.answered_by.clone(), declared.answer_by(now_ms))
+        else {
+            return Err(Error::with(
+                "tool_not_available",
+                format!("{tool} has no client that answers it"),
+            ));
+        };
+        let kind = declared.kind.clone();
+        let call = ToolCall {
+            name: tool.to_owned(),
+            call_id: call_id.to_owned(),
+            arguments: arguments.to_owned(),
+            custom: false,
+            links: Default::default(),
+        };
+        bot.arguments(&call)?;
+        let capture = self.capture(turn, launcher)?;
+        let Some(workspace) = capture.workspace.as_deref() else {
+            return fail("workspace_required");
+        };
+        let plan = bot.plan(&call, std::path::Path::new(workspace), &capture.rules);
+        if plan.refused_unasked() {
+            return Err(Error::with("approval_refused", NEVER_ASKS));
+        }
+        if let Some(error) = plan.ruled_out() {
+            return Err(error);
+        }
+        if plan.gated {
+            return fail_with(
+                "call_gated",
+                format!("{tool} waits for a gate as a whole: only the model calls it"),
+            );
+        }
+        let step = &call_id[launcher.len() + 1..];
+        let facts = audit::of_call(tool, kind.as_deref(), plan.in_sandbox());
+        let tx = self.conn.savepoint()?;
+        let row = audit::insert(
+            &tx,
+            now_ms as i64,
+            bot.bot_id,
+            &bot.name,
+            turn,
+            launcher,
+            Some(step),
+            tool,
+            facts,
+            if plan.ruled() { "rule" } else { "nobody" },
+            "unknown",
+            arguments,
+        )?;
+        tx.prepare_cached(
+            "INSERT INTO answers(turn,call_id,tag,name,arguments,expires_ms,parent,audit)
+             VALUES (?,?,?,?,?,?,?,?)",
+        )?
+        .execute(params![turn, call_id, tag, tool, arguments, expires_ms as i64, parent, row])?;
+        let mut data = started(&call);
+        data["parent"] = json!(parent);
+        data["answered_by"] = json!(tag);
+        data["expires_ms"] = json!(expires_ms);
+        event(&tx, &bot.name, Some(turn), "tool_started", data)?;
+        tx.commit()?;
+        Ok(json!({"bot":bot.name,"turn":turn,"call_id":call_id,"parent":parent}))
+    }
+    /// A client's answer to a command's call: recorded, its row in the
+    /// audit trail ended, and its result given to the command waiting on
+    /// it. The model never reads it: it is no call of the model's.
+    fn command_answer(
+        &mut self,
+        bot: &str,
+        turn: i64,
+        call_id: &str,
+        parent: &str,
+        outcome: Outcome,
+        now_ms: u64,
+    ) -> Result<Answered> {
+        let row: (bool, Option<i64>, bool) = self
+            .conn
+            .prepare_cached(
+                "SELECT output IS NOT NULL,audit,paused_ms IS NOT NULL FROM answers WHERE turn=? AND call_id=?",
+            )?
+            .query_row(params![turn, call_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let (answered, audit_row, paused) = row;
+        if answered {
+            return fail("call_already_answered");
+        }
+        if paused {
+            self.end_steps(turn, call_id)?;
+        }
+        let tx = self.conn.savepoint()?;
+        tx.prepare_cached("UPDATE answers SET output=?,failed=? WHERE turn=? AND call_id=?")?
+            .execute(params![outcome.output, outcome.failed, turn, call_id])?;
+        if let Some(row) = audit_row {
+            audit::finish(&tx, row, now_ms as i64, outcome.failed)?;
+        }
+        let mut data = json!({"call_id":call_id,"parent":parent});
+        if outcome.failed {
+            data["failed"] = json!(true);
+        }
+        event(&tx, bot, Some(turn), "tool_completed", data)?;
+        tx.commit()?;
+        let result = json!({"output":outcome.output,"failed":outcome.failed});
+        Ok(Answered {
+            reply: json!({"bot":bot,"turn":turn,"call_id":call_id}),
+            notify: None,
+            resume: false,
+            lifted: None,
+            called: Some((call_id.to_owned(), result)),
+        })
+    }
+    /// End a command's call that no answer ended, as `code` says (the
+    /// command left the foreground, or its caller went): a step of it
+    /// still waiting on a gate is denied, its client is told with
+    /// `tool_completed` to stop, and its row in the audit trail ends,
+    /// `interrupted` once a client took it, `denied` when none had. A
+    /// step its client already ran keeps its own row: one whose end never
+    /// comes stays `unknown`. Nothing when it ended already.
+    pub fn command_call_end(
+        &mut self,
+        turn: i64,
+        call_id: &str,
+        code: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let row: Option<(String, Option<i64>, Option<i64>, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT a.parent,a.audit,a.taken_ms,t.bot FROM answers a JOIN turns t ON t.id=a.turn
+                 WHERE a.turn=? AND a.call_id=? AND a.parent IS NOT NULL AND a.output IS NULL",
+            )?
+            .query_row(params![turn, call_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((parent, audit_row, taken_ms, name)) = row else {
+            return Ok(false);
+        };
+        let bot = self.inspect(&name)?;
+        self.end_steps_of(&bot, turn, call_id, reason)?;
+        let output = json!({"error":code,"detail":reason}).to_string();
+        let tx = self.conn.savepoint()?;
+        tx.prepare_cached("UPDATE answers SET output=?,failed=1 WHERE turn=? AND call_id=?")?
+            .execute(params![output, turn, call_id])?;
+        if let Some(row) = audit_row {
+            match taken_ms {
+                Some(_) => audit::interrupted(&tx, row, now_ms as i64)?,
+                None => {
+                    tx.prepare_cached(
+                        "UPDATE audit SET outcome='denied',ms=MAX(?2-at_ms,0) WHERE id=?1 AND outcome='unknown'",
+                    )?
+                    .execute(params![row, now_ms as i64])?;
+                }
+            }
+        }
+        let data = json!({"call_id":call_id,"parent":parent,"failed":true,"error":code,"reason":reason});
+        event(&tx, &bot.name, Some(turn), "tool_completed", data)?;
+        tx.commit()?;
+        self.call_ended(turn, call_id);
+        Ok(true)
+    }
     /// Answered calls still waiting for the client `tag` names, oldest
     /// first: at most `limit` and 256 KiB of them (or the one call, when it
     /// alone is larger). `next_after` continues the listing.
@@ -13401,10 +13660,12 @@ impl Database {
         // one written since is in the rows.
         let held = self.held_view();
         let mut statement = self.conn.prepare_cached(
-            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process FROM answers a
-             JOIN turns t ON t.id=a.turn JOIN tools l ON l.turn=a.turn AND l.call_id=a.call_id
+            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent
+             FROM answers a
+             JOIN turns t ON t.id=a.turn LEFT JOIN tools l ON l.turn=a.turn AND l.call_id=a.call_id
              WHERE a.tag=? AND a.id>? AND a.output IS NULL
-               AND (a.process IS NOT NULL OR (l.status='executing' AND t.status IN ('running','waiting')))
+               AND (a.process IS NOT NULL
+                    OR ((l.status='executing' OR a.parent IS NOT NULL) AND t.status IN ('running','waiting')))
              ORDER BY a.id LIMIT ?",
         )?;
         let mut listed = Vec::new();
@@ -13426,6 +13687,10 @@ impl Database {
             // One a message lifted waits on past its turn, as its handle.
             if let Some(process) = r.get::<_, Option<i64>>(8)? {
                 entry["handle"] = format!("proc:{process}").into();
+            }
+            // One a command made names the call or step that launched it.
+            if let Some(parent) = r.get::<_, Option<String>>(9)? {
+                entry["parent"] = parent.into();
             }
             let size = crate::output::encoded_len(&entry)? + 1;
             if listed.len() == limit || (!listed.is_empty() && bytes + size > 256 * 1024) {
@@ -13619,6 +13884,7 @@ impl Database {
             notify: None,
             resume: false,
             lifted: None,
+            called: None,
         })
     }
     /// Record one gate's verdict on the current request of a planned call.
@@ -13664,6 +13930,7 @@ impl Database {
                 notify: None,
                 resume: false,
                 lifted: None,
+                called: None,
             });
         }
         if status == "running" && request.process.is_none() {
@@ -13685,6 +13952,7 @@ impl Database {
                 notify: Some(live.notify.clone()),
                 resume: false,
                 lifted: None,
+                called: None,
             });
         }
         // A verdict that leaves the call waiting on other gates may change
@@ -13713,6 +13981,7 @@ impl Database {
             notify: None,
             resume,
             lifted: request.process.filter(|_| request.decided()),
+            called: None,
         })
     }
     /// Planned calls still waiting on a gate, in announcement order, each
@@ -23195,6 +23464,25 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
             )?;
             if !has {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN speed TEXT;"))?;
+            }
+        }
+    }
+    // 116 -> 117: a sandboxed command may call one of its bot's declared
+    // tools while it runs in the foreground: that call's answer row names
+    // the call or step that launched the command, and its own row in the
+    // audit trail. None did before. release/store_down.py takes it back.
+    if from < 117 {
+        for column in ["parent", "audit"] {
+            let has: bool = conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('answers') WHERE name='{column}')"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            if !has {
+                let kind = if column == "parent" { "TEXT" } else { "INTEGER" };
+                conn.execute_batch(&format!("ALTER TABLE answers ADD COLUMN {column} {kind};"))?;
             }
         }
     }

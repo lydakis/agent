@@ -14,9 +14,16 @@ use tokio::{
 // every request. Open/Closed messages are infrequent control traffic.
 #[allow(clippy::large_enum_variant)]
 pub enum Inbound {
-    /// A connection, the sandboxed bot whose own socket it came in on, and
-    /// the process at its other end, where the system says.
-    Open(u64, Output, Option<i64>, Option<u32>),
+    /// A connection, the sandboxed bot whose own socket it came in on, the
+    /// process at its other end, where the system says, and the call of
+    /// the command the daemon handed it to, when it is bound to one.
+    Open(
+        u64,
+        Output,
+        Option<i64>,
+        Option<u32>,
+        Option<Arc<agent_runtime::sandbox::Launch>>,
+    ),
     /// A request, with the input credit its line took, which goes back
     /// once the service has taken the request up, and when its line was
     /// read, so `stats` shows how long requests wait for the service.
@@ -519,7 +526,7 @@ pub async fn accept_after(
     hub: Option<Hub>,
 ) {
     for stream in waiting {
-        if !open(stream, &sender, &next, caller, hub.as_ref()).await {
+        if !open(stream, &sender, &next, caller, hub.as_ref(), None).await {
             return;
         }
     }
@@ -532,10 +539,23 @@ pub async fn accept_after(
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             continue;
         };
-        if !open(stream, &sender, &next, caller, hub.as_ref()).await {
+        if !open(stream, &sender, &next, caller, hub.as_ref(), None).await {
             break;
         }
     }
+}
+
+/// Make `stream`, the daemon's end of a connection it hands a command run
+/// for a call, a session of `launch`'s bot bound to that call. False once
+/// the service has gone.
+pub async fn open_launched(
+    stream: tokio::net::UnixStream,
+    sender: &Sender,
+    next: &std::sync::atomic::AtomicU64,
+    launch: Arc<agent_runtime::sandbox::Launch>,
+) -> bool {
+    let bot = launch.bot;
+    open(stream, sender, next, Some(bot), None, Some(launch)).await
 }
 
 /// Make `stream` a session: the service is told it opened, and its lines
@@ -546,6 +566,7 @@ async fn open(
     next: &std::sync::atomic::AtomicU64,
     caller: Option<i64>,
     hub: Option<&Hub>,
+    launch: Option<Arc<agent_runtime::sandbox::Launch>>,
 ) -> bool {
     let id = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let peer = stream
@@ -557,7 +578,7 @@ async fn open(
     let output = Output::writer(write);
     let renewals = hub.cloned().map(|hub| (hub, output.clone()));
     if sender
-        .send(Inbound::Open(id, output, caller, peer))
+        .send(Inbound::Open(id, output, caller, peer, launch))
         .await
         .is_err()
     {

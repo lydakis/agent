@@ -68,6 +68,12 @@ ALTER TABLE turns ADD COLUMN speed TEXT;
 PRAGMA user_version=116;
 """
 
+UP_117 = """
+ALTER TABLE answers ADD COLUMN parent TEXT;
+ALTER TABLE answers ADD COLUMN audit INTEGER;
+PRAGMA user_version=117;
+"""
+
 # What a configure kept for a turn's end carries, whole, as 113 kept it.
 KEPT = {"instructions": "New rules.", "declare": [{"name": "exec", "description": "Run it."}],
         "settings": {"speed": None}}
@@ -176,6 +182,13 @@ class StoreDownTest(unittest.TestCase):
         conn.executescript(UP_116)
         conn.execute("UPDATE messages SET speed='fast' WHERE id=?", (self.turn,))
         conn.execute("UPDATE turns SET speed='fast' WHERE id=?", (self.turn,))
+        # 117 lets a command call a declared tool: one waits, beside a call
+        # of the model's own.
+        conn.executescript(UP_117)
+        conn.execute("INSERT INTO answers(turn,call_id,tag,name,arguments,expires_ms) VALUES (?,?,?,?,?,?)",
+                     (self.turn, "m1", "host", "exec", "{}", 0))
+        conn.execute("INSERT INTO answers(turn,call_id,tag,name,arguments,expires_ms,parent) VALUES (?,?,?,?,?,?,?)",
+                     (self.turn, "c1/c1", "host", "exec", "{}", 0, "c1"))
         conn.commit()
         conn.close()
 
@@ -192,8 +205,16 @@ class StoreDownTest(unittest.TestCase):
             store_down.main([self.store, *args])
         return json.loads(out.getvalue())
 
+    def test_commands_calls_go(self):
+        self.assertEqual(self.down("116")["from"], 117)
+        self.assertEqual(self.read("PRAGMA user_version"), [(116,)])
+        columns = {row[1] for row in self.read("PRAGMA table_info(answers)")}
+        self.assertFalse({"parent", "audit"} & columns)
+        self.assertEqual(self.read("SELECT count(*) FROM answers WHERE call_id='c1/c1'"), [(0,)])
+        self.assertEqual(self.read("SELECT count(*) FROM answers WHERE call_id='m1'"), [(1,)])
+
     def test_messages_and_turns_lose_their_speed(self):
-        self.assertEqual(self.down("115")["from"], 116)
+        self.assertEqual(self.down("115")["from"], 117)
         self.assertEqual(self.read("PRAGMA user_version"), [(115,)])
         for table in ("messages", "turns"):
             self.assertNotIn("speed", {row[1] for row in self.read(f"PRAGMA table_info({table})")})
@@ -201,7 +222,7 @@ class StoreDownTest(unittest.TestCase):
 
     def test_stop_notes_stay_in_history_unmarked(self):
         node = self.read(f"SELECT item FROM nodes WHERE id={self.stop_note}")
-        self.assertEqual(self.down("114")["from"], 116)
+        self.assertEqual(self.down("114")["from"], 117)
         self.assertEqual(self.read("PRAGMA user_version"), [(114,)])
         self.assertEqual(self.read("SELECT name FROM sqlite_master WHERE name='stop_notes'"), [])
         # The model reads the same history as before.
@@ -210,7 +231,7 @@ class StoreDownTest(unittest.TestCase):
     @unittest.skipUnless(packer(), "needs Python 3.14, or the zstandard module")
     def test_packed_messages_and_texts_come_back_whole(self):
         self.assertEqual(self.read(f"SELECT packed FROM nodes WHERE id={self.packed_node}"), [(len(self.item),)])
-        self.assertEqual(self.down("113")["from"], 116)
+        self.assertEqual(self.down("113")["from"], 117)
         self.assertEqual(self.read("PRAGMA user_version"), [(113,)])
         self.assertEqual(self.read(f"SELECT item FROM nodes WHERE id={self.packed_node}"), [(self.item,)])
         self.assertNotIn("packed", {row[1] for row in self.read("PRAGMA table_info(nodes)")})
@@ -233,23 +254,23 @@ class StoreDownTest(unittest.TestCase):
             store_down.unpacker = real
         self.assertIn("packed messages need Python 3.14", str(refused.exception))
         # Taken back as one transaction: the store is as it was.
-        self.assertEqual(self.read("PRAGMA user_version"), [(116,)])
+        self.assertEqual(self.read("PRAGMA user_version"), [(117,)])
 
     def test_prompts_lose_their_effort(self):
-        self.assertEqual(self.down("112")["from"], 116)
+        self.assertEqual(self.down("112")["from"], 117)
         self.assertEqual(self.read("PRAGMA user_version"), [(112,)])
         self.assertNotIn("effort", {row[1] for row in self.read("PRAGMA table_info(nodes)")})
         self.assertEqual(self.read(f"SELECT count(*) FROM nodes WHERE id={self.switched}"), [(1,)])
 
     def test_turns_lose_their_count_of_cut_offs(self):
-        self.assertEqual(self.down("111")["from"], 116)
+        self.assertEqual(self.down("111")["from"], 117)
         self.assertEqual(self.read("PRAGMA user_version"), [(111,)])
         columns = {row[1] for row in self.read("PRAGMA table_info(turns)")}
         self.assertFalse({"restarts", "restart_head"} & columns)
         self.assertEqual(self.read(f"SELECT count(*) FROM turns WHERE id={self.turn}"), [(1,)])
 
     def test_a_switched_agent_stays_where_it_is_and_each_turn_has_one_node(self):
-        self.assertEqual(self.down("110")["from"], 116)
+        self.assertEqual(self.down("110")["from"], 117)
         self.assertEqual(self.read("PRAGMA user_version"), [(110,)])
         self.assertEqual(self.read(f"SELECT id FROM nodes WHERE turn={self.turn}"), [(self.switched,)])
         self.assertEqual(self.read(f"SELECT turn FROM nodes WHERE id={self.original}"), [(None,)])
@@ -260,7 +281,7 @@ class StoreDownTest(unittest.TestCase):
                          [(1,)])
 
     def test_back_to_0_10_1_s_shape(self):
-        self.assertEqual(self.down("106")["from"], 116)
+        self.assertEqual(self.down("106")["from"], 117)
         self.assertEqual(self.read("PRAGMA user_version"), [(106,)])
         columns = {row[1] for row in self.read("PRAGMA table_info(bots)")}
         self.assertTrue({"instructions", "compaction_instructions"} <= columns)
@@ -278,7 +299,7 @@ class StoreDownTest(unittest.TestCase):
         # Every bot names a list the store keeps.
         self.assertEqual(self.read("SELECT count(*) FROM bots WHERE declared IS NOT NULL"
                                    " AND declared NOT IN (SELECT digest FROM tool_lists)"), [(0,)])
-        self.assertEqual(len(glob.glob(self.store + ".schema-116.*.backup")), 1)
+        self.assertEqual(len(glob.glob(self.store + ".schema-117.*.backup")), 1)
 
     def test_to_0_10_2_only_the_settings_it_refuses_go(self):
         lists = self.read("SELECT * FROM tool_lists")
@@ -316,14 +337,14 @@ class StoreDownTest(unittest.TestCase):
                     self.down("111")
                 finally:
                     store_down.back_up = vacuum
-                [copy] = glob.glob(self.store + ".schema-116.*.backup")
+                [copy] = glob.glob(self.store + ".schema-117.*.backup")
                 self.assertEqual(stat.S_IMODE(os.stat(copy).st_mode), mode)
                 # Already the store's before the copy is written.
                 self.assertEqual(made, [mode])
                 self.assertEqual(stat.S_IMODE(os.stat(self.store + ".owner-lock").st_mode), 0o600)
                 with sqlite3.connect(copy) as conn:
-                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (116,))
-                # The next pass starts from 116 again.
+                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (117,))
+                # The next pass starts from 117 again.
                 Path(self.store).write_bytes(Path(copy).read_bytes())
 
     def test_a_copy_that_fails_is_removed(self):
@@ -343,7 +364,7 @@ class StoreDownTest(unittest.TestCase):
         finally:
             store_down.back_up = back_up
         self.assertEqual(glob.glob(self.store + ".*.backup"), [])
-        self.assertEqual(self.read("PRAGMA user_version"), [(116,)])
+        self.assertEqual(self.read("PRAGMA user_version"), [(117,)])
 
     def test_help_says_how_to_use_it(self):
         out = io.StringIO()
@@ -362,13 +383,13 @@ class StoreDownTest(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX)
             with self.assertRaisesRegex(SystemExit, "a daemon holds this store"):
                 self.down("106")
-        for to in ("105", "117"):
-            with self.assertRaisesRegex(SystemExit, "goes back to 106 through 116"):
+        for to in ("105", "118"):
+            with self.assertRaisesRegex(SystemExit, "goes back to 106 through 117"):
                 self.down(to)
         os.link(self.store, self.store + ".alias")
         with self.assertRaisesRegex(SystemExit, "another hard link"):
             self.down("106")
-        self.assertEqual(self.read("PRAGMA user_version"), [(116,)])
+        self.assertEqual(self.read("PRAGMA user_version"), [(117,)])
 
 
 if __name__ == "__main__":

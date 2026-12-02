@@ -665,6 +665,9 @@ pub struct Script {
     pub yield_time_ms: Option<u64>,
     /// The machine it runs on, over a link, when not this one.
     pub machine: Option<String>,
+    /// Shown only the MCP tools whose server marks them `readOnlyHint`:
+    /// `sonny mcp exec --read-only`.
+    pub read_only: bool,
 }
 
 /// The source of an `exec` call, with its options line read off, as
@@ -685,6 +688,7 @@ pub fn parse(input: &str) -> Result<Script, String> {
             timeout_ms: None,
             yield_time_ms: None,
             machine: None,
+            read_only: false,
         });
     };
     if rest.trim().is_empty() {
@@ -703,6 +707,7 @@ pub fn parse(input: &str) -> Result<Script, String> {
         timeout_ms: None,
         yield_time_ms: None,
         machine: None,
+        read_only: false,
     };
     for (key, value) in options {
         let number = || {
@@ -719,6 +724,11 @@ pub fn parse(input: &str) -> Result<Script, String> {
                     .as_str()
                     .ok_or("exec pragma field `machine` must be a machine's name")?;
                 script.machine = Some(machine.to_owned());
+            }
+            "read_only" => {
+                script.read_only = value
+                    .as_bool()
+                    .ok_or("exec pragma field `read_only` must be true or false")?;
             }
             _ => return Err(format!("exec pragma only supports {fields}; got `{key}`")),
         }
@@ -885,6 +895,9 @@ pub struct Steps {
     next: std::sync::atomic::AtomicU64,
     /// The one step of the call the daemon runs at a time.
     one: tokio::sync::Mutex<()>,
+    /// A call a command made, through `sonny mcp exec`: its script is
+    /// shown the MCP tools alone and is never handed back.
+    commanded: bool,
 }
 
 /// Where a step is put: this machine's daemon, or the gate of the agent of
@@ -909,6 +922,13 @@ impl Steps {
         })
     }
 
+    /// The steps of a call a command made: none of them the agent's own
+    /// tools, which its command is one of already.
+    pub fn of_command(mut self) -> Self {
+        self.commanded = true;
+        self
+    }
+
     /// The steps of a call made over a link, put to its agent's gate there.
     pub fn over(asker: crate::link::Asker) -> Self {
         Self::via(Via::Link(asker))
@@ -928,6 +948,7 @@ impl Steps {
             ),
             next: Default::default(),
             one: Default::default(),
+            commanded: false,
         }
     }
 
@@ -1115,7 +1136,7 @@ impl Steps {
 
     /// Whether a script answering this call can yield it.
     fn yields(&self) -> bool {
-        matches!(self.via, Via::Daemon { .. })
+        matches!(self.via, Via::Daemon { .. }) && !self.commanded
     }
 
     /// Tell the agent how an allowed step ended, so its judge counts it
@@ -1174,6 +1195,10 @@ pub enum Whole<'a> {
     /// Printed to stdout, each `text()` a line as it is said, for
     /// `sonny mcp exec`: nothing is cut, nothing kept.
     Printed,
+    /// Sent, each `text()` a line as it is said, to the command that made
+    /// the call, through `sonny mcp exec`: nothing is cut, nothing kept.
+    /// A line waits for room; one the command no longer takes fails.
+    Streamed(std::sync::mpsc::SyncSender<String>),
 }
 
 /// Answer the `exec` call `bot` of another machine made over a link, as
@@ -1263,6 +1288,105 @@ pub async fn printed(hub: &Hub, input: &str) -> Result<(), String> {
     }
 }
 
+/// `input` shown only the tools a server marks read-only: its options
+/// line says `read_only`, added to the one it has or as one of its own.
+pub fn read_only(input: &str) -> Result<String, String> {
+    let (first, rest) = input.split_once('\n').unwrap_or((input, ""));
+    let Some(options) = first.trim_start().strip_prefix(PRAGMA) else {
+        return Ok(format!("{PRAGMA} {{\"read_only\": true}}\n{input}"));
+    };
+    let mut options: Map<String, Value> = serde_json::from_str(options.trim())
+        .map_err(|e| format!("exec pragma must be valid JSON: {e}"))?;
+    options.insert("read_only".into(), Value::Bool(true));
+    Ok(format!("{PRAGMA} {}\n{rest}", Value::Object(options)))
+}
+
+/// `sonny mcp exec` in a command its agent's sandbox runs in the
+/// foreground of a call: `input` run as the agent's own `exec`, through
+/// its daemon, each line the script says printed to stdout as it comes,
+/// and how the script ended. `None` when the command runs in no call's
+/// foreground, or reaches no daemon: then it runs the servers itself.
+/// A slow reader of stdout holds the script back, and one gone stops it.
+pub async fn through_agent(input: &str) -> Option<Result<(), String>> {
+    std::env::var_os(agent_client::socket::HANDED)?;
+    let socket = PathBuf::from(std::env::var_os("AGENT_SOCKET")?);
+    let (client, mut events) = Client::connect_paced(&socket).await.ok()?;
+    let asked = client.request("call", json!({"tool": NAME, "arguments": {"input": input}}));
+    tokio::pin!(asked);
+    let mut broken: Option<String> = None;
+    let print = |event: Value, broken: &mut Option<String>| {
+        use std::io::Write;
+        if event["event"] != "call_output" || broken.is_some() {
+            return;
+        }
+        let text = event["text"].as_str().unwrap_or_default();
+        let mut out = std::io::stdout().lock();
+        if let Err(error) = writeln!(out, "{text}").and_then(|_| out.flush()) {
+            *broken = Some(format!("its output could not be written: {error}"));
+        }
+    };
+    let mut open = true;
+    let answered = loop {
+        tokio::select! {
+            biased;
+            event = events.recv(), if open => match event {
+                Some(event) => print(event, &mut broken),
+                None => open = false,
+            },
+            answered = &mut asked => break answered,
+        }
+        // Stdout gone: the call goes with the command's session.
+        if let Some(broken) = broken.take() {
+            client.close().await;
+            return Some(Err(broken));
+        }
+    };
+    // Every line came before the answer.
+    while let Ok(event) = events.try_recv() {
+        print(event, &mut broken);
+    }
+    if let Some(broken) = broken {
+        return Some(Err(broken));
+    }
+    let said = match answered {
+        Err(error) if error.code == "no_call" => return None,
+        Err(error) => return Some(Err(error.to_string())),
+        Ok(answered) => answered,
+    };
+    let output = said["output"].as_str().unwrap_or_default();
+    Some(match said["failed"] == true {
+        true => Err(match serde_json::from_str::<Value>(output) {
+            Ok(error) if error["error"].is_string() => format!(
+                "{}: {}",
+                error["error"].as_str().unwrap_or_default(),
+                error["detail"].as_str().unwrap_or_default()
+            ),
+            _ => output.trim_end().to_owned(),
+        }),
+        false if output.starts_with("Script completed") => Ok(()),
+        false => Err(output.trim_end().to_owned()),
+    })
+}
+
+/// Answer a call a command made through `sonny mcp exec`, as `answer`
+/// answers the agent's own: `input` against `hub`'s servers, each MCP
+/// call a step of the call, put to the agent's gate. Each `text()` goes
+/// to `lines` as it is said, waiting for room; nothing is cut or kept,
+/// and the call is never handed back. Dropping the answer stops it.
+pub async fn streamed(
+    hub: &Hub,
+    bot: &str,
+    input: &str,
+    left: Duration,
+    steps: Steps,
+    lines: std::sync::mpsc::SyncSender<String>,
+) -> Result<Value, String> {
+    hub.follow_config().await?;
+    let dir = home_dir();
+    let whole = Whole::Streamed(lines);
+    run_keeping(hub, dir.as_deref(), &whole, bot, input, left, Some(steps), None).await
+}
+
 /// Run a script against the servers `hub` serves, keeping what it saves
 /// under `dir`.
 #[cfg(test)]
@@ -1314,7 +1438,11 @@ async fn run_keeping(
         } else {
             timeout.min(left)
         };
-    let readied = tokio::time::timeout_at(deadline.into(), catalog(hub, steps.as_ref())).await;
+    let readied = tokio::time::timeout_at(
+        deadline.into(),
+        catalog(hub, steps.as_ref(), script.read_only),
+    )
+    .await;
     let budget = script.max_output_tokens.unwrap_or(OUTPUT_TOKENS);
     let catalog = match readied {
         Ok(catalog) => catalog,
@@ -1702,8 +1830,11 @@ type Listed = (String, McpServer, Result<Arc<[Value]>, String>);
 
 /// The catalog for the hub's servers as they list now, and the agent's own
 /// tools when `steps` reach its daemon: the one kept when nothing it was
-/// built from changed, else a new one, kept in its place.
-async fn catalog(hub: &Hub, steps: Option<&Steps>) -> Arc<Catalog> {
+/// built from changed, else a new one, kept in its place. `read_only`
+/// keeps only the tools a server marks `readOnlyHint`, in a catalog of its
+/// own, never kept: an unmarked tool may write, as the MCP default says
+/// and Codex reads it.
+async fn catalog(hub: &Hub, steps: Option<&Steps>, read_only: bool) -> Arc<Catalog> {
     let servers = hub.servers();
     let mut listing = tokio::task::JoinSet::new();
     for server in servers.keys() {
@@ -1724,6 +1855,18 @@ async fn catalog(hub: &Hub, steps: Option<&Steps>) -> Arc<Catalog> {
             Some((server, config, tools))
         })
         .collect();
+    if read_only {
+        let reads = |tools: Arc<[Value]>| -> Arc<[Value]> {
+            (tools.iter())
+                .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+                .cloned()
+                .collect()
+        };
+        let from = (from.into_iter())
+            .map(|(server, config, tools)| (server, config, tools.map(reads)))
+            .collect();
+        return Arc::new(build(from, own));
+    }
     let same = |kept: &Catalog| {
         kept.own == own.is_some()
             && kept.from.len() == from.len()
@@ -1824,7 +1967,8 @@ fn build(from: Vec<Listed>, own: Option<&[Value]>) -> Catalog {
 /// the setting says now: an agent's turn keeps the tools it began with,
 /// and its daemon gates each step as it would the same call made directly.
 async fn daemon_listed(steps: Option<&Steps>) -> Option<&'static [Value]> {
-    let Some(Via::Daemon { client, .. }) = steps.map(|steps| &steps.via) else {
+    let Some(Via::Daemon { client, .. }) = steps.filter(|s| !s.commanded).map(|steps| &steps.via)
+    else {
         return None;
     };
     // The daemon's tools are its build's, so they are asked once.
@@ -1904,7 +2048,7 @@ fn said(
     head.push_str("Output:\n");
     if let (Ended::Completed, Some(broken)) = (ended, &output.broken) {
         head.push_str(&format!("Script error:\n{broken}"));
-    } else if let (Ended::Failed(error), Sink::Printed) = (ended, &output.sink) {
+    } else if let (Ended::Failed(error), Sink::Printed | Sink::Streamed(_)) = (ended, &output.sink) {
         head.push_str(&format!("Script error:\n{error}"));
     } else if let Ended::Failed(error) = ended {
         if output.total > 0 {
@@ -1951,6 +2095,8 @@ enum Sink {
     Sent(PathBuf, Option<String>, bool),
     /// To stdout as it is said, a line for each `text()`.
     Printed,
+    /// To the command that made the call, a line for each `text()`.
+    Streamed(std::sync::mpsc::SyncSender<String>),
 }
 
 /// The most of an output a saved file holds: a sanity bound on a script
@@ -2048,6 +2194,7 @@ impl Output {
             Whole::Saved(None) => Sink::Dropped,
             Whole::Sent(named, _) => Sink::Sent(named.to_path_buf(), None, false),
             Whole::Printed => Sink::Printed,
+            Whole::Streamed(lines) => Sink::Streamed(lines.clone()),
         };
         Output {
             window: tokens.saturating_mul(4).min(OUTPUT_BYTES),
@@ -2061,6 +2208,20 @@ impl Output {
     }
 
     fn push(&mut self, text: &str) {
+        if let Sink::Streamed(lines) = &self.sink {
+            if text.starts_with(OPEN) || self.broken.is_some() {
+                return;
+            }
+            // Waits while the command reads what came before; fails at
+            // once when the command is gone or its call stopped.
+            if lines.send(text.to_owned()).is_err() {
+                self.broken = Some("its command no longer reads its output".into());
+                return;
+            }
+            self.lines += 1;
+            self.total += text.len() as u64 + 1;
+            return;
+        }
         if let Sink::Printed = self.sink {
             // An image has nowhere to go on stdout: its mark prints nothing.
             if text.starts_with(OPEN) {
@@ -2136,7 +2297,7 @@ impl Output {
                 *saving = Some(opened);
             }
             Sink::Sent(_, whole, _) => *whole = Some(head.to_owned()),
-            Sink::Printed => {}
+            Sink::Printed | Sink::Streamed(_) => {}
         }
     }
 
@@ -2152,7 +2313,7 @@ impl Output {
                 }
                 whole.push_str(&text[..floor(text, room.min(text.len()))]);
             }
-            Sink::Sent(..) | Sink::Printed => {}
+            Sink::Sent(..) | Sink::Printed | Sink::Streamed(_) => {}
         }
     }
 
@@ -2181,7 +2342,7 @@ impl Output {
             ..
         } = self;
         // Printed as it was said, it holds nothing more to show.
-        if total as usize == head.len() || matches!(sink, Sink::Printed) {
+        if total as usize == head.len() || matches!(sink, Sink::Printed | Sink::Streamed(_)) {
             return (head, None);
         }
         let half = window / 2;
@@ -2191,7 +2352,7 @@ impl Output {
         }
         let cut = (total - (head.len() + tail.len()) as u64).div_ceil(4);
         let (whole, sent) = match sink {
-            Sink::Dropped | Sink::Printed => (String::new(), None),
+            Sink::Dropped | Sink::Printed | Sink::Streamed(_) => (String::new(), None),
             Sink::File(_, Some(Ok(saving))) => (saving.said(total), None),
             Sink::File(_, Some(Err(error))) => (format!("; it could not be saved: {error}"), None),
             Sink::File(_, None) => (String::new(), None),
@@ -3416,6 +3577,7 @@ mod tests {
                 timeout_ms: Some(9),
                 yield_time_ms: Some(10),
                 machine: None,
+                read_only: false,
             }
         );
         let there = parse("// @exec: {\"machine\": \"mac\"}\ntext(1)").unwrap();

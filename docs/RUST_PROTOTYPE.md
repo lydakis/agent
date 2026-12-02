@@ -3570,7 +3570,9 @@ network on or off. On Linux, where the command makes no Unix socket, the
 daemon hands it connections, as a broker does: `AGENT_SOCKET_FD` names a
 descriptor the command inherits, and each byte written to it is answered
 with a connection to the bot's own socket, passed over it, or none when
-that socket is gone. Like make's jobserver descriptors, it reaches only
+that socket is gone. A command run confined in the foreground of a call
+gets that descriptor on macOS too, and its connections are sessions the
+daemon opens bound to that call (`call`, under Declared tools). Like make's jobserver descriptors, it reaches only
 the processes that keep it: a launcher that closes what it didn't open,
 as Python's `subprocess` does, passes it on (`pass_fds`), or the client
 says which descriptor went missing. The bot's socket is also bound over the daemon's in
@@ -3580,7 +3582,7 @@ command reaches another bot's. A request on it:
 
 | Request | On a bot's own socket |
 |---|---|
-| `configure`, `answer`, `tool_result`, `take_call`, `yield_call`, `approve_step`, `step_result`, `serve_approvals`, `renew_approvals`, `lend`, `resume`, `retry_held`, `companions`, `shutdown` | `not_permitted`: any of them would let a confined command undo its confinement |
+| `configure`, `answer`, `tool_result`, `take_call`, `yield_call`, `approve_step`, `step_result`, `call_output`, `serve_approvals`, `renew_approvals`, `lend`, `resume`, `retry_held`, `companions`, `shutdown` | `not_permitted`: any of them would let a confined command undo its confinement |
 | `audit_trim` | `not_permitted`: the audit trail is the person's record of what agents did |
 | `create`, `fork` | Made by the caller, whatever `created_by` names (another is `not_permitted`), so the bot inherits its sandbox; its workspace and `writable` folders, and a fork's source's, must be ones the caller may write. A fork with `allow: []`, which only answers, may be of any bot |
 | `submit` | Reads as the caller's: `from` its turn when the request names it (the CLI does, from `AGENT_TURN`), else with its name as `origin`; `from` naming another bot is `not_permitted`. A workspace for a sandboxed bot must be one the caller may write |
@@ -4354,6 +4356,44 @@ tools as a model is shown them, each with `step`, whether a script can run
 it as a daemon step: `{"tools":[{"name","description","parameters",
 "grammar"?,"step"}]}`. The settings change no stored shape; no schema
 change.
+
+Protocol version 109 lets a sandboxed command call one of its bot's
+declared tools, as `sonny mcp exec` runs a script as the agent's own
+`exec`. A command the daemon runs confined in the foreground of a call (a
+model's `shell` call, or a script's `shell` step) gets connections into
+the daemon bound to that call or step: the broker descriptor
+(`AGENT_SOCKET_FD`, on macOS too) answers each byte with a session the
+daemon opened for the command, as Flatpak's portals know a caller from
+its connection rather than from anything it says. On such a session, and
+only while the command holds the foreground,
+`{"op":"call","tool","arguments"}` makes the call `PARENT/cN` under the
+launching call or step: decided as the same call from the model would be
+(its arguments checked, its rules and its bot's `never` applied; one its
+gates would hold as a whole is refused `call_gated`, since nothing waits
+on a person for a command), recorded in the audit trail as a step `cN` of
+the launching call, announced with `tool_started` naming `parent`, listed
+by `tool_calls` with `parent`, and taken and answered by its client as any
+of its calls. Its steps are its client's own (`approve_step`, `step_result`):
+`run_step` on it, or `approve_step` of one of the bot's own tools, is
+refused `invalid_step`, so it never waits on a process slot its command
+holds; `yield_call` is `call_not_yieldable`. Before answering, the client
+may send lines, `{"op":"call_output","bot","turn","call_id","text"}`, each
+answered once the command's session took it as a `call_output` event, so a
+command that reads slowly holds its client back by no more than its
+session's output room. The answer, `{"output","failed"}`, comes after every
+line; the model never reads it, and a finished call ends with
+`tool_completed` naming `parent`. Refused at once, never queued: `no_call`
+on any other session or once the command left the foreground. When the
+command leaves the foreground (it moves to the background at its
+`timeout_ms`, ends, or is stopped) or its session closes, what its call
+still waits on ends: a step waiting on a gate is denied ("its command left
+the foreground"), the call's client is told with `tool_completed` carrying
+`error` (`command_left_foreground` or `caller_gone`) to stop, the command
+is answered that error, and the call's row in the trail ends `interrupted`
+once taken, `denied` before. A step its client already ran keeps its own
+row; one whose end never comes stays `unknown`. A bot's own socket may not
+send `call_output`. Schema 117 adds `answers.parent` and `answers.audit`;
+`release/store_down.py` takes it back, dropping commands' calls.
 
 Protocol version 83 says who holds a call a turn parked on, and since when.
 A verdict park's `waiting_on` (its `turn_waiting` event, the turn's view and
