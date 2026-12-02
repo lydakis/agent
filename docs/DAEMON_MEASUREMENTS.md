@@ -14637,6 +14637,23 @@ The store: 5,000 agents, 38,277 coding-shaped turns grown by
   to the next start, for space the next two upgrades free anyway.
 - `zstd` gains its `zstdmt` feature (libzstd's own threads); no new
   dependency. Item packing (`pack::pack`) stays on one worker.
+- **Packing after the start instead** (the plain copy kept until its
+  packed one reads back), measured as a separate process packing and
+  reading back the same 1.37 GB copy 20 s into a run with 40 agents' turns
+  back to back (2 rounds each, alternating; turn time less the model's
+  delays, for turns finished while it packed, against the same seconds
+  with nothing packing):
+
+  | packing beside turns | lasted | turns/s | p50 | p99 |
+  | --- | --- | --- | --- | --- |
+  | nothing | | 97-105 | 84-94 ms | 367-380 ms |
+  | 1 worker | 7.2-7.7 s | 69-76 | 172-202 ms | 736-857 ms |
+  | 4 workers | 4.4-4.5 s | 61-62 | 218-237 ms | 698-742 ms |
+
+  The start would be back to main's, and the same seconds of work would
+  land on the first turns after it instead, at about twice their p99. On
+  this box the synthetic model shares the four CPUs, which makes turns
+  more sensitive to it than turns waiting on a real model.
 
 
 ## The loop never waits on a parked turn's claim (Dec 1 feedback, item 11c)
