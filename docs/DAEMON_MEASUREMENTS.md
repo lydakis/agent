@@ -14869,3 +14869,70 @@ challenge p99 was 2.54 ms on base and 0.78 ms on head. Five calls took 4.47 s
 and 4.33 s respectively. CPU and RSS in that setup belong to the SSH client,
 so only latency and elapsed time are compared. WAN latency, multi-link scaling
 and live heap allocations were outside these measurements.
+
+## Sonny small calls during concurrent link transfers
+
+On 2026-12-02, the [multi-link benchmark](../bench/link_fanout.py) drove one
+release Sonny tool host and one real relay per link on a four-vCPU Linux x86-64
+host (glibc). The Sonny build was `038fdfa6`. Its link implementation matches
+the merge of #1532 at `de8e91cf`. Each bulk client uploaded a synthetic 30 MiB
+PDF through `open`, fetched the resulting file with `file` and verified its
+complete base64 reply. The desktop viewer was a stub. Each cycle carried 40 MiB
+of base64 in each direction. A local pipe in place of SSH capped the first
+receiver at 8 MiB/s from lender to relay. The reverse direction and other
+links ran at local speed.
+
+The probe fetched and verified a separate 1 KiB file over the local socket,
+relay and lender. It waited 10 ms after each completed call. Its p99 therefore
+measures completed round trips for one caller. In the one-link run it shared
+the throttled wire. In both four-link runs it had a dedicated link to the same
+tool host. The four-link, one-bulk case isolates that change in routing. The
+other four-link case adds two continuously active, unthrottled bulk peers.
+
+Each topology ran three times, rotating its position in the run order, with
+fresh processes, a warm-up call per relay, four seconds of idle probes and six
+slow-peer cycles per run. The fast peers finished their in-flight cycles at
+the end. Aggregate throughput counts verified raw file bytes in both directions
+through the last completion. RSS was sampled every 10 ms. The relay column
+sums all relays at each observation and excludes the tool host, daemon and
+benchmark clients.
+
+| Median across three runs | Idle probe p99 | Loaded probe p99 | Bulk MiB/s | Peak host RSS | Peak relay RSS, summed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One link, one throttled bulk peer, probe on same link | 5.93 ms | 5,176 ms | 10.0 | 185 MiB | 94 MiB |
+| Four links, one throttled bulk peer, probe on separate link | 4.90 ms | 4.33 ms | 10.0 | 244 MiB | 129 MiB |
+| Four links, three bulk peers, probe on separate link | 3.53 ms | 9.19 ms | 117.8 | 341 MiB | 266 MiB |
+
+A 40 MiB line takes at least five seconds on the throttled wire. Moving the
+small call to its own link removed that wait. With two more bulk peers,
+independent-call p99 rose in every run (8.48–9.82 ms under load). Those runs
+each completed more than 3,000 probes. The proposed 5 ms local target remains
+open for sustained concurrent transfers.
+
+A longer four-link run completed 225 verified cycles (13.2 GiB of raw
+payload) in 112 s. Across successive groups of six slow-peer cycles the host
+RSS peaks were 323, 334 and 321 MiB. The corresponding summed relay peaks
+were 243, 239 and 238 MiB. Memory leveled off over this run. RSS includes
+allocator retention and counts shared pages in each process that maps them.
+
+A separate GNU gprofng run sampled CPU every 5 ms and traced allocations of
+at least 8 MiB in the host and one unthrottled relay. That relay carried 19 bulk
+cycles. Of 6.09 sampled CPU seconds, 1.90 s (31%) were in the JSON decoder
+and 1.93 s (32%) in the encoder, including their callees. This makes forwarding
+validated raw JSON at the relay worth a measured prototype. Its effect on
+end-to-end throughput and independent-call latency is still unknown.
+
+The host profile also showed two 40 MiB allocations in the file reply worker
+per bulk fetch. In `link::handed`, base64 encoding creates a string that
+`json!` copies into the reply. Moving that string into the JSON value is a
+smaller experiment than streaming base64. The concurrent screen alone gives
+no reason to change file decoding or the wire protocol.
+
+To repeat the three topologies with the defaults and release binaries in
+`.local/target/release`, install `bench/requirements.txt` and run these commands.
+
+```sh
+python -m bench.link_fanout --links 1
+python -m bench.link_fanout --links 4 --bulk 1
+python -m bench.link_fanout --links 4 --bulk 3
+```
