@@ -14593,7 +14593,7 @@ Perf gate set, two alternating rounds per side (medians):
   sides), which does the same 2.0 store jobs a step on both; the runtime
   thread's share is 36 to 39% on both.
 
-## `sonny mcp exec` through the agent's own exec (#PR)
+## `sonny mcp exec` through the agent's own exec (#1527)
 
 2026-12-02, Linux container (4 cores), release builds of main 53d5bec and
 this branch, alternating. A command an agent's sandbox runs in the
