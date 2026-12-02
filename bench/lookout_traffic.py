@@ -277,6 +277,13 @@ def bind_scale(args):
         return {'fleet': args.fleet, 'turns': args.turns, 'standing_loop': args.standing_loop,
                 **{way: median(rows) for way, rows in runs.items()}}
     finally:
+        # A detached command outlives the daemon: the standing loop is
+        # stopped first, however the run ended.
+        try:
+            for process in bench.control.request('processes', bot='big.lead')['result']['processes']:
+                bench.control.request('stop_process', bot='big.lead', handle=process['handle'])
+        except Exception:
+            pass
         bench.close()
 
 
