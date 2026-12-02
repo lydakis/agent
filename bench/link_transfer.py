@@ -41,15 +41,17 @@ def probes(path, stop, pipe):
         pipe.send(sorted(samples))
 
 
-def run(binary, mib, calls):
-    data = b'Y' * (mib << 20)
-    call = b'{"call":{"payload":{"uploads":[{"data":"' + data + b'"}]},"tool":"browser"}}'
-    done = b'{"output":{"files":[{"data":"' + data + b'"}]}}'
+def run(binary, size, calls):
     with tempfile.TemporaryDirectory(prefix='sonny-link-') as home:
         link = Path(home) / '.agent/links'
         path = str(link / 'm.sock')
         with subprocess.Popen([binary, 'link', 'serve', 'm'], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, env={**clean_env(), 'HOME': home}) as server:
+            # wait4 includes the child's pre-exec footprint. Start the relay
+            # before allocating the synthetic peer's file-shaped messages.
+            data = b'Y' * size
+            call = b'{"call":{"payload":{"uploads":[{"data":"' + data + b'"}]},"tool":"browser"}}'
+            done = b'{"output":{"files":[{"data":"' + data + b'"}]}}'
             def transfer(n):
                 which = str(n).encode()
                 with socket.socket(socket.AF_UNIX) as conn:
@@ -102,7 +104,7 @@ def run(binary, mib, calls):
                 server.terminate()
                 _, status, usage = os.wait4(server.pid, 0)
                 server.returncode = os.waitstatus_to_exitcode(status)
-    return dict(binary=str(binary), payload_MiB=mib, calls=calls, seconds=elapsed,
+    return dict(binary=str(binary), payload_bytes=size, calls=calls, seconds=elapsed,
                 cpu_seconds=end.user + end.system - cpu.user - cpu.system,
                 peak_MiB=usage.ru_maxrss / ((1 << 20) if sys.platform == 'darwin' else 1024),
                 probes=len(samples), p99_ms=samples[math.ceil(.99 * len(samples)) - 1],
@@ -112,20 +114,33 @@ def run(binary, mib, calls):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', nargs='+', type=Path)
-    parser.add_argument('--mib', type=int, default=40, choices=range(1, 48))
+    sizes = parser.add_mutually_exclusive_group()
+    sizes.add_argument('--mib', type=int, choices=range(1, 48))
+    sizes.add_argument('--kib', type=int)
     parser.add_argument('--calls', type=int, default=5)
     args = parser.parse_args()
     if args.calls < 1:
         parser.error('--calls must be positive')
+    size = (args.mib or 40) << 20
+    if args.kib is not None:
+        if not 1 <= args.kib < 48 * 1024:
+            parser.error('--kib must be positive and fit in a link frame')
+        size = args.kib << 10
 
     def timed_out(*_):
         raise TimeoutError('link transfer screen exceeded its deadline')
 
     signal.signal(signal.SIGALRM, timed_out)
-    for binary in args.binary:
-        signal.alarm(60 + 30 * args.calls)
-        print(json.dumps(run(binary.resolve(), args.mib, args.calls)), flush=True)
-        signal.alarm(0)
+    if len(args.binary) > 1:
+        # Each peer starts fresh so its previous run's heap cannot inflate
+        # the next relay's peak RSS at fork.
+        for binary in args.binary:
+            subprocess.run([sys.executable, '-m', 'bench.link_transfer', '--kib', str(size >> 10),
+                            '--calls', str(args.calls), binary], check=True)
+        return
+    signal.alarm(60 + 30 * args.calls)
+    print(json.dumps(run(args.binary[0].resolve(), size, args.calls)), flush=True)
+    signal.alarm(0)
 
 
 if __name__ == '__main__':

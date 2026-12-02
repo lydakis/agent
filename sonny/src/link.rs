@@ -51,6 +51,9 @@ pub(crate) const LINE_BYTES: usize = 48 << 20;
 /// longest line. Lines up to `SMALL` go ahead of them, whatever waits.
 const QUEUED_BYTES: usize = LINE_BYTES;
 const SMALL: usize = 64 << 10;
+/// Room for two maximum-sized transfers in each direction. A forwarded
+/// local reply holds only its encoded capacity while its caller reads.
+const BULK_BYTES: usize = 2 * LINE_BYTES;
 /// How many calls of the host's agents a machine runs at once unless its
 /// link says, for each of its CPUs.
 const CALLS_PER_CPU: usize = 4;
@@ -438,8 +441,8 @@ pub(crate) type BulkSlot = tokio::sync::SemaphorePermit<'static>;
 pub(crate) type Received = (Value, Option<BulkSlot>);
 // A relay must be able to drain SSH replies even while local uploads
 // wait to be forwarded in the other direction.
-static INCOMING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-static LOCAL_CALLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+static INCOMING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+static LOCAL_CALLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
 struct WireLine {
     bytes: Vec<u8>,
     slot: Option<BulkSlot>,
@@ -503,7 +506,7 @@ async fn read_line<R: AsyncBufRead + Unpin>(
             if let Some(heard) = heard {
                 heard.store(u64::MAX, Ordering::Relaxed);
             }
-            slot = Some(slots.acquire().await.unwrap());
+            slot = Some(slots.acquire_many(LINE_BYTES as u32).await.unwrap());
             if let Some(heard) = heard {
                 heard.store(now_ms(), Ordering::Relaxed);
             }
@@ -766,8 +769,8 @@ async fn send<W: AsyncWrite + Unpin>(writer: &mut W, value: Value) -> std::io::R
 }
 
 pub(crate) async fn output_slot() -> BulkSlot {
-    static OUTGOING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    OUTGOING.acquire().await.unwrap()
+    static OUTGOING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+    OUTGOING.acquire_many(LINE_BYTES as u32).await.unwrap()
 }
 
 async fn socket_frame(
@@ -775,7 +778,7 @@ async fn socket_frame(
     slot: Option<BulkSlot>,
 ) -> std::io::Result<(Vec<u8>, Option<BulkSlot>)> {
     match Frame::prepare(value)? {
-        Frame::Small(line) => Ok((line, slot)),
+        Frame::Small(line) => Ok((line, None)),
         Frame::Large {
             value,
             initial,
@@ -785,7 +788,9 @@ async fn socket_frame(
                 Some(slot) => slot,
                 None => output_slot().await,
             };
-            codec::large(value, initial, reserve, Some(slot)).await
+            let (line, mut slot) = codec::large(value, initial, reserve, slot).await?;
+            drop(slot.split(slot.num_permits() - line.capacity()));
+            Ok((line, Some(slot)))
         }
     }
 }
@@ -1452,13 +1457,17 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
                 }
             }
             said = from.recv() => {
-                let Some((said, _slot)) = said else { break false };
+                let Some((said, slot)) = said else { break false };
                 let finished = said.get("done").is_some();
                 if said.get("ack").is_some() || finished {
                     taken = true;
                     sent.get_or_insert_with(now_ms);
                 }
-                if send(&mut write, said).await.is_err() {
+                // Move the input reservation through encoding. A stalled local
+                // reader holds only its wire bytes, leaving room for replies
+                // and approvals going to other callers.
+                let Ok((line, _room)) = socket_frame(said, slot).await else { break false };
+                if write_line(&mut write, &line).await.is_err() {
                     break false;
                 }
                 if finished {
@@ -3418,8 +3427,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_local_readers_hold_only_their_encoded_reply_bytes() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+        let mut pending = Vec::new();
+        for _ in 0..8 {
+            let slot = SLOTS.try_acquire_many(LINE_BYTES as u32).unwrap();
+            let (line, room) = socket_frame(Value::String("x".repeat(SMALL)), Some(slot))
+                .await
+                .unwrap();
+            let room = room.unwrap();
+            assert_eq!(room.num_permits(), line.capacity());
+            pending.push((line, room));
+        }
+        drop(pending);
+        assert_eq!(SLOTS.available_permits(), BULK_BYTES);
+    }
+
+    #[tokio::test]
     async fn a_stalled_consumer_bounds_large_reads_while_small_lines_still_pass() {
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
         let wire = encode_line(&Value::String("x".repeat(SMALL)), 0);
         let mut held = Vec::new();
         for _ in 0..2 {
@@ -3458,7 +3484,7 @@ mod tests {
         held.pop();
         drop(next.await.unwrap());
         drop(held);
-        assert_eq!(SLOTS.available_permits(), 2);
+        assert_eq!(SLOTS.available_permits(), BULK_BYTES);
     }
 
     #[tokio::test]
@@ -3602,7 +3628,7 @@ mod tests {
     #[tokio::test]
     async fn local_input_admission_does_not_start_the_remote_ack_deadline() {
         let mut lab = Lab::new(true);
-        let slots = LOCAL_CALLS.acquire_many(2).await.unwrap();
+        let slots = LOCAL_CALLS.acquire_many(BULK_BYTES as u32).await.unwrap();
         let call = lab.call(Value::String("x".repeat(SMALL)));
         tokio::time::timeout(ACK, async {
             while lab.waiting.lock().unwrap().is_empty() {
