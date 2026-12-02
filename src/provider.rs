@@ -1051,17 +1051,6 @@ impl Provider {
     pub fn grammars(&self) -> bool {
         self.family == Family::Responses && self.url.host_str() == Some("api.openai.com")
     }
-    /// How this endpoint's tools are declared. Bedrock's OpenAI routes
-    /// list `maxLength` among the JSON Schema keywords they do not support
-    /// and refuse a request whose tools name a long one (2026-11-29), so
-    /// there strings are declared without it, as Codex declares them
-    /// everywhere.
-    pub fn declares(&self) -> crate::codec::Declares {
-        crate::codec::Declares {
-            grammars: self.grammars(),
-            lengthless: self.family == Family::Responses && self.bedrock,
-        }
-    }
     pub fn family(&self) -> Family {
         self.family
     }
@@ -3509,7 +3498,7 @@ mod tests {
                 .unwrap()
                 .encoded(
                     family,
-                    Default::default(),
+                    false,
                     &["echo".into()],
                     &Default::default(),
                     &[],
@@ -3561,69 +3550,6 @@ mod tests {
         }
     }
 
-    /// Bedrock's OpenAI routes are declared tools without `maxLength`;
-    /// OpenAI's own API and Claude on Bedrock get schemas as written, and
-    /// every call is still checked against the schema as written.
-    #[test]
-    fn bedrock_gpt_is_declared_strings_without_max_length() {
-        let transport = Transport::new(64, 1).unwrap();
-        let note: crate::tools::Declared = serde_json::from_value(json!({
-            "name":"note","description":"d","parameters":{"type":"object","properties":{
-                "markdown":{"type":"string","minLength":1,"maxLength":65536}}}}))
-        .unwrap();
-        let declared = crate::tools::ToolList::new(vec![note.clone()]).unwrap();
-        let registry = crate::tools::Registry::all().unwrap();
-        for (family, base, lengthless) in [
-            (
-                Family::Responses,
-                "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
-                true,
-            ),
-            (
-                Family::Responses,
-                "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
-                true,
-            ),
-            (Family::Responses, "https://api.openai.com/v1", false),
-            (
-                Family::Anthropic,
-                "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1",
-                false,
-            ),
-            (
-                Family::Anthropic,
-                "https://bedrock-runtime.us-east-1.amazonaws.com",
-                false,
-            ),
-        ] {
-            let provider = Provider::new(transport.clone(), family, base, None).unwrap();
-            assert_eq!(provider.declares().lengthless, lengthless, "{base}");
-            let encoded = registry
-                .encoded(
-                    family,
-                    provider.declares(),
-                    &["spawn_agent".into()],
-                    &declared,
-                    &[],
-                    false,
-                )
-                .unwrap();
-            let text = encoded.get();
-            assert_eq!(!text.contains("maxLength"), lengthless, "{base}");
-            let sent: Value = serde_json::from_str(text).unwrap();
-            let schema = match family {
-                Family::Responses => &sent[1]["parameters"],
-                Family::Anthropic => &sent[1]["input_schema"],
-            };
-            assert_eq!(schema["properties"]["markdown"]["minLength"], 1, "{base}");
-        }
-        // The call is held to the bound the model was not told.
-        let long = json!({"markdown": "x".repeat(65_537)}).to_string();
-        assert!(crate::tools::check_declared(&note, &long).is_err());
-        let fits = json!({"markdown": "x".repeat(65_536)}).to_string();
-        assert!(crate::tools::check_declared(&note, &fits).is_ok());
-    }
-
     /// A turn's output schema goes as each family's structured output,
     /// beside the effort and the tools; without one the request is as
     /// before.
@@ -3643,7 +3569,7 @@ mod tests {
             let schemas = tools
                 .encoded(
                     family,
-                    Default::default(),
+                    false,
                     &["echo".into()],
                     &Default::default(),
                     &[],

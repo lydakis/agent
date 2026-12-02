@@ -2767,7 +2767,7 @@ impl Turn {
                     agent_runtime::codec::Family::Responses => {
                         empty = self.registry.encoded(
                             summarizer.family(),
-                            Default::default(),
+                            false,
                             &[],
                             &Default::default(),
                             &[],
@@ -3244,14 +3244,7 @@ impl Turn {
     fn no_tools(&self, family: agent_runtime::codec::Family) -> Result<usize> {
         Ok(self
             .registry
-            .encoded(
-                family,
-                Default::default(),
-                &[],
-                &Default::default(),
-                &[],
-                false,
-            )?
+            .encoded(family, false, &[], &Default::default(), &[], false)?
             .get()
             .len())
     }
@@ -3677,7 +3670,7 @@ impl Turn {
         // This bot's tools, encoded once per distinct selection and shared.
         let tools = self.registry.encoded(
             provider.family(),
-            provider.declares(),
+            provider.grammars(),
             &record.offered(),
             &record.declared,
             &record.declared_hidden(),
