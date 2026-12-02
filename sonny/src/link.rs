@@ -490,12 +490,12 @@ struct Out {
 }
 
 /// A short line queued, and the gate it waits at, if a call's.
-type Short = (String, Option<Gate>);
+type Short = (Vec<u8>, Option<Gate>);
 /// A long line queued: the call it is, if one, the room it holds, and the
 /// gate it waits at.
 type Long = (
     Option<u64>,
-    String,
+    Vec<u8>,
     tokio::sync::OwnedSemaphorePermit,
     Option<Gate>,
 );
@@ -537,14 +537,14 @@ impl Out {
     }
 
     /// Send `value`: at once when small, else once there is room.
-    async fn send(&self, value: &Value) {
+    async fn send(&self, value: Value) {
         self.queue(None, value).await;
     }
 
     /// Send call `id`, `value`, as `send` does, for `cancel` to take back
     /// while it waits: its gate, which asks before the line is written and
     /// tells once it is.
-    async fn call(&self, id: u64, value: &Value) -> Gated {
+    async fn call(&self, id: u64, value: Value) -> Gated {
         let (ready, asked) = oneshot::channel();
         let (written, told) = oneshot::channel();
         let gate = Gate { ready, written };
@@ -555,25 +555,37 @@ impl Out {
         }
     }
 
-    async fn queue(&self, call: Option<(u64, Gate)>, value: &Value) {
+    async fn queue(&self, call: Option<(u64, Gate)>, value: Value) {
         let (call, written) = call.unzip();
-        // Measured before it is written out, so that what waits for room
-        // holds no copy of it.
-        let length = written_length(value) + 1;
-        if length <= SMALL {
-            let mut text = value.to_string();
-            text.push('\n');
-            let _ = self.small.send((text, written));
-            return;
-        }
+        // Count on the worker too. A long line waiting for byte permits
+        // holds its original value until there is room for its wire bytes.
+        let prepared = tokio::task::spawn_blocking(move || {
+            let length = written_length(&value) + 1;
+            if length <= SMALL {
+                Ok(encode_line(&value, length))
+            } else {
+                Err((value, length))
+            }
+        })
+        .await
+        .expect("link message sizing worker");
+        let (value, length) = match prepared {
+            Ok(line) => {
+                let _ = self.small.send((line, written));
+                return;
+            }
+            Err(long) => long,
+        };
         let bytes = length.min(QUEUED_BYTES) as u32;
         if let Ok(room) = self.room.clone().acquire_many_owned(bytes).await {
-            let mut text = value.to_string();
-            text.push('\n');
+            let (line, room) =
+                tokio::task::spawn_blocking(move || (encode_line(&value, length), room))
+                    .await
+                    .expect("link message encoding worker");
             if let Some(id) = call {
                 self.held.lock().unwrap().insert(id, false);
             }
-            let _ = self.large.send((call, text, room, written));
+            let _ = self.large.send((call, line, room, written));
         }
     }
 
@@ -587,13 +599,32 @@ impl Out {
         self.tell(&json!({"id": id, "cancel": true}));
     }
 
-    /// Send `value` now, whatever its size: what this end says of itself,
-    /// as its hello, which never waits behind the calls.
+    /// A fixed-size control message goes ahead of queued payloads.
     fn tell(&self, value: &Value) {
-        let mut text = value.to_string();
-        text.push('\n');
-        let _ = self.small.send((text, None));
+        let _ = self.small.send((encode_line(value, 0), None));
     }
+
+    /// A hello has control priority, but its tool catalog can be large.
+    /// Return the catalog for comparison with the next listing.
+    async fn tell_lends(&self, lends: Value) -> Value {
+        let (line, lends) = tokio::task::spawn_blocking(move || {
+            let mut hello = json!({"hello": {"protocol": PROTOCOL}});
+            hello["hello"]["lends"] = lends;
+            (encode_line(&hello, 0), hello["hello"]["lends"].take())
+        })
+        .await
+        .expect("link hello encoding worker");
+        let _ = self.small.send((line, None));
+        lends
+    }
+}
+
+/// One complete wire line, including the byte counted for its newline.
+fn encode_line(value: &Value, capacity: usize) -> Vec<u8> {
+    let mut line = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut line, value).expect("JSON value written to memory");
+    line.push(b'\n');
+    line
 }
 
 /// How many bytes `value` is written as, counted without writing it.
@@ -646,7 +677,7 @@ async fn write_out<W: AsyncWrite + Unpin>(
             }
             None => None,
         };
-        if writer.write_all(text.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+        if write_line(&mut writer, &text).await.is_err() {
             return;
         }
         if let Some(written) = gate {
@@ -655,11 +686,14 @@ async fn write_out<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn send<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> std::io::Result<()> {
-    let mut text = value.to_string();
-    text.push('\n');
-    writer.write_all(text.as_bytes()).await?;
+async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &[u8]) -> std::io::Result<()> {
+    writer.write_all(line).await?;
     writer.flush().await
+}
+
+async fn send<W: AsyncWrite + Unpin>(writer: &mut W, value: Value) -> std::io::Result<()> {
+    let line = tokio::task::spawn_blocking(move || encode_line(&value, 0)).await?;
+    write_line(writer, &line).await
 }
 
 /// 32 hex digits no one can guess.
@@ -707,10 +741,15 @@ fn id_in(file: &Path) -> Option<String> {
 
 /// A call's end as the link carries it.
 fn done(answer: Result<Value, Failed>) -> Value {
+    let mut reply = json!({});
     match answer {
-        Ok(output) => json!({"output": output}),
-        Err((code, detail)) => json!({"error": {"code": code, "detail": detail}}),
+        Ok(output) => reply["done"]["output"] = output,
+        Err((code, detail)) => {
+            reply["done"]["error"] = json!({"code": code});
+            reply["done"]["error"]["detail"] = Value::String(detail);
+        }
     }
+    reply
 }
 
 /// The answer to a call past the `most` that `machine` runs at once.
@@ -724,9 +763,9 @@ fn busy(machine: &str, most: u64) -> Failed {
 }
 
 /// A call's end as the link carried it.
-fn ended(done: &Value) -> Result<Value, Failed> {
-    match done.get("error") {
-        None => Ok(done["output"].clone()),
+fn ended(done: &mut Value) -> Result<Value, Failed> {
+    match done.get_mut("error") {
+        None => Ok(done.get_mut("output").map(Value::take).unwrap_or_default()),
         Some(error) => {
             let said = error["code"].as_str().unwrap_or_default();
             let code = CODES
@@ -736,7 +775,10 @@ fn ended(done: &Value) -> Result<Value, Failed> {
                 .unwrap_or("link_refused");
             Err((
                 code,
-                error["detail"].as_str().unwrap_or_default().to_owned(),
+                match error.get_mut("detail").map(Value::take) {
+                    Some(Value::String(detail)) => detail,
+                    _ => String::new(),
+                },
             ))
         }
     }
@@ -798,11 +840,12 @@ async fn call_in(
         .create_new(true)
         .open(proofs.join(&challenge))
         .map_err(|e| ("link_refused", format!("{}: {e}", proofs.display())))?;
-    send(&mut write, &json!({"proof": challenge}))
+    write_line(&mut write, &encode_line(&json!({"proof": challenge}), 0))
         .await
         .map_err(gone)?;
-    let called = json!({"call": {"tool": tool, "payload": payload}});
-    send(&mut write, &called).await.map_err(gone)?;
+    let mut called = json!({"call": {"tool": tool}});
+    called["call"]["payload"] = payload;
+    send(&mut write, called).await.map_err(gone)?;
     // Queued at once while the machine is there, however long the call
     // then takes to carry, and behind whatever else is on its way.
     let first = tokio::time::timeout(ACK, line(&mut read, LINE_BYTES, None)).await;
@@ -817,7 +860,7 @@ async fn call_in(
             Some(said) => Ok(said),
             None => line(&mut read, LINE_BYTES, None).await,
         };
-        let Ok(Some(said)) = said else {
+        let Ok(Some(mut said)) = said else {
             return Err(match (sent, taken) {
                 (false, _) => not_connected(machine),
                 (true, false) => unknown(
@@ -835,29 +878,35 @@ async fn call_in(
             (sent, taken) = (true, true);
         }
         if said.get("done").is_some() {
-            return ended(&said["done"]);
+            return ended(&mut said["done"]);
         }
-        if let Some(asked) = said.get("ask") {
+        if let Some(asked) = said.get_mut("ask") {
             let verdict = match steps {
                 Some(steps) => {
+                    let parameters = asked
+                        .get_mut("parameters")
+                        .filter(|p| p.is_object())
+                        .map(|p| Arc::new(p.take()));
+                    let arguments = asked
+                        .get_mut("arguments")
+                        .map(Value::take)
+                        .unwrap_or_default();
                     let tool = asked["tool"].as_str().unwrap_or_default();
                     let called = asked["called"].as_str().unwrap_or(tool);
                     let facts = crate::exec::Facts::of(asked);
                     let asks = asked["record"] != true;
-                    let parameters = (asked.get("parameters").filter(|p| p.is_object()))
-                        .map(|p| std::sync::Arc::new(p.clone()));
-                    let arguments = asked["arguments"].clone();
                     (steps.ask_checked(tool, called, arguments, parameters, facts, asks)).await
                 }
                 None => Err(format!("{tool} asks no approval")),
             };
-            let verdict = match verdict {
-                Ok(step) => json!({"allowed": step}),
-                Err(why) => json!({"refused": why}),
-            };
+            let mut answer = json!({});
+            answer["seq"] = said.get_mut("seq").map(Value::take).unwrap_or_default();
+            match verdict {
+                Ok(step) => answer["verdict"]["allowed"] = Value::String(step),
+                Err(why) => answer["verdict"]["refused"] = Value::String(why),
+            }
             // A link gone meanwhile ends the next read, which says how.
-            let answer = json!({"verdict": verdict, "seq": said["seq"]});
-            let _ = send(&mut write, &answer).await;
+            let _ = send(&mut write, answer).await;
         }
         if let (Some(ran), Some(steps)) = (said.get("ran"), steps)
             && let Some(step) = ran["step"].as_str()
@@ -1132,14 +1181,18 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let challenge = nonce();
-    send(&mut write, &json!({"challenge": challenge})).await?;
+    write_line(
+        &mut write,
+        &encode_line(&json!({"challenge": challenge}), 0),
+    )
+    .await?;
     let proof = tokio::time::timeout(ACK, line(&mut read, 1024, None)).await;
     let proved = matches!(&proof, Ok(Ok(Some(said))) if said["proof"] == challenge.as_str())
         && proved(&dir.join(".proof").join(&challenge));
     if !proved {
         return Ok(());
     }
-    let Some(called) = tokio::time::timeout(ACK, line(&mut read, LINE_BYTES, None))
+    let Some(mut called) = tokio::time::timeout(ACK, line(&mut read, LINE_BYTES, None))
         .await
         .ok()
         .and_then(Result::ok)
@@ -1149,18 +1202,14 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
     };
     let standing = ready.lock().unwrap().clone();
     if let Some(Err(why)) = standing {
-        return send(
-            &mut write,
-            &json!({"done": done(Err(("link_refused", why)))}),
-        )
-        .await;
+        return send(&mut write, done(Err(("link_refused", why)))).await;
     }
     // Not there: nothing heard from it in longer than it goes between
     // pings, and a little.
     let quiet = now_ms().saturating_sub(heard.load(Ordering::Relaxed));
     if quiet > (PING + ACK).as_millis() as u64 {
         let gone = done(Err(not_connected(machine)));
-        return send(&mut write, &json!({"done": gone})).await;
+        return send(&mut write, gone).await;
     }
     let id = next.fetch_add(1, Ordering::SeqCst);
     let mut read = lines(read, LINE_BYTES, None);
@@ -1177,16 +1226,17 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
     };
     if full {
         let refused = done(Err(busy(machine, most)));
-        return send(&mut write, &json!({"done": refused})).await;
+        return send(&mut write, refused).await;
     }
     // Queued at once, though a long call may wait for room on a slow link,
     // its caller watched the while: one gone takes it back before it goes.
-    let mut queued = send(&mut write, &json!({"queued": true})).await.is_ok();
+    let mut queued = write_line(&mut write, b"{\"queued\":true}\n").await.is_ok();
     let mut early = Vec::new();
     let mut gated = None;
     if queued {
-        let call = json!({"id": id, "call": called["call"]});
-        let sending = out.call(id, &call);
+        let mut call = json!({"id": id});
+        call["call"] = called.get_mut("call").map(Value::take).unwrap_or_default();
+        let sending = out.call(id, call);
         tokio::pin!(sending);
         loop {
             tokio::select! {
@@ -1210,7 +1260,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
     }
     for mut said in early {
         said["id"] = json!(id);
-        out.send(&said).await;
+        out.send(said).await;
     }
     // From here the call is the link's: whatever ends this connection,
     // its entry goes and, unless it finished, the other end hears to stop.
@@ -1240,7 +1290,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
             asked = async { ready.as_mut().unwrap().await }, if ready.is_some() => {
                 ready = None;
                 if let Ok(go) = asked {
-                    let told = send(&mut write, &json!({"sent": true})).await.is_ok();
+                    let told = write_line(&mut write, b"{\"sent\":true}\n").await.is_ok();
                     let _ = go.send(told);
                     if !told {
                         break false;
@@ -1257,7 +1307,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
                 let last = sent.unwrap_or_default().max(heard.load(Ordering::Relaxed));
                 if now_ms() >= last + ACK.as_millis() as u64 {
                     let lost = done(Err(unknown(machine, "was sent the call and went quiet before taking it")));
-                    let _ = send(&mut write, &json!({"done": lost})).await;
+                    let _ = send(&mut write, lost).await;
                     break false;
                 }
             }
@@ -1268,7 +1318,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
                     taken = true;
                     sent.get_or_insert_with(now_ms);
                 }
-                if send(&mut write, &said).await.is_err() {
+                if send(&mut write, said).await.is_err() {
                     break false;
                 }
                 if finished {
@@ -1279,7 +1329,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
                 match said {
                     Some(Ok(mut said)) => {
                         said["id"] = json!(id);
-                        out.send(&said).await;
+                        out.send(said).await;
                     }
                     _ => break false,
                 }
@@ -1333,14 +1383,15 @@ impl Asker {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = oneshot::channel();
         self.verdicts.lock().unwrap().insert((self.id, seq), tx);
-        let mut step = json!({"tool": tool, "called": called, "arguments": arguments,
-            "record": !asks});
+        let mut step = json!({"tool": tool, "called": called, "record": !asks});
+        step["arguments"] = arguments;
         if let Some(parameters) = parameters.filter(|_| asks) {
-            step["parameters"] = Value::clone(&parameters);
+            step["parameters"] = Arc::unwrap_or_clone(parameters);
         }
         facts.into(&mut step);
-        let asked = json!({"id": self.id, "seq": seq, "ask": step});
-        self.out.send(&asked).await;
+        let mut asked = json!({"id": self.id, "seq": seq});
+        asked["ask"] = step;
+        self.out.send(asked).await;
         let verdict = rx.await;
         self.verdicts.lock().unwrap().remove(&(self.id, seq));
         let verdict =
@@ -1354,7 +1405,7 @@ impl Asker {
 
     pub async fn ran(&self, step: String, failed: bool) {
         (self.out)
-            .send(&json!({"id": self.id, "ran": {"step": step, "failed": failed}}))
+            .send(json!({"id": self.id, "ran": {"step": step, "failed": failed}}))
             .await;
     }
 }
@@ -1844,8 +1895,7 @@ async fn dial(
                         ));
                     }
                     let lends = lends(link, hub, most).await;
-                    out.tell(&json!({"hello": {"protocol": PROTOCOL, "lends": lends}}));
-                    told = Some(lends);
+                    told = Some(out.tell_lends(lends).await);
                     stood(key, link, refused.is_none(), refused.clone(), Some(&hello["build"]));
                     // Whatever the protocols: ends apart are what an
                     // upgrade brings together.
@@ -1862,7 +1912,9 @@ async fn dial(
                     if calls.len() >= most {
                         let (out, busy) = (out.clone(), busy(&machine_of(link), most as u64));
                         tokio::spawn(async move {
-                            out.send(&json!({"id": id, "done": done(Err(busy))})).await;
+                            let mut reply = done(Err(busy));
+                            reply["id"] = id.into();
+                            out.send(reply).await;
                         });
                         continue;
                     }
@@ -1878,18 +1930,20 @@ async fn dial(
                     let job = running.spawn(async move {
                         out.tell(&json!({"id": id, "ack": true}));
                         let answer = lend(&key, &link, &hub, called, asker).await;
-                        out.send(&json!({"id": id, "done": done(answer)})).await;
+                        let mut reply = done(answer);
+                        reply["id"] = id.into();
+                        out.send(reply).await;
                     });
                     calls.insert(id, job);
                 } else if said.get("cancel").is_some() {
                     if let Some(job) = calls.remove(&id) {
                         job.abort();
                     }
-                } else if let Some(verdict) = said.get("verdict")
-                    && let Some(seq) = said["seq"].as_u64()
+                } else if let Some(seq) = said["seq"].as_u64()
+                    && let Some(verdict) = said.get_mut("verdict")
                     && let Some(waiting) = verdicts.lock().unwrap().remove(&(id, seq))
                 {
-                    let _ = waiting.send(verdict.clone());
+                    let _ = waiting.send(verdict.take());
                 }
             }
             _ = ping.tick() => {
@@ -1907,8 +1961,7 @@ async fn dial(
             }
             Some(lends) = freshened.recv() => {
                 if told.is_some() && refused.is_none() && told.as_ref() != Some(&lends) {
-                    out.tell(&json!({"hello": {"protocol": PROTOCOL, "lends": lends}}));
-                    told = Some(lends);
+                    told = Some(out.tell_lends(lends).await);
                 }
             }
         }
@@ -2076,13 +2129,12 @@ async fn lend(
     asker: Asker,
 ) -> Result<Value, Failed> {
     let mut payload = called["payload"].take();
-    let payload = &mut payload;
     let steps = Steps::over(asker);
     let left = Duration::from_millis(payload["timeout_ms"].as_u64().unwrap_or(600_000));
     match called["tool"].as_str() {
         Some(crate::browser::NAME) => {
             let browsed = crate::browser::lent(
-                payload,
+                &mut payload,
                 key,
                 &link.host,
                 &link.browser_profile,
@@ -2095,7 +2147,7 @@ async fn lend(
             }
         }
         Some(crate::desktop::NAME) => {
-            let driven = crate::desktop::lent(payload, &steps);
+            let driven = crate::desktop::lent(&payload, &steps);
             match tokio::time::timeout(left.min(crate::desktop::TIMEOUT), driven).await {
                 Ok(answer) => answer,
                 Err(_) => Err(("timed_out", "the desktop's commands ran out of time".into())),
@@ -2119,26 +2171,20 @@ async fn lend(
                 .map_err(|e| ("exec_refused", e))
         }
         Some(TOOL) => match crate::agent_at(&crate::agent_places_here()) {
-            Ok(agent) => lent_tool(&agent, link, payload, left).await,
+            Ok(agent) => lent_tool(&agent, link, &payload, left).await,
             Err(missing) => Err(("tool_refused", missing)),
         },
         // Its decoding, writing and marking block, so off the runtime the
         // link's other calls and pings run on.
-        Some("open") => {
-            let payload = payload.clone();
-            match tokio::task::spawn_blocking(move || opened(&payload)).await {
-                Ok(opened) => opened.map(Value::String).map_err(|e| ("open_refused", e)),
-                Err(e) => Err(("open_refused", e.to_string())),
-            }
-        }
+        Some("open") => match tokio::task::spawn_blocking(move || opened(&payload)).await {
+            Ok(opened) => opened.map(Value::String).map_err(|e| ("open_refused", e)),
+            Err(e) => Err(("open_refused", e.to_string())),
+        },
         // Reading and converting block, as opening does.
-        Some("file") => {
-            let payload = payload.clone();
-            match tokio::task::spawn_blocking(move || handed(&payload)).await {
-                Ok(handed) => handed.map_err(|e| ("file_refused", e)),
-                Err(e) => Err(("file_refused", e.to_string())),
-            }
-        }
+        Some("file") => match tokio::task::spawn_blocking(move || handed(&payload)).await {
+            Ok(handed) => handed.map_err(|e| ("file_refused", e)),
+            Err(e) => Err(("file_refused", e.to_string())),
+        },
         other => Err((
             "link_refused",
             format!("{} is not lent here", other.unwrap_or("that")),
@@ -3110,12 +3156,12 @@ mod tests {
     #[test]
     fn an_error_comes_back_with_its_code_or_one_of_ours() {
         assert_eq!(
-            ended(&done(Err(("timed_out", "slow".into())))),
+            ended(&mut done(Err(("timed_out", "slow".into())))["done"]),
             Err(("timed_out", "slow".into()))
         );
-        let made_up = json!({"error": {"code": "anything", "detail": "x"}});
-        assert_eq!(ended(&made_up), Err(("link_refused", "x".into())));
-        assert_eq!(ended(&done(Ok(json!("hi")))), Ok(json!("hi")));
+        let mut made_up = json!({"error": {"code": "anything", "detail": "x"}});
+        assert_eq!(ended(&mut made_up), Err(("link_refused", "x".into())));
+        assert_eq!(ended(&mut done(Ok(json!("hi")))["done"]), Ok(json!("hi")));
     }
 
     #[tokio::test]
@@ -3144,17 +3190,17 @@ mod tests {
         let (out, _writing) = Out::to(write);
         let long =
             |n: usize| json!({"id": n, "done": {"output": "x".repeat(QUEUED_BYTES * 2 / 3)}});
-        // The writer has not run yet: what it finds queued, it sends small
-        // first.
-        out.send(&long(1)).await;
-        out.send(&json!({"id": 9, "ask": {}})).await;
+        // Hold the writer at a gate until both lanes have lines to choose from.
+        let gate = out.call(0, json!({"id": 0})).await.ready.await.unwrap();
+        out.send(long(1)).await;
+        out.send(json!({"id": 9, "ask": {}})).await;
         out.tell(&json!({"ping": true}));
         // A second long one finds no room until the first is written.
         let second = {
             let out = out.clone();
-            tokio::spawn(async move { out.send(&long(2)).await })
+            tokio::spawn(async move { out.send(long(2)).await })
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        gate.send(false).unwrap();
         let mut said = lines(BufReader::new(read), LINE_BYTES, None);
         assert_eq!(said.recv().await.unwrap().unwrap()["id"], 9);
         assert_eq!(said.recv().await.unwrap().unwrap(), json!({"ping": true}));
@@ -3162,6 +3208,50 @@ mod tests {
         assert_eq!(said.recv().await.unwrap().unwrap()["id"], 1);
         second.await.unwrap();
         assert_eq!(said.recv().await.unwrap().unwrap()["id"], 2);
+    }
+
+    #[test]
+    fn large_socket_and_queued_writes_wait_for_a_worker_while_pings_go_through() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, busy) = oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            busy.await.unwrap();
+            let (write, read) = tokio::io::duplex(1024);
+            let (out, _writing) = Out::to(write);
+            let mut read = BufReader::new(read);
+            let mut socket = Vec::new();
+            let payload = || Value::String("x".repeat(SMALL));
+            let direct = send(&mut socket, payload());
+            let queued = out.send(payload());
+            tokio::pin!(direct, queued);
+            tokio::select! {
+                biased;
+                _ = &mut direct => panic!("the local socket encoded on the runtime"),
+                _ = &mut queued => panic!("the link encoded on the runtime"),
+                () = std::future::ready(()) => {}
+            }
+            out.tell(&json!({"ping": true}));
+            assert_eq!(
+                line(&mut read, SMALL, None).await.unwrap(),
+                Some(json!({"ping": true}))
+            );
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            direct.await.unwrap();
+            queued.await;
+            assert_eq!(
+                line(&mut read, LINE_BYTES, None).await.unwrap(),
+                Some(payload())
+            );
+        });
     }
 
     #[test]
@@ -3175,12 +3265,14 @@ mod tests {
         let (write, read) = tokio::io::duplex(1024);
         let (out, _writing) = Out::to(write);
         let long = |n: u64| json!({"id": n, "call": {"input": "x".repeat(QUEUED_BYTES / 3)}});
-        out.send(&long(1)).await;
-        let five = out.call(5, &long(5)).await;
+        let gate = out.call(0, json!({"id": 0})).await.ready.await.unwrap();
+        out.send(long(1)).await;
+        let five = out.call(5, long(5)).await;
         // Its cancel would go ahead of it: it takes it out instead.
         out.cancel(5);
-        let six = out.call(6, &json!({"id": 6, "call": {}})).await;
+        let six = out.call(6, json!({"id": 6, "call": {}})).await;
         out.cancel(6);
+        gate.send(false).unwrap();
         for gated in [five, six] {
             tokio::spawn(async move {
                 // One let go never asks.
@@ -3223,7 +3315,7 @@ mod tests {
             private(&dir).unwrap();
             std::fs::write(dir.join("m.json"), "{}").unwrap();
             let listener = tokio::net::UnixListener::bind(dir.join("m.sock")).unwrap();
-            let (write, read) = tokio::io::duplex(1);
+            let (write, read) = tokio::io::duplex(if reads { 8192 } else { 1 });
             let (out, writing) = Out::to(write);
             let waiting: Waiting = Arc::default();
             let (owned, kept, lent) = (dir.clone(), waiting.clone(), out.clone());
@@ -3261,7 +3353,9 @@ mod tests {
 
         fn call(&self, payload: Value) -> tokio::task::JoinHandle<Result<Value, Failed>> {
             let dir = self.dir.clone();
-            tokio::spawn(async move { call_in(&dir, "m", "open", payload, None).await })
+            tokio::spawn(
+                async move { call_in(&dir, "m", crate::browser::NAME, payload, None).await },
+            )
         }
     }
 
@@ -3278,6 +3372,22 @@ mod tests {
             .expect("the call ends within seconds")
             .unwrap()
             .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn large_payloads_cross_the_local_socket_and_link_in_both_directions() {
+        let mut lab = Lab::new(true);
+        let data = "é\n\"".repeat(SMALL);
+        let call = lab.call(json!({"uploads": [{"data": data}]}));
+        let sent = lab.machine.recv().await.unwrap().unwrap();
+        assert_eq!(sent["call"]["tool"], crate::browser::NAME);
+        assert_eq!(sent["call"]["payload"]["uploads"][0]["data"], data.as_str());
+        let id = sent["id"].as_u64().unwrap();
+        let to = lab.waiting.lock().unwrap()[&id].clone();
+        to.send(done(Ok(json!({"files": [{"data": data}]}))))
+            .unwrap();
+        let answer = call.await.unwrap().unwrap();
+        assert_eq!(answer["files"][0]["data"], data.as_str());
     }
 
     #[tokio::test]

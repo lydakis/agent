@@ -87,6 +87,12 @@ performance regression fixture. Human-readable logs remain a thin optional view.
 
 ## Immediate queue
 
+Sonny links (#1492, 2026-12-02): requests and replies carry their owned JSON
+payloads through the local socket and SSH envelopes. Blocking workers measure
+and encode payload lines so the tool host can route other calls during a browser
+upload or save. Long lines reserve their wire size before encoding and hold
+that space until written.
+
 The [Prime Intellect investigation](PRIME_INTELLECT.md) adds Prime Agent as a
 long-history reference and Verifiers v1 as a candidate evaluation adapter. It
 does not establish resource measurements or change the selected Rust core.
