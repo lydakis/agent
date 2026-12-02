@@ -21505,10 +21505,14 @@ fn node(conn: &Connection, parent: Option<i64>, item: &[u8]) -> Result<i64> {
 const BACKUPS: usize = 2;
 
 /// Copy the store at `version`, before it migrates, to
-/// `<store>.schema-<version>.backup` beside it, with the store's
-/// permissions, and check the copy: it opens, passes SQLite's integrity
-/// check and is at `version`. Only the newest [`BACKUPS`] are kept. A store
-/// that cannot be copied is not migrated: `store_backup_failed` says why.
+/// `<store>.schema-<version>.backup.zst` beside it, with the store's
+/// permissions. The copy is taken with `VACUUM INTO` and checked (it opens,
+/// passes SQLite's integrity check and is at `version`), then packed as one
+/// zstd frame (level 3, with its checksum) and read back against the copy;
+/// only the packed file is kept, so no full plain copy stays on the disk.
+/// [`BACKUPS`] copies are kept: this one, and the newest of each other
+/// schema, packed or not. A store that cannot
+/// be copied is not migrated: `store_backup_failed` says why.
 fn back_up(conn: &Connection, version: i32) -> Result<()> {
     let Some(store) = conn
         .path()
@@ -21524,14 +21528,22 @@ fn back_up(conn: &Connection, version: i32) -> Result<()> {
     let (Some(folder), Some(name)) = (store.parent(), name) else {
         return Ok(());
     };
-    let copy = folder.join(format!("{name}.schema-{version}.backup"));
+    let copy = folder.join(format!("{name}.schema-{version}.backup.zst"));
     let partial = folder.join(format!("{name}.schema-{version}.backup.partial"));
+    let packing = folder.join(format!("{name}.schema-{version}.backup.zst.partial"));
     let _ = std::fs::remove_file(&partial);
+    let _ = std::fs::remove_file(&packing);
     // Made empty first with the store's permissions, since the copy holds
     // everything the store does.
-    let checked = std::fs::File::create_new(&partial)
-        .and_then(|file| file.set_permissions(std::fs::metadata(&store)?.permissions()))
-        .map_err(|error| format!("could not create {}: {error}", partial.display()))
+    let private = |path: &std::path::Path| {
+        std::fs::File::create_new(path)
+            .and_then(|file| {
+                file.set_permissions(std::fs::metadata(&store)?.permissions())?;
+                Ok(file)
+            })
+            .map_err(|error| format!("could not create {}: {error}", path.display()))
+    };
+    let checked = private(&partial)
         .and_then(|_| {
             conn.execute("VACUUM INTO ?1", [partial.to_string_lossy()])
                 .map_err(|error| {
@@ -21557,37 +21569,69 @@ fn back_up(conn: &Connection, version: i32) -> Result<()> {
             Ok(())
         })
         .and_then(|_| {
-            std::fs::rename(&partial, &copy)
+            let file = private(&packing)?;
+            super::pack::pack_file(&partial, file).map_err(|error| {
+                format!("could not pack the copy to {}: {error}", packing.display())
+            })
+        })
+        .and_then(|_| match super::pack::same_file(&partial, &packing) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!(
+                "the packed copy at {} does not read back as the copy",
+                packing.display()
+            )),
+            Err(error) => Err(format!(
+                "could not read back the packed copy at {}: {error}",
+                packing.display()
+            )),
+        })
+        .and_then(|_| {
+            std::fs::rename(&packing, &copy)
                 .map_err(|error| format!("could not name the copy {}: {error}", copy.display()))
         });
-    if let Err(why) = checked {
-        // Only a file this attempt made: what stood there before is left.
-        if std::fs::metadata(&partial).is_ok_and(|meta| meta.is_file()) {
-            let _ = std::fs::remove_file(&partial);
+    // Only files this attempt made: what stood there before is left.
+    for made in [&partial, &packing] {
+        if std::fs::symlink_metadata(made).is_ok_and(|meta| meta.is_file()) {
+            let _ = std::fs::remove_file(made);
         }
+    }
+    if let Err(why) = checked {
         return Err(failed(format!(
             "{why}; the store was left at schema {version}"
         )));
     }
-    // The newest copies by the schema they were taken at; the rest go.
+    // The copy just taken is kept, then the newest copy (by when it was
+    // written) of each other schema, packed or from before copies were
+    // packed, until [`BACKUPS`] are kept; the rest go. A store taken back
+    // to an older schema keeps the copy it needs to undo its next
+    // migration, and an older copy of the same schema never takes a place.
     let prefix = format!("{name}.schema-");
-    let mut kept: Vec<(i32, std::path::PathBuf)> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let file = entry.file_name().to_string_lossy().into_owned();
-            let at = file
-                .strip_prefix(&prefix)?
-                .strip_suffix(".backup")?
-                .parse()
-                .ok()?;
-            Some((at, entry.path()))
-        })
-        .collect();
-    kept.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    for (_, old) in kept.into_iter().skip(BACKUPS) {
-        let _ = std::fs::remove_file(old);
+    let mut others: Vec<(std::time::SystemTime, i32, std::path::PathBuf)> =
+        std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path() != copy)
+            .filter_map(|entry| {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                let file = file.strip_prefix(&prefix)?;
+                let at: i32 = file
+                    .strip_suffix(".backup.zst")
+                    .or_else(|| file.strip_suffix(".backup"))?
+                    .parse()
+                    .ok()?;
+                let written = entry.metadata().ok()?.modified().ok()?;
+                Some((written, at, entry.path()))
+            })
+            .collect();
+    others.sort_by_key(|(written, _, _)| std::cmp::Reverse(*written));
+    let mut schemas = vec![version];
+    for (_, at, old) in others {
+        if schemas.len() < BACKUPS && !schemas.contains(&at) {
+            schemas.push(at);
+        } else {
+            let _ = std::fs::remove_file(old);
+        }
     }
     Ok(())
 }

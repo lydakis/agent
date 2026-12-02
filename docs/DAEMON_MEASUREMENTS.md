@@ -14593,6 +14593,69 @@ Perf gate set, two alternating rounds per side (medians):
   sides), which does the same 2.0 store jobs a step on both; the runtime
   thread's share is 36 to 39% on both.
 
+## The copy taken before a migration is kept packed
+
+2026-12-02, Linux container (4 cores), release builds of main b775bb4 and
+this branch, alternating, three rounds each. Before it migrates, the daemon
+now packs its `VACUUM INTO` copy as one zstd frame (level 3, with its
+checksum, on every core as `zstd -T0` does), reads it back against the
+copy, and keeps only `<store>.schema-N.backup.zst`. Objective: the two
+copies kept beside the store take a fraction of the disk. Guardrails:
+nothing lost (the packed copy reads back byte for byte before the plain
+one goes, and `store_down.py --restore` checks it again); the first start
+after an upgrade stays within seconds per GB; no change on any turn's path.
+
+The store: 5,000 agents, 38,277 coding-shaped turns grown by
+`bench.grow_store` (1.37 GB), taken back to schema 115 with
+`release/store_down.py`, so each start migrates one step.
+
+| Measure | Main | This change |
+| --- | ---: | ---: |
+| Copy kept beside the store | 1,361 MB (`.backup`) | 382 MB (`.backup.zst`, 3.6x smaller) |
+| First start after the upgrade, ready | 5.8 s (5.7 to 6.1) | 10.1 s (9.5 to 10.2) |
+| Daemon CPU over that start | 4.0 s | 11.0 s |
+| Peak RSS over that start | 22 MiB | 100 MiB |
+| RSS 12 s after ready | 22 MiB | 27 MiB |
+| Bytes written over that start (`wchar`) | 1,362 MB | 1,744 MB |
+
+- **Where the 4.3 s go:** packing this copy alone takes 1.4 s on four
+  workers and 4.9 s on one, and unpacking it 1.9 s (Python's `zstandard`
+  on the same file, same level); the rest is reading the plain copy beside
+  it to compare, and writing. A first build that packed on one worker
+  started in 14.3 s. At these rates a 17.7 GB store's first start after an
+  upgrade takes about a minute more on four cores, less with more of them.
+- **Memory:** the packing workers hold their buffers only while they pack,
+  about 19 MiB each here (78 MiB over four), so the peak grows with the
+  cores (about 1.2 GB on 64, extrapolated, for those seconds); 12 s after
+  ready the daemon holds 5 MiB more than main, kept by the allocator until
+  it restarts.
+- **Disk:** while the copy is packed the plain one is still there, so the
+  peak during the start is the store, the plain copy and the packed one;
+  after it, only the packed copy stays. Copies older releases kept plain
+  stay as they are and count toward the two kept, so they go as packed
+  ones replace them; packing them too would add their whole read and pack
+  to the next start, for space the next two upgrades free anyway.
+- `zstd` gains its `zstdmt` feature (libzstd's own threads); no new
+  dependency. Item packing (`pack::pack`) stays on one worker.
+- **Packing after the start instead** (the plain copy kept until its
+  packed one reads back), measured as a separate process packing and
+  reading back the same 1.37 GB copy 20 s into a run with 40 agents' turns
+  back to back (2 rounds each, alternating; turn time less the model's
+  delays, for turns finished while it packed, against the same seconds
+  with nothing packing):
+
+  | packing beside turns | lasted | turns/s | p50 | p99 |
+  | --- | --- | --- | --- | --- |
+  | nothing | | 97-105 | 84-94 ms | 367-380 ms |
+  | 1 worker | 7.2-7.7 s | 69-76 | 172-202 ms | 736-857 ms |
+  | 4 workers | 4.4-4.5 s | 61-62 | 218-237 ms | 698-742 ms |
+
+  The start would be back to main's, and the same seconds of work would
+  land on the first turns after it instead, at about twice their p99. On
+  this box the synthetic model shares the four CPUs, which makes turns
+  more sensitive to it than turns waiting on a real model.
+
+
 ## The loop never waits on a parked turn's claim (Dec 1 feedback, item 11c)
 
 2026-12-02, a 4-CPU cloud container, release builds of main (b775bb4) and

@@ -2511,13 +2511,20 @@ open. The schema version lives in SQLite's `user_version`; a store created
 before versioning is refused with `store_schema_unsupported`, one written by a
 newer binary with `store_schema_newer`, and an older versioned store is
 migrated inside the opening transaction when its data can be converted without
-guessing. Before it migrates, the store is copied with `VACUUM INTO` to
-`<store>.schema-<version>.backup` beside it, with the store's permissions,
-and the copy is checked (it opens, passes `PRAGMA integrity_check`, and is at
-that version); the two newest copies are kept. A store that cannot be copied,
-for a full disk say, is not migrated: opening fails with
-`store_backup_failed`, which says why, and the store stays as it was. To go
-back a release, stop the daemon and put the copy in the store's place, or
+guessing. Before it migrates, the store is copied with `VACUUM INTO` beside
+it, with the store's permissions, and the copy is checked (it opens, passes
+`PRAGMA integrity_check`, and is at that version), then packed as one zstd
+frame (level 3, with its checksum, on every core as `zstd -T0` does) to `<store>.schema-<version>.backup.zst`
+and read back against the copy before the plain copy goes, so no full plain
+copy stays on the disk. Two copies are kept: the one just taken, and the
+most recently written copy of another schema, packed or a plain
+`<store>.schema-<version>.backup` an older release left; so a store taken back
+to an older release keeps the copy that undoes its next migration. A store that
+cannot be copied or packed, for a full disk say, is not migrated: opening
+fails with `store_backup_failed`, which says why, and the store stays as it
+was. To go back a release, stop the daemon and put the copy in the store's
+place with `release/store_down.py STORE --restore COPY` (it unpacks the copy
+beside the store, checks it, and copies the store as it is aside first), or
 keep what changed since with `release/store_down.py STORE N`: on a store no
 daemon holds, it copies the store beside itself, with the store's
 permissions as the daemon's copy has them, and takes it back to schema N
