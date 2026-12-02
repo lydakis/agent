@@ -366,9 +366,9 @@ fn automation(words: &[String], output: &str, failed: bool) -> Option<Said> {
                     .push(Line::from(first_line(message)).italic().dim());
             }
         }
-        "rm" => said.verb = "Removed the automation".into(),
+        "remove" => said.verb = "Removed the automation".into(),
         "run" | "fire" => said.verb = "Ran the automation".into(),
-        "ls" => said.verb = "Listed the automations".into(),
+        "list" => said.verb = "Listed the automations".into(),
         _ => return None,
     }
     if let Some(refusal) = refusal {
@@ -1920,7 +1920,7 @@ Keep the rest.'"#,
         let under: Vec<String> = refused.under.iter().map(text).collect();
         assert_eq!(under, ["Brief me", "needs macOS (automations_unsupported)"]);
         let removed = said_or_none(
-            r#""$HOME/.agent/automation" rm watch"#,
+            r#""$HOME/.agent/automation" remove watch"#,
             r#"{"removed":"watch"}"#,
         );
         assert_eq!(

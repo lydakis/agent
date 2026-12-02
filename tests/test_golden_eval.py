@@ -229,7 +229,7 @@ class ScoreTests(unittest.TestCase):
         add = {'add': {'cron': '0 9 * * 1-5'}}
         with tempfile.TemporaryDirectory() as tmp:
             view = run_dir(tmp, [part('person', 'Set.'), part('person', 'Gone.')],
-                           [row('shell', step='s', preview='~/.agent/automation rm branches')],
+                           [row('shell', step='s', preview='~/.agent/automation remove branches')],
                            files={'acp.jsonl': self.acp(('automations', add, 'completed')),
                                   'automations.json': '{"automations": []}'})
             self.assertEqual(set(self.score('schedule', view).values()), {True})

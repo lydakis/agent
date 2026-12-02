@@ -537,10 +537,10 @@ REAL_HOME = Path.home().resolve()
 SCOPE = {'--user': False, '--project': True}
 SCRIPTS = {
     'automation': {
-        'ls': (0, {'--after': True}, False),
+        'list': (0, {'--after': True}, False),
         'show': (1, {}, False),
         'run': (1, {}, False),
-        'rm': (1, {}, False),
+        'remove': (1, {}, False),
         'add': (0, {'--name': True, '--every': True, '--in': True, '--at': True, '--cron': True,
                     '--bot': True, '--runs': True,
                     '--turn-budget-tokens': True, '--replace': False}, True),
@@ -555,6 +555,9 @@ SCRIPTS = {
                      '--confirmed': True, '--pushed-back': True, '--external': False}, True),
     },
 }
+# `ls` and `rm` before 0.12.0, so an arm of an older build compares.
+SCRIPTS['automation']['ls'] = SCRIPTS['automation']['list']
+SCRIPTS['automation']['rm'] = SCRIPTS['automation']['remove']
 # The script's name and `run` before 0.8.0, so an arm of an older build
 # compares.
 SCRIPTS['trigger'] = {('fire' if verb == 'run' else verb): spec for verb, spec in SCRIPTS['automation'].items()}
@@ -1093,14 +1096,17 @@ def run(arm, n, bins, model, spec=None):
         # made it, under that HOME's own label (#453): take the run's out
         # before its HOME goes, rather than leave each to unload itself at
         # its run.
-        # A build before 0.8.0 names them triggers.
-        for verb, key in (('automation', 'automations'), ('trigger', 'triggers')):
-            listed = subprocess.run([str(sonny), verb, 'ls'], env=env, capture_output=True, text=True)
+        # A build before 0.8.0 names them triggers, and one before 0.12.0
+        # lists with `ls` and removes with `rm`.
+        for verb, key, ls, rm in (('automation', 'automations', 'list', 'remove'),
+                                  ('automation', 'automations', 'ls', 'rm'),
+                                  ('trigger', 'triggers', 'ls', 'rm')):
+            listed = subprocess.run([str(sonny), verb, ls], env=env, capture_output=True, text=True)
             if listed.returncode == 0:
                 # What was still set at the end, before it goes.
                 (out / 'automations.json').write_text(listed.stdout or '{}')
                 for t in json.loads(listed.stdout or '{}').get(key, []):
-                    subprocess.run([str(sonny), verb, 'rm', t['name']], env=env, capture_output=True)
+                    subprocess.run([str(sonny), verb, rm, t['name']], env=env, capture_output=True)
                 break
         subprocess.run([str(agent), 'shutdown'], env=env, capture_output=True)
         let_go_scheduler(home)

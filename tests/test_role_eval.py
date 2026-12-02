@@ -316,12 +316,13 @@ class ConfinedTests(unittest.TestCase):
         home = role_eval.ROOT / 'A1/h'
         shell = lambda command, **more: {'name': 'shell', 'arguments': {'command': command}, **more}
         for allowed in ['~/.agent/automation add --bot shop.lead --every 10m -- "Check the tasks"',
+                        '"$HOME/.agent/automation" remove watch',
                         '"$HOME/.agent/automation" rm watch',
                         f'{home}/.agent/memory save flow --type project -- \'text\'',
                         "~/.agent/automation add --bot shop.lead --cron '*/5 * * * *' -- 'Is it {done}? Yes!'"]:
             self.assertTrue(role_eval.determinable(home, shell(allowed)), allowed)
         # The ACP shape of the same call.
-        acp = {'toolCall': {'name': 'shell', 'rawInput': {'command': '~/.agent/automation ls'}}}
+        acp = {'toolCall': {'name': 'shell', 'rawInput': {'command': '~/.agent/automation list'}}}
         self.assertTrue(role_eval.determinable(home, acp))
         for denied in ['mkdir -p ~/Backups/shop',
                        'cd /Users && mkdir -p me/Backups/shop',
@@ -339,6 +340,7 @@ class ConfinedTests(unittest.TestCase):
                        '~/.agent/automation add --start helper --model chatgpt/x --in 5m -- go',
                        '~/.agent/automation add --bot shop.lead --every 10m',
                        '~/.agent/automation run watch --if true',
+                       '~/.agent/automation remove',
                        '~/.agent/automation rm',
                        '~/.agent/automation edit watch',
                        '~/.agent/memory schedule --model chatgpt/x',

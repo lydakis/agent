@@ -68,7 +68,7 @@ const GATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `fire` waits for launchd's run of the job to say what came of
 /// it: its gate's whole time, and then some for the send.
 const FIRE_WAIT: Duration = Duration::from_secs(90);
-pub const USAGE: &str = "usage: automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE\n         WHEN: --every N{m,h,d} | --in N{m,h} | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO; none: only run runs it\n       automation ls [--after NAME]\n       automation show NAME\n       automation run NAME\n       automation rm NAME";
+pub const USAGE: &str = "usage: automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE\n         WHEN: --every N{m,h,d} | --in N{m,h} | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO; none: only run runs it\n       automation list [--after NAME]\n       automation show NAME\n       automation run NAME\n       automation remove NAME";
 
 /// The system's own scheduler, which keeps Sonny's one job.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1855,7 +1855,7 @@ fn install_as(
         Ok(text) => {
             let (there, there_app) = read_job(&text).ok_or_else(|| {
                 format!(
-                    "automation_exists: definition: {} is there but cannot be read; rm it first",
+                    "automation_exists: definition: {} is there but cannot be read; remove it first",
                     trigger.name
                 )
             })?;
@@ -1906,7 +1906,7 @@ fn install_as(
                     Ok(None)
                 }
                 Some(field) => Err(format!(
-                    "automation_exists: {field}: {} is an automation with another {field}; pass --replace, rm it first, or pass another --name",
+                    "automation_exists: {field}: {} is an automation with another {field}; pass --replace, remove it first, or pass another --name",
                     trigger.name
                 )),
             };
@@ -1950,7 +1950,7 @@ fn swap(path: &Path, old: Option<&str>, text: &str, ring: Ring) -> Result<(), St
     Ok(())
 }
 
-/// Held while a trigger's files change, so `add`, `rm`, a fire ending its
+/// Held while a trigger's files change, so `add`, `remove`, a fire ending its
 /// trigger and Sonny's refresh never interleave. The lock goes with the
 /// process.
 struct Lock {
@@ -2327,7 +2327,7 @@ fn received(places: &Places, trigger: &Trigger, outcome: &Value) {
     }
 }
 
-/// The one way a trigger goes, by `rm` or by its own end, under the lock:
+/// The one way a trigger goes, by `remove` or by its own end, under the lock:
 /// its definition first, so the scheduler starts no fire of it, then its
 /// queue and, unless `keep`, its last result, so an end nobody asked for
 /// still shows, and why. A fire of it that runs as it goes runs to its
@@ -2482,7 +2482,7 @@ pub fn restamp(places: &Places, identity: &str, lineage: &str) {
 }
 
 /// Each definition `change` says another text for, written in its place,
-/// one at a time under the lock, read again under it, as an `rm`, `add` or
+/// one at a time under the lock, read again under it, as a `remove`, `add` or
 /// fire may have come first.
 fn rewrite(places: &Places, change: impl Fn(&Trigger, &str) -> Option<String>) {
     let mut changed = false;
@@ -2889,15 +2889,20 @@ fn orphaned() -> bool {
     })
 }
 
-/// `sonny automation add|ls|show|run|rm`, as `~/.agent/automation` runs it.
+/// `sonny automation add|list|show|run|remove`, as `~/.agent/automation`
+/// runs it.
 pub fn cli(args: &[String]) -> i32 {
+    if crate::mcp::asks_help(args) {
+        println!("{USAGE}");
+        return 0;
+    }
     let done = match Places::home().and_then(|places| match args.split_first() {
-        Some((verb, rest)) if verb == "ls" => match rest {
+        Some((verb, rest)) if verb == "list" => match rest {
             [] => Ok(with_scheduler(list(&places, None))),
             [flag, name] if flag == "--after" => Ok(with_scheduler(list(&places, Some(name)))),
             _ => Err(format!("usage: {USAGE}")),
         },
-        Some((verb, [name])) if verb == "rm" => {
+        Some((verb, [name])) if verb == "remove" => {
             remove(&places, name).map(|()| json!({"removed": name}))
         }
         Some((verb, [name])) if verb == "show" => Ok(one(&places, name).unwrap_or(Value::Null)),
@@ -3546,7 +3551,7 @@ fn keeps_seen(places: &Places, trigger: &Trigger) -> bool {
         })
 }
 
-/// What a fire did, kept for `ls` to show and the next fire to read.
+/// What a fire did, kept for `list` to show and the next fire to read.
 /// It is the trigger's whole row, which Settings still shows once the
 /// trigger has ended on its own.
 fn record_last(
@@ -5611,7 +5616,7 @@ pub(crate) mod tests {
         assert_eq!(
             error_json(&refused),
             json!({"error": "automation_exists", "field": "message",
-                "detail": "p.fix-login is an automation with another message; pass --replace, rm it first, or pass another --name"})
+                "detail": "p.fix-login is an automation with another message; pass --replace, remove it first, or pass another --name"})
         );
         let to_another = Trigger {
             bot: "p.other".into(),
@@ -5642,7 +5647,7 @@ pub(crate) mod tests {
             taken.starts_with("name_taken: P.Fix-Login: automation p.fix-login"),
             "{taken}"
         );
-        // Nor does `rm` of that other case reach it, even where the folder would alias it.
+        // Nor does `remove` of that other case reach it, even where the folder would alias it.
         assert!(
             w.remove("P.Fix-Login")
                 .unwrap_err()
@@ -5977,7 +5982,7 @@ pub(crate) mod tests {
             (&w.rows()[0]["last"]["turn"], &w.rows()[0]["sent"]),
             (&json!(7), &json!(1))
         );
-        // Another of its name made since (an `rm`, then an `add`) does not
+        // Another of its name made since (a `remove`, then an `add`) does not
         // take its result; the first one put back sees it again.
         let changed = Trigger {
             generation: "test-next".into(),

@@ -443,9 +443,12 @@ pub struct Counters {
 struct Inner {
     operations: std::collections::HashMap<&'static str, Operation>,
     groups: Groups,
-    /// The last [`SLOW_KEPT`] operations that took [`SLOW_NS`] or more,
-    /// oldest first.
+    /// The last [`SLOW_KEPT`] store jobs and commits that took
+    /// [`SLOW_NS`] or more, oldest first.
     slow: std::collections::VecDeque<Slow>,
+    /// The same for the service loop's holds, kept apart so a stalled
+    /// store's slow jobs never push out the holds that explain a freeze.
+    held: std::collections::VecDeque<Slow>,
 }
 /// An operation slow enough to name, for `stats`: what it was, where it
 /// ran (a store job, a commit, or the service loop's hold on a request or
@@ -476,12 +479,16 @@ impl Inner {
         if ns < SLOW_NS {
             return;
         }
-        if self.slow.len() == SLOW_KEPT {
-            self.slow.pop_front();
+        let kept = match kind {
+            "loop" => &mut self.held,
+            _ => &mut self.slow,
+        };
+        if kept.len() == SLOW_KEPT {
+            kept.pop_front();
         }
         let at_ms = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
             .map_or(0, |since| since.as_millis() as u64);
-        self.slow.push_back(Slow {
+        kept.push_back(Slow {
             at_ms,
             op,
             kind,
@@ -573,10 +580,19 @@ impl Counters {
             (self.inner.lock().unwrap()).slow(op, "loop", program, label, ns);
         }
     }
-    /// The slow operations kept, newest first.
+    /// The slow operations kept, the store's and the loop's together,
+    /// newest first.
     pub fn slow(&self) -> serde_json::Value {
-        let slow = self.inner.lock().unwrap().slow.clone();
-        (slow.iter().rev())
+        let mut slow: Vec<Slow> = {
+            let inner = self.inner.lock().unwrap();
+            (inner.slow.iter().rev())
+                .chain(inner.held.iter().rev())
+                .cloned()
+                .collect()
+        };
+        // Each list newest first, so a stable sort keeps their order.
+        slow.sort_by_key(|slow| std::cmp::Reverse(slow.at_ms));
+        (slow.iter())
             .map(|slow| {
                 let mut row = serde_json::json!({"at_ms": slow.at_ms, "op": slow.op,
                     "kind": slow.kind, "ms": slow.ns / 1_000_000});
@@ -1286,6 +1302,35 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn a_stalled_store_s_slow_jobs_never_push_out_the_loop_s_holds() {
+        let counters = Counters::default();
+        counters.held("interrupt", Some("sonny"), Some("Ada"), 9_700_000_000);
+        // A stall's worth of slow store jobs after it.
+        for _ in 0..SLOW_KEPT + 5 {
+            (counters.inner.lock().unwrap()).slow("resume", "store", None, None, SLOW_NS);
+        }
+        let slow = counters.slow();
+        let slow = slow.as_array().unwrap();
+        assert_eq!(slow.len(), SLOW_KEPT + 1);
+        let held: Vec<&Value> = slow.iter().filter(|row| row["kind"] == "loop").collect();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0]["op"], "interrupt");
+        assert_eq!(held[0]["ms"], 9_700);
+        assert_eq!(held[0]["program"], "sonny");
+        assert_eq!(held[0]["label"], "Ada");
+        assert!(held[0]["at_ms"].as_u64().unwrap() > 0);
+        // Newest first, the store's and the loop's together.
+        let at: Vec<u64> = slow
+            .iter()
+            .map(|row| row["at_ms"].as_u64().unwrap())
+            .collect();
+        assert!(at.windows(2).all(|pair| pair[0] >= pair[1]));
+        // A hold under a second is not kept.
+        counters.held("list", None, None, SLOW_NS - 1);
+        assert_eq!(counters.slow().as_array().unwrap().len(), SLOW_KEPT + 1);
+    }
 
     fn scratch_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir()
