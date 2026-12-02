@@ -292,9 +292,9 @@ class ApprovalTests(ModelFixture):
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_writable_folder_is_taken_as_each_command_finds_it(self):
         # As Codex takes its writable roots: kept as named, one not there
-        # skipped until it is made, and on Linux one behind a link bound
-        # where it points, as bubblewrap binds it in Codex; Codex's
-        # Seatbelt refuses a root behind a link.
+        # skipped until it is made. One that turns into a link is refused,
+        # as Codex's Seatbelt refuses a root behind a link: an agent that
+        # writes the folder above could point it anywhere.
         (ROOT / '.local').mkdir(exist_ok=True)
         outside = Path(tempfile.mkdtemp(dir=ROOT / '.local'))
         self.addCleanup(shutil.rmtree, outside)
@@ -311,9 +311,16 @@ class ApprovalTests(ModelFixture):
             self.assertEqual(client.finished(turn)['data']['status'], 'completed')
             return self.tool_output(client, 'shell-1')[1]
 
-        # Not there: the command runs, and can't make it.
-        self.assertNotEqual(run('a', f'mkdir {later}').get('exit_code'), 0)
-        self.assertFalse(later.exists())
+        # Not there: the command runs. On Linux it can't make it, as
+        # bubblewrap binds only what is; Seatbelt's rule names it all the
+        # same, so there the command makes it, as under Codex's.
+        made = run('a', f'mkdir {later}')
+        if sys.platform == 'darwin':
+            self.assertEqual(made['exit_code'], 0)
+            later.rmdir()
+        else:
+            self.assertNotEqual(made.get('exit_code'), 0)
+            self.assertFalse(later.exists())
         # Made since, with no change to the bot: written.
         later.mkdir()
         self.assertEqual(run('b', f'touch {later}/x')['exit_code'], 0)
@@ -321,12 +328,8 @@ class ApprovalTests(ModelFixture):
         target.mkdir()
         link.symlink_to(target)
         linked = run('c', f'touch {link}/y')
-        if sys.platform == 'darwin':
-            self.assertEqual(linked['error'], 'sandbox_unavailable')
-            self.assertFalse((target / 'y').exists())
-        else:
-            self.assertEqual(linked['exit_code'], 0)
-            self.assertTrue((target / 'y').exists())
+        self.assertEqual(linked['error'], 'sandbox_unavailable')
+        self.assertFalse((target / 'y').exists())
         # Gone again: skipped, not refused.
         shutil.rmtree(later)
         link.unlink()

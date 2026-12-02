@@ -3675,12 +3675,14 @@ made there is left, as Codex leaves what it did not make. An empty folder at
 a protected name is taken as missing, as Codex takes it, mounted over afresh
 rather than bound from the disk. Each command takes a writable folder as
 it finds it, as Codex's sandboxes do: on Linux one not there is skipped, as
-bubblewrap binds only what is, rather than refusing every command, and is
-written once made; one behind a link is bound by its real path, where the
-link points now (Codex `linux-sandbox/src/bwrap.rs`). On macOS one not
-there is a rule all the same, and one behind a link refuses the command with
-`sandbox_unavailable`, as Codex's Seatbelt refuses a symlinked writable root
-(`sandboxing/src/seatbelt.rs`). A sandbox that needs a placeholder being
+bubblewrap binds only what is (Codex `linux-sandbox/src/bwrap.rs`), rather
+than refusing every command, and is written once made; on macOS it is a
+rule all the same, as Codex's Seatbelt writes one. One that has turned into
+a link since it was named refuses the command with `sandbox_unavailable` on
+both, as Codex's Seatbelt refuses a symlinked writable root
+(`sandboxing/src/seatbelt.rs`), and is never bound where the link points: a
+bot that may write the folder above it, or that made the bot with this
+folder, could point it anywhere. A sandbox that needs a placeholder being
 removed waits until it is gone.
 
 bubblewrap's user namespace maps only the person, so a file root owns shows

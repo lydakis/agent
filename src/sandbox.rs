@@ -416,16 +416,15 @@ fn writable_paths(mode: Mode, workspace: Option<&Path>, writable: &[String]) -> 
 /// a writable root as each command starts. On Linux, as bubblewrap binds
 /// it in Codex (`linux-sandbox/src/bwrap.rs`): none while it isn't there,
 /// as bubblewrap can bind only what is, so it is skipped rather than every
-/// command refused, and taken once made; and by its real path, so a link
-/// binds the folder it points to now. Elsewhere, as Codex's Seatbelt
+/// command refused, and taken once made. Elsewhere, as Codex's Seatbelt
 /// takes it (`sandboxing/src/seatbelt.rs`): as named, there or not, a rule
-/// naming one not made yet; one reached through a link is refused at
-/// [`root`], as Codex refuses a writable root behind a link.
+/// naming one not made yet. On both, one reached through a link is refused
+/// at [`root`], as Codex's Seatbelt refuses a writable root behind a link.
 fn mounted(path: PathBuf) -> Option<PathBuf> {
-    match cfg!(target_os = "linux") {
-        true => std::fs::canonicalize(&path).ok(),
-        false => Some(path),
-    }
+    let gone = cfg!(target_os = "linux")
+        && std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    (!gone).then_some(path)
 }
 
 /// `$TMPDIR` and `/tmp`, each as named and by its real path, read once:
@@ -1112,12 +1111,12 @@ impl std::fmt::Debug for Capabilities {
 /// folders at its top, a worktree's own git folder when it is inside the
 /// root, and the daemon's store and socket.
 fn root(path: &Path, daemon: &Daemon, others: &[known::Known], own: Option<&Path>) -> Result<Root> {
-    // A root is taken by its real path on Linux ([`mounted`]), so no
-    // second look is needed there. Elsewhere one reached through a link is
-    // refused, as Codex's Seatbelt refuses one: a link swapped in since,
-    // perhaps by a bot that may write the folder above it, would carry the
-    // sandbox wherever it points.
-    if !cfg!(target_os = "linux") && real(path).is_some_and(|real| real != path) {
+    // A root is kept by its real path, a link there when it was named
+    // resolved then. One reached through a link now is refused, as Codex's
+    // Seatbelt refuses one: a link swapped in since, perhaps by a bot that
+    // may write the folder above it, or that made the bot with this folder,
+    // would carry the sandbox wherever it points (#1521).
+    if real(path).is_some_and(|real| real != path) {
         return fail_with(
             "sandbox_unavailable",
             format!(
@@ -3734,9 +3733,8 @@ mod tests {
     }
 
     /// Each command takes a writable root as it finds it, as Codex does:
-    /// on Linux one not there is skipped and one behind a link is its real
-    /// folder; on macOS one not there is a rule all the same and one behind
-    /// a link is refused.
+    /// on Linux one not there is skipped, on macOS it is a rule all the
+    /// same; on both one behind a link is refused.
     #[test]
     fn a_writable_root_is_taken_as_each_command_finds_it() {
         let base = std::env::temp_dir().join(format!("agent-sandbox-found-{}", std::process::id()));
@@ -3780,16 +3778,8 @@ mod tests {
         }
         std::fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        if cfg!(target_os = "linux") {
-            let linked = policy().unwrap().unwrap();
-            assert_eq!(
-                roots(&linked),
-                [later.clone(), target.clone(), work.clone()]
-            );
-        } else {
-            let refused = policy().unwrap_err();
-            assert_eq!(refused.code, "sandbox_unavailable");
-        }
+        let refused = policy().unwrap_err();
+        assert_eq!(refused.code, "sandbox_unavailable");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4218,7 +4208,16 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(policy.roots.iter().all(|root| root.path != gone));
+        // Skipped on Linux, as bubblewrap binds only what is; Seatbelt names
+        // it all the same, as Codex's does, a git folder with no config
+        // read-only whole.
+        match cfg!(target_os = "linux") {
+            true => assert!(policy.roots.iter().all(|root| root.path != gone)),
+            false => assert!(
+                (policy.roots.iter())
+                    .any(|root| root.path == gone && root.read_only == [gone.clone()])
+            ),
+        }
         let root = policy.roots.iter().find(|root| root.path == base).unwrap();
         assert!(root.missing.contains(&base.join(".agents")));
         assert!(!root.read_only.contains(&base.join(".agents")));
