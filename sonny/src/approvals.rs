@@ -467,10 +467,9 @@ fn mode_in(record: &Value, modes: &[Mode]) -> Option<&'static str> {
                 unix_sockets,
             } => {
                 // Every folder the bot writes is one of the row's, as
-                // written or by its real path. A row folder that is not
-                // there yet was left out, and one made since still fits,
-                // so a row is never lost, and widened, because a cache
-                // folder appeared.
+                // written or as the daemon keeps it. A bot set when Sonny
+                // left out a row folder not there yet still fits, so a row
+                // is never lost, and widened, because a folder appeared.
                 let there = real(own);
                 let fits = sandbox == Some("workspace-write")
                     && network == *reaches
@@ -561,8 +560,9 @@ pub fn gate(name: &str, tools: &[String]) -> Map<String, Value> {
 /// folder is the folder's, written as the rest of it is, as Codex gives an
 /// agent its whole workspace and keeps only the `.git` at its top
 /// read-only: a task takes the whole workspace. A row's other
-/// folders are those that are there, by their real paths. A row no longer
-/// in the config is the default's.
+/// folders are as it names them, there or not: the daemon skips one not
+/// there for each command it runs, as Codex does. A row no longer in the
+/// config is the default's.
 pub fn sandbox(name: &str, workspace: &std::path::Path, state: Option<&str>) -> Map<String, Value> {
     owned(sandbox_with(name, workspace), state)
 }
@@ -624,7 +624,10 @@ fn fields(mode: &Mode, workspace: &std::path::Path) -> Map<String, Value> {
             if *git {
                 writable.extend(repository(workspace));
             }
-            writable.extend(real(own));
+            // As the row names them, there or not, as Codex keeps its
+            // writable roots: the daemon keeps each by its real path and
+            // each command skips one not there yet.
+            writable.extend(own.iter().cloned());
             // As many as the daemon takes, the shallowest kept.
             writable.truncate(MAX_WRITABLE);
             while serde_json::to_string(&writable).map_or(0, |json| json.len()) > MAX_WRITABLE_JSON
@@ -680,12 +683,12 @@ fn list(value: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// `folders` as the daemon keeps them, by their real paths, leaving out
-/// those that aren't there.
+/// `folders` as the daemon keeps them: what exists of each by its real
+/// path and the rest as named ([`agent_client::files::real`]), those not
+/// there yet included, as the daemon keeps them.
 fn real(folders: &[String]) -> Vec<String> {
     (folders.iter())
-        .filter_map(|folder| std::fs::canonicalize(folder).ok())
-        .filter(|path| path.is_dir())
+        .filter_map(|folder| agent_client::files::real(std::path::Path::new(folder)))
         .filter_map(|path| path.to_str().map(str::to_owned))
         .collect()
 }
@@ -933,7 +936,8 @@ pub fn repository(dir: &std::path::Path) -> Option<String> {
 const MAX_WRITABLE: usize = 64;
 const MAX_WRITABLE_JSON: usize = 32 << 10;
 /// Whether `record`'s sandbox is the one `fields` give it: its mode, its
-/// writable folders, which a moved folder leaves stale, and its network.
+/// writable folders, which a moved folder leaves stale, each as the daemon
+/// keeps it, and its network.
 /// The folders as sets: the daemon keeps them sorted and each once, and
 /// Sonny lists them in its own order, so order alone is no change.
 pub fn sandboxed_as(record: &Value, fields: &Map<String, Value>) -> bool {
@@ -941,7 +945,7 @@ pub fn sandboxed_as(record: &Value, fields: &Map<String, Value>) -> bool {
     let settings = &record["settings"];
     settings["sandbox"] == fields["sandbox"]
         && settings["approval_policy"] == fields["approval_policy"]
-        && set(settings, "writable") == set(&fields, "writable")
+        && set(settings, "writable") == sorted(real(&list(&fields, "writable")))
         && set(settings, "unix_sockets") == set(&fields, "unix_sockets")
         && settings["network"].as_bool().unwrap_or(false)
             == fields["network"].as_bool().unwrap_or(false)
@@ -949,7 +953,11 @@ pub fn sandboxed_as(record: &Value, fields: &Map<String, Value>) -> bool {
 
 /// [`list`], sorted and each once.
 fn set(value: &Value, key: &str) -> Vec<String> {
-    let mut items = list(value, key);
+    sorted(list(value, key))
+}
+
+/// `items` sorted and each once.
+fn sorted(mut items: Vec<String>) -> Vec<String> {
     items.sort();
     items.dedup();
     items
@@ -1470,10 +1478,14 @@ mod tests {
         let strict = record(&modes[5], &reviewing);
         assert_eq!(
             strict["settings"],
-            json!({"sandbox": "workspace-write", "writable": [], "network": false,
+            json!({"sandbox": "workspace-write", "writable": [later], "network": false,
                 "approval_policy": null})
         );
         assert_eq!(mode_in(&strict, &modes), Some("strict"));
+        // Set when Sonny left out a folder not there yet, still strict.
+        let mut older = strict.clone();
+        older["settings"]["writable"] = json!([]);
+        assert_eq!(mode_in(&older, &modes), Some("strict"));
         // As Sonny gives it, with the zen folder too, still strict.
         let mut zen = strict.clone();
         zen["settings"]["writable"] = json!([zen_root().unwrap()]);
@@ -1486,11 +1498,14 @@ mod tests {
             mode_in(&record(&modes[0], &reviewing), &modes),
             Some("auto")
         );
-        // No one approves: no gate, still confined, its folders those
-        // that are there.
+        // No one approves: no gate, still confined, its folders as the
+        // row names them, there or not.
         let night = record(&modes[4], &json!([]));
         let git = dir.join(".git").display().to_string();
-        assert_eq!(night["settings"]["writable"], json!([git, cache]));
+        assert_eq!(
+            night["settings"]["writable"],
+            json!([git, cache, "/not/there"])
+        );
         assert_eq!(mode_in(&night, &modes), Some("night"));
         // Taken out of the config, it is no row of Sonny's; one approved
         // by a reviewer is auto's again.

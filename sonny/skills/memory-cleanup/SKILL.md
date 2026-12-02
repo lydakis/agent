@@ -77,9 +77,10 @@ of it ends `tool_unserved`, run the same command with
      text holds every folded fact's whole text as it is, each under a line
      with its name and source, so nothing is lost; its description names
      the subject and what the facts in it cover; its `confirmed` is the
-     highest among them; it is `external` when any of them was; and when
-     any of them was `live`, save it with `live` true, since a fact under
-     a new name starts plain, keeping each blank as written. Then remove
+     highest among them; its `verified` is the oldest among them; it is
+     `external` when any of them was; and when any of them was `live`,
+     save it with `live` true, since a fact under a new name starts plain,
+     keeping each blank as written. Then remove
      the facts you folded. Fold the largest groups first, until `show`
      for that scope names every fact, with no closing line of facts left
      out. A fact holds at most
