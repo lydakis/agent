@@ -21,7 +21,10 @@ Phases:
 Run from the repo root after `cargo build --release --workspace --bins`:
     python3 -m bench.lookout_traffic --out /tmp/x
 With `--fleet N`, only what a bind costs, at N idle bots, for one bot with
-`--turns` finished turns.
+`--turns` finished turns; with `--standing-loop`, that bot left a detached
+command running in its first turn, as a lead's standing loop, and the bind
+is measured both counting that command's turn as open work (as #1499 did)
+and not (only lifted calls that still wait count).
 """
 import argparse
 import json
@@ -204,14 +207,17 @@ def replay(path, bot, start):
     return {'events': events, 'bytes': size, 'seconds': round(seconds, 3)}
 
 
-def bind_start(control, bot):
+def bind_start(control, bot, every_process=False):
     """Where `sonny acp` now starts a bind's replay: the oldest start of
-    the running turn and of the turns of what still runs, or now."""
+    the running turn and of the turns of lifted calls that still wait, or
+    now. With `every_process`, of every running command's turn too, as
+    #1499 did."""
     since = int(time.time() * 1000)
     record = control.request('inspect', bot=bot)['result']
     open_turns = {record['running_turn']} if record.get('running_turn') else set()
     page = control.request('processes', bot=bot)['result']
-    open_turns |= {p['turn'] for p in page['processes']}
+    open_turns |= {p['turn'] for p in page['processes']
+                   if every_process or p.get('kind', 'call') == 'call'}
     for turn in open_turns:
         listed = control.request('turns', bot=bot, after=turn - 1, limit=1)['result']['turns']
         started = next((t['started_ms'] for t in listed if t['message'] == turn), None)
@@ -241,23 +247,34 @@ def bind_scale(args):
             bench.create(names[at:at + 1000])
         bench.create(['big.lead'], tools=('echo', 'shell'))
         padding = 'x' * args.arg_bytes
+        if args.standing_loop:
+            bench.control.request('submit', bot='big.lead', request_id='loop', delivery='queue',
+                                  prompt='detach:exec sleep 86400 #')
         for n in range(args.turns):
             bench.control.request('submit', bot='big.lead', request_id=f't{n}', delivery='queue',
                                   prompt=f'shell:true {padding}')
         while bench.control.request('inspect', bot='big.lead')['result'].get('running_turn') or \
                 bench.control.request('messages', bot='big.lead', waiting=True, limit=1)['result']['messages']:
             time.sleep(.2)
+        running = bench.control.request('processes', bot='big.lead')['result']['processes']
+        assert len(running) == (1 if args.standing_loop else 0), running
         runs = {'from_first_event': [], 'from_oldest_open': []}
+        if args.standing_loop:
+            runs['from_oldest_open_every_process'] = []
         for _ in range(args.repeat):
             runs['from_first_event'].append(replay(bench.socket, 'big.lead', {'after': 0}))
-            began = time.monotonic()
-            since = bind_start(bench.control, 'big.lead')
-            found = time.monotonic() - began
-            bounded = replay(bench.socket, 'big.lead', {'since_ms': since})
-            bounded['seconds'] = round(bounded['seconds'] + found, 4)
-            runs['from_oldest_open'].append(bounded)
+            for way in runs:
+                if way == 'from_first_event':
+                    continue
+                began = time.monotonic()
+                since = bind_start(bench.control, 'big.lead',
+                                   every_process=way == 'from_oldest_open_every_process')
+                found = time.monotonic() - began
+                bounded = replay(bench.socket, 'big.lead', {'since_ms': since})
+                bounded['seconds'] = round(bounded['seconds'] + found, 4)
+                runs[way].append(bounded)
         median = lambda rows: sorted(rows, key=lambda r: r['seconds'])[len(rows) // 2]
-        return {'fleet': args.fleet, 'turns': args.turns,
+        return {'fleet': args.fleet, 'turns': args.turns, 'standing_loop': args.standing_loop,
                 **{way: median(rows) for way, rows in runs.items()}}
     finally:
         bench.close()
@@ -279,6 +296,8 @@ def main():
     parser.add_argument('--fleet', type=int,
                         help='measure only what a bind costs, at this many idle bots')
     parser.add_argument('--turns', type=int, default=200)
+    parser.add_argument('--standing-loop', action='store_true',
+                        help='with --fleet: the bot left a detached command running in its first turn')
     parser.add_argument('--repeat', type=int, default=5)
     parser.add_argument('--agent')
     parser.add_argument('--sonny')
