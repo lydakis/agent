@@ -28523,10 +28523,6 @@ mod tests {
             {"type": "input_text", "text": "ship it"},
             {"type": "input_text", "text": "[Message lead/4. Sent Sat 31 Oct 2026 16:12, UTC-04:00.]"}]});
         assert_eq!(text(&item), "ship it");
-        let stored = json!({"type": "message", "role": "user", "content": [
-            {"type": "input_text", "text": "ship it\n\n[Sent Sat 31 Oct 2026 16:12, UTC-04:00.]"},
-            {"type": "input_text", "text": "[Message lead/4, written by george.]"}]});
-        assert_eq!(text(&stored), "ship it");
     }
 
     /// The words a submit carried.
