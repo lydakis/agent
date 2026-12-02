@@ -556,6 +556,8 @@ fn memory() -> Value {
                     "description": "Times the person confirmed a feedback fact; left out, it keeps its count."},
                 "pushed_back": {"type": "integer", "minimum": 0,
                     "description": "Times the person pushed back on it; left out, it keeps its count."},
+                "verified": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                    "description": "The day the fact was last checked, YYYY-MM-DD, never later than today; left out, today."},
                 "live": {"type": "boolean"}
             },
             "required": ["name", "type", "description", "source", "text"],

@@ -496,7 +496,7 @@ Markdown file of at most 16 KiB with front matter (`name`, `description`,
 `verified`, `external` when it is so, and `confirmed` and `pushed_back`,
 how many times the person confirmed or pushed back on it, when not zero, as
 ExpeL's insights and ACE's playbook bullets keep helpful and harmful
-counts; a save that leaves a count out keeps it), and `live` when it is so (below). The person's facts are in `~/.agents/memory`, a project's in
+counts; a save that leaves a count out keeps it, and one may give `verified` an earlier day, never a later one, as a fold keeps the oldest among its facts'), and `live` when it is so (below). The person's facts are in `~/.agents/memory`, a project's in
 `~/.agents/memory/projects/NAME`, outside the checkout, so its lead and every
 task's worktree share one copy whatever is committed (a task's worktree
 starts at the last commit, so an uncommitted AGENTS.md line never reaches

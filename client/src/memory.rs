@@ -54,7 +54,7 @@ const READS: &str = ".reads";
 /// asked to check that it still holds: Codex drops a memory unused for 30,
 /// Copilot one unused for 28.
 const UNREAD_DAYS: i64 = 30;
-const USAGE: &str = "usage: memory show [SCOPE]\n       memory read NAME [SCOPE]\n       memory search WORDS... [SCOPE]\n       memory save NAME --type user|feedback|project|reference|work --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [SCOPE] -- TEXT|-\n       memory rm NAME [SCOPE]\n       memory index [SCOPE]\n       memory check [SCOPE]\n       memory said [SINCE_MS]   (Sonny: what the person wrote to any agent since then)\n       memory changed | cleanup start | cleanup finish\n       memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule   (Sonny)\n         each night starts an agent on --model; without it, the model scheduled before\n         SCOPE: --user | --project NAME; none: the project of this folder";
+const USAGE: &str = "usage: memory show [SCOPE]\n       memory read NAME [SCOPE]\n       memory search WORDS... [SCOPE]\n       memory save NAME --type user|feedback|project|reference|work --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [--verified YYYY-MM-DD] [SCOPE] -- TEXT|-\n       memory rm NAME [SCOPE]\n       memory index [SCOPE]\n       memory check [SCOPE]\n       memory said [SINCE_MS]   (Sonny: what the person wrote to any agent since then)\n       memory changed | cleanup start | cleanup finish\n       memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule   (Sonny)\n         each night starts an agent on --model; without it, the model scheduled before\n         SCOPE: --user | --project NAME; none: the project of this folder";
 
 /// What fills a live fact's blanks: Sonny's templates, which the daemon
 /// links none of. Unset, as in `agent`, a live fact reads as it is written.
@@ -105,7 +105,7 @@ pub fn cli(args: &[String]) -> i32 {
 /// A `memory` call of an agent working in `cwd`, as a client's tool takes
 /// it: the script's commands but `schedule` and `unschedule`, which are the
 /// person's, with the fact's text in the call. `read` NAME, `search` WORDS, `save {name,
-/// type, description, source, text, external}`, `remove` NAME, `index`,
+/// type, description, source, text, external, verified}`, `remove` NAME, `index`,
 /// `check`, `changed` or `cleanup` (`start` or `finish`); with none,
 /// `show`. `user` or `project` picks the scope.
 pub fn call(home: &Path, cwd: &Path, arguments: &Value) -> Result<Value, String> {
@@ -145,6 +145,9 @@ pub fn call_in_as(
         }
         if let Some(live) = save["live"].as_bool() {
             args.extend(["--live".to_owned(), live.to_string()]);
+        }
+        if let Some(day) = save["verified"].as_str() {
+            args.extend(["--verified".to_owned(), day.to_owned()]);
         }
         for (key, flag) in [
             ("confirmed", "--confirmed"),
@@ -303,6 +306,7 @@ fn run_as_in(
     let mut external = false;
     let mut live = None;
     let mut counts = [None, None];
+    let mut verified = None;
     let mut it = flags.iter();
     while let Some(arg) = it.next() {
         let slot = match arg.as_str() {
@@ -316,6 +320,10 @@ fn run_as_in(
                     Some("false") => Some(false),
                     _ => return Err(usage()),
                 };
+                continue;
+            }
+            "--verified" if verb == "save" && verified.is_none() => {
+                verified = Some(it.next().ok_or_else(usage)?.clone());
                 continue;
             }
             count @ ("--confirmed" | "--pushed-back") if verb == "save" => {
@@ -411,7 +419,7 @@ fn run_as_in(
                 kind,
                 description,
                 source,
-                verified: today(),
+                verified: verified_day(verified)?,
                 external,
                 live: live.unwrap_or_default(),
                 confirmed: counts[0].unwrap_or_default(),
@@ -510,6 +518,61 @@ fn today() -> String {
         day.tm_mon + 1,
         day.tm_mday
     )
+}
+
+/// A save's `verified`: today, or the earlier day it gives, as a fold
+/// keeps the oldest among the facts it folds (git keeps the oldest author
+/// date on a squash). A later day is refused: a save only dates a fact back.
+fn verified_day(given: Option<String>) -> Result<String, String> {
+    let today = today();
+    let Some(day) = given else {
+        return Ok(today);
+    };
+    if !valid_day(&day) {
+        return Err(format!(
+            "invalid_verified: {day:?} is not a day as YYYY-MM-DD"
+        ));
+    }
+    if day > today {
+        return Err(format!(
+            "invalid_verified: {day} is later than today, {today}; a save can only date a fact back"
+        ));
+    }
+    Ok(day)
+}
+
+/// Whether `date` is a real day written `YYYY-MM-DD`.
+fn valid_day(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    let shaped = bytes.len() == 10
+        && bytes.iter().enumerate().all(|(at, b)| match at {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    if !shaped {
+        return false;
+    }
+    let (year, month, day) = (
+        date[..4].parse::<i64>().unwrap_or(0),
+        date[5..7].parse::<usize>().unwrap_or(0),
+        date[8..].parse::<i64>().unwrap_or(0),
+    );
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    (1..=12).contains(&month) && (1..=days[month - 1]).contains(&day)
 }
 
 /// Days from 1970-01-01 to a `YYYY-MM-DD` date, for how long ago a fact
@@ -3109,6 +3172,94 @@ mod tests {
                 .starts_with("the fact needs a name: "),
             "{error}"
         );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_save_may_date_a_fact_back_but_never_ahead() {
+        let home = temp("verified");
+        let root = home.join(".agents/memory");
+        let detail = |r: Result<Value, String>| error_json(&r.unwrap_err());
+        let save = |verified: Option<&str>| {
+            let mut save = json!({"save": {"name": "build-slots", "type": "project",
+                "description": "Build slots and who holds them", "source": "shop.lead/4",
+                "text": "Three slots."}, "user": true});
+            if let Some(day) = verified {
+                save["save"]["verified"] = json!(day);
+            }
+            call(&home, &home, &save)
+        };
+        let verified = || {
+            let file = std::fs::read_to_string(root.join("build-slots.md")).unwrap();
+            let index = std::fs::read_to_string(root.join(INDEX)).unwrap();
+            let day = file
+                .lines()
+                .find_map(|line| line.strip_prefix("verified: "))
+                .unwrap()
+                .to_owned();
+            assert!(
+                index.contains(&format!("- build-slots (project, verified {day}): ")),
+                "{index}"
+            );
+            day
+        };
+        // A fold saves the oldest day among its facts, and the index lists it.
+        save(Some("2026-11-17")).unwrap();
+        assert_eq!(verified(), "2026-11-17");
+        // Left out, today, as every save before.
+        save(None).unwrap();
+        assert_eq!(verified(), today());
+        save(Some(&today())).unwrap();
+        assert_eq!(verified(), today());
+        // A later day is refused and changes nothing.
+        save(Some("2026-11-17")).unwrap();
+        let error = detail(save(Some("9999-01-01")));
+        assert_eq!(error["error"], "invalid_verified");
+        assert_eq!(
+            error["detail"],
+            format!(
+                "9999-01-01 is later than today, {}; a save can only date a fact back",
+                today()
+            )
+        );
+        assert_eq!(verified(), "2026-11-17");
+        for wrong in [
+            "2026-11-31",
+            "2026-02-29",
+            "2026-13-01",
+            "2026-1-17",
+            "17-11-2026",
+            "yesterday",
+            "",
+        ] {
+            let error = detail(save(Some(wrong)));
+            assert_eq!(error["error"], "invalid_verified", "{wrong}");
+        }
+        save(Some("2024-02-29")).unwrap();
+        assert_eq!(verified(), "2024-02-29");
+        // The script takes it as a flag, once.
+        let flag = |more: &[&str]| {
+            let mut line = vec![
+                "save",
+                "x",
+                "--user",
+                "--type",
+                "project",
+                "--description",
+                "d",
+                "--source",
+                "s",
+            ];
+            line.extend(more);
+            line.extend(["--", "t"]);
+            run(&root, &root, &args(&line), &no_stdin)
+        };
+        flag(&["--verified", "2026-10-01"]).unwrap();
+        let file = std::fs::read_to_string(root.join("x.md")).unwrap();
+        assert!(file.contains("\nverified: 2026-10-01\n"), "{file}");
+        assert!(flag(&["--verified"]).unwrap_err().starts_with("usage: "));
+        let twice = flag(&["--verified", "2026-10-01", "--verified", "2026-10-02"]);
+        assert!(twice.unwrap_err().starts_with("usage: "));
         std::fs::remove_dir_all(home).unwrap();
     }
 
