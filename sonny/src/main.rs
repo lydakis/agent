@@ -45534,7 +45534,7 @@ mod tests {
         std::fs::create_dir_all(&store).unwrap();
         let canonical = std::fs::canonicalize(&store).unwrap();
         let key = reactions::key(&canonical, 9);
-        let note = json!({"kind": "pinned", "id": "n15", "markdown": "-"});
+        let note = json!({"kind": "pinned", "id": "n15", "markdown": "+"});
         let answer = || margin::answer(&client, &store, "calc.add.side-1", ("c99", &note));
         // Copied at node 12: none of its source's notes count for its own.
         margin::start_at(&store, 9, 12);
@@ -45553,6 +45553,10 @@ mod tests {
             from.iter().step_by(2).copied().collect()
         };
         assert_eq!(firsts, [13, 13, 15]);
+        // A note put up again just as it stands is answered so.
+        let same = json!({"kind": "pinned", "id": "n13", "markdown": "-"});
+        let again = margin::answer(&client, &store, "calc.add.side-1", ("c98", &same));
+        assert_eq!(again.await, Ok(margin::UNCHANGED.into()));
         let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".agent/sonny/margin");
         let kept: Value = serde_json::from_slice(
             &std::fs::read(home.join(format!("{key}.answered.json"))).unwrap(),
@@ -45624,6 +45628,31 @@ mod tests {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".agent/sonny/margin");
         let _ = std::fs::remove_file(home.join(format!("{key}.answered.json")));
         let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[tokio::test]
+    async fn a_note_put_up_again_as_it_stands_neither_opens_nor_scrolls_the_margin() {
+        let mut app = app(daemon_with(json!([])).await);
+        let margin = |app: &App| app.pane.as_ref().is_some_and(pane::Pane::is_margin);
+        let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
+        app.note_call("m1", &post, Some(1), Some(100));
+        app.margin_back();
+        assert!(margin(&app) && app.margin_focus.is_some());
+        app.margin_focus = None;
+        // Closed by the person, the same note again leaves it closed,
+        // where any change opens it again.
+        app.close_pane(true);
+        let changes = app.margin.changes();
+        app.note_call("m2", &post, Some(2), Some(200));
+        app.margin_back();
+        assert!(!margin(&app) && app.margin.closed());
+        assert_eq!((app.margin_focus, app.margin.changes()), (None, changes));
+        let note = app.margin.note("repro").unwrap();
+        assert_eq!((note.turn, note.written), (None, Some(100)));
+        let changed = json!({"kind": "pinned", "id": "repro", "markdown": "x."});
+        app.note_call("m3", &changed, Some(3), Some(300));
+        app.margin_back();
+        assert!(margin(&app) && app.margin_focus.is_some());
     }
 
     #[tokio::test]
