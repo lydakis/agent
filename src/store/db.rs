@@ -13579,15 +13579,23 @@ impl Database {
         outcome: Outcome,
         now_ms: u64,
     ) -> Result<Answered> {
-        let row: (bool, Option<i64>, bool) = self
+        let row: (bool, Option<i64>, bool, i64) = self
             .conn
             .prepare_cached(
-                "SELECT output IS NOT NULL,audit,paused_ms IS NOT NULL FROM answers WHERE turn=? AND call_id=?",
+                "SELECT output IS NOT NULL,audit,paused_ms IS NOT NULL,expires_ms FROM answers
+                 WHERE turn=? AND call_id=?",
             )?
-            .query_row(params![turn, call_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        let (answered, audit_row, paused) = row;
+            .query_row(params![turn, call_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+        let (answered, audit_row, paused, expires_ms) = row;
         if answered {
             return fail("call_already_answered");
+        }
+        // As the model's own call's: past its time, unless a step of it
+        // stops its clock, it is no longer answered, whenever its end lands.
+        if !paused && now_ms >= expires_ms.max(0) as u64 {
+            return fail_with("no_pending_call", "the call ran out of time");
         }
         if paused {
             self.end_steps(turn, call_id)?;
