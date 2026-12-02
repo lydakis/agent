@@ -16,7 +16,10 @@
 //!
 //! Each side speaks JSON, one object a line. Down the SSH session, each
 //! call carries the number the server gave it.
+mod codec;
+
 use crate::exec::Steps;
+use codec::Frame;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -48,6 +51,9 @@ pub(crate) const LINE_BYTES: usize = 48 << 20;
 /// longest line. Lines up to `SMALL` go ahead of them, whatever waits.
 const QUEUED_BYTES: usize = LINE_BYTES;
 const SMALL: usize = 64 << 10;
+/// Room for two maximum-sized transfers in each direction. A forwarded
+/// local reply holds only its encoded capacity while its caller reads.
+const BULK_BYTES: usize = 2 * LINE_BYTES;
 /// How many calls of the host's agents a machine runs at once unless its
 /// link says, for each of its CPUs.
 const CALLS_PER_CPU: usize = 4;
@@ -413,9 +419,72 @@ async fn line<R: AsyncBufRead + Unpin>(
     max: usize,
     heard: Option<&AtomicU64>,
 ) -> std::io::Result<Option<Value>> {
+    Ok(receive(reader, max, heard)
+        .await?
+        .map(|(value, _slot)| value))
+}
+
+async fn receive<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+    heard: Option<&AtomicU64>,
+) -> std::io::Result<Option<Received>> {
+    match read_line(reader, max, heard, &INCOMING, None).await? {
+        Some(bytes) => bytes.decode(heard).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+// Reserve a bulk input slot before growing past SMALL. If a decode is
+// cancelled its worker keeps the reservation until it drops the bytes.
+pub(crate) type BulkSlot = tokio::sync::SemaphorePermit<'static>;
+pub(crate) type Received = (Value, Option<BulkSlot>);
+// A relay must be able to drain SSH replies even while local uploads
+// wait to be forwarded in the other direction.
+static INCOMING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+static LOCAL_CALLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+struct WireLine {
+    bytes: Vec<u8>,
+    slot: Option<BulkSlot>,
+}
+
+impl WireLine {
+    async fn decode(self, heard: Option<&AtomicU64>) -> std::io::Result<Received> {
+        let Self { bytes, slot } = self;
+        if slot.is_some()
+            && let Some(heard) = heard
+        {
+            heard.store(u64::MAX, Ordering::Relaxed);
+        }
+        let large = slot.is_some();
+        let parse = move || Ok((serde_json::from_slice(&bytes)?, slot));
+        let result = if large {
+            codec::work(parse).await
+        } else {
+            parse()
+        };
+        if let Some(heard) = heard {
+            heard.store(now_ms(), Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+async fn read_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+    heard: Option<&AtomicU64>,
+    slots: &'static tokio::sync::Semaphore,
+    idle: Option<Duration>,
+) -> std::io::Result<Option<WireLine>> {
+    let mut slot = None;
     let mut read = Vec::new();
+    let mut since_yield = 0;
     loop {
-        let available = reader.fill_buf().await?;
+        let available = match idle {
+            Some(idle) => tokio::time::timeout(idle, reader.fill_buf()).await??,
+            None => reader.fill_buf().await?,
+        };
         if let Some(heard) = heard {
             heard.store(now_ms(), Ordering::Relaxed);
         }
@@ -425,22 +494,33 @@ async fn line<R: AsyncBufRead + Unpin>(
                 false => Err(std::io::ErrorKind::UnexpectedEof.into()),
             };
         }
+        let available = &available[..available.len().min(SMALL)];
         let (taken, ended) = match available.iter().position(|&b| b == b'\n') {
             Some(n) => (n + 1, true),
             None => (available.len(), false),
         };
+        if taken > max - read.len() {
+            return Err(codec::too_long());
+        }
+        if read.len() + taken > SMALL && slot.is_none() {
+            if let Some(heard) = heard {
+                heard.store(u64::MAX, Ordering::Relaxed);
+            }
+            slot = Some(slots.acquire_many(LINE_BYTES as u32).await.unwrap());
+            if let Some(heard) = heard {
+                heard.store(now_ms(), Ordering::Relaxed);
+            }
+            read.reserve_exact(max - read.len());
+        }
         read.extend_from_slice(&available[..taken]);
         reader.consume(taken);
-        if read.len() > max {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "a line too long",
-            ));
-        }
         if ended {
-            let value = serde_json::from_slice(&read)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            return Ok(Some(value));
+            return Ok(Some(WireLine { bytes: read, slot }));
+        }
+        since_yield += taken;
+        if since_yield >= 256 << 10 {
+            tokio::task::yield_now().await;
+            since_yield = 0;
         }
     }
 }
@@ -452,11 +532,11 @@ fn lines<R: AsyncBufRead + Unpin + Send + 'static>(
     mut reader: R,
     max: usize,
     heard: Option<Arc<AtomicU64>>,
-) -> mpsc::Receiver<std::io::Result<Value>> {
+) -> mpsc::Receiver<std::io::Result<Received>> {
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(async move {
         loop {
-            let read = line(&mut reader, max, heard.as_deref()).await;
+            let read = receive(&mut reader, max, heard.as_deref()).await;
             let ended = !matches!(read, Ok(Some(_)));
             let sent = match read {
                 Ok(Some(value)) => tx.send(Ok(value)).await,
@@ -485,17 +565,18 @@ struct Out {
     small: mpsc::UnboundedSender<Short>,
     large: mpsc::UnboundedSender<Long>,
     room: Arc<tokio::sync::Semaphore>,
+    encoding: Arc<tokio::sync::Mutex<()>>,
     /// The long calls queued, by number, and whether each was let go.
     held: Held,
 }
 
 /// A short line queued, and the gate it waits at, if a call's.
-type Short = (String, Option<Gate>);
+type Short = (Vec<u8>, Option<Gate>);
 /// A long line queued: the call it is, if one, the room it holds, and the
 /// gate it waits at.
 type Long = (
     Option<u64>,
-    String,
+    Vec<u8>,
     tokio::sync::OwnedSemaphorePermit,
     Option<Gate>,
 );
@@ -531,50 +612,73 @@ impl Out {
             small,
             large,
             room,
+            encoding: Arc::default(),
             held,
         };
         (out, writing)
     }
 
     /// Send `value`: at once when small, else once there is room.
-    async fn send(&self, value: &Value) {
-        self.queue(None, value).await;
+    async fn send(&self, value: Value) -> std::io::Result<()> {
+        self.queue(None, value, None).await
     }
 
     /// Send call `id`, `value`, as `send` does, for `cancel` to take back
     /// while it waits: its gate, which asks before the line is written and
     /// tells once it is.
-    async fn call(&self, id: u64, value: &Value) -> Gated {
+    async fn call(&self, id: u64, value: Value) -> std::io::Result<Gated> {
         let (ready, asked) = oneshot::channel();
         let (written, told) = oneshot::channel();
         let gate = Gate { ready, written };
-        self.queue(Some((id, gate)), value).await;
-        Gated {
+        self.queue(Some((id, gate)), value, None).await?;
+        Ok(Gated {
             ready: asked,
             written: told,
-        }
+        })
     }
 
-    async fn queue(&self, call: Option<(u64, Gate)>, value: &Value) {
-        let (call, written) = call.unzip();
-        // Measured before it is written out, so that what waits for room
-        // holds no copy of it.
-        let length = written_length(value) + 1;
-        if length <= SMALL {
-            let mut text = value.to_string();
-            text.push('\n');
-            let _ = self.small.send((text, written));
-            return;
-        }
-        let bytes = length.min(QUEUED_BYTES) as u32;
-        if let Ok(room) = self.room.clone().acquire_many_owned(bytes).await {
-            let mut text = value.to_string();
-            text.push('\n');
-            if let Some(id) = call {
-                self.held.lock().unwrap().insert(id, false);
+    async fn queue<T: std::borrow::Borrow<Value> + Send + 'static>(
+        &self,
+        call: Option<(u64, Gate)>,
+        value: T,
+        slot: Option<BulkSlot>,
+    ) -> std::io::Result<()> {
+        let (id, gate) = call.unzip();
+        match Frame::prepare(value)? {
+            Frame::Small(line) => {
+                self.small
+                    .send((line, gate))
+                    .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
             }
-            let _ = self.large.send((call, text, room, written));
+            Frame::Large {
+                value,
+                initial,
+                reserve,
+            } => {
+                // FIFO per link until enqueue. The worker owns both its byte
+                // reservation and CPU permit if its caller goes away.
+                let _order = self.encoding.lock().await;
+                let room = self
+                    .room
+                    .clone()
+                    .acquire_many_owned(reserve as u32)
+                    .await
+                    .unwrap();
+                let (line, (mut room, _slot)) =
+                    codec::large(value, initial, reserve, (room, slot)).await?;
+                drop(room.split(reserve - line.capacity()));
+                if let Some(id) = id {
+                    self.held.lock().unwrap().insert(id, false);
+                }
+                if self.large.send((id, line, room, gate)).is_err() {
+                    if let Some(id) = id {
+                        self.held.lock().unwrap().remove(&id);
+                    }
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+            }
         }
+        Ok(())
     }
 
     /// Let call `id` go: out of the queue while it waits there, else by
@@ -587,30 +691,29 @@ impl Out {
         self.tell(&json!({"id": id, "cancel": true}));
     }
 
-    /// Send `value` now, whatever its size: what this end says of itself,
-    /// as its hello, which never waits behind the calls.
+    /// A fixed-size control message goes ahead of queued payloads.
     fn tell(&self, value: &Value) {
-        let mut text = value.to_string();
-        text.push('\n');
-        let _ = self.small.send((text, None));
+        let _ = self.small.send((encode_line(value, 0), None));
+    }
+
+    /// Keep the advertised catalog for comparison without copying its schemas.
+    async fn tell_lends(&self, lends: Value) -> Result<Arc<Value>, String> {
+        let mut hello = json!({"hello": {"protocol": PROTOCOL}});
+        hello["hello"]["lends"] = lends;
+        let hello = Arc::new(hello);
+        self.queue(None, hello.clone(), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(hello)
     }
 }
 
-/// How many bytes `value` is written as, counted without writing it.
-fn written_length(value: &Value) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    let _ = serde_json::to_writer(&mut count, value);
-    count.0
+/// One complete wire line, including the byte counted for its newline.
+fn encode_line(value: &Value, capacity: usize) -> Vec<u8> {
+    let mut line = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut line, value).expect("JSON value written to memory");
+    line.push(b'\n');
+    line
 }
 
 /// Write the lines given, the small ones first, until the writer fails.
@@ -646,7 +749,7 @@ async fn write_out<W: AsyncWrite + Unpin>(
             }
             None => None,
         };
-        if writer.write_all(text.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+        if write_line(&mut writer, &text).await.is_err() {
             return;
         }
         if let Some(written) = gate {
@@ -655,11 +758,41 @@ async fn write_out<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn send<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> std::io::Result<()> {
-    let mut text = value.to_string();
-    text.push('\n');
-    writer.write_all(text.as_bytes()).await?;
+async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &[u8]) -> std::io::Result<()> {
+    writer.write_all(line).await?;
     writer.flush().await
+}
+
+async fn send<W: AsyncWrite + Unpin>(writer: &mut W, value: Value) -> std::io::Result<()> {
+    let (line, _slot) = socket_frame(value, None).await?;
+    write_line(writer, &line).await
+}
+
+pub(crate) async fn output_slot() -> BulkSlot {
+    static OUTGOING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+    OUTGOING.acquire_many(LINE_BYTES as u32).await.unwrap()
+}
+
+async fn socket_frame(
+    value: Value,
+    slot: Option<BulkSlot>,
+) -> std::io::Result<(Vec<u8>, Option<BulkSlot>)> {
+    match Frame::prepare(value)? {
+        Frame::Small(line) => Ok((line, None)),
+        Frame::Large {
+            value,
+            initial,
+            reserve,
+        } => {
+            let slot = match slot {
+                Some(slot) => slot,
+                None => output_slot().await,
+            };
+            let (line, mut slot) = codec::large(value, initial, reserve, slot).await?;
+            drop(slot.split(slot.num_permits() - line.capacity()));
+            Ok((line, Some(slot)))
+        }
+    }
 }
 
 /// 32 hex digits no one can guess.
@@ -707,10 +840,15 @@ fn id_in(file: &Path) -> Option<String> {
 
 /// A call's end as the link carries it.
 fn done(answer: Result<Value, Failed>) -> Value {
+    let mut reply = json!({});
     match answer {
-        Ok(output) => json!({"output": output}),
-        Err((code, detail)) => json!({"error": {"code": code, "detail": detail}}),
+        Ok(output) => reply["done"]["output"] = output,
+        Err((code, detail)) => {
+            reply["done"]["error"] = json!({"code": code});
+            reply["done"]["error"]["detail"] = Value::String(detail);
+        }
     }
+    reply
 }
 
 /// The answer to a call past the `most` that `machine` runs at once.
@@ -724,9 +862,9 @@ fn busy(machine: &str, most: u64) -> Failed {
 }
 
 /// A call's end as the link carried it.
-fn ended(done: &Value) -> Result<Value, Failed> {
-    match done.get("error") {
-        None => Ok(done["output"].clone()),
+fn ended(done: &mut Value) -> Result<Value, Failed> {
+    match done.get_mut("error") {
+        None => Ok(done.get_mut("output").map(Value::take).unwrap_or_default()),
         Some(error) => {
             let said = error["code"].as_str().unwrap_or_default();
             let code = CODES
@@ -736,7 +874,10 @@ fn ended(done: &Value) -> Result<Value, Failed> {
                 .unwrap_or("link_refused");
             Err((
                 code,
-                error["detail"].as_str().unwrap_or_default().to_owned(),
+                match error.get_mut("detail").map(Value::take) {
+                    Some(Value::String(detail)) => detail,
+                    _ => String::new(),
+                },
             ))
         }
     }
@@ -750,8 +891,18 @@ pub async fn call(
     payload: Value,
     steps: Option<&Steps>,
 ) -> Result<Value, Failed> {
+    Ok(call_admitted(machine, tool, payload, steps, None).await?.0)
+}
+
+pub(crate) async fn call_admitted(
+    machine: &str,
+    tool: &str,
+    payload: Value,
+    steps: Option<&Steps>,
+    slot: Option<BulkSlot>,
+) -> Result<Received, Failed> {
     let dir = here().ok_or(("no_machine", "HOME is not set".to_owned()))?;
-    call_in(&dir, machine, tool, payload, steps).await
+    call_in(&dir, machine, tool, payload, steps, slot).await
 }
 
 /// `call`, with the machines linked here kept in `dir`.
@@ -761,7 +912,8 @@ async fn call_in(
     tool: &str,
     payload: Value,
     steps: Option<&Steps>,
-) -> Result<Value, Failed> {
+    slot: Option<BulkSlot>,
+) -> Result<Received, Failed> {
     if !agent_client::config::named(machine) || !dir.join(format!("{machine}.json")).exists() {
         let linked: Vec<String> = machines_in(dir).into_iter().map(|m| m.name).collect();
         return Err((
@@ -775,6 +927,13 @@ async fn call_in(
             },
         ));
     }
+    // Do not start the local proof/read deadlines while waiting for a worker
+    // or an output slot. Once connected, this caller has its full frame.
+    let mut called = json!({"call": {"tool": tool}});
+    called["call"]["payload"] = payload;
+    let frame = socket_frame(called, slot)
+        .await
+        .map_err(|e| ("link_refused", e.to_string()))?;
     let socket = dir.join(format!("{machine}.sock"));
     let stream =
         (tokio::net::UnixStream::connect(&socket).await).map_err(|_| not_connected(machine))?;
@@ -798,14 +957,14 @@ async fn call_in(
         .create_new(true)
         .open(proofs.join(&challenge))
         .map_err(|e| ("link_refused", format!("{}: {e}", proofs.display())))?;
-    send(&mut write, &json!({"proof": challenge}))
+    write_line(&mut write, &encode_line(&json!({"proof": challenge}), 0))
         .await
         .map_err(gone)?;
-    let called = json!({"call": {"tool": tool, "payload": payload}});
-    send(&mut write, &called).await.map_err(gone)?;
+    write_line(&mut write, &frame.0).await.map_err(gone)?;
+    drop(frame);
     // Queued at once while the machine is there, however long the call
     // then takes to carry, and behind whatever else is on its way.
-    let first = tokio::time::timeout(ACK, line(&mut read, LINE_BYTES, None)).await;
+    let first = tokio::time::timeout(ACK, receive(&mut read, LINE_BYTES, None)).await;
     let mut next = Some(first.map_err(|_| not_connected(machine))?.map_err(gone)?);
     // How far the call went: one never sent down the link never ran there,
     // so a link gone before then is a machine not connected; after, the
@@ -815,9 +974,9 @@ async fn call_in(
     loop {
         let said = match next.take() {
             Some(said) => Ok(said),
-            None => line(&mut read, LINE_BYTES, None).await,
+            None => receive(&mut read, LINE_BYTES, None).await,
         };
-        let Ok(Some(said)) = said else {
+        let Ok(Some((mut said, slot))) = said else {
             return Err(match (sent, taken) {
                 (false, _) => not_connected(machine),
                 (true, false) => unknown(
@@ -835,29 +994,36 @@ async fn call_in(
             (sent, taken) = (true, true);
         }
         if said.get("done").is_some() {
-            return ended(&said["done"]);
+            return Ok((ended(&mut said["done"])?, slot));
         }
-        if let Some(asked) = said.get("ask") {
+        drop(slot); // An approval can wait indefinitely.
+        if let Some(asked) = said.get_mut("ask") {
             let verdict = match steps {
                 Some(steps) => {
+                    let parameters = asked
+                        .get_mut("parameters")
+                        .filter(|p| p.is_object())
+                        .map(|p| Arc::new(p.take()));
+                    let arguments = asked
+                        .get_mut("arguments")
+                        .map(Value::take)
+                        .unwrap_or_default();
                     let tool = asked["tool"].as_str().unwrap_or_default();
                     let called = asked["called"].as_str().unwrap_or(tool);
                     let facts = crate::exec::Facts::of(asked);
                     let asks = asked["record"] != true;
-                    let parameters = (asked.get("parameters").filter(|p| p.is_object()))
-                        .map(|p| std::sync::Arc::new(p.clone()));
-                    let arguments = asked["arguments"].clone();
                     (steps.ask_checked(tool, called, arguments, parameters, facts, asks)).await
                 }
                 None => Err(format!("{tool} asks no approval")),
             };
-            let verdict = match verdict {
-                Ok(step) => json!({"allowed": step}),
-                Err(why) => json!({"refused": why}),
-            };
+            let mut answer = json!({});
+            answer["seq"] = said.get_mut("seq").map(Value::take).unwrap_or_default();
+            match verdict {
+                Ok(step) => answer["verdict"]["allowed"] = Value::String(step),
+                Err(why) => answer["verdict"]["refused"] = Value::String(why),
+            }
             // A link gone meanwhile ends the next read, which says how.
-            let answer = json!({"verdict": verdict, "seq": said["seq"]});
-            let _ = send(&mut write, &answer).await;
+            let _ = send(&mut write, answer).await;
         }
         if let (Some(ran), Some(steps)) = (said.get("ran"), steps)
             && let Some(step) = ran["step"].as_str()
@@ -962,7 +1128,7 @@ fn viewed(name: &str) -> bool {
 // ---- `sonny link serve`: the end on the machine that borrows ----
 
 /// The calls in flight down the link, by number, each to its connection.
-type Waiting = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Value>>>>;
+type Waiting = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Received>>>>;
 
 /// How the lender stands: unknown until it says hello, then its protocol
 /// matched or why not.
@@ -1008,12 +1174,12 @@ async fn serve(machine: String) -> Result<(), String> {
     loop {
         tokio::select! {
             said = stdin.recv() => {
-                let Some(Ok(said)) = said else { break };
+                let Some(Ok((mut said, slot))) = said else { break };
                 if told.elapsed() >= Duration::from_secs(10) {
                     told = Instant::now();
                     let _ = replace(&dir.join(format!("{machine}.seen")), &now_ms().to_string());
                 }
-                if let Some(hello) = said.get("hello") {
+                if let Some(hello) = said.get_mut("hello") {
                     let matched = match hello["protocol"].as_u64() {
                         Some(PROTOCOL) => Ok(()),
                         other => Err(format!(
@@ -1028,18 +1194,21 @@ async fn serve(machine: String) -> Result<(), String> {
                         // Where its SSH session comes from, for a window
                         // reached over SSH from the same place to know it
                         // is the machine the person is at.
-                        let mut lent = hello["lends"].clone();
-                        if let (Some(lent), Some(from)) = (lent.as_object_mut(), ssh_client()) {
-                            lent.insert("from".into(), Value::String(from));
-                        }
-                        let lent = lent.to_string();
-                        let file = dir.join(format!("{machine}.json"));
-                        if std::fs::read_to_string(&file).ok().as_deref() != Some(lent.as_str()) {
-                            let _ = replace(&file, &lent);
-                        }
-                        if let Some(id) = hello["lends"]["id"].as_str() {
-                            renamed(&dir, &machine, id);
-                        }
+                        let mut lent = hello.get_mut("lends").map(Value::take).unwrap_or_default();
+                        let (dir, machine) = (dir.clone(), machine.clone());
+                        codec::work(move || {
+                            let _slot = slot;
+                            if let (Some(lent), Some(from)) = (lent.as_object_mut(), ssh_client()) {
+                                lent.insert("from".into(), Value::String(from));
+                            }
+                            let file = dir.join(format!("{machine}.json"));
+                            let text = lent.to_string();
+                            if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+                                let _ = replace(&file, &text);
+                            }
+                            if let Some(id) = lent["id"].as_str() { renamed(&dir, &machine, id); }
+                            Ok(())
+                        }).await.map_err(|e| e.to_string())?;
                     }
                     *ready.lock().unwrap() = Some(matched);
                     continue;
@@ -1047,9 +1216,8 @@ async fn serve(machine: String) -> Result<(), String> {
                 let Some(id) = said["id"].as_u64() else { continue };
                 let to = waiting.lock().unwrap().get(&id).cloned();
                 if let Some(to) = to {
-                    let mut said = said;
                     said.as_object_mut().map(|said| said.remove("id"));
-                    let _ = to.send(said);
+                    let _ = to.send((said, slot));
                 }
             }
             accepted = listener.accept() => {
@@ -1081,7 +1249,7 @@ async fn serve(machine: String) -> Result<(), String> {
         }
     }
     // When it was last heard, which a session ended by its silence is not.
-    let last = heard.load(Ordering::Relaxed);
+    let last = heard.load(Ordering::Relaxed).min(now_ms());
     let _ = replace(&dir.join(format!("{machine}.seen")), &last.to_string());
     if std::fs::metadata(&path).map(|m| m.ino()).ok() == ours {
         let _ = std::fs::remove_file(&path);
@@ -1132,66 +1300,91 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let challenge = nonce();
-    send(&mut write, &json!({"challenge": challenge})).await?;
+    write_line(
+        &mut write,
+        &encode_line(&json!({"challenge": challenge}), 0),
+    )
+    .await?;
     let proof = tokio::time::timeout(ACK, line(&mut read, 1024, None)).await;
     let proved = matches!(&proof, Ok(Ok(Some(said))) if said["proof"] == challenge.as_str())
         && proved(&dir.join(".proof").join(&challenge));
     if !proved {
         return Ok(());
     }
-    let Some(called) = tokio::time::timeout(ACK, line(&mut read, LINE_BYTES, None))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-    else {
-        return Ok(());
-    };
     let standing = ready.lock().unwrap().clone();
-    if let Some(Err(why)) = standing {
-        return send(
-            &mut write,
-            &json!({"done": done(Err(("link_refused", why)))}),
-        )
-        .await;
-    }
-    // Not there: nothing heard from it in longer than it goes between
-    // pings, and a little.
     let quiet = now_ms().saturating_sub(heard.load(Ordering::Relaxed));
-    if quiet > (PING + ACK).as_millis() as u64 {
-        let gone = done(Err(not_connected(machine)));
-        return send(&mut write, &json!({"done": gone})).await;
-    }
     let id = next.fetch_add(1, Ordering::SeqCst);
-    let mut read = lines(read, LINE_BYTES, None);
     let (to, mut from) = mpsc::unbounded_channel();
-    // No more waiting at once than the machine takes.
     let most = calls.load(Ordering::Relaxed);
-    let full = {
+    let refused = {
         let mut waiting = waiting.lock().unwrap();
-        let full = waiting.len() as u64 >= most;
-        if !full {
+        if let Some(Err(why)) = standing {
+            Some(("link_refused", why))
+        } else if quiet > (PING + ACK).as_millis() as u64 {
+            Some(not_connected(machine))
+        } else if waiting.len() as u64 >= most {
+            Some(busy(machine, most))
+        } else {
             waiting.insert(id, to);
+            None
         }
-        full
     };
-    if full {
-        let refused = done(Err(busy(machine, most)));
-        return send(&mut write, &json!({"done": refused})).await;
+    if let Some(why) = refused {
+        send(&mut write, done(Err(why))).await?;
+        // A caller writes its request before reading the refusal. Drain it
+        // without allocating a payload or cutting the socket out from under it.
+        let drain = async {
+            let mut left = LINE_BYTES;
+            while left > 0 {
+                let buf = read.fill_buf().await?;
+                if buf.is_empty() || buf.contains(&b'\n') {
+                    break;
+                }
+                let n = left.min(buf.len());
+                read.consume(n);
+                left -= n;
+            }
+            std::io::Result::Ok(())
+        };
+        let _ = tokio::time::timeout(ACK, drain).await;
+        return Ok(());
     }
-    // Queued at once, though a long call may wait for room on a slow link,
-    // its caller watched the while: one gone takes it back before it goes.
-    let mut queued = send(&mut write, &json!({"queued": true})).await.is_ok();
+    // Acknowledge local admission before waiting for input capacity. Only
+    // time waiting for the caller's bytes counts against its read deadline.
+    let bytes = async {
+        write_line(&mut write, b"{\"queued\":true}\n").await?;
+        read_line(&mut read, LINE_BYTES, None, &LOCAL_CALLS, Some(ACK)).await
+    }
+    .await;
+    let bytes = match bytes {
+        Ok(Some(bytes)) => bytes,
+        other => {
+            waiting.lock().unwrap().remove(&id);
+            return other.map(|_| ());
+        }
+    };
+    let mut read = lines(read, LINE_BYTES, None);
+    let mut queued = true;
     let mut early = Vec::new();
     let mut gated = None;
-    if queued {
-        let call = json!({"id": id, "call": called["call"]});
-        let sending = out.call(id, &call);
+    {
+        let sending = async {
+            let (mut called, _slot) = bytes.decode(None).await?;
+            let mut call = json!({"id": id});
+            call["call"] = called.get_mut("call").map(Value::take).unwrap_or_default();
+            out.call(id, call).await
+        };
         tokio::pin!(sending);
         loop {
             tokio::select! {
                 gate = &mut sending => {
-                    gated = Some(gate);
+                    match gate {
+                        Ok(gate) => gated = Some(gate),
+                        Err(e) => {
+                            waiting.lock().unwrap().remove(&id);
+                            return send(&mut write, done(Err(("link_refused", e.to_string())))).await;
+                        }
+                    }
                     break;
                 }
                 said = read.recv() => match said {
@@ -1208,9 +1401,13 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
         waiting.lock().unwrap().remove(&id);
         return Ok(());
     }
-    for mut said in early {
+    for (mut said, _slot) in early {
         said["id"] = json!(id);
-        out.send(&said).await;
+        if out.send(said).await.is_err() {
+            waiting.lock().unwrap().remove(&id);
+            out.cancel(id);
+            return Ok(());
+        }
     }
     // From here the call is the link's: whatever ends this connection,
     // its entry goes and, unless it finished, the other end hears to stop.
@@ -1230,9 +1427,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
         let quiet_by = match (sent, taken) {
             (Some(at), false) => {
                 let last = at.max(heard.load(Ordering::Relaxed));
-                Some(Duration::from_millis(
-                    (last + ACK.as_millis() as u64).saturating_sub(now_ms()),
-                ))
+                Some(ACK.saturating_sub(Duration::from_millis(now_ms().saturating_sub(last))))
             }
             _ => None,
         };
@@ -1240,7 +1435,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
             asked = async { ready.as_mut().unwrap().await }, if ready.is_some() => {
                 ready = None;
                 if let Ok(go) = asked {
-                    let told = send(&mut write, &json!({"sent": true})).await.is_ok();
+                    let told = write_line(&mut write, b"{\"sent\":true}\n").await.is_ok();
                     let _ = go.send(told);
                     if !told {
                         break false;
@@ -1255,20 +1450,24 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
             }
             () = tokio::time::sleep(quiet_by.unwrap_or_default()), if quiet_by.is_some() => {
                 let last = sent.unwrap_or_default().max(heard.load(Ordering::Relaxed));
-                if now_ms() >= last + ACK.as_millis() as u64 {
+                if now_ms().saturating_sub(last) >= ACK.as_millis() as u64 {
                     let lost = done(Err(unknown(machine, "was sent the call and went quiet before taking it")));
-                    let _ = send(&mut write, &json!({"done": lost})).await;
+                    let _ = send(&mut write, lost).await;
                     break false;
                 }
             }
             said = from.recv() => {
-                let Some(said) = said else { break false };
+                let Some((said, slot)) = said else { break false };
                 let finished = said.get("done").is_some();
                 if said.get("ack").is_some() || finished {
                     taken = true;
                     sent.get_or_insert_with(now_ms);
                 }
-                if send(&mut write, &said).await.is_err() {
+                // Move the input reservation through encoding. A stalled local
+                // reader holds only its wire bytes, leaving room for replies
+                // and approvals going to other callers.
+                let Ok((line, _room)) = socket_frame(said, slot).await else { break false };
+                if write_line(&mut write, &line).await.is_err() {
                     break false;
                 }
                 if finished {
@@ -1277,9 +1476,9 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
             }
             said = read.recv() => {
                 match said {
-                    Some(Ok(mut said)) => {
+                    Some(Ok((mut said, _slot))) => {
                         said["id"] = json!(id);
-                        out.send(&said).await;
+                        if out.send(said).await.is_err() { break false; }
                     }
                     _ => break false,
                 }
@@ -1333,18 +1532,22 @@ impl Asker {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = oneshot::channel();
         self.verdicts.lock().unwrap().insert((self.id, seq), tx);
-        let mut step = json!({"tool": tool, "called": called, "arguments": arguments,
-            "record": !asks});
+        let mut step = json!({"tool": tool, "called": called, "record": !asks});
+        step["arguments"] = arguments;
         if let Some(parameters) = parameters.filter(|_| asks) {
-            step["parameters"] = Value::clone(&parameters);
+            step["parameters"] = Arc::unwrap_or_clone(parameters);
         }
         facts.into(&mut step);
-        let asked = json!({"id": self.id, "seq": seq, "ask": step});
-        self.out.send(&asked).await;
-        let verdict = rx.await;
+        let mut asked = json!({"id": self.id, "seq": seq});
+        asked["ask"] = step;
+        let verdict = match self.out.send(asked).await {
+            Ok(()) => rx
+                .await
+                .map_err(|_| format!("{called} could not be approved: the link closed")),
+            Err(e) => Err(e.to_string()),
+        };
         self.verdicts.lock().unwrap().remove(&(self.id, seq));
-        let verdict =
-            verdict.map_err(|_| format!("{called} could not be approved: the link closed"))?;
+        let verdict = verdict?;
         match (verdict.get("refused"), verdict["allowed"].as_str()) {
             (Some(why), _) => Err(why.as_str().unwrap_or("denied").to_owned()),
             (None, Some(step)) => Ok(step.to_owned()),
@@ -1353,8 +1556,8 @@ impl Asker {
     }
 
     pub async fn ran(&self, step: String, failed: bool) {
-        (self.out)
-            .send(&json!({"id": self.id, "ran": {"step": step, "failed": failed}}))
+        let _ = (self.out)
+            .send(json!({"id": self.id, "ran": {"step": step, "failed": failed}}))
             .await;
     }
 }
@@ -1816,7 +2019,7 @@ async fn dial(
     // What the host was last told this machine has, told again as it
     // changes: a server added or taken away, agent-browser installed. Read
     // apart from the calls, since a server starting holds what it knows.
-    let mut told: Option<Value> = None;
+    let mut told: Option<Arc<Value>> = None;
     let (fresh, mut freshened) = mpsc::channel::<Value>(1);
     let refresher = {
         let (link, hub) = (link.clone(), hub.clone());
@@ -1835,7 +2038,7 @@ async fn dial(
     loop {
         tokio::select! {
             said = stdout.recv() => {
-                let Some(Ok(mut said)) = said else { break };
+                let Some(Ok((mut said, slot))) = said else { break };
                 if let Some(hello) = said.get("hello") {
                     if hello["protocol"].as_u64() != Some(PROTOCOL) {
                         refused = Some(format!(
@@ -1844,8 +2047,7 @@ async fn dial(
                         ));
                     }
                     let lends = lends(link, hub, most).await;
-                    out.tell(&json!({"hello": {"protocol": PROTOCOL, "lends": lends}}));
-                    told = Some(lends);
+                    told = Some(out.tell_lends(lends).await?);
                     stood(key, link, refused.is_none(), refused.clone(), Some(&hello["build"]));
                     // Whatever the protocols: ends apart are what an
                     // upgrade brings together.
@@ -1862,7 +2064,9 @@ async fn dial(
                     if calls.len() >= most {
                         let (out, busy) = (out.clone(), busy(&machine_of(link), most as u64));
                         tokio::spawn(async move {
-                            out.send(&json!({"id": id, "done": done(Err(busy))})).await;
+                            let mut reply = done(Err(busy));
+                            reply["id"] = id.into();
+                            let _ = out.send(reply).await;
                         });
                         continue;
                     }
@@ -1877,19 +2081,29 @@ async fn dial(
                         (called.take(), link.clone(), hub.clone(), out.clone(), key.to_owned());
                     let job = running.spawn(async move {
                         out.tell(&json!({"id": id, "ack": true}));
-                        let answer = lend(&key, &link, &hub, called, asker).await;
-                        out.send(&json!({"id": id, "done": done(answer)})).await;
+                        let answer = lend(&key, &link, &hub, called, asker, slot).await;
+                        let (answer, slot) = match answer {
+                            Ok((value, slot)) => (Ok(value), slot),
+                            Err(error) => (Err(error), None),
+                        };
+                        let mut reply = done(answer);
+                        reply["id"] = id.into();
+                        if let Err(e) = out.queue(None, reply, slot).await {
+                            let mut failed = done(Err(("link_refused", e.to_string())));
+                            failed["id"] = id.into();
+                            let _ = out.send(failed).await;
+                        }
                     });
                     calls.insert(id, job);
                 } else if said.get("cancel").is_some() {
                     if let Some(job) = calls.remove(&id) {
                         job.abort();
                     }
-                } else if let Some(verdict) = said.get("verdict")
-                    && let Some(seq) = said["seq"].as_u64()
+                } else if let Some(seq) = said["seq"].as_u64()
+                    && let Some(verdict) = said.get_mut("verdict")
                     && let Some(waiting) = verdicts.lock().unwrap().remove(&(id, seq))
                 {
-                    let _ = waiting.send(verdict.clone());
+                    let _ = waiting.send(verdict.take());
                 }
             }
             _ = ping.tick() => {
@@ -1906,9 +2120,8 @@ async fn dial(
                 }
             }
             Some(lends) = freshened.recv() => {
-                if told.is_some() && refused.is_none() && told.as_ref() != Some(&lends) {
-                    out.tell(&json!({"hello": {"protocol": PROTOCOL, "lends": lends}}));
-                    told = Some(lends);
+                if refused.is_none() && told.as_ref().is_some_and(|hello| hello["hello"]["lends"] != lends) {
+                    told = Some(out.tell_lends(lends).await?);
                 }
             }
         }
@@ -2074,28 +2287,32 @@ async fn lend(
     hub: &crate::mcp::Hub,
     mut called: Value,
     asker: Asker,
-) -> Result<Value, Failed> {
+    slot: Option<BulkSlot>,
+) -> Result<Received, Failed> {
     let mut payload = called["payload"].take();
-    let payload = &mut payload;
     let steps = Steps::over(asker);
     let left = Duration::from_millis(payload["timeout_ms"].as_u64().unwrap_or(600_000));
-    match called["tool"].as_str() {
+    // Browser uploads keep their input slot through staging. An ordinary
+    // tool may wait on its agent's approval, which holds no codec capacity.
+    let slot = slot.filter(|_| called["tool"] == crate::browser::NAME);
+    let answer = match called["tool"].as_str() {
         Some(crate::browser::NAME) => {
             let browsed = crate::browser::lent(
-                payload,
+                &mut payload,
                 key,
                 &link.host,
                 &link.browser_profile,
                 link.browser_signins,
                 &steps,
+                slot,
             );
-            match tokio::time::timeout(left.min(crate::browser::TIMEOUT), browsed).await {
+            return match tokio::time::timeout(left.min(crate::browser::TIMEOUT), browsed).await {
                 Ok(answer) => answer,
                 Err(_) => Err(("timed_out", "the browser's commands ran out of time".into())),
-            }
+            };
         }
         Some(crate::desktop::NAME) => {
-            let driven = crate::desktop::lent(payload, &steps);
+            let driven = crate::desktop::lent(&payload, &steps);
             match tokio::time::timeout(left.min(crate::desktop::TIMEOUT), driven).await {
                 Ok(answer) => answer,
                 Err(_) => Err(("timed_out", "the desktop's commands ran out of time".into())),
@@ -2119,31 +2336,26 @@ async fn lend(
                 .map_err(|e| ("exec_refused", e))
         }
         Some(TOOL) => match crate::agent_at(&crate::agent_places_here()) {
-            Ok(agent) => lent_tool(&agent, link, payload, left).await,
+            Ok(agent) => lent_tool(&agent, link, &payload, left).await,
             Err(missing) => Err(("tool_refused", missing)),
         },
         // Its decoding, writing and marking block, so off the runtime the
         // link's other calls and pings run on.
-        Some("open") => {
-            let payload = payload.clone();
-            match tokio::task::spawn_blocking(move || opened(&payload)).await {
-                Ok(opened) => opened.map(Value::String).map_err(|e| ("open_refused", e)),
-                Err(e) => Err(("open_refused", e.to_string())),
-            }
-        }
+        Some("open") => match tokio::task::spawn_blocking(move || opened(&payload)).await {
+            Ok(opened) => opened.map(Value::String).map_err(|e| ("open_refused", e)),
+            Err(e) => Err(("open_refused", e.to_string())),
+        },
         // Reading and converting block, as opening does.
-        Some("file") => {
-            let payload = payload.clone();
-            match tokio::task::spawn_blocking(move || handed(&payload)).await {
-                Ok(handed) => handed.map_err(|e| ("file_refused", e)),
-                Err(e) => Err(("file_refused", e.to_string())),
-            }
-        }
+        Some("file") => match tokio::task::spawn_blocking(move || handed(&payload)).await {
+            Ok(handed) => handed.map_err(|e| ("file_refused", e)),
+            Err(e) => Err(("file_refused", e.to_string())),
+        },
         other => Err((
             "link_refused",
             format!("{} is not lent here", other.unwrap_or("that")),
         )),
-    }
+    }?;
+    Ok((answer, None))
 }
 
 /// What the window of a machine this one links to asks of the person at
@@ -3110,12 +3322,12 @@ mod tests {
     #[test]
     fn an_error_comes_back_with_its_code_or_one_of_ours() {
         assert_eq!(
-            ended(&done(Err(("timed_out", "slow".into())))),
+            ended(&mut done(Err(("timed_out", "slow".into())))["done"]),
             Err(("timed_out", "slow".into()))
         );
-        let made_up = json!({"error": {"code": "anything", "detail": "x"}});
-        assert_eq!(ended(&made_up), Err(("link_refused", "x".into())));
-        assert_eq!(ended(&done(Ok(json!("hi")))), Ok(json!("hi")));
+        let mut made_up = json!({"error": {"code": "anything", "detail": "x"}});
+        assert_eq!(ended(&mut made_up), Err(("link_refused", "x".into())));
+        assert_eq!(ended(&mut done(Ok(json!("hi")))["done"]), Ok(json!("hi")));
     }
 
     #[tokio::test]
@@ -3134,7 +3346,7 @@ mod tests {
                 _ = tick.tick() => {}
             }
         };
-        assert_eq!(got.unwrap().unwrap(), json!({"a": 1}));
+        assert_eq!(got.unwrap().unwrap().0, json!({"a": 1}));
         assert!(said.recv().await.is_none());
     }
 
@@ -3144,43 +3356,156 @@ mod tests {
         let (out, _writing) = Out::to(write);
         let long =
             |n: usize| json!({"id": n, "done": {"output": "x".repeat(QUEUED_BYTES * 2 / 3)}});
-        // The writer has not run yet: what it finds queued, it sends small
-        // first.
-        out.send(&long(1)).await;
-        out.send(&json!({"id": 9, "ask": {}})).await;
+        // Hold the writer at a gate until both lanes have lines to choose from.
+        let gate = out
+            .call(0, json!({"id": 0}))
+            .await
+            .unwrap()
+            .ready
+            .await
+            .unwrap();
+        out.send(long(1)).await.unwrap();
+        out.send(json!({"id": 9, "ask": {}})).await.unwrap();
         out.tell(&json!({"ping": true}));
         // A second long one finds no room until the first is written.
         let second = {
             let out = out.clone();
-            tokio::spawn(async move { out.send(&long(2)).await })
+            tokio::spawn(async move { out.send(long(2)).await })
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        gate.send(false).unwrap();
         let mut said = lines(BufReader::new(read), LINE_BYTES, None);
-        assert_eq!(said.recv().await.unwrap().unwrap()["id"], 9);
-        assert_eq!(said.recv().await.unwrap().unwrap(), json!({"ping": true}));
+        assert_eq!(said.recv().await.unwrap().unwrap().0["id"], 9);
+        assert_eq!(said.recv().await.unwrap().unwrap().0, json!({"ping": true}));
         assert!(!second.is_finished());
-        assert_eq!(said.recv().await.unwrap().unwrap()["id"], 1);
-        second.await.unwrap();
-        assert_eq!(said.recv().await.unwrap().unwrap()["id"], 2);
+        assert_eq!(said.recv().await.unwrap().unwrap().0["id"], 1);
+        second.await.unwrap().unwrap();
+        assert_eq!(said.recv().await.unwrap().unwrap().0["id"], 2);
     }
 
     #[test]
-    fn a_value_s_length_is_counted_as_it_is_written() {
-        let value = json!({"a": "é\n\"", "b": [1, 2.5, null], "c": {"d": true}});
-        assert_eq!(written_length(&value), value.to_string().len());
+    fn large_socket_and_queued_writes_wait_for_a_worker_while_pings_go_through() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, busy) = oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            busy.await.unwrap();
+            let (write, read) = tokio::io::duplex(1024);
+            let (out, _writing) = Out::to(write);
+            let mut read = BufReader::new(read);
+            let mut socket = Vec::new();
+            let payload = || Value::String("x".repeat(SMALL));
+            let direct = send(&mut socket, payload());
+            let queued = out.send(payload());
+            tokio::pin!(direct, queued);
+            tokio::select! {
+                biased;
+                _ = &mut direct => panic!("the local socket encoded on the runtime"),
+                _ = &mut queued => panic!("the link encoded on the runtime"),
+                () = std::future::ready(()) => {}
+            }
+            out.tell(&json!({"ping": true}));
+            assert_eq!(
+                line(&mut read, SMALL, None).await.unwrap(),
+                Some(json!({"ping": true}))
+            );
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            direct.await.unwrap();
+            queued.await.unwrap();
+            assert_eq!(
+                line(&mut read, LINE_BYTES, None).await.unwrap(),
+                Some(payload())
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn slow_local_readers_hold_only_their_encoded_reply_bytes() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+        let mut pending = Vec::new();
+        for _ in 0..8 {
+            let slot = SLOTS.try_acquire_many(LINE_BYTES as u32).unwrap();
+            let (line, room) = socket_frame(Value::String("x".repeat(SMALL)), Some(slot))
+                .await
+                .unwrap();
+            let room = room.unwrap();
+            assert_eq!(room.num_permits(), line.capacity());
+            pending.push((line, room));
+        }
+        drop(pending);
+        assert_eq!(SLOTS.available_permits(), BULK_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_consumer_bounds_large_reads_while_small_lines_still_pass() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
+        let wire = encode_line(&Value::String("x".repeat(SMALL)), 0);
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let bytes = read_line(&mut wire.as_slice(), LINE_BYTES, None, &SLOTS, None)
+                .await
+                .unwrap()
+                .unwrap();
+            held.push(bytes.decode(None).await.unwrap());
+        }
+        // All readers share the same test input. Each pauses before it
+        // allocates a full line while the first two consumers hold theirs.
+        let mut reads = Vec::new();
+        for _ in 0..64 {
+            let mut bytes = wire.as_slice();
+            let mut read =
+                Box::pin(
+                    async move { read_line(&mut bytes, LINE_BYTES, None, &SLOTS, None).await },
+                );
+            tokio::select! {
+                biased;
+                _ = &mut read => panic!("reader grew past SMALL without a slot"),
+                () = std::future::ready(()) => {}
+            }
+            reads.push(read);
+        }
+        assert!(
+            read_line(&mut b"{}\n".as_slice(), LINE_BYTES, None, &SLOTS, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .slot
+                .is_none()
+        );
+        let next = reads.remove(0);
+        drop(reads);
+        held.pop();
+        drop(next.await.unwrap());
+        drop(held);
+        assert_eq!(SLOTS.available_permits(), BULK_BYTES);
     }
 
     #[tokio::test]
     async fn a_long_call_let_go_while_queued_never_goes_and_one_gone_is_cancelled_after_it() {
         let (write, read) = tokio::io::duplex(1024);
         let (out, _writing) = Out::to(write);
-        let long = |n: u64| json!({"id": n, "call": {"input": "x".repeat(QUEUED_BYTES / 3)}});
-        out.send(&long(1)).await;
-        let five = out.call(5, &long(5)).await;
+        let long = |n: u64| json!({"id": n, "call": {"input": "x".repeat(SMALL * 2)}});
+        let gate = out
+            .call(0, json!({"id": 0}))
+            .await
+            .unwrap()
+            .ready
+            .await
+            .unwrap();
+        out.send(long(1)).await.unwrap();
+        let five = out.call(5, long(5)).await.unwrap();
         // Its cancel would go ahead of it: it takes it out instead.
         out.cancel(5);
-        let six = out.call(6, &json!({"id": 6, "call": {}})).await;
+        let six = out.call(6, json!({"id": 6, "call": {}})).await.unwrap();
         out.cancel(6);
+        gate.send(false).unwrap();
         for gated in [five, six] {
             tokio::spawn(async move {
                 // One let go never asks.
@@ -3191,16 +3516,16 @@ mod tests {
         }
         let mut said = lines(BufReader::new(read), LINE_BYTES, None);
         assert_eq!(
-            said.recv().await.unwrap().unwrap(),
+            said.recv().await.unwrap().unwrap().0,
             json!({"id": 6, "call": {}})
         );
         assert_eq!(
-            said.recv().await.unwrap().unwrap(),
+            said.recv().await.unwrap().unwrap().0,
             json!({"id": 6, "cancel": true})
         );
-        assert_eq!(said.recv().await.unwrap().unwrap()["id"], 1);
+        assert_eq!(said.recv().await.unwrap().unwrap().0["id"], 1);
         out.tell(&json!({"ping": true}));
-        assert_eq!(said.recv().await.unwrap().unwrap(), json!({"ping": true}));
+        assert_eq!(said.recv().await.unwrap().unwrap().0, json!({"ping": true}));
         assert!(out.held.lock().unwrap().is_empty());
     }
 
@@ -3209,7 +3534,7 @@ mod tests {
     /// the calls waiting on the machine, and the session's connection.
     struct Lab {
         dir: PathBuf,
-        machine: mpsc::Receiver<std::io::Result<Value>>,
+        machine: mpsc::Receiver<std::io::Result<Received>>,
         waiting: Waiting,
         session: tokio::task::JoinHandle<()>,
         out: Out,
@@ -3223,7 +3548,7 @@ mod tests {
             private(&dir).unwrap();
             std::fs::write(dir.join("m.json"), "{}").unwrap();
             let listener = tokio::net::UnixListener::bind(dir.join("m.sock")).unwrap();
-            let (write, read) = tokio::io::duplex(1);
+            let (write, read) = tokio::io::duplex(if reads { 8192 } else { 1 });
             let (out, writing) = Out::to(write);
             let waiting: Waiting = Arc::default();
             let (owned, kept, lent) = (dir.clone(), waiting.clone(), out.clone());
@@ -3261,7 +3586,11 @@ mod tests {
 
         fn call(&self, payload: Value) -> tokio::task::JoinHandle<Result<Value, Failed>> {
             let dir = self.dir.clone();
-            tokio::spawn(async move { call_in(&dir, "m", "open", payload, None).await })
+            tokio::spawn(async move {
+                call_in(&dir, "m", crate::browser::NAME, payload, None, None)
+                    .await
+                    .map(|reply| reply.0)
+            })
         }
     }
 
@@ -3281,10 +3610,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_payloads_cross_the_local_socket_and_link_in_both_directions() {
+        let mut lab = Lab::new(true);
+        let data = "é\n\"".repeat(SMALL);
+        let call = lab.call(json!({"uploads": [{"data": data}]}));
+        let sent = lab.machine.recv().await.unwrap().unwrap().0;
+        assert_eq!(sent["call"]["tool"], crate::browser::NAME);
+        assert_eq!(sent["call"]["payload"]["uploads"][0]["data"], data.as_str());
+        let id = sent["id"].as_u64().unwrap();
+        let to = lab.waiting.lock().unwrap()[&id].clone();
+        to.send((done(Ok(json!({"files": [{"data": data}]}))), None))
+            .unwrap();
+        let answer = call.await.unwrap().unwrap();
+        assert_eq!(answer["files"][0]["data"], data.as_str());
+    }
+
+    #[tokio::test]
+    async fn local_input_admission_does_not_start_the_remote_ack_deadline() {
+        let mut lab = Lab::new(true);
+        let slots = LOCAL_CALLS.acquire_many(BULK_BYTES as u32).await.unwrap();
+        let call = lab.call(Value::String("x".repeat(SMALL)));
+        tokio::time::timeout(ACK, async {
+            while lab.waiting.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(ACK + Duration::from_millis(100)).await;
+        assert!(!call.is_finished());
+        drop(slots);
+        let (sent, _slot) = lab.machine.recv().await.unwrap().unwrap();
+        let id = sent["id"].as_u64().unwrap();
+        lab.waiting.lock().unwrap()[&id]
+            .send((done(Ok(json!("ok"))), None))
+            .unwrap();
+        assert_eq!(call.await.unwrap().unwrap(), "ok");
+    }
+
+    #[tokio::test]
     async fn a_call_sent_to_a_machine_gone_quiet_ends_unknown_within_ack_and_is_let_go() {
         let mut lab = Lab::new(true);
         let call = lab.call(json!({}));
-        let sent = lab.machine.recv().await.unwrap().unwrap();
+        let sent = lab.machine.recv().await.unwrap().unwrap().0;
         assert_eq!(sent["id"], 1);
         let started = Instant::now();
         let (code, detail) = ended_by(call).await;
@@ -3292,7 +3660,7 @@ mod tests {
         assert!(detail.contains("went quiet before taking it"), "{detail}");
         assert!(started.elapsed() < ACK + Duration::from_secs(2));
         // Should it reach the machine yet, it is not to run.
-        let cancel = lab.machine.recv().await.unwrap().unwrap();
+        let cancel = lab.machine.recv().await.unwrap().unwrap().0;
         assert_eq!(cancel, json!({"id": 1, "cancel": true}));
     }
 
@@ -3324,7 +3692,7 @@ mod tests {
         let call = lab.call(json!({}));
         lab.machine.recv().await.unwrap().unwrap();
         let to = lab.waiting.lock().unwrap().get(&1).cloned().unwrap();
-        to.send(json!({"ack": true})).unwrap();
+        to.send((json!({"ack": true}), None)).unwrap();
         // Long past `ACK`: a machine that took the call is waited for.
         tokio::time::sleep(ACK + Duration::from_secs(1)).await;
         assert!(!call.is_finished());

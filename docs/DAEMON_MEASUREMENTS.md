@@ -14828,3 +14828,44 @@ Perf gate set, two alternating rounds per side (medians):
   head; per idle bot 1.66 to 2.04 against 1.76 to 1.95 KiB; written per
   turn 41.4 to 43.9 against 41.6 to 47.8 KiB.
 - The daemon binary is 156 KiB larger (26.92 to 27.08 MB), Sonny's 66 KiB.
+
+## Sonny link transfers (#1492)
+
+On 2026-12-02, the [link transfer screen](../bench/link_transfer.py) compared
+release binaries from `255301ac` and `038fdfa6` on the same four-vCPU x86-64
+Linux host with Rust 1.100.0. The base link source matches main at `17556cc9`.
+Each run used a fresh relay, one warm-up call, synthetic file contents, the
+real local Unix socket and a peer on the SSH process's stdio boundary. A
+separate process timed socket challenges during transfers. Each call checked
+the exact bytes of both the outgoing request and the returned result.
+
+Medians across three runs per build, ordered base/head, head/base, base/head.
+The bulk run forwarded 40 MiB in each direction per call.
+
+| Measurement | Base | #1492 |
+| --- | ---: | ---: |
+| Independent challenge p99 during bulk transfers | 1.88 ms | 0.63 ms |
+| Longest challenge in a bulk run | 141 ms | 32 ms |
+| Wall time for five bulk calls | 4.19 s | 3.95 s |
+| Relay CPU for five bulk calls | 2.15 s | 2.02 s |
+| Relay peak RSS during bulk transfers | 135.2 MiB | 96.9 MiB |
+| Wall time for 10,000 calls carrying 1 KiB each way | 2.54 s | 2.57 s |
+| Relay CPU for those 10,000 calls | 1.47 s | 1.46 s |
+| Independent challenge p99 during those calls | 0.49 ms | 1.34 ms |
+
+Small-only challenge latency increased on this host. A shorter screen of 1,000
+small calls took 0.252 s on base and 0.291 s on head. The longer run above
+repeated the same workload to reduce the effect of host timing variation.
+
+The release integration test also ran eight 1 MiB replies over a 2 MiB/s
+simulated link. An unrelated approval arrived in 0.09 s and the eight replies
+finished in 3.85 s. The screen measures one local relay and includes the
+synthetic peer's copy and validation time in elapsed time.
+
+A second matched run carried the same bulk frames through OpenSSH over loopback
+TCP. The benchmark launched each relay through an SSH client and kept the
+Unix-socket caller and challenge probe on the relay host. Median independent
+challenge p99 was 2.54 ms on base and 0.78 ms on head. Five calls took 4.47 s
+and 4.33 s respectively. CPU and RSS in that setup belong to the SSH client,
+so only latency and elapsed time are compared. WAN latency, multi-link scaling
+and live heap allocations were outside these measurements.
