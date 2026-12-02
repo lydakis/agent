@@ -290,6 +290,55 @@ class ApprovalTests(ModelFixture):
         self.assertTrue((made / '.git/hooks/pre-commit').exists())
 
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
+    def test_a_writable_folder_is_taken_as_each_command_finds_it(self):
+        # As Codex takes its writable roots: kept as named, one not there
+        # skipped until it is made. One that turns into a link is refused,
+        # as Codex's Seatbelt refuses a root behind a link: an agent that
+        # writes the folder above could point it anywhere.
+        (ROOT / '.local').mkdir(exist_ok=True)
+        outside = Path(tempfile.mkdtemp(dir=ROOT / '.local'))
+        self.addCleanup(shutil.rmtree, outside)
+        later, link, target = outside / 'later', outside / 'link', outside / 'target'
+        client = self.client('shell', settings={'sandbox': 'workspace-write',
+                                                'writable': [str(later), str(link)]})
+        created = client.request('create', bot='Bob', workspace=str(self.path))['result']
+        real = Path(os.path.realpath(outside))
+        self.assertEqual(created['settings']['writable'], [str(real / 'later'), str(real / 'link')])
+
+        def run(request_id, command):
+            turn = client.request('submit', bot='Bob', request_id=request_id,
+                                  prompt='shell:' + command)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            return self.tool_output(client, 'shell-1')[1]
+
+        # Not there: the command runs. On Linux it can't make it, as
+        # bubblewrap binds only what is; Seatbelt's rule names it all the
+        # same, so there the command makes it, as under Codex's.
+        made = run('a', f'mkdir {later}')
+        if sys.platform == 'darwin':
+            self.assertEqual(made['exit_code'], 0)
+            later.rmdir()
+        else:
+            self.assertNotEqual(made.get('exit_code'), 0)
+            self.assertFalse(later.exists())
+        # Made since, with no change to the bot: written.
+        later.mkdir()
+        self.assertEqual(run('b', f'touch {later}/x')['exit_code'], 0)
+        self.assertTrue((later / 'x').exists())
+        target.mkdir()
+        link.symlink_to(target)
+        linked = run('c', f'touch {link}/y')
+        self.assertEqual(linked['error'], 'sandbox_unavailable')
+        self.assertFalse((target / 'y').exists())
+        # Gone again: skipped, not refused.
+        shutil.rmtree(later)
+        link.unlink()
+        self.assertEqual(run('d', 'touch still')['exit_code'], 0)
+        self.assertTrue((self.path / 'still').exists())
+        self.assertEqual(client.request('inspect', bot='Bob')['result']['settings']['writable'],
+                         created['settings']['writable'])
+
+    @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_sandboxed_bot_without_a_gate_cannot_leave_its_sandbox(self):
         (ROOT / '.local').mkdir(exist_ok=True)
         outside = Path(tempfile.mkdtemp(dir=ROOT / '.local'))

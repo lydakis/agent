@@ -725,7 +725,7 @@ when it sets either.
 | `speeds` | The tiers faster than standard each model serves, `{"PROVIDER/MODEL": ["fast", "ultrafast"]}` with `*` and `?` wildcards in the pattern, `[]` for standard only, over the daemon's list: for a model the list does not name, or to take a tier from one it does. The most specific pattern wins (an exact path over any wildcard, then the most characters that are not wildcards, then the first by name). Clients send the person's `[speeds]` from `~/.agent/config.toml` with each bot and again as they change; each turn reads them as it starts, so a change needs no restart. A bot made by another takes its creator's unless its client sends its own. At most 16 KiB as JSON. | none |
 | `context_windows` | The context window in tokens of each model, `{"PROVIDER/MODEL": TOKENS}` patterned and ranked as `speeds`, at least 1024, over its provider's listing, so one can be set lower on purpose: the window its compaction thresholds count from. Clients send the person's `[context_windows]` as `speeds`; each turn reads them as it starts. At most 16 KiB as JSON. | none |
 | `sandbox` (`--sandbox`) | How the bot's commands, writes and edits are confined, by Codex's names: `read-only`, `workspace-write` or `danger-full-access` (see [sandbox](#sandbox)). | none |
-| `writable` (`--writable`, repeatable) | Absolute folders a `workspace-write` bot may write besides its own; each must exist and is stored by its real path. At most 64, 32 KiB as JSON. | none |
+| `writable` (`--writable`, repeatable) | Absolute folders a `workspace-write` bot may write besides its own; each is stored by the real path of what exists of it, the rest as named, so one not made yet is kept, as Codex keeps a writable root. At most 64, 32 KiB as JSON. | none |
 | `network` (`--network`) | A `workspace-write` bot's commands may use the network. Off, or in `read-only`, the bot is neither offered nor runs `web_fetch` or `web_search` (see [sandbox](#sandbox)). | off |
 | `hold_ms` (`--hold`) | How long a turn waits on a cause a person can fix (a sign-in, a key, a usage limit, a provider down or not set up) before it fails with it ([held turns](#held-turns)), up to 365 days; 0 fails at once. `hold = "5d"` in `~/.agent/config.toml` sets it on the bots the CLI and Sonny make. | 5 days |
 | `trailer` (`--trailer sender,time`) | What the line after each prompt's words names for its model (see [fleet controllers](#fleet-controllers)): `sender`, who wrote it, and `time`, when it was sent, in the daemon's local time; an empty list adds no line. `trailer = [...]` in `~/.agent/config.toml` sets it on the bots the CLI and Sonny make; with none there, Sonny's agents name both. Protocol 75 (`hide_senders` before it). | `["sender"]` |
@@ -3627,8 +3627,9 @@ Creating a sandboxed bot checks that sandboxes run here and refuses with
 `PATH`, which could lie in a folder a bot may write) must make the user, pid
 and network namespaces; on
 macOS, `/usr/bin/sandbox-exec` must exist. A sandboxed bot never runs
-unconfined for want of one. A `writable` folder that doesn't exist is
-`path_not_found`.
+unconfined for want of one. A `writable` folder that doesn't exist yet is
+kept as named; one that can't be known without making it (a missing folder
+followed by `..`) is `path_not_found`.
 
 A confined command that touches what it may not fails as it would on a
 read-only filesystem, and the model sees that result. A confined `write` or
@@ -3690,9 +3691,17 @@ kernel lets locks go with whoever held them, so one a crash left behind is
 removed by the next sandbox that holds it; an empty folder anything else
 made there is left, as Codex leaves what it did not make. An empty folder at
 a protected name is taken as missing, as Codex takes it, mounted over afresh
-rather than bound from the disk. A writable folder that is gone is skipped,
-as Codex skips it, rather than refusing every command. A sandbox that needs
-a placeholder being removed waits until it is gone.
+rather than bound from the disk. Each command takes a writable folder as
+it finds it, as Codex's sandboxes do: on Linux one not there is skipped, as
+bubblewrap binds only what is (Codex `linux-sandbox/src/bwrap.rs`), rather
+than refusing every command, and is written once made; on macOS it is a
+rule all the same, as Codex's Seatbelt writes one. One that has turned into
+a link since it was named refuses the command with `sandbox_unavailable` on
+both, as Codex's Seatbelt refuses a symlinked writable root
+(`sandboxing/src/seatbelt.rs`), and is never bound where the link points: a
+bot that may write the folder above it, or that made the bot with this
+folder, could point it anywhere. A sandbox that needs a placeholder being
+removed waits until it is gone.
 
 bubblewrap's user namespace maps only the person, so a file root owns shows
 inside as the overflow user's, and a program that takes a file only from

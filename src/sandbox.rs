@@ -204,7 +204,9 @@ impl Policy {
             None | Some(Mode::DangerFullAccess) => return Ok(None),
             Some(mode) => mode,
         };
-        let mut paths = writable_paths(mode, workspace, writable);
+        let mut paths: Vec<PathBuf> = (writable_paths(mode, workspace, writable).into_iter())
+            .filter_map(mounted)
+            .collect();
         paths.sort_by_key(|path| (depth(path), path.clone()));
         paths.dedup();
         let others = match &daemon.known {
@@ -231,14 +233,6 @@ impl Policy {
             .and_then(|(file, _)| gitdir(&file));
         let mut roots = Vec::new();
         for path in paths {
-            // One gone since it was named is skipped, as Codex skips it:
-            // bubblewrap can't bind what isn't there, and would refuse
-            // every command until the bot's folders were named again.
-            if std::fs::symlink_metadata(&path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            {
-                continue;
-            }
             roots.push(root(&path, daemon, &others, own.as_deref())?);
         }
         Ok(Some(Policy {
@@ -416,6 +410,21 @@ fn writable_paths(mode: Mode, workspace: Option<&Path>, writable: &[String]) -> 
             .chain(temporary().iter().map(|(_, real)| real.clone()))
             .collect(),
     }
+}
+
+/// The writable root `path` is for one command, as Codex's sandboxes take
+/// a writable root as each command starts. On Linux, as bubblewrap binds
+/// it in Codex (`linux-sandbox/src/bwrap.rs`): none while it isn't there,
+/// as bubblewrap can bind only what is, so it is skipped rather than every
+/// command refused, and taken once made. Elsewhere, as Codex's Seatbelt
+/// takes it (`sandboxing/src/seatbelt.rs`): as named, there or not, a rule
+/// naming one not made yet. On both, one reached through a link is refused
+/// at [`root`], as Codex's Seatbelt refuses a writable root behind a link.
+fn mounted(path: PathBuf) -> Option<PathBuf> {
+    let gone = cfg!(target_os = "linux")
+        && std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    (!gone).then_some(path)
 }
 
 /// `$TMPDIR` and `/tmp`, each as named and by its real path, read once:
@@ -1102,9 +1111,11 @@ impl std::fmt::Debug for Capabilities {
 /// folders at its top, a worktree's own git folder when it is inside the
 /// root, and the daemon's store and socket.
 fn root(path: &Path, daemon: &Daemon, others: &[known::Known], own: Option<&Path>) -> Result<Root> {
-    // A root is kept by its real path. One reached through a link now had
-    // a link swapped in since, perhaps by a bot that may write the folder
-    // above it, and would carry the sandbox wherever the link points.
+    // A root is kept by its real path, a link there when it was named
+    // resolved then. One reached through a link now is refused, as Codex's
+    // Seatbelt refuses one: a link swapped in since, perhaps by a bot that
+    // may write the folder above it, or that made the bot with this folder,
+    // would carry the sandbox wherever it points (#1521).
     if real(path).is_some_and(|real| real != path) {
         return fail_with(
             "sandbox_unavailable",
@@ -3721,6 +3732,57 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Each command takes a writable root as it finds it, as Codex does:
+    /// on Linux one not there is skipped, on macOS it is a rule all the
+    /// same; on both one behind a link is refused.
+    #[test]
+    fn a_writable_root_is_taken_as_each_command_finds_it() {
+        let base = std::env::temp_dir().join(format!("agent-sandbox-found-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        // Under the temporary directory, which every sandbox writes: what
+        // decides is which roots each command takes.
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (work, later, link, target) = (
+            base.join("work"),
+            base.join("later"),
+            base.join("link"),
+            base.join("target"),
+        );
+        let named = [later.display().to_string(), link.display().to_string()];
+        let policy = || {
+            Policy::new(
+                Some(Mode::WorkspaceWrite),
+                Some(&work),
+                &named,
+                false,
+                &protecting(),
+            )
+        };
+        let roots = |policy: &Policy| -> Vec<PathBuf> {
+            (policy.roots.iter())
+                .map(|root| root.path.clone())
+                .filter(|path| path.starts_with(&base))
+                .collect()
+        };
+        let now = policy().unwrap().unwrap();
+        match cfg!(target_os = "linux") {
+            true => assert_eq!(roots(&now), [work.as_path()]),
+            false => assert_eq!(roots(&now), [later.clone(), link.clone(), work.clone()]),
+        }
+        std::fs::create_dir(&later).unwrap();
+        let made = policy().unwrap().unwrap();
+        match cfg!(target_os = "linux") {
+            true => assert_eq!(roots(&made), [later.clone(), work.clone()]),
+            false => assert_eq!(roots(&made), [later.clone(), link.clone(), work.clone()]),
+        }
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let refused = policy().unwrap_err();
+        assert_eq!(refused.code, "sandbox_unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn the_deepest_root_decides_and_seatbelt_keeps_what_it_keeps() {
         let base = std::env::temp_dir().join(format!("agent-sandbox-unit-{}", std::process::id()));
@@ -4146,7 +4208,16 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(policy.roots.iter().all(|root| root.path != gone));
+        // Skipped on Linux, as bubblewrap binds only what is; Seatbelt names
+        // it all the same, as Codex's does, a git folder with no config
+        // read-only whole.
+        match cfg!(target_os = "linux") {
+            true => assert!(policy.roots.iter().all(|root| root.path != gone)),
+            false => assert!(
+                (policy.roots.iter())
+                    .any(|root| root.path == gone && root.read_only == [gone.clone()])
+            ),
+        }
         let root = policy.roots.iter().find(|root| root.path == base).unwrap();
         assert!(root.missing.contains(&base.join(".agents")));
         assert!(!root.read_only.contains(&base.join(".agents")));
