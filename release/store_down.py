@@ -8,6 +8,8 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    117 -> 116  calls sandboxed commands made of their agents' tools go,
+                answered or not; their audit rows stay
     116 -> 115  messages and turns no longer name the speed they asked for;
                 each runs at its agent's own
     115 -> 114  the notes stopped turns left stay in history, no longer
@@ -63,7 +65,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 116
+NEWEST = 117
 OLDEST = 106
 
 
@@ -117,6 +119,14 @@ def unpacked_file():
     except ImportError:
         return None
     return lambda path: zstandard.open(path, "rb")
+
+
+def back_117(conn):
+    """A command's own calls of its agent's declared tools go, answered or
+    not: a call waiting on one ends unanswered, as a call whose turn
+    ended does. Their rows in the audit trail stay."""
+    run(conn, "DELETE FROM answers WHERE parent IS NOT NULL; "
+              "ALTER TABLE answers DROP COLUMN parent; ALTER TABLE answers DROP COLUMN audit")
 
 
 def back_116(conn):
@@ -247,7 +257,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):

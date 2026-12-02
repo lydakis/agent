@@ -1385,6 +1385,15 @@ async fn run(
                 let spill = turn::Outputs::of(bot, root.clone(), registry.daemon())
                     .map(|outputs| outputs.spill(turn, &id));
                 let (started, _running) = oneshot::channel();
+                // Its connections into the daemon are bound to this step
+                // while it runs: it never moves to the background.
+                let (sandbox, _foreground) = agent_runtime::sandbox::Policy::launched(
+                    sandbox,
+                    registry.daemon(),
+                    bot.bot_id,
+                    turn,
+                    &id,
+                );
                 registry
                     .foreground_holding(
                         command,

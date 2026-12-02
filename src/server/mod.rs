@@ -1,6 +1,7 @@
 //! One process hosts every bot. Client sessions (stdio or Unix socket) speak
 //! the same JSONL protocol; turns run as tasks; events fan out through a hub.
 mod actives;
+mod called;
 mod companions;
 mod handles;
 mod hub;
@@ -837,6 +838,29 @@ enum Command {
         name: String,
         arguments: Value,
     },
+    /// A sandboxed command's call of one of its bot's declared tools,
+    /// accepted only on a session the command's broker opened while the
+    /// command runs in the foreground of the call or step that launched
+    /// it: decided as the same call from the model would be, recorded in
+    /// the audit trail as a step of that call, handed to the tool's client
+    /// as any of its calls is, and answered with what the client answers
+    /// (`output`, `failed`). Lines the client sends with `call_output`
+    /// come first, as `call_output` events. Refused at once when it cannot
+    /// run, never queued; ended, as its command is told, once the command
+    /// leaves the foreground.
+    Call {
+        tool: String,
+        arguments: Value,
+    },
+    /// A line of a command's call this client answers, for the command
+    /// waiting on it: answered once the command's session took it, so a
+    /// command that reads slowly slows its call's client.
+    CallOutput {
+        bot: String,
+        turn: i64,
+        call_id: String,
+        text: String,
+    },
     /// How a step the daemon allowed ended once the client ran it.
     StepResult {
         bot: String,
@@ -1259,6 +1283,8 @@ impl Command {
                 | Command::TakeCall { .. }
                 | Command::ApproveStep { .. }
                 | Command::StepResult { .. }
+                | Command::Call { .. }
+                | Command::CallOutput { .. }
         )
     }
     /// The bots whose running turns this request may look at, while
@@ -1334,6 +1360,8 @@ impl Command {
             Command::YieldCall { .. } => "yield_call",
             Command::ApproveStep { .. } => "approve_step",
             Command::StepResult { .. } => "step_result",
+            Command::Call { .. } => "call",
+            Command::CallOutput { .. } => "call_output",
             Command::RunStep { .. } => "run_step",
             Command::ToolCalls { .. } => "tool_calls",
             Command::Approvals { .. } => "approvals",
@@ -1746,6 +1774,17 @@ struct Writing {
     credits: HashMap<u64, session::Credit>,
 }
 
+/// Why a command's own call ended before its client answered it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandEnd {
+    /// Its command left its call's foreground.
+    Left,
+    /// Its command's session closed.
+    Gone,
+    /// Its time ran out unanswered.
+    Lapsed,
+}
+
 /// Whom a client's write answers, and what the run loop does once it lands.
 struct Write {
     output: Output,
@@ -1767,6 +1806,8 @@ enum Then {
     /// A step put to its call's gates, and the pauses lifted when it left:
     /// one left waiting is answered once it is decided.
     Stepped(Box<Stepping>, u64),
+    /// A command's call made: answered once its client answers it.
+    Called(Arc<agent_runtime::sandbox::Launch>, String),
 }
 /// What a client's write returned.
 enum Written {
@@ -2150,6 +2191,9 @@ struct Service {
     /// run loop once the step is decided: a step goes with the client
     /// that put it.
     stepping: HashMap<i64, Stepping>,
+    /// The sessions sandboxed commands' brokers opened, and the calls of
+    /// declared tools those commands wait on.
+    called: called::Called,
     /// Clients' writes on their way to the store, answered as they land.
     writing: Writing,
     /// Parked turns' claims on their way to the store, each turn started
@@ -2977,10 +3021,14 @@ pub async fn run(config: Configuration) -> Result<()> {
             );
         }
     }
-    daemon.capabilities = daemon
-        .socket
-        .as_deref()
-        .map(|socket| socket::capabilities(socket, sender.clone(), sessions_next.clone()));
+    // A sandboxed command that made a call leaving its call's
+    // foreground: the run loop ends what it still waits on.
+    let (left_sender, mut left_foreground) = mpsc::unbounded_channel::<(i64, String)>();
+    // Kept, so the channel never closes while the loop reads it.
+    let _left_kept = left_sender.clone();
+    daemon.capabilities = daemon.socket.as_deref().map(|socket| {
+        socket::capabilities(socket, sender.clone(), sessions_next.clone(), left_sender)
+    });
     // Where the daemon is, not a bot's shell's marks: a companion is no
     // bot's command.
     let mut companions = companions::Companions::new(
@@ -3209,6 +3257,7 @@ pub async fn run(config: Configuration) -> Result<()> {
     let mut service = Service {
         store,
         stepping: HashMap::new(),
+        called: Default::default(),
         writing: Writing::default(),
         claims: writes::Ordered::default(),
         lent: HashMap::new(),
@@ -3554,6 +3603,9 @@ pub async fn run(config: Configuration) -> Result<()> {
                     service.check_steps(due, false);
                     let lifted = service.handles.take_lifted();
                     service.check_lifted(lifted);
+                    for serial in service.handles.take_commands_due() {
+                        service.look_at_command_call(serial);
+                    }
                     service.calls_ended();
                     service.steps_polled();
                 }
@@ -3591,6 +3643,14 @@ pub async fn run(config: Configuration) -> Result<()> {
                     }
                     service.chores.count("admission", chore);
                 }
+                // A command that made a call left its call's foreground:
+                // what it still waits on ends, and it is told why.
+                Some((turn, call)) = left_foreground.recv() => {
+                    let ended = service.called.left(turn, &call);
+                    service.end_command_calls(ended, CommandEnd::Left);
+                }
+                // What a look at a command's call's time found.
+                Some((key, left)) = service.called.looked() => service.command_call_looked(key, left),
                 // A client's write landed: answer it, and take its session's
                 // next request.
                 Some((session, write, done)) = service.writing.lane.next(), if !service.writing.lane.is_empty() => {
@@ -3651,14 +3711,15 @@ pub async fn run(config: Configuration) -> Result<()> {
                     let Some(message) = message else { break };
                     // What a companion sends is no client's activity.
                     let companion = match &message {
-                        Inbound::Open(_, _, _, peer) => peer.is_some_and(|pid| service.companions.runs_pid(pid)),
+                        Inbound::Open(_, _, _, peer, _) => peer.is_some_and(|pid| service.companions.runs_pid(pid)),
                         Inbound::Request(id, ..) | Inbound::Closed(id) => companion_sessions.contains(id),
                     };
                     if !companion {
                         last_activity = std::time::Instant::now();
                     }
                     match message {
-                        Inbound::Open(id, output, caller, _) => {
+                        Inbound::Open(id, output, caller, _, launch) => {
+                            if let Some(launch) = launch { service.called.open(id, launch); }
                             // With the pause as it holds now: one taken or
                             // lifted since start was told only to sessions then.
                             let mut ready = ready.clone();
@@ -3683,6 +3744,8 @@ pub async fn run(config: Configuration) -> Result<()> {
                             service.handles.close_session(id);
                             service.abandon_steps(id);
                             service.steps_session_closed(id);
+                            let gone = service.called.close(id);
+                            service.end_command_calls(gone, CommandEnd::Gone);
                             if id == 0 && stdio_owner { break; }
                             continue;
                         }
@@ -4107,7 +4170,13 @@ fn own_requests(
                 .map_err(|error| Error::with("invalid_request", error.to_string()));
             let gone = || Error::new("daemon_draining");
             sender
-                .send(session::Inbound::Open(session, output, Some(bot), None))
+                .send(session::Inbound::Open(
+                    session,
+                    output,
+                    Some(bot),
+                    None,
+                    None,
+                ))
                 .await
                 .map_err(|_| gone())?;
             // Closed however the call ends, a turn cancelled while it waits
@@ -4203,6 +4272,7 @@ impl Service {
             Command::ApproveStep { .. } => return refuse("put a declared call's step to a gate"),
             Command::RunStep { .. } => return refuse("run a declared call's step"),
             Command::StepResult { .. } => return refuse("record a declared call's step"),
+            Command::CallOutput { .. } => return refuse("write a declared call's output"),
             // The trail is the person's record of what bots did.
             Command::AuditTrim { .. } => return refuse("trim the audit trail"),
             Command::Shutdown { .. } => return refuse("stop the daemon"),
@@ -4974,6 +5044,126 @@ impl Service {
     /// commit together and the loop goes on meanwhile: `gone` for the steps
     /// whose client's session closed, which are dropped. A step already
     /// being checked is checked again once that check is back.
+    /// A command's call landed: its command waits on it now. One whose
+    /// command left the foreground while it landed is ended at once.
+    fn command_waits(
+        &mut self,
+        session: u64,
+        output: Output,
+        id: Value,
+        launch: Arc<agent_runtime::sandbox::Launch>,
+        call_id: String,
+        expires_ms: Option<u64>,
+    ) {
+        let key = (launch.turn, call_id);
+        let waiter = called::Waiter {
+            session,
+            output,
+            id,
+            launch: launch.clone(),
+            sending: Default::default(),
+            serial: 0,
+        };
+        let serial = self.called.wait(key.clone(), waiter);
+        if !launch.called() {
+            let waiter = self.called.take(&key).into_iter();
+            self.end_command_calls(waiter.map(|w| (key.clone(), w)).collect(), CommandEnd::Left);
+            return;
+        }
+        // Its time runs out as the model's call's does, on the run loop's
+        // one schedule: once it does, unanswered, it ends.
+        self.handles.command_lapses(serial, expires_ms);
+    }
+    /// A command's call answered: the command waiting on it is given the
+    /// result, after every line its client sent before.
+    fn call_answered_to_command(&mut self, turn: i64, call_id: String, result: Result<Value>) {
+        if let Some(waiter) = self.called.take(&(turn, call_id)) {
+            self.handles.command_lapses(waiter.serial, None);
+            tokio::spawn(async move {
+                let _ = waiter.output.respond(waiter.id, result).await;
+            });
+        }
+    }
+    /// End the calls commands wait on that their commands no longer wait
+    /// for: it left the foreground (`told`, and the command is told why),
+    /// or its session closed.
+    /// Look, in the store, at how long the call a command waits on may
+    /// still wait: its time came on the schedule, or a step of it was
+    /// decided, which may have started its clock again. The run loop hears
+    /// what it found.
+    fn look_at_command_call(&mut self, serial: u64) {
+        let Some(key) = self.called.key(serial) else {
+            return;
+        };
+        let (store, looks) = (self.store.clone(), self.called.looks());
+        tokio::spawn(async move {
+            let (turn, id) = key.clone();
+            let left = store
+                .op("call_due", move |db| {
+                    db.command_call_due(turn, &id, now_ms())
+                })
+                .await;
+            // An error looks no further: the call ends with its command.
+            let _ = looks.send((key, left.unwrap_or(None)));
+        });
+    }
+    /// What a look at a command's call's time found: it ran out, it is
+    /// put back on the schedule, or a step of it stops its clock until
+    /// that step is decided.
+    fn command_call_looked(&mut self, key: called::Key, left: called::Left) {
+        let Some(serial) = self.called.serial(&key) else {
+            return;
+        };
+        match left {
+            // Answered meanwhile: its answer is on its way.
+            None => {}
+            Some(Some(0)) => {
+                let ended = self.called.take(&key).map(|waiter| (key, waiter));
+                self.end_command_calls(ended.into_iter().collect(), CommandEnd::Lapsed);
+            }
+            Some(left) => {
+                let at = left.map(|left| now_ms().saturating_add(left));
+                self.handles.command_lapses(serial, at);
+            }
+        }
+    }
+    /// A step of `turn`'s call `step` names was decided: a command waiting
+    /// on that call has its time looked at, as it may run again.
+    fn command_call_stepped(&mut self, turn: i64, step: &str) {
+        let serial = (step.rsplit_once('/'))
+            .and_then(|(call, _)| self.called.serial(&(turn, call.to_owned())));
+        if let Some(serial) = serial {
+            self.look_at_command_call(serial);
+        }
+    }
+    fn end_command_calls(&mut self, ended: Vec<(called::Key, called::Waiter)>, why: CommandEnd) {
+        let (code, reason) = match why {
+            CommandEnd::Left => ("command_left_foreground", "its command left the foreground"),
+            CommandEnd::Gone => ("caller_gone", "its command's session closed"),
+            CommandEnd::Lapsed => ("tool_unserved", "its client did not answer it in time"),
+        };
+        let told = why != CommandEnd::Gone;
+        for ((turn, call_id), waiter) in ended {
+            self.handles.command_lapses(waiter.serial, None);
+            // A session gone writes nothing more: a line on its way to it
+            // fails now, so its call's client is not held back.
+            if !told {
+                waiter.output.close();
+            }
+            let store = self.store.clone();
+            tokio::spawn(async move {
+                let ended = store
+                    .op("call_end", move |db| {
+                        db.command_call_end(turn, &call_id, code, reason, now_ms())
+                    })
+                    .await;
+                if told {
+                    let result = ended.and_then(|_| fail_with(code, reason));
+                    let _ = waiter.output.respond(waiter.id, result).await;
+                }
+            });
+        }
+    }
     fn check_steps(&mut self, approvals: Vec<i64>, gone: bool) {
         let mut asked = Vec::new();
         for approval in approvals {
@@ -5072,6 +5262,7 @@ impl Service {
             };
             self.handles.step_lapses(approval, None);
             let stepping = self.stepping.remove(&approval).expect("a waiting step");
+            self.command_call_stepped(stepping.turn, &stepping.id);
             if let Some(key) = stepping.daemon {
                 self.step_gated(key, result);
                 continue;
@@ -6421,6 +6612,9 @@ impl Service {
                         self.handles.wake(bot, turn);
                     }
                     self.check_lifted(answered.lifted.into_iter().collect());
+                    if let Some((call_id, result)) = answered.called {
+                        self.call_answered_to_command(turn, call_id, Ok(result));
+                    }
                     answered.reply
                 }))
             }
@@ -6474,6 +6668,7 @@ impl Service {
                 }
                 reply
             }
+            (Then::Called(..), Some(Written::Value(result))) => Some(result),
             (then, _) => {
                 if matches!(then, Then::Stepped(..)) {
                     self.writing.announcing -= 1;
@@ -7786,6 +7981,85 @@ impl Service {
                 };
                 self.run_step(session, output, id, ask, prepared)
             }
+            Command::Call { tool, arguments } => {
+                let Some(launch) = self.called.launch(session).filter(|l| l.in_foreground()) else {
+                    return fail_with(
+                        "no_call",
+                        "only a command its bot's sandbox runs in the foreground of a call may call a declared tool",
+                    );
+                };
+                if let Some(held) = self.held() {
+                    return fail_with(held, "no call starts while the daemon is held");
+                }
+                name("tool", &tool)?;
+                if !arguments.is_object() {
+                    return fail_with("invalid_arguments", "arguments must be an object");
+                }
+                let arguments = serde_json::to_string(&arguments)?;
+                if arguments.len() > ANSWERED_ARGUMENTS {
+                    return fail_with(
+                        "call_arguments_limit",
+                        format!("arguments may be up to {ANSWERED_ARGUMENTS} bytes"),
+                    );
+                }
+                let call_id = self.called.next_id(&launch);
+                let (bot, turn, parent) = (launch.bot, launch.turn, launch.call.clone());
+                let (store, made) = (store.clone(), call_id.clone());
+                self.write(
+                    session,
+                    output,
+                    id,
+                    Then::Called(launch, call_id),
+                    async move {
+                        Written::Value(
+                            store
+                                .op("call", move |db| {
+                                    db.command_call(
+                                        bot,
+                                        turn,
+                                        &parent,
+                                        &made,
+                                        &tool,
+                                        &arguments,
+                                        now_ms(),
+                                    )
+                                })
+                                .await,
+                        )
+                    },
+                )
+            }
+            Command::CallOutput {
+                bot,
+                turn,
+                call_id,
+                text,
+            } => {
+                let _ = bot;
+                let (command, sending) = match self.called.output_of(&(turn, call_id.clone())) {
+                    Some(Ok(on_its_way)) => on_its_way,
+                    Some(Err(())) => {
+                        return fail_with(
+                            "call_output_pending",
+                            "this call's line before it is still on its way to its command; \
+                             send the next once it is answered",
+                        );
+                    }
+                    None => return fail_with("no_pending_call", "no command waits on this call"),
+                };
+                let host = output.clone();
+                // Answered once the command's session took the line: a
+                // command that reads slowly holds its call's client back,
+                // by no more than its session's output room and the one
+                // line on its way.
+                tokio::spawn(async move {
+                    let line = json!({"event":"call_output","call_id":call_id,"text":text});
+                    let result = command.send(line).await.map(|()| json!({}));
+                    drop(sending);
+                    let _ = host.respond(id, result).await;
+                });
+                Err(Error::new("deferred"))
+            }
             Command::StepResult {
                 bot,
                 turn,
@@ -8708,6 +8982,19 @@ async fn answer_write(
     done: Option<Written>,
 ) -> Result<()> {
     let Write { output, id, then } = write;
+    if let (Then::Called(launch, call_id), Some(Written::Value(Ok(called)))) = (&then, &done) {
+        let expires_ms = called["expires_ms"].as_u64();
+        service.command_waits(
+            session,
+            output,
+            id,
+            launch.clone(),
+            call_id.clone(),
+            expires_ms,
+        );
+        service.writing.credits.remove(&session);
+        return Ok(());
+    }
     let serving = match &then {
         Then::Answered { serving, .. } => serving.clone(),
         _ => None,
@@ -9478,6 +9765,7 @@ mod tests {
         let mut service = Service {
             store: store.clone(),
             stepping: HashMap::new(),
+            called: Default::default(),
             writing: Writing::default(),
             claims: writes::Ordered::default(),
             lent: HashMap::new(),
@@ -9704,6 +9992,7 @@ mod tests {
         let mut service = Service {
             store: store.clone(),
             stepping: HashMap::new(),
+            called: Default::default(),
             writing: Writing::default(),
             claims: writes::Ordered::default(),
             lent: HashMap::new(),
@@ -10025,6 +10314,7 @@ mod tests {
             identity: 0,
             store: store.clone(),
             stepping: HashMap::new(),
+            called: Default::default(),
             writing: Writing::default(),
             claims: writes::Ordered::default(),
             lent: HashMap::new(),
@@ -10291,6 +10581,7 @@ mod tests {
             identity: 0,
             store: store.clone(),
             stepping: HashMap::new(),
+            called: Default::default(),
             writing: Writing::default(),
             claims: writes::Ordered::default(),
             lent: HashMap::new(),

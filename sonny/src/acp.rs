@@ -2512,6 +2512,9 @@ impl Session {
                     .replies
                     .push_back((message, by, node, first_line(&text)));
             }
+            // A call a command made shows as its command does: its own
+            // lines go to that command.
+            "tool_started" | "tool_completed" if data["parent"].is_string() => {}
             "tool_started" => {
                 let (call, name, arguments) = started_call(&client, &bot, data).await;
                 state.parted(turn, &call);

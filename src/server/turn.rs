@@ -5678,6 +5678,15 @@ impl Turn {
                 }) => {
                     let (started, running) = oneshot::channel();
                     let place = self.registry.place();
+                    // Its connections into the daemon are bound to this
+                    // call while it holds the foreground.
+                    let (sandbox, foreground) = agent_runtime::sandbox::Policy::launched(
+                        sandbox,
+                        self.registry.daemon(),
+                        record.bot_id,
+                        self.turn,
+                        &call.call_id,
+                    );
                     // What lists it, should it move to the background.
                     let listed = listed(&command);
                     let spill = (self.outputs(workspace))
@@ -5703,6 +5712,7 @@ impl Turn {
                         }
                         Ran::Done(Err(error)) => failure(error),
                         Ran::Yielded(run) => {
+                            drop(foreground);
                             let outputs = self.outputs(workspace);
                             let owner = record.bot_id;
                             self.yield_shell(&call.call_id, listed, owner, run, &place, outputs)
@@ -5936,6 +5946,13 @@ impl Turn {
             } => {
                 let (started, running) = oneshot::channel();
                 let place = self.registry.place();
+                let (sandbox, foreground) = agent_runtime::sandbox::Policy::launched(
+                    sandbox,
+                    self.registry.daemon(),
+                    record.bot_id,
+                    self.turn,
+                    &call_id,
+                );
                 let listed = listed(&command);
                 let spill =
                     (self.outputs(workspace)).map(|outputs| outputs.spill(self.turn, &call_id));
@@ -5965,6 +5982,7 @@ impl Turn {
                 match finished {
                     Some(result) => result,
                     None => {
+                        drop(foreground);
                         let outputs = self.outputs(workspace);
                         return (
                             call_id.clone(),
