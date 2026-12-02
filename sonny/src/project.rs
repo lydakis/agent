@@ -45,20 +45,8 @@ const BUDGETS: [(&str, usize); 3] = [
     ("superlead", 3 * 1024),
 ];
 
-/// The project in `dir` (`agent_client::project::read`), its file's
-/// `threads_*` keys renamed `task_*` and its `coordinator` key `lead`
-/// first, once for the file each (`TASK_KEYS`, `LEAD_KEY`, recorded in
-/// `~/.agent/sonny/migrated` when it renamed some), so old keys a checkout
-/// brings back after are refused by name.
+/// The project in `dir` (`agent_client::project::read`).
 pub fn read(dir: &Path) -> Result<Value, String> {
-    use agent_client::project::{FILE, LEAD_KEY, TASK_KEYS, rename_lead_key, rename_task_keys};
-    if let Some(home) = std::env::var_os("HOME") {
-        let record = Path::new(&home).join(".agent/sonny/migrated");
-        let file = dir.join(FILE);
-        let file = file.to_string_lossy();
-        crate::upgrade::once_for(&record, TASK_KEYS, &file, || rename_task_keys(dir));
-        crate::upgrade::once_for(&record, LEAD_KEY, &file, || rename_lead_key(dir));
-    }
     agent_client::project::read(dir)
 }
 

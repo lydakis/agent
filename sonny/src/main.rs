@@ -3975,9 +3975,6 @@ fn main() -> std::process::ExitCode {
     // While Sonny is one thread: the terminal's resume token is kept and
     // goes from the environment, so nothing Sonny starts has it.
     resume::at_start();
-    // Before anything reads the config, which refuses a key it no longer
-    // knows.
-    config::at_start();
     // Live memory facts are filled wherever Sonny reads memory or composes
     // a new agent's instructions.
     agent_client::memory::fill_with(&template::Live);
@@ -4395,7 +4392,7 @@ async fn run() -> Result<bool, String> {
         // seen and reopened on.
         update::note_started();
         // Before the daemon and its companions start on this build.
-        upgrade::at_start(&options.store);
+        upgrade::at_start();
         // Before any lead is made, so its instructions list the skills.
         skills::install_own();
         trigger::at_start();
@@ -4423,9 +4420,6 @@ async fn run() -> Result<bool, String> {
         }
     };
     trigger::restamp_at_start(client.identity(), client.store());
-    // Before the lead's instructions are composed again from its profile.
-    upgrade::profiles_on_agents(&client, &options.store).await;
-    upgrade::from_listing(client.clone(), &options.store);
     // A lead made just now starts in the row new leads start in.
     let mut fresh = false;
     // A lead moved elsewhere, and the folder it comes back to.
@@ -27105,7 +27099,7 @@ async fn read_prompt(client: &Client, bot: &str, message: i64) -> Option<String>
     let asked = json!({"bot": bot, "turn": message, "bytes": PROMPT_READ_BYTES});
     let read = client.request("prompts", asked).await.ok()?;
     let text = read["prompts"][0]["text"].as_str()?;
-    Some(stamp::unstamped(text).to_owned())
+    Some(text.to_owned())
 }
 
 /// Call `id` of `bot`, its name and arguments, read from the bot's
@@ -28027,13 +28021,11 @@ fn quiet_message(text: &str) -> bool {
 }
 
 /// A message item's text: a prompt's own words, without the line the
-/// daemon adds after them naming who sent it and when, or the `[Sent …]`
-/// line an older Sonny stored with them.
+/// daemon adds after them naming who sent it and when.
 fn text(item: &Value) -> String {
     match (&item["role"], &item["content"]) {
         (role, Value::Array(parts)) if role == "user" => (parts.iter())
             .find_map(|part| part["text"].as_str())
-            .map(stamp::unstamped)
             .unwrap_or_default()
             .to_owned(),
         // A reply of only whitespace is no reply.
@@ -29796,116 +29788,6 @@ mod tests {
             read["said"],
             json!([answer, older, last, entry(3, "Review the cart change.")])
         );
-    }
-
-    #[tokio::test]
-    async fn the_profiles_sonny_noted_go_onto_their_agents() {
-        let dir = std::env::temp_dir().join(unique("sonny-profiles-on-agents"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = dir.join("state.sqlite");
-        let mut notes = agent_client::socket::canonical_store(&store)
-            .unwrap()
-            .into_os_string();
-        notes.push(".profiles");
-        let notes = std::path::PathBuf::from(notes);
-        std::fs::create_dir_all(&notes).unwrap();
-        for (task, profile) in [
-            ("shop.fix", "reviewer"),
-            ("shop.kept", "task"),
-            ("shop.gone", "task"),
-        ] {
-            std::fs::write(notes.join(task), format!("{profile}\n")).unwrap();
-        }
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = asked.clone();
-        // One that has a profile of its own keeps it; one gone has none
-        // to take.
-        let bots = [
-            json!({"name": "shop.fix", "bot_id": 2}),
-            json!({"name": "shop.kept", "bot_id": 3, "profile": "lead"}),
-        ];
-        let client = daemon_answering(move |ask| {
-            seen.lock().unwrap().push(ask.clone());
-            match ask["op"].as_str() {
-                Some("bots") => {
-                    let named = (bots.iter())
-                        .filter(|bot| (ask["names"].as_array().unwrap()).contains(&bot["name"]));
-                    json!({"bots": named.collect::<Vec<_>>(), "next_after": null})
-                }
-                _ => json!({"bot": ask["bot"], "changed": ["profile"]}),
-            }
-        })
-        .await;
-        // A note that cannot be read leaves every note where it is, for
-        // the next start.
-        std::fs::create_dir(notes.join("shop.unread")).unwrap();
-        assert!(!task::profiles_onto_agents(&client, &store).await);
-        assert!(notes.join("shop.fix").exists());
-        assert!(asked.lock().unwrap().is_empty());
-        std::fs::remove_dir(notes.join("shop.unread")).unwrap();
-        assert!(task::profiles_onto_agents(&client, &store).await);
-        let said: Vec<Value> = (asked.lock().unwrap().iter())
-            .map(|ask| {
-                let mut names: Vec<&str> = (ask["names"].as_array().into_iter().flatten())
-                    .filter_map(Value::as_str)
-                    .collect();
-                names.sort_unstable();
-                json!({"op": ask["op"], "names": names, "bot": ask["bot"],
-                "bot_id": ask["bot_id"], "profile": ask["profile"]})
-            })
-            .collect();
-        // Only the agents noted are read, by name.
-        assert_eq!(
-            said,
-            [
-                json!({"op": "bots", "names": ["shop.fix", "shop.gone", "shop.kept"],
-                    "bot": null, "bot_id": null, "profile": null}),
-                json!({"op": "configure", "names": [], "bot": "shop.fix", "bot_id": 2,
-                    "profile": "reviewer"})
-            ]
-        );
-        assert!(!notes.exists());
-        // Nothing left: done again at once, with nothing read.
-        assert!(task::profiles_onto_agents(&client, &store).await);
-        assert_eq!(asked.lock().unwrap().len(), 2);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_lead_s_noted_profile_is_on_it_once_the_move_is_awaited() {
-        let dir = std::env::temp_dir().join(unique("sonny-profiles-awaited"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = dir.join("state.sqlite");
-        let mut notes = agent_client::socket::canonical_store(&store)
-            .unwrap()
-            .into_os_string();
-        notes.push(".profiles");
-        let notes = std::path::PathBuf::from(notes);
-        std::fs::create_dir_all(&notes).unwrap();
-        std::fs::write(notes.join("shop.lead"), "planner\n").unwrap();
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = asked.clone();
-        let client = daemon_answering(move |ask| {
-            seen.lock().unwrap().push(ask["op"].clone());
-            match ask["op"].as_str() {
-                Some("bots") => json!({"bots": [{"name": "shop.lead", "bot_id": 1}],
-                    "next_after": null, "cursor": 0}),
-                _ => json!({"bot": ask["bot"], "changed": ["profile"]}),
-            }
-        })
-        .await;
-        upgrade::profiles_on_agents(&client, &store).await;
-        assert_eq!(*asked.lock().unwrap(), [json!("bots"), json!("configure")]);
-        assert!(!notes.exists());
-        // Done once: no listing again.
-        upgrade::profiles_on_agents(&client, &store).await;
-        assert_eq!(asked.lock().unwrap().len(), 2);
-        // A store with no notes is done with nothing read.
-        let other = dir.join("other.sqlite");
-        upgrade::profiles_on_agents(&client, &other).await;
-        upgrade::profiles_on_agents(&client, &other).await;
-        assert_eq!(asked.lock().unwrap().len(), 2);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

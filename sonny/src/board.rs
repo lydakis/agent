@@ -156,6 +156,7 @@ pub const ASK_FOR: &str = "ask_for";
 pub const HOLDS: &str = "you hold this work";
 /// Why a thread on a board reached an agent its work is for, as a follow
 /// written before the `asked` event (`commons::to_me`) still says.
+#[cfg(test)]
 pub const ASKED: &str = "you're asked to take this work";
 /// Why a thread on a board reaches an agent that posted in it.
 pub const POSTED: &str = "you posted here";
@@ -1183,205 +1184,6 @@ fn opened_by(dir: &Path, board: &str, thread: &str) -> Vec<String> {
         .collect()
 }
 
-/// The board's quiet timer is gone: a holder's follow of its work's
-/// thread carries no `quiet`, and a board's follow hears no `quiet`
-/// event (after 0.10.6).
-pub const HOLD_FOLLOWS_QUIET_GONE: &str = "hold-follows-quiet-gone";
-
-/// Why a holder followed its work's thread while the quiet timer was
-/// there, which a follow written then still says.
-const HOLDS_QUIET: &str =
-    "you hold this work: once it goes quiet, say where it stands, finish it or drop it";
-
-/// Each follow beside `store` that the board's quiet timer wrote goes
-/// without it, once for the store: a holder's follow of its work's
-/// thread, as [`post_follow`] wrote it with [`HOLDS_QUIET`], says
-/// [`HOLDS`] and loses its `quiet`, and a board's follow, as [`follow`]
-/// wrote it, no longer lists the `quiet` event the commons sends no more.
-/// Any other follow's `quiet`, which an agent or the person set, stays.
-pub fn hold_quiet_gone(store: &Path) {
-    let mut record = store.as_os_str().to_owned();
-    record.push(".migrated");
-    let commons = format!("{}.", agent_client::config::COMMONS_SOURCE);
-    crate::upgrade::once(Path::new(&record), HOLD_FOLLOWS_QUIET_GONE, || {
-        crate::lookout::subs::files_changed(store, |sub| {
-            let name = sub["name"].as_str().unwrap_or_default().to_owned();
-            let Some(sub) = sub.as_object_mut() else {
-                return false;
-            };
-            if name.starts_with(&commons) && sub.get("about") == Some(&json!(HOLDS_QUIET)) {
-                sub.insert("about".into(), json!(HOLDS));
-                sub.remove("quiet");
-                return true;
-            }
-            let Some(events) = (sub.get_mut("filter"))
-                .and_then(|filter| filter.get_mut("event"))
-                .and_then(Value::as_array_mut)
-            else {
-                return false;
-            };
-            let quiet = |event: &Value| event == "quiet";
-            let gone =
-                name.starts_with("board.") && events.iter().any(quiet) && !events.iter().all(quiet);
-            if gone {
-                events.retain(|event| !quiet(event));
-            }
-            gone
-        })
-    });
-}
-
-/// Follows of work's threads end when their agent closes (after 0.10.4).
-pub const WORK_FOLLOWS_CLOSE: &str = "board-work-follows-close";
-
-/// Each follow of work's thread beside `store`, as [`post_follow`] wrote
-/// it for why its agent was there, ends with its agent from now on, once
-/// for the store: work's threads in `home`'s commons say which are work.
-/// One of a plain thread on a board still lasts while its agent is closed.
-pub fn work_follows_close(store: &Path, home: &Path) {
-    let mut record = store.as_os_str().to_owned();
-    record.push(".migrated");
-    let dir = commons::dir(home);
-    let prefix = format!("{}.", agent_client::config::COMMONS_SOURCE);
-    crate::upgrade::once(Path::new(&record), WORK_FOLLOWS_CLOSE, || {
-        crate::lookout::subs::files_changed(store, |sub| {
-            let about = sub["about"].as_str();
-            let Some(thread) = sub["name"]
-                .as_str()
-                .and_then(|name| name.strip_prefix(&prefix))
-            else {
-                return false;
-            };
-            let work = sub["outlives_close"] == true
-                && [HOLDS, ASKED, POSTED].iter().any(|why| about == Some(why))
-                && commons::posts(&dir.join(format!("{thread}.jsonl")))
-                    .is_ok_and(|posts| standing(&posts).is_some());
-            if work && let Some(sub) = sub.as_object_mut() {
-                sub.remove("outlives_close");
-            }
-            work
-        })
-    });
-}
-
-/// A plain thread on a board is followed as one on no board (after
-/// 0.10.6).
-pub const PLAIN_FOLLOWS_PLAIN: &str = "board-plain-follows-plain";
-
-/// Each follow beside `store` of a plain thread on a board, still as
-/// [`follows`] wrote it before (each post as it comes, as one that posted
-/// there, lasting while its agent is closed), becomes the follow posting
-/// in any plain thread makes ([`Sub::commons`]), once for the store:
-/// `home`'s commons say which threads are plain. One its agent changed,
-/// or of work's thread, stays as it is. An older Sonny reads the plain
-/// follow as it reads any, and puts its own back as its agent posts.
-pub fn plain_follows_plain(store: &Path, home: &Path) {
-    let mut record = store.as_os_str().to_owned();
-    record.push(".migrated");
-    let dir = commons::dir(home);
-    let prefix = format!("{}.", agent_client::config::COMMONS_SOURCE);
-    crate::upgrade::once(Path::new(&record), PLAIN_FOLLOWS_PLAIN, || {
-        crate::lookout::subs::files_changed(store, |sub| {
-            let Some(had) = Sub::from_json(sub) else {
-                return false;
-            };
-            let Some(thread) = had.name.strip_prefix(&prefix) else {
-                return false;
-            };
-            let mut before = post_follow(thread, had.owner, POSTED);
-            before.outlives_close = true;
-            let plain = had == before
-                && commons::posts(&dir.join(format!("{thread}.jsonl"))).is_ok_and(|posts| {
-                    posts
-                        .first()
-                        .is_some_and(|first| first["board"].is_string())
-                        && standing(&posts).is_none()
-                });
-            if plain {
-                *sub = Sub::commons(thread, had.owner).to_json();
-            }
-            plain
-        })
-    });
-}
-
-/// Work's steps take the verbs boards have now, the board tool folded
-/// into the commons tool (after 0.10.3).
-pub const STEPS_RENAMED: &str = "board-steps-renamed";
-
-/// Every step post in `~/.agents/commons` says it with today's verbs, once
-/// for this HOME: `add`, `item` and `reopen` are `open`, `claim` is
-/// `take`, `release` is `drop`, `cancel` is `fail`, `label` and `assign` are `set`, and a `for`
-/// naming one agent or profile is the list naming both as they are named
-/// now. The board skill, in the commons skill now, goes. A thread that
-/// will not be written is tried again next time.
-pub fn steps_renamed(home: &Path) {
-    crate::upgrade::once(&home.join(".agent/sonny/migrated"), STEPS_RENAMED, || {
-        crate::skills::remove_in(home, "board");
-        rename_steps(&commons::dir(home))
-    });
-}
-
-/// One post with today's verb and `for`; whether it changed.
-fn renamed(post: &mut Value) -> bool {
-    let verb = match post["do"].as_str() {
-        Some("add" | "item" | "reopen") => "open",
-        Some("claim") => "take",
-        Some("release") => "drop",
-        Some("cancel") => "fail",
-        Some("label" | "assign") => "set",
-        _ => return false,
-    };
-    post["do"] = json!(verb);
-    if let Some(named) = post["for"].as_str().map(str::trim) {
-        post["for"] = match named.is_empty() {
-            true => json!([]),
-            false => json!([named, format!("{PROFILE}{named}")]),
-        };
-    }
-    true
-}
-
-fn rename_steps(dir: &Path) -> bool {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
-    };
-    let Ok(_lock) = commons::lock(dir) else {
-        return false;
-    };
-    let mut done = true;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !(path.file_name().and_then(|n| n.to_str()))
-            .and_then(|n| n.strip_suffix(".jsonl"))
-            .is_some_and(|n| commons::valid_name(n).is_ok())
-        {
-            continue;
-        }
-        // A thread that will not read is left as it is, for read to name.
-        let Ok(mut posts) = commons::posts(&path) else {
-            continue;
-        };
-        let mut changed = false;
-        for post in &mut posts {
-            changed |= renamed(post);
-        }
-        if changed {
-            // Its time kept: a search orders threads by it.
-            let modified = (entry.metadata()).and_then(|meta| meta.modified()).ok();
-            let text: String = posts.iter().map(|post| format!("{post}\n")).collect();
-            done &= agent_client::files::replace_mode(&path, text.as_bytes(), 0o600).is_ok();
-            if let Some(modified) = modified
-                && let Ok(file) = std::fs::File::options().write(true).open(&path)
-            {
-                let _ = file.set_modified(modified);
-            }
-        }
-    }
-    done
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1391,6 +1193,39 @@ mod tests {
         let home = std::env::temp_dir().join(format!("sonny-board-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         home
+    }
+
+    /// `agent`, known as `id`, calls the commons tool with `arguments`
+    /// as the tool host does, follows written as it writes them: its
+    /// follow of the thread after, as its file holds it.
+    fn called(home: &Path, agent: &str, id: i64, arguments: Value) -> Option<Sub> {
+        let store = home.join("store");
+        let said = send(home, agent, "shop", None, false, arguments.clone()).unwrap();
+        let thread = said["thread"].as_str().unwrap().to_owned();
+        let on_board = follows(&store, agent, Some(id), &arguments, &said);
+        commons::subscribed(&store, agent, Some(id), &thread, on_board).unwrap();
+        thread_follow(&store, agent, &thread)
+    }
+
+    fn thread_follow(store: &Path, agent: &str, thread: &str) -> Option<Sub> {
+        (crate::lookout::subs::read(store, agent).into_iter())
+            .find(|sub| sub.name == format!("commons.{thread}"))
+    }
+
+    /// `agent`'s own follow of `thread`, digested hourly, in place of
+    /// Sonny's, as its follows tool changes one: removed, then added.
+    fn own_digest(store: &Path, agent: &str, id: i64, thread: &str) -> Sub {
+        let name = format!("commons.{thread}");
+        let change = |add: Option<&Value>, remove: Option<&str>| {
+            crate::lookout::subs::change(store, agent, Some(id), add, remove, &["commons".into()])
+                .unwrap()
+        };
+        change(None, Some(&name));
+        let add = json!({"name": name, "sources": [format!("commons:{thread}")], "digest": "1h"});
+        change(Some(&add), None);
+        let own = thread_follow(store, agent, thread).unwrap();
+        assert!(!crate::lookout::subs::sonnys(&own), "{own:?}");
+        own
     }
 
     /// The commons tool for `name` of `project` made as `profile`, a lead
@@ -2213,57 +2048,6 @@ mod tests {
     }
 
     #[test]
-    fn old_steps_take_todays_verbs_once_and_their_work_stands_as_it_did() {
-        let home = home("renamed");
-        let dir = commons::dir(&home);
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = [
-            json!({"by": "shop.lead", "at": 1, "title": "Review it", "text": "x",
-                "board": "shop/errors", "do": "add", "for": "reviewer", "needs": []}),
-            json!({"by": "shop.r", "at": 2, "text": "y", "do": "claim"}),
-            json!({"by": "shop.r", "at": 3, "text": "y", "do": "release"}),
-            json!({"by": "shop.lead", "at": 4, "text": "y", "do": "label",
-                "labels": {"kind": "review"}}),
-            json!({"by": "shop.lead", "at": 5, "text": "y", "do": "assign", "for": ""}),
-            json!({"by": "shop.lead", "at": 6, "text": "y", "do": "cancel"}),
-            json!({"by": "shop.lead", "at": 7, "text": "y", "do": "reopen"}),
-            json!({"by": "x.y", "at": 8, "text": "talk"}),
-        ];
-        let text: String = old.iter().map(|post| format!("{post}\n")).collect();
-        std::fs::write(dir.join("review.jsonl"), text).unwrap();
-        steps_renamed(&home);
-        let posts = commons::posts(&dir.join("review.jsonl")).unwrap();
-        let steps: Vec<_> = posts.iter().map(|p| p["do"].as_str()).collect();
-        assert_eq!(
-            steps,
-            [
-                Some("open"),
-                Some("take"),
-                Some("drop"),
-                Some("set"),
-                Some("set"),
-                Some("fail"),
-                Some("open"),
-                None
-            ]
-        );
-        assert_eq!(posts[0]["for"], json!(["reviewer", "profile:reviewer"]));
-        assert_eq!(posts[4]["for"], json!([]));
-        let work = standing(&posts).unwrap();
-        assert_eq!(work["state"], "open");
-        assert_eq!(work["labels"], json!({"kind": "review"}));
-        assert!(work["for"].is_null());
-        // A reviewer made as the profile takes work kept for it, as before.
-        let kept = standing(&posts[..1]).unwrap();
-        assert!(is_for(&kept, "shop.r", Some("reviewer")));
-        assert!(is_for(&kept, "reviewer", None));
-        assert!(!is_for(&kept, "shop.w1", Some("worker")));
-        let record = home.join(".agent/sonny/migrated");
-        assert_eq!(crate::upgrade::lines(&record), [STEPS_RENAMED]);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
     fn a_mention_names_agents_at_a_word_s_start_and_never_an_email() {
         let said =
             |text: &str| mentioned(&json!({"reply": {"thread": "t", "text": text}}), "shop.w1");
@@ -2942,122 +2726,6 @@ mod tests {
     }
 
     #[test]
-    fn follows_the_quiet_timer_wrote_go_without_it_once() {
-        let home = home("hold-quiet-gone");
-        let store = home.join("store");
-        // As 0.10.6 wrote them: the holder's follow quiet after 15
-        // minutes, and the board's hearing work go quiet.
-        let mut held = post_follow("store", Some(1), HOLDS_QUIET);
-        held.quiet = Some("15m".into());
-        let mut board = follow("shop/errors", Some(1));
-        board.filter = Some(json!({"board": ["shop/errors"],
-            "event": ["opened", "taken", "dropped", "done", "failed", "canceled",
-                "posted", "emptied", "quiet", "paused"]}));
-        // A quiet the agent set itself on another follow stays.
-        let mut own = Sub::commons("idea", Some(1));
-        own.quiet = Some("1h".into());
-        for sub in [held, board, own] {
-            crate::lookout::subs::put(&store, "shop.w1", sub).unwrap();
-        }
-        hold_quiet_gone(&store);
-        let after = crate::lookout::subs::read(&store, "shop.w1");
-        let named = |name: &str| after.iter().find(|sub| sub.name == name).unwrap();
-        assert_eq!(named("commons.store").about.as_deref(), Some(HOLDS));
-        assert_eq!(named("commons.store").quiet, None);
-        assert_eq!(
-            named("board.shop.errors").filter,
-            Some(json!({"board": ["shop/errors"],
-                "event": ["opened", "taken", "dropped", "done", "failed", "canceled",
-                    "posted", "emptied", "paused"]}))
-        );
-        assert_eq!(named("commons.idea").quiet.as_deref(), Some("1h"));
-        // Once: a follow written afterwards as before stays as it is.
-        let mut again = post_follow("store", Some(1), HOLDS_QUIET);
-        again.quiet = Some("15m".into());
-        crate::lookout::subs::put(&store, "shop.w1", again).unwrap();
-        hold_quiet_gone(&store);
-        assert!(
-            (crate::lookout::subs::read(&store, "shop.w1").iter())
-                .any(|sub| sub.name == "commons.store" && sub.quiet.is_some())
-        );
-        let _ = std::fs::remove_dir_all(&home);
-        let mut record = store.as_os_str().to_owned();
-        record.push(".migrated");
-        let _ = std::fs::remove_file(record);
-    }
-
-    #[test]
-    fn follows_of_works_threads_written_before_end_with_their_agent_once() {
-        let home = home("work-close-migrate");
-        let store = home.join("store");
-        let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
-        lead(work("store", "Type the store errors", json!({}))).unwrap();
-        lead(json!({"post": {"name": "idea", "title": "An idea",
-            "text": "x", "board": "shop/errors"}}))
-        .unwrap();
-        // As 0.10.4 wrote them: each lasting while its agent is closed.
-        let before = |thread: &str| {
-            let mut sub = post_follow(thread, Some(1), POSTED);
-            sub.outlives_close = true;
-            sub
-        };
-        crate::lookout::subs::put(&store, "shop.lead", before("store")).unwrap();
-        crate::lookout::subs::put(&store, "shop.lead", before("idea")).unwrap();
-        crate::lookout::subs::put(&store, "shop.lead", Sub::commons("q", Some(1))).unwrap();
-        work_follows_close(&store, &home);
-        let mut outlast: Vec<String> = (crate::lookout::subs::read(&store, "shop.lead")
-            .into_iter())
-        .filter(|sub| sub.outlives_close)
-        .map(|sub| sub.name)
-        .collect();
-        outlast.sort();
-        assert_eq!(outlast, ["commons.idea", "commons.q"]);
-        // Once: a follow written afterwards as before stays as it is.
-        crate::lookout::subs::put(&store, "shop.lead", before("store")).unwrap();
-        work_follows_close(&store, &home);
-        assert!(
-            (crate::lookout::subs::read(&store, "shop.lead").iter())
-                .any(|sub| sub.name == "commons.store" && sub.outlives_close)
-        );
-        let _ = std::fs::remove_dir_all(&home);
-        let mut record = store.as_os_str().to_owned();
-        record.push(".migrated");
-        let _ = std::fs::remove_file(record);
-    }
-    /// `agent`, known as `id`, calls the commons tool with `arguments`
-    /// as the tool host does, follows written as it writes them: its
-    /// follow of the thread after, as its file holds it.
-    fn called(home: &Path, agent: &str, id: i64, arguments: Value) -> Option<Sub> {
-        let store = home.join("store");
-        let said = send(home, agent, "shop", None, false, arguments.clone()).unwrap();
-        let thread = said["thread"].as_str().unwrap().to_owned();
-        let on_board = follows(&store, agent, Some(id), &arguments, &said);
-        commons::subscribed(&store, agent, Some(id), &thread, on_board).unwrap();
-        thread_follow(&store, agent, &thread)
-    }
-
-    fn thread_follow(store: &Path, agent: &str, thread: &str) -> Option<Sub> {
-        (crate::lookout::subs::read(store, agent).into_iter())
-            .find(|sub| sub.name == format!("commons.{thread}"))
-    }
-
-    /// `agent`'s own follow of `thread`, digested hourly, in place of
-    /// Sonny's, as its follows tool changes one: removed, then added.
-    fn own_digest(store: &Path, agent: &str, id: i64, thread: &str) -> Sub {
-        let name = format!("commons.{thread}");
-        let change = |add: Option<&Value>, remove: Option<&str>| {
-            crate::lookout::subs::change(store, agent, Some(id), add, remove, &["commons".into()])
-                .unwrap()
-        };
-        change(None, Some(&name));
-        let add = json!({"name": name, "sources": [format!("commons:{thread}")], "digest": "1h"});
-        change(Some(&add), None);
-        let own = thread_follow(store, agent, thread).unwrap();
-        assert!(!crate::lookout::subs::sonnys(&own), "{own:?}");
-        own
-    }
-
-    #[test]
     fn a_follow_its_agent_changed_stays_through_its_replies_takes_and_drops() {
         let home = home("own-follow");
         let store = home.join("store");
@@ -3151,45 +2819,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    #[test]
-    fn follows_of_plain_threads_on_a_board_written_before_follow_them_plainly_once() {
-        let home = home("plain-follows");
-        let store = home.join("store");
-        let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
-        lead(work("store", "Type the store errors", json!({}))).unwrap();
-        for name in ["idea", "other"] {
-            lead(json!({"post": {"name": name, "title": "An idea",
-                "text": "x", "board": "shop/errors"}}))
-            .unwrap();
-        }
-        // As 0.10.6 wrote them: a plain thread's on a board steering, as
-        // one that posted there, lasting while its agent is closed.
-        let before = |thread: &str| {
-            let mut sub = post_follow(thread, Some(1), POSTED);
-            sub.outlives_close = true;
-            sub
-        };
-        let mut changed = before("other");
-        changed.digest = Some("1h".into());
-        let work_follow = post_follow("store", Some(1), POSTED);
-        for sub in [before("idea"), changed.clone(), work_follow.clone()] {
-            crate::lookout::subs::put(&store, "shop.lead", sub).unwrap();
-        }
-        plain_follows_plain(&store, &home);
-        let follow = |thread| thread_follow(&store, "shop.lead", thread);
-        assert_eq!(follow("idea"), Some(Sub::commons("idea", Some(1))));
-        assert_eq!(follow("other"), Some(changed));
-        assert_eq!(follow("store"), Some(work_follow));
-        // Once: a follow written afterwards as before stays as it is.
-        crate::lookout::subs::remove(&store, "shop.lead", "commons.idea").unwrap();
-        crate::lookout::subs::put(&store, "shop.lead", before("idea")).unwrap();
-        plain_follows_plain(&store, &home);
-        assert_eq!(follow("idea"), Some(before("idea")));
-        let _ = std::fs::remove_dir_all(&home);
-        let mut record = store.as_os_str().to_owned();
-        record.push(".migrated");
-        let _ = std::fs::remove_file(record);
-    }
     #[test]
     fn every_refusal_of_a_taken_name_names_the_board_that_holds_it() {
         let home = home("taken-name");
