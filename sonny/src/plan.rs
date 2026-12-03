@@ -20,13 +20,13 @@ pub fn tool() -> Value {
             the whole list. Use it for any task of three or more steps. Each call replaces the plan, so \
             send every step each time, in order, each starting with \"[x] \" (done), \"[>] \" (doing \
             now) or \"[ ] \" (to do). Call it when you start, when a step starts or ends, and when the \
-            plan changes. Name a step for its outcome in a few words; at most 30 steps of 200 bytes, \
+            plan changes. Name a step for its outcome in a few words, at most 200 bytes each, \
             grouping small ones. Once the work is done and said, or you turn to something the plan does \
             not describe, call it with no steps to clear it.",
         "parameters": {
             "type": "object",
             "properties": {
-                "steps": {"type": "array", "items": {"type": "string"},
+                "steps": {"type": "array", "maxItems": 30, "items": {"type": "string"},
                     "description": "Every step, such as \"[>] Write the signer\"; none clears the plan."}
             },
             "required": ["steps"],
@@ -34,4 +34,19 @@ pub fn tool() -> Value {
         },
         "result": "Plan set."
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_size_is_checked_from_the_declared_tool() {
+        let schema = &tool()["parameters"];
+        let validator = jsonschema::validator_for(schema).unwrap();
+        for (count, accepted) in [(0, true), (30, true), (31, false)] {
+            let arguments = json!({"steps": vec!["[ ] Write"; count]});
+            assert_eq!(validator.is_valid(&arguments), accepted);
+        }
+    }
 }
