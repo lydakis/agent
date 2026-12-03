@@ -840,6 +840,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
         waiting: waiting(),
         records: HashMap::new(),
         made: Made::default(),
+        closes: HashMap::new(),
         subscribers: HashMap::new(),
         files: subs::Read::default(),
         read_at: HashMap::new(),
@@ -970,6 +971,11 @@ struct Service {
     records: HashMap<String, Value>,
     /// Who made whom among `records`.
     made: Made,
+    /// Whether each bot is closed, as the stream showed it last since the
+    /// listing: a `closed` event closes it, a turn's start opens it again,
+    /// as the daemon's `closed_ms` goes. One the stream showed neither
+    /// for is as the listing shows it.
+    closes: HashMap<String, bool>,
     /// Subscriptions by subscriber, as their files held them at the last
     /// read.
     subscribers: HashMap<String, Vec<subs::Sub>>,
@@ -1158,6 +1164,7 @@ impl Service {
             .filter_map(|b| Some((b["name"].as_str()?.to_owned(), b.clone())))
             .collect();
         self.made = Made::of(&self.records);
+        self.closes.clear();
         let revisions = subs::revisions(&self.store);
         self.subscribers = subs::all(&self.store).into_iter().collect();
         // Bots deleted while it was away: their subscriptions end now, as
@@ -1377,6 +1384,7 @@ impl Service {
                     {
                         self.reread();
                     }
+                    self.opened_or_closed(&event);
                     // The senders of a turn that failed, or of a message
                     // that ended in line, kept to bounce it back once the
                     // lookouts hear its end.
@@ -1711,14 +1719,15 @@ impl Service {
     /// The senders to tell, of those `sent` named, once the lookouts have
     /// the turn's end: each but those whose lookout hears it as news, as
     /// a subscription whose filters let this end through tells it. One
-    /// that hears only what went well bounces.
+    /// that hears only what went well bounces. A sender closed now is
+    /// told nothing: a message to it would open it again.
     fn unheard(&self, sent: Vec<Sent>) -> Vec<(String, Option<i64>, String, i64, String)> {
         let hears = |sent: &Sent| {
             (self.watchers.get(&sent.bot)).is_some_and(|names| names.contains(&sent.from))
                 && (self.lookouts.get(&sent.from)).is_none_or(|lookout| lookout.hears_end(sent))
         };
         (sent.into_iter())
-            .filter(|sent| !hears(sent))
+            .filter(|sent| !hears(sent) && !self.closed_now(&sent.from))
             .map(|sent| (sent.from, sent.id, sent.bot, sent.turn, sent.error))
             .collect()
     }
@@ -1731,8 +1740,38 @@ impl Service {
         event: &Value,
         live: bool,
     ) -> Vec<(String, Option<i64>, String, i64, String)> {
+        self.opened_or_closed(event);
         let sent = self.sent(event, live);
         self.unheard(sent)
+    }
+
+    /// A bot's `closed` event closes it and a turn's start opens it again,
+    /// replayed or live, in the stream's order; a bot made or deleted is as
+    /// its record shows.
+    fn opened_or_closed(&mut self, event: &Value) {
+        let Some(bot) = event["bot"].as_str() else {
+            return;
+        };
+        match event["event"].as_str() {
+            Some("closed") => {
+                self.closes.insert(bot.to_owned(), true);
+            }
+            // Open again: only where the listing shows it closed is that
+            // kept, so the map holds no more than what changed since.
+            Some("accepted") if self.listed_closed(bot) => {
+                self.closes.insert(bot.to_owned(), false);
+            }
+            Some("accepted" | "created" | "forked" | "deleted") => {
+                self.closes.remove(bot);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `name` is closed now: as the stream last showed it, else as
+    /// the listing does.
+    fn closed_now(&self, name: &str) -> bool {
+        (self.closes.get(name).copied()).unwrap_or_else(|| self.listed_closed(name))
     }
 
     /// The lookouts an event reaches: those that hear its bot, or every
@@ -5495,6 +5534,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_sender_is_never_bounced_and_stays_closed() {
+        // calc.old was closed before the listing; calc.fix and calc.docs
+        // are open then.
+        let mut service = service(
+            PathBuf::from("/nonexistent"),
+            &[
+                json!({"name": "calc.old", "bot_id": 3, "closed_ms": 1_000}),
+                json!({"name": "calc.fix", "bot_id": 4}),
+                json!({"name": "calc.docs", "bot_id": 5}),
+                json!({"name": "calc.api", "bot_id": 6}),
+            ],
+        );
+        let from = |bot: &str, id: i64| json!({"from": {"bot": bot, "turn": 1, "bot_id": id}});
+        let closed =
+            |bot: &str| json!({"bot": bot, "event": "closed", "data": {"closed_ms": 2_000}});
+        // calc.docs closes as the stream goes; calc.api closes and a turn
+        // opens it again.
+        service.bounced(&closed("calc.docs"), true);
+        service.bounced(&closed("calc.api"), true);
+        service.bounced(&ev("calc.api", 2, "accepted", json!({})), true);
+        assert!(service.closed_now("calc.old") && service.closed_now("calc.docs"));
+        assert!(!service.closed_now("calc.fix") && !service.closed_now("calc.api"));
+        for (turn, end) in [
+            (4, json!({"status": "interrupted"})),
+            (6, json!({"status": "failed", "error": "provider_http_400"})),
+        ] {
+            // One turn carries a message from each: only the open ones are
+            // told, the closed ones get nothing that would open them.
+            service.bounced(
+                &ev("calc.lead", turn, "accepted", from("calc.old", 3)),
+                true,
+            );
+            for (sender, id) in [("calc.fix", 4), ("calc.docs", 5), ("calc.api", 6)] {
+                let mut steered = json!({"bot": "calc.lead", "turn": turn,
+                    "message": turn + id, "event": "steered", "data": {"message": turn + id}});
+                steered["data"]["from"] = from(sender, id)["from"].clone();
+                service.bounced(&steered, true);
+            }
+            let told = service.bounced(&ev("calc.lead", turn, "turn_finished", end), true);
+            let to: Vec<&str> = told.iter().map(|(to, ..)| to.as_str()).collect();
+            assert_eq!(to, ["calc.fix", "calc.api"]);
+        }
+        // A message that ends in line, never taken: the same.
+        let mut queued = in_line("calc.lead", 9, "queued", json!({}));
+        queued["data"]["from"] = from("calc.old", 3)["from"].clone();
+        service.bounced(&queued, true);
+        let mut ended = in_line(
+            "calc.lead",
+            9,
+            "message_ended",
+            json!({"status": "withdrawn", "error": "withdrawn"}),
+        );
+        ended["data"]["from"] = from("calc.old", 3)["from"].clone();
+        assert!(service.bounced(&ended, true).is_empty());
+        // Opened again by a turn of its own, it is told as before.
+        service.bounced(&ev("calc.old", 7, "accepted", json!({})), true);
+        service.bounced(&ev("calc.lead", 10, "accepted", from("calc.old", 3)), true);
+        let failed = json!({"status": "failed", "error": "provider_http_400"});
+        let told = service.bounced(&ev("calc.lead", 10, "turn_finished", failed), true);
+        assert_eq!(told.len(), 1);
+        // Deleted and made again under the name, it is as its record shows.
+        service.bounced(&closed("calc.fix"), true);
+        assert!(service.closed_now("calc.fix"));
+        service.bounced(
+            &json!({"bot": "calc.fix", "event": "deleted", "data": {}}),
+            true,
+        );
+        assert!(!service.closed_now("calc.fix"));
+    }
+
+    #[tokio::test]
     async fn a_message_a_failed_turn_never_carried_out_goes_back_to_its_sender() {
         let mut service = service(PathBuf::from("/nonexistent"), &[]);
         let from = |bot: &str| json!({"from": {"bot": bot, "turn": 1, "bot_id": 7}});
@@ -5572,6 +5682,7 @@ mod tests {
                     .map(|r| (r["name"].as_str().unwrap().to_owned(), r.clone()))
                     .collect(),
             ),
+            closes: HashMap::new(),
             subscribers: HashMap::new(),
             files: subs::Read::default(),
             read_at: HashMap::new(),
