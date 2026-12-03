@@ -267,9 +267,13 @@ fn bounce_note(bot: &str, turn: i64, error: &str) -> String {
 /// for.
 const REPLY_NODES: usize = 30;
 
-/// The last thing the task said in its turn `turn`, read back from where
-/// the turn left its history, its checkpoint `node`, not from wherever it
-/// has moved on to.
+/// What the task said to end its turn `turn`, read back from where the
+/// turn left its history, its checkpoint `node`, not from wherever it has
+/// moved on to. A turn that completed ended on its final message, its
+/// checkpoint: that message is its reply, and an empty one is no words,
+/// whatever the turn wrote before it. One that failed or was stopped may
+/// end anywhere: its last words before the stop are looked for among its
+/// nodes.
 async fn reply_text(
     client: &Client,
     task: &str,
@@ -287,16 +291,13 @@ async fn reply_text(
             })
             .map(|item| crate::text(&item))
     };
-    // A turn that completed ended on its reply, its checkpoint: one read,
-    // where a busy fleet's every read waits its turn.
-    if completed
-        && let Some(node) = node
-        && let Ok(read) = (client)
+    // One read, where a busy fleet's every read waits its turn.
+    if completed && let Some(node) = node {
+        let read = client
             .request("history_items", json!({"bot": task, "nodes": [node]}))
             .await
-        && let Some(text) = said(&read)
-    {
-        return Some(text);
+            .ok()?;
+        return Some(said(&read).unwrap_or_default());
     }
     let page = client
         .request(
@@ -4490,6 +4491,51 @@ mod tests {
         let read = reply_text(&client, "calc.fix", 4, Some(41), false).await;
         assert_eq!(read.as_deref(), Some("Earlier."));
         assert_eq!(*asked.lock().unwrap(), ["history_nodes", "history_items"]);
+    }
+
+    /// A turn that wrote a long text, called a tool, then ended on an empty
+    /// message completed with no words: its earlier text is not its reply.
+    /// One that failed after the same text keeps it, its last words.
+    #[tokio::test]
+    async fn a_completed_turn_that_ends_on_an_empty_message_replies_nothing() {
+        let long = "x".repeat(100_000);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = asked.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            kept.lock()
+                .unwrap()
+                .push(request["op"].as_str().unwrap_or_default().to_owned());
+            let item = |node: i64| match node {
+                40 => json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": long}]}),
+                41 => json!({"type": "function_call", "call_id": "c1", "name": "shell",
+                    "arguments": "{}"}),
+                42 => json!({"type": "function_call_output", "call_id": "c1", "output": "ok"}),
+                44 => json!({"type": "reasoning", "summary": []}),
+                _ => json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": ""}]}),
+            };
+            match request["op"].as_str() {
+                Some("history_nodes") => json!({"nodes": [{"node": 43, "turn": 4},
+                    {"node": 42, "turn": 4}, {"node": 41, "turn": 4}, {"node": 40, "turn": 4}]}),
+                _ => {
+                    let nodes = (request["nodes"].as_array().into_iter().flatten())
+                        .filter_map(Value::as_i64)
+                        .map(|node| json!({"node": node, "item": item(node)}));
+                    json!({"items": nodes.collect::<Vec<_>>()})
+                }
+            }
+        })
+        .await;
+        let read = reply_text(&client, "calc.fix", 4, Some(43), true).await;
+        assert_eq!(read.as_deref(), Some(""));
+        assert_eq!(*asked.lock().unwrap(), ["history_items"]);
+        // A turn whose last call wrote only reasoning reads the same.
+        let read = reply_text(&client, "calc.fix", 4, Some(44), true).await;
+        assert_eq!(read.as_deref(), Some(""));
+        // A turn that failed may end anywhere: its last words are its own.
+        let read = reply_text(&client, "calc.fix", 4, None, false).await;
+        assert_eq!(read.map(|text| text.len()), Some(100_000));
     }
 
     #[tokio::test]
