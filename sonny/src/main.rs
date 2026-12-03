@@ -42375,8 +42375,9 @@ mod tests {
     }
 
     /// A question a task asked and goes on working past is read as its
-    /// call completes, not held back for the turn's end; a read the
-    /// person's words overtook is not shown.
+    /// call completes, not held back for the turn's end, the one it had
+    /// open shown meanwhile; a read the person's words overtook is not
+    /// taken.
     #[tokio::test]
     async fn a_task_s_question_is_read_as_asked_unless_answered_meanwhile() {
         let (client, events) = project_waiting().await;
@@ -42391,9 +42392,16 @@ mod tests {
         let ask = json!({"name": "ask", "call_id": "q2", "arguments": "{}"});
         fleet.event(&event("tool_started", 3, ask.clone()));
         fleet.event(&event("tool_completed", 3, json!({"call_id": "q2"})));
-        assert!(!asking(&fleet), "not read yet");
+        // Not read yet: the question it had open stays shown meanwhile,
+        // as a new one leaves the oldest open the oldest.
+        assert!(asking(&fleet), "the older question stays");
+        assert!(fleet.needs.unsure("calc.new"), "not read yet");
         fleet.rescan_through().await;
         assert!(asking(&fleet), "read while the turn goes on");
+        assert!(
+            !fleet.needs.unsure("calc.new"),
+            "read while the turn goes on"
+        );
         // Asked again, and answered while the read is out.
         fleet.event(&event(
             "tool_started",
@@ -42405,8 +42413,13 @@ mod tests {
         fleet.event(&event("steered", 3, json!({"message": 5})));
         let read = fleet.rescanning.take().unwrap().await.unwrap();
         fleet.rescanned(read);
-        assert!(!asking(&fleet), "the answer stands");
-        assert!(fleet.needs.unsure("calc.new"), "the turn's end reads it");
+        // What was read before the person's words is not taken: what
+        // they answered, the read they started says.
+        assert!(
+            fleet.needs.unsure("calc.new"),
+            "the read the words overtook is not taken"
+        );
+        assert!(asking(&fleet), "the question shown before stays until then");
     }
 
     /// An outer lead's footer counts the questions its window shows from
