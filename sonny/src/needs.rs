@@ -404,21 +404,36 @@ pub async fn steps_before(client: &Client, bot: &str, entry: &Value) -> Vec<Valu
     };
     let mut items = Vec::new();
     for call in calls.iter().filter_map(Value::as_str) {
-        let mut asked = json!({"bot": bot, "node": node, "call_id": call, "names": DRAWN_STEPS});
-        loop {
-            let Ok(page) = client.request("step_calls", asked.clone()).await else {
-                break;
-            };
-            for step in page["steps"].as_array().into_iter().flatten() {
-                items.extend(step_items(step, call));
-            }
-            match page["next_after"].as_i64() {
-                Some(after) => asked["after"] = json!(after),
-                None => break,
-            }
-        }
+        let asked = json!({"bot": bot, "node": node, "call_id": call, "names": DRAWN_STEPS});
+        items.extend(kept_steps(client, asked, call).await);
     }
     items
+}
+
+/// The items of the steps call `call` of `turn` ran, as [`steps_before`]
+/// reads them at its node: for a call a message lifted, whose steps are
+/// kept when its wait ends.
+pub async fn steps_of_turn(client: &Client, bot: &str, turn: i64, call: &str) -> Vec<Value> {
+    let asked = json!({"bot": bot, "turn": turn, "call_id": call, "names": DRAWN_STEPS});
+    kept_steps(client, asked, call).await
+}
+
+/// The items of the steps `asked` reads of call `call`, page by page; as
+/// far as it read when a read fails.
+async fn kept_steps(client: &Client, mut asked: Value, call: &str) -> Vec<Value> {
+    let mut items = Vec::new();
+    loop {
+        let Ok(page) = client.request("step_calls", asked.clone()).await else {
+            return items;
+        };
+        for step in page["steps"].as_array().into_iter().flatten() {
+            items.extend(step_items(step, call));
+        }
+        match page["next_after"].as_i64() {
+            Some(after) => asked["after"] = json!(after),
+            None => return items,
+        }
+    }
 }
 
 /// A kept step of call `of`, as the items of a call the model made: its

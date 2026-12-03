@@ -15690,6 +15690,9 @@ impl App {
                 let key = (self.bot.clone(), turn.unwrap_or(-1), id.to_owned());
                 wants.verdicts = self.verdicts_to_read(vec![key]);
             }
+            "lifted_ended" if data["stepped"] == true => {
+                wants.steps = turn.map(|turn| (turn, id.to_owned()));
+            }
             _ => {}
         }
         wants
@@ -16287,8 +16290,9 @@ impl App {
                     }
                 } else {
                     // What its script did that the window shows, first,
-                    // as it ran first.
-                    if data["node"].is_i64() {
+                    // as it ran first. One a message lifted is drawn when
+                    // its wait ends, its steps kept then.
+                    if data["node"].is_i64() && data["stepped"] == true {
                         self.draw_steps(id, turn, &read.items);
                     }
                     // Taken: the margin shows it, once.
@@ -16357,6 +16361,12 @@ impl App {
                     }
                 }
                 (self.approvals).retain(|call| call["handle"] != data["handle"]);
+                // What its script did that the window shows, all of it,
+                // the steps before it yielded and after.
+                if data["stepped"] == true {
+                    let id = data["call_id"].as_str().unwrap_or("");
+                    self.draw_steps(id, turn, &read.items);
+                }
             }
             "turn_waiting" => {
                 if let Some(running) = &mut self.running
@@ -27739,6 +27749,9 @@ struct Wants {
     prompt: Option<i64>,
     /// Verdicts of calls written out here, from the audit trail.
     verdicts: Vec<(CallKey, i64)>,
+    /// The steps this call of this turn ran that the window draws: one a
+    /// message lifted, whose steps are kept when it ends.
+    steps: Option<(i64, String)>,
 }
 
 impl Wants {
@@ -27749,6 +27762,7 @@ impl Wants {
             || self.record
             || self.prompt.is_some()
             || !self.verdicts.is_empty()
+            || self.steps.is_some()
     }
 
     async fn read(self, client: Arc<Client>, bot: String) -> Read {
@@ -27760,6 +27774,9 @@ impl Wants {
         }
         if let Some(id) = &self.call {
             read.call = read_call(&client, &bot, id).await;
+        }
+        if let Some((turn, call)) = &self.steps {
+            read.items = needs::steps_of_turn(&client, &bot, *turn, call).await;
         }
         if let Some(turn) = self.approvals {
             read.approvals = read_approvals(client.clone(), bot.clone(), turn).await;
@@ -37352,6 +37369,52 @@ mod tests {
         let drawn = drawn(&mut app);
         assert!(drawn.contains(&"   👍 ".to_owned()), "{drawn:?}");
         assert!(!drawn.iter().any(|line| line.contains('🎉')), "{drawn:?}");
+    }
+
+    #[tokio::test]
+    async fn a_yielded_script_s_steps_are_drawn_when_its_wait_ends() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering(move |asked| {
+            seen.lock().unwrap().push(asked.clone());
+            match asked["op"].as_str() {
+                Some("step_calls") => json!({"steps": [
+                    {"id": 1, "call_id": "c9/1", "name": "react",
+                     "arguments": "{\"emoji\":\"👍\"}", "output": "Done.", "failed": false},
+                    {"id": 2, "call_id": "c9/2", "name": "react",
+                     "arguments": "{\"emoji\":\"🎉\"}", "output": "Done.", "failed": false}],
+                    "next_after": null}),
+                _ => json!({"items": []}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        let reads = |asked: &std::sync::Mutex<Vec<Value>>| -> Vec<Value> {
+            (asked.lock().unwrap().iter())
+                .filter(|asked| asked["op"] == "step_calls")
+                .cloned()
+                .collect()
+        };
+        // Its yield answers the call, told as one that ran no steps yet:
+        // nothing of its script is read or drawn.
+        app.daemon(json!({"event": "tool_completed", "bot": "b", "turn": 3,
+            "data": {"call_id": "c9", "node": 7, "output": "yielded"}}))
+            .await;
+        assert!(reads(&asked).is_empty());
+        assert!(app.bot_reactions.is_empty());
+        // Its wait ends: every step it ran, before its yield and after, is
+        // read by its turn and drawn once.
+        app.daemon(json!({"event": "lifted_ended", "bot": "b", "turn": 3,
+            "data": {"call_id": "c9", "handle": "proc:4", "outcome": "answered",
+                "failed": false, "stepped": true}}))
+            .await;
+        let read = reads(&asked);
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert_eq!(
+            (&read[0]["turn"], &read[0]["call_id"], read[0].get("node")),
+            (&json!(3), &json!("c9"), None)
+        );
+        assert_eq!(app.bot_reactions, ["👍", "🎉"]);
     }
 
     #[tokio::test]

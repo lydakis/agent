@@ -15312,3 +15312,62 @@ The four standard daemon screens ran in two rounds with reversed build order. Ad
 | footprint, idle RSS, MiB | 14.25 | 14.156 |
 | footprint, per idle bot, KiB | 2.672 | 2.848 |
 | lifecycle, p95 turn, ms | 602.174 | 596.76 |
+
+## A script's steps kept in history (Dec 2 feedback, item 10)
+
+2026-12-03. Every step a script runs is kept beside its call: a client's as
+it is decided, a daemon's held by the store's writer until its call ends and
+then written with the call's end, one write for all of them. `step_open` and
+`step_close` keep their savepoint statements and the turn-status read
+prepared. Objective: a script's steps can be read back and drawn. Guardrails:
+no step's commit grows, the store does the same work per ordinary turn, and
+nothing past noise on the perf gate set or the step fleet.
+
+Perf gate set, as the Perf workflow ran it on this change (5f3cd08) against
+its base, main 05ab788: GitHub's ubuntu-24.04 runner, two alternating rounds
+per side, medians.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 40.781 | 40.319 | -1.1% |
+| admission | burst submit p99, ms | 4.912 | 4.985 | +1.5% |
+| completion | release to terminal p99, ms | 12.101 | 12.335 | +1.9% |
+| footprint | idle RSS, MiB | 18.371 | 18.369 | -0.0% |
+| footprint | per idle bot, KiB | 2.046 | 1.932 | -5.6% |
+| footprint | RSS after a turn each, MiB | 33.701 | 38.355 | +13.8% |
+| footprint | CPU per turn, ms | 1.049 | 1.047 | -0.2% |
+| footprint | written to disk per turn, KiB | 45.678 | 48.712 | +6.6% |
+| lifecycle | CPU, s | 0.605 | 0.6 | -0.8% |
+| lifecycle | p95 turn, ms | 577.6 | 578.43 | +0.1% |
+| lifecycle | peak RSS, MiB | 27.328 | 27.938 | +2.2% |
+
+- **The footprint's two rows are noise.** Its RSS after the turns is the
+  allocator's high-water mark: the runner's four head runs read 34.1 to 39.9
+  MiB against base's 33.4 to 34.5, and its warmups 42.1 to 46.9 on both
+  sides. Written per turn follows how turns fell into group commits (0.25 to
+  0.37 commits a turn), not what they wrote: store jobs per turn were 6.011
+  on both, and the store grew 8 to 10 KiB a turn on both. The same screen on
+  an earlier cut of this change (877248a) read RSS after the turns 10.9%
+  below base and written per turn 1.5% below.
+- **Rerun here,** a 4-CPU Linux container, glibc's allocator, the two
+  daemons alternated three rounds of two runs each: RSS after the turns
+  median 34.8 MiB on both (base 33.3 to 36.0, head 32.7 to 36.1), written per
+  turn 44.0 and 44.2 KiB, CPU per turn 0.88 and 0.90 ms (ranges overlap),
+  store jobs per turn 6.01 on both.
+
+`bench.steps_fleet`, the busiest daemon-step bench: 30 agents each run a
+1,000-step script of `echo` steps at once, 30,000 steps, all held until
+their calls end, saturating the store's writer. Same container, rounds
+alternating branch and main.
+
+| Agents | Steps/s, branch | Steps/s, main | p50 ms, branch / main | p99 ms, branch / main |
+|---|---|---|---|---|
+| 50 (3 rounds) | 3,784 · 3,735 · 3,721 (avg 3,747) | 3,722 · 3,660 · 3,597 (avg 3,660) | 7.39 / 7.50 | 13.9 / 15.0 |
+| 5,000 (5 rounds) | 3,620 · 3,643 · 3,651 · 3,578 · 3,706 (avg 3,640) | 3,659 · 3,716 · 3,576 · 3,569 · 3,598 (avg 3,624) | 7.61 / 7.57 | 14.2 / 14.8 |
+
+- Daemon RSS at the fleet's peak is 33.4 MiB against main's 29.1, about
+  4 MiB for 30,000 held steps (1.26 MB of their words); a first layout with
+  five allocations a step peaked at 78 to 106 MiB, so each held step is one.
+- The store is 1.1 MB larger, the 30,000 kept steps.
+- Writing each daemon step as it ended, an earlier layout, cost 3 to 9% at
+  this load, about 7 µs of writer time per extra statement.

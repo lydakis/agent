@@ -3563,13 +3563,10 @@ impl Caller {
             .await
             .map_err(|e| e.to_string())
             .and_then(|called| called);
-        drop(waiting);
         if let Some((steps, step)) = allowed {
-            let failed = !matches!(&result, Ok(called) if !called.is_error);
-            let read = words_read(&result);
-            self.host
-                .spawn(async move { steps.ran_saying(step, failed, Some(read)).await });
+            self.told(steps, step, &result).await;
         }
+        drop(waiting);
         result
     }
 }
@@ -3653,12 +3650,27 @@ impl Caller {
             .await
             .map_err(|e| e.to_string())
             .and_then(|called| called);
+        self.told(steps, step, &result).await;
         drop(waiting);
-        let failed = !matches!(&result, Ok(called) if !called.is_error);
-        let read = words_read(&result);
-        self.host
-            .spawn(async move { steps.ran_saying(step, failed, Some(read)).await });
         result
+    }
+
+    /// Tell the daemon how a step ended, and wait until it has it, so the
+    /// script hears its answer, and its call can end, only once the step's
+    /// result is kept. Told on the host's runtime, where its connection
+    /// lives, so a script stopped meanwhile still tells it.
+    async fn told(
+        &self,
+        steps: Arc<Steps>,
+        step: String,
+        result: &Result<crate::mcp::Called, String>,
+    ) {
+        let failed = !matches!(result, Ok(called) if !called.is_error);
+        let read = words_read(result);
+        let telling = self
+            .host
+            .spawn(async move { steps.ran_saying(step, failed, Some(read)).await });
+        let _ = telling.await;
     }
 }
 
