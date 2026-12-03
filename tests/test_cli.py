@@ -1266,6 +1266,35 @@ class SocketAndCliTests(ModelFixture):
         self.assertNotEqual(kept.returncode, 0)
         self.assertIn('unsupported_tool_set', kept.stderr + kept.stdout)
 
+    def test_a_profile_takes_away_what_its_disallowed_tools_name(self):
+        roles = self.path / '.agents' / 'agents'
+        roles.mkdir(parents=True)
+        (roles / 'lean.md').write_text('---\ndisallowedTools: [shell, memory]\n---\nLean.\n')
+        self.agent('run', *self.common, '--new', '--bot', 'p.first', 'hello')
+        control = Connection(self.socket)
+        self.addCleanup(control.close)
+        declare = [{'name': 'ask', 'description': 'Ask.', 'parameters': {'type': 'object'}},
+                   {'name': 'memory', 'description': 'Notes.', 'parameters': {'type': 'object'},
+                    'answered_by': 'sonny', 'inherit': 2}]
+        made = control.request('create', bot='p.lead', workspace=str(self.path), declare=declare,
+                               model='openai/synthetic-model', tools=['echo', 'shell'])
+        self.assertIn('result', made, made)
+        inspect = lambda bot: control.request('inspect', bot=bot)['result']
+        declared = lambda bot: {tool['name']: tool.get('inherit', True) for tool in inspect(bot).get('declared') or []}
+        plain = self.common[:6]
+        # Without --tools: none the profile names, the daemon's or its maker's.
+        self.agent('run', *plain, '--profile', 'lean', '--new', '--created-by', 'p.lead', '--bot', 'p.lean',
+                   '--detach', 'hi')
+        self.assertNotIn('shell', inspect('p.lean')['tools'])
+        self.assertEqual(declared('p.lean'), {'ask': True})
+        # With --tools: those named, less those it names.
+        self.agent('run', *plain, '--profile', 'lean', '--tools', 'echo,shell,memory', '--new',
+                   '--created-by', 'p.lead', '--bot', 'p.named', '--detach', 'hi')
+        self.assertEqual((inspect('p.named')['tools'], declared('p.named')), (['echo'], {}))
+        # Made by no agent: the daemon's tools alone, less those it names.
+        self.agent('run', *self.common, '--profile', 'lean', '--new', '--bot', 'p.alone', '--detach', 'hi')
+        self.assertEqual(inspect('p.alone')['tools'], ['echo'])
+
     def test_a_client_makes_a_bot_for_another_while_the_prompt_stays_its_own(self):
         # As Sonny's /new starts a task for the lead in its window: the task
         # is the lead's, by its id, and what it was told has no bot author.
@@ -1581,6 +1610,34 @@ class SocketAndCliTests(ModelFixture):
             self.assertEqual((usage.returncode, json.loads(usage.stderr)['error']), (2, 'usage'), flags)
         self.assertEqual(json.loads(self.agent('audit', *store, 'trim', '--older-than', '0s').stdout)['trimmed'], 2)
         self.assertEqual(audit(), [])
+
+    def test_a_store_shrinks_by_hand_from_an_agent_s_shell_too(self):
+        self.agent('run', *self.common, '--new', '--bot', 'Bob', 'shell:seq 1 2000')
+        store = ['--store', str(self.store)]
+        # A week passes for Bob, so packing finds him due.
+        import sqlite3
+        conn = sqlite3.connect(self.store)
+        conn.execute('UPDATE bots SET last_finished_ms=last_finished_ms-8*86400000')
+        conn.commit()
+        conn.close()
+        plan = json.loads(self.agent('store', *store, 'shrink', '--dry-run').stdout)
+        self.assertEqual(plan['due_bots'], 1)
+        self.assertTrue(plan['room'])
+        self.assertEqual(sum(need['bytes'] for need in plan['needs']), 2 * plan['used_bytes'])
+        # An agent may run it from its own shell; it says first what it will do.
+        shrunk = self.agent('sandbox', *store, '--bot', 'Bob', '--', '/bin/sh', '-c',
+                            '"$AGENT_BIN" store shrink')
+        self.assertIn('agent: shrinking a ', shrunk.stderr)
+        result = json.loads(shrunk.stdout)
+        self.assertEqual(result['packed_bots'], 1)
+        self.assertGreater(result['packed_items'], 0)
+        # A new store's pages may all still be in its WAL, which the shrink empties.
+        self.assertLessEqual(result['bytes_after'] + result['wal_bytes_after'],
+                             result['bytes_before'] + result['wal_bytes_before'])
+        self.assertEqual(json.loads(self.agent('store', *store, 'shrink', '--dry-run').stdout)['due_bots'], 0)
+        for args in (('store',), ('store', 'pack'), ('store', 'shrink', 'now')):
+            usage = self.agent(*args, *store, check=False)
+            self.assertEqual((usage.returncode, json.loads(usage.stderr)['error']), (2, 'usage'), args)
 
     def test_large_shell_output_is_previewed_and_retained_as_an_artifact(self):
         run = self.agent('run', *self.common, '--new', '--bot', 'Bob',

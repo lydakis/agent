@@ -374,7 +374,8 @@ impl Requests for crate::Client {
 /// returned with `created: false`, its coordinator's row as the record, and
 /// nothing changed; a name another
 /// folder's coordinator holds is refused. A role that names no tools gets
-/// the default set for its model, from `providers` (`ready.providers`).
+/// the default set for its model, from `providers` (`ready.providers`);
+/// either way, none its `disallowed_tools` names.
 pub async fn create(
     daemon: &impl Requests,
     dir: &Path,
@@ -451,6 +452,13 @@ pub async fn create(
             tools => tools.clone(),
         },
     });
+    // Without the tools its role takes away, those named too.
+    if let (Some(tools), Some(taken)) = (
+        params["tools"].as_array_mut(),
+        policy["disallowed_tools"].as_array(),
+    ) {
+        tools.retain(|tool| !taken.contains(tool));
+    }
     if let Some(effort) = effort {
         params["effort"] = json!(effort);
     }
@@ -612,6 +620,36 @@ mod tests {
                 picks,
                 None,
             ))
+    }
+
+    #[test]
+    fn a_lead_goes_without_the_tools_its_role_takes_away() {
+        let picks = Picks {
+            model: Some("alpha/one".into()),
+            ..Default::default()
+        };
+        let tools = |policy: Value, name: &str| {
+            let dir = root(name);
+            let daemon = Fake::default();
+            make(&daemon, &dir, &policy, &picks).unwrap();
+            let calls = daemon.calls.lock().unwrap().clone();
+            calls[1].1["tools"].clone()
+        };
+        // Its model's defaults, or the role's own, but those taken away.
+        let defaults = tools(json!({"instructions": "r", "tools": null}), "taken-none");
+        assert!(defaults.as_array().unwrap().contains(&json!("write")));
+        let taken = tools(
+            json!({"instructions": "r", "tools": null, "disallowed_tools": ["write", "memory"]}),
+            "taken-defaults",
+        );
+        let mut expected = defaults.as_array().unwrap().clone();
+        expected.retain(|tool| tool != "write");
+        assert_eq!(taken, json!(expected));
+        let named = tools(
+            json!({"instructions": "r", "tools": ["read", "write"], "disallowed_tools": ["write"]}),
+            "taken-named",
+        );
+        assert_eq!(named, json!(["read"]));
     }
 
     #[test]

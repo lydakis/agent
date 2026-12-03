@@ -240,13 +240,21 @@ fn digest(text: &str) -> String {
 /// Tell `to` that `bot`'s turn its message started or joined ended
 /// without being carried out (`error`): a steer, read in its next model
 /// call or waking it when idle, as a trigger's failure is told. Its
-/// request id names the turn and who is told, so it is told once.
+/// request id names the turn and who is told, so it is told once. A
+/// sender the daemon lists closed right before is told nothing: a message
+/// to it would open it again.
 async fn tell_bounced(
     client: &Client,
     (to, to_id): (&str, Option<i64>),
     (bot, turn): (&str, i64),
     error: &str,
 ) -> agent_client::Result<()> {
+    // Unread for any other reason, it is told as before.
+    match closed(client, to, to_id).await {
+        Ok(true) => return Ok(()),
+        Err(error) if error.code == "daemon_disconnected" => return Err(error),
+        Ok(false) | Err(_) => {}
+    }
     let prompt = bounce_note(bot, turn, error);
     // Bounded whatever the names' lengths, as request ids are.
     let request_id = format!("bounce.{turn}.{}", digest(&format!("{bot}\n{turn}\n{to}")));
@@ -256,6 +264,20 @@ async fn tell_bounced(
         submit["bot_id"] = json!(id);
     }
     client.request("submit", submit).await.map(drop)
+}
+
+/// Whether the daemon lists `to` closed: its row alone, read by name. One
+/// listed under the name with another ID is not the sender, whom the
+/// submit then finds gone.
+async fn closed(client: &Client, to: &str, to_id: Option<i64>) -> agent_client::Result<bool> {
+    let page = (client)
+        .request("bots", json!({"names": [to], "limit": 1}))
+        .await?;
+    Ok((page["bots"].as_array().into_iter().flatten()).any(|bot| {
+        bot["name"] == to
+            && to_id.is_none_or(|id| bot["bot_id"].as_i64() == Some(id))
+            && !bot["closed_ms"].is_null()
+    }))
 }
 
 /// The words of a bounce: whose turn, and how it ended.
@@ -7695,6 +7717,90 @@ mod tests {
             }
         });
         (Client::connect(&socket).await.unwrap().0, got)
+    }
+
+    /// A daemon that lists `bots` by name from `rows` (a name it holds as
+    /// `null` refuses the read) and takes every submit, sending each on.
+    async fn lists(rows: Value) -> (Arc<Client>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lookout-lists-{}-{}",
+            std::process::id(),
+            STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (sent, got) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let asked: Value = serde_json::from_str(&line).unwrap();
+                let answer = match asked["op"].as_str() {
+                    Some("bots") => {
+                        let name = asked["names"][0].as_str().unwrap_or_default();
+                        match &rows[name] {
+                            Value::Null if rows.get(name).is_some() => json!({"id": asked["id"],
+                                "error": {"code": "store_busy"}}),
+                            Value::Null => json!({"id": asked["id"], "result": {"bots": []}}),
+                            row => json!({"id": asked["id"], "result": {"bots": [row]}}),
+                        }
+                    }
+                    _ => {
+                        let _ = sent.send(asked.clone());
+                        json!({"id": asked["id"], "result": {}})
+                    }
+                };
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        (Client::connect(&socket).await.unwrap().0, got)
+    }
+
+    #[tokio::test]
+    async fn a_closed_sender_is_never_bounced_and_stays_closed() {
+        let (client, mut got) = lists(json!({
+            "calc.old": {"name": "calc.old", "bot_id": 3, "closed_ms": 1_000},
+            "calc.fix": {"name": "calc.fix", "bot_id": 4},
+            // Made again under the name since it sent: another bot.
+            "calc.docs": {"name": "calc.docs", "bot_id": 9, "closed_ms": 1_000},
+            "calc.slow": null,
+        }))
+        .await;
+        // An interrupted turn and a failed one: only senders not closed
+        // are told, and a closed one gets nothing that would open it.
+        for (turn, error) in [(4, "interrupted"), (6, "provider_http_400")] {
+            for (to, id) in [
+                ("calc.old", Some(3)),
+                ("calc.fix", Some(4)),
+                ("calc.docs", Some(5)),
+                ("calc.gone", None),
+                ("calc.slow", Some(7)),
+            ] {
+                tell_bounced(&client, (to, id), ("calc.lead", turn), error)
+                    .await
+                    .unwrap();
+            }
+            let mut told = Vec::new();
+            while let Ok(submit) = got.try_recv() {
+                assert_eq!(submit["delivery"], "steer");
+                told.push(submit["bot"].as_str().unwrap().to_owned());
+            }
+            // A row it cannot read is told as before.
+            assert_eq!(told, ["calc.fix", "calc.docs", "calc.gone", "calc.slow"]);
+        }
     }
 
     /// `wake_sources`, and what the daemon answered it, if it sent.

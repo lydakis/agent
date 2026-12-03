@@ -29,10 +29,10 @@ pub use db::{
     Identity, Joined, Kept, Lapsed, Lifted, LiftedRun, Limit, LostRow, MAX_GATES, Messages,
     NEVER_ASKS, PROCESSES_PAGE, Pack, Packing, ParkedFallback, Plan, Planning, ProcessKind,
     ProcessesPage, Publication, QuoteRef, RESTART_LIMIT, RULES_JSON, Reclaim, Replaced, Resumed,
-    Room, SANDBOX, SETTINGS, Served, Settings, Shared, Spend, Started, Step, StepAsk, StepOpened,
-    Stepped, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget,
-    TurnOptions, UsageQuery, Waiting, Wake, Window, Work, cache_hit, glob, listed_command, share,
-    unserved,
+    Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable, Spend, Started, Step, StepAsk,
+    StepOpened, Stepped, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer, Translation,
+    TurnBudget, TurnOptions, UsageQuery, Waiting, Wake, Window, Work, cache_hit, glob,
+    listed_command, share, unserved,
 };
 
 type ReadJob = Box<dyn FnOnce(&Database) + Send>;
@@ -97,7 +97,7 @@ fn checkpoints(
                         {
                             short = counters.log.note(frames, copied) && copied < frames;
                         }
-                        counters.record("checkpoint", asked, started, found.is_err());
+                        counters.record("checkpoint", None, asked, started, found.is_err());
                         if short && !again {
                             again = true;
                             asked = std::time::Instant::now();
@@ -113,7 +113,9 @@ fn checkpoints(
                 place,
             );
         },
-        move |started, failed| own_counters.record("writer_checkpoint", started, started, failed),
+        move |started, failed| {
+            own_counters.record("writer_checkpoint", None, started, started, failed)
+        },
     )
 }
 
@@ -369,6 +371,7 @@ trait Job: Send {
     fn pruning_bot(&self) -> Option<&str>;
     fn error(&self) -> Option<&Error>;
     fn timing(&self) -> Timing;
+    fn who(&self) -> Option<&Who>;
     fn answer(self: Box<Self>, failure: Option<&Error>);
 }
 /// A job's clock readings, counted once its group is answered: when it was
@@ -389,6 +392,7 @@ struct Queued<F, T> {
     outcome: Option<Result<T>>,
     reply: oneshot::Sender<Result<T>>,
     timing: Timing,
+    who: Option<std::sync::Arc<Who>>,
 }
 impl<F, T> Job for Queued<F, T>
 where
@@ -413,6 +417,9 @@ where
     }
     fn timing(&self) -> Timing {
         self.timing
+    }
+    fn who(&self) -> Option<&Who> {
+        self.who.as_deref()
     }
     fn answer(self: Box<Self>, failure: Option<&Error>) {
         // A job's own error was decided against writes that the failed
@@ -453,26 +460,62 @@ struct Inner {
 }
 /// An operation slow enough to name, for `stats`: what it was, where it
 /// ran (a store job, a commit, or the service loop's hold on a request or
-/// a chore of its own), the program whose request it was, when it ended
-/// and how long it took.
+/// a chore of its own), the bot a store job's request named and the
+/// program whose request it was, when it ended and how long it took.
 #[derive(Clone)]
 struct Slow {
     at_ms: u64,
     op: &'static str,
     kind: &'static str,
+    bot: Option<String>,
     program: Option<String>,
     label: Option<String>,
     ns: u64,
+}
+/// Who asked for a store job: the bot its request names, when it names
+/// one, and the program of the session that sent it. It goes with the job
+/// and is read only when the job is slow, for its entry in `stats`.
+#[derive(Debug, Default)]
+pub struct Who {
+    pub bot: Option<Box<str>>,
+    pub program: Option<std::sync::Arc<str>>,
+}
+tokio::task_local! {
+    /// Who asked for the jobs queued in this scope: a request, around its
+    /// dispatch and the tasks that answer it.
+    static ASKED: Option<std::sync::Arc<Who>>;
+}
+/// Run `work` as asked by `who`: the store jobs it queues carry `who`.
+pub async fn asked_by<F: std::future::Future>(who: Who, work: F) -> F::Output {
+    ASKED.scope(Some(std::sync::Arc::new(who)), work).await
+}
+/// `work`, to run in a task of its own, its store jobs carrying who asked
+/// for this scope's.
+pub fn carry<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
+    ASKED.scope(asking(), work)
+}
+/// Who asked for the jobs queued now, if a request did. Not inlined: each
+/// of the many kinds of job queued would carry its own copy.
+#[inline(never)]
+fn asking() -> Option<std::sync::Arc<Who>> {
+    ASKED.try_with(Clone::clone).ok().flatten()
 }
 /// What counts as slow: a second.
 pub const SLOW_NS: u64 = 1_000_000_000;
 /// How many slow operations are kept.
 const SLOW_KEPT: usize = 100;
 impl Inner {
+    /// A store job that ran `ns`, asked for by `who`: kept when it is slow.
+    fn job(&mut self, op: &'static str, who: Option<&Who>, ns: u64) {
+        let bot = who.and_then(|who| who.bot.as_deref());
+        let program = who.and_then(|who| who.program.as_deref());
+        self.slow(op, "store", bot, program, None, ns);
+    }
     fn slow(
         &mut self,
         op: &'static str,
         kind: &'static str,
+        bot: Option<&str>,
         program: Option<&str>,
         label: Option<&str>,
         ns: u64,
@@ -493,6 +536,7 @@ impl Inner {
             at_ms,
             op,
             kind,
+            bot: bot.map(str::to_owned),
             program: program.map(str::to_owned),
             label: label.map(str::to_owned),
             ns,
@@ -559,6 +603,7 @@ impl Counters {
     fn record(
         &self,
         label: &'static str,
+        who: Option<&Who>,
         queued: std::time::Instant,
         started: std::time::Instant,
         storage_error: bool,
@@ -571,14 +616,14 @@ impl Counters {
             queued.elapsed().as_nanos() as u64,
             storage_error,
         );
-        inner.slow(label, "store", None, None, ran_ns);
+        inner.job(label, who, ran_ns);
     }
     /// A hold of the service loop, by a request from a session of
     /// `program` with `label`, or by the loop's own chore: kept when it is
     /// slow.
     pub fn held(&self, op: &'static str, program: Option<&str>, label: Option<&str>, ns: u64) {
         if ns >= SLOW_NS {
-            (self.inner.lock().unwrap()).slow(op, "loop", program, label, ns);
+            (self.inner.lock().unwrap()).slow(op, "loop", None, program, label, ns);
         }
     }
     /// The slow operations kept, the store's and the loop's together,
@@ -597,6 +642,9 @@ impl Counters {
             .map(|slow| {
                 let mut row = serde_json::json!({"at_ms": slow.at_ms, "op": slow.op,
                     "kind": slow.kind, "ms": slow.ns / 1_000_000});
+                if let Some(bot) = &slow.bot {
+                    row["bot"] = bot.as_str().into();
+                }
                 if let Some(program) = &slow.program {
                     row["program"] = program.as_str().into();
                 }
@@ -609,12 +657,16 @@ impl Counters {
     }
     /// A group whose callers are answered once this lock is released, with
     /// its COMMIT time when it began.
-    fn group(&self, jobs: impl Iterator<Item = Timing>, commit_ns: Option<u64>) {
+    fn group<'a>(
+        &self,
+        jobs: impl Iterator<Item = (Timing, Option<&'a Who>)>,
+        commit_ns: Option<u64>,
+    ) {
         let mut inner = self.inner.lock().unwrap();
         // A `stats` snapshot holding the lock delays every answer.
         let answered = std::time::Instant::now();
         let (mut oldest, mut size) = (0, 0);
-        for job in jobs {
+        for (job, who) in jobs {
             size += 1;
             let residence = answered.saturating_duration_since(job.queued).as_nanos() as u64;
             oldest = oldest.max(residence);
@@ -628,7 +680,7 @@ impl Counters {
                 residence,
                 job.storage_error,
             );
-            inner.slow(job.label, "store", None, None, ran_ns);
+            inner.job(job.label, who, ran_ns);
         }
         if let Some(commit_ns) = commit_ns {
             inner
@@ -636,7 +688,7 @@ impl Counters {
                 .entry("commit")
                 .or_default()
                 .add(0, commit_ns, commit_ns, false);
-            inner.slow("commit", "store", None, None, commit_ns);
+            inner.slow("commit", "store", None, None, None, commit_ns);
         }
         let groups = &mut inner.groups;
         groups.count += 1;
@@ -731,6 +783,7 @@ impl Slot<'_> {
                 ran_ns: None,
                 storage_error: false,
             },
+            who: asking(),
         }));
         Answer(receiver)
     }
@@ -742,6 +795,8 @@ pub struct Store {
     shared: std::sync::Arc<Shared>,
     path: std::sync::Arc<std::path::PathBuf>,
     counters: std::sync::Arc<Counters>,
+    /// Whether a shrink runs ([`Store::shrink`]): one at a time.
+    shrinking: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl From<rusqlite::Error> for Error {
@@ -1012,10 +1067,15 @@ impl Store {
                             // Counted before answering, so a caller's own job is
                             // in any stats it reads next; about a microsecond.
                             worker_counters.group(
-                                group.iter().map(|job| Timing {
-                                    storage_error: failure.is_some()
-                                        || job.error().is_some_and(|e| e.code == "storage_error"),
-                                    ..job.timing()
+                                group.iter().map(|job| {
+                                    let timing = Timing {
+                                        storage_error: failure.is_some()
+                                            || job
+                                                .error()
+                                                .is_some_and(|e| e.code == "storage_error"),
+                                        ..job.timing()
+                                    };
+                                    (timing, job.who())
                                 }),
                                 commit_ns,
                             );
@@ -1108,6 +1168,7 @@ impl Store {
                 shared,
                 path: std::sync::Arc::new(store_path),
                 counters,
+                shrinking: Default::default(),
             },
             publications,
         ))
@@ -1157,7 +1218,7 @@ impl Store {
         operation: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let store = self.clone();
-        tokio::spawn(async move { store.op(label, operation).await })
+        tokio::spawn(carry(async move { store.op(label, operation).await }))
             .await
             .map_err(|_| Error::new("storage_worker_failed"))?
     }
@@ -1255,6 +1316,250 @@ impl Store {
     ) -> Result<T> {
         self.op("other", operation).await
     }
+
+    /// What shrinking the store would do now and what it needs: the bots
+    /// it would pack, the disk its `VACUUM` writes beside the store and in
+    /// SQLite's temporary folder, what each has free (`free` reads a
+    /// folder's file system), and about how long it takes. Read on a
+    /// reader and off the runtime thread; nothing changes.
+    pub async fn shrink_plan(&self, now_ms: i64, free: Free) -> Result<ShrinkPlan> {
+        let found = self
+            .read("shrinkable", move |db| db.shrinkable(now_ms))
+            .await?;
+        let store = self.path.as_ref().clone();
+        tokio::task::spawn_blocking(move || ShrinkPlan::of(found, &store, free))
+            .await
+            .map_err(|_| Error::new("storage_worker_failed"))?
+    }
+
+    /// Shrink the store, losslessly: pack every bot due now, as packing
+    /// does when no turn runs, whether or not turns run, in its batches on
+    /// the store's threads; then, when the disk has room, rewrite the
+    /// file without the room left inside its pages (`VACUUM`), every
+    /// write waiting meanwhile. Refused (`store_shrink_no_room`) before it
+    /// changes anything when a file system it writes has less free than
+    /// it needs, and before the `VACUUM` when packing left less;
+    /// `store_shrink_running` while another runs. Today's packing, while
+    /// no turn runs, goes on as it does.
+    pub async fn shrink(&self, now_ms: i64, free: Free) -> Result<Shrunk> {
+        use std::sync::atomic::Ordering;
+        if self.shrinking.swap(true, Ordering::AcqRel) {
+            return crate::fail_with("store_shrink_running", "another shrink of this store runs");
+        }
+        struct Done(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _done = Done(self.shrinking.clone());
+        let started = std::time::Instant::now();
+        let before = self.shrink_plan(now_ms, free).await?;
+        before.room()?;
+        let (bytes_before, wal_bytes_before) = self.sizes().await?;
+        let mut shrunk = Shrunk {
+            bytes_before,
+            wal_bytes_before,
+            ..Shrunk::default()
+        };
+        // A pass from the first bot on, each batch one read and one job,
+        // as packing's own pass goes (`Database::to_pack`).
+        let mut from = 0;
+        let mut packed = std::collections::BTreeSet::new();
+        loop {
+            let read = self
+                .read("to_pack", move |db| db.to_pack(now_ms, from, true))
+                .await?;
+            let Pack::Batch(batch) = read else { break };
+            from = batch.bot_id();
+            shrunk.batches += 1;
+            match batch.unpacks() {
+                true => shrunk.unpacked_items += batch.items(),
+                false => {
+                    shrunk.packed_items += batch.items();
+                    packed.insert(from);
+                }
+            }
+            self.op("packed", move |db| db.packed(batch)).await?;
+        }
+        shrunk.packed_bots = packed.len();
+        shrunk.pack_ms = started.elapsed().as_millis() as u64;
+        let vacuum = std::time::Instant::now();
+        self.shrink_plan(now_ms, free).await?.room()?;
+        self.op("vacuum", |db| db.vacuum()).await?;
+        shrunk.vacuum_ms = vacuum.elapsed().as_millis() as u64;
+        (shrunk.bytes_after, shrunk.wal_bytes_after) = self.sizes().await?;
+        Ok(shrunk)
+    }
+
+    /// The store file's bytes and its WAL's, as `stats` reads them, off
+    /// the runtime's thread.
+    async fn sizes(&self) -> Result<(u64, u64)> {
+        let path = self.path.as_ref().clone();
+        tokio::task::spawn_blocking(move || {
+            let size = |suffix: &str| {
+                let mut name = path.as_os_str().to_owned();
+                name.push(suffix);
+                std::fs::metadata(name).map(|m| m.len()).unwrap_or(0)
+            };
+            (size(""), size("-wal"))
+        })
+        .await
+        .map_err(|_| Error::new("storage_worker_failed"))
+    }
+}
+
+/// A file system's free bytes, as a folder on it reads (`statvfs`), or
+/// `None` when it cannot be read.
+pub type Free = fn(&Path) -> Option<u64>;
+
+/// About how many bytes of plain items packing packs a second, and how
+/// many bytes of a store's used pages a `VACUUM` rewrites a second (its
+/// copy, then the WAL copied back): a 20.6 GB synthetic store packed 10.7
+/// GB of items in 494 s and rewrote its pages in 279 s, on a Linux
+/// container with 4 cores; smaller stores, whose pages the page cache
+/// holds, go faster (docs/DAEMON_MEASUREMENTS.md, "Shrinking the store by
+/// hand"). A shrink's estimate, never a limit.
+const PACK_BYTES_PER_SECOND: i64 = 20_000_000;
+const VACUUM_BYTES_PER_SECOND: i64 = 70_000_000;
+
+/// What a shrink would do and need (see [`Store::shrink_plan`]).
+#[derive(Clone, Debug)]
+pub struct ShrinkPlan {
+    pub found: Shrinkable,
+    /// Each file system the `VACUUM` writes: a folder on it, the bytes it
+    /// writes there at most, and the bytes free there now. Its temporary
+    /// copy goes to SQLite's temporary folder, and as much again goes
+    /// through the store's WAL beside it; both at most the bytes of the
+    /// pages that hold anything. One entry when they share a file system.
+    pub needs: Vec<Need>,
+    /// About how long packing and the `VACUUM` take, in milliseconds.
+    pub estimate_ms: i64,
+}
+#[derive(Clone, Debug)]
+pub struct Need {
+    pub folder: std::path::PathBuf,
+    pub bytes: u64,
+    pub free: Option<u64>,
+}
+impl ShrinkPlan {
+    fn of(found: Shrinkable, store: &Path, free: Free) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let used = found.used_bytes().max(0) as u64;
+        let beside = store.parent().unwrap_or(Path::new(".")).to_owned();
+        let temp = sqlite_temp_folder();
+        let device = |folder: &Path| std::fs::metadata(folder).map(|m| m.dev()).ok();
+        let needs = match device(&beside).is_some() && device(&beside) == device(&temp) {
+            true => vec![(beside, 2 * used)],
+            false => vec![(beside, used), (temp, used)],
+        };
+        let needs = (needs.into_iter())
+            .map(|(folder, bytes)| Need {
+                free: free(&folder),
+                folder,
+                bytes,
+            })
+            .collect();
+        let estimate_ms = found.due_bytes * 1000 / PACK_BYTES_PER_SECOND
+            + found.used_bytes() * 1000 / VACUUM_BYTES_PER_SECOND;
+        Ok(Self {
+            found,
+            needs,
+            estimate_ms,
+        })
+    }
+    /// Refused when a file system the `VACUUM` writes has less free than
+    /// it may write there, or its free room cannot be read.
+    pub fn room(&self) -> Result<()> {
+        for need in &self.needs {
+            if need.free.is_none_or(|free| free < need.bytes) {
+                return crate::fail_with(
+                    "store_shrink_no_room",
+                    format!(
+                        "shrinking needs up to {} bytes free on the file system of {}; it has {}",
+                        need.bytes,
+                        need.folder.display(),
+                        need.free
+                            .map_or("an unknown number".into(), |free| free.to_string()),
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "bytes": self.found.pages * self.found.page_size,
+            "used_bytes": self.found.used_bytes(),
+            "free_page_bytes": self.found.free_pages * self.found.page_size,
+            "due_bots": self.found.due_bots,
+            "due_bytes": self.found.due_bytes,
+            "needs": self.needs.iter().map(|need| serde_json::json!({
+                "folder": need.folder.to_string_lossy(),
+                "bytes": need.bytes,
+                "free": need.free,
+            })).collect::<Vec<_>>(),
+            "room": self.room().is_ok(),
+            "estimate_ms": self.estimate_ms,
+        })
+    }
+}
+
+/// What a shrink did.
+#[derive(Clone, Debug, Default)]
+pub struct Shrunk {
+    pub packed_bots: usize,
+    pub packed_items: usize,
+    /// Items of bots that worked again, unpacked on the way, as packing does.
+    pub unpacked_items: usize,
+    pub batches: usize,
+    pub bytes_before: u64,
+    pub wal_bytes_before: u64,
+    pub bytes_after: u64,
+    pub wal_bytes_after: u64,
+    pub pack_ms: u64,
+    pub vacuum_ms: u64,
+}
+impl Shrunk {
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "packed_bots": self.packed_bots,
+            "packed_items": self.packed_items,
+            "unpacked_items": self.unpacked_items,
+            "batches": self.batches,
+            "bytes_before": self.bytes_before,
+            "wal_bytes_before": self.wal_bytes_before,
+            "bytes_after": self.bytes_after,
+            "wal_bytes_after": self.wal_bytes_after,
+            "pack_ms": self.pack_ms,
+            "vacuum_ms": self.vacuum_ms,
+        })
+    }
+}
+
+/// Where SQLite on unix keeps a temporary file, such as a `VACUUM`'s
+/// copy: the first of `SQLITE_TMPDIR`, `TMPDIR`, /var/tmp, /usr/tmp and
+/// /tmp that is a folder it may write, else the current folder
+/// (`unixTempFileDir`; https://www.sqlite.org/tempfiles.html). The daemon
+/// sets no temporary folder of its own.
+pub fn sqlite_temp_folder() -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let named = ["SQLITE_TMPDIR", "TMPDIR"]
+        .into_iter()
+        .filter_map(|name| std::env::var_os(name).map(std::path::PathBuf::from));
+    let fixed = ["/var/tmp", "/usr/tmp", "/tmp"]
+        .into_iter()
+        .map(std::path::PathBuf::from);
+    named
+        .chain(fixed)
+        .find(|folder| {
+            folder.is_dir()
+                && std::ffi::CString::new(folder.as_os_str().as_bytes()).is_ok_and(|name| {
+                    // SAFETY: a NUL-terminated path the call only reads.
+                    unsafe { libc::access(name.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+                })
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
 /// Reads on the reader pool; see `Store::reader`.
@@ -1274,6 +1579,7 @@ impl Reader {
     ) -> Result<T> {
         let (sender, receiver) = oneshot::channel();
         let counters = self.counters.clone();
+        let who = asking();
         let queued = std::time::Instant::now();
         let pool = &self.reader.0;
         let place = (pool.room.clone().acquire_owned().await)
@@ -1284,6 +1590,7 @@ impl Reader {
                 let outcome = operation(db);
                 counters.record(
                     label,
+                    who.as_deref(),
                     queued,
                     started,
                     outcome.as_ref().is_err_and(|e| e.code == "storage_error"),
@@ -1310,7 +1617,7 @@ mod tests {
         counters.held("interrupt", Some("sonny"), Some("Ada"), 9_700_000_000);
         // A stall's worth of slow store jobs after it.
         for _ in 0..SLOW_KEPT + 5 {
-            (counters.inner.lock().unwrap()).slow("resume", "store", None, None, SLOW_NS);
+            (counters.inner.lock().unwrap()).job("resume", None, SLOW_NS);
         }
         let slow = counters.slow();
         let slow = slow.as_array().unwrap();
@@ -2380,6 +2687,7 @@ mod tests {
             shared: Arc::default(),
             path: Arc::new(std::path::PathBuf::new()),
             counters: Arc::default(),
+            shrinking: Arc::default(),
         };
         let _first = store.queue("first", |_| Ok(())).await.unwrap();
         // A full queue: a caller cancelled while waiting still holds what
@@ -2406,6 +2714,7 @@ mod tests {
             shared: Arc::default(),
             path: Arc::new(std::path::PathBuf::new()),
             counters: Arc::default(),
+            shrinking: Arc::default(),
         };
         let start = Arc::new(Barrier::new(2));
         std::thread::scope(|scope| {
@@ -2417,6 +2726,7 @@ mod tests {
                     let now = std::time::Instant::now();
                     counters.record(
                         if index % 2 == 0 { "read" } else { "write" },
+                        None,
                         now,
                         now,
                         index % 3 == 0,

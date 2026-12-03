@@ -3408,9 +3408,9 @@ impl Identity {
 /// The bots columns an `Identity` is read from: a change to any of them,
 /// or the bot's deletion, makes its kept identity stale.
 const IDENTITY_TRIGGERS: &str = "
-    CREATE TEMP TRIGGER identity_updated AFTER UPDATE OF name,id,workspace,allowed,declared,settings
+    CREATE TEMP TRIGGER IF NOT EXISTS identity_updated AFTER UPDATE OF name,id,workspace,allowed,declared,settings
         ON main.bots BEGIN SELECT agent_identity_changed(OLD.id); END;
-    CREATE TEMP TRIGGER identity_deleted AFTER DELETE ON main.bots
+    CREATE TEMP TRIGGER IF NOT EXISTS identity_deleted AFTER DELETE ON main.bots
         BEGIN SELECT agent_identity_changed(OLD.id); END;";
 /// Held verdicts as a listing sees them: the worker's own, in the group in
 /// progress, or the copy of its last commit's, on a reader.
@@ -4100,6 +4100,36 @@ impl Packing {
     pub fn bot_id(&self) -> i64 {
         self.bot_id
     }
+    /// How many items it packs, or unpacks.
+    pub fn items(&self) -> usize {
+        self.items.len()
+    }
+    /// Whether it unpacks a woken bot's items.
+    pub fn unpacks(&self) -> bool {
+        self.unpack
+    }
+}
+/// The store as a shrink (`store_shrink`) finds it, read on a reader: its
+/// pages, and the bots packing would pack now with the bytes of their
+/// items still plain.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shrinkable {
+    pub page_size: i64,
+    pub pages: i64,
+    /// Pages free inside the file, which a `VACUUM` gives back.
+    pub free_pages: i64,
+    pub due_bots: i64,
+    /// The bytes of the items of their histories not yet packed, from
+    /// `total_bytes`: what packing reads, a fork's inherited part counted
+    /// with it, pictures left out.
+    pub due_bytes: i64,
+}
+impl Shrinkable {
+    /// The bytes of the pages that hold anything: the most a `VACUUM`
+    /// writes, both into its temporary copy and back through the WAL.
+    pub fn used_bytes(&self) -> i64 {
+        (self.pages - self.free_pages) * self.page_size
+    }
 }
 /// What a process row runs: a background command, a terminal, or a
 /// detached command.
@@ -4408,9 +4438,13 @@ impl Database {
         )?;
         conn.execute_batch(&format!("PRAGMA journal_size_limit={WAL_KEPT};"))?;
         // An older store is copied and the copy checked before migrating,
-        // so a release can go back to the store as it was.
+        // so a release can go back to the store as it was, unless every
+        // step it takes only adds ([`ADDS_ONLY`]): release/store_down.py
+        // takes those back with nothing lost.
         if version != 0 && version < Self::SCHEMA {
-            back_up(&conn, version)?;
+            if !only_adds(version) {
+                back_up(&conn, version)?;
+            }
             // A migration that rebuilds a table others point at runs with
             // foreign keys off, as SQLite's rebuild steps ask, and checks
             // them itself before it commits. Off only outside a transaction.
@@ -17124,6 +17158,66 @@ impl Database {
         tx.commit()?;
         Ok(held)
     }
+    /// What a shrink would find now (see [`Shrinkable`]): the bots packing
+    /// would pack, by the rule [`Self::to_pack`] uses when no turn runs.
+    pub fn shrinkable(&self, now_ms: i64) -> Result<Shrinkable> {
+        let pragma = |name: &str| -> Result<i64> {
+            Ok(self
+                .conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?)
+        };
+        let (due_bots, due_bytes) = self.conn.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(h.total_bytes-COALESCE(p.total_bytes,0)),0)
+             FROM bots b JOIN nodes h ON h.id=b.head LEFT JOIN nodes p ON p.id=b.packed_node
+             WHERE b.status!='deleting' AND b.running_turn IS NULL
+               AND b.head>COALESCE(b.packed_node,0) AND b.last_finished_ms<=?",
+            [now_ms - super::pack::IDLE_MS],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(Shrinkable {
+            page_size: pragma("page_size")?,
+            pages: pragma("page_count")?,
+            free_pages: pragma("freelist_count")?,
+            due_bots,
+            due_bytes,
+        })
+    }
+    /// Rewrite the file with no room left inside its pages (SQLite's
+    /// `VACUUM`), then copy the WAL back and empty it, as the one-time
+    /// rewrite at open does ([`incremental`]): lossless, one transaction
+    /// that a failure takes back whole. Its temporary copy goes to disk
+    /// (SQLite's temporary folder), never memory. The group this job is
+    /// in commits first, since a `VACUUM` runs outside any transaction,
+    /// and the jobs after it start a new one. Every write waits meanwhile.
+    pub fn vacuum(&mut self) -> Result<()> {
+        let grouped = self.in_group();
+        if grouped {
+            self.commit_group()?;
+        }
+        let vacuumed = self
+            .conn
+            .execute_batch("PRAGMA temp_store=FILE; VACUUM;")
+            .map_err(Error::from);
+        // Setting `temp_store` drops every TEMP object, the identity
+        // triggers among them: they go back whatever the VACUUM did.
+        let restored = self
+            .conn
+            .execute_batch("PRAGMA temp_store=MEMORY;")
+            .and_then(|()| self.conn.execute_batch(IDENTITY_TRIGGERS));
+        // A reader still on the old pages leaves the rest to the
+        // checkpoints that follow.
+        let copied = vacuumed.as_ref().ok().map(|()| {
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        });
+        if grouped {
+            self.begin_group()?;
+        }
+        vacuumed?;
+        restored?;
+        copied.transpose()?;
+        Ok(())
+    }
     /// How many commands run now: a call a message lifted that still
     /// waits for its verdict or its client's answer runs nothing here, and
     /// outlives a restart, so it is not one.
@@ -21910,6 +22004,14 @@ fn back_up(conn: &Connection, version: i32) -> Result<()> {
             })
             .map_err(|error| format!("could not create {}: {error}", path.display()))
     };
+    // Copying, checking and packing read the whole store before the
+    // daemon serves, so its output says so first, with the store's size.
+    let size = std::fs::metadata(&store).map_or(0, |meta| meta.len());
+    eprintln!(
+        "agent: copying the store ({}) before migrating it from schema {version} to {}",
+        store_size(size),
+        Database::SCHEMA
+    );
     let checked = private(&partial)
         .and_then(|_| {
             conn.execute("VACUUM INTO ?1", [partial.to_string_lossy()])
@@ -22001,6 +22103,29 @@ fn back_up(conn: &Connection, version: i32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A store's size as the copy line gives it: GB to one decimal from 1 GB,
+/// whole MB below.
+fn store_size(bytes: u64) -> String {
+    match bytes {
+        1_000_000_000.. => format!("{:.1} GB", bytes as f64 / 1e9),
+        _ => format!("{} MB", bytes.div_ceil(1_000_000)),
+    }
+}
+
+/// The schemas whose step from the one before only adds: tables, columns
+/// with a default or none, indexes, views or triggers, and nothing else.
+/// Nothing the store held changes, so the step's way back in
+/// release/store_down.py gives the store back as it was, and the daemon
+/// takes no copy before steps that are all named here. Each step is named
+/// here by whoever writes it, as it is written; a step not named here is
+/// copied before, as every step was.
+const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117];
+
+/// Whether every step from `from` to [`Database::SCHEMA`] only adds.
+fn only_adds(from: i32) -> bool {
+    (from + 1..=Database::SCHEMA).all(|schema| ADDS_ONLY.contains(&schema))
 }
 
 /// Bring an older versioned store forward to the current schema inside the
@@ -25455,6 +25580,35 @@ mod tests {
         assert_eq!(made.under(&sandboxed).outputs, creator.outputs);
     }
 
+    /// A step the daemon takes no copy before is one release/store_down.py
+    /// takes back: each named in [`ADDS_ONLY`] has its way back there.
+    #[test]
+    fn each_step_that_only_adds_has_its_way_back() {
+        let down = include_str!("../../release/store_down.py");
+        for &schema in ADDS_ONLY {
+            assert!(schema <= Database::SCHEMA, "{schema}");
+            assert!(
+                down.contains(&format!("def back_{schema}(conn)"))
+                    && down.contains(&format!("{schema}: back_{schema}")),
+                "schema {schema} only adds, so release/store_down.py takes it back"
+            );
+        }
+        // A step not named is copied before, whatever the steps after it.
+        assert!(!only_adds(113));
+        assert_eq!(
+            only_adds(Database::SCHEMA - 1),
+            ADDS_ONLY.contains(&Database::SCHEMA)
+        );
+    }
+
+    #[test]
+    fn the_copy_line_gives_the_store_s_size() {
+        assert_eq!(store_size(20_400_000_000), "20.4 GB");
+        assert_eq!(store_size(1_370_000_000), "1.4 GB");
+        assert_eq!(store_size(381_500_000), "382 MB");
+        assert_eq!(store_size(4096), "1 MB");
+    }
+
     #[test]
     fn one_bots_approvals_read_only_its_own_running_commands() {
         let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
@@ -25790,6 +25944,54 @@ mod tests {
         assert_eq!(held.verdicts(7, 1, "call").map(<[_]>::len), Some(1));
         // The call announced again since, under a new row: unanswered.
         assert!(held.verdicts(7, 2, "call").is_none());
+    }
+
+    #[test]
+    fn a_kept_identity_is_still_dropped_on_a_change_after_a_vacuum() {
+        // Setting `temp_store`, as the rewrite does, drops every TEMP
+        // trigger; the identity triggers come back.
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let shared = db.shared();
+        db.conn
+            .execute_batch(
+                "INSERT INTO bots(name,id,status,provider,family,model)
+                 VALUES ('Bob',7,'idle','openai','responses','m');
+                 INSERT INTO texts(id,digest,text) VALUES
+                    (1,'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','');
+                 INSERT INTO bot_instructions(id,instructions) VALUES (7,1)",
+            )
+            .unwrap();
+        let read = |db: &Database| Arc::new(Identity::from(db.inspect_id(7).unwrap()));
+        for (grouped, workspace) in [(false, "/one"), (true, "/two")] {
+            let generation = shared.identity(7).unwrap_err();
+            shared.know(generation, read(&db));
+            assert!(shared.identity(7).is_ok());
+            if grouped {
+                db.begin_group().unwrap();
+            }
+            db.vacuum().unwrap();
+            if !grouped {
+                db.begin_group().unwrap();
+            }
+            db.conn
+                .execute("UPDATE bots SET workspace=? WHERE id=7", params![workspace])
+                .unwrap();
+            db.commit_group().unwrap();
+            assert!(shared.identity(7).is_err(), "{workspace}");
+        }
+        // Twice in a row, and the triggers are there once each.
+        db.vacuum().unwrap();
+        db.vacuum().unwrap();
+        let triggers: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='trigger'
+                 AND name IN ('identity_updated','identity_deleted')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 2);
     }
 
     #[test]

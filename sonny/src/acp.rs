@@ -1081,8 +1081,11 @@ impl State {
     }
 
     /// Take back the forms that put question `ask`, closed: it waits on
-    /// the person no more, as its card in a window shows it settled.
+    /// the person no more, as its card in a window shows it settled. It
+    /// is never put again: the lead's open questions read beside the live
+    /// follow may have read it before it closed.
     fn take_back(&mut self, out: &Out, ask: &str) {
+        self.asked.insert(ask.to_owned());
         self.forms.retain(|id, of| {
             let closed = of == ask;
             if closed && out.waits(*id) {
@@ -1487,8 +1490,9 @@ impl Session {
         // cursor say; the inspection's only when they say none.
         let running = open.or(record["running_turn"].as_i64());
         // The turn a thread coming now finds newest, read before the
-        // person's words that bring it start one of their own: its
-        // questions still open are put to it.
+        // person's words that bring it start one of their own: the
+        // questions still open that it and the turns before it put are
+        // put to it, and a later turn's come with their calls.
         let newest = newest_turn(&client, &bot).await;
         let model = format!(
             "{}/{}",
@@ -1592,6 +1596,7 @@ impl Session {
             _ => None,
         };
         let handle = tokio::spawn(async move {
+            let mut asking = None;
             if let Some((client, bot, turn)) = &waiting {
                 // With no turn running too: calls a message lifted wait
                 // past theirs.
@@ -1599,13 +1604,23 @@ impl Session {
                 if agent.forms.load(Ordering::Relaxed)
                     && let Some(newest) = newest
                 {
-                    follower.questions(&agent, client, bot, newest).await;
+                    asking = Some((client.clone(), bot.clone(), newest));
                 }
                 if let Some(lead) = lead {
                     follower.adopt_tasks(&agent, client, lead).await;
                 }
             }
-            follower.follow(&agent, events).await;
+            // The lead's open questions are read beside the live follow,
+            // not ahead of it: a long-lived lead's week of history takes
+            // a while to read, and what the person's words start is not
+            // held behind it. One the live follow puts first is put once.
+            let asker = follower.clone();
+            let questions = async {
+                if let Some((client, bot, newest)) = &asking {
+                    asker.questions(&agent, client, bot, *newest).await;
+                }
+            };
+            tokio::join!(questions, follower.follow(&agent, events));
         });
         if let Ok(mut old) = session.follower.lock()
             && let Some(old) = old.replace(handle.abort_handle())
@@ -2435,9 +2450,10 @@ impl Session {
                 if let Some(message) = turn
                     && state.unseen(message)
                     && let Some(node) = data["node"].as_i64()
+                    && let Some(answered) =
+                        (self.show_message(out, &client, &bot, message, node, data)).await
                 {
-                    self.show_message(out, &client, &bot, message, node, data)
-                        .await;
+                    state.take_back(out, &answered);
                 }
             }
             // In line, whoever sent it: work the session has until it is
@@ -2458,9 +2474,10 @@ impl Session {
                     && let Some(message) = data["message"].as_i64()
                     && state.unseen(message)
                     && let Some(node) = data["node"].as_i64()
+                    && let Some(answered) =
+                        (self.show_message(out, &client, &bot, message, node, data)).await
                 {
-                    self.show_message(out, &client, &bot, message, node, data)
-                        .await;
+                    state.take_back(out, &answered);
                 }
             }
             "text_delta" => {
@@ -2673,8 +2690,9 @@ impl Session {
                 }
                 // A question closed by the agent that asked it: its form is
                 // taken back, as its card in a window settles. The
-                // person's words elsewhere answer it only so, as the agent
-                // reads them: never by coming while its form waits.
+                // person's own words elsewhere answer it only so, as the
+                // agent reads them; their pick elsewhere takes it back as it
+                // comes (`show_message`).
                 if name == asks::CLOSE
                     && !failed
                     && !result.as_ref().is_some_and(crate::reactions::refused)
@@ -2875,7 +2893,10 @@ impl Session {
 
     /// A message the session did not send, by its number and node: from
     /// the lead, for a task's session, as the lead's message to it; else
-    /// as the session's next message, as one the lookout sent.
+    /// as the session's next message, as one the lookout sent. The
+    /// question it answers, when it is the person's answer to one
+    /// ([`asks::answer_of`]), as every window reads it: a pick in a window
+    /// or another client.
     async fn show_message(
         &self,
         out: &Out,
@@ -2884,16 +2905,15 @@ impl Session {
         message: i64,
         node: i64,
         data: &Value,
-    ) {
-        let Some(item) = items(client, bot, &[node]).await.into_iter().next() else {
-            return;
-        };
+    ) -> Option<String> {
+        let item = items(client, bot, &[node]).await.into_iter().next()?;
         let text = crate::text(&item);
+        let answers = asks::answer_of(&text, item["from"].as_str()).map(str::to_owned);
         if reactions::is_reaction(&text) {
-            return;
+            return answers;
         }
         let Some(content) = said(&item, text) else {
-            return;
+            return answers;
         };
         let messaged = user_id(bot, Some(message));
         let update = match &self.parent {
@@ -2906,6 +2926,7 @@ impl Session {
             }
         };
         out.update(&self.id, update);
+        answers
     }
 
     /// The calls of `turn` waiting for the person, and those a message
@@ -2966,12 +2987,12 @@ impl Session {
 }
 
 impl Session {
-    /// The lead's questions from before this thread followed it that its
-    /// turn `newest` put and are still open, each put to the person as a
-    /// form. As Codex puts again on a thread's resume only the requests
-    /// its turn still waits on: one an older turn put stays open, in
-    /// Sonny's windows and to a pick, but is not put again to every
-    /// thread that comes, the conversation having gone on past it.
+    /// The lead's questions from before this thread followed it, put in
+    /// the last [`LATELY_MS`] up to its turn `newest` and still open, each
+    /// put to the person as a form, the oldest first, once a session. A
+    /// client that comes late, after the lead went on to other turns, is
+    /// put every question still waiting on the person, as Sonny's windows
+    /// show them; one asked longer ago than that is not put again.
     async fn questions(&self, agent: &Arc<Agent>, client: &Arc<Client>, bot: &str, newest: i64) {
         for ask in open_asks(client, bot, newest).await {
             let (asked, bot_id) = {
@@ -3027,7 +3048,7 @@ impl Session {
             let waits = match running {
                 true => false,
                 false => match newest_turn(client, name).await {
-                    Some(newest) => !open_asks(client, name, newest).await.is_empty(),
+                    Some(newest) => has_open_ask(client, name, newest).await,
                     None => false,
                 },
             };
@@ -3402,22 +3423,34 @@ impl History<'_> {
     }
 }
 
-/// The questions with options to pick from that `bot`'s turn `turn` put
-/// and are still open, the oldest first, as they were asked. Read back
-/// from its history newest first, as far as that turn: what came after
-/// says where each stands.
-async fn open_asks(client: &Client, bot: &str, turn: i64) -> Vec<asks::Ask> {
+/// The questions with options to pick from that `bot` put in the last
+/// [`LATELY_MS`], in its turns up to `upto`, and are still open, the
+/// oldest first, as they were asked. Read back from its history newest
+/// first, no further back than that: what came after says where each
+/// stands. A later turn's entries are read for what they say of the
+/// asks, and its own asks are left to the live follow, which puts each
+/// with the call it came in.
+async fn open_asks(client: &Client, bot: &str, upto: i64) -> Vec<asks::Ask> {
+    read_open_asks(client, bot, upto, false).await
+}
+
+/// Whether `bot` has a question [`open_asks`] reads: the read stops at
+/// the newest found, as each is read with all that came after it.
+async fn has_open_ask(client: &Client, bot: &str, upto: i64) -> bool {
+    !read_open_asks(client, bot, upto, true).await.is_empty()
+}
+
+async fn read_open_asks(client: &Client, bot: &str, upto: i64, one: bool) -> Vec<asks::Ask> {
     let (mut asked, mut open) = (asks::Asked::default(), Vec::new());
-    let _ = crate::said::walk(client, bot, turn, |at, entry| {
-        // A later turn's entries are read for what they say of its asks,
-        // and its own asks are not this turn's.
+    let since = now_ms() - LATELY_MS;
+    let _ = crate::said::walk_since(client, bot, since, |at, entry| {
         let put = asked.entry(at, entry);
         open.extend(
-            (put.into_iter().filter(|_| at == turn))
+            (put.into_iter().filter(|_| at <= upto))
                 .filter(|(ask, state)| *state == asks::State::Open && !ask.options.is_empty())
                 .map(|(ask, _)| ask),
         );
-        false
+        one && !open.is_empty()
     })
     .await;
     open.reverse();
@@ -3516,9 +3549,10 @@ fn shown_open(process: &Value) -> bool {
     process["kind"].as_str().unwrap_or("call") == "call"
 }
 
-/// How far back a task's question is looked for when a thread comes:
-/// one idle longer has none the person is waited on for, as `sonny ask
-/// list` reads it.
+/// How far back a lead's or a task's question is looked for when a
+/// thread comes: one asked longer ago is not put to it, and a task idle
+/// longer has none the person is waited on for, as `sonny ask list`
+/// reads it.
 const LATELY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Whether `task`, as `bots` lists it, ran lately, before `now` (ms).
@@ -3985,7 +4019,7 @@ async fn setup_lead(
             asked["instructions"] = json!(text);
         }
     }
-    let mut declare = declared::declare(&record, crate::served::Role::LEAD);
+    let mut declare = declared::declare(&record, crate::served::Role::LEAD, &crate::maker_of);
     let mode = approvals::mode(&record);
     let state = crate::state::of(&record, &lead.bot);
     let sandbox = |mode| approvals::sandbox(mode, Path::new(&workspace), state.as_deref());
@@ -5877,13 +5911,22 @@ mod tests {
         assert_eq!(cursor, 12);
     }
 
-    /// A thread that comes is put the questions its lead's newest turn
-    /// put and still has open, as Codex puts again on a resume only the
-    /// requests the turn still waits on: one an older turn put stays open
-    /// but is not put again to every thread that comes. With the person's
-    /// words since, that turn put none.
+    /// The forms put to `agent`'s client, by the first line of each.
+    fn forms_put(agent: &Agent) -> Vec<String> {
+        (written(agent).iter())
+            .filter(|m| m["method"] == "elicitation/create")
+            .map(|m| m["params"]["message"].as_str().unwrap_or("").to_owned())
+            .map(|text| text.lines().next().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    /// A thread that comes late is put every question its lead put in
+    /// the last week and still has open, the oldest first, not only its
+    /// newest turn's: the lead went on to other turns, a check-in or a
+    /// task's report, with them still waiting on the person. Each is put
+    /// once a session, and a later turn's is left to the live follow.
     #[tokio::test]
-    async fn a_thread_that_comes_is_put_only_the_newest_turns_open_questions() {
+    async fn a_thread_that_comes_is_put_the_last_weeks_open_questions_oldest_first() {
         for moved_on in [false, true] {
             let history = older_and_newer_asks(moved_on);
             let client = crate::tests::daemon_answering(move |request| {
@@ -5894,51 +5937,147 @@ mod tests {
             let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
             let newest = newest_turn(&client, "calc.lead").await;
             assert_eq!(newest, Some(if moved_on { 5 } else { 4 }));
-            // Both stay open: neither was picked nor closed.
-            assert_eq!(open_asks(&client, "calc.lead", 2).await.len(), 1);
             session
                 .questions(&agent, &client, "calc.lead", newest.unwrap())
                 .await;
-            let forms: Vec<String> = (written(&agent).iter())
-                .filter(|m| m["method"] == "elicitation/create")
-                .map(|m| m["params"]["message"].as_str().unwrap_or("").to_owned())
-                .collect();
-            match moved_on {
-                false => {
-                    assert_eq!(forms.len(), 1);
-                    assert!(forms[0].starts_with("Ship it?"));
-                }
-                true => assert!(forms.is_empty()),
-            }
+            assert_eq!(forms_put(&agent), ["Old?", "Ship it?"]);
+            // Put once: the same session coming again puts none.
+            session
+                .questions(&agent, &client, "calc.lead", newest.unwrap())
+                .await;
+            assert!(forms_put(&agent).is_empty());
         }
-    }
-
-    /// A lead's task idle with a question open from an older turn only is
-    /// not its subagent when the lead's thread comes: nothing waits on
-    /// the person there.
-    #[tokio::test]
-    async fn a_task_whose_open_question_is_an_older_turns_is_not_adopted() {
-        let agent = test_agent();
+        // Up to the turn the thread found newest: one a later turn put
+        // comes with its call.
         let history = older_and_newer_asks(true);
-        let now = now_ms();
-        let client = crate::tests::daemon_answering(move |asked| {
-            if let Some(read) = crate::tests::history_read(&history, asked) {
-                return read;
-            }
-            match asked["op"].as_str() {
-                Some("bots") => json!({"bots": [{"name": "calc.fix", "bot_id": 9,
-                    "created_by": "calc.lead", "running_turn": null,
-                    "last": {"finished_ms": now}}], "next_after": null}),
-                Some("messages") => json!({"messages": [], "next_after": null}),
-                Some("inspect") => json!({"name": "calc.fix", "bot_id": 9, "workspace": "/w"}),
-                _ => json!({}),
-            }
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
         })
         .await;
+        let titles = |asks: Vec<asks::Ask>| -> Vec<String> {
+            asks.into_iter().map(|ask| ask.question).collect()
+        };
+        assert_eq!(titles(open_asks(&client, "calc.lead", 3).await), ["Old?"]);
+        assert!(open_asks(&client, "calc.lead", 1).await.is_empty());
+    }
+
+    /// A question answered, or closed by its agent, is not put; one still
+    /// open is.
+    #[tokio::test]
+    async fn a_thread_that_comes_is_not_put_a_question_settled_since() {
+        // Answered by a pick in turn 5, then "Tag it?" asked in turn 6.
+        let history = crate::tests::asked_history(true, true);
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let agent = test_agent();
         let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
-        session.adopt_tasks(&agent, &client, 3).await;
-        let sessions = agent.sessions.lock().unwrap();
-        assert!(!sessions.keys().any(|id| id.starts_with("s1/")));
+        session.questions(&agent, &client, "calc.lead", 6).await;
+        assert_eq!(forms_put(&agent), ["Tag it?"]);
+        // "Old?" withdrawn by the lead with close_ask in turn 5.
+        let mut history = older_and_newer_asks(false);
+        let close = json!({"type": "function_call", "name": asks::CLOSE, "call_id": "k1",
+            "arguments": json!({"id": "ask:2/c0", "outcome": "withdrawn",
+                "note": "moot"}).to_string()});
+        let closed = json!({"type": "function_call_output", "call_id": "k1",
+            "output": json!({"closed": "ask:2/c0"}).to_string()});
+        history.splice(0..0, [(41, 5, closed), (40, 5, close)]);
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let agent = test_agent();
+        let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
+        session.questions(&agent, &client, "calc.lead", 5).await;
+        assert_eq!(forms_put(&agent), ["Ship it?"]);
+        // Closed while the history was read, as the live follow saw it:
+        // the read, which found it open, does not put it.
+        let history = older_and_newer_asks(false);
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let agent = test_agent();
+        let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
+        session.state.lock().await.take_back(&agent.out, "ask:2/c0");
+        session.questions(&agent, &client, "calc.lead", 4).await;
+        assert_eq!(forms_put(&agent), ["Ship it?"]);
+    }
+
+    /// An open question asked more than a week ago is not put to a thread
+    /// that comes, nor read: the history is read back no further than a
+    /// week, as `sonny ask list` reads it. The questions open from before
+    /// the asks outlived their turns are all older than that.
+    #[tokio::test]
+    async fn a_thread_that_comes_is_not_put_a_question_older_than_a_week() {
+        let history = older_and_newer_asks(true);
+        let now = now_ms();
+        // "Old?", turn 2, was written a week and a minute ago.
+        let written = move |node: i64| match node {
+            ..=11 => now - LATELY_MS - 60_000,
+            _ => now - 60_000,
+        };
+        let items = Arc::new(Mutex::new(Vec::new()));
+        let read = items.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            if request["op"] == "history_items" {
+                read.lock()
+                    .unwrap()
+                    .extend(request["nodes"].as_array().cloned().unwrap());
+            }
+            crate::tests::history_read_written(&history, &written, request)
+                .unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let agent = test_agent();
+        let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
+        session.questions(&agent, &client, "calc.lead", 5).await;
+        assert_eq!(forms_put(&agent), ["Ship it?"]);
+        assert!(
+            !items
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|node| node.as_i64() <= Some(11))
+        );
+    }
+
+    /// A lead's task idle with a question open from an older turn, the
+    /// person's words since, is its subagent when the lead's thread
+    /// comes: the question still waits on the person there. One whose
+    /// open question is older than a week is not.
+    #[tokio::test]
+    async fn a_task_with_an_older_turns_open_question_is_adopted() {
+        for stale in [false, true] {
+            let agent = test_agent();
+            let history = older_and_newer_asks(true);
+            let now = now_ms();
+            // With `stale`, every question the task asked is over a week
+            // old, and only the person's words since are newer.
+            let written = move |node: i64| match node {
+                ..=21 if stale => now - LATELY_MS - 60_000,
+                _ => now - 60_000,
+            };
+            let client = crate::tests::daemon_answering(move |asked| {
+                if let Some(read) = crate::tests::history_read_written(&history, &written, asked) {
+                    return read;
+                }
+                match asked["op"].as_str() {
+                    Some("bots") => json!({"bots": [{"name": "calc.fix", "bot_id": 9,
+                        "created_by": "calc.lead", "running_turn": null,
+                        "last": {"finished_ms": now}}], "next_after": null}),
+                    Some("messages") => json!({"messages": [], "next_after": null}),
+                    Some("inspect") => json!({"name": "calc.fix", "bot_id": 9, "workspace": "/w"}),
+                    _ => json!({}),
+                }
+            })
+            .await;
+            let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
+            session.adopt_tasks(&agent, &client, 3).await;
+            let sessions = agent.sessions.lock().unwrap();
+            assert_eq!(sessions.keys().any(|id| id.starts_with("s1/")), !stale);
+        }
     }
 
     #[test]
@@ -6585,5 +6724,118 @@ mod tests {
         assert_eq!(quoted_path("/a b/c.rs"), "/a b/c.rs");
         assert_eq!(quoted_path("/a\"b/é"), "\"/a\\\"b/\\303\\251\"");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The cancels among what was written, by the request each takes back.
+    fn cancels(said: &[Value]) -> Vec<Value> {
+        (said.iter())
+            .filter(|m| m["method"] == "$/cancel_request")
+            .map(|m| m["params"]["requestId"].clone())
+            .collect()
+    }
+
+    /// A daemon whose history holds, by node, the messages `said` names:
+    /// each its text and, when another sent it, who.
+    async fn said_at(said: Vec<(i64, String, Option<&'static str>)>) -> Arc<Client> {
+        crate::tests::daemon_answering(move |asked| {
+            let node = asked["nodes"][0].as_i64();
+            let Some((node, text, from)) = said.iter().find(|(at, ..)| Some(*at) == node) else {
+                return json!({"items": []});
+            };
+            let mut item = json!({"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": text}]});
+            if let Some(from) = from {
+                item["from"] = json!(from);
+            }
+            json!({"items": [{"node": node, "item": item}]})
+        })
+        .await
+    }
+
+    /// The person's answer to a question, picked in a window or another
+    /// client, takes back the form that put it here, whether it starts a
+    /// turn or joins the running one: the other forms wait on. The same
+    /// words from another agent, and the person's own words, answer
+    /// nothing, as in every window.
+    #[tokio::test]
+    async fn the_persons_answer_elsewhere_takes_back_its_form() {
+        let agent = test_agent();
+        let arguments = json!({"question": "SQLite or Redis?",
+            "options": [{"label": "SQLite"}, {"label": "Redis"}]});
+        let ask = |call: &str| asks::call(&format!("ask:7/{call}"), &arguments).unwrap();
+        let client = said_at(vec![
+            (10, asks::answer(&ask("c1"), "Redis"), Some("calc.other")),
+            (11, "Redis, I think.".into(), None),
+            (12, asks::answer(&ask("c1"), "Redis"), None),
+            (13, asks::answer(&ask("c2"), "SQLite"), None),
+        ])
+        .await;
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        let (mut forms, mut ids) = (Vec::new(), Vec::new());
+        for asked in ["ask:7/c1", "ask:7/c2", "ask:7/c3"] {
+            forms.push(session.state.lock().await.form(
+                &agent.out,
+                asked,
+                json!({"sessionId": "s1"}),
+            ));
+        }
+        for m in written(&agent) {
+            ids.push(m["id"].clone());
+        }
+        let bot = "calc.lead";
+        // Another agent's words in the answer's frame, and the person's
+        // own words: nothing is taken back.
+        let steered = |message: i64, node: i64| {
+            event("steered", bot, 7, json!({"message": message, "node": node}))
+        };
+        session.on(&agent, &steered(20, 10)).await;
+        session.on(&agent, &steered(21, 11)).await;
+        assert!(cancels(&written(&agent)).is_empty());
+        assert_eq!(session.state.lock().await.forms.len(), 3);
+        // The person's pick, joining the running turn.
+        session.on(&agent, &steered(22, 12)).await;
+        assert_eq!(cancels(&written(&agent)), [ids[0].clone()]);
+        // The person's pick, starting a turn of its own.
+        let accepted = event("accepted", bot, 23, json!({"node": 13}));
+        session.on(&agent, &accepted).await;
+        assert_eq!(cancels(&written(&agent)), [ids[1].clone()]);
+        let open: Vec<String> = session.state.lock().await.forms.values().cloned().collect();
+        assert_eq!(open, ["ask:7/c3"]);
+    }
+
+    /// Two clients on one lead, each with the question's form: the pick
+    /// made in one comes to the other as the person's answer, which takes
+    /// its form back. The one picked in has none waiting, and cancels
+    /// nothing.
+    #[tokio::test]
+    async fn a_pick_in_one_client_takes_back_the_form_in_another() {
+        let agent = test_agent();
+        let arguments = json!({"question": "Ship it?", "options": [{"label": "Yes"}]});
+        let ask = asks::call("ask:7/c1", &arguments).unwrap();
+        let client = said_at(vec![(12, asks::answer(&ask, "Yes"), None)]).await;
+        let a = bound_session(&agent, "a", client.clone(), "calc.lead", None);
+        let b = bound_session(&agent, "b", client, "calc.lead", None);
+        let _picked = a
+            .state
+            .lock()
+            .await
+            .form(&agent.out, &ask.id, json!({"sessionId": "a"}));
+        let _waits = b
+            .state
+            .lock()
+            .await
+            .form(&agent.out, &ask.id, json!({"sessionId": "b"}));
+        let put = written(&agent);
+        let (in_a, in_b) = (put[0]["id"].clone(), put[1]["id"].clone());
+        // Picked in A: its form is answered.
+        agent
+            .out
+            .answered(json!({"id": in_a, "result": {"action": "accept"}}));
+        let accepted = event("accepted", "calc.lead", 22, json!({"node": 12}));
+        a.on(&agent, &accepted).await;
+        b.on(&agent, &accepted).await;
+        assert_eq!(cancels(&written(&agent)), [in_b]);
+        assert!(a.state.lock().await.forms.is_empty());
+        assert!(b.state.lock().await.forms.is_empty());
     }
 }

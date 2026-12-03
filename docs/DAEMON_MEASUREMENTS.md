@@ -15052,6 +15052,170 @@ python -m bench.link_fanout --links 4 --bulk 1
 python -m bench.link_fanout --links 4 --bulk 3
 ```
 
+## No copy before steps that only add (Dec 2 feedback, item 8)
+
+2026-12-03, Linux container (4 cores), release builds of main f9be242 and
+this branch with the same command, alternating, three rounds each. Each run
+starts `agent serve` on a fresh copy of the store (the copy is outside the
+measurement) and times it to its `ready` line. Objective: the first start
+after an upgrade whose steps only add a column, table or index is as fast
+as any start. Guardrails: a step that does more is copied exactly as
+before, and every step taken with no copy has its way back in
+`release/store_down.py`.
+
+The store: 5,000 agents, 38,277 coding-shaped turns grown by
+`bench.grow_store` with main (1.38 GB), taken back with
+`release/store_down.py`.
+
+| From | Measure | Main | This change |
+| --- | --- | ---: | ---: |
+| 116 (117 adds two columns) | Ready | 8.6 s (8.59 to 8.64) | 0.01 s (all three) |
+| | Daemon CPU to ready | 9.8 s | 0.01 s |
+| | Bytes written to ready (`wchar`) | 1,748 MB | under 0.1 MB |
+| | Copy kept beside the store | 382 MB `.backup.zst` | none |
+| 113 (114 moves texts) | Ready | 8.1 s (7.8 to 8.9) | 8.5 s (8.4 to 9.0) |
+| | Daemon CPU to ready | 9.3 s | 9.4 s |
+| | Copy kept beside the store | 382 MB `.backup.zst` | the same, byte for byte in size |
+
+- From 113 both copy, pack and check the same store; the ranges overlap,
+  and the only difference on that path is the one line before the copy:
+  `agent: copying the store (1.4 GB) before migrating it from schema 113 to 117`.
+- A reported 0.12.0 upgrade (20.4 GB store, two empty columns added) spent
+  333 s in this copy; with this change a step like it takes none.
+
+## Slow store jobs name the bot and program that asked (Dec 2 feedback, item 17)
+
+2026-12-03, a 4-CPU cloud container, release builds of main (f9be242) and
+this change, each `cargo build --release --locked --bin agent`, synthetic
+model. A store job now carries who asked (the bot its request names and the
+session's program: one allocation per request, one reference count per job)
+and reads it only when the job takes a second or more.
+
+`bench.held_reads --agents 5000 --busy 30 --scripts 4 --sync-ms 0
+--seconds 20` (a window polling `approvals`, `inspect` and `bots`, a new
+connection each second, 30 bots running turns and 4 running code-mode
+scripts), six rounds rotating main, an A/A copy of main and this change.
+Medians, with each side's range:
+
+| Measure | Main | Main again (A/A) | This change |
+| --- | ---: | ---: | ---: |
+| turns finished | 7550 (7392 to 7623) | 7421 (7288 to 7705) | 7418 (7340 to 7539) |
+| `approvals` p50 / p99, ms | 1.3 / 15.7 | 1.35 / 14.8 | 1.4 / 14.5 |
+| `inspect` p50 / p99, ms | 0.9 / 12.4 | 1.0 / 14.4 | 1.05 / 11.1 |
+| `bots` p50 / p99, ms | 2.4 / 20.0 | 2.5 / 15.6 | 2.4 / 19.2 |
+| `ready` p50 / p99, ms | 1.75 / 18.7 | 1.9 / 15.8 | 1.6 / 17.1 |
+| `tool_calls` p50 / p99, ms | 0.95 / 12.2 | 1.0 / 13.3 | 1.0 / 13.4 |
+| `step_result` p50 / p99, ms | 4.65 / 18.0 | 4.65 / 20.0 | 4.7 / 21.4 |
+| `tool_result` p50 / p99, ms | 4.4 / 20.7 | 4.35 / 20.0 | 4.55 / 20.8 |
+| reader time per `approvals` read, µs | 176 (157 to 186) | 176 (160 to 187) | 168 (167 to 187) |
+| reader time per `inspect` read, µs | 121 (118 to 126) | 119 (117 to 139) | 127 (116 to 151) |
+| reader time per `list` read, µs | 750 (715 to 767) | 763 (681 to 770) | 756 (729 to 806) |
+
+Even: every median of this change falls inside the range main's two copies
+span between them (the A/A pair itself differs by up to 4.5 ms at p99), and
+each side's ranges overlap.
+
+`bench.fleet_screen --bots 5000 --max-active 32 --parked 2500`, three
+alternating rounds (on the first build, before the lookup below moved out
+of line):
+
+| Measure | Main | This change |
+| --- | ---: | ---: |
+| turns/s | 62.5 / 62.5 / 62.5 | 62.5 / 62.5 / 62.5 |
+| turn p50 / p95, ms | 507-508 / 511-512 | 507-508 / 511-512 |
+| create, s | 6.82 / 6.60 / 6.83 | 6.58 / 7.20 / 6.91 |
+| park, s | 6.12 / 5.16 / 5.15 | 5.98 / 5.11 / 5.13 |
+| parked drain, s | 4.61 / 4.69 / 4.89 | 4.90 / 4.82 / 4.74 |
+| RSS parked, MiB | 28.3 / 28.7 / 28.8 | 28.8 / 28.4 / 29.4 |
+| restart settled, s | 0.41 / 0.42 / 0.40 | 0.42 / 0.40 / 0.42 |
+
+`bench.footprint --repeat 2`, two alternating rounds: idle RSS 18.29 and
+18.28 MiB (medians), per idle bot 1.95 and 1.81 KiB, CPU per turn 1.01 and
+1.07 ms (ranges 0.97 to 1.04 and 0.90 to 1.11), store jobs per turn 6.01 on
+both.
+
+The Perf workflow's four daemon benches, on the final change against main
+1de90ec (each built with the same command and checked to differ), three
+alternating rounds, medians: admission lone submit CPU 41.5 and 44.0 ms,
+burst submit p99 5.89 and 5.57 ms; completion release-to-terminal p99 12.7
+and 15.1 ms; idle RSS 18.35 and 18.24 MiB, per idle bot 1.85 and 1.76 KiB,
+CPU per turn 1.00 and 1.02 ms; lifecycle CPU 0.71 and 0.71 s, p95 turn 589
+and 588 ms, peak RSS 27.7 and 28.2 MiB. Store work per turn is the same
+(the gate counts it). The two that read higher were run again with an A/A
+copy of main, rotating main, the copy and this change:
+
+| Measure | Main | Main again (A/A) | This change |
+| --- | ---: | ---: | ---: |
+| completion p99, ms (30 runs each) | 14.4 (11.0 to 22.1) | 13.8 (9.8 to 22.8) | 13.1 (10.4 to 18.6) |
+| admission lone submit CPU, ms (20 runs each) | 48.3 (39.9 to 52.4) | 46.2 (42.1 to 53.7) | 45.6 (41.3 to 51.7) |
+
+Both are noise: this time this change reads lowest on each, and main's two
+copies differ from each other by as much as the first screen's gap.
+
+The first build put the lookup of who asked inline in every kind of job
+queued, about 140 KB more code; it is out of line now, and the binary's text
+is 100 KB (0.5%) larger than main's, most of it the request's dispatch now
+wrapped once and each kind of job dropping its reference.
+
+## Shrinking the store by hand
+
+2026-12-03, Linux container (4 cores, 15 GiB RAM), release build of this
+branch on main e8a0129, `bench/store_shrink.py`. Objective: a store whose
+daemon never has a quiet moment can still be packed and its file made
+smaller, losslessly, when someone asks (`agent store shrink`). Guardrails:
+nothing changes when there isn't room for it, no turn fails, and a daemon
+that is never asked does exactly what it did (`store_shrink` runs only when
+asked; the Perf screen on the PR compares normal turns with main).
+
+Stores grown by `bench.grow_store` (coding-shaped turns, 5,000 agents per
+pass), every agent's last turn moved back eight days so all are due. The
+1.4 and 5.5 GB rows ran while the 20.6 GB store was still being grown
+beside them on the same cores; the 20.6 GB rows ran alone.
+
+| Store | Agents packed | File before | File after | Pack | VACUUM | Estimate said |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.4 GB, 5,000 agents, 38k turns | 4,976 | 1,375 MB | 905 MB (-34%) | 32 s | 5 s | 46 s |
+| 5.5 GB, 20,000 agents | 19,895 | 5,512 MB | 3,633 MB (-34%) | 187 s | 50 s | 184 s |
+| 20.6 GB, 75,000 agents, 573k turns | 73,977 | 20,607 MB | 13,605 MB (-34%) | 494 s | 279 s | 681 s |
+
+- Packing ran at 15 to 23 MB of plain items a second; the `VACUUM` at 275
+  MB of pages a second at 1.4 GB, 74 MB a second at 20.6 GB, once the store
+  no longer fits the page cache. The estimate now uses 20 MB/s and 70 MB/s,
+  the 20.6 GB rates: for that store it says 828 s, against 773 s taken.
+- **Disk.** At 20.6 GB, free space fell by at most 26.2 GB during the
+  `VACUUM` (sampled every 2 s): the 13.6 GB copy in SQLite's temporary
+  folder plus the WAL, which peaked at 13.7 GB. Both went once the WAL was
+  copied back and emptied. So a `VACUUM` needs about twice the size it
+  leaves, and the shrink asks for twice the used bytes it starts from, the
+  most that can be: 41.2 GB here. A 935 MB SQLite file that vacuumed to
+  400 MB showed the same, 834 MB at its peak.
+- A second shrink of a shrunk store packs nothing and leaves the file the
+  same size.
+
+With 30 agents running turns the whole time (`--active 30`; each turn's time
+from its submit to its end):
+
+| Store | Stretch | Turns | p50 | p99 | Longest |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1.4 GB | before | 1,204 | 119 ms | 277 ms | 391 ms |
+| | packing (37 s) | 656 | 88 ms | 359 ms | 776 ms |
+| | the `VACUUM` (5.5 s) and the second after | 23 | 71 ms | 5,573 ms | 5,573 ms |
+| | after | 377 | 62 ms | 252 ms | 362 ms |
+| 1.4 GB, no shrink (`--control 42`) | the same 42 s | 1,265 | 64 ms | 264 ms | 431 ms |
+| 5.5 GB | packing (147 s) | 1,207 | 89 ms | 383 ms | 786 ms |
+| | the `VACUUM` (38 s) | 10 | 107 ms | 37,727 ms | 37,727 ms |
+| 13.6 GB (the 20.6 GB store, shrunk) | the `VACUUM` (218 s) | 42 | 64 ms | 218,148 ms | 218,148 ms |
+| | after | 768 | 56 ms | 272 ms | 393 ms |
+
+- **Every write waits while the `VACUUM` runs, so every turn that writes
+  waits that long:** about 5 s at 1.4 GB, 38 s at 5.5 GB, 218 s for a
+  13.6 GB file. No turn failed; each went on once the `VACUUM` ended, and
+  the turns after it were as fast as before.
+- While it packs, turns go on beside its 1 MiB batches: p99 359 to 383 ms,
+  against 264 ms with no shrink; fewer turns ended in that stretch (the
+  harness is one Python process, so turns per second here are not the
+  daemon's).
+
 ## Shell output kept across a daemon stop or kill (Dec 2 feedback, item 23)
 
 2026-12-03, a 4-CPU cloud container, release builds of main (2f67e9b) and

@@ -20,7 +20,7 @@ Sonny's agents manage their own automations via the `automations` tool (`add`, `
 
 ```sh
 ~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] \
-  [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
+  [--if CMD] [--if-timeout N{s,m,h}] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
 
 ~/.agent/automation list [--after NAME]
 ~/.agent/automation show NAME
@@ -117,7 +117,7 @@ sandbox. For people, scripts and other harnesses, Sonny writes
 `sonny automation`:
 
 ```sh
-~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
+~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--if-timeout N{s,m,h}] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
   WHEN: --every 30m | --in 45m | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO
 ~/.agent/automation list [--after NAME]
 ~/.agent/automation show NAME
@@ -129,8 +129,13 @@ Every reply is one JSON value on stdout; a failure is one
 `{"error": CODE, "detail": ...}` on stderr with exit 1.
 
 **A broken `--if`.** A gate that cannot run, ends with anything but exit 0
-or 1, or runs past 60 s, fails the run, with the end of what it wrote to
-stderr. The agent it messages is told once
+or 1, or runs past its time, fails the run, with the end of what it wrote to
+stderr. Its time is 60 s unless the automation sets its own with
+`--if-timeout` (the tool's `if_timeout`), a span as `90s`, `5m` or `1h`,
+which only an automation with an `--if` takes; its row shows it as
+`if_timeout` in seconds. `run` waits for the gate's whole time and 30 s
+more for the send before it says `pending`; an agent's `automations` call
+waits no longer than the call may take (3 minutes) less those 30 s. The agent it messages is told once
 when it breaks, and once when it works again, as alerts go off on a change
 of state rather than on every check; the row's `checked.told` keeps
 whether the break was told. While the daemon is paused (`/pause`), a gate
@@ -341,7 +346,7 @@ Rather than creating one OS background item per automation, Sonny installs **one
 - Runs at most one concurrent run per automation (per-file lock in `~/.agent/automations/.scheduler`) and up to `max(8, 4 × CPUs)` runs in parallel in fair wait order.
 - Tracks missed schedules in `looked` / `looked.log`, watches `--file` paths every 2s, wakes immediately on the `~/.agent/automations/.ring` FIFO, and re-execs itself on Sonny upgrades or system timezone changes.
 - Starts daemons on Linux in an independent scope (`systemd-run --user --scope`) so the daemon outlives the job.
-- `/background` and automation listings check unit health passively and report `scheduler_not_running` if the service failed.
+- `/background` and automation listings check unit health passively and report `scheduler_not_running` if the service failed; a listing where the service manager could not be asked (an agent's sandbox with no way to the user's bus) reports `scheduler_state_unknown` instead.
 
 ![/background when the scheduler's systemd unit failed: one line under Automations, in systemd's words](sonny/scheduler-not-running.png)
 
@@ -376,7 +381,15 @@ and when the job does not run the automations' heading has one line under
 it in the service manager's own words, `✗ scheduler not running · failed
 (Result: resources) · restart counter is at 5`. A listing of automations
 (the `automations` tool, `sonny automation list`) that lists any adds
-`scheduler_not_running` with the same words. Nothing is started, restarted
+`scheduler_not_running` with the same words. Only a read the service
+manager answered says the job does not run: when `systemctl --user show`
+exits with an error or fails to start, or there is no systemd user manager
+to ask, or `launchctl print` fails for the job and for its domain too (a
+domain that prints without the job is a job not loaded, which does not
+run), the system could not be asked from here, as in an agent's sandbox
+with no way to the user's bus. A listing then says `scheduler_state_unknown`
+with the system's own words, and `/background` draws no line. This is
+decided by exit status, never by the words. Nothing is started, restarted
 or alerted, and the person's own drop-ins are not read.
 
 The job runs `sonny scheduler`. It reads the definitions in

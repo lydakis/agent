@@ -389,11 +389,17 @@ with its `session` id, `program`, `label` when it gave one, and its own
 `count`, `held_ms`, `waited_ms` and `delivered`; a session's row goes as it
 closes, and `programs` keeps counting every session's requests, open or
 closed, so the list is as long as the sessions open. `slow` lists the last
-100 store jobs and commits that took a second or more (`kind` `store`) and,
-kept apart so a stalled store's never push them out, the last 100 holds of
-the loop of a second or more on a request or a chore (`loop`, with the
-request's `program` and `label`), together, newest first, each with `at_ms`
-(when it ended), `op` and `ms`.
+100 store jobs and commits that took a second or more (`kind` `store`, a
+job with the `bot` its request named, when it named one, and the request's
+`program`; a job no request asked for, such as packing or a checkpoint,
+and a commit, name neither) and, kept apart so a stalled store's never push
+them out, the last 100 holds of the loop of a second or more on a request
+or a chore (`loop`, with the request's `program` and `label`), together,
+newest first, each with `at_ms` (when it ended), `op` and `ms`. A store
+job carries who asked from its request's dispatch, and from the tasks that
+answer the request (a read beside the loop, a recorded write, a deletion,
+prune or trim, a follow's replay, a `wait`'s stored results, a model
+switch's pages); a turn's own jobs name no one.
 
 The loop never waits for a parked turn's claim to land. Work that may look
 at running turns (a request that ends or holds turns or names no one bot,
@@ -2519,7 +2525,12 @@ open. The schema version lives in SQLite's `user_version`; a store created
 before versioning is refused with `store_schema_unsupported`, one written by a
 newer binary with `store_schema_newer`, and an older versioned store is
 migrated inside the opening transaction when its data can be converted without
-guessing. Before it migrates, the store is copied with `VACUUM INTO` beside
+guessing. Before it migrates, unless every step it takes only adds
+(tables, columns with a default or none, indexes, views or triggers, named
+by whoever writes the step in `ADDS_ONLY` in `src/store/db.rs`, whose way
+back in `release/store_down.py` loses nothing the store held), the daemon
+says on its output that it is copying the store, and how big it is; the
+store is copied with `VACUUM INTO` beside
 it, with the store's permissions, and the copy is checked (it opens, passes
 `PRAGMA integrity_check`, and is at that version), then packed as one zstd
 frame (level 3, with its checksum, on every core as `zstd -T0` does) to `<store>.schema-<version>.backup.zst`
@@ -3257,6 +3268,44 @@ For a long-lived bot the transcript itself still grows with every turn (about
 850 bytes per turn on the sustained workload): compaction bounds what a
 request carries, not what is stored, so bounding that is `prune` or
 deleting the bot.
+
+### Shrinking the store
+
+Packing runs only while no turn runs, so a daemon that always has one
+running packs almost nothing, and the room packing frees stays inside the
+store's pages: SQLite gives back only whole free pages. Protocol 110 adds
+a shrink a person or a program asks for, as `git gc` or PostgreSQL's
+`VACUUM FULL` is run by hand; packing on its own goes on as it did.
+
+`{"op":"store_shrink","dry_run":true}` reads, changing nothing,
+`{bytes, used_bytes, free_page_bytes, due_bots, due_bytes, needs, room, estimate_ms}`:
+the file's bytes and those of its pages that hold anything and that are
+free; the bots packing would pack now (no turn running, none ended in a
+week) and the bytes of their items still plain; `needs`, each file system
+the `VACUUM` writes as `{folder, bytes, free}`, with `room` whether each
+has that much free; and about how long it takes, from rates measured on
+synthetic stores ([DAEMON_MEASUREMENTS.md](DAEMON_MEASUREMENTS.md#shrinking-the-store-by-hand)).
+A `VACUUM` writes a copy of what the pages hold into SQLite's temporary
+folder (the first of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`,
+`/tmp` it may write) and as much again through the WAL beside the store,
+so it needs up to twice the used bytes on one disk, or that much on each
+of two.
+
+`{"op":"store_shrink"}` shrinks, on the retention task, and answers once
+done: `{packed_bots, packed_items, unpacked_items, batches, bytes_before,
+wal_bytes_before, bytes_after, wal_bytes_after, pack_ms, vacuum_ms}`.
+It is refused `store_shrink_no_room` before it changes anything when a
+file system it writes has less free than it needs (or its room cannot be
+read), and `store_shrink_running` while another runs. It packs every bot
+due now by packing's own rule, whether or not turns run, in packing's
+1 MiB batches on the store's threads (a woken bot met on the way is
+unpacked, as packing does); then, with room still there, runs `VACUUM`
+as one job on the writer, its temporary copy on disk, and copies the WAL
+back and empties it. The `VACUUM` is one transaction: a failure takes it
+back whole. Every write waits while it runs, a turn's included, and goes
+on after it; the pages a reader is on stay as they were until it lets go.
+`auto_vacuum` stays `INCREMENTAL`. A sandboxed bot's own socket may ask
+for it.
 
 ## Tools and validation scope
 

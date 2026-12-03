@@ -354,6 +354,35 @@ class AgentToolsTests(ModelFixture):
         asked = client.request('inspect', bot='shop.asked')['result']
         self.assertEqual((helper['tools'], asked['tools']), (['echo', 'spawn_agent'], ['echo']))
 
+    def test_a_profile_takes_away_what_its_disallowed_tools_name(self):
+        agents = self.path / '.agents' / 'agents'
+        agents.mkdir(parents=True)
+        (agents / 'lean.md').write_text('---\ndisallowedTools: echo, memory, Bash(git push *)\n---\nLean.\n')
+        (agents / 'listed.md').write_text('---\ntools: [echo, wait]\ndisallowedTools: [echo]\n---\nListed.\n')
+        (agents / 'plain.md').write_text('---\ndescription: Plain\n---\nPlain.\n')
+        declare = [{'name': 'memory', 'description': 'Notes.', 'parameters': {'type': 'object'},
+                    'answered_by': 'sonny', 'inherit': 2},
+                   {'name': 'ask', 'description': 'Ask.', 'parameters': {'type': 'object'},
+                    'answered_by': 'sonny'}]
+        client = self.client(TOOLS)
+        made = client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'),
+                              declare=declare)
+        self.assertIn('result', made, made)
+        self.run_calls(client, 'shop.lead', 'go',
+                       ('spawn_agent', {'name': 'lean', 'message': 'q', 'profile': 'lean'}),
+                       ('spawn_agent', {'name': 'listed', 'message': 'q', 'profile': 'listed'}),
+                       ('spawn_agent', {'name': 'plain', 'message': 'q', 'profile': 'plain'}))
+        inspect = lambda bot: client.request('inspect', bot=f'shop.{bot}')['result']
+        declared = lambda bot: {tool['name']: tool.get('inherit', True) for tool in inspect(bot).get('declared') or []}
+        # The daemon's tools and its maker's Sonny tools alike: none named.
+        self.assertEqual(inspect('lean')['tools'], [t for t in TOOLS.split(',') if t != 'echo'])
+        self.assertEqual(declared('lean'), {'ask': True})
+        # Taken first, so a tool its own list names too is gone.
+        self.assertEqual((inspect('listed')['tools'], declared('listed')), (['wait'], {'memory': 1, 'ask': True}))
+        # A profile without the key changes nothing.
+        self.assertEqual((inspect('plain')['tools'], declared('plain')),
+                         (TOOLS.split(','), {'memory': 1, 'ask': True}))
+
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_profile_starts_its_agent_in_its_sandbox_and_never_looser(self):
         agents = self.path / '.agents' / 'agents'

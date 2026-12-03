@@ -203,12 +203,24 @@ async fn inspect(client: &Client, bot: &Value) -> Option<Value> {
     Some(record)
 }
 
+/// The bots `bots` lists, by name: the maker of a bot one lists, to find
+/// its lead as [`crate::declared::lead_by`] does.
+type Listed = std::collections::HashMap<String, Value>;
+
+fn listed(bots: &[Value]) -> Listed {
+    (bots.iter())
+        .filter_map(|bot| Some((bot["name"].as_str()?.to_owned(), bot.clone())))
+        .collect()
+}
+
 /// Bring the agent `record` describes, listed as `bot`, up to this build's
 /// tools when Sonny declared on it, as opening its window would, so one no
 /// one opens after an upgrade, such as a task out of sight, gets a tool
-/// added since. Whether it was at work, to ask again.
-async fn refresh(client: &Client, bot: &Value, record: &Value) -> bool {
-    let fields = match crate::declared::refresh(record) {
+/// added since; its lead is found among those `listed`. Whether it was at
+/// work, to ask again.
+async fn refresh(client: &Client, bot: &Value, record: &Value, listed: &Listed) -> bool {
+    let maker = |at: &Value| listed.get(at["created_by"].as_str()?).cloned();
+    let fields = match crate::declared::refresh(record, &maker) {
         Ok(Some(fields)) => fields,
         Ok(None) => return false,
         // Said, not skipped in silence: the agent goes on without the
@@ -237,7 +249,7 @@ async fn refresh(client: &Client, bot: &Value, record: &Value) -> bool {
 
 /// Ask the agents found at work for this build's tools again each minute,
 /// for the rest of the hour.
-async fn refresh_again(client: Arc<Client>, mut busy: Vec<Value>) {
+async fn refresh_again(client: Arc<Client>, mut busy: Vec<Value>, listed: Listed) {
     for _ in 1..REFRESH_ROUNDS {
         if busy.is_empty() {
             return;
@@ -246,7 +258,7 @@ async fn refresh_again(client: Arc<Client>, mut busy: Vec<Value>) {
         let mut left = Vec::new();
         for bot in busy {
             if let Some(record) = inspect(&client, &bot).await
-                && refresh(&client, &bot, &record).await
+                && refresh(&client, &bot, &record, &listed).await
             {
                 left.push(bot);
             }
@@ -318,12 +330,19 @@ async fn follow_config(client: Arc<Client>, tools: bool) {
                 live: &live,
             });
             let mut refreshing = tools.then(Vec::new);
+            let listed = match tools {
+                true => listed(&waiting),
+                false => Listed::new(),
+            };
             waiting = match (&given, &refreshing) {
                 (None, None) => Vec::new(),
-                _ => apply_config(&client, given.as_ref(), waiting, refreshing.as_mut()).await,
+                _ => {
+                    let refreshing = refreshing.as_mut().map(|busy| (busy, &listed));
+                    apply_config(&client, given.as_ref(), waiting, refreshing).await
+                }
             };
             if let Some(busy) = refreshing.filter(|busy| !busy.is_empty()) {
-                tokio::spawn(refresh_again(client.clone(), busy));
+                tokio::spawn(refresh_again(client.clone(), busy, listed));
             }
         }
         tools = false;
@@ -341,17 +360,21 @@ struct Given<'a> {
 }
 
 /// Read each of `bots` once, and configure each that `given` would make
-/// otherwise and, with `tools`, each this build's tools would; those at
-/// work, to ask again: the config's returned, the tools' put in `tools`.
-/// The next agent is read while this one's `configure`s are out, and both
-/// go out at once, as two passes apart kept two requests out.
+/// otherwise and, with `tools`, each this build's tools would, its lead
+/// found among those listed; those at work, to ask again: the config's
+/// returned, the tools' put in `tools`. The next agent is read while this
+/// one's `configure`s are out, and both go out at once, as two passes
+/// apart kept two requests out.
 async fn apply_config(
     client: &Client,
     given: Option<&Given<'_>>,
     bots: Vec<Value>,
-    mut tools: Option<&mut Vec<Value>>,
+    tools: Option<(&mut Vec<Value>, &Listed)>,
 ) -> Vec<Value> {
-    let refreshing = tools.is_some();
+    let (mut tools, listed) = match tools {
+        Some((tools, listed)) => (Some(tools), Some(listed)),
+        None => (None, None),
+    };
     let mut busy = Vec::new();
     let mut bots = bots.into_iter();
     let mut read = match bots.next() {
@@ -369,7 +392,12 @@ async fn apply_config(
                     return (false, false);
                 };
                 tokio::join!(
-                    async { refreshing && refresh(client, &bot, record).await },
+                    async {
+                        match listed {
+                            Some(listed) => refresh(client, &bot, record, listed).await,
+                            None => false,
+                        }
+                    },
                     async {
                         match given {
                             Some(given) => apply(client, given, &bot, record).await,
