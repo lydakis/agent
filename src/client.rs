@@ -1635,12 +1635,48 @@ fn held_declared(bot: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// The tools a client answers that `maker` passes on to the bots it
+/// makes: each a generation fewer, as the daemon passes them, and none it
+/// keeps from them.
+fn passed_on(maker: &Value) -> impl Iterator<Item = Value> + Clone + '_ {
+    (maker["declared"].as_array().into_iter().flatten())
+        .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0)
+        .map(|tool| {
+            let mut tool = tool.clone();
+            if let Some(left) = tool["inherit"].as_u64() {
+                tool["inherit"] = match left - 1 {
+                    0 => json!(false),
+                    left => json!(left),
+                };
+            }
+            tool
+        })
+}
+
+/// What a bot `maker` makes in a profile whose `disallowedTools` are
+/// `taken` declares when it names none: the tools `maker` passes on and
+/// may call, less those taken. None when none it passes on is taken, so
+/// the bot takes them as any bot does.
+pub(crate) fn passed_without(maker: &Value, taken: Option<&[String]>) -> Option<Vec<Value>> {
+    let allows = |tool: &Value| {
+        agent_client::policy::allows(taken, tool["name"].as_str().unwrap_or_default())
+    };
+    if passed_on(maker).all(|tool| allows(&tool)) {
+        return None;
+    }
+    let allowed = maker["allowed"].as_array();
+    Some(
+        passed_on(maker)
+            .filter(allows)
+            .filter(|tool| allowed.is_none_or(|allowed| allowed.contains(&tool["name"])))
+            .collect(),
+    )
+}
+
 /// `named` split into the daemon's tools and the tools `maker` declared
-/// that are named, as it passes them on: each a generation fewer, as the
-/// daemon passes them, and none it keeps from the bots it makes.
+/// that are named, as it passes them on.
 fn named_tools(named: &[String], maker: &Value) -> (Vec<String>, Vec<Value>) {
-    let passed = (maker["declared"].as_array().into_iter().flatten())
-        .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0);
+    let passed = passed_on(maker);
     let (mut tools, mut declare) = (Vec::new(), Vec::new());
     for name in named {
         match passed.clone().find(|tool| tool["name"] == name.as_str()) {
@@ -1649,13 +1685,6 @@ fn named_tools(named: &[String], maker: &Value) -> (Vec<String>, Vec<Value>) {
                     .iter()
                     .any(|had: &Value| had["name"] == name.as_str()) =>
             {
-                let mut tool = tool.clone();
-                if let Some(left) = tool["inherit"].as_u64() {
-                    tool["inherit"] = match left - 1 {
-                        0 => json!(false),
-                        left => json!(left),
-                    };
-                }
                 declare.push(tool);
             }
             Some(_) => {}
@@ -2233,7 +2262,7 @@ fn run(options: &Options) -> Result<i32> {
         let instructions = composed_instructions(options, workspace, role.as_ref())?;
         let (created_by, created_by_id) = made_by(options, &mut connection)?;
         // --tools, else the role's, else the default set for its model.
-        let tools: Vec<String> = match role.as_ref().and_then(|r| r.tools.clone()) {
+        let mut tools: Vec<String> = match role.as_ref().and_then(|r| r.tools.clone()) {
             Some(tools) if !options.tools_explicit => tools,
             _ if !options.tools_explicit => {
                 let config = config()?;
@@ -2254,15 +2283,23 @@ fn run(options: &Options) -> Result<i32> {
                 .map(str::to_owned)
                 .collect(),
         };
+        // None the role's disallowedTools takes away, whoever names it.
+        let taken = role.as_ref().and_then(|r| r.disallowed_tools.clone());
+        tools.retain(|tool| agent_client::policy::allows(taken.as_deref(), tool));
         // --tools names every tool it gets: the daemon's and, of those its
         // maker declared and passes on, the ones named. Without it, it gets
-        // every one its maker passes on.
+        // every one its maker passes on the role leaves it.
         let (tools, declare) = match (&created_by, options.tools_explicit) {
             (Some(by), true) => {
                 let maker =
                     connection.request("inspect", json!({"bot": by, "bot_id": created_by_id}))?;
                 let (tools, declare) = named_tools(&tools, &maker);
                 (tools, Some(declare))
+            }
+            (Some(by), false) if taken.is_some() => {
+                let maker =
+                    connection.request("inspect", json!({"bot": by, "bot_id": created_by_id}))?;
+                (tools, passed_without(&maker, taken.as_deref()))
             }
             _ => (tools, None),
         };
