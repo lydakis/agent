@@ -14244,6 +14244,121 @@ even or lower: CPU per 1k deltas is 9.4 to 7.5 ms at 10x10 and 5.8 to
 (41.4 to 50.5 MiB), runs only the daemon binary, which is the same on both
 sides.
 
+## Release 0.12.0 against 0.11.3
+
+0.12.0 is a minor release, because `sonny automation ls` and `rm` became
+`list` and `remove` (#1514). It holds 17 pull requests since 0.11.3. Five
+change the daemon:
+
+- `mcp exec` runs in the agent's sandbox (#1527, protocol 108 to 109,
+  schema 116 to 117)
+- the loop no longer waits on claims (#1519)
+- writable folders are taken per command (#1520)
+- backups are packed with zstd (#1522)
+- `context_limit` (#1526)
+
+The rest change Sonny. #1531 retires the 17 upgrade steps that ended at
+0.12.0.
+
+This measures v0.11.3 (25a65e8) against the release commit e651aca. The
+build measured was 5b59f34, the same code apart from
+`bench/lookout_scale.py`. #1531 also fixed that script to write `agents`
+instead of the `bots` key from before 0.10.0, because without the retired
+migration head would read no follows. Setup:
+
+- release builds (glibc) on one 4-core Linux container
+- each side its own daemon and Sonny, with its own 10,000-agent seed
+- base and head alternated
+- the page cache dropped before each run
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.11.3 | 0.12.0 |
+| --- | ---: | ---: |
+| window start, s | 0.099 / 0.111 / 0.104 / 0.107 / 0.115 / 0.121 | 0.096 / 0.124 / 0.084 / 0.106 / 0.085 / 0.075 |
+| key p99, ms | 1.21 / 1.74 / 1.15 / 3.7 / 3.37 / 1.93 | 1.18 / 1.38 / 2.67 / 1.75 / 1.07 / 1.71 |
+| turn p50, ms | 50.97 / 48.51 / 52.04 / 52.1 / 51.42 / 51.44 | 51.85 / 51.96 / 51.99 / 48.59 / 51.72 / 51.74 |
+| turn p99, ms | 55.65 / 56.04 / 57.14 / 59.75 / 53.3 / 53.02 | 63.36 / 56.35 / 56.98 / 55.9 / 55.72 / 55.69 |
+| idle daemon PSS, MiB | 18.3 / 18.4 / 18.6 / 18.3 / 18.0 / 18.7 | 18.7 / 18.5 / 18.4 / 19.2 / 18.6 / 18.9 |
+| idle window PSS, MiB | 17.1 / 16.4 / 16.8 / 16.7 / 16.8 / 16.9 | 16.7 / 16.8 / 16.8 / 16.4 / 16.8 / 16.8 |
+| idle window wakeups, /s | 4.6 / 4.5 / 4.5 / 4.5 / 4.5 / 4.5 | 4.5 / 4.5 / 4.7 / 4.5 / 4.6 / 4.7 |
+
+Even.
+
+- Turn p99 is the slowest of 30 turns. Its median is 55.8 ms on 0.11.3
+  and 56.1 ms on 0.12.0, and five of 0.12.0's six readings fall within
+  0.11.3's range.
+- Idle daemon PSS is about 0.3 MiB higher on 0.12.0, and the two sides'
+  ranges overlap.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, two rounds a side.
+
+| Measure | 0.11.3 | 0.12.0 |
+| --- | ---: | ---: |
+| turns finished | 7764 / 7491 | 7641 / 7660 |
+| scripts finished | 919 / 880 | 902 / 910 |
+| windows CPU, % | 5.54 / 6.39 | 5.59 / 5.47 |
+| windows PSS, MiB | 189.9 / 190.0 | 172.0 / 171.6 |
+| daemon CPU, % | 130.8 / 130.14 | 131.69 / 132.0 |
+| daemon PSS, MiB | 37.3 / 37.6 | 37.1 / 37.1 |
+| key p50, ms | 1.58 / 1.86 | 1.64 / 1.64 |
+| key p99, ms | 10.51 / 11.64 | 13.18 / 12.56 |
+| window start p50, ms | 15.29 / 14.48 | 13.95 / 14.46 |
+| window start p99, ms | 132.77 / 115.91 | 112.0 / 90.69 |
+
+The 32 windows hold 18 MiB less, about 0.6 MiB each. This is most
+likely #1524, which lays out only the changed rows instead of
+everything beneath them. Everything else is even. Key p99 is the
+slowest key in a run, and 0.11.3's own earlier section read 8.18 to
+11.34 ms.
+
+### Lookout
+
+`bench/lookout_scale.py --phases idle,load,restart --load-s 20 --deltas 10
+--delta-ms 50`, as projects x tasks: 5x9 (50 agents), 100x49 (5,000) and
+200x49 (10,000). Two rounds a side.
+
+| Size | Measure | 0.11.3 | 0.12.0 |
+| --- | --- | ---: | ---: |
+| 5x9 | start, s | 0.1 / 0.1 | 0.1 / 0.1 |
+| 5x9 | lookout CPU over load, s | 0.27 / 0.24 | 0.26 / 0.24 |
+| 5x9 | note delay p95, ms | 2089 / 2079 | 2010 / 2108 |
+| 5x9 | restart replay, s | 0.1 / 0.1 | 0.1 / 0.1 |
+| 5x9 | daemon CPU over load, s | 2.38 / 2.47 | 2.33 / 2.31 |
+| 100x49 | start, s | 0.8 / 0.8 | 0.8 / 0.8 |
+| 100x49 | lookout CPU over load, s | 3.49 / 2.91 | 2.71 / 3.38 |
+| 100x49 | note delay p95, ms | 3773 / 3708 | 4040 / 3438 |
+| 100x49 | restart replay, s | 0.34 / 0.33 | 0.33 / 0.33 |
+| 100x49 | load peak RSS lookout, MiB | 59.9 / 60.1 | 60.4 / 60.1 |
+| 100x49 | daemon CPU over load, s | 33.13 / 27.52 | 26.74 / 32.36 |
+| 200x49 | start, s | 1.51 / 2.01 | 1.51 / 1.4 |
+| 200x49 | lookout CPU over load, s | 4.32 / 4.49 | 4.13 / 4.01 |
+| 200x49 | note delay p95, ms | 4704 / 4189 | 4243 / 4353 |
+| 200x49 | restart replay, s | 1.06 / 1.06 | 1.06 / 1.06 |
+| 200x49 | load peak RSS lookout, MiB | 104.1 / 103.8 | 104.4 / 104.6 |
+| 200x49 | daemon CPU over load, s | 38.66 / 39.92 | 36.47 / 36.22 |
+
+- No note went untold on either side.
+- Every pair overlaps the other side's.
+- Each run's submit p95 is within 80 ms of its note delay p95, so the
+  delay comes from the load's own submits.
+
+### First start after the upgrade
+
+#1522 packs the copies kept before a migration with zstd, and checks each
+one before the store changes. Its PR measured this on a 1.37 GB store with
+5,000 agents:
+
+- the start that migrates takes 10.1 s instead of 5.8 s
+- packing uses about 100 MiB during those seconds only
+- the copy kept is 382 MB instead of 1,361 MB
+
+Later starts are as before.
+
 ## A faster tier falls back to standard on capacity errors
 
 Measured 2026-11-28 in a 4-CPU cloud container, as the Perf workflow runs
