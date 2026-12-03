@@ -338,7 +338,7 @@ fn grow(path: &str, raw_gb: f64, agents: usize, long_gb: f64) {
 }
 
 fn drop_cache(path: &str) {
-    for p in [path.to_string(), format!("{path}-wal"), format!("{path}-index"), format!("{path}-index-wal")] {
+    for p in [path.to_string(), format!("{path}-wal")] {
         if let Ok(f) = std::fs::File::open(&p) {
             use std::os::fd::AsRawFd;
             unsafe { libc_fadvise(f.as_raw_fd()) };

@@ -10,11 +10,6 @@
 //! index for the rest. A store that has never been indexed is indexed
 //! this way too, in the background, while searches scan.
 //!
-//! A row's id is its node's tree (its root's id) above its own id
-//! (`rowid`), so a tree's entries sit together in every list of the
-//! index: a search reads only its own tree's part, however many other
-//! bots the store holds.
-//!
 //! FTS5's `trigram` tokenizer, without positions (`detail=none`): every
 //! three characters of a query must be in an item, and the item's view
 //! then decides, as the scan does. Queries under three characters scan.
@@ -66,16 +61,6 @@ pub fn create(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The index's row for node `id` of the tree rooted at `tree`.
-pub fn rowid(tree: i64, id: i64) -> i64 {
-    debug_assert!((0..1 << 31).contains(&id) && (0..1 << 31).contains(&tree));
-    (tree << 32) | id
-}
-/// The node a row of the index is.
-pub fn node(rowid: i64) -> i64 {
-    rowid & 0xffff_ffff
-}
-
 /// The FTS5 query for `query`: every three characters of it, or None
 /// under three.
 pub fn query(query: &str) -> Option<String> {
@@ -92,13 +77,13 @@ pub fn query(query: &str) -> Option<String> {
     Some(grams.join(" AND "))
 }
 
-/// Index the views of nodes after `indexed_to`, read by `views` (its rows
-/// by index row, the last node it read), in one write of the index file.
-/// The nodes indexed.
+/// Index the views of nodes after `indexed_to`, read by `views` (id order,
+/// at most `bytes` of text), in one write of the index file. The nodes
+/// indexed.
 pub fn step(
     conn: &Connection,
     bytes: usize,
-    views: impl FnOnce(&Connection, i64, usize) -> Result<(Vec<(i64, String)>, i64)>,
+    views: impl FnOnce(&Connection, i64, usize) -> Result<Vec<(i64, String)>>,
 ) -> Result<usize> {
     let from: i64 = conn.query_row("SELECT indexed_to FROM search.history_index", [], |r| {
         r.get(0)
@@ -106,19 +91,17 @@ pub fn step(
     // Read the store first, in a read of its own, so the store's snapshot
     // is not held while the index is written.
     let read = conn.unchecked_transaction()?;
-    let (mut views, last) = views(conn, from, bytes)?;
+    let views = views(conn, from, bytes)?;
     read.commit()?;
-    if views.is_empty() {
+    let Some(&(last, _)) = views.last() else {
         return Ok(0);
-    }
-    // In row order, so the write is one new segment.
-    views.sort_unstable_by_key(|(rowid, _)| *rowid);
+    };
     let write = conn.unchecked_transaction()?;
     {
         let mut insert =
             conn.prepare_cached("INSERT INTO search.history_trigrams(rowid,view) VALUES (?,?)")?;
-        for (rowid, view) in &views {
-            insert.execute(params![rowid, view])?;
+        for (id, view) in &views {
+            insert.execute(params![id, view])?;
         }
         conn.prepare_cached("UPDATE search.history_index SET indexed_to=?")?
             .execute([last])?;

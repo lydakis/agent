@@ -9381,22 +9381,16 @@ impl Database {
                  FROM (SELECT {PICTURELESS} AS item FROM
                     (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
             ))?;
-            // Only the bot's tree's part of the index.
-            let tree = ancestor(&self.conn, head, top.depth, 1)?.unwrap_or(head);
             let mut candidates = self.conn.prepare_cached(
                 "SELECT rowid FROM search.history_trigrams WHERE history_trigrams MATCH ?1
-                    AND rowid>=?2 AND rowid<?3 ORDER BY rowid DESC",
+                    AND rowid<?2 ORDER BY rowid DESC",
             )?;
-            let mut rows = candidates.query(params![
-                fts,
-                super::history_index::rowid(tree, 0),
-                super::history_index::rowid(tree, limit)
-            ])?;
+            let mut rows = candidates.query(params![fts, limit])?;
             // The deepest node of the chain known: a candidate below it is
             // in the chain when it is that node's ancestor at its depth.
             let mut chain = (head, top.depth);
             while let Some(row) = rows.next()? {
-                let id = super::history_index::node(row.get(0)?);
+                let id: i64 = row.get(0)?;
                 // A node freed since it was indexed is gone.
                 let Some(p) = place(&self.conn, id)? else {
                     continue;
@@ -25571,19 +25565,15 @@ pub fn history_index_step(conn: &Connection, bytes: usize) -> Result<usize> {
                  LEFT JOIN declined d ON d.node=n.id WHERE n.id>?1 ORDER BY n.id LIMIT 4096))"
         ))?;
         let mut rows = rows.query([from])?;
-        let (mut views, mut size, mut last) = (Vec::new(), 0, from);
+        let (mut views, mut size) = (Vec::new(), 0);
         while size < bytes
             && let Some(row) = rows.next()?
         {
-            let (id, view): (i64, String) = (row.get(0)?, row.get(1)?);
+            let view: String = row.get(1)?;
             size += view.len();
-            last = id;
-            // A node freed while this read: nothing to index.
-            let Some(at) = place(conn, id)? else { continue };
-            let tree = ancestor(conn, id, at.depth, 1)?.unwrap_or(id);
-            views.push((super::history_index::rowid(tree, id), view));
+            views.push((row.get(0)?, view));
         }
-        Ok((views, last))
+        Ok(views)
     })
 }
 /// PROTOTYPE: index history in the background for as long as the
