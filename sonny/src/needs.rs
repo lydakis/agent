@@ -502,6 +502,9 @@ pub struct Needs {
     /// Agents whose questions an event left unsure, to read again once
     /// their turn ends.
     unsure: HashSet<String>,
+    /// The scripts, by agent, that asked or closed a question as a step:
+    /// read again once the call ends, when its history holds the steps.
+    script_asks: HashMap<String, HashSet<(i64, String)>>,
     /// Those whose turn ended since, with the turn.
     due: Vec<(String, Option<i64>)>,
     /// For each agent, how many events changed its question: a read begun
@@ -635,6 +638,7 @@ impl Needs {
         self.calls.remove(bot);
         self.lifted.remove(bot);
         self.steps.remove(bot);
+        self.script_asks.remove(bot);
         if self.asks.remove(bot).is_some() {
             self.version += 1;
         }
@@ -692,6 +696,7 @@ impl Needs {
         let data = &event["data"];
         let turn = event["turn"].as_i64().unwrap_or(-1);
         let kind = event["event"].as_str().unwrap_or("");
+        self.script_asked(bot, turn, kind, data);
         match kind {
             "approval_requested" => {
                 for call in data["calls"].as_array().into_iter().flatten() {
@@ -835,6 +840,52 @@ impl Needs {
             self.calls.remove(bot);
         }
         was != self.waits(bot)
+    }
+
+    /// A script's question, or its close, a step of its call: the agent's
+    /// questions are read again once the call ends, its history then
+    /// holding the steps.
+    fn script_asked(&mut self, bot: &str, turn: i64, kind: &str, data: &Value) {
+        // A turn's end lets go of its scripts that never ended answered,
+        // all but those a message lifted, which end later.
+        if kind == "turn_finished"
+            && let Some(asked) = self.script_asks.get_mut(bot)
+        {
+            let (kept, steps) = (&self.lifted, &self.steps);
+            asked.retain(|(at, call)| *at != turn || lifted(kept, steps, bot, turn, call));
+            if asked.is_empty() {
+                self.script_asks.remove(bot);
+            }
+            return;
+        }
+        let Some(id) = data["call_id"].as_str() else {
+            return;
+        };
+        match kind {
+            "step_decided"
+                if (data["name"] == crate::asks::TOOL || data["name"] == crate::asks::CLOSE)
+                    && data["decision"] != "deny" =>
+            {
+                if let Some(of) = data["step_of"].as_str() {
+                    let asked = self.script_asks.entry(bot.to_owned()).or_default();
+                    asked.insert((turn, of.to_owned()));
+                }
+            }
+            "tool_completed" | "lifted_ended" if data["stepped"] == true => {
+                let Some(asked) = self.script_asks.get_mut(bot) else {
+                    return;
+                };
+                let ended = asked.remove(&(turn, id.to_owned()));
+                if asked.is_empty() {
+                    self.script_asks.remove(bot);
+                }
+                if ended {
+                    self.due.push((bot.to_owned(), Some(turn)));
+                    self.stir(bot);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// `bot`'s call `id` of `turn` waits on the person, a step of `of`
@@ -1235,6 +1286,64 @@ mod tests {
             json!({"status": "completed"}),
         ));
         assert_eq!(needs.calls().collect::<Vec<_>>(), [("p.fix", 3, "c1/1")]);
+    }
+
+    #[test]
+    fn a_script_s_question_is_read_again_once_its_call_ends() {
+        let asked = || {
+            json!({"call_id": "c9/1", "step_of": "c9", "name": crate::asks::TOOL,
+            "decision": "allow"})
+        };
+        let mut needs = Needs::default();
+        needs.event(&event("p.fix", 3, "step_decided", asked()));
+        needs.event(&event(
+            "p.fix",
+            3,
+            "step_decided",
+            json!({"call_id": "c9/2", "step_of": "c9", "name": "shell", "decision": "allow"}),
+        ));
+        assert!(needs.due().is_empty());
+        needs.event(&event(
+            "p.fix",
+            3,
+            "tool_completed",
+            json!({"call_id": "c9", "stepped": true}),
+        ));
+        assert_eq!(needs.due(), [("p.fix".to_owned(), Some(3))]);
+        // A script that asked nothing is not read for it.
+        needs.event(&event(
+            "p.fix",
+            3,
+            "tool_completed",
+            json!({"call_id": "c8", "stepped": true}),
+        ));
+        assert!(needs.due().is_empty());
+        // One a message lifted: its yield answers it with no steps named,
+        // its turn ends, and its end reads them.
+        needs.event(&event("p.fix", 4, "call_lifted", json!({"call_id": "c7"})));
+        needs.event(&event("p.fix", 4, "step_decided",
+            json!({"call_id": "c7/1", "step_of": "c7", "name": crate::asks::CLOSE, "decision": "allow"})));
+        needs.event(&event(
+            "p.fix",
+            4,
+            "tool_completed",
+            json!({"call_id": "c7"}),
+        ));
+        needs.event(&event(
+            "p.fix",
+            4,
+            "turn_finished",
+            json!({"status": "completed"}),
+        ));
+        assert!(needs.due().is_empty());
+        needs.event(&event(
+            "p.fix",
+            4,
+            "lifted_ended",
+            json!({"call_id": "c7", "outcome": "answered", "stepped": true}),
+        ));
+        assert_eq!(needs.due(), [("p.fix".to_owned(), Some(4))]);
+        assert!(needs.script_asks.is_empty());
     }
 
     #[test]
