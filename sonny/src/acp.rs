@@ -2435,9 +2435,10 @@ impl Session {
                 if let Some(message) = turn
                     && state.unseen(message)
                     && let Some(node) = data["node"].as_i64()
+                    && let Some(answered) =
+                        (self.show_message(out, &client, &bot, message, node, data)).await
                 {
-                    self.show_message(out, &client, &bot, message, node, data)
-                        .await;
+                    state.take_back(out, &answered);
                 }
             }
             // In line, whoever sent it: work the session has until it is
@@ -2458,9 +2459,10 @@ impl Session {
                     && let Some(message) = data["message"].as_i64()
                     && state.unseen(message)
                     && let Some(node) = data["node"].as_i64()
+                    && let Some(answered) =
+                        (self.show_message(out, &client, &bot, message, node, data)).await
                 {
-                    self.show_message(out, &client, &bot, message, node, data)
-                        .await;
+                    state.take_back(out, &answered);
                 }
             }
             "text_delta" => {
@@ -2673,8 +2675,9 @@ impl Session {
                 }
                 // A question closed by the agent that asked it: its form is
                 // taken back, as its card in a window settles. The
-                // person's words elsewhere answer it only so, as the agent
-                // reads them: never by coming while its form waits.
+                // person's own words elsewhere answer it only so, as the
+                // agent reads them; their pick elsewhere takes it back as it
+                // comes (`show_message`).
                 if name == asks::CLOSE
                     && !failed
                     && !result.as_ref().is_some_and(crate::reactions::refused)
@@ -2875,7 +2878,10 @@ impl Session {
 
     /// A message the session did not send, by its number and node: from
     /// the lead, for a task's session, as the lead's message to it; else
-    /// as the session's next message, as one the lookout sent.
+    /// as the session's next message, as one the lookout sent. The
+    /// question it answers, when it is the person's answer to one
+    /// ([`asks::answer_of`]), as every window reads it: a pick in a window
+    /// or another client.
     async fn show_message(
         &self,
         out: &Out,
@@ -2884,16 +2890,15 @@ impl Session {
         message: i64,
         node: i64,
         data: &Value,
-    ) {
-        let Some(item) = items(client, bot, &[node]).await.into_iter().next() else {
-            return;
-        };
+    ) -> Option<String> {
+        let item = items(client, bot, &[node]).await.into_iter().next()?;
         let text = crate::text(&item);
+        let answers = asks::answer_of(&text, item["from"].as_str()).map(str::to_owned);
         if reactions::is_reaction(&text) {
-            return;
+            return answers;
         }
         let Some(content) = said(&item, text) else {
-            return;
+            return answers;
         };
         let messaged = user_id(bot, Some(message));
         let update = match &self.parent {
@@ -2906,6 +2911,7 @@ impl Session {
             }
         };
         out.update(&self.id, update);
+        answers
     }
 
     /// The calls of `turn` waiting for the person, and those a message
@@ -3985,7 +3991,7 @@ async fn setup_lead(
             asked["instructions"] = json!(text);
         }
     }
-    let mut declare = declared::declare(&record, crate::served::Role::LEAD);
+    let mut declare = declared::declare(&record, crate::served::Role::LEAD, &crate::maker_of);
     let mode = approvals::mode(&record);
     let state = crate::state::of(&record, &lead.bot);
     let sandbox = |mode| approvals::sandbox(mode, Path::new(&workspace), state.as_deref());
@@ -6585,5 +6591,118 @@ mod tests {
         assert_eq!(quoted_path("/a b/c.rs"), "/a b/c.rs");
         assert_eq!(quoted_path("/a\"b/é"), "\"/a\\\"b/\\303\\251\"");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The cancels among what was written, by the request each takes back.
+    fn cancels(said: &[Value]) -> Vec<Value> {
+        (said.iter())
+            .filter(|m| m["method"] == "$/cancel_request")
+            .map(|m| m["params"]["requestId"].clone())
+            .collect()
+    }
+
+    /// A daemon whose history holds, by node, the messages `said` names:
+    /// each its text and, when another sent it, who.
+    async fn said_at(said: Vec<(i64, String, Option<&'static str>)>) -> Arc<Client> {
+        crate::tests::daemon_answering(move |asked| {
+            let node = asked["nodes"][0].as_i64();
+            let Some((node, text, from)) = said.iter().find(|(at, ..)| Some(*at) == node) else {
+                return json!({"items": []});
+            };
+            let mut item = json!({"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": text}]});
+            if let Some(from) = from {
+                item["from"] = json!(from);
+            }
+            json!({"items": [{"node": node, "item": item}]})
+        })
+        .await
+    }
+
+    /// The person's answer to a question, picked in a window or another
+    /// client, takes back the form that put it here, whether it starts a
+    /// turn or joins the running one: the other forms wait on. The same
+    /// words from another agent, and the person's own words, answer
+    /// nothing, as in every window.
+    #[tokio::test]
+    async fn the_persons_answer_elsewhere_takes_back_its_form() {
+        let agent = test_agent();
+        let arguments = json!({"question": "SQLite or Redis?",
+            "options": [{"label": "SQLite"}, {"label": "Redis"}]});
+        let ask = |call: &str| asks::call(&format!("ask:7/{call}"), &arguments).unwrap();
+        let client = said_at(vec![
+            (10, asks::answer(&ask("c1"), "Redis"), Some("calc.other")),
+            (11, "Redis, I think.".into(), None),
+            (12, asks::answer(&ask("c1"), "Redis"), None),
+            (13, asks::answer(&ask("c2"), "SQLite"), None),
+        ])
+        .await;
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        let (mut forms, mut ids) = (Vec::new(), Vec::new());
+        for asked in ["ask:7/c1", "ask:7/c2", "ask:7/c3"] {
+            forms.push(session.state.lock().await.form(
+                &agent.out,
+                asked,
+                json!({"sessionId": "s1"}),
+            ));
+        }
+        for m in written(&agent) {
+            ids.push(m["id"].clone());
+        }
+        let bot = "calc.lead";
+        // Another agent's words in the answer's frame, and the person's
+        // own words: nothing is taken back.
+        let steered = |message: i64, node: i64| {
+            event("steered", bot, 7, json!({"message": message, "node": node}))
+        };
+        session.on(&agent, &steered(20, 10)).await;
+        session.on(&agent, &steered(21, 11)).await;
+        assert!(cancels(&written(&agent)).is_empty());
+        assert_eq!(session.state.lock().await.forms.len(), 3);
+        // The person's pick, joining the running turn.
+        session.on(&agent, &steered(22, 12)).await;
+        assert_eq!(cancels(&written(&agent)), [ids[0].clone()]);
+        // The person's pick, starting a turn of its own.
+        let accepted = event("accepted", bot, 23, json!({"node": 13}));
+        session.on(&agent, &accepted).await;
+        assert_eq!(cancels(&written(&agent)), [ids[1].clone()]);
+        let open: Vec<String> = session.state.lock().await.forms.values().cloned().collect();
+        assert_eq!(open, ["ask:7/c3"]);
+    }
+
+    /// Two clients on one lead, each with the question's form: the pick
+    /// made in one comes to the other as the person's answer, which takes
+    /// its form back. The one picked in has none waiting, and cancels
+    /// nothing.
+    #[tokio::test]
+    async fn a_pick_in_one_client_takes_back_the_form_in_another() {
+        let agent = test_agent();
+        let arguments = json!({"question": "Ship it?", "options": [{"label": "Yes"}]});
+        let ask = asks::call("ask:7/c1", &arguments).unwrap();
+        let client = said_at(vec![(12, asks::answer(&ask, "Yes"), None)]).await;
+        let a = bound_session(&agent, "a", client.clone(), "calc.lead", None);
+        let b = bound_session(&agent, "b", client, "calc.lead", None);
+        let _picked = a
+            .state
+            .lock()
+            .await
+            .form(&agent.out, &ask.id, json!({"sessionId": "a"}));
+        let _waits = b
+            .state
+            .lock()
+            .await
+            .form(&agent.out, &ask.id, json!({"sessionId": "b"}));
+        let put = written(&agent);
+        let (in_a, in_b) = (put[0]["id"].clone(), put[1]["id"].clone());
+        // Picked in A: its form is answered.
+        agent
+            .out
+            .answered(json!({"id": in_a, "result": {"action": "accept"}}));
+        let accepted = event("accepted", "calc.lead", 22, json!({"node": 12}));
+        a.on(&agent, &accepted).await;
+        b.on(&agent, &accepted).await;
+        assert_eq!(cancels(&written(&agent)), [in_b]);
+        assert!(a.state.lock().await.forms.is_empty());
+        assert!(b.state.lock().await.forms.is_empty());
     }
 }
