@@ -2511,7 +2511,12 @@ open. The schema version lives in SQLite's `user_version`; a store created
 before versioning is refused with `store_schema_unsupported`, one written by a
 newer binary with `store_schema_newer`, and an older versioned store is
 migrated inside the opening transaction when its data can be converted without
-guessing. Before it migrates, the store is copied with `VACUUM INTO` beside
+guessing. Before it migrates, unless every step it takes only adds
+(tables, columns with a default or none, indexes, views or triggers, named
+by whoever writes the step in `ADDS_ONLY` in `src/store/db.rs`, whose way
+back in `release/store_down.py` loses nothing the store held), the daemon
+says on its output that it is copying the store, and how big it is; the
+store is copied with `VACUUM INTO` beside
 it, with the store's permissions, and the copy is checked (it opens, passes
 `PRAGMA integrity_check`, and is at that version), then packed as one zstd
 frame (level 3, with its checksum, on every core as `zstd -T0` does) to `<store>.schema-<version>.backup.zst`

@@ -15051,3 +15051,34 @@ python -m bench.link_fanout --links 1
 python -m bench.link_fanout --links 4 --bulk 1
 python -m bench.link_fanout --links 4 --bulk 3
 ```
+
+## No copy before steps that only add (Dec 2 feedback, item 8)
+
+2026-12-03, Linux container (4 cores), release builds of main f9be242 and
+this branch with the same command, alternating, three rounds each. Each run
+starts `agent serve` on a fresh copy of the store (the copy is outside the
+measurement) and times it to its `ready` line. Objective: the first start
+after an upgrade whose steps only add a column, table or index is as fast
+as any start. Guardrails: a step that does more is copied exactly as
+before, and every step taken with no copy has its way back in
+`release/store_down.py`.
+
+The store: 5,000 agents, 38,277 coding-shaped turns grown by
+`bench.grow_store` with main (1.38 GB), taken back with
+`release/store_down.py`.
+
+| From | Measure | Main | This change |
+| --- | --- | ---: | ---: |
+| 116 (117 adds two columns) | Ready | 8.6 s (8.59 to 8.64) | 0.01 s (all three) |
+| | Daemon CPU to ready | 9.8 s | 0.01 s |
+| | Bytes written to ready (`wchar`) | 1,748 MB | under 0.1 MB |
+| | Copy kept beside the store | 382 MB `.backup.zst` | none |
+| 113 (114 moves texts) | Ready | 8.1 s (7.8 to 8.9) | 8.5 s (8.4 to 9.0) |
+| | Daemon CPU to ready | 9.3 s | 9.4 s |
+| | Copy kept beside the store | 382 MB `.backup.zst` | the same, byte for byte in size |
+
+- From 113 both copy, pack and check the same store; the ranges overlap,
+  and the only difference on that path is the one line before the copy:
+  `agent: copying the store (1.4 GB) before migrating it from schema 113 to 117`.
+- A reported 0.12.0 upgrade (20.4 GB store, two empty columns added) spent
+  333 s in this copy; with this change a step like it takes none.
