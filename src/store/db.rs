@@ -4097,6 +4097,36 @@ impl Packing {
     pub fn bot_id(&self) -> i64 {
         self.bot_id
     }
+    /// How many items it packs, or unpacks.
+    pub fn items(&self) -> usize {
+        self.items.len()
+    }
+    /// Whether it unpacks a woken bot's items.
+    pub fn unpacks(&self) -> bool {
+        self.unpack
+    }
+}
+/// The store as a shrink (`store_shrink`) finds it, read on a reader: its
+/// pages, and the bots packing would pack now with the bytes of their
+/// items still plain.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shrinkable {
+    pub page_size: i64,
+    pub pages: i64,
+    /// Pages free inside the file, which a `VACUUM` gives back.
+    pub free_pages: i64,
+    pub due_bots: i64,
+    /// The bytes of the items of their histories not yet packed, from
+    /// `total_bytes`: what packing reads, a fork's inherited part counted
+    /// with it, pictures left out.
+    pub due_bytes: i64,
+}
+impl Shrinkable {
+    /// The bytes of the pages that hold anything: the most a `VACUUM`
+    /// writes, both into its temporary copy and back through the WAL.
+    pub fn used_bytes(&self) -> i64 {
+        (self.pages - self.free_pages) * self.page_size
+    }
 }
 /// What a process row runs: a background command, a terminal, or a
 /// detached command.
@@ -17074,6 +17104,61 @@ impl Database {
         drop(vacuum);
         tx.commit()?;
         Ok(held)
+    }
+    /// What a shrink would find now (see [`Shrinkable`]): the bots packing
+    /// would pack, by the rule [`Self::to_pack`] uses when no turn runs.
+    pub fn shrinkable(&self, now_ms: i64) -> Result<Shrinkable> {
+        let pragma = |name: &str| -> Result<i64> {
+            Ok(self
+                .conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?)
+        };
+        let (due_bots, due_bytes) = self.conn.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(h.total_bytes-COALESCE(p.total_bytes,0)),0)
+             FROM bots b JOIN nodes h ON h.id=b.head LEFT JOIN nodes p ON p.id=b.packed_node
+             WHERE b.status!='deleting' AND b.running_turn IS NULL
+               AND b.head>COALESCE(b.packed_node,0) AND b.last_finished_ms<=?",
+            [now_ms - super::pack::IDLE_MS],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(Shrinkable {
+            page_size: pragma("page_size")?,
+            pages: pragma("page_count")?,
+            free_pages: pragma("freelist_count")?,
+            due_bots,
+            due_bytes,
+        })
+    }
+    /// Rewrite the file with no room left inside its pages (SQLite's
+    /// `VACUUM`), then copy the WAL back and empty it, as the one-time
+    /// rewrite at open does ([`incremental`]): lossless, one transaction
+    /// that a failure takes back whole. Its temporary copy goes to disk
+    /// (SQLite's temporary folder), never memory. The group this job is
+    /// in commits first, since a `VACUUM` runs outside any transaction,
+    /// and the jobs after it start a new one. Every write waits meanwhile.
+    pub fn vacuum(&mut self) -> Result<()> {
+        let grouped = self.in_group();
+        if grouped {
+            self.commit_group()?;
+        }
+        let vacuumed = self
+            .conn
+            .execute_batch("PRAGMA temp_store=FILE; VACUUM;")
+            .map_err(Error::from);
+        let restored = self.conn.execute_batch("PRAGMA temp_store=MEMORY;");
+        // A reader still on the old pages leaves the rest to the
+        // checkpoints that follow.
+        let copied = vacuumed.as_ref().ok().map(|()| {
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        });
+        if grouped {
+            self.begin_group()?;
+        }
+        vacuumed?;
+        restored?;
+        copied.transpose()?;
+        Ok(())
     }
     /// How many commands run now: a call a message lifted that still
     /// waits for its verdict or its client's answer runs nothing here, and

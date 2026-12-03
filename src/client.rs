@@ -95,6 +95,7 @@ struct Options {
     compaction_model: Option<String>,
     fallback: Option<String>,
     discover: bool,
+    dry_run: bool,
     after: i64,
     /// Listing filters: a GLOB on bot names, bots with a turn running,
     /// newest first.
@@ -204,6 +205,7 @@ fn parse(args: &[String]) -> Result<Options> {
         compaction_model: None,
         fallback: None,
         discover: false,
+        dry_run: false,
         after: 0,
         name: None,
         active: false,
@@ -267,6 +269,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--agents" => options.agents = true,
             "--no-compaction" => options.compaction_instructions = None,
             "--discover" => options.discover = true,
+            "--dry-run" => options.dry_run = true,
             "--detach" => options.detach = true,
             "--all" => options.all = true,
             "--any" => options.any = true,
@@ -1815,6 +1818,7 @@ pub fn main(args: Vec<String>) -> Result<i32> {
         "compact" => compact(&options),
         "approvals" => approvals(&options),
         "audit" => audit(&options),
+        "store" => store(&options),
         "answer" => answer(&options),
         "companion" => companion(&options),
         "models" => models(&options),
@@ -3117,6 +3121,46 @@ fn whole_arguments(connection: &mut Connection, calls: &mut [Value]) -> Result<(
 }
 
 /// `companion add`, `rm` or `ls`: what the daemon keeps running beside it.
+/// `store shrink`: what a shrink would do and need, on stderr (with
+/// `--dry-run`, as JSON on stdout, and nothing else), then the shrink,
+/// whose result is printed once it is done.
+fn store(options: &Options) -> Result<i32> {
+    if options.positional.iter().map(String::as_str).ne(["shrink"]) {
+        return fail_with("usage", "store needs shrink");
+    }
+    let mut connection = ensure_existing_daemon(options)?;
+    let plan = connection.request("store_shrink", json!({"dry_run": true}))?;
+    if options.dry_run {
+        print_json(&plan, options.pretty)?;
+        return Ok(0);
+    }
+    let gb = |bytes: &Value| format!("{:.1} GB", bytes.as_f64().unwrap_or(0.0) / 1e9);
+    let needs = (plan["needs"].as_array().into_iter().flatten())
+        .map(|need| {
+            let free = match need["free"].is_null() {
+                true => "unknown".to_owned(),
+                false => gb(&need["free"]),
+            };
+            format!(
+                "up to {} free on {}'s disk (has {free})",
+                gb(&need["bytes"]),
+                need["folder"].as_str().unwrap_or("?")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "agent: shrinking a {} store: {} agents to pack ({} of items), about {}s; needs {needs}",
+        gb(&plan["bytes"]),
+        plan["due_bots"],
+        gb(&plan["due_bytes"]),
+        plan["estimate_ms"].as_u64().unwrap_or(0).div_ceil(1000),
+    );
+    let shrunk = connection.request("store_shrink", json!({}))?;
+    print_json(&shrunk, options.pretty)?;
+    Ok(0)
+}
+
 fn companion(options: &Options) -> Result<i32> {
     let usage = || {
         fail_with(

@@ -563,6 +563,13 @@ enum Command {
         before: Option<i64>,
         before_ms: Option<i64>,
     },
+    /// Shrink the store, losslessly (`Store::shrink`): pack every bot due
+    /// now, then rewrite the file without the room inside its pages. With
+    /// `dry_run`, what a shrink would do and need, changing nothing.
+    StoreShrink {
+        #[serde(default)]
+        dry_run: bool,
+    },
     /// A bot's turns with status, workspace, model, tokens, and timing,
     /// oldest first; with `newest`, newest first.
     Turns {
@@ -1341,6 +1348,7 @@ impl Command {
             Command::Prune { .. } => "prune",
             Command::Audit { .. } => "audit",
             Command::AuditTrim { .. } => "audit_trim",
+            Command::StoreShrink { .. } => "store_shrink",
             Command::Turns { .. } => "turns",
             Command::Messages { .. } => "messages",
             Command::Usage { .. } => "usage",
@@ -8429,6 +8437,27 @@ impl Service {
                         }
                     }
                     .await;
+                    retention_reply(session, &output, id, result).await;
+                });
+                Err(Error::new("deferred"))
+            }
+            Command::StoreShrink { dry_run: true } => {
+                let store = store.clone();
+                let now = handles::now_ms() as i64;
+                self.observe(session, output, id, async move {
+                    let free = agent_runtime::sandbox::free_bytes;
+                    Ok(store.shrink_plan(now, free).await?.json())
+                })
+            }
+            Command::StoreShrink { dry_run: false } => {
+                // On a task of its own, as a trim's pieces are: its batches
+                // and its `VACUUM` are jobs on the store's threads, and the
+                // answer comes when it is done.
+                let (store, output) = (store.clone(), output.clone());
+                let now = handles::now_ms() as i64;
+                self.retention.spawn(async move {
+                    let free = agent_runtime::sandbox::free_bytes;
+                    let result = store.shrink(now, free).await.map(|shrunk| shrunk.json());
                     retention_reply(session, &output, id, result).await;
                 });
                 Err(Error::new("deferred"))

@@ -1582,6 +1582,34 @@ class SocketAndCliTests(ModelFixture):
         self.assertEqual(json.loads(self.agent('audit', *store, 'trim', '--older-than', '0s').stdout)['trimmed'], 2)
         self.assertEqual(audit(), [])
 
+    def test_a_store_shrinks_by_hand_from_an_agent_s_shell_too(self):
+        self.agent('run', *self.common, '--new', '--bot', 'Bob', 'shell:seq 1 2000')
+        store = ['--store', str(self.store)]
+        # A week passes for Bob, so packing finds him due.
+        import sqlite3
+        conn = sqlite3.connect(self.store)
+        conn.execute('UPDATE bots SET last_finished_ms=last_finished_ms-8*86400000')
+        conn.commit()
+        conn.close()
+        plan = json.loads(self.agent('store', *store, 'shrink', '--dry-run').stdout)
+        self.assertEqual(plan['due_bots'], 1)
+        self.assertTrue(plan['room'])
+        self.assertEqual(sum(need['bytes'] for need in plan['needs']), 2 * plan['used_bytes'])
+        # An agent may run it from its own shell; it says first what it will do.
+        shrunk = self.agent('sandbox', *store, '--bot', 'Bob', '--', '/bin/sh', '-c',
+                            '"$AGENT_BIN" store shrink')
+        self.assertIn('agent: shrinking a ', shrunk.stderr)
+        result = json.loads(shrunk.stdout)
+        self.assertEqual(result['packed_bots'], 1)
+        self.assertGreater(result['packed_items'], 0)
+        # A new store's pages may all still be in its WAL, which the shrink empties.
+        self.assertLessEqual(result['bytes_after'] + result['wal_bytes_after'],
+                             result['bytes_before'] + result['wal_bytes_before'])
+        self.assertEqual(json.loads(self.agent('store', *store, 'shrink', '--dry-run').stdout)['due_bots'], 0)
+        for args in (('store',), ('store', 'pack'), ('store', 'shrink', 'now')):
+            usage = self.agent(*args, *store, check=False)
+            self.assertEqual((usage.returncode, json.loads(usage.stderr)['error']), (2, 'usage'), args)
+
     def test_large_shell_output_is_previewed_and_retained_as_an_artifact(self):
         run = self.agent('run', *self.common, '--new', '--bot', 'Bob',
                          'shell:head -c 1048576 /dev/zero | tr "\\0" y')
