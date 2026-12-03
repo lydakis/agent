@@ -944,8 +944,9 @@ type Told = (Vec<String>, Option<String>, Option<Vec<String>>);
 /// names) after it, and the role's model and tools unless the flags name
 /// their own, so the role's model comes before the project's `task_model`
 /// and the lead's, which `with_defaults` fills after; and the role's
-/// sandbox and the tools it takes away ([`without_taken`] takes them once
-/// the model is known). Roles are found from `roles`. Other flags pass as
+/// sandbox and the tools it takes away, or with no role named, those the
+/// task profile takes away ([`without_taken`] takes them once the model is
+/// known). Roles are found from `roles`. Other flags pass as
 /// they are.
 fn told(
     dir: &Path,
@@ -1013,8 +1014,12 @@ fn told(
         crate::project::as_task(roles, info, &composed.text)?,
     ]);
     kept.extend(added);
-    let role = role.map(|role| (role.sandbox, role.disallowed_tools));
-    let (sandbox, taken) = role.unwrap_or_default();
+    // What it goes without is its role's, or with none named, the task
+    // profile's, which it is told and runs as.
+    let (sandbox, taken) = match role {
+        Some(role) => (role.sandbox, role.disallowed_tools),
+        None => (None, crate::project::disallowed_tools(roles, &task)?),
+    };
     Ok((kept, sandbox, taken))
 }
 
@@ -3856,6 +3861,17 @@ mod tests {
             Some(vec!["memory".to_owned(), "shell".to_owned()])
         );
         assert_eq!(taken(&["--profile", "reviewer"]), None);
+        // With none named, the task profile's, which every task runs as.
+        assert_eq!(taken(&["--agents"]), None);
+        std::fs::write(
+            dir.join(".agents/agents/careful.md"),
+            "---\nextends: task\ndisallowedTools: [commons]\n---\nCareful.\n",
+        )
+        .unwrap();
+        *project.borrow_mut() = serde_json::json!({"task_profile": "careful"});
+        assert_eq!(taken(&["--agents"]), Some(vec!["commons".to_owned()]));
+        *project.borrow_mut() = serde_json::json!({"task_profile": "task"});
+        std::fs::remove_file(dir.join(".agents/agents/careful.md")).unwrap();
         std::fs::remove_file(dir.join(".agents/agents/reader.md")).unwrap();
         // The task's own picks win over the role's.
         let flags = told(&["--profile", "reviewer", "--model", "x/y"]).unwrap();
