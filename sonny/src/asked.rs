@@ -280,7 +280,17 @@ async fn asked(
                 return Ok((found, false));
             }
             next += items.len();
-            for entry in &items {
+            // Each entry, then the steps its calls' scripts ran before it,
+            // newest first, each an entry of its own at its node.
+            let mut entries = Vec::with_capacity(items.len());
+            for entry in items {
+                let steps = crate::needs::steps_before(client, bot, &entry).await;
+                let node = entry["node"].clone();
+                entries.push(entry);
+                let steps = steps.into_iter().rev();
+                entries.extend(steps.map(|item| json!({"node": node, "item": item})));
+            }
+            for entry in &entries {
                 let Some(node) = entry["node"].as_i64() else {
                     continue;
                 };
@@ -292,9 +302,9 @@ async fn asked(
                 if before.is_some_and(|before| node >= before) || asks.is_empty() {
                     continue;
                 }
-                // A node's questions stay together, as the next list
-                // starts before a node.
-                if found.len() >= LISTED {
+                // A node's questions stay together, a script's at its
+                // call's node too, as the next list starts before a node.
+                if found.len() >= LISTED && found.last().is_some_and(|last| last.node != node) {
                     return Ok((found, true));
                 }
                 for (ask, state) in asks {

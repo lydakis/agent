@@ -1526,6 +1526,20 @@ pub async fn standing(
         found.is_some()
     })
     .await?;
+    // One a script still running put: its steps are kept as they are
+    // decided, but no node names them until the script's call ends. Read
+    // after the history, as they come after all of it, newest first.
+    if found.is_none()
+        && let Some((script, _)) = call.rsplit_once('/')
+    {
+        let steps = crate::needs::steps_of(client, bot, turn, script, &[TOOL, CLOSE]).await;
+        for item in steps.into_iter().rev() {
+            found = reading.entry(turn, &json!({"item": item}), turn, call);
+            if found.is_some() {
+                break;
+            }
+        }
+    }
     Ok(found.flatten())
 }
 
@@ -3544,6 +3558,46 @@ mod tests {
         // A step of the person's waits for them.
         let step = json!({"question": "Sign in?", "why": "w", "one_way": false});
         assert!(waits(step, json!({"if_unanswered": "wait"})).await);
+    }
+
+    /// A question a script asked while it still runs, which no node names
+    /// yet, stands as its steps say: open, then closed by a later step.
+    #[tokio::test]
+    async fn a_running_script_s_question_is_found_among_its_steps() {
+        let question = json!({"question": "Ship?", "why": "w", "one_way": false,
+            "options": [{"label": "Yes"}, {"label": "No"}], "recommended": 1});
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closing = closed.clone();
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => json!({"nodes": [], "next_from": null}),
+            Some("step_calls") => {
+                assert_eq!(
+                    (&asked["turn"], &asked["call_id"]),
+                    (&json!(4), &json!("script-0"))
+                );
+                let mut steps = vec![json!({"id": 1, "call_id": "script-0/1", "name": TOOL,
+                    "arguments": question.to_string(),
+                    "output": json!({"if_unanswered": "wait"}).to_string(), "failed": false})];
+                if closing.load(std::sync::atomic::Ordering::Relaxed) {
+                    steps.push(json!({"id": 2, "call_id": "script-0/2", "name": CLOSE,
+                        "arguments": json!({"id": "ask:4/script-0/1", "outcome": "withdrawn",
+                            "note": "Not needed."}).to_string(),
+                        "output": "closed", "failed": false}));
+                }
+                json!({"steps": steps, "next_after": null})
+            }
+            _ => json!({"items": []}),
+        })
+        .await;
+        let open = standing(&client, "shop.w.1", 4, "script-0/1", None)
+            .await
+            .unwrap();
+        assert!(matches!(open, Some((_, State::Open))), "{open:?}");
+        closed.store(true, std::sync::atomic::Ordering::Relaxed);
+        let now = standing(&client, "shop.w.1", 4, "script-0/1", None)
+            .await
+            .unwrap();
+        assert!(matches!(now, Some((_, State::Withdrawn(_)))), "{now:?}");
     }
 
     /// A question stays open however much the agent did after it: one
