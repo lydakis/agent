@@ -302,9 +302,9 @@ async fn asked(
                 if before.is_some_and(|before| node >= before) || asks.is_empty() {
                     continue;
                 }
-                // A node's questions stay together, as the next list
-                // starts before a node.
-                if found.len() >= LISTED {
+                // A node's questions stay together, a script's at its
+                // call's node too, as the next list starts before a node.
+                if found.len() >= LISTED && found.last().is_some_and(|last| last.node != node) {
                     return Ok((found, true));
                 }
                 for (ask, state) in asks {

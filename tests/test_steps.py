@@ -161,6 +161,20 @@ class DaemonStepTests(ModelFixture):
         for asked, error in [(dict(turn=turn), 'turn_not_found'), (dict(node=node), 'item_not_in_bot_history')]:
             self.assertEqual(client.request('step_calls', bot='Other', call_id='script-0', **asked)['error'], error)
         self.assertEqual(client.request('step_calls', bot='Lead', call_id='script-0')['error'], 'invalid_step_calls')
+        # A fork's history holds the node, so the steps go with the node,
+        # not the bot: deleting the bot that ran them leaves them to the fork.
+        [checkpoint] = [d['checkpoint'] for d in self.events(client, turn, 'turn_finished')]
+        client.request('fork', source='Lead', checkpoint=checkpoint, bot='Copy')
+        self.assertIn('result', client.request('delete', bot='Lead'))
+        items = client.request('history_items', bot='Copy', nodes=[node])['result']['items']
+        self.assertEqual([entry['stepped'] for entry in items if 'stepped' in entry], [['script-0']])
+        kept = client.request('step_calls', bot='Copy', node=node, call_id='script-0')['result']
+        self.assertEqual([s['call_id'] for s in kept['steps']], ['script-0/1', 'script-0/2', 'script-0/3'])
+        # Deleting the last bot that holds the node takes them too.
+        self.assertIn('result', client.request('delete', bot='Copy'))
+        with sqlite3.connect(self.path / 'state.sqlite') as db:
+            left = [db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in ('step_calls', 'stepped_calls')]
+        self.assertEqual(left, [0, 0])
 
     def test_wait_and_history_run_as_steps_as_their_direct_calls(self):
         client, turn = self.script(tools='echo,shell,wait,history')

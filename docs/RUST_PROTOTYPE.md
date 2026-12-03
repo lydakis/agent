@@ -4459,7 +4459,9 @@ them, and compaction, elision, forks and token counts are as before. An
 entry of `history_items` whose item answers a call that ran kept steps
 names those calls in `stepped`, one keyed look per answer, none for an
 item that answers no call; `tool_completed` carries `stepped: true` for
-such a call, the same look in the commit that answers it.
+such a call, the same look in the commit that answers it, and
+`lifted_ended` for one whose script yielded, whose steps are
+linked to the node that answered its handle.
 `{"op":"step_calls","bot","node"|"turn","call_id","names"?,"after"?,"limit"?}`
 reads them, in the order they were allowed, as an observer reads history:
 with `node`, one in the bot's history (else `item_not_in_bot_history`);
@@ -4479,7 +4481,8 @@ resolve, its `timeout_ms` runs out (what is left reported pending, good
 for another wait) or its call ends, which stops it. Its output is the
 direct call's `{"results","pending"}`; a background command's end a step
 collected is still told to its bot, whose model did not read it. Kept
-steps go with their bot. Schema 118 adds `step_calls` and `stepped_calls`
+steps go with the node that answered their call: a fork whose history
+holds it keeps them when the bot that ran them is deleted. Schema 118 adds `step_calls` and `stepped_calls`
 (which node answered a call that ran steps);
 `release/store_down.py` takes it back, dropping them.
 

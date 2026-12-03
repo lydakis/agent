@@ -2611,9 +2611,10 @@ pub(crate) fn number(event: &Value) -> Option<i64> {
 
 /// The events a lookout reads, of every bot: what bots there are and
 /// which are closed, how their messages go in line and are taken in or end
-/// there, how their turns end, the tools they call, and the calls that wait on the person.
+/// there, how their turns end, the tools they call (a lifted one's end
+/// too), and the calls that wait on the person.
 /// The text a model streams, most of all events, is no one's news here.
-const KINDS: [&str; 13] = [
+const KINDS: [&str; 14] = [
     "created",
     "forked",
     "deleted",
@@ -2625,6 +2626,7 @@ const KINDS: [&str; 13] = [
     "turn_finished",
     "tool_started",
     "tool_completed",
+    "lifted_ended",
     "approval_requested",
     "approval_asked",
 ];

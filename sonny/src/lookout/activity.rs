@@ -382,6 +382,15 @@ impl Activity {
                         .insert((task.to_owned(), call.to_owned()), asked);
                 }
             }
+            // A script that ran on past the handle that answered its call
+            // may have put notes or asked meanwhile: read what it ran.
+            "lifted_ended" if data["stepped"] == true => {
+                if let Some(call) = data["call_id"].as_str() {
+                    out.push(Out::Read(pending(Kind::Steps {
+                        call: call.to_owned(),
+                    })));
+                }
+            }
             "tool_completed" => {
                 let call = (
                     task.to_owned(),
@@ -1288,6 +1297,20 @@ mod tests {
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].kind, Kind::Steps { call: "s1".into() });
+        // A lifted call's script tells at its end, its handle's answer
+        // having told nothing.
+        let lifted = reads(activity.event(
+            &ev(
+                "calc.ui",
+                2,
+                "lifted_ended",
+                json!({"call_id": "s9", "stepped": true, "outcome": "answered"}),
+            ),
+            None,
+            3,
+        ));
+        assert_eq!(lifted.len(), 1);
+        assert_eq!(lifted[0].kind, Kind::Steps { call: "s9".into() });
         let ask = json!({"question": "Ship dark mode first?",
             "options": [{"label": "Yes"}, {"label": "No"}], "recommended": 0})
         .to_string();

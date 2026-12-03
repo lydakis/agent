@@ -11599,11 +11599,11 @@ impl Database {
         // with its answer: the model never saw them. A lifted call's handle
         // is no answer: its script runs on and may page them, and they go
         // when the call ends.
-        let stepped = !lifted
-            && name
-                .as_deref()
-                .and_then(|name| bot.declared(name))
-                .is_some_and(|tool| tool.steps);
+        let takes_steps = name
+            .as_deref()
+            .and_then(|name| bot.declared(name))
+            .is_some_and(|tool| tool.steps);
+        let stepped = !lifted && takes_steps;
         // Verdicts are for the round as planned: after a failure the gated
         // calls still to run are announced again, in this same commit.
         // Unless one of them lapsed while this call ran: a new request would
@@ -11695,7 +11695,15 @@ impl Database {
         if outcome.failed {
             data["failed"] = json!(true);
         }
-        if called_stepped(&tx, &self.held_steps, head, turn, call_id)? {
+        if lifted && takes_steps {
+            // Its script runs on past the handle that answers it now: the
+            // steps it runs are kept with this node, which its end tells of
+            // ([`lifted_stepped`]).
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO stepped_calls(node,call_id,turn) VALUES (?,?,?)",
+            )?
+            .execute(params![head, call_id, turn])?;
+        } else if called_stepped(&tx, &self.held_steps, head, turn, call_id)? {
             data["stepped"] = json!(true);
         }
         let cursor = event(&tx, &bot.name, Some(turn), "tool_completed", data.clone())?;
@@ -17773,7 +17781,8 @@ impl Database {
         tx.prepare_cached("DELETE FROM answers WHERE turn=? AND call_id=?")?
             .execute(params![turn, call_id])?;
         let gone = drop_step_outputs(&tx, &mut self.held_steps, turn, &call_id)?;
-        lifted_ended(&tx, process, &result, failed, outcome)?;
+        let stepped = lifted_stepped(&tx, &self.held_steps, turn, &call_id)?;
+        lifted_ended(&tx, process, &result, (failed, stepped), outcome)?;
         tx.commit()?;
         self.forget_files(gone);
         self.call_ended(turn, &call_id);
@@ -17821,7 +17830,7 @@ impl Database {
             tx.prepare_cached("DELETE FROM approvals WHERE id=?")?
                 .execute([request.id])?;
             let result = json!({"error":"approval_denied","detail":denial.reason});
-            lifted_ended(&tx, process, &result, true, "denied")?;
+            lifted_ended(&tx, process, &result, (true, false), "denied")?;
             tx.commit()?;
             (result, "denied")
         } else if request.unanswered().next().is_none() {
@@ -17936,7 +17945,7 @@ impl Database {
             tx.prepare_cached("DELETE FROM approvals WHERE id=?")?
                 .execute([request.id])?;
             let result = json!({"error":"approval_expired","detail":"not reviewed: no verdict"});
-            lifted_ended(&tx, process, &result, true, "expired")?;
+            lifted_ended(&tx, process, &result, (true, false), "expired")?;
             tx.commit()?;
             (result, "expired")
         } else {
@@ -17996,7 +18005,8 @@ impl Database {
         tx.prepare_cached("DELETE FROM answers WHERE turn=? AND call_id=?")?
             .execute(params![turn, call_id])?;
         let gone = drop_step_outputs(&tx, &mut self.held_steps, turn, &call_id)?;
-        lifted_ended(&tx, process, &result, true, outcome)?;
+        let stepped = lifted_stepped(&tx, &self.held_steps, turn, &call_id)?;
+        lifted_ended(&tx, process, &result, (true, stepped), outcome)?;
         tx.commit()?;
         self.forget_files(gone);
         if answering {
@@ -18905,13 +18915,18 @@ impl Database {
                 return Ok(out);
             }
         }
-        // Then the steps its turns kept, a few pieces' worth a job, since a
-        // turn's script may have taken thousands.
+        // Then the steps its turns kept for calls no node answers, a few
+        // pieces' worth a job, since a turn's script may have taken
+        // thousands. Those a node answers go with that node, which a fork
+        // may still reach.
         let most = piece * 64;
         let steps = tx
             .prepare_cached(
                 "DELETE FROM step_calls WHERE id IN (SELECT s.id FROM turns t
-                    JOIN step_calls s ON s.turn=t.id WHERE t.bot=?1 LIMIT ?2)",
+                    JOIN step_calls s ON s.turn=t.id WHERE t.bot=?1
+                    AND NOT EXISTS(SELECT 1 FROM stepped_calls c WHERE c.turn=s.turn
+                        AND s.call_id>=c.call_id||'/' AND s.call_id<c.call_id||'0')
+                    LIMIT ?2)",
             )?
             .execute(params![name, most])?;
         if steps as i64 == most {
@@ -18919,10 +18934,6 @@ impl Database {
             tx.commit()?;
             return Ok(out);
         }
-        tx.prepare_cached(
-            "DELETE FROM stepped_calls WHERE turn IN (SELECT id FROM turns WHERE bot=?1)",
-        )?
-        .execute(params![name])?;
         // Then the turn rows, the messages they opened with, and what
         // remains keyed by the bot alone.
         let has_messages: bool = tx
@@ -21822,7 +21833,7 @@ fn lifted_ended(
     tx: &Connection,
     process: i64,
     result: &Value,
-    failed: bool,
+    (failed, stepped): (bool, bool),
     outcome: &str,
 ) -> Result<()> {
     let (bot, turn, call_id): (String, i64, String) = tx
@@ -21841,15 +21852,32 @@ fn lifted_ended(
         _ => End::Ended(failed),
     };
     lifted_audit(tx, turn, &call_id, end)?;
-    event(
-        tx,
-        &bot,
-        Some(turn),
-        "lifted_ended",
-        json!({"call_id":call_id,"handle":format!("proc:{process}"),"outcome":outcome,
-            "failed":failed,"result":ended_as(result)}),
-    )?;
+    let mut data = json!({"call_id":call_id,"handle":format!("proc:{process}"),"outcome":outcome,
+        "failed":failed,"result":ended_as(result)});
+    // Its script ran steps, kept with the node its handle answered.
+    if stepped {
+        data["stepped"] = json!(true);
+    }
+    event(tx, &bot, Some(turn), "lifted_ended", data)?;
     Ok(())
+}
+/// Lifted call `call_id` of `turn` ended, its steps written: whether its
+/// script ran any. The node its handle answered keeps the link to them
+/// only if so.
+fn lifted_stepped(tx: &Connection, held: &HeldSteps, turn: i64, call_id: &str) -> Result<bool> {
+    let (from, to) = steps_range(call_id);
+    // Kept, or still held: a step that runs on past its call's end.
+    let ran = held.any(turn, call_id)
+        || tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM step_calls WHERE turn=? AND call_id>=? AND call_id<?)",
+            )?
+            .query_row(params![turn, from, to], |r| r.get::<_, bool>(0))?;
+    if !ran {
+        tx.prepare_cached("DELETE FROM stepped_calls WHERE turn=? AND call_id=?")?
+            .execute(params![turn, call_id])?;
+    }
+    Ok(ran)
 }
 /// How a lifted call's row in the audit trail ends: with its command,
 /// failed or not, or closed before its end.
@@ -25878,6 +25906,17 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         .query_row([id], |r| r.get(0))?;
     conn.prepare_cached("UPDATE bots SET head=?1 WHERE name=?2 AND head=?3")?
         .execute(params![parent, name, id])?;
+    // The steps kept for the calls it answers go with it, whichever bot
+    // ran them: a fork that still reaches it keeps them.
+    let stepped: Vec<(String, i64)> = conn
+        .prepare_cached("DELETE FROM stepped_calls WHERE node=? RETURNING call_id,turn")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (call_id, turn) in stepped {
+        let (from, to) = steps_range(&call_id);
+        conn.prepare_cached("DELETE FROM step_calls WHERE turn=? AND call_id>=? AND call_id<?")?
+            .execute(params![turn, from, to])?;
+    }
     for table in [
         "DELETE FROM pins WHERE compaction=?",
         "DELETE FROM compactions WHERE node=?",
