@@ -1369,6 +1369,7 @@ impl Command {
             | Command::HistoryNodes { bot, .. }
             | Command::HistoryItems { bot, .. }
             | Command::HistorySearch { bot, .. }
+            | Command::StepCalls { bot, .. }
             | Command::Prompts { bot, .. }
             | Command::Artifact { bot, .. }
             | Command::Follow { bot, .. }
