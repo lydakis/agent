@@ -1784,7 +1784,9 @@ call, for the agent, its result a `CallToolResult` (an error is the
 and `workflow` stay out of scripts, as do the tools the window draws from
 the call itself (`ask`, `close_ask`, `plan`, `margin`, `live`, `react`):
 calling one says it runs only as a direct call, as the daemon says of
-`wait` and `history`. The script's result names its calls by
+`wait` and `history`. So does a tool that takes steps of its own
+(`browser`, `desktop`, `follows`, `automations`) under a gate that does not
+judge `exec` too, since its steps from a script meet `exec`'s gates. The script's result names its calls by
 server or tool (`Calls: shell 2, github 1`), and so does its line in the
 window. Off, every agent's model is shown its tools again from its next
 turn, and `exec` stays only while a server is on.

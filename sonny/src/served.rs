@@ -1979,33 +1979,58 @@ pub fn direct_only(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Why a tool that takes steps of its own, under a gate apart from
+/// `exec`'s, runs only as its own call.
+const JUDGED_APART: &str = "a gate judges its steps that does not judge your scripts'";
+
 /// Sonny's tools the agent `record` describes has, as a script of its
 /// `exec` call calls them: those it declared that Sonny answers, but those
 /// [`direct_only`], each run by [`run_call`] as the model's own call is.
+/// A tool that takes steps of its own puts them to the gates that name the
+/// call they are steps of, from a script its `exec`: one a gate names
+/// that does not name `exec` too runs only as its own call, so the gate
+/// that judges it there judges each of its steps.
 fn own(host: &Arc<Host>, record: &Value) -> crate::exec::Own {
     let declared = record["declared"].as_array().map_or(&[][..], Vec::as_slice);
+    let gates = record["gates"].as_array().map_or(&[][..], Vec::as_slice);
+    let names = |gate: &Value, tool: &str| {
+        (gate["tools"].as_array().into_iter().flatten()).any(|named| named == tool)
+    };
+    let judged_apart =
+        |tool: &str| (gates.iter()).any(|gate| names(gate, tool) && !names(gate, EXEC));
     let sonnys = (declared.iter()).filter(|tool| tool["answered_by"] == TAG);
     let (mut tools, mut held) = (Vec::new(), Vec::new());
+    let mut apart = Vec::new();
     for tool in sonnys {
         let name = tool["name"].as_str().unwrap_or_default();
-        match direct_only(name) {
-            Some(_) => held.push(name.to_owned()),
-            None => tools.push(tool.clone()),
+        if let Some(why) = direct_only(name) {
+            held.push((name.to_owned(), why));
+        } else if tool["steps"] == true && judged_apart(name) {
+            held.push((name.to_owned(), JUDGED_APART));
+            apart.push(name);
+        } else {
+            tools.push(tool.clone());
         }
     }
     // Sonny's tools Sonny declares with a fixed result are drawn from the
     // call too: none of Sonny's is answered elsewhere.
     for tool in declared.iter().filter(|tool| tool["answered_by"].is_null()) {
-        if let Some(name) = tool["name"]
-            .as_str()
-            .filter(|name| direct_only(name).is_some())
-        {
-            held.push(name.to_owned());
+        let name = tool["name"].as_str().unwrap_or_default();
+        if let Some(why) = direct_only(name) {
+            held.push((name.to_owned(), why));
         }
     }
+    // What the tools were read from: the declared tools, and those a gate
+    // keeps apart.
+    let digest = (record["declared_digest"].as_str()).map(|digest| {
+        format!(
+            "{digest}{}",
+            apart.iter().map(|n| format!(" {n}")).collect::<String>()
+        )
+    });
     let host = Arc::clone(host);
     crate::exec::Own {
-        digest: record["declared_digest"].as_str().map(str::to_owned),
+        digest,
         tools: tools.into(),
         held: held.into(),
         run: Arc::new(move |call: Value| {
@@ -4672,9 +4697,9 @@ mod tests {
         declared.push(json!({"name": "notes", "description": "Another client's.",
             "answered_by": "other"}));
         let record = json!({"name": "calc.lead", "declared": declared, "declared_digest": "d9"});
-        let own = own(&host, &record);
-        assert_eq!(own.digest.as_deref(), Some("d9"));
-        let names: Vec<&str> = (own.tools.iter())
+        let mine = own(&host, &record);
+        assert_eq!(mine.digest.as_deref(), Some("d9"));
+        let names: Vec<&str> = (mine.tools.iter())
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
         for name in [START, REMOVE, PROJECT, FOLLOWS, SHOW, AUTOMATIONS, MEMORY] {
@@ -4692,8 +4717,30 @@ mod tests {
             crate::reactions::TOOL,
         ] {
             assert!(!names.contains(&name), "{name} in {names:?}");
-            assert!(own.held.iter().any(|held| held == name), "{name} held");
+            assert!(
+                mine.held.iter().any(|(held, _)| held == name),
+                "{name} held"
+            );
         }
+        // A tool that takes steps of its own, under a gate that does not
+        // judge scripts, runs only as its own call there; under the gate
+        // that judges both, a script calls it.
+        let browser = json!({"name": BROWSER, "description": "Browse.", "steps": true,
+            "parameters": {"type": "object"}, "answered_by": TAG});
+        let mut record = record.clone();
+        record["declared"].as_array_mut().unwrap().push(browser);
+        let record = &record;
+        let gated = |tools: Value| {
+            let mut record = record.clone();
+            record["gates"] = json!([{"tag": "manual", "tools": tools}]);
+            own(&host, &record)
+        };
+        let apart = gated(json!([BROWSER]));
+        assert!(!apart.tools.iter().any(|tool| tool["name"] == BROWSER));
+        assert!(apart.held.iter().any(|(held, _)| held == BROWSER));
+        assert_ne!(apart.digest, mine.digest);
+        let together = gated(json!([EXEC, BROWSER]));
+        assert!(together.tools.iter().any(|tool| tool["name"] == BROWSER));
         // Each run as the tool host runs the model's own call of it.
         let expires = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4702,7 +4749,7 @@ mod tests {
             + 60_000;
         let call = json!({"bot": "calc.lead", "turn": 3, "call_id": "c1", "name": MEMORY,
             "arguments": {}, "expires_ms": expires});
-        assert_eq!((own.run)(call).await, Ok(json!("ran memory")));
+        assert_eq!((mine.run)(call).await, Ok(json!("ran memory")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

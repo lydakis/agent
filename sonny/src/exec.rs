@@ -868,16 +868,31 @@ fn mcp_access(annotations: &Value) -> Option<&'static str> {
 /// `CallToolResult` a script reads.
 fn stepped(reply: &Value) -> crate::mcp::Called {
     let mut content = vec![json!({"type": "text", "text": reply["output"]})];
-    for part in reply["parts"].as_array().into_iter().flatten() {
-        content.push(match part["type"].as_str() {
-            Some("image") => json!({"type": "image", "data": part["data"],
-                "mimeType": part["media_type"]}),
-            _ => json!({"type": "text", "text": part["text"]}),
-        });
-    }
+    content.extend((reply["parts"].as_array().into_iter().flatten()).map(mcp_part));
     let is_error = reply["failed"] == true;
     let json = json!({"content": content, "isError": is_error}).to_string();
     crate::mcp::Called { json, is_error }
+}
+
+/// An answer of parts, `[{type: "text", text} | {type: "image",
+/// media_type, data}]`, as the MCP `CallToolResult` a script reads.
+fn parted(parts: &[Value]) -> crate::mcp::Called {
+    let content: Vec<Value> = parts.iter().map(mcp_part).collect();
+    let json = json!({"content": content, "isError": false}).to_string();
+    crate::mcp::Called {
+        json,
+        is_error: false,
+    }
+}
+
+/// A part of an answer, text or a picture as the daemon gives it, as an
+/// MCP content block.
+fn mcp_part(part: &Value) -> Value {
+    match part["type"].as_str() {
+        Some("image") => json!({"type": "image", "data": part["data"],
+            "mimeType": part["media_type"]}),
+        _ => json!({"type": "text", "text": part["text"]}),
+    }
 }
 
 /// How long a step took to be decided or ended, from when it was asked.
@@ -939,9 +954,9 @@ pub struct Own {
     pub digest: Option<String>,
     /// Those a script calls, as the agent declared them.
     pub tools: Arc<[Value]>,
-    /// Those it has that run only as the model's own call
+    /// Those it has that run only as the model's own call, and why
     /// ([`crate::served::direct_only`]).
-    pub held: Arc<[String]>,
+    pub held: Arc<[(String, &'static str)]>,
     pub run: OwnRun,
 }
 
@@ -1226,12 +1241,18 @@ impl Steps {
             .unwrap_or(ANSWER_EXPIRE.as_millis() as u64);
         let call = json!({"bot": bot, "turn": turn, "call_id": call_id, "name": name,
             "arguments": arguments, "expires_ms": now_ms() + expire});
-        let (text, failed) = match (own.run)(call).await {
-            Ok(Value::String(text)) => (text, false),
-            Ok(output) => (output.to_string(), false),
-            Err((code, detail)) => (json!({"error": code, "detail": detail}).to_string(), true),
+        let reply = match (own.run)(call).await {
+            Ok(Value::String(text)) => json!({"output": text, "failed": false}),
+            // Text and pictures, as a browser's or the desktop's
+            // screenshot answers: each a part of its own.
+            Ok(Value::Array(parts)) => return Ok(parted(&parts)),
+            Ok(output) => json!({"output": output.to_string(), "failed": false}),
+            Err((code, detail)) => {
+                json!({"output": json!({"error": code, "detail": detail}).to_string(),
+                "failed": true})
+            }
         };
-        Ok(stepped(&json!({"output": text, "failed": failed})))
+        Ok(stepped(&reply))
     }
 
     /// Hand the call back to the agent's model with `output`, what the
@@ -3504,11 +3525,9 @@ impl Caller {
                 return why;
             }
         }
-        let held = steps.and_then(|steps| steps.own());
-        if let Some(why) = held
-            .filter(|own| own.held.iter().any(|name| name == id))
-            .and_then(|_| crate::served::direct_only(id))
-        {
+        let held = (steps.and_then(|steps| steps.own()))
+            .and_then(|own| own.held.iter().find(|(name, _)| name == id));
+        if let Some((_, why)) = held {
             return format!("tools.{id} runs only as a direct call: {why}");
         }
         let mut error = format!("tools.{id} is not a tool; ALL_TOOLS lists them");
@@ -4438,15 +4457,17 @@ text("done");"#;
                 tool(crate::served::REMOVE),
             ]
             .into(),
-            held: vec![
-                crate::asks::TOOL.to_owned(),
-                crate::served::WORKFLOW.to_owned(),
-            ]
-            .into(),
+            held: [crate::asks::TOOL, crate::served::WORKFLOW]
+                .map(|name| (name.to_owned(), crate::served::direct_only(name).unwrap()))
+                .into(),
             run: Arc::new(move |call: Value| {
                 let ran = ran.clone();
                 Box::pin(async move {
                     ran.send(call.clone()).unwrap();
+                    if call["arguments"]["save"] == "picture" {
+                        return Ok(json!([{"type": "text", "text": "shot"},
+                            {"type": "image", "media_type": "image/png", "data": "AAAA"}]));
+                    }
                     match call["arguments"]["add"].as_str() {
                         Some("nothing") => Err(("follow_refused", "nothing to follow".to_owned())),
                         _ => Ok(Value::String(format!(
@@ -4570,6 +4591,35 @@ text(["memory", "follows", "ask", "workflow"].map(n => ALL_TOOLS.some(t => t.nam
                 (steps_of[1], &json!(false)),
                 (steps_of[2], &json!(true))
             ]
+        );
+        hub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_sonny_tool_s_pictures_reach_the_script_as_image_blocks() {
+        let dir = scratch("sonny-pictures");
+        let hub = hub(&dir).await;
+        let (client, _steps) = gate(&dir, Duration::ZERO, None).await;
+        let (ran, _runs) = tokio::sync::mpsc::unbounded_channel();
+        let asker = Steps::new(client, "shop.lead".into(), 7, "c1".into()).with_own(sonny_own(ran));
+        let script = r#"const r = await tools.memory({save: "picture"});
+text(r.content.map(c => c.type === "image" ? `${c.type} ${c.mimeType} ${c.data}` : c.text).join(", "));"#;
+        let said = run(
+            &hub,
+            Some(&dir),
+            "shop.lead",
+            script,
+            Duration::from_secs(30),
+            Some(asker),
+        )
+        .await
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+        assert!(
+            said.ends_with("Output:\nshot, image image/png AAAA"),
+            "{said}"
         );
         hub.stop().await;
     }
