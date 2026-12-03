@@ -63,12 +63,17 @@ const SLACK: i64 = 2 * 24 * 3600;
 /// A one-off's calendar entry comes again a year later; a fire this late
 /// is that, not a wake after a long sleep.
 const STALE: i64 = 182 * 24 * 3600;
-/// How long an `--if` command may run before its fire is skipped.
+/// How long an `--if` command may run before its fire is skipped, unless
+/// the automation sets its own (`--if-timeout`), as a Kubernetes probe's
+/// `timeoutSeconds` is its own.
 const GATE_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long `fire` waits for launchd's run of the job to say what came of
-/// it: its gate's whole time, and then some for the send.
-const FIRE_WAIT: Duration = Duration::from_secs(90);
-pub const USAGE: &str = "usage: automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE\n         WHEN: --every N{m,h,d} | --in N{m,h} | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO; none: only run runs it\n       automation list [--after NAME]\n       automation show NAME\n       automation run NAME\n       automation remove NAME";
+/// How long `run` waits past its gate's whole time for the send.
+const SEND_WAIT: Duration = Duration::from_secs(30);
+/// How long an agent's `automations` call may take (its `expire_ms`): a
+/// run it asks for waits for what came of it within that, and past it says
+/// the run is pending.
+pub const CALL_TIME: Duration = Duration::from_secs(3 * 60);
+pub const USAGE: &str = "usage: automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--if-timeout N{s,m,h}] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE\n         WHEN: --every N{m,h,d} | --in N{m,h} | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO; none: only run runs it\n       automation list [--after NAME]\n       automation show NAME\n       automation run NAME\n       automation remove NAME";
 
 /// The system's own scheduler, which keeps Sonny's one job.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -333,6 +338,8 @@ pub struct Trigger {
     /// Who wrote `gate`. None for one written before Sonny recorded it
     /// (0.9.0), which runs only when it is one of Sonny's own.
     pub gate_by: Option<Writer>,
+    /// How long `gate` may run, in seconds; [`GATE_TIMEOUT`] when none.
+    pub gate_timeout: Option<u64>,
     /// Ends once its schedule came this many times, whatever came of each
     /// (iCalendar's `COUNT`): a message sent, its `--if` saying no, a busy
     /// agent's skip.
@@ -391,6 +398,9 @@ impl Trigger {
             Some(Writer::Person) => pair("--if-by-person", "1".into()),
             None => {}
         }
+        if let Some(secs) = self.gate_timeout {
+            pair("--if-timeout", secs.to_string());
+        }
         if let Some(runs) = self.runs {
             pair("--runs", runs.to_string());
         }
@@ -425,7 +435,7 @@ impl Trigger {
             if flag == "--" {
                 break iter.cloned().collect::<Vec<_>>().join(" ");
             }
-            const FLAGS: [&str; 20] = [
+            const FLAGS: [&str; 21] = [
                 "--name",
                 "--generation",
                 "--bot",
@@ -441,6 +451,7 @@ impl Trigger {
                 "--if-by",
                 "--if-by-id",
                 "--if-by-person",
+                "--if-timeout",
                 "--runs",
                 "--until",
                 "--file",
@@ -497,6 +508,7 @@ impl Trigger {
                 (None, None) => None,
                 (Some(_), Some(_)) => return Err(bad("--if-by and --if-by-person")),
             },
+            gate_timeout: number("--if-timeout")?.map(|secs| secs.max(1) as u64),
             runs: number("--runs")?.map(|n| n.max(1) as u64),
             until: number("--until")?,
             file: text("--file").map(PathBuf::from),
@@ -509,7 +521,7 @@ impl Trigger {
     /// Its row, with what its fires left in `state`: the last outcome, the
     /// times its schedule came and the messages sent.
     fn json(&self, state: &Value) -> Value {
-        json!({"name": self.name, "generation": self.generation, "when": self.when,
+        let mut row = json!({"name": self.name, "generation": self.generation, "when": self.when,
             "bot": self.bot, "bot_id": self.bot_id,
             "by": self.by.as_ref().map(|(by, _)| by), "by_id": self.by.as_ref().map(|(_, id)| id),
             "if": self.gate, "runs": self.runs,
@@ -517,7 +529,21 @@ impl Trigger {
             "ticks": state["ticks"].as_u64().unwrap_or(0),
             "sent": state["sent"].as_u64().unwrap_or(0), "message": self.message,
             "once": self.at.is_some(), "last": state["last"],
-            "checked": state["checked"]})
+            "checked": state["checked"]});
+        if let Some(limit) = self.gate_timeout_text() {
+            row["if_timeout"] = json!(limit);
+        }
+        row
+    }
+
+    /// How long its `--if` may run, as it runs it.
+    fn gate_limit(&self) -> Duration {
+        self.gate_timeout.map_or(GATE_TIMEOUT, Duration::from_secs)
+    }
+
+    /// Its own `--if-timeout`, as `--if-timeout` takes one, when it set one.
+    fn gate_timeout_text(&self) -> Option<String> {
+        self.gate_timeout.map(|secs| format!("{secs}s"))
     }
 
     /// The first field another trigger of its name differs in, to name in
@@ -535,6 +561,7 @@ impl Trigger {
                 "if",
                 (&self.gate, &self.gate_by) == (&other.gate, &other.gate_by),
             ),
+            ("if_timeout", self.gate_timeout == other.gate_timeout),
             ("runs", self.runs == other.runs),
             ("until", self.until == other.until),
             ("by", self.by == other.by),
@@ -1433,11 +1460,15 @@ pub fn backed_up(places: &Places) -> Vec<Value> {
 
 impl Trigger {
     fn backed_up(&self) -> Value {
-        json!({"name": self.name, "when": self.when, "bot": self.bot,
+        let mut kept = json!({"name": self.name, "when": self.when, "bot": self.bot,
             "by": self.by.as_ref().map(|(by, _)| by), "if": self.gate,
             "runs": self.runs, "until": self.until.map(until_text),
             "once": self.at.is_some(), "commit": self.commit, "file": self.file,
-            "dir": self.dir, "message": self.message})
+            "dir": self.dir, "message": self.message});
+        if let Some(limit) = self.gate_timeout_text() {
+            kept["if_timeout"] = json!(limit);
+        }
+        kept
     }
 }
 
@@ -2051,6 +2082,14 @@ fn fire_as(
     Ok(file)
 }
 
+/// How long `run` waits for launchd's run of the automation `name` to say
+/// what came of it: its gate's whole time, and then some for the send.
+fn run_wait(places: &Places, name: &str) -> Duration {
+    let limit =
+        read_trigger(&places.job(name)).map_or(GATE_TIMEOUT, |(trigger, _)| trigger.gate_limit());
+    limit.saturating_add(SEND_WAIT)
+}
+
 /// What came of the fire for ask `file`, once launchd's run of the job says
 /// within `wait`: the turn it sent and its handle, or why none went. Still
 /// `pending` past that, which a busy Mac or a slow `--if` can be.
@@ -2646,6 +2685,7 @@ struct Add {
     commit: Option<PathBuf>,
     bot: Option<String>,
     gate: Option<String>,
+    gate_timeout: Option<u64>,
     runs: Option<u64>,
     until: Option<i64>,
     replace: bool,
@@ -2682,7 +2722,7 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
                 commit = Some(repo);
                 when
             }
-            "--name" | "--agent" | "--if" | "--runs" | "--until" => {
+            "--name" | "--agent" | "--if" | "--if-timeout" | "--runs" | "--until" => {
                 if v.insert(flag.clone(), value.clone()).is_some() {
                     return Err(bad(format!("{flag} once")));
                 }
@@ -2728,6 +2768,20 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
     };
     let gate = take("--if");
+    // As the CLI's other spans are written, and only for an `--if`.
+    let gate_timeout = match take("--if-timeout") {
+        Some(_) if gate.is_none() => return Err(bad("--if-timeout goes with --if".into())),
+        Some(limit) => match agent_client::config::span("--if-timeout", &limit).map_err(bad)? {
+            0 => {
+                return Err(bad(format!(
+                    "--if-timeout is more than none, not {limit:?}"
+                )));
+            }
+            secs if secs > i64::MAX as u64 => return Err(bad(format!("--if-timeout {limit}"))),
+            secs => Some(secs),
+        },
+        None => None,
+    };
     if control(&message) || gate.as_deref().is_some_and(control) {
         return Err("invalid_automation: the message or --if has control characters".into());
     }
@@ -2743,6 +2797,7 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
         commit,
         bot,
         gate,
+        gate_timeout,
         runs,
         until,
         replace,
@@ -2906,9 +2961,8 @@ pub fn cli(args: &[String]) -> i32 {
             remove(&places, name).map(|()| json!({"removed": name}))
         }
         Some((verb, [name])) if verb == "show" => Ok(one(&places, name).unwrap_or(Value::Null)),
-        Some((verb, [name])) if verb == "run" => {
-            fire_now(&places, name, &ring).map(|file| fired(&places, name, &file, FIRE_WAIT))
-        }
+        Some((verb, [name])) if verb == "run" => fire_now(&places, name, &ring)
+            .map(|file| fired(&places, name, &file, run_wait(&places, name))),
         Some((verb, rest)) if verb == "add" => add(&places, rest),
         _ => Err(format!("usage: {USAGE}")),
     }) {
@@ -2937,8 +2991,11 @@ pub fn tool(arguments: &Value, caller: &Caller, shell: &Shell) -> Result<Value, 
         return remove_as(&places, name, reviewed).map(|()| json!({"removed": name}));
     }
     if let Some(name) = named("run") {
+        // Within the call's own time, less the send's: past it the run
+        // is pending, as a slow one is.
+        let wait = run_wait(&places, name).min(CALL_TIME.saturating_sub(SEND_WAIT));
         return fire_as(&places, name, &ring, reviewed)
-            .map(|file| fired(&places, name, &file, FIRE_WAIT));
+            .map(|file| fired(&places, name, &file, wait));
     }
     if let Some(name) = named("read") {
         return own(&places, name, caller).ok_or_else(|| {
@@ -3251,6 +3308,7 @@ fn add_args(asked: &Value) -> Vec<String> {
         ("commit", "--commit"),
         ("agent", "--agent"),
         ("if", "--if"),
+        ("if_timeout", "--if-timeout"),
         ("until", "--until"),
     ] {
         if let Some(value) = asked[key].as_str() {
@@ -3474,6 +3532,7 @@ fn add_as(
             .map_err(|e| e.to_string())?,
         gate: asked.gate,
         gate_by,
+        gate_timeout: asked.gate_timeout,
         runs: asked.runs,
         until: asked.until,
         // Kept as the fire, outside every sandbox, reaches it.
@@ -3635,7 +3694,7 @@ fn no_agent(missing: &str) -> String {
 const GATE_SAID: usize = 300;
 
 /// `sh -c CMD` in the trigger's folder, on its daemon (`AGENT_SOCKET`,
-/// `AGENT_STORE`), given `GATE_TIMEOUT`, as `test` and `grep -q` answer:
+/// `AGENT_STORE`), given `limit`, as `test` and `grep -q` answer:
 /// exit 0 says go, exit 1 says no (and why not), and anything else (a
 /// command not found, a crash, a signal, running past its time) says it
 /// could not check, which is the fire failing, not a no, with the end of
@@ -3648,6 +3707,7 @@ fn gate(
     by: Option<(&str, i64)>,
     dir: Option<&Path>,
     daemon: &Daemon,
+    limit: Duration,
 ) -> Result<Result<(), String>, String> {
     let mut sh = match by {
         None => std::process::Command::new("/bin/sh"),
@@ -3711,7 +3771,7 @@ fn gate(
     let end_group = || unsafe {
         libc::kill(-group, libc::SIGKILL);
     };
-    let until = std::time::Instant::now() + GATE_TIMEOUT;
+    let until = std::time::Instant::now() + limit;
     let said = loop {
         match child.try_wait() {
             Err(e) => break Err(format!("--if: {e}")),
@@ -3723,7 +3783,7 @@ fn gate(
             Ok(None) if std::time::Instant::now() > until => {
                 end_group();
                 let _ = child.wait();
-                break Err(format!("--if: ran past {}s", GATE_TIMEOUT.as_secs()));
+                break Err(format!("--if: ran past {}s", limit.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -4332,7 +4392,13 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
     }
     let said = trigger.gate.as_deref().map(|c| {
         let by = trigger.gate_runs_as()?;
-        gate(c, by, trigger.dir.as_deref(), &trigger.daemon)
+        gate(
+            c,
+            by,
+            trigger.dir.as_deref(),
+            &trigger.daemon,
+            trigger.gate_limit(),
+        )
     });
     // A check that broke is told once, and that it works again once: an
     // `--if` that fails every minute is one note, not one a minute.
@@ -5019,6 +5085,7 @@ pub(crate) mod tests {
             dir: None,
             gate: None,
             gate_by: None,
+            gate_timeout: None,
             runs: None,
             until: None,
             file: None,
@@ -6887,7 +6954,9 @@ pub(crate) mod tests {
             store: None,
             socket: None,
         };
-        let gate = |command: &str, dir: Option<&Path>| super::gate(command, None, dir, &none);
+        let gate = |command: &str, dir: Option<&Path>| {
+            super::gate(command, None, dir, &none, GATE_TIMEOUT)
+        };
         assert_eq!(gate("true", None), Ok(Ok(())));
         // It asks its trigger's daemon.
         let daemon = Daemon {
@@ -6895,7 +6964,10 @@ pub(crate) mod tests {
             socket: None,
         };
         let on = "test \"$AGENT_STORE\" = /s/state.sqlite && test -z \"$AGENT_SOCKET\"";
-        assert_eq!(super::gate(on, None, None, &daemon), Ok(Ok(())));
+        assert_eq!(
+            super::gate(on, None, None, &daemon, GATE_TIMEOUT),
+            Ok(Ok(()))
+        );
         assert_eq!(gate("exit 1", None), Ok(Err("--if: exit status: 1".into())));
         assert_eq!(gate("false", None), Ok(Err("--if: exit status: 1".into())));
         // Any other end is no answer, not a no: a status past 1, a command
@@ -7318,6 +7390,109 @@ pub(crate) mod tests {
             .find(|row| row["name"] == "until-slow")
             .unwrap();
         assert_eq!(row["last"]["outcome"], "ended", "{row}");
+    }
+
+    #[test]
+    fn an_if_runs_as_long_as_its_automation_lets_it() {
+        let none = Daemon {
+            store: None,
+            socket: None,
+        };
+        let gate =
+            |limit: u64| super::gate("sleep 2", None, None, &none, Duration::from_secs(limit));
+        assert_eq!(gate(1), Err("--if: ran past 1s".into()));
+        assert_eq!(gate(5), Ok(Ok(())));
+        // Its own limit is its definition's, read back as it was written,
+        // and its row says it; one with none runs a minute, as before.
+        let now = clock(2026, 9, 28, 23, 52);
+        let words = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let asked = parse_add(&words("--every 15m --if true --if-timeout 5m -- go"), now).unwrap();
+        assert_eq!(asked.gate_timeout, Some(300));
+        let plain = parse_add(&words("--every 15m --if true -- go"), now).unwrap();
+        assert_eq!(plain.gate_timeout, None);
+        assert_eq!(trigger().gate_limit(), Duration::from_secs(60));
+        let limited = Trigger {
+            gate: Some("true".into()),
+            gate_by: Some(Writer::Person),
+            gate_timeout: Some(300),
+            ..trigger()
+        };
+        assert_eq!(limited.gate_limit(), Duration::from_secs(300));
+        assert_eq!(Trigger::parse(&limited.args()[1..]).unwrap(), limited);
+        assert_eq!(limited.json(&json!({}))["if_timeout"], "300s");
+        assert!(trigger().json(&json!({})).get("if_timeout").is_none());
+        assert_eq!(limited.backed_up()["if_timeout"], "300s");
+        assert!(trigger().backed_up().get("if_timeout").is_none());
+        assert_eq!(trigger().differs(&limited), Some("if"));
+        let longer = Trigger {
+            gate_timeout: Some(600),
+            ..limited.clone()
+        };
+        assert_eq!(limited.differs(&longer), Some("if_timeout"));
+        // The tool's add names it as the CLI does.
+        let tool = json!({"every": "15m", "if": "true", "if_timeout": "90s", "message": "go"});
+        assert_eq!(
+            parse_add(&add_args(&tool), now).unwrap().gate_timeout,
+            Some(90)
+        );
+        // Only an `--if` has one, and it is a span of more than none.
+        for bad in [
+            "--every 15m --if-timeout 5m -- go",
+            "--every 15m --if true --if-timeout 0 -- go",
+            "--every 15m --if true --if-timeout 5 -- go",
+            "--every 15m --if true --if-timeout 1d -- go",
+            "--every 15m --if true --if-timeout 1m --if-timeout 2m -- go",
+        ] {
+            let refused = parse_add(&words(bad), now).unwrap_err();
+            assert!(
+                refused.starts_with("invalid_automation: --if-timeout"),
+                "{bad}: {refused}"
+            );
+        }
+        let alone = parse_add(&words("--every 15m --if-timeout 5m -- go"), now).unwrap_err();
+        assert!(alone.contains("--if-timeout goes with --if"), "{alone}");
+    }
+
+    #[test]
+    fn a_run_waits_for_its_automation_s_whole_if() {
+        let w = World::new("if-timeout");
+        // A gate past its own limit is a failed check, the limit named.
+        let slow = Trigger {
+            name: "if-slow".into(),
+            gate: Some("sleep 2".into()),
+            gate_by: Some(Writer::Person),
+            gate_timeout: Some(1),
+            dir: Some(w.root.clone()),
+            ..trigger()
+        };
+        std::fs::create_dir_all(&w.root).unwrap();
+        w.install(&slow).unwrap();
+        fire(&w.places, &slow, None);
+        let row = (w.rows().into_iter())
+            .find(|row| row["name"] == "if-slow")
+            .unwrap();
+        assert_eq!(
+            (&row["checked"]["gate"], &row["checked"]["detail"]),
+            (&json!("failed"), &json!("--if: ran past 1s")),
+            "{row}"
+        );
+        assert_eq!(row["if_timeout"], "1s");
+        // `run` waits its gate's whole time and then the send's; one with
+        // none, a minute's.
+        let long = Trigger {
+            name: "if-long".into(),
+            gate_timeout: Some(600),
+            ..slow.clone()
+        };
+        w.install(&long).unwrap();
+        assert_eq!(run_wait(&w.places, "if-long"), Duration::from_secs(630));
+        let plain = Trigger {
+            name: "if-plain".into(),
+            gate_timeout: None,
+            ..slow.clone()
+        };
+        w.install(&plain).unwrap();
+        assert_eq!(run_wait(&w.places, "if-plain"), Duration::from_secs(90));
     }
 
     #[test]

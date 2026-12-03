@@ -20,7 +20,7 @@ Sonny's agents manage their own automations via the `automations` tool (`add`, `
 
 ```sh
 ~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] \
-  [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
+  [--if CMD] [--if-timeout N{s,m,h}] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
 
 ~/.agent/automation list [--after NAME]
 ~/.agent/automation show NAME
@@ -117,7 +117,7 @@ sandbox. For people, scripts and other harnesses, Sonny writes
 `sonny automation`:
 
 ```sh
-~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
+~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--if-timeout N{s,m,h}] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
   WHEN: --every 30m | --in 45m | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO
 ~/.agent/automation list [--after NAME]
 ~/.agent/automation show NAME
@@ -129,8 +129,13 @@ Every reply is one JSON value on stdout; a failure is one
 `{"error": CODE, "detail": ...}` on stderr with exit 1.
 
 **A broken `--if`.** A gate that cannot run, ends with anything but exit 0
-or 1, or runs past 60 s, fails the run, with the end of what it wrote to
-stderr. The agent it messages is told once
+or 1, or runs past its time, fails the run, with the end of what it wrote to
+stderr. Its time is 60 s unless the automation sets its own with
+`--if-timeout` (the tool's `if_timeout`), a span as `90s`, `5m` or `1h`,
+which only an automation with an `--if` takes; its row shows it as
+`if_timeout` in seconds. `run` waits for the gate's whole time and 30 s
+more for the send before it says `pending`; an agent's `automations` call
+waits no longer than the call may take (3 minutes) less those 30 s. The agent it messages is told once
 when it breaks, and once when it works again, as alerts go off on a change
 of state rather than on every check; the row's `checked.told` keeps
 whether the break was told. While the daemon is paused (`/pause`), a gate
