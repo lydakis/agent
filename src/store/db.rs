@@ -19520,11 +19520,14 @@ impl Database {
         )
     }
     /// The calls the item kept at `node` answers whose scripts ran steps:
-    /// one keyed look.
+    /// one keyed look. A call a message lifted is named once its wait
+    /// ends, as one not lifted is once it is answered.
     fn calls_stepped(&self, node: i64) -> Result<Vec<String>> {
-        let mut stepped = self
-            .conn
-            .prepare_cached("SELECT call_id FROM stepped_calls WHERE node=?")?;
+        let mut stepped = self.conn.prepare_cached(
+            "SELECT c.call_id FROM stepped_calls c WHERE c.node=?
+             AND NOT EXISTS(SELECT 1 FROM processes p WHERE p.turn=c.turn
+                 AND p.call_id=c.call_id AND p.status='running')",
+        )?;
         let calls = stepped.query_map([node], |r| r.get(0))?;
         Ok(calls.collect::<rusqlite::Result<_>>()?)
     }
@@ -25856,6 +25859,13 @@ impl Translation {
                         "INSERT INTO stop_notes(node) SELECT ?1 FROM stop_notes WHERE node=?2",
                     )?
                     .execute(params![new, old])?;
+                    // The calls it answers that ran steps: the copy names
+                    // them too, and they stay while either is kept.
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO stepped_calls(node,call_id,turn)
+                         SELECT ?1,call_id,turn FROM stepped_calls WHERE node=?2",
+                    )?
+                    .execute(params![new, old])?;
                     if let Some(result) = &result
                         && single
                         && super::context::tool_result(new_item).is_none()
@@ -25961,13 +25971,22 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         .query_row([id], |r| r.get(0))?;
     conn.prepare_cached("UPDATE bots SET head=?1 WHERE name=?2 AND head=?3")?
         .execute(params![parent, name, id])?;
-    // The steps kept for the calls it answers go with it, whichever bot
-    // ran them: a fork that still reaches it keeps them.
+    // The steps kept for the calls it answers go with the last node that
+    // names them, whichever bot ran them: a fork that still reaches it, or
+    // a switch's copy of it, keeps them.
     let stepped: Vec<(String, i64)> = conn
         .prepare_cached("DELETE FROM stepped_calls WHERE node=? RETURNING call_id,turn")?
         .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (call_id, turn) in stepped {
+        let named: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM stepped_calls WHERE turn=? AND call_id=?)",
+            )?
+            .query_row(params![turn, call_id], |r| r.get(0))?;
+        if named {
+            continue;
+        }
         let (from, to) = steps_range(&call_id);
         conn.prepare_cached("DELETE FROM step_calls WHERE turn=? AND call_id>=? AND call_id<?")?
             .execute(params![turn, from, to])?;

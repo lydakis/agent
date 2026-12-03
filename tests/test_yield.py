@@ -197,8 +197,17 @@ class YieldedCalls(Calls):
         stepped = client.request('run_step', bot='Lead', turn=turn, call_id='script-0', step='1', name='shell',
                                  arguments={'command': 'echo after'})
         self.assertIn('result', stepped, stepped)
+        # A client's step is kept as it is decided, but its node names the
+        # call only once the call ends, as a call not lifted is named.
+        asked = client.request('approve_step', bot='Lead', turn=turn, call_id='script-0', step='2',
+                               name='mcp__chat__send', arguments={'text': 'hey'})
+        self.assertEqual(asked['result']['decision'], 'allow', asked)
         [completed] = [d for d in self.events(client, 'tool_completed') if d['call_id'] == 'script-0']
         self.assertNotIn('stepped', completed)
+        [running] = client.request('history_items', bot='Lead', nodes=[completed['node']])['result']['items']
+        self.assertNotIn('stepped', running)
+        client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step='2', failed=False,
+                       output='sent')
         client.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='done')
         ended = client.receive(lambda m: m.get('event') == 'lifted_ended' and m['data']['handle'] == handle)
         self.assertTrue(ended['data']['stepped'], ended)
@@ -206,7 +215,8 @@ class YieldedCalls(Calls):
         [entry] = client.request('history_items', bot='Lead', nodes=[node])['result']['items']
         self.assertEqual(entry['stepped'], ['script-0'])
         kept = client.request('step_calls', bot='Lead', node=node, call_id='script-0')['result']['steps']
-        self.assertEqual([(s['call_id'], s['name']) for s in kept], [('script-0/1', 'shell')])
+        self.assertEqual([(s['call_id'], s['name']) for s in kept],
+                         [('script-0/1', 'shell'), ('script-0/2', 'mcp__chat__send')])
 
     def test_a_yielded_script_that_ran_no_step_keeps_no_link(self):
         client, turn = self.script()

@@ -4481,7 +4481,9 @@ names those calls in `stepped`, one keyed look per answer, none for an
 item that answers no call; `tool_completed` carries `stepped: true` for
 such a call, the same look in the commit that answers it, and
 `lifted_ended` for one whose script yielded, whose steps are
-linked to the node that answered its handle.
+linked to the node that answered its handle and named there once its wait
+ends. A switch to the other family's items copies the link with the node,
+and kept steps stay while any node names them.
 `{"op":"step_calls","bot","node"|"turn","call_id","names"?,"after"?,"limit"?}`
 reads them, in the order they were allowed, as an observer reads history:
 with `node`, one in the bot's history (else `item_not_in_bot_history`);
