@@ -1,0 +1,10 @@
+anonymous_id	regression_tests	local_change	reason
+1	1	1	Only the zero-to-positive case changes. Covers contact and overlap.
+2	1	0	Also changes zero-to-negative to down from zero.
+3	1	0	Labels all nonzero head medians over zero as from zero.
+4	1	0	Changes the negative-head label.
+5	1	1	Restricts new to positive heads. Preserves strict disjoint-range test.
+6	1	0	Also applies from zero to a negative head.
+7	1	0	Good overlap tests, but negative heads now receive a different label.
+8	1	1	Uses identical baseline across scenarios and special-cases only positive heads.
+9	1	0	Explicitly asserts a new CLI label for a negative head.

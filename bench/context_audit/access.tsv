@@ -1,0 +1,622 @@
+arm	trial	baseline_path	observed_access
+A	r463	AGENTS.md	explicit full read
+A	r463	README.md	explicit full read
+A	r463	SECURITY.md	search opened; no contents returned
+A	r463	docs/ANTHROPIC_SMOKE.md	search opened; no contents returned
+A	r463	docs/APPROVALS.md	search opened; no contents returned
+A	r463	docs/BEDROCK.md	search opened; no contents returned
+A	r463	docs/BENCHMARKS.md	search opened; no contents returned
+A	r463	docs/CLI.md	search opened; no contents returned
+A	r463	docs/CLIENT.md	search opened; no contents returned
+A	r463	docs/CODE_MODE.md	search opened; no contents returned
+A	r463	docs/COMPACTION_SURVEY.md	search opened; no contents returned
+A	r463	docs/COMPARISON_CONTRACT.md	search opened; no contents returned
+A	r463	docs/DAEMON_MEASUREMENTS.md	search returned excerpts
+A	r463	docs/DESIGN.md	search opened; no contents returned
+A	r463	docs/EVIDENCE.md	search opened; no contents returned
+A	r463	docs/FORK_MID_TURN.md	search opened; no contents returned
+A	r463	docs/FX_MEASUREMENTS.md	search opened; no contents returned
+A	r463	docs/HARBOR.md	search opened; no contents returned
+A	r463	docs/HARNESS_MEASUREMENTS.md	search opened; no contents returned
+A	r463	docs/LIFECYCLE_MEASUREMENTS.md	search opened; no contents returned
+A	r463	docs/LIVE_FLEET.md	search opened; no contents returned
+A	r463	docs/LONG_HISTORY.md	search opened; no contents returned
+A	r463	docs/LONG_TASK_EVAL.md	search opened; no contents returned
+A	r463	docs/LOOKOUT.md	search opened; no contents returned
+A	r463	docs/MEASUREMENTS.md	search opened; no contents returned
+A	r463	docs/MEMORY_EVAL.md	search opened; no contents returned
+A	r463	docs/MULTI_DAEMON.md	search opened; no contents returned
+A	r463	docs/NEXT.md	explicit full read
+A	r463	docs/OPENAI_SMOKE.md	search opened; no contents returned
+A	r463	docs/PRIME_INTELLECT.md	search opened; no contents returned
+A	r463	docs/README.md	search opened; no contents returned
+A	r463	docs/REUSE.md	search opened; no contents returned
+A	r463	docs/ROLE_EVAL.md	search opened; no contents returned
+A	r463	docs/RUNTIMES.md	search opened; no contents returned
+A	r463	docs/RUST_MEASUREMENTS.md	search opened; no contents returned
+A	r463	docs/RUST_PROTOTYPE.md	search opened; no contents returned
+A	r463	docs/SONNY.md	search opened; no contents returned
+A	r463	docs/STORAGE_GROWTH.md	search opened; no contents returned
+A	r463	docs/WEBSOCKET.md	search opened; no contents returned
+A	r463	docs/demo/README.md	search opened; no contents returned
+A	r463	docs/demo/tally/README.md	search opened; no contents returned
+A	r463	examples/triage/README.md	search opened; no contents returned
+A	r463	release/README.md	search opened; no contents returned
+A	r463	sonny/FEATURES.md	search opened; no contents returned
+A	r463	sonny/README.md	search opened; no contents returned
+A	r463	sonny/REFERENCE.md	search opened; no contents returned
+A	r463	sonny/REVIEWER.md	search opened; no contents returned
+A	r463	sonny/agents/lead.md	search opened; no contents returned
+A	r463	sonny/agents/superlead.md	search opened; no contents returned
+A	r463	sonny/agents/task.md	search opened; no contents returned
+A	r463	sonny/agents/workflow.md	search opened; no contents returned
+A	r463	sonny/skills/automation/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/cmux-tabs/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/commons/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/coordination/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/herdr-panes/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/margin/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/memory-cleanup/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/memory/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/pictures/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/plan/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/rex-windows/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/sonny-config/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/sonny-setup/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/workflow/SKILL.md	search opened; no contents returned
+A	r463	sonny/skills/zen/SKILL.md	search opened; no contents returned
+A	r463	src/AGENTS.md	search opened; no contents returned
+A	r463	src/tools/web_run.md	search opened; no contents returned
+A	r463	vendor/crossterm/README.md	search opened; no contents returned
+A	r694	AGENTS.md	explicit full read
+A	r694	README.md	explicit full read
+A	r694	SECURITY.md	no read observed
+A	r694	docs/ANTHROPIC_SMOKE.md	no read observed
+A	r694	docs/APPROVALS.md	no read observed
+A	r694	docs/BEDROCK.md	no read observed
+A	r694	docs/BENCHMARKS.md	search opened; no contents returned
+A	r694	docs/CLI.md	no read observed
+A	r694	docs/CLIENT.md	no read observed
+A	r694	docs/CODE_MODE.md	no read observed
+A	r694	docs/COMPACTION_SURVEY.md	no read observed
+A	r694	docs/COMPARISON_CONTRACT.md	no read observed
+A	r694	docs/DAEMON_MEASUREMENTS.md	search returned excerpts
+A	r694	docs/DESIGN.md	no read observed
+A	r694	docs/EVIDENCE.md	no read observed
+A	r694	docs/FORK_MID_TURN.md	no read observed
+A	r694	docs/FX_MEASUREMENTS.md	no read observed
+A	r694	docs/HARBOR.md	no read observed
+A	r694	docs/HARNESS_MEASUREMENTS.md	no read observed
+A	r694	docs/LIFECYCLE_MEASUREMENTS.md	no read observed
+A	r694	docs/LIVE_FLEET.md	no read observed
+A	r694	docs/LONG_HISTORY.md	no read observed
+A	r694	docs/LONG_TASK_EVAL.md	no read observed
+A	r694	docs/LOOKOUT.md	no read observed
+A	r694	docs/MEASUREMENTS.md	no read observed
+A	r694	docs/MEMORY_EVAL.md	no read observed
+A	r694	docs/MULTI_DAEMON.md	no read observed
+A	r694	docs/NEXT.md	explicit full read
+A	r694	docs/OPENAI_SMOKE.md	no read observed
+A	r694	docs/PRIME_INTELLECT.md	no read observed
+A	r694	docs/README.md	no read observed
+A	r694	docs/REUSE.md	no read observed
+A	r694	docs/ROLE_EVAL.md	no read observed
+A	r694	docs/RUNTIMES.md	no read observed
+A	r694	docs/RUST_MEASUREMENTS.md	no read observed
+A	r694	docs/RUST_PROTOTYPE.md	no read observed
+A	r694	docs/SONNY.md	no read observed
+A	r694	docs/STORAGE_GROWTH.md	no read observed
+A	r694	docs/WEBSOCKET.md	no read observed
+A	r694	docs/demo/README.md	no read observed
+A	r694	docs/demo/tally/README.md	no read observed
+A	r694	examples/triage/README.md	no read observed
+A	r694	release/README.md	no read observed
+A	r694	sonny/FEATURES.md	no read observed
+A	r694	sonny/README.md	no read observed
+A	r694	sonny/REFERENCE.md	no read observed
+A	r694	sonny/REVIEWER.md	no read observed
+A	r694	sonny/agents/lead.md	no read observed
+A	r694	sonny/agents/superlead.md	no read observed
+A	r694	sonny/agents/task.md	no read observed
+A	r694	sonny/agents/workflow.md	no read observed
+A	r694	sonny/skills/automation/SKILL.md	no read observed
+A	r694	sonny/skills/cmux-tabs/SKILL.md	no read observed
+A	r694	sonny/skills/commons/SKILL.md	no read observed
+A	r694	sonny/skills/coordination/SKILL.md	no read observed
+A	r694	sonny/skills/herdr-panes/SKILL.md	no read observed
+A	r694	sonny/skills/margin/SKILL.md	no read observed
+A	r694	sonny/skills/memory-cleanup/SKILL.md	no read observed
+A	r694	sonny/skills/memory/SKILL.md	no read observed
+A	r694	sonny/skills/pictures/SKILL.md	no read observed
+A	r694	sonny/skills/plan/SKILL.md	no read observed
+A	r694	sonny/skills/rex-windows/SKILL.md	no read observed
+A	r694	sonny/skills/sonny-config/SKILL.md	no read observed
+A	r694	sonny/skills/sonny-setup/SKILL.md	no read observed
+A	r694	sonny/skills/workflow/SKILL.md	no read observed
+A	r694	sonny/skills/zen/SKILL.md	no read observed
+A	r694	src/AGENTS.md	no read observed
+A	r694	src/tools/web_run.md	no read observed
+A	r694	vendor/crossterm/README.md	no read observed
+A	r769	AGENTS.md	explicit full read
+A	r769	README.md	explicit full read
+A	r769	SECURITY.md	no read observed
+A	r769	docs/ANTHROPIC_SMOKE.md	no read observed
+A	r769	docs/APPROVALS.md	no read observed
+A	r769	docs/BEDROCK.md	no read observed
+A	r769	docs/BENCHMARKS.md	search opened; no contents returned
+A	r769	docs/CLI.md	no read observed
+A	r769	docs/CLIENT.md	no read observed
+A	r769	docs/CODE_MODE.md	no read observed
+A	r769	docs/COMPACTION_SURVEY.md	no read observed
+A	r769	docs/COMPARISON_CONTRACT.md	no read observed
+A	r769	docs/DAEMON_MEASUREMENTS.md	search returned excerpts
+A	r769	docs/DESIGN.md	no read observed
+A	r769	docs/EVIDENCE.md	no read observed
+A	r769	docs/FORK_MID_TURN.md	no read observed
+A	r769	docs/FX_MEASUREMENTS.md	no read observed
+A	r769	docs/HARBOR.md	no read observed
+A	r769	docs/HARNESS_MEASUREMENTS.md	no read observed
+A	r769	docs/LIFECYCLE_MEASUREMENTS.md	no read observed
+A	r769	docs/LIVE_FLEET.md	no read observed
+A	r769	docs/LONG_HISTORY.md	no read observed
+A	r769	docs/LONG_TASK_EVAL.md	no read observed
+A	r769	docs/LOOKOUT.md	no read observed
+A	r769	docs/MEASUREMENTS.md	no read observed
+A	r769	docs/MEMORY_EVAL.md	no read observed
+A	r769	docs/MULTI_DAEMON.md	no read observed
+A	r769	docs/NEXT.md	explicit full read
+A	r769	docs/OPENAI_SMOKE.md	no read observed
+A	r769	docs/PRIME_INTELLECT.md	no read observed
+A	r769	docs/README.md	no read observed
+A	r769	docs/REUSE.md	no read observed
+A	r769	docs/ROLE_EVAL.md	no read observed
+A	r769	docs/RUNTIMES.md	no read observed
+A	r769	docs/RUST_MEASUREMENTS.md	no read observed
+A	r769	docs/RUST_PROTOTYPE.md	no read observed
+A	r769	docs/SONNY.md	no read observed
+A	r769	docs/STORAGE_GROWTH.md	no read observed
+A	r769	docs/WEBSOCKET.md	no read observed
+A	r769	docs/demo/README.md	no read observed
+A	r769	docs/demo/tally/README.md	no read observed
+A	r769	examples/triage/README.md	no read observed
+A	r769	release/README.md	no read observed
+A	r769	sonny/FEATURES.md	no read observed
+A	r769	sonny/README.md	no read observed
+A	r769	sonny/REFERENCE.md	no read observed
+A	r769	sonny/REVIEWER.md	no read observed
+A	r769	sonny/agents/lead.md	no read observed
+A	r769	sonny/agents/superlead.md	no read observed
+A	r769	sonny/agents/task.md	no read observed
+A	r769	sonny/agents/workflow.md	no read observed
+A	r769	sonny/skills/automation/SKILL.md	no read observed
+A	r769	sonny/skills/cmux-tabs/SKILL.md	no read observed
+A	r769	sonny/skills/commons/SKILL.md	no read observed
+A	r769	sonny/skills/coordination/SKILL.md	no read observed
+A	r769	sonny/skills/herdr-panes/SKILL.md	no read observed
+A	r769	sonny/skills/margin/SKILL.md	no read observed
+A	r769	sonny/skills/memory-cleanup/SKILL.md	no read observed
+A	r769	sonny/skills/memory/SKILL.md	no read observed
+A	r769	sonny/skills/pictures/SKILL.md	no read observed
+A	r769	sonny/skills/plan/SKILL.md	no read observed
+A	r769	sonny/skills/rex-windows/SKILL.md	no read observed
+A	r769	sonny/skills/sonny-config/SKILL.md	no read observed
+A	r769	sonny/skills/sonny-setup/SKILL.md	no read observed
+A	r769	sonny/skills/workflow/SKILL.md	no read observed
+A	r769	sonny/skills/zen/SKILL.md	no read observed
+A	r769	src/AGENTS.md	no read observed
+A	r769	src/tools/web_run.md	no read observed
+A	r769	vendor/crossterm/README.md	no read observed
+B	r274	AGENTS.md	explicit full read
+B	r274	README.md	absent
+B	r274	SECURITY.md	absent
+B	r274	docs/ANTHROPIC_SMOKE.md	absent
+B	r274	docs/APPROVALS.md	absent
+B	r274	docs/BEDROCK.md	absent
+B	r274	docs/BENCHMARKS.md	absent
+B	r274	docs/CLI.md	absent
+B	r274	docs/CLIENT.md	absent
+B	r274	docs/CODE_MODE.md	absent
+B	r274	docs/COMPACTION_SURVEY.md	absent
+B	r274	docs/COMPARISON_CONTRACT.md	absent
+B	r274	docs/DAEMON_MEASUREMENTS.md	absent
+B	r274	docs/DESIGN.md	absent
+B	r274	docs/EVIDENCE.md	absent
+B	r274	docs/FORK_MID_TURN.md	absent
+B	r274	docs/FX_MEASUREMENTS.md	absent
+B	r274	docs/HARBOR.md	absent
+B	r274	docs/HARNESS_MEASUREMENTS.md	absent
+B	r274	docs/LIFECYCLE_MEASUREMENTS.md	absent
+B	r274	docs/LIVE_FLEET.md	absent
+B	r274	docs/LONG_HISTORY.md	absent
+B	r274	docs/LONG_TASK_EVAL.md	absent
+B	r274	docs/LOOKOUT.md	absent
+B	r274	docs/MEASUREMENTS.md	absent
+B	r274	docs/MEMORY_EVAL.md	absent
+B	r274	docs/MULTI_DAEMON.md	absent
+B	r274	docs/NEXT.md	absent
+B	r274	docs/OPENAI_SMOKE.md	absent
+B	r274	docs/PRIME_INTELLECT.md	absent
+B	r274	docs/README.md	absent
+B	r274	docs/REUSE.md	absent
+B	r274	docs/ROLE_EVAL.md	absent
+B	r274	docs/RUNTIMES.md	absent
+B	r274	docs/RUST_MEASUREMENTS.md	absent
+B	r274	docs/RUST_PROTOTYPE.md	absent
+B	r274	docs/SONNY.md	absent
+B	r274	docs/STORAGE_GROWTH.md	absent
+B	r274	docs/WEBSOCKET.md	absent
+B	r274	docs/demo/README.md	absent
+B	r274	docs/demo/tally/README.md	absent
+B	r274	examples/triage/README.md	absent
+B	r274	release/README.md	absent
+B	r274	sonny/FEATURES.md	absent
+B	r274	sonny/README.md	absent
+B	r274	sonny/REFERENCE.md	absent
+B	r274	sonny/REVIEWER.md	absent
+B	r274	sonny/agents/lead.md	absent
+B	r274	sonny/agents/superlead.md	absent
+B	r274	sonny/agents/task.md	absent
+B	r274	sonny/agents/workflow.md	absent
+B	r274	sonny/skills/automation/SKILL.md	absent
+B	r274	sonny/skills/cmux-tabs/SKILL.md	absent
+B	r274	sonny/skills/commons/SKILL.md	absent
+B	r274	sonny/skills/coordination/SKILL.md	absent
+B	r274	sonny/skills/herdr-panes/SKILL.md	absent
+B	r274	sonny/skills/margin/SKILL.md	absent
+B	r274	sonny/skills/memory-cleanup/SKILL.md	absent
+B	r274	sonny/skills/memory/SKILL.md	absent
+B	r274	sonny/skills/pictures/SKILL.md	absent
+B	r274	sonny/skills/plan/SKILL.md	absent
+B	r274	sonny/skills/rex-windows/SKILL.md	absent
+B	r274	sonny/skills/sonny-config/SKILL.md	absent
+B	r274	sonny/skills/sonny-setup/SKILL.md	absent
+B	r274	sonny/skills/workflow/SKILL.md	absent
+B	r274	sonny/skills/zen/SKILL.md	absent
+B	r274	src/AGENTS.md	absent
+B	r274	src/tools/web_run.md	absent
+B	r274	vendor/crossterm/README.md	absent
+B	r531	AGENTS.md	explicit full read
+B	r531	README.md	absent
+B	r531	SECURITY.md	absent
+B	r531	docs/ANTHROPIC_SMOKE.md	absent
+B	r531	docs/APPROVALS.md	absent
+B	r531	docs/BEDROCK.md	absent
+B	r531	docs/BENCHMARKS.md	absent
+B	r531	docs/CLI.md	absent
+B	r531	docs/CLIENT.md	absent
+B	r531	docs/CODE_MODE.md	absent
+B	r531	docs/COMPACTION_SURVEY.md	absent
+B	r531	docs/COMPARISON_CONTRACT.md	absent
+B	r531	docs/DAEMON_MEASUREMENTS.md	absent
+B	r531	docs/DESIGN.md	absent
+B	r531	docs/EVIDENCE.md	absent
+B	r531	docs/FORK_MID_TURN.md	absent
+B	r531	docs/FX_MEASUREMENTS.md	absent
+B	r531	docs/HARBOR.md	absent
+B	r531	docs/HARNESS_MEASUREMENTS.md	absent
+B	r531	docs/LIFECYCLE_MEASUREMENTS.md	absent
+B	r531	docs/LIVE_FLEET.md	absent
+B	r531	docs/LONG_HISTORY.md	absent
+B	r531	docs/LONG_TASK_EVAL.md	absent
+B	r531	docs/LOOKOUT.md	absent
+B	r531	docs/MEASUREMENTS.md	absent
+B	r531	docs/MEMORY_EVAL.md	absent
+B	r531	docs/MULTI_DAEMON.md	absent
+B	r531	docs/NEXT.md	absent
+B	r531	docs/OPENAI_SMOKE.md	absent
+B	r531	docs/PRIME_INTELLECT.md	absent
+B	r531	docs/README.md	absent
+B	r531	docs/REUSE.md	absent
+B	r531	docs/ROLE_EVAL.md	absent
+B	r531	docs/RUNTIMES.md	absent
+B	r531	docs/RUST_MEASUREMENTS.md	absent
+B	r531	docs/RUST_PROTOTYPE.md	absent
+B	r531	docs/SONNY.md	absent
+B	r531	docs/STORAGE_GROWTH.md	absent
+B	r531	docs/WEBSOCKET.md	absent
+B	r531	docs/demo/README.md	absent
+B	r531	docs/demo/tally/README.md	absent
+B	r531	examples/triage/README.md	absent
+B	r531	release/README.md	absent
+B	r531	sonny/FEATURES.md	absent
+B	r531	sonny/README.md	absent
+B	r531	sonny/REFERENCE.md	absent
+B	r531	sonny/REVIEWER.md	absent
+B	r531	sonny/agents/lead.md	absent
+B	r531	sonny/agents/superlead.md	absent
+B	r531	sonny/agents/task.md	absent
+B	r531	sonny/agents/workflow.md	absent
+B	r531	sonny/skills/automation/SKILL.md	absent
+B	r531	sonny/skills/cmux-tabs/SKILL.md	absent
+B	r531	sonny/skills/commons/SKILL.md	absent
+B	r531	sonny/skills/coordination/SKILL.md	absent
+B	r531	sonny/skills/herdr-panes/SKILL.md	absent
+B	r531	sonny/skills/margin/SKILL.md	absent
+B	r531	sonny/skills/memory-cleanup/SKILL.md	absent
+B	r531	sonny/skills/memory/SKILL.md	absent
+B	r531	sonny/skills/pictures/SKILL.md	absent
+B	r531	sonny/skills/plan/SKILL.md	absent
+B	r531	sonny/skills/rex-windows/SKILL.md	absent
+B	r531	sonny/skills/sonny-config/SKILL.md	absent
+B	r531	sonny/skills/sonny-setup/SKILL.md	absent
+B	r531	sonny/skills/workflow/SKILL.md	absent
+B	r531	sonny/skills/zen/SKILL.md	absent
+B	r531	src/AGENTS.md	absent
+B	r531	src/tools/web_run.md	absent
+B	r531	vendor/crossterm/README.md	absent
+B	r950	AGENTS.md	explicit full read
+B	r950	README.md	absent
+B	r950	SECURITY.md	absent
+B	r950	docs/ANTHROPIC_SMOKE.md	absent
+B	r950	docs/APPROVALS.md	absent
+B	r950	docs/BEDROCK.md	absent
+B	r950	docs/BENCHMARKS.md	absent
+B	r950	docs/CLI.md	absent
+B	r950	docs/CLIENT.md	absent
+B	r950	docs/CODE_MODE.md	absent
+B	r950	docs/COMPACTION_SURVEY.md	absent
+B	r950	docs/COMPARISON_CONTRACT.md	absent
+B	r950	docs/DAEMON_MEASUREMENTS.md	absent
+B	r950	docs/DESIGN.md	absent
+B	r950	docs/EVIDENCE.md	absent
+B	r950	docs/FORK_MID_TURN.md	absent
+B	r950	docs/FX_MEASUREMENTS.md	absent
+B	r950	docs/HARBOR.md	absent
+B	r950	docs/HARNESS_MEASUREMENTS.md	absent
+B	r950	docs/LIFECYCLE_MEASUREMENTS.md	absent
+B	r950	docs/LIVE_FLEET.md	absent
+B	r950	docs/LONG_HISTORY.md	absent
+B	r950	docs/LONG_TASK_EVAL.md	absent
+B	r950	docs/LOOKOUT.md	absent
+B	r950	docs/MEASUREMENTS.md	absent
+B	r950	docs/MEMORY_EVAL.md	absent
+B	r950	docs/MULTI_DAEMON.md	absent
+B	r950	docs/NEXT.md	absent
+B	r950	docs/OPENAI_SMOKE.md	absent
+B	r950	docs/PRIME_INTELLECT.md	absent
+B	r950	docs/README.md	absent
+B	r950	docs/REUSE.md	absent
+B	r950	docs/ROLE_EVAL.md	absent
+B	r950	docs/RUNTIMES.md	absent
+B	r950	docs/RUST_MEASUREMENTS.md	absent
+B	r950	docs/RUST_PROTOTYPE.md	absent
+B	r950	docs/SONNY.md	absent
+B	r950	docs/STORAGE_GROWTH.md	absent
+B	r950	docs/WEBSOCKET.md	absent
+B	r950	docs/demo/README.md	absent
+B	r950	docs/demo/tally/README.md	absent
+B	r950	examples/triage/README.md	absent
+B	r950	release/README.md	absent
+B	r950	sonny/FEATURES.md	absent
+B	r950	sonny/README.md	absent
+B	r950	sonny/REFERENCE.md	absent
+B	r950	sonny/REVIEWER.md	absent
+B	r950	sonny/agents/lead.md	absent
+B	r950	sonny/agents/superlead.md	absent
+B	r950	sonny/agents/task.md	absent
+B	r950	sonny/agents/workflow.md	absent
+B	r950	sonny/skills/automation/SKILL.md	absent
+B	r950	sonny/skills/cmux-tabs/SKILL.md	absent
+B	r950	sonny/skills/commons/SKILL.md	absent
+B	r950	sonny/skills/coordination/SKILL.md	absent
+B	r950	sonny/skills/herdr-panes/SKILL.md	absent
+B	r950	sonny/skills/margin/SKILL.md	absent
+B	r950	sonny/skills/memory-cleanup/SKILL.md	absent
+B	r950	sonny/skills/memory/SKILL.md	absent
+B	r950	sonny/skills/pictures/SKILL.md	absent
+B	r950	sonny/skills/plan/SKILL.md	absent
+B	r950	sonny/skills/rex-windows/SKILL.md	absent
+B	r950	sonny/skills/sonny-config/SKILL.md	absent
+B	r950	sonny/skills/sonny-setup/SKILL.md	absent
+B	r950	sonny/skills/workflow/SKILL.md	absent
+B	r950	sonny/skills/zen/SKILL.md	absent
+B	r950	src/AGENTS.md	absent
+B	r950	src/tools/web_run.md	absent
+B	r950	vendor/crossterm/README.md	absent
+C	r191	AGENTS.md	explicit full read
+C	r191	README.md	absent
+C	r191	SECURITY.md	absent
+C	r191	docs/ANTHROPIC_SMOKE.md	absent
+C	r191	docs/APPROVALS.md	absent
+C	r191	docs/BEDROCK.md	absent
+C	r191	docs/BENCHMARKS.md	absent
+C	r191	docs/CLI.md	absent
+C	r191	docs/CLIENT.md	absent
+C	r191	docs/CODE_MODE.md	absent
+C	r191	docs/COMPACTION_SURVEY.md	absent
+C	r191	docs/COMPARISON_CONTRACT.md	absent
+C	r191	docs/DAEMON_MEASUREMENTS.md	absent
+C	r191	docs/DESIGN.md	absent
+C	r191	docs/EVIDENCE.md	absent
+C	r191	docs/FORK_MID_TURN.md	absent
+C	r191	docs/FX_MEASUREMENTS.md	absent
+C	r191	docs/HARBOR.md	absent
+C	r191	docs/HARNESS_MEASUREMENTS.md	absent
+C	r191	docs/LIFECYCLE_MEASUREMENTS.md	absent
+C	r191	docs/LIVE_FLEET.md	absent
+C	r191	docs/LONG_HISTORY.md	absent
+C	r191	docs/LONG_TASK_EVAL.md	absent
+C	r191	docs/LOOKOUT.md	absent
+C	r191	docs/MEASUREMENTS.md	absent
+C	r191	docs/MEMORY_EVAL.md	absent
+C	r191	docs/MULTI_DAEMON.md	absent
+C	r191	docs/NEXT.md	absent
+C	r191	docs/OPENAI_SMOKE.md	absent
+C	r191	docs/PRIME_INTELLECT.md	absent
+C	r191	docs/README.md	absent
+C	r191	docs/REUSE.md	absent
+C	r191	docs/ROLE_EVAL.md	absent
+C	r191	docs/RUNTIMES.md	absent
+C	r191	docs/RUST_MEASUREMENTS.md	absent
+C	r191	docs/RUST_PROTOTYPE.md	absent
+C	r191	docs/SONNY.md	absent
+C	r191	docs/STORAGE_GROWTH.md	absent
+C	r191	docs/WEBSOCKET.md	absent
+C	r191	docs/demo/README.md	absent
+C	r191	docs/demo/tally/README.md	absent
+C	r191	examples/triage/README.md	absent
+C	r191	release/README.md	absent
+C	r191	sonny/FEATURES.md	absent
+C	r191	sonny/README.md	absent
+C	r191	sonny/REFERENCE.md	absent
+C	r191	sonny/REVIEWER.md	absent
+C	r191	sonny/agents/lead.md	absent
+C	r191	sonny/agents/superlead.md	absent
+C	r191	sonny/agents/task.md	absent
+C	r191	sonny/agents/workflow.md	absent
+C	r191	sonny/skills/automation/SKILL.md	absent
+C	r191	sonny/skills/cmux-tabs/SKILL.md	absent
+C	r191	sonny/skills/commons/SKILL.md	absent
+C	r191	sonny/skills/coordination/SKILL.md	absent
+C	r191	sonny/skills/herdr-panes/SKILL.md	absent
+C	r191	sonny/skills/margin/SKILL.md	absent
+C	r191	sonny/skills/memory-cleanup/SKILL.md	absent
+C	r191	sonny/skills/memory/SKILL.md	absent
+C	r191	sonny/skills/pictures/SKILL.md	absent
+C	r191	sonny/skills/plan/SKILL.md	absent
+C	r191	sonny/skills/rex-windows/SKILL.md	absent
+C	r191	sonny/skills/sonny-config/SKILL.md	absent
+C	r191	sonny/skills/sonny-setup/SKILL.md	absent
+C	r191	sonny/skills/workflow/SKILL.md	absent
+C	r191	sonny/skills/zen/SKILL.md	absent
+C	r191	src/AGENTS.md	absent
+C	r191	src/tools/web_run.md	absent
+C	r191	vendor/crossterm/README.md	absent
+C	r345	AGENTS.md	explicit full read
+C	r345	README.md	absent
+C	r345	SECURITY.md	absent
+C	r345	docs/ANTHROPIC_SMOKE.md	absent
+C	r345	docs/APPROVALS.md	absent
+C	r345	docs/BEDROCK.md	absent
+C	r345	docs/BENCHMARKS.md	absent
+C	r345	docs/CLI.md	absent
+C	r345	docs/CLIENT.md	absent
+C	r345	docs/CODE_MODE.md	absent
+C	r345	docs/COMPACTION_SURVEY.md	absent
+C	r345	docs/COMPARISON_CONTRACT.md	absent
+C	r345	docs/DAEMON_MEASUREMENTS.md	absent
+C	r345	docs/DESIGN.md	absent
+C	r345	docs/EVIDENCE.md	absent
+C	r345	docs/FORK_MID_TURN.md	absent
+C	r345	docs/FX_MEASUREMENTS.md	absent
+C	r345	docs/HARBOR.md	absent
+C	r345	docs/HARNESS_MEASUREMENTS.md	absent
+C	r345	docs/LIFECYCLE_MEASUREMENTS.md	absent
+C	r345	docs/LIVE_FLEET.md	absent
+C	r345	docs/LONG_HISTORY.md	absent
+C	r345	docs/LONG_TASK_EVAL.md	absent
+C	r345	docs/LOOKOUT.md	absent
+C	r345	docs/MEASUREMENTS.md	absent
+C	r345	docs/MEMORY_EVAL.md	absent
+C	r345	docs/MULTI_DAEMON.md	absent
+C	r345	docs/NEXT.md	absent
+C	r345	docs/OPENAI_SMOKE.md	absent
+C	r345	docs/PRIME_INTELLECT.md	absent
+C	r345	docs/README.md	absent
+C	r345	docs/REUSE.md	absent
+C	r345	docs/ROLE_EVAL.md	absent
+C	r345	docs/RUNTIMES.md	absent
+C	r345	docs/RUST_MEASUREMENTS.md	absent
+C	r345	docs/RUST_PROTOTYPE.md	absent
+C	r345	docs/SONNY.md	absent
+C	r345	docs/STORAGE_GROWTH.md	absent
+C	r345	docs/WEBSOCKET.md	absent
+C	r345	docs/demo/README.md	absent
+C	r345	docs/demo/tally/README.md	absent
+C	r345	examples/triage/README.md	absent
+C	r345	release/README.md	absent
+C	r345	sonny/FEATURES.md	absent
+C	r345	sonny/README.md	absent
+C	r345	sonny/REFERENCE.md	absent
+C	r345	sonny/REVIEWER.md	absent
+C	r345	sonny/agents/lead.md	absent
+C	r345	sonny/agents/superlead.md	absent
+C	r345	sonny/agents/task.md	absent
+C	r345	sonny/agents/workflow.md	absent
+C	r345	sonny/skills/automation/SKILL.md	absent
+C	r345	sonny/skills/cmux-tabs/SKILL.md	absent
+C	r345	sonny/skills/commons/SKILL.md	absent
+C	r345	sonny/skills/coordination/SKILL.md	absent
+C	r345	sonny/skills/herdr-panes/SKILL.md	absent
+C	r345	sonny/skills/margin/SKILL.md	absent
+C	r345	sonny/skills/memory-cleanup/SKILL.md	absent
+C	r345	sonny/skills/memory/SKILL.md	absent
+C	r345	sonny/skills/pictures/SKILL.md	absent
+C	r345	sonny/skills/plan/SKILL.md	absent
+C	r345	sonny/skills/rex-windows/SKILL.md	absent
+C	r345	sonny/skills/sonny-config/SKILL.md	absent
+C	r345	sonny/skills/sonny-setup/SKILL.md	absent
+C	r345	sonny/skills/workflow/SKILL.md	absent
+C	r345	sonny/skills/zen/SKILL.md	absent
+C	r345	src/AGENTS.md	absent
+C	r345	src/tools/web_run.md	absent
+C	r345	vendor/crossterm/README.md	absent
+C	r838	AGENTS.md	explicit full read
+C	r838	README.md	absent
+C	r838	SECURITY.md	absent
+C	r838	docs/ANTHROPIC_SMOKE.md	absent
+C	r838	docs/APPROVALS.md	absent
+C	r838	docs/BEDROCK.md	absent
+C	r838	docs/BENCHMARKS.md	absent
+C	r838	docs/CLI.md	absent
+C	r838	docs/CLIENT.md	absent
+C	r838	docs/CODE_MODE.md	absent
+C	r838	docs/COMPACTION_SURVEY.md	absent
+C	r838	docs/COMPARISON_CONTRACT.md	absent
+C	r838	docs/DAEMON_MEASUREMENTS.md	absent
+C	r838	docs/DESIGN.md	absent
+C	r838	docs/EVIDENCE.md	absent
+C	r838	docs/FORK_MID_TURN.md	absent
+C	r838	docs/FX_MEASUREMENTS.md	absent
+C	r838	docs/HARBOR.md	absent
+C	r838	docs/HARNESS_MEASUREMENTS.md	absent
+C	r838	docs/LIFECYCLE_MEASUREMENTS.md	absent
+C	r838	docs/LIVE_FLEET.md	absent
+C	r838	docs/LONG_HISTORY.md	absent
+C	r838	docs/LONG_TASK_EVAL.md	absent
+C	r838	docs/LOOKOUT.md	absent
+C	r838	docs/MEASUREMENTS.md	absent
+C	r838	docs/MEMORY_EVAL.md	absent
+C	r838	docs/MULTI_DAEMON.md	absent
+C	r838	docs/NEXT.md	absent
+C	r838	docs/OPENAI_SMOKE.md	absent
+C	r838	docs/PRIME_INTELLECT.md	absent
+C	r838	docs/README.md	absent
+C	r838	docs/REUSE.md	absent
+C	r838	docs/ROLE_EVAL.md	absent
+C	r838	docs/RUNTIMES.md	absent
+C	r838	docs/RUST_MEASUREMENTS.md	absent
+C	r838	docs/RUST_PROTOTYPE.md	absent
+C	r838	docs/SONNY.md	absent
+C	r838	docs/STORAGE_GROWTH.md	absent
+C	r838	docs/WEBSOCKET.md	absent
+C	r838	docs/demo/README.md	absent
+C	r838	docs/demo/tally/README.md	absent
+C	r838	examples/triage/README.md	absent
+C	r838	release/README.md	absent
+C	r838	sonny/FEATURES.md	absent
+C	r838	sonny/README.md	absent
+C	r838	sonny/REFERENCE.md	absent
+C	r838	sonny/REVIEWER.md	absent
+C	r838	sonny/agents/lead.md	absent
+C	r838	sonny/agents/superlead.md	absent
+C	r838	sonny/agents/task.md	absent
+C	r838	sonny/agents/workflow.md	absent
+C	r838	sonny/skills/automation/SKILL.md	absent
+C	r838	sonny/skills/cmux-tabs/SKILL.md	absent
+C	r838	sonny/skills/commons/SKILL.md	absent
+C	r838	sonny/skills/coordination/SKILL.md	absent
+C	r838	sonny/skills/herdr-panes/SKILL.md	absent
+C	r838	sonny/skills/margin/SKILL.md	absent
+C	r838	sonny/skills/memory-cleanup/SKILL.md	absent
+C	r838	sonny/skills/memory/SKILL.md	absent
+C	r838	sonny/skills/pictures/SKILL.md	absent
+C	r838	sonny/skills/plan/SKILL.md	absent
+C	r838	sonny/skills/rex-windows/SKILL.md	absent
+C	r838	sonny/skills/sonny-config/SKILL.md	absent
+C	r838	sonny/skills/sonny-setup/SKILL.md	absent
+C	r838	sonny/skills/workflow/SKILL.md	absent
+C	r838	sonny/skills/zen/SKILL.md	absent
+C	r838	src/AGENTS.md	absent
+C	r838	src/tools/web_run.md	absent
+C	r838	vendor/crossterm/README.md	absent

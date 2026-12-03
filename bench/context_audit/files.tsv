@@ -1,0 +1,77 @@
+baseline_path	bytes	audience
+AGENTS.md	9163	contributor instructions
+LICENSE-APACHE	11358	legal notice
+LICENSE-MIT	1071	legal notice
+NOTICE	861	legal notice
+README.md	13094	reference, design or evidence
+SECURITY.md	25645	reference, design or evidence
+docs/ANTHROPIC_SMOKE.md	6557	reference, design or evidence
+docs/APPROVALS.md	56680	reference, design or evidence
+docs/BEDROCK.md	20081	reference, design or evidence
+docs/BENCHMARKS.md	64733	reference, design or evidence
+docs/CLI.md	50492	reference, design or evidence
+docs/CLIENT.md	11286	reference, design or evidence
+docs/CODE_MODE.md	63332	reference, design or evidence
+docs/COMPACTION_SURVEY.md	17295	reference, design or evidence
+docs/COMPARISON_CONTRACT.md	12646	reference, design or evidence
+docs/DAEMON_MEASUREMENTS.md	868997	reference, design or evidence
+docs/DESIGN.md	17280	reference, design or evidence
+docs/EVIDENCE.md	29588	reference, design or evidence
+docs/FORK_MID_TURN.md	19673	reference, design or evidence
+docs/FX_MEASUREMENTS.md	11765	reference, design or evidence
+docs/HARBOR.md	19249	reference, design or evidence
+docs/HARNESS_MEASUREMENTS.md	11669	reference, design or evidence
+docs/LIFECYCLE_MEASUREMENTS.md	23373	reference, design or evidence
+docs/LIVE_FLEET.md	32572	reference, design or evidence
+docs/LONG_HISTORY.md	9087	reference, design or evidence
+docs/LONG_TASK_EVAL.md	52982	reference, design or evidence
+docs/LOOKOUT.md	47553	reference, design or evidence
+docs/MEASUREMENTS.md	5935	reference, design or evidence
+docs/MEMORY_EVAL.md	12871	reference, design or evidence
+docs/MULTI_DAEMON.md	33943	reference, design or evidence
+docs/NEXT.md	78512	reference, design or evidence
+docs/OPENAI_SMOKE.md	4207	reference, design or evidence
+docs/PRIME_INTELLECT.md	10840	reference, design or evidence
+docs/README.md	3817	reference, design or evidence
+docs/REUSE.md	8565	reference, design or evidence
+docs/ROLE_EVAL.md	32023	reference, design or evidence
+docs/RUNTIMES.md	17307	reference, design or evidence
+docs/RUST_MEASUREMENTS.md	7381	reference, design or evidence
+docs/RUST_PROTOTYPE.md	399014	reference, design or evidence
+docs/SONNY.md	152989	reference, design or evidence
+docs/STORAGE_GROWTH.md	17429	reference, design or evidence
+docs/WEBSOCKET.md	20227	reference, design or evidence
+docs/demo/README.md	1145	reference, design or evidence
+docs/demo/tally/README.md	123	reference, design or evidence
+examples/triage/README.md	8080	reference, design or evidence
+release/README.md	1793	reference, design or evidence
+sonny/FEATURES.md	382706	reference, design or evidence
+sonny/README.md	12856	reference, design or evidence
+sonny/REFERENCE.md	220434	reference, design or evidence
+sonny/REVIEWER.md	54136	reference, design or evidence
+sonny/agents/lead.md	10746	shipped role
+sonny/agents/superlead.md	2690	shipped role
+sonny/agents/task.md	4085	shipped role
+sonny/agents/workflow.md	627	shipped role
+sonny/skills/automation/SKILL.md	15602	shipped skill
+sonny/skills/cmux-tabs/SKILL.md	4219	shipped skill
+sonny/skills/commons/SKILL.md	10843	shipped skill
+sonny/skills/coordination/SKILL.md	4044	shipped skill
+sonny/skills/herdr-panes/SKILL.md	3857	shipped skill
+sonny/skills/margin/SKILL.md	862	shipped skill
+sonny/skills/memory-cleanup/SKILL.md	11278	shipped skill
+sonny/skills/memory/SKILL.md	10992	shipped skill
+sonny/skills/pictures/SKILL.md	2148	shipped skill
+sonny/skills/plan/SKILL.md	1147	shipped skill
+sonny/skills/rex-windows/SKILL.md	2785	shipped skill
+sonny/skills/sonny-config/SKILL.md	12009	shipped skill
+sonny/skills/sonny-setup/SKILL.md	2918	shipped skill
+sonny/skills/workflow/SKILL.md	8989	shipped skill
+sonny/skills/zen/SKILL.md	3450	shipped skill
+sonny/vendor/INTER-LICENSE	4502	legal notice
+sonny/vendor/MATHJAX-LICENSE	11358	legal notice
+sonny/vendor/PELE-LICENSE	1934	legal notice
+src/AGENTS.md	3542	contributor instructions
+src/tools/web_run.md	7507	tool prompt
+vendor/crossterm/LICENSE	1083	legal notice
+vendor/crossterm/README.md	2053	vendored reference
