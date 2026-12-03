@@ -41232,14 +41232,27 @@ mod tests {
 
     /// What a stand-in daemon holding one agent's `history`, each
     /// `(node, turn, item)` newest first, answers a read of it; none for
-    /// any other request.
+    /// any other request. Each node was written now.
     pub(crate) fn history_read(history: &[(i64, i64, Value)], asked: &Value) -> Option<Value> {
+        let now = now_ms() as i64;
+        history_read_written(history, &|_| now, asked)
+    }
+
+    /// [`history_read`], each node written when `written` says, in Unix
+    /// ms.
+    pub(crate) fn history_read_written(
+        history: &[(i64, i64, Value)],
+        written: &dyn Fn(i64) -> i64,
+        asked: &Value,
+    ) -> Option<Value> {
         match asked["op"].as_str()? {
             "history_nodes" => {
                 let min = asked["min_node"].as_i64().unwrap_or(i64::MIN);
                 let nodes: Vec<Value> = (history.iter())
                     .filter(|(node, ..)| *node >= min)
-                    .map(|(node, turn, _)| json!({"node": node, "turn": turn}))
+                    .map(|(node, turn, _)| {
+                        json!({"node": node, "turn": turn, "written_ms": written(*node)})
+                    })
                     .collect();
                 Some(json!({"nodes": nodes, "next_from": null}))
             }

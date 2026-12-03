@@ -339,6 +339,31 @@ pub async fn walk(
     client: &Client,
     bot: &str,
     first: i64,
+    visit: impl FnMut(i64, &Value) -> bool,
+) -> Result<(), agent_client::Error> {
+    walk_while(client, bot, |_, turn| turn >= first, visit).await
+}
+
+/// Each history entry of `bot` written at `since_ms` or later, newest
+/// first, with its turn, until `visit` says to stop. A node with no time
+/// written is older than any.
+pub async fn walk_since(
+    client: &Client,
+    bot: &str,
+    since_ms: i64,
+    visit: impl FnMut(i64, &Value) -> bool,
+) -> Result<(), agent_client::Error> {
+    let lately = |node: &Value, _| node["written_ms"].as_i64().is_some_and(|ms| ms >= since_ms);
+    walk_while(client, bot, lately, visit).await
+}
+
+/// Each history entry of `bot`, newest first, with its turn, down to the
+/// first node, as `history_nodes` lists it with its turn, that `wanted`
+/// refuses, until `visit` says to stop.
+async fn walk_while(
+    client: &Client,
+    bot: &str,
+    wanted: impl Fn(&Value, i64) -> bool,
     mut visit: impl FnMut(i64, &Value) -> bool,
 ) -> Result<(), agent_client::Error> {
     let mut from = Value::Null;
@@ -349,14 +374,15 @@ pub async fn walk(
                 json!({"bot": bot, "from": from, "limit": 200}),
             )
             .await?;
-        let nodes: Vec<(i64, i64)> = (page["nodes"].as_array().into_iter().flatten())
-            .filter_map(|n| Some((n["node"].as_i64()?, n["turn"].as_i64()?)))
+        let nodes: Vec<(i64, i64, &Value)> = (page["nodes"].as_array().into_iter().flatten())
+            .filter_map(|n| Some((n["node"].as_i64()?, n["turn"].as_i64()?, n)))
             .collect();
-        let older = nodes.iter().any(|(_, turn)| *turn < first);
-        let wanted: Vec<(i64, i64)> = nodes
-            .into_iter()
-            .take_while(|(_, turn)| *turn >= first)
+        let listed = nodes.len();
+        let wanted: Vec<(i64, i64)> = (nodes.into_iter())
+            .take_while(|(_, turn, node)| wanted(node, *turn))
+            .map(|(node, turn, _)| (node, turn))
             .collect();
+        let older = wanted.len() < listed;
         let turns: HashMap<i64, i64> = wanted.iter().copied().collect();
         let mut next = 0;
         while next < wanted.len() {
