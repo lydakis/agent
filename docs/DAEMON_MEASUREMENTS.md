@@ -15134,6 +15134,24 @@ of line):
 1.07 ms (ranges 0.97 to 1.04 and 0.90 to 1.11), store jobs per turn 6.01 on
 both.
 
+The Perf workflow's four daemon benches, on the final change against main
+1de90ec (each built with the same command and checked to differ), three
+alternating rounds, medians: admission lone submit CPU 41.5 and 44.0 ms,
+burst submit p99 5.89 and 5.57 ms; completion release-to-terminal p99 12.7
+and 15.1 ms; idle RSS 18.35 and 18.24 MiB, per idle bot 1.85 and 1.76 KiB,
+CPU per turn 1.00 and 1.02 ms; lifecycle CPU 0.71 and 0.71 s, p95 turn 589
+and 588 ms, peak RSS 27.7 and 28.2 MiB. Store work per turn is the same
+(the gate counts it). The two that read higher were run again with an A/A
+copy of main, rotating main, the copy and this change:
+
+| Measure | Main | Main again (A/A) | This change |
+| --- | ---: | ---: | ---: |
+| completion p99, ms (30 runs each) | 14.4 (11.0 to 22.1) | 13.8 (9.8 to 22.8) | 13.1 (10.4 to 18.6) |
+| admission lone submit CPU, ms (20 runs each) | 48.3 (39.9 to 52.4) | 46.2 (42.1 to 53.7) | 45.6 (41.3 to 51.7) |
+
+Both are noise: this time this change reads lowest on each, and main's two
+copies differ from each other by as much as the first screen's gap.
+
 The first build put the lookup of who asked inline in every kind of job
 queued, about 140 KB more code; it is out of line now, and the binary's text
 is 100 KB (0.5%) larger than main's, most of it the request's dispatch now
