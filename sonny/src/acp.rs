@@ -1593,6 +1593,7 @@ impl Session {
             _ => None,
         };
         let handle = tokio::spawn(async move {
+            let mut asking = None;
             if let Some((client, bot, turn)) = &waiting {
                 // With no turn running too: calls a message lifted wait
                 // past theirs.
@@ -1600,13 +1601,23 @@ impl Session {
                 if agent.forms.load(Ordering::Relaxed)
                     && let Some(newest) = newest
                 {
-                    follower.questions(&agent, client, bot, newest).await;
+                    asking = Some((client.clone(), bot.clone(), newest));
                 }
                 if let Some(lead) = lead {
                     follower.adopt_tasks(&agent, client, lead).await;
                 }
             }
-            follower.follow(&agent, events).await;
+            // The lead's open questions are read beside the live follow,
+            // not ahead of it: a long-lived lead's week of history takes
+            // a while to read, and what the person's words start is not
+            // held behind it. One the live follow puts first is put once.
+            let asker = follower.clone();
+            let questions = async {
+                if let Some((client, bot, newest)) = &asking {
+                    asker.questions(&agent, client, bot, *newest).await;
+                }
+            };
+            tokio::join!(questions, follower.follow(&agent, events));
         });
         if let Ok(mut old) = session.follower.lock()
             && let Some(old) = old.replace(handle.abort_handle())
@@ -3028,7 +3039,7 @@ impl Session {
             let waits = match running {
                 true => false,
                 false => match newest_turn(client, name).await {
-                    Some(newest) => !open_asks(client, name, newest).await.is_empty(),
+                    Some(newest) => has_open_ask(client, name, newest).await,
                     None => false,
                 },
             };
@@ -3411,6 +3422,16 @@ impl History<'_> {
 /// asks, and its own asks are left to the live follow, which puts each
 /// with the call it came in.
 async fn open_asks(client: &Client, bot: &str, upto: i64) -> Vec<asks::Ask> {
+    read_open_asks(client, bot, upto, false).await
+}
+
+/// Whether `bot` has a question [`open_asks`] reads: the read stops at
+/// the newest found, as each is read with all that came after it.
+async fn has_open_ask(client: &Client, bot: &str, upto: i64) -> bool {
+    !read_open_asks(client, bot, upto, true).await.is_empty()
+}
+
+async fn read_open_asks(client: &Client, bot: &str, upto: i64, one: bool) -> Vec<asks::Ask> {
     let (mut asked, mut open) = (asks::Asked::default(), Vec::new());
     let since = now_ms() - LATELY_MS;
     let _ = crate::said::walk_since(client, bot, since, |at, entry| {
@@ -3420,7 +3441,7 @@ async fn open_asks(client: &Client, bot: &str, upto: i64) -> Vec<asks::Ask> {
                 .filter(|(ask, state)| *state == asks::State::Open && !ask.options.is_empty())
                 .map(|(ask, _)| ask),
         );
-        false
+        one && !open.is_empty()
     })
     .await;
     open.reverse();
