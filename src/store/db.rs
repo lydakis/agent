@@ -25586,6 +25586,7 @@ pub fn run_history_index(path: std::path::PathBuf) {
     loop {
         match history_index_step(&conn, 4 << 20) {
             Ok(n) if n > 0 => {}
+            Ok(_) if super::history_index::merge_step(&conn).unwrap_or(false) => {}
             _ => std::thread::sleep(std::time::Duration::from_millis(
                 std::env::var("AGENT_PROTO_INDEX_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000),
             )),

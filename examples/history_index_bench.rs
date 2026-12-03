@@ -473,6 +473,31 @@ fn main() {
             }
             println!("{}", json!({"build_s":t.elapsed().as_secs_f64(),"nodes":n}));
         }
+        "merge" => {
+            // Merge the index's segments into one, a step at a time.
+            let conn = agent_runtime::store::history_indexer(std::path::Path::new(&args[2])).unwrap();
+            let pages: i64 = arg(3, "-4000").parse().unwrap();
+            let segments = |c: &Connection| -> i64 {
+                c.query_row("SELECT count(DISTINCT segid) FROM search.history_trigrams_idx", [], |r| r.get(0)).unwrap()
+            };
+            eprintln!("segments before {}", segments(&conn));
+            let t = Instant::now();
+            let mut steps = 0;
+            loop {
+                let before = conn.total_changes();
+                conn.execute("INSERT INTO search.history_trigrams(history_trigrams, rank) VALUES('merge', ?)", [pages]).unwrap();
+                steps += 1;
+                if steps % 50 == 0 {
+                    conn.execute_batch("PRAGMA search.wal_checkpoint(TRUNCATE)").unwrap();
+                    eprintln!("{steps} steps {:.0} s", t.elapsed().as_secs_f64());
+                }
+                if conn.total_changes() - before < 2 {
+                    break;
+                }
+            }
+            conn.execute_batch("PRAGMA search.wal_checkpoint(TRUNCATE)").unwrap();
+            println!("{}", json!({"merge_s":t.elapsed().as_secs_f64(),"steps":steps,"segments":segments(&conn)}));
+        }
         "search" => search(&args[2], &args[3], &args[4], &arg(5, "index"), arg(6, "5").parse().unwrap(), arg(7, "warm") == "cold"),
         "walk" => walk(&args[2], &args[3], &args[4], &arg(5, "index"), arg(6, "warm") == "cold"),
         "write" => write(&args[2], arg(3, "200").parse().unwrap(), &arg(4, "index")),

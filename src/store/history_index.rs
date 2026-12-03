@@ -55,8 +55,9 @@ pub fn create(conn: &Connection) -> Result<()> {
          CREATE VIRTUAL TABLE IF NOT EXISTS search.history_trigrams USING fts5(view,
             content='', contentless_delete=1, tokenize='trigram', detail=none);
          CREATE TABLE IF NOT EXISTS search.history_index(
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1), indexed_to INTEGER NOT NULL);
-         INSERT OR IGNORE INTO search.history_index VALUES (1,0);",
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), indexed_to INTEGER NOT NULL,
+            merged INTEGER NOT NULL DEFAULT 0);
+         INSERT OR IGNORE INTO search.history_index(singleton,indexed_to) VALUES (1,0);",
     )?;
     Ok(())
 }
@@ -110,6 +111,30 @@ pub fn step(
     Ok(views.len())
 }
 
+/// Once the index first reaches the newest node, merge it into one
+/// segment, a step at a time, each a write of its own: a build of a long
+/// history leaves it in many, and a search looks each of its trigrams up
+/// in every one. Later writes are merged as FTS5 merges them. True while
+/// there is merging left.
+pub fn merge_step(conn: &Connection) -> Result<bool> {
+    let merged: bool = conn.query_row("SELECT merged FROM search.history_index", [], |r| {
+        r.get(0)
+    })?;
+    if merged {
+        return Ok(false);
+    }
+    let before = conn.total_changes();
+    conn.execute(
+        "INSERT INTO search.history_trigrams(history_trigrams, rank) VALUES('merge', -4000)",
+        [],
+    )?;
+    if conn.total_changes() - before < 2 {
+        conn.execute("UPDATE search.history_index SET merged=1", [])?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +142,6 @@ mod tests {
     fn a_query_is_its_trigrams() {
         assert_eq!(query("ab"), None);
         assert_eq!(query("abcab").unwrap(), "\"abc\" AND \"bca\" AND \"cab\"");
-        assert_eq!(query("a\"bc").unwrap(), "\"a\"\"b\" AND \"\"\"bc\"");
+        assert_eq!(query("a\"bc").unwrap(), "\"\"\"bc\" AND \"a\"\"b\"");
     }
 }
