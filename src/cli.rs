@@ -154,6 +154,14 @@ const COMMANDS: &[Command] = &[
         startup: true,
     },
     Command {
+        name: "store",
+        about: "Shrink the store now, losslessly: pack every agent idle a week, then rewrite the file without its empty room; first says how long and how much disk",
+        usage: "store shrink [--dry-run]",
+        flags: "--dry-run --pretty --no-spawn",
+        settings: "",
+        startup: true,
+    },
+    Command {
         name: "approvals",
         about: "Tool calls waiting for a verdict",
         usage: "approvals [--bot NAME] [--tag TAG] [--full] [--limit N]",
@@ -422,6 +430,10 @@ fn print_flags(flags: &str) {
                 "Keep the latest N turns' operational records; for a new bot, after each of its turns",
             ),
             "--provider" => ("SPEC", "Register a provider; repeat for multiple providers"),
+            "--dry-run" => (
+                "",
+                "Print what a shrink would do and need, as JSON, and change nothing",
+            ),
             "--discover" => (
                 "",
                 "Rewrite the model catalog ~/.agent/models.discovered from the providers' own listings, as each daemon start does",
@@ -891,6 +903,7 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
                 | "--held"
                 | "--quiet-background"
                 | "--discover"
+                | "--dry-run"
         ) {
             if inline.is_some() {
                 return fail_with("usage", format!("{flag} takes no value"));
@@ -996,6 +1009,10 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
     } else if c.name == "tool" {
         if positional != 2 {
             return fail_with("usage", "tool needs a tool's name and its arguments");
+        }
+    } else if c.name == "store" {
+        if positional != 1 {
+            return fail_with("usage", "store needs one word: shrink");
         }
     } else if c.name == "audit" && positional != 0 {
         // `audit trim` deletes what it names and nothing else.

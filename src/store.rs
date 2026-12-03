@@ -29,9 +29,10 @@ pub use db::{
     Identity, Joined, Kept, Lapsed, Lifted, LiftedRun, Limit, MAX_GATES, Messages, NEVER_ASKS,
     PROCESSES_PAGE, Pack, Packing, ParkedFallback, Plan, Planning, ProcessKind, ProcessesPage,
     Publication, QuoteRef, RESTART_LIMIT, RULES_JSON, Reclaim, Replaced, Resumed, Room, SANDBOX,
-    SETTINGS, Served, Settings, Shared, Spend, Started, Step, StepAsk, StepOpened, Stepped, Strip,
-    Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget, TurnOptions,
-    UsageQuery, Waiting, Wake, Window, Work, cache_hit, glob, listed_command, share, unserved,
+    SETTINGS, Served, Settings, Shared, Shrinkable, Spend, Started, Step, StepAsk, StepOpened,
+    Stepped, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget,
+    TurnOptions, UsageQuery, Waiting, Wake, Window, Work, cache_hit, glob, listed_command, share,
+    unserved,
 };
 
 type ReadJob = Box<dyn FnOnce(&Database) + Send>;
@@ -794,6 +795,8 @@ pub struct Store {
     shared: std::sync::Arc<Shared>,
     path: std::sync::Arc<std::path::PathBuf>,
     counters: std::sync::Arc<Counters>,
+    /// Whether a shrink runs ([`Store::shrink`]): one at a time.
+    shrinking: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl From<rusqlite::Error> for Error {
@@ -1165,6 +1168,7 @@ impl Store {
                 shared,
                 path: std::sync::Arc::new(store_path),
                 counters,
+                shrinking: Default::default(),
             },
             publications,
         ))
@@ -1312,6 +1316,250 @@ impl Store {
     ) -> Result<T> {
         self.op("other", operation).await
     }
+
+    /// What shrinking the store would do now and what it needs: the bots
+    /// it would pack, the disk its `VACUUM` writes beside the store and in
+    /// SQLite's temporary folder, what each has free (`free` reads a
+    /// folder's file system), and about how long it takes. Read on a
+    /// reader and off the runtime thread; nothing changes.
+    pub async fn shrink_plan(&self, now_ms: i64, free: Free) -> Result<ShrinkPlan> {
+        let found = self
+            .read("shrinkable", move |db| db.shrinkable(now_ms))
+            .await?;
+        let store = self.path.as_ref().clone();
+        tokio::task::spawn_blocking(move || ShrinkPlan::of(found, &store, free))
+            .await
+            .map_err(|_| Error::new("storage_worker_failed"))?
+    }
+
+    /// Shrink the store, losslessly: pack every bot due now, as packing
+    /// does when no turn runs, whether or not turns run, in its batches on
+    /// the store's threads; then, when the disk has room, rewrite the
+    /// file without the room left inside its pages (`VACUUM`), every
+    /// write waiting meanwhile. Refused (`store_shrink_no_room`) before it
+    /// changes anything when a file system it writes has less free than
+    /// it needs, and before the `VACUUM` when packing left less;
+    /// `store_shrink_running` while another runs. Today's packing, while
+    /// no turn runs, goes on as it does.
+    pub async fn shrink(&self, now_ms: i64, free: Free) -> Result<Shrunk> {
+        use std::sync::atomic::Ordering;
+        if self.shrinking.swap(true, Ordering::AcqRel) {
+            return crate::fail_with("store_shrink_running", "another shrink of this store runs");
+        }
+        struct Done(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _done = Done(self.shrinking.clone());
+        let started = std::time::Instant::now();
+        let before = self.shrink_plan(now_ms, free).await?;
+        before.room()?;
+        let (bytes_before, wal_bytes_before) = self.sizes().await?;
+        let mut shrunk = Shrunk {
+            bytes_before,
+            wal_bytes_before,
+            ..Shrunk::default()
+        };
+        // A pass from the first bot on, each batch one read and one job,
+        // as packing's own pass goes (`Database::to_pack`).
+        let mut from = 0;
+        let mut packed = std::collections::BTreeSet::new();
+        loop {
+            let read = self
+                .read("to_pack", move |db| db.to_pack(now_ms, from, true))
+                .await?;
+            let Pack::Batch(batch) = read else { break };
+            from = batch.bot_id();
+            shrunk.batches += 1;
+            match batch.unpacks() {
+                true => shrunk.unpacked_items += batch.items(),
+                false => {
+                    shrunk.packed_items += batch.items();
+                    packed.insert(from);
+                }
+            }
+            self.op("packed", move |db| db.packed(batch)).await?;
+        }
+        shrunk.packed_bots = packed.len();
+        shrunk.pack_ms = started.elapsed().as_millis() as u64;
+        let vacuum = std::time::Instant::now();
+        self.shrink_plan(now_ms, free).await?.room()?;
+        self.op("vacuum", |db| db.vacuum()).await?;
+        shrunk.vacuum_ms = vacuum.elapsed().as_millis() as u64;
+        (shrunk.bytes_after, shrunk.wal_bytes_after) = self.sizes().await?;
+        Ok(shrunk)
+    }
+
+    /// The store file's bytes and its WAL's, as `stats` reads them, off
+    /// the runtime's thread.
+    async fn sizes(&self) -> Result<(u64, u64)> {
+        let path = self.path.as_ref().clone();
+        tokio::task::spawn_blocking(move || {
+            let size = |suffix: &str| {
+                let mut name = path.as_os_str().to_owned();
+                name.push(suffix);
+                std::fs::metadata(name).map(|m| m.len()).unwrap_or(0)
+            };
+            (size(""), size("-wal"))
+        })
+        .await
+        .map_err(|_| Error::new("storage_worker_failed"))
+    }
+}
+
+/// A file system's free bytes, as a folder on it reads (`statvfs`), or
+/// `None` when it cannot be read.
+pub type Free = fn(&Path) -> Option<u64>;
+
+/// About how many bytes of plain items packing packs a second, and how
+/// many bytes of a store's used pages a `VACUUM` rewrites a second (its
+/// copy, then the WAL copied back): a 20.6 GB synthetic store packed 10.7
+/// GB of items in 494 s and rewrote its pages in 279 s, on a Linux
+/// container with 4 cores; smaller stores, whose pages the page cache
+/// holds, go faster (docs/DAEMON_MEASUREMENTS.md, "Shrinking the store by
+/// hand"). A shrink's estimate, never a limit.
+const PACK_BYTES_PER_SECOND: i64 = 20_000_000;
+const VACUUM_BYTES_PER_SECOND: i64 = 70_000_000;
+
+/// What a shrink would do and need (see [`Store::shrink_plan`]).
+#[derive(Clone, Debug)]
+pub struct ShrinkPlan {
+    pub found: Shrinkable,
+    /// Each file system the `VACUUM` writes: a folder on it, the bytes it
+    /// writes there at most, and the bytes free there now. Its temporary
+    /// copy goes to SQLite's temporary folder, and as much again goes
+    /// through the store's WAL beside it; both at most the bytes of the
+    /// pages that hold anything. One entry when they share a file system.
+    pub needs: Vec<Need>,
+    /// About how long packing and the `VACUUM` take, in milliseconds.
+    pub estimate_ms: i64,
+}
+#[derive(Clone, Debug)]
+pub struct Need {
+    pub folder: std::path::PathBuf,
+    pub bytes: u64,
+    pub free: Option<u64>,
+}
+impl ShrinkPlan {
+    fn of(found: Shrinkable, store: &Path, free: Free) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let used = found.used_bytes().max(0) as u64;
+        let beside = store.parent().unwrap_or(Path::new(".")).to_owned();
+        let temp = sqlite_temp_folder();
+        let device = |folder: &Path| std::fs::metadata(folder).map(|m| m.dev()).ok();
+        let needs = match device(&beside).is_some() && device(&beside) == device(&temp) {
+            true => vec![(beside, 2 * used)],
+            false => vec![(beside, used), (temp, used)],
+        };
+        let needs = (needs.into_iter())
+            .map(|(folder, bytes)| Need {
+                free: free(&folder),
+                folder,
+                bytes,
+            })
+            .collect();
+        let estimate_ms = found.due_bytes * 1000 / PACK_BYTES_PER_SECOND
+            + found.used_bytes() * 1000 / VACUUM_BYTES_PER_SECOND;
+        Ok(Self {
+            found,
+            needs,
+            estimate_ms,
+        })
+    }
+    /// Refused when a file system the `VACUUM` writes has less free than
+    /// it may write there, or its free room cannot be read.
+    pub fn room(&self) -> Result<()> {
+        for need in &self.needs {
+            if need.free.is_none_or(|free| free < need.bytes) {
+                return crate::fail_with(
+                    "store_shrink_no_room",
+                    format!(
+                        "shrinking needs up to {} bytes free on the file system of {}; it has {}",
+                        need.bytes,
+                        need.folder.display(),
+                        need.free
+                            .map_or("an unknown number".into(), |free| free.to_string()),
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "bytes": self.found.pages * self.found.page_size,
+            "used_bytes": self.found.used_bytes(),
+            "free_page_bytes": self.found.free_pages * self.found.page_size,
+            "due_bots": self.found.due_bots,
+            "due_bytes": self.found.due_bytes,
+            "needs": self.needs.iter().map(|need| serde_json::json!({
+                "folder": need.folder.to_string_lossy(),
+                "bytes": need.bytes,
+                "free": need.free,
+            })).collect::<Vec<_>>(),
+            "room": self.room().is_ok(),
+            "estimate_ms": self.estimate_ms,
+        })
+    }
+}
+
+/// What a shrink did.
+#[derive(Clone, Debug, Default)]
+pub struct Shrunk {
+    pub packed_bots: usize,
+    pub packed_items: usize,
+    /// Items of bots that worked again, unpacked on the way, as packing does.
+    pub unpacked_items: usize,
+    pub batches: usize,
+    pub bytes_before: u64,
+    pub wal_bytes_before: u64,
+    pub bytes_after: u64,
+    pub wal_bytes_after: u64,
+    pub pack_ms: u64,
+    pub vacuum_ms: u64,
+}
+impl Shrunk {
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "packed_bots": self.packed_bots,
+            "packed_items": self.packed_items,
+            "unpacked_items": self.unpacked_items,
+            "batches": self.batches,
+            "bytes_before": self.bytes_before,
+            "wal_bytes_before": self.wal_bytes_before,
+            "bytes_after": self.bytes_after,
+            "wal_bytes_after": self.wal_bytes_after,
+            "pack_ms": self.pack_ms,
+            "vacuum_ms": self.vacuum_ms,
+        })
+    }
+}
+
+/// Where SQLite on unix keeps a temporary file, such as a `VACUUM`'s
+/// copy: the first of `SQLITE_TMPDIR`, `TMPDIR`, /var/tmp, /usr/tmp and
+/// /tmp that is a folder it may write, else the current folder
+/// (`unixTempFileDir`; https://www.sqlite.org/tempfiles.html). The daemon
+/// sets no temporary folder of its own.
+pub fn sqlite_temp_folder() -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let named = ["SQLITE_TMPDIR", "TMPDIR"]
+        .into_iter()
+        .filter_map(|name| std::env::var_os(name).map(std::path::PathBuf::from));
+    let fixed = ["/var/tmp", "/usr/tmp", "/tmp"]
+        .into_iter()
+        .map(std::path::PathBuf::from);
+    named
+        .chain(fixed)
+        .find(|folder| {
+            folder.is_dir()
+                && std::ffi::CString::new(folder.as_os_str().as_bytes()).is_ok_and(|name| {
+                    // SAFETY: a NUL-terminated path the call only reads.
+                    unsafe { libc::access(name.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+                })
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
 /// Reads on the reader pool; see `Store::reader`.
@@ -2439,6 +2687,7 @@ mod tests {
             shared: Arc::default(),
             path: Arc::new(std::path::PathBuf::new()),
             counters: Arc::default(),
+            shrinking: Arc::default(),
         };
         let _first = store.queue("first", |_| Ok(())).await.unwrap();
         // A full queue: a caller cancelled while waiting still holds what
@@ -2465,6 +2714,7 @@ mod tests {
             shared: Arc::default(),
             path: Arc::new(std::path::PathBuf::new()),
             counters: Arc::default(),
+            shrinking: Arc::default(),
         };
         let start = Arc::new(Barrier::new(2));
         std::thread::scope(|scope| {

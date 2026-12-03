@@ -3261,6 +3261,44 @@ For a long-lived bot the transcript itself still grows with every turn (about
 request carries, not what is stored, so bounding that is `prune` or
 deleting the bot.
 
+### Shrinking the store
+
+Packing runs only while no turn runs, so a daemon that always has one
+running packs almost nothing, and the room packing frees stays inside the
+store's pages: SQLite gives back only whole free pages. Protocol 110 adds
+a shrink a person or a program asks for, as `git gc` or PostgreSQL's
+`VACUUM FULL` is run by hand; packing on its own goes on as it did.
+
+`{"op":"store_shrink","dry_run":true}` reads, changing nothing,
+`{bytes, used_bytes, free_page_bytes, due_bots, due_bytes, needs, room, estimate_ms}`:
+the file's bytes and those of its pages that hold anything and that are
+free; the bots packing would pack now (no turn running, none ended in a
+week) and the bytes of their items still plain; `needs`, each file system
+the `VACUUM` writes as `{folder, bytes, free}`, with `room` whether each
+has that much free; and about how long it takes, from rates measured on
+synthetic stores ([DAEMON_MEASUREMENTS.md](DAEMON_MEASUREMENTS.md#shrinking-the-store-by-hand)).
+A `VACUUM` writes a copy of what the pages hold into SQLite's temporary
+folder (the first of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`,
+`/tmp` it may write) and as much again through the WAL beside the store,
+so it needs up to twice the used bytes on one disk, or that much on each
+of two.
+
+`{"op":"store_shrink"}` shrinks, on the retention task, and answers once
+done: `{packed_bots, packed_items, unpacked_items, batches, bytes_before,
+wal_bytes_before, bytes_after, wal_bytes_after, pack_ms, vacuum_ms}`.
+It is refused `store_shrink_no_room` before it changes anything when a
+file system it writes has less free than it needs (or its room cannot be
+read), and `store_shrink_running` while another runs. It packs every bot
+due now by packing's own rule, whether or not turns run, in packing's
+1 MiB batches on the store's threads (a woken bot met on the way is
+unpacked, as packing does); then, with room still there, runs `VACUUM`
+as one job on the writer, its temporary copy on disk, and copies the WAL
+back and empties it. The `VACUUM` is one transaction: a failure takes it
+back whole. Every write waits while it runs, a turn's included, and goes
+on after it; the pages a reader is on stay as they were until it lets go.
+`auto_vacuum` stays `INCREMENTAL`. A sandboxed bot's own socket may ask
+for it.
+
 ## Tools and validation scope
 
 The daemon registers `echo`, `shell`, `read`, `write`, `edit`, `apply_patch`,
