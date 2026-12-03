@@ -1081,8 +1081,11 @@ impl State {
     }
 
     /// Take back the forms that put question `ask`, closed: it waits on
-    /// the person no more, as its card in a window shows it settled.
+    /// the person no more, as its card in a window shows it settled. It
+    /// is never put again: the lead's open questions read beside the live
+    /// follow may have read it before it closed.
     fn take_back(&mut self, out: &Out, ask: &str) {
+        self.asked.insert(ask.to_owned());
         self.forms.retain(|id, of| {
             let closed = of == ask;
             if closed && out.waits(*id) {
@@ -5981,6 +5984,18 @@ mod tests {
         let agent = test_agent();
         let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
         session.questions(&agent, &client, "calc.lead", 5).await;
+        assert_eq!(forms_put(&agent), ["Ship it?"]);
+        // Closed while the history was read, as the live follow saw it:
+        // the read, which found it open, does not put it.
+        let history = older_and_newer_asks(false);
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let agent = test_agent();
+        let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
+        session.state.lock().await.take_back(&agent.out, "ask:2/c0");
+        session.questions(&agent, &client, "calc.lead", 4).await;
         assert_eq!(forms_put(&agent), ["Ship it?"]);
     }
 
