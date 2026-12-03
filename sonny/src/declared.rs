@@ -51,22 +51,30 @@ pub fn without(tools: Vec<Value>, disallowed: Option<&[String]>) -> Vec<Value> {
 /// The tools the profile of the bot `record` describes takes away, as it
 /// reads now in the folder its line's profiles come from: its lead's,
 /// which `maker` finds as [`lead_by`] does, or its own when no agent made
-/// it. `None` when it runs as no profile or takes nothing away; an error
-/// when that can't be told: its profile is gone, or its lead.
+/// it. Its profile is the one its record names, or for a lead that names
+/// none, its project's lead profile, which it is told. `None` when it runs
+/// as no profile or takes nothing away; an error when that can't be told:
+/// its profile is gone, or its lead.
 fn taken_away(
     record: &Value,
     maker: &dyn Fn(&Value) -> Option<Value>,
 ) -> Result<Option<Vec<String>>, String> {
-    let Some(name) = record["profile"].as_str() else {
+    let named = record["profile"].as_str();
+    let lead = crate::project::is_lead_record(record);
+    if named.is_none() && !lead {
         return Ok(None);
-    };
+    }
     let folder = match lead_by(record, maker) {
         Some(lead) => lead["workspace"].clone(),
         None if !record["created_by"].is_string() => record["workspace"].clone(),
-        None => return Err(format!("the lead whose profile {name} it runs as is gone")),
+        None => return Err("the lead whose folder its profile is read in is gone".into()),
     };
-    let folder = folder.as_str().ok_or("no folder")?;
-    crate::project::disallowed_tools(std::path::Path::new(folder), name)
+    let folder = std::path::Path::new(folder.as_str().ok_or("no folder")?);
+    let name = match named {
+        Some(name) => name.to_owned(),
+        None => crate::project::lead_profile(&crate::project::read(folder)?)?,
+    };
+    crate::project::disallowed_tools(folder, &name)
 }
 
 /// `tool` with the kind its calls' rows in the agent's audit trail name:
@@ -580,7 +588,8 @@ mod tests {
         // A lead from an older build, missing a tool: it stays a lead.
         let mut old: Vec<Value> = tools(a_lead());
         old.pop();
-        let lead = json!({"name": "calc.lead", "bot_id": 7, "declared": old});
+        let lead = json!({"name": "calc.lead", "bot_id": 7, "workspace": "/synthetic/calc",
+            "declared": old});
         let fields = refresh(&lead).unwrap().unwrap();
         assert_eq!(fields["bot"], "calc.lead");
         assert_eq!(fields["bot_id"], 7);
@@ -673,6 +682,19 @@ mod tests {
             names(&declare(&plain, a_lead()).unwrap()),
             names(&json!(tools(a_lead())))
         );
+        // A lead that names no profile runs as its project's lead profile,
+        // the folder's `lead.md` here, and goes without what it takes away.
+        std::fs::write(
+            dir.join(".agents/agents/lead.md"),
+            "---\nextends: lead\ndisallowedTools: [commons, memory]\n---\nLead.",
+        )
+        .unwrap();
+        let given = declare(&none, a_lead()).unwrap();
+        assert!(!names(&given).contains(&crate::served::MEMORY.to_owned()));
+        assert!(names(&given).contains(&crate::served::FOLLOWS.to_owned()));
+        let mut held = none.clone();
+        held["declared"] = given;
+        assert_eq!(declare(&held, a_lead()), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
