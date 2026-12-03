@@ -994,7 +994,9 @@ lead and withdraws what it asked there; the lead works on, as when Sonny's
 window closes, since the protocol's close would stop it. `session/resume`
 with `replayFrom: {"type": "start"}` replays the lead's history first: its
 messages, its replies, and its calls as they ended, then
-`replay_complete`, then where it stands now.
+`replay_complete`, then where it stands now. If an item exceeds the socket
+limit, the terminal shows its history node number in place. ACP sends the
+same text as a warning notice at that point and continues the replay.
 
 A task the lead starts is the lead session's subagent: a `subagent_update`
 names its session (`calc.fix#9@…`), title and folder, the `start_task` call

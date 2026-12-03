@@ -282,6 +282,17 @@ fn asks(item: &Value) -> bool {
 /// the turn was interrupted. Whether the read came back short too, the
 /// daemon gone or the nodes pruned.
 pub async fn items(client: &Client, bot: &str, nodes: &[i64]) -> (Vec<(i64, Value)>, bool) {
+    read_items(client, bot, nodes, false).await
+}
+
+/// A transcript keeps an oversized node in order as a null item. Normal
+/// provider items never normalize to null. Content-only readers skip it.
+pub async fn read_items(
+    client: &Client,
+    bot: &str,
+    nodes: &[i64],
+    show_gaps: bool,
+) -> (Vec<(i64, Value)>, bool) {
     let mut items = Vec::new();
     let mut rest = nodes;
     while !rest.is_empty() {
@@ -293,25 +304,71 @@ pub async fn items(client: &Client, bot: &str, nodes: &[i64]) -> (Vec<(i64, Valu
         else {
             return (items, true);
         };
-        let entries = read["items"].as_array().cloned().unwrap_or_default();
-        if entries.is_empty() {
+        let Some(entries) = read["items"]
+            .as_array()
+            .filter(|entries| !entries.is_empty())
+        else {
             return (items, true);
-        }
+        };
         rest = &rest[entries.len().min(rest.len())..];
-        // The steps a call's script ran come before its answer, each as a
-        // call of its own and its output, as the model's own calls read.
-        let mut stepped = Vec::new();
-        for entry in &entries {
-            stepped.push(steps_before(client, bot, entry).await);
-        }
-        let shown = (entries.iter().zip(stepped)).filter(|(entry, _)| entry["stop_note"] != true);
-        items.extend(shown.flat_map(|(entry, steps)| {
+        let shown = entries.iter().filter(|entry| entry["stop_note"] != true);
+        for entry in shown {
             let node = entry["node"].as_i64().unwrap_or(0);
-            steps
-                .into_iter()
-                .map(move |step| (node, step))
-                .chain(own_items(entry))
-        }));
+            // The steps a call's script ran come before its answer, each as
+            // a call of its own and its output, as the model's own calls read.
+            for step in steps_before(client, bot, entry).await {
+                items.push((node, step));
+            }
+            let Some(raw) = entry.get("item") else {
+                if show_gaps && entry["error"] == "item_too_large" {
+                    items.push((node, Value::Null));
+                }
+                continue;
+            };
+            // Who sent a prompt, when another bot did, a client from
+            // outside (the commons, an automation) or another person.
+            let from = crate::transcript::sender(
+                entry["from"]["bot"].as_str(),
+                entry["origin"].as_str(),
+                entry["person"].as_str(),
+            );
+            for mut item in crate::responses(raw) {
+                if let Some(from) = from.as_ref().filter(|_| item["role"] == "user") {
+                    item["from"] = json!(from);
+                    // A person, not an agent or a client, wrote it.
+                    if entry["person"].is_string() && entry["from"].is_null() {
+                        item["person"] = json!(true);
+                    }
+                    // An agent sent it: its name opens it.
+                    if entry["from"]["bot"].is_string() {
+                        item["agent"] = json!(true);
+                    }
+                }
+                // It rode along on a call rather than coming as a message.
+                if entry["attached"] == true && item["role"] == "user" {
+                    item["attached"] = json!(true);
+                }
+                // Where its quoted words are among its parts, and who
+                // wrote them.
+                if let Some(quotes) = entry.get("quotes").filter(|_| item["role"] == "user") {
+                    item["quotes"] = quotes.clone();
+                }
+                // When a message joined the history, which the window
+                // shows on hover, and when a call's output did, which
+                // dates the margin note it put up.
+                if (item["role"].is_string() || item["type"] == "function_call_output")
+                    && entry["written_ms"].is_i64()
+                {
+                    item["written_ms"] = entry["written_ms"].clone();
+                }
+                // The message it holds, by its handle, which the window
+                // shows beside that time.
+                if item["role"] == "user" && entry["handle"].is_string() {
+                    item["handle"] = entry["handle"].clone();
+                }
+                items.push((node, item));
+            }
+        }
     }
     (items, false)
 }
@@ -377,58 +434,6 @@ pub fn step_items(step: &Value, of: &str) -> Vec<Value> {
         ],
         None => vec![call],
     }
-}
-
-/// `entry`'s own items, as the transcript reads them: who sent a prompt
-/// marked on it.
-fn own_items(entry: &Value) -> impl Iterator<Item = (i64, Value)> + '_ {
-    let node = entry["node"].as_i64().unwrap_or(0);
-    // Who sent a prompt, when another bot did, a client from
-    // outside (the commons, an automation) or another person.
-    let from = crate::transcript::sender(
-        entry["from"]["bot"].as_str(),
-        entry["origin"].as_str(),
-        entry["person"].as_str(),
-    );
-    let quotes = entry.get("quotes").cloned();
-    crate::responses(&entry["item"])
-        .into_iter()
-        .map(move |mut item| {
-            if let Some(from) = from.as_ref().filter(|_| item["role"] == "user") {
-                item["from"] = json!(from);
-                // A person, not an agent or a client, wrote it.
-                if entry["person"].is_string() && entry["from"].is_null() {
-                    item["person"] = json!(true);
-                }
-                // An agent sent it: its name opens it.
-                if entry["from"]["bot"].is_string() {
-                    item["agent"] = json!(true);
-                }
-            }
-            // It rode along on a call rather than coming as a message.
-            if entry["attached"] == true && item["role"] == "user" {
-                item["attached"] = json!(true);
-            }
-            // Where its quoted words are among its parts, and who
-            // wrote them.
-            if let Some(quotes) = quotes.as_ref().filter(|_| item["role"] == "user") {
-                item["quotes"] = quotes.clone();
-            }
-            // When a message joined the history, which the window
-            // shows on hover, and when a call's output did, which
-            // dates the margin note it put up.
-            if (item["role"].is_string() || item["type"] == "function_call_output")
-                && entry["written_ms"].is_i64()
-            {
-                item["written_ms"] = entry["written_ms"].clone();
-            }
-            // The message it holds, by its handle, which the window
-            // shows beside that time.
-            if item["role"] == "user" && entry["handle"].is_string() {
-                item["handle"] = entry["handle"].clone();
-            }
-            (node, item)
-        })
 }
 
 /// Whether `items`, one turn of `bot`'s, hold a `close_agent` call that
