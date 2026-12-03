@@ -15051,3 +15051,58 @@ python -m bench.link_fanout --links 1
 python -m bench.link_fanout --links 4 --bulk 1
 python -m bench.link_fanout --links 4 --bulk 3
 ```
+
+## Slow store jobs name the bot and program that asked (Dec 2 feedback, item 17)
+
+2026-12-03, a 4-CPU cloud container, release builds of main (f9be242) and
+this change, each `cargo build --release --locked --bin agent`, synthetic
+model. A store job now carries who asked (the bot its request names and the
+session's program: one allocation per request, one reference count per job)
+and reads it only when the job takes a second or more.
+
+`bench.held_reads --agents 5000 --busy 30 --scripts 4 --sync-ms 0
+--seconds 20` (a window polling `approvals`, `inspect` and `bots`, a new
+connection each second, 30 bots running turns and 4 running code-mode
+scripts), six rounds rotating main, an A/A copy of main and this change.
+Medians, with each side's range:
+
+| Measure | Main | Main again (A/A) | This change |
+| --- | ---: | ---: | ---: |
+| turns finished | 7550 (7392 to 7623) | 7421 (7288 to 7705) | 7418 (7340 to 7539) |
+| `approvals` p50 / p99, ms | 1.3 / 15.7 | 1.35 / 14.8 | 1.4 / 14.5 |
+| `inspect` p50 / p99, ms | 0.9 / 12.4 | 1.0 / 14.4 | 1.05 / 11.1 |
+| `bots` p50 / p99, ms | 2.4 / 20.0 | 2.5 / 15.6 | 2.4 / 19.2 |
+| `ready` p50 / p99, ms | 1.75 / 18.7 | 1.9 / 15.8 | 1.6 / 17.1 |
+| `tool_calls` p50 / p99, ms | 0.95 / 12.2 | 1.0 / 13.3 | 1.0 / 13.4 |
+| `step_result` p50 / p99, ms | 4.65 / 18.0 | 4.65 / 20.0 | 4.7 / 21.4 |
+| `tool_result` p50 / p99, ms | 4.4 / 20.7 | 4.35 / 20.0 | 4.55 / 20.8 |
+| reader time per `approvals` read, µs | 176 (157 to 186) | 176 (160 to 187) | 168 (167 to 187) |
+| reader time per `inspect` read, µs | 121 (118 to 126) | 119 (117 to 139) | 127 (116 to 151) |
+| reader time per `list` read, µs | 750 (715 to 767) | 763 (681 to 770) | 756 (729 to 806) |
+
+Even: every median of this change falls inside the range main's two copies
+span between them (the A/A pair itself differs by up to 4.5 ms at p99), and
+each side's ranges overlap.
+
+`bench.fleet_screen --bots 5000 --max-active 32 --parked 2500`, three
+alternating rounds:
+
+| Measure | Main | This change |
+| --- | ---: | ---: |
+| turns/s | 62.5 / 62.5 / 62.5 | 62.5 / 62.5 / 62.5 |
+| turn p50 / p95, ms | 507-508 / 511-512 | 507-508 / 511-512 |
+| create, s | 6.82 / 6.60 / 6.83 | 6.58 / 7.20 / 6.91 |
+| park, s | 6.12 / 5.16 / 5.15 | 5.98 / 5.11 / 5.13 |
+| parked drain, s | 4.61 / 4.69 / 4.89 | 4.90 / 4.82 / 4.74 |
+| RSS parked, MiB | 28.3 / 28.7 / 28.8 | 28.8 / 28.4 / 29.4 |
+| restart settled, s | 0.41 / 0.42 / 0.40 | 0.42 / 0.40 / 0.42 |
+
+`bench.footprint --repeat 2`, two alternating rounds: idle RSS 18.29 and
+18.28 MiB (medians), per idle bot 1.95 and 1.81 KiB, CPU per turn 1.01 and
+1.07 ms (ranges 0.97 to 1.04 and 0.90 to 1.11), store jobs per turn 6.01 on
+both.
+
+The first build put the lookup of who asked inline in every kind of job
+queued, about 140 KB more code; it is out of line now, and the binary's text
+is 100 KB (0.5%) larger than main's, most of it the request's dispatch now
+wrapped once and each kind of job dropping its reference.
