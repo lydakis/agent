@@ -4188,6 +4188,8 @@ impl Database {
         conn.set_prepared_statement_cache_capacity(STATEMENTS);
         plan_stably(&conn)?;
         super::pack::unpacking(&conn)?;
+        // PROTOTYPE: the history index, read beside the store.
+        super::history_index::attach(&conn)?;
         conn.execute_batch(&format!(
             "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA synchronous=FULL;
             PRAGMA checkpoint_fullfsync=ON;
@@ -4384,7 +4386,6 @@ impl Database {
         // asks (`incremental_vacuum`). The mode is set before anything
         // writes the file, WAL's header included: set after, it holds only
         // through a `VACUUM`.
-        let fresh = version == 0 && !has_tables;
         if version == 0 && !has_tables {
             conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
         }
@@ -4812,13 +4813,6 @@ impl Database {
             },
         )?;
         db.conn.execute_batch(IDENTITY_TRIGGERS)?;
-        // PROTOTYPE: a fresh store starts with the word index; an older one
-        // has it once it is built (`proto_build_index`).
-        if fresh && std::env::var_os("AGENT_PROTO_NO_INDEX").is_none() {
-            super::history_index::create(&db.conn)?;
-        } else {
-            super::history_index::exists(&db.conn)?;
-        }
         Ok(db)
     }
     /// What the worker shares with the readers and the service.
@@ -9205,14 +9199,6 @@ impl Database {
             .query_row([name], |r| r.get(0))
             .optional()?
             .ok_or(Error::new("bot_not_found"))?;
-        // PROTOTYPE: a query with a word in it is answered from the index.
-        if let Some(head) = head
-            && super::history_index::INDEXED.load(std::sync::atomic::Ordering::Relaxed)
-            && !super::history_index::SCAN_ONLY.load(std::sync::atomic::Ordering::Relaxed)
-            && let Some(found) = self.search_indexed(name, query, head, before, own)?
-        {
-            return Ok(found);
-        }
         let needle = query.to_ascii_lowercase();
         // Ordered by depth, the walk yields the head first and ends at the
         // root, so a search that finds enough stops early. It is read a
@@ -9242,6 +9228,23 @@ impl Database {
              FROM (SELECT {PICTURELESS} AS item FROM
                 (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
         ))?;
+        // PROTOTYPE, tests only: index what is written before searching.
+        if std::env::var_os("AGENT_PROTO_INLINE").is_some() {
+            let _ = self.conn.execute("ATTACH DATABASE ':memory:' AS search", []);
+            super::history_index::create(&self.conn)?;
+            self.conn.execute_batch(
+                "INSERT INTO search.history_trigrams(history_trigrams) VALUES('delete-all');
+                 UPDATE search.history_index SET indexed_to=0;",
+            )?;
+            while history_index_step(&self.conn, 1 << 20)? > 0 {}
+            // Leave the newest nodes to the scan, as an index behind does.
+            if let Some(lag) = std::env::var("AGENT_PROTO_INLINE_LAG").ok().and_then(|l| l.parse::<i64>().ok()) {
+                self.conn.execute("UPDATE search.history_index SET indexed_to=max(0,indexed_to-?)", [lag])?;
+            }
+        }
+        // PROTOTYPE: nodes the index reaches are searched in it.
+        let indexed = super::history_index::query(query)
+            .and_then(|fts| Some((fts, super::history_index::indexed_to(&self.conn)?)));
         let mut skipping = own || before.is_some();
         let mut found: Vec<Value> = Vec::new(); // In the turn being walked.
         let mut matches: Vec<Value> = Vec::new();
@@ -9272,6 +9275,17 @@ impl Database {
                 }
             }
             let (id, turn, size, _) = piece.pop_front().expect("a piece has its nodes");
+            if let Some((fts, to)) = &indexed
+                && id <= *to
+                && let Some(head) = head
+            {
+                if let Some(snapshot) = snapshot.take() {
+                    search_piece(snapshot)?;
+                }
+                return self.search_indexed(
+                    name, query, fts, head, before, skipping, id, matches, found,
+                );
+            }
             if skipping {
                 if let Some(turn) = turn
                     && before.is_none_or(|before| before == turn)
@@ -9310,36 +9324,56 @@ impl Database {
             "done":next_before.is_none(),"next_before":next_before}))
     }
 
-    /// PROTOTYPE: `history_search` from the word index. The index gives
-    /// the nodes of the bot's tree holding the query's words in order (the
-    /// last as a prefix), newest first; each is kept when it is in the
-    /// bot's own chain and its view holds the query, as the scan decides.
-    /// None when the query has no word.
+    /// PROTOTYPE: `history_search` from node `at` down, from the index.
+    /// The index gives the nodes holding every three characters of the
+    /// query, newest first; each is kept when it is in the bot's own chain
+    /// and its view holds the query, as the scan decides. `matches` and
+    /// `found` are what the scan found above `at`; `skipping`, whether it
+    /// was still passing over the caller's turn or the turns from `before`.
+    #[allow(clippy::too_many_arguments)]
     fn search_indexed(
         &self,
         name: &str,
         query: &str,
+        fts: &str,
         head: i64,
         before: Option<i64>,
-        own: bool,
-    ) -> Result<Option<Value>> {
+        skipping: bool,
+        at: i64,
+        mut matches: Vec<Value>,
+        found: Vec<Value>,
+    ) -> Result<Value> {
         let top = place(&self.conn, head)?.ok_or_else(|| Error::new("storage_error"))?;
-        let tree = ancestor(&self.conn, head, top.depth, 1)?.unwrap_or(head);
-        let Some(fts) = super::history_index::query(tree, query) else {
-            return Ok(None);
-        };
+        let here = place(&self.conn, at)?;
+        if std::env::var_os("AGENT_PROTO_SAY").is_some() {
+            eprintln!("INDEXED-PATH {at}");
+        }
         let needle = query.to_ascii_lowercase();
-        // Nodes below this one are searched: below `before`'s start, below
-        // the caller's own turn's start, or the whole history.
-        let limit = match (before, own) {
-            (Some(before), _) => match self.turn_start(head, top.depth, before)? {
+        let mut seq = self
+            .conn
+            .prepare_cached("SELECT turn_seq FROM nodes WHERE id=?")?;
+        // Nodes below this one are searched.
+        let limit = match (skipping, before) {
+            (false, _) => Some(at + 1),
+            (true, Some(before)) => match self.turn_start(head, top.depth, before)? {
                 Some(id) => Some(id),
                 None => return fail("turn_not_in_history"),
             },
-            (None, true) => top.start,
-            (None, false) => Some(head + 1),
+            (true, None) => top.start,
         };
-        let mut matches: Vec<Value> = Vec::new();
+        // What the scan found since the last turn start it passed is of
+        // the turn `at` is in.
+        let mut walking: Option<i64> = None;
+        if let Some(start) = here.and_then(|p| p.start)
+            && !skipping
+        {
+            let turn: i64 = seq.query_row([start], |r| r.get(0))?;
+            matches.extend(found.into_iter().map(|mut found| {
+                found["turn"] = json!(turn);
+                found
+            }));
+            walking = Some(turn);
+        }
         let mut next_before = None;
         if let Some(limit) = limit {
             let mut reading = self.conn.prepare_cached(&format!(
@@ -9347,30 +9381,27 @@ impl Database {
                  FROM (SELECT {PICTURELESS} AS item FROM
                     (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
             ))?;
-            let mut seq = self
-                .conn
-                .prepare_cached("SELECT turn_seq FROM nodes WHERE id=?")?;
-            let table = super::history_index::table();
-            let mut candidates = self.conn.prepare_cached(&format!(
-                "SELECT rowid FROM {table} WHERE {table} MATCH ?1 AND rowid<?2
-                 ORDER BY rowid DESC"
-            ))?;
+            let mut candidates = self.conn.prepare_cached(
+                "SELECT rowid FROM search.history_trigrams WHERE history_trigrams MATCH ?1
+                    AND rowid<?2 ORDER BY rowid DESC",
+            )?;
             let mut rows = candidates.query(params![fts, limit])?;
             // The deepest node of the chain known: a candidate below it is
             // in the chain when it is that node's ancestor at its depth.
-            let mut at = (head, top.depth);
-            let mut walking: Option<i64> = None;
+            let mut chain = (head, top.depth);
             while let Some(row) = rows.next()? {
                 let id: i64 = row.get(0)?;
+                // A node freed since it was indexed is gone.
                 let Some(p) = place(&self.conn, id)? else {
                     continue;
                 };
-                if id != at.0
-                    && (p.depth >= at.1 || ancestor(&self.conn, at.0, at.1, p.depth)? != Some(id))
+                if id != chain.0
+                    && (p.depth >= chain.1
+                        || ancestor(&self.conn, chain.0, chain.1, p.depth)? != Some(id))
                 {
                     continue;
                 }
-                at = (id, p.depth);
+                chain = (id, p.depth);
                 let Some(start) = p.start else { continue };
                 let turn: i64 = seq.query_row([start], |r| r.get(0))?;
                 if walking != Some(turn) {
@@ -9394,8 +9425,8 @@ impl Database {
                 }
             }
         }
-        Ok(Some(json!({"bot":name,"query":query,"matches":matches,
-            "done":next_before.is_none(),"next_before":next_before})))
+        Ok(json!({"bot":name,"query":query,"matches":matches,
+            "done":next_before.is_none(),"next_before":next_before}))
     }
     /// PROTOTYPE: the node starting turn `turn_seq` in the chain ending at
     /// `head`: turn numbers only grow down a chain, so a binary search by
@@ -9405,7 +9436,8 @@ impl Database {
             "SELECT s.turn_seq FROM lineage l JOIN nodes s ON s.id=l.start WHERE l.node=?",
         )?;
         let mut number = |d: i64| -> Result<(i64, Option<i64>)> {
-            let id = ancestor(&self.conn, head, depth, d)?.ok_or_else(|| Error::new("storage_error"))?;
+            let id = ancestor(&self.conn, head, depth, d)?
+                .ok_or_else(|| Error::new("storage_error"))?;
             Ok((id, seq.query_row([id], |r| r.get(0)).optional()?.flatten()))
         };
         let (mut low, mut high) = (1, depth);
@@ -9419,54 +9451,6 @@ impl Database {
         let (id, at) = number(low)?;
         let starts = place(&self.conn, id)?.and_then(|p| p.start) == Some(id);
         Ok((at == Some(turn_seq) && starts).then_some(id))
-    }
-    /// PROTOTYPE: build the word index of every node there is, `batch`
-    /// nodes a transaction; `progress` hears the nodes done.
-    #[doc(hidden)]
-    pub fn proto_build_index(
-        &mut self,
-        batch: i64,
-        mut progress: impl FnMut(i64, i64),
-    ) -> Result<()> {
-        super::history_index::create(&self.conn)?;
-        let top: i64 = self
-            .conn
-            .query_row("SELECT COALESCE(MAX(id),0) FROM nodes", [], |r| r.get(0))?;
-        // A node's tree is its parent's; a parent's id is below its child's.
-        let mut trees: Vec<u32> = vec![0; top as usize + 1];
-        let mut after = 0_i64;
-        let mut done = 0_i64;
-        loop {
-            let tx = self.conn.unchecked_transaction()?;
-            let mut n = 0;
-            {
-                let mut rows = tx.prepare_cached(&format!(
-                    "SELECT id,parent,CAST({READING_ITEM} AS TEXT) FROM (SELECT id,parent,{PICTURELESS} AS item FROM
-                        (SELECT n.id,n.parent,COALESCE(d.item,{N_ITEM}) AS item FROM nodes n
-                         LEFT JOIN declined d ON d.node=n.id WHERE n.id>?1 ORDER BY n.id LIMIT ?2))"
-                ))?;
-                let mut rows = rows.query(params![after, batch])?;
-                while let Some(row) = rows.next()? {
-                    let (id, parent, view): (i64, Option<i64>, String) =
-                        (row.get(0)?, row.get(1)?, row.get(2)?);
-                    let tree = match parent {
-                        Some(p) if trees[p as usize] != 0 => trees[p as usize] as i64,
-                        _ => id,
-                    };
-                    trees[id as usize] = tree as u32;
-                    super::history_index::insert(&tx, id, tree, &view)?;
-                    after = id;
-                    n += 1;
-                }
-            }
-            tx.commit()?;
-            done += n;
-            progress(done, after);
-            if n < batch {
-                break;
-            }
-        }
-        Ok(())
     }
     /// PROTOTYPE: write one node, for the synthetic store.
     #[doc(hidden)]
@@ -9483,17 +9467,18 @@ impl Database {
             None,
         )
     }
+    /// PROTOTYPE: read the history index from this connection, as readers do.
     #[doc(hidden)]
-    pub fn proto_scan_only(scan: bool) {
-        super::history_index::SCAN_ONLY.store(scan, std::sync::atomic::Ordering::Relaxed);
-    }
-    #[doc(hidden)]
-    pub fn proto_index_writes(on: bool) {
-        super::history_index::INDEXED.store(on, std::sync::atomic::Ordering::Relaxed);
+    pub fn proto_attach(&self) -> Result<()> {
+        super::history_index::attach(&self.conn)
     }
     #[doc(hidden)]
     pub fn proto_conn(&self) -> &Connection {
         &self.conn
+    }
+    #[doc(hidden)]
+    pub fn proto_scan_only(scan: bool) {
+        super::history_index::SCAN_ONLY.store(scan, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Search the histories of every bot whose name matches a GLOB
@@ -25245,11 +25230,6 @@ impl Translation {
                     if let Some(declined) = &declined {
                         conn.prepare_cached("INSERT INTO declined(node,item) VALUES (?,?)")?
                             .execute(params![new, declined])?;
-                        if super::history_index::INDEXED
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            index_node(conn, new)?;
-                        }
                     }
                     conn.prepare_cached(
                         "INSERT INTO stop_notes(node) SELECT ?1 FROM stop_notes WHERE node=?2",
@@ -25378,7 +25358,6 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
     ] {
         conn.prepare_cached(table)?.execute([id])?;
     }
-    super::history_index::delete(conn, id)?;
     Ok(parent)
 }
 /// The id the next node insert takes, inside the caller's transaction.
@@ -25470,23 +25449,7 @@ fn insert_node(
             skip,
             if turn.is_some() { Some(id) } else { start }
         ])?;
-    if super::history_index::INDEXED.load(std::sync::atomic::Ordering::Relaxed) {
-        index_node(conn, id)?;
-    }
     Ok(id)
-}
-/// PROTOTYPE: (re)index node `id` under its tree, from its view.
-fn index_node(conn: &Connection, id: i64) -> Result<()> {
-    let place = place(conn, id)?.ok_or_else(|| Error::new("storage_error"))?;
-    let tree = ancestor(conn, id, place.depth, 1)?.unwrap_or(id);
-    let view: String = conn
-        .prepare_cached(&format!(
-            "SELECT CAST({READING_ITEM} AS TEXT) FROM (SELECT {PICTURELESS} AS item FROM
-                (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
-        ))?
-        .query_row([id], |r| r.get(0))?;
-    super::history_index::delete(conn, id)?;
-    super::history_index::insert(conn, id, tree, &view)
 }
 /// A prompt node's opening read back from an item rewritten in place
 /// (`?2`): the first `?3` characters of its text and the text's length,
@@ -25580,6 +25543,54 @@ fn ancestor(conn: &Connection, node: i64, depth: i64, target: i64) -> Result<Opt
         depth,
         target,
     )
+}
+
+/// PROTOTYPE: open the store at `path` for the history indexer: it reads
+/// the store and writes only the index file.
+pub fn history_indexer(path: &std::path::Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    super::pack::unpacking(&conn)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    super::history_index::attach(&conn)?;
+    super::history_index::create(&conn)?;
+    Ok(conn)
+}
+/// PROTOTYPE: index the next nodes, up to `bytes` of their views; the
+/// nodes indexed.
+pub fn history_index_step(conn: &Connection, bytes: usize) -> Result<usize> {
+    super::history_index::step(conn, bytes, |conn, from, bytes| {
+        let mut rows = conn.prepare_cached(&format!(
+            "SELECT id,CAST({READING_ITEM} AS TEXT) FROM (SELECT id,{PICTURELESS} AS item FROM
+                (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item FROM nodes n
+                 LEFT JOIN declined d ON d.node=n.id WHERE n.id>?1 ORDER BY n.id LIMIT 4096))"
+        ))?;
+        let mut rows = rows.query([from])?;
+        let (mut views, mut size) = (Vec::new(), 0);
+        while size < bytes
+            && let Some(row) = rows.next()?
+        {
+            let view: String = row.get(1)?;
+            size += view.len();
+            views.push((row.get(0)?, view));
+        }
+        Ok(views)
+    })
+}
+/// PROTOTYPE: index history in the background for as long as the
+/// process runs: as fast as it goes while there are nodes to index, then
+/// once a second.
+pub fn run_history_index(path: std::path::PathBuf) {
+    let Ok(conn) = history_indexer(&path) else {
+        return;
+    };
+    loop {
+        match history_index_step(&conn, 4 << 20) {
+            Ok(n) if n > 0 => {}
+            _ => std::thread::sleep(std::time::Duration::from_millis(
+                std::env::var("AGENT_PROTO_INDEX_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000),
+            )),
+        }
+    }
 }
 
 // Last in the file: bench.query_plans audits the statements above the first

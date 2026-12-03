@@ -355,6 +355,7 @@ unsafe fn libc_fadvise(fd: i32) {
 fn open(path: &str) -> Database {
     let conn = Connection::open(path).unwrap();
     let db = Database::initialize(conn).unwrap();
+    db.proto_attach().unwrap();
     db
 }
 
@@ -409,10 +410,7 @@ fn walk(path: &str, bot: &str, query: &str, mode: &str, cold: bool) {
 
 fn write(path: &str, turns: usize, mode: &str) {
     let db = open(path);
-    if mode == "plain" {
-        // The index left as it is, but not written to: measure the write without it.
-        Database::proto_index_writes(false);
-    }
+    let _ = mode;
     let conn = db.proto_conn();
     let head: Option<i64> = conn.query_row("SELECT head FROM bots WHERE name='long-lived'", [], |r| r.get(0)).unwrap();
     let mut rng = Rng(0xabcdef ^ turns as u64 ^ mode.len() as u64);
@@ -457,16 +455,23 @@ fn main() {
     match args[1].as_str() {
         "grow" => grow(&args[2], arg(3, "37").parse().unwrap(), arg(4, "12700").parse().unwrap(), arg(5, "3").parse().unwrap()),
         "build" => {
-            let mut db = open(&args[2]);
-            db.proto_conn().execute_batch("PRAGMA cache_size=-262144;").unwrap();
+            // The indexer as the daemon runs it, to the end.
+            let conn = agent_runtime::store::history_indexer(std::path::Path::new(&args[2])).unwrap();
+            let bytes: usize = arg(3, "4194304").parse().unwrap();
             let t = Instant::now();
-            db.proto_build_index(arg(3, "20000").parse().unwrap(), |n, at| {
-                if n % 1_000_000 < 20_000 {
-                    eprintln!("{n} nodes (at {at}) {:.0} s", t.elapsed().as_secs_f64());
+            let (mut n, mut next) = (0usize, 1_000_000usize);
+            loop {
+                let done = agent_runtime::store::history_index_step(&conn, bytes).unwrap();
+                if done == 0 {
+                    break;
                 }
-            }).unwrap();
-            db.proto_conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
-            println!("{}", json!({"build_s":t.elapsed().as_secs_f64()}));
+                n += done;
+                if n >= next {
+                    next += 1_000_000;
+                    eprintln!("{n} nodes {:.0} s", t.elapsed().as_secs_f64());
+                }
+            }
+            println!("{}", json!({"build_s":t.elapsed().as_secs_f64(),"nodes":n}));
         }
         "search" => search(&args[2], &args[3], &args[4], &arg(5, "index"), arg(6, "5").parse().unwrap(), arg(7, "warm") == "cold"),
         "walk" => walk(&args[2], &args[3], &args[4], &arg(5, "index"), arg(6, "warm") == "cold"),

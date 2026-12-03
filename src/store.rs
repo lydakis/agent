@@ -17,6 +17,7 @@ pub mod audit;
 pub use pack::IDLE_MS as PACK_IDLE_MS;
 mod context;
 mod db;
+pub use db::{history_index_step, history_indexer};
 mod history_index;
 mod pack;
 pub use context::{
@@ -928,6 +929,13 @@ impl Store {
                     owner_only(&path)?;
                     let mut db = Database::initialize(Connection::open(&path)?)?;
                     db.durability(durability)?;
+                    // PROTOTYPE: the history index, kept in the background.
+                    if std::env::var_os("AGENT_PROTO_NO_INDEX").is_none() {
+                        let indexed = path.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("agent-history-index".into())
+                            .spawn(move || db::run_history_index(indexed));
+                    }
                     checkpoints(&mut db, worker_pool, worker_counters.clone())?;
                     Ok((db, lock, path))
                 })();

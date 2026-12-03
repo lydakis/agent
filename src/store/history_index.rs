@@ -1,204 +1,122 @@
-//! PROTOTYPE, not for merge: a word index over history items, so
-//! `history_search` finds whole words and ids without reading the history.
+//! PROTOTYPE, not for merge: a trigram index over history items, so
+//! `history_search` finds text without reading the history.
 //!
-//! One contentless FTS5 table, `history_words`, holds a row per node (its
-//! rowid is the node's id). The text is the node's item as `history_read`
-//! pages it (pictures' bytes and replay-only state out, a declined item as
-//! it was first written), with its JSON escapes decoded, so `\nerror` is
-//! the word `error`. A node belongs to one tree (its root's id), and every
-//! word is indexed under its tree's key: a search reads only the words of
-//! the tree its bot's history is in, however many other bots the store
-//! holds, and a prefix (`error*`) merges only that tree's words. A match
-//! is then checked against the bot's own chain (forks share a tree) and
-//! against the view's text, as the scan does.
+//! The index is derived data in a file of its own beside the store
+//! (`STORE-index`), with its own lock and WAL, so writing it never holds
+//! the store's write lock: a turn's commit is what it is without it. A
+//! thread of its own (`run`) indexes nodes in id order, old ones and new
+//! ones alike, and keeps `indexed_to`: every node up to it is in the
+//! index. A search reads the nodes past it as the scan does and asks the
+//! index for the rest. A store that has never been indexed is indexed
+//! this way too, in the background, while searches scan.
+//!
+//! FTS5's `trigram` tokenizer, without positions (`detail=none`): every
+//! three characters of a query must be in an item, and the item's view
+//! then decides, as the scan does. Queries under three characters scan.
+//! A freed node's row stays until a rebuild: a search skips a node that is
+//! gone, and node ids are never reused.
 use crate::Result;
 use rusqlite::{Connection, params};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Whether the store has the index; set when a store is opened or the
-/// index is built.
-pub static INDEXED: AtomicBool = AtomicBool::new(false);
 /// For measuring: searches read the history as before, index or not.
 pub static SCAN_ONLY: AtomicBool = AtomicBool::new(false);
-/// Bytes of a word kept in the index: longer words (a base64 run, a
-/// minified line) are cut, in the text and in a query alike, so a search
-/// for one still finds it, as a prefix.
-const WORD_BYTES: usize = 48;
 
-/// Which index this process uses: the word index, or (AGENT_PROTO_TOKENIZE
-/// =trigram) FTS5's trigram index over the view's JSON text as it is.
-pub fn trigram() -> bool {
-    std::env::var("AGENT_PROTO_TOKENIZE").is_ok_and(|t| t == "trigram")
-}
-pub fn table() -> &'static str {
-    if trigram() { "history_trigrams" } else { "history_words" }
+/// The index file of the store `conn` has open; None for one in memory.
+pub fn path_of(conn: &Connection) -> Option<String> {
+    conn.path()
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("{p}-index"))
 }
 
-pub fn detail() -> String {
-    std::env::var("AGENT_PROTO_DETAIL").unwrap_or_else(|_| "full".into())
-}
-
-pub fn create(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&format!(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS {} USING fts5(words, content='',
-            contentless_delete=1, tokenize='{}', detail={})",
-        table(),
-        std::env::var("AGENT_PROTO_TOKENIZE").unwrap_or_else(|_| "unicode61".into()),
-        detail()
-    ))?;
-    INDEXED.store(true, Ordering::Relaxed);
+/// Make the index readable from `conn` as schema `search`.
+pub fn attach(conn: &Connection) -> Result<()> {
+    if let Some(path) = path_of(conn) {
+        conn.execute("ATTACH DATABASE ? AS search", [path])?;
+    }
     Ok(())
 }
 
-pub fn exists(conn: &Connection) -> Result<bool> {
-    let yes = conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
-        )?
-        .query_row([table()], |r| r.get(0))?;
-    INDEXED.store(yes, Ordering::Relaxed);
-    Ok(yes)
-}
-
-/// A tree's key: its root's id in base 36, eight characters.
-fn key(tree: i64) -> String {
-    let mut n = tree as u64;
-    let mut out = [b'0'; 8];
-    for at in (0..8).rev() {
-        let d = (n % 36) as u8;
-        out[at] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
-        n /= 36;
-    }
-    String::from_utf8(out.to_vec()).unwrap()
-}
-
-/// The words of `text` as unicode61 splits them: runs of letters and
-/// numbers, folded to lower case, each cut to `WORD_BYTES`.
-pub fn words(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            let mut w = w.to_lowercase();
-            if w.len() > WORD_BYTES {
-                let mut end = WORD_BYTES;
-                while !w.is_char_boundary(end) {
-                    end -= 1;
-                }
-                w.truncate(end);
-            }
-            w
-        })
-}
-
-/// JSON text with its escapes decoded, so escaped whitespace separates
-/// words as it does in the value.
-pub fn unescaped(json: &str) -> String {
-    let mut out = String::with_capacity(json.len());
-    let mut chars = json.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('u') => {
-                let hex: String = chars.by_ref().take(4).collect();
-                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    Some(c) => out.push(c),
-                    None => out.push(' '),
-                }
-            }
-            Some('n' | 't' | 'r' | 'b' | 'f') => out.push(' '),
-            Some(c) => out.push(c),
-            None => {}
-        }
-    }
-    out
-}
-
-/// What the index holds for a node of `tree` whose view is `view`.
-pub fn indexed(tree: i64, view: &str) -> String {
-    if trigram() {
-        // The view's text as it is: a query matches it as the scan does.
-        return view.to_string();
-    }
-    let key = if std::env::var_os("AGENT_PROTO_NOKEY").is_some() { String::new() } else { key(tree) };
-    let text = unescaped(view);
-    let mut out = String::with_capacity(text.len() + text.len() / 4);
-    for w in words(&text) {
-        out.push_str(&key);
-        out.push_str(&w);
-        out.push(' ');
-    }
-    out
-}
-
-/// The FTS5 query for `query` in `tree`: its words in order, the last a
-/// prefix, or None when it has no word.
-pub fn query(tree: i64, query: &str) -> Option<String> {
-    if trigram() {
-        // Every three characters of the query; fewer than three, no index.
-        let chars: Vec<char> = query.chars().collect();
-        if chars.len() < 3 {
-            return None;
-        }
-        let mut grams: Vec<String> = chars
-            .windows(3)
-            .map(|w| format!("\"{}\"", w.iter().collect::<String>().replace('"', "\"\"")))
-            .collect();
-        grams.sort();
-        grams.dedup();
-        return Some(grams.join(" AND "));
-    }
-    let key = key(tree);
-    let words: Vec<String> = words(query).map(|w| format!("{key}{w}")).collect();
-    if words.is_empty() {
+/// How far the index reaches: every node up to this id is in it. None
+/// when there is no index to read.
+pub fn indexed_to(conn: &Connection) -> Option<i64> {
+    if SCAN_ONLY.load(Ordering::Relaxed) {
         return None;
     }
-    // Without positions (detail=none or column) a phrase is not kept:
-    // every word must be there, and the view's text decides.
-    let detail = detail();
-    Some(if detail == "full" {
-        format!("\"{}\" *", words.join(" "))
-    } else {
-        let last = words.len() - 1;
-        words
-            .iter()
-            .enumerate()
-            .map(|(i, w)| if i == last { format!("\"{w}\" *") } else { format!("\"{w}\"") })
-            .collect::<Vec<_>>()
-            .join(" AND ")
-    })
+    conn.prepare_cached("SELECT indexed_to FROM search.history_index")
+        .and_then(|mut s| s.query_row([], |r| r.get(0)))
+        .ok()
 }
 
-pub fn insert(conn: &Connection, node: i64, tree: i64, view: &str) -> Result<()> {
-    if std::env::var_os("AGENT_PROTO_DRY").is_some() {
-        std::hint::black_box(indexed(tree, view));
-        return Ok(());
-    }
-    conn.prepare_cached(&format!("INSERT INTO {}(rowid,words) VALUES (?,?)", table()))?
-        .execute(params![node, indexed(tree, view)])?;
+/// The index's tables, in schema `search`.
+pub fn create(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA search.journal_mode=WAL; PRAGMA search.synchronous=NORMAL;
+         CREATE VIRTUAL TABLE IF NOT EXISTS search.history_trigrams USING fts5(view,
+            content='', contentless_delete=1, tokenize='trigram', detail=none);
+         CREATE TABLE IF NOT EXISTS search.history_index(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), indexed_to INTEGER NOT NULL);
+         INSERT OR IGNORE INTO search.history_index VALUES (1,0);",
+    )?;
     Ok(())
 }
 
-pub fn delete(conn: &Connection, node: i64) -> Result<()> {
-    if INDEXED.load(Ordering::Relaxed) {
-        conn.prepare_cached(&format!("DELETE FROM {} WHERE rowid=?", table()))?
-            .execute([node])?;
+/// The FTS5 query for `query`: every three characters of it, or None
+/// under three.
+pub fn query(query: &str) -> Option<String> {
+    let chars: Vec<char> = query.chars().collect();
+    if chars.len() < 3 {
+        return None;
     }
-    Ok(())
+    let mut grams: Vec<String> = chars
+        .windows(3)
+        .map(|w| format!("\"{}\"", w.iter().collect::<String>().replace('"', "\"\"")))
+        .collect();
+    grams.sort();
+    grams.dedup();
+    Some(grams.join(" AND "))
+}
+
+/// Index the views of nodes after `indexed_to`, read by `views` (id order,
+/// at most `bytes` of text), in one write of the index file. The nodes
+/// indexed.
+pub fn step(
+    conn: &Connection,
+    bytes: usize,
+    views: impl FnOnce(&Connection, i64, usize) -> Result<Vec<(i64, String)>>,
+) -> Result<usize> {
+    let from: i64 = conn.query_row("SELECT indexed_to FROM search.history_index", [], |r| {
+        r.get(0)
+    })?;
+    // Read the store first, in a read of its own, so the store's snapshot
+    // is not held while the index is written.
+    let read = conn.unchecked_transaction()?;
+    let views = views(conn, from, bytes)?;
+    read.commit()?;
+    let Some(&(last, _)) = views.last() else {
+        return Ok(0);
+    };
+    let write = conn.unchecked_transaction()?;
+    {
+        let mut insert =
+            conn.prepare_cached("INSERT INTO search.history_trigrams(rowid,view) VALUES (?,?)")?;
+        for (id, view) in &views {
+            insert.execute(params![id, view])?;
+        }
+        conn.prepare_cached("UPDATE search.history_index SET indexed_to=?")?
+            .execute([last])?;
+    }
+    write.commit()?;
+    Ok(views.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn words_split_and_fold_as_unicode61() {
-        let text = unescaped(r#"{"output":"line\nError: toolu_01ABC failedé"}"#);
-        let w: Vec<_> = words(&text).collect();
-        assert_eq!(w, ["output", "line", "error", "toolu", "01abc", "failedé"]);
-        assert_eq!(key(35), "0000000z");
-        assert_eq!(query(1, "toolu_01AB").unwrap(), "\"00000001toolu 0000000101ab\" *");
-        assert_eq!(query(1, "->"), None);
+    fn a_query_is_its_trigrams() {
+        assert_eq!(query("ab"), None);
+        assert_eq!(query("abcab").unwrap(), "\"abc\" AND \"bca\" AND \"cab\"");
+        assert_eq!(query("a\"bc").unwrap(), "\"a\"\"b\" AND \"\"\"bc\"");
     }
 }
