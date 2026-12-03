@@ -974,7 +974,8 @@ struct Service {
     /// Whether each bot is closed, as the stream showed it last since the
     /// listing: a `closed` event closes it, a turn's start opens it again,
     /// as the daemon's `closed_ms` goes. One the stream showed neither
-    /// for is as the listing shows it.
+    /// for is as the listing shows it. Read once the replay is over: kept
+    /// in the stream's order from the listing on, it is then the present.
     closes: HashMap<String, bool>,
     /// Subscriptions by subscriber, as their files held them at the last
     /// read.
@@ -1768,10 +1769,14 @@ impl Service {
         }
     }
 
-    /// Whether `name` is closed now: as the stream last showed it, else as
-    /// the listing does.
+    /// Whether `name` is closed now. Until the stream reaches the present
+    /// the listing is newer than what it replays, so that is the answer;
+    /// after, the stream's last word on it, else the listing's.
     fn closed_now(&self, name: &str) -> bool {
-        (self.closes.get(name).copied()).unwrap_or_else(|| self.listed_closed(name))
+        match self.replay_over {
+            false => self.listed_closed(name),
+            true => (self.closes.get(name).copied()).unwrap_or_else(|| self.listed_closed(name)),
+        }
     }
 
     /// The lookouts an event reaches: those that hear its bot, or every
@@ -5602,6 +5607,48 @@ mod tests {
             true,
         );
         assert!(!service.closed_now("calc.fix"));
+    }
+
+    #[tokio::test]
+    async fn a_replayed_close_or_start_never_overrides_the_newer_listing() {
+        // The listing shows calc.fix open, closed and opened again while
+        // the lookout was away, and calc.old closed, opened and closed
+        // again.
+        let mut service = service(
+            PathBuf::from("/nonexistent"),
+            &[
+                json!({"name": "calc.fix", "bot_id": 4}),
+                json!({"name": "calc.old", "bot_id": 3, "closed_ms": 3_000}),
+            ],
+        );
+        service.replay_over = false;
+        let from = |bot: &str, id: i64| json!({"from": {"bot": bot, "turn": 1, "bot_id": id}});
+        let closed =
+            |bot: &str| json!({"bot": bot, "event": "closed", "data": {"closed_ms": 2_000}});
+        let failed = json!({"status": "failed", "error": "provider_http_400"});
+        // News since the last lookout, replayed: a failure between a close
+        // and the turn that opened it again goes to the open sender, and
+        // one between a start and the close after it to no closed one.
+        service.bounced(&closed("calc.fix"), true);
+        service.bounced(&ev("calc.old", 1, "accepted", json!({})), true);
+        service.bounced(&ev("calc.lead", 4, "accepted", from("calc.fix", 4)), true);
+        let mut steered = json!({"bot": "calc.lead", "turn": 4, "message": 5,
+            "event": "steered", "data": {"message": 5}});
+        steered["data"]["from"] = from("calc.old", 3)["from"].clone();
+        service.bounced(&steered, true);
+        let told = service.bounced(&ev("calc.lead", 4, "turn_finished", failed.clone()), true);
+        let to: Vec<&str> = told.iter().map(|(to, ..)| to.as_str()).collect();
+        assert_eq!(to, ["calc.fix"]);
+        service.bounced(&ev("calc.fix", 2, "accepted", json!({})), true);
+        service.bounced(&closed("calc.old"), true);
+        // Caught up, the stream's order matches the listing, and what comes
+        // live after it decides.
+        service.replay_over = true;
+        assert!(!service.closed_now("calc.fix") && service.closed_now("calc.old"));
+        service.bounced(&closed("calc.fix"), true);
+        service.bounced(&ev("calc.lead", 6, "accepted", from("calc.fix", 4)), true);
+        let told = service.bounced(&ev("calc.lead", 6, "turn_finished", failed), true);
+        assert!(told.is_empty());
     }
 
     #[tokio::test]
