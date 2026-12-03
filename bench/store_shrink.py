@@ -2,7 +2,8 @@
 
     python3 -m bench.store_shrink BINARY FIXTURE OUT [--active 30] [--before 20] [--after 20] [--keep]
 
-Copies FIXTURE (a store the daemon has closed) to OUT/store.sqlite, moves
+Copies FIXTURE (a store the daemon has closed) to OUT/store.sqlite (or,
+with `--in-place`, uses FIXTURE itself), moves
 every agent's last turn back eight days so packing finds all of them due,
 starts BINARY on it, asks what a shrink would do and need (`dry_run`), then
 shrinks it. With `--active N`, N agents run turns against the synthetic
@@ -25,11 +26,12 @@ from .runtime_client import Client
 DAY_MS = 24 * 60 * 60 * 1000
 
 
-def prepare(fixture, out):
+def prepare(fixture, out, in_place=False):
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    store = out / 'store.sqlite'
-    shutil.copyfile(fixture, store)
+    store = Path(fixture) if in_place else out / 'store.sqlite'
+    if not in_place:
+        shutil.copyfile(fixture, store)
     conn = sqlite3.connect(store)
     conn.execute('UPDATE bots SET last_finished_ms=last_finished_ms-?', (8 * DAY_MS,))
     conn.commit()
@@ -60,11 +62,13 @@ def main():
     p.add_argument('--before', type=float, default=20)
     p.add_argument('--after', type=float, default=20)
     p.add_argument('--keep', action='store_true')
+    p.add_argument('--in-place', action='store_true',
+                   help='shrink FIXTURE itself, for a store too large to copy')
     p.add_argument('--control', type=float, default=0,
                    help='keep the agents working this many seconds in place of the shrink')
     a = p.parse_args()
     out = Path(a.out)
-    store = prepare(a.fixture, out)
+    store = prepare(a.fixture, out, a.in_place)
     server, url = coding_model.start(str(Path(__file__).resolve().parent.parent / 'src'))
     work = out / 'ws'
     work.mkdir()
