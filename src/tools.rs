@@ -869,6 +869,9 @@ pub struct Registry {
     /// Set once as the daemon stops: background commands still running
     /// end then rather than outlive it.
     stopping: Arc<watch::Sender<bool>>,
+    /// The ends of background commands being recorded, which the daemon's
+    /// stop waits for: see [`Registry::recording`].
+    recording: Arc<Recording>,
     /// Background commands running, by proc handle, each with what stops
     /// it when its agent kills it, and whose it is once it counts toward
     /// its bot's share.
@@ -1060,6 +1063,18 @@ impl Decoding {
         let whole = self.held.len() - unfinished_char(&self.held);
         let rest = self.held.split_off(whole);
         text_of(std::mem::replace(&mut self.held, rest))
+    }
+
+    /// As `feed`, taking `bytes` to tell in place when nothing was held
+    /// before them, as is usual: no copy of them is made.
+    pub fn feed_owned(&mut self, mut bytes: Vec<u8>) -> String {
+        if !self.held.is_empty() {
+            return self.feed(&bytes);
+        }
+        let whole = bytes.len() - unfinished_char(&bytes);
+        self.held.extend_from_slice(&bytes[whole..]);
+        bytes.truncate(whole);
+        text_of(bytes)
     }
 
     /// Begin again after a gap in the stream: what was held no longer
@@ -1521,6 +1536,7 @@ impl Registry {
             #[cfg(unix)]
             terminals: Arc::default(),
             stopping: Arc::new(watch::Sender::new(false)),
+            recording: Arc::default(),
             stops: Arc::default(),
             pulls: Arc::new(watch::Sender::new(0)),
             credentials: Credentials::default(),
@@ -2930,6 +2946,17 @@ impl Registry {
                     "exit_code":null,"success":false,"timed_out":true,"wall_time_ms":elapsed_ms}),
                 false,
             ),
+            // So is a command the daemon's stop ended: what it wrote, and
+            // why it ended, as a call the stop cut off says.
+            Exit::Stopped => {
+                let stopped = stopped_by_shutdown();
+                (
+                    json!({"stdout":stdout,"stderr":stderr,
+                        "exit_code":null,"success":false,"error":stopped.code,
+                        "detail":stopped.detail,"wall_time_ms":elapsed_ms}),
+                    false,
+                )
+            }
         };
         Outcome {
             output: output.to_string(),
@@ -3084,9 +3111,16 @@ impl Registry {
         tokio::spawn(async move {
             let _listed = listed;
             let result = async {
+                // The daemon's stop before a slot came: it never starts.
                 let slot = match queued.permit.take() {
                     Some(permit) => Ok(permit),
-                    None => registry.admitted_slot().await,
+                    None => tokio::select! {
+                        biased;
+                        true = said(&mut stopping) => {
+                            return Err(not_started_by_shutdown());
+                        }
+                        slot = registry.admitted_slot() => slot,
+                    },
                 };
                 drop(queued);
                 // The slot and the sandbox's hold go once the command is
@@ -3129,10 +3163,8 @@ impl Registry {
                 Ok(()) = pulls.changed() => {
                     let _ = done.send(Err(stopped_by_pause()));
                 }
-                // A command still running as the daemon stops is dropped
-                // the same way; its handle then reports the process lost,
-                // as the next start would.
-                _ = stopping.wait_for(|stopping| *stopping) => {}
+                // A command still running as the daemon stops ends with
+                // what it wrote, its handle saying the stop ended it.
                 result = result => {
                     let _ = done.send(result);
                 }
@@ -3394,6 +3426,54 @@ impl Registry {
     /// End every background command still running, as the daemon stops.
     pub fn end_background(&self) {
         self.stopping.send_replace(true);
+    }
+
+    /// Held while a background command's end is on its way to the store:
+    /// from before it can end until its end is recorded.
+    pub fn recording(&self) -> Recorded {
+        self.recording
+            .count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Recorded(self.recording.clone())
+    }
+
+    /// Wait, up to `within`, until every background command's end is
+    /// recorded: as the daemon stops, once each was told to end.
+    pub async fn recorded(&self, within: Duration) {
+        let recording = &self.recording;
+        let _ = tokio::time::timeout(within, async {
+            loop {
+                let idle = recording.idle.notified();
+                if recording.count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    return;
+                }
+                idle.await;
+            }
+        })
+        .await;
+    }
+}
+
+/// Background commands whose ends are on their way to the store.
+#[derive(Default)]
+struct Recording {
+    count: std::sync::atomic::AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+/// One background command's end on its way to the store, until dropped.
+pub struct Recorded(Arc<Recording>);
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        if self
+            .0
+            .count
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+            == 1
+        {
+            self.0.idle.notify_waiters();
+        }
     }
 }
 
@@ -4038,8 +4118,9 @@ impl Registry {
 
 /// What a stream wrote, bounded: all of it up to `ARTIFACT_BYTES`, past
 /// that its first and last `KEPT_END` bytes and a count of the rest. With
-/// a [`Spill`], a stream that passes the bound is written whole to a file
-/// as it is read, and these bytes are only what the model is shown.
+/// a [`Spill`], a stream is written whole to a file as it is read once it
+/// passes the bound, or once its command has run `STREAM_AFTER` still
+/// writing, and these bytes are only what the model is shown.
 #[derive(Default)]
 struct Captured {
     head: Vec<u8>,
@@ -4048,6 +4129,16 @@ struct Captured {
     /// Where the whole stream goes once it passes the bound, and the
     /// stream's name.
     spill: Option<(Spill, &'static str)>,
+    /// When its command has run `STREAM_AFTER`, for a stream with a
+    /// spill: from then it goes to its file as it is read, so a daemon
+    /// that stops or dies leaves what the command wrote. One that ends
+    /// sooner never touches the disk.
+    mark: Option<tokio::time::Instant>,
+    /// Within the bound, how much of what was read its writer was handed:
+    /// the rest waits here, and goes by `due` or once a batch waits.
+    sent: usize,
+    /// When what waits here goes to the writer, within the bound.
+    due: Option<tokio::time::Instant>,
     /// What writes it there, once it has passed.
     writer: Option<Writer>,
     /// How many of a command's streams are waiting for their writer to
@@ -4063,23 +4154,38 @@ struct Captured {
 /// invalid byte made at most three, as a stored copy's are.
 pub const FILE_RETAINED_BYTES: u64 = 3 * SPILL_BYTES;
 
+/// How long a command runs before its streams go to their files as they
+/// are read, as Pi persists a running call's output within a second.
+const STREAM_AFTER: Duration = Duration::from_secs(1);
+
+/// The longest a stream's output waits in memory, once it goes to its
+/// file, before it is written there: what a daemon killed outright can
+/// lose of it. A stream that writes slowly costs one write a second.
+const FLUSH_WITHIN: Duration = Duration::from_secs(1);
+
+/// A write's worth of a stream's output: once this much waits, it is
+/// written without waiting out `FLUSH_WITHIN`.
+const BATCH_BYTES: usize = 256 * 1024;
+
 /// Where a command's streams go whole as it runs, once one passes
-/// `ARTIFACT_BYTES`: a file each, `FOLDER/NAME-STREAM`, in the bot's
-/// outputs folder. What a stream within the bound writes never reaches it.
+/// `ARTIFACT_BYTES` or the command has run `STREAM_AFTER`: a file each,
+/// `FOLDER/NAME-STREAM`, in the bot's outputs folder. What a command that
+/// ends within that time writes within the bound never reaches it.
 #[derive(Clone)]
 pub struct Spill {
     pub folder: PathBuf,
     pub name: String,
     /// Whether the folder may hold them, asked on a blocking worker as a
-    /// stream first passes the bound: not while the bot's commands may
-    /// write there, since one could put a link there for the daemon.
+    /// stream first goes there: not while the bot's commands may write
+    /// there, since one could put a link there for the daemon.
     pub usable: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// A stream's writer: what was read goes to it in pieces, written in
 /// batches on blocking workers, so the runtime's thread never waits on the
-/// disk. A full line of pieces makes the reader wait, and the command with
-/// it.
+/// disk. Past the bound, a full line of pieces makes the reader wait, and
+/// the command with it; within it, what was read waits with the rest of
+/// the stream's kept bytes instead, and goes once there is room.
 struct Writer {
     /// Closed once the writer stops taking more: at its bound, or failed.
     pieces: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
@@ -4135,9 +4241,11 @@ impl Captured {
         stream: &'static str,
         waiting: &Arc<std::sync::atomic::AtomicUsize>,
         peek: Option<&Peek>,
+        started: tokio::time::Instant,
     ) -> Self {
         Captured {
             spill: spill.map(|spill| (spill.clone(), stream)),
+            mark: spill.map(|_| started + STREAM_AFTER),
             waiting: waiting.clone(),
             peek: peek.cloned(),
             ..Captured::default()
@@ -4145,41 +4253,158 @@ impl Captured {
     }
 
     /// Hand `bytes`, just read, to the writer, starting it with all read
-    /// before when they take the stream past the bound.
+    /// before when they take the stream past the bound or come past its
+    /// mark. Within the bound they are only kept, and go with the rest at
+    /// `flush`: the reader never waits for the disk, and nothing is copied
+    /// for each read.
     async fn spill(&mut self, bytes: &[u8]) {
+        let within = self.dropped == 0 && self.len() + bytes.len() <= ARTIFACT_BYTES;
         if self.writer.is_none() {
-            if self.len() + bytes.len() <= ARTIFACT_BYTES {
+            let marked = self
+                .mark
+                .is_some_and(|mark| tokio::time::Instant::now() >= mark);
+            if within && !marked {
                 return;
             }
-            let Some((spill, stream)) = self.spill.take() else {
-                return;
-            };
-            // Past the bound nothing was dropped yet: the head and tail are
-            // all of it so far.
-            let mut first = Vec::with_capacity(self.len());
-            first.extend_from_slice(&self.head);
-            first.extend(self.tail.iter());
-            let (pieces, received) = tokio::sync::mpsc::channel(SPILL_PIECES);
-            let done = tokio::spawn(spill_stream(spill, stream, first, received));
-            self.writer = Some(Writer {
-                pieces: Some(pieces),
-                pending: None,
-                done,
-            });
+            self.stream(within);
         }
+        if within {
+            if self.due.is_none() {
+                self.due = Some(tokio::time::Instant::now() + FLUSH_WITHIN);
+            }
+            return;
+        }
+        // Past the bound what was not handed yet goes first, before the
+        // tail drops any of it, and the reader waits for room.
+        let unsent = self.unsent();
+        self.sent = self.len();
         let Some(writer) = &mut self.writer else {
             return;
         };
-        if writer.pieces.is_some() {
-            writer.pending = Some(bytes.to_vec());
-            writer.hand(&self.waiting).await;
+        if writer.pieces.is_none() {
+            return;
         }
+        let pending = writer.pending.get_or_insert_with(Vec::new);
+        if let Some(unsent) = unsent {
+            pending.extend_from_slice(&unsent);
+        }
+        pending.extend_from_slice(bytes);
+        writer.hand(&self.waiting).await;
+    }
+
+    /// What was read within the bound and not handed to the writer yet.
+    fn unsent(&self) -> Option<Vec<u8>> {
+        if self.dropped > 0 || self.sent >= self.len() {
+            return None;
+        }
+        let mut unsent = Vec::with_capacity(self.len() - self.sent);
+        match self.head.len().checked_sub(self.sent) {
+            Some(_) => {
+                unsent.extend_from_slice(&self.head[self.sent..]);
+                unsent.extend(self.tail.iter());
+            }
+            None => unsent.extend(self.tail.range(self.sent - self.head.len()..)),
+        }
+        Some(unsent)
+    }
+
+    /// Hand the writer what waits within the bound, once it is `due`, a
+    /// batch of it waits, or `now`: when it has room, else a second later.
+    fn flush(&mut self, now: bool) {
+        use tokio::sync::mpsc::error::TrySendError;
+        let waits = self.len().saturating_sub(self.sent);
+        if self.dropped > 0 || waits == 0 {
+            return;
+        }
+        let at = tokio::time::Instant::now();
+        if !now && waits < BATCH_BYTES && self.due.is_some_and(|due| at < due) {
+            return;
+        }
+        let Some(pieces) = self
+            .writer
+            .as_ref()
+            .and_then(|writer| writer.pieces.as_ref())
+        else {
+            return;
+        };
+        let handed = match pieces.try_reserve() {
+            Ok(room) => {
+                room.send(self.unsent().unwrap_or_default());
+                Ok(())
+            }
+            Err(TrySendError::Full(())) => Err(false),
+            Err(TrySendError::Closed(())) => Err(true),
+        };
+        match handed {
+            Ok(()) => {
+                self.sent = self.len();
+                self.due = None;
+            }
+            Err(false) => self.due = Some(at + FLUSH_WITHIN),
+            Err(true) => {
+                if let Some(writer) = &mut self.writer {
+                    writer.pieces = None;
+                }
+            }
+        }
+    }
+
+    /// When the stream next has something to do without a read: go to
+    /// its file at its mark, or hand its writer what waits.
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        if self.awaits_mark() {
+            return self.mark;
+        }
+        let writing = self
+            .writer
+            .as_ref()
+            .is_some_and(|writer| writer.pieces.is_some());
+        (writing && self.dropped == 0 && self.sent < self.len())
+            .then_some(self.due)
+            .flatten()
+    }
+
+    /// Start the stream's writer with all read so far: `marked` when its
+    /// command's time, not the bound, sent it there.
+    fn stream(&mut self, marked: bool) {
+        let Some((spill, stream)) = self.spill.take() else {
+            return;
+        };
+        self.mark = None;
+        // Short of the bound nothing was dropped yet: the head and tail
+        // are all of it so far.
+        let mut first = Vec::with_capacity(self.len());
+        first.extend_from_slice(&self.head);
+        first.extend(self.tail.iter());
+        self.sent = self.len();
+        self.due = None;
+        let (pieces, received) = tokio::sync::mpsc::channel(SPILL_PIECES);
+        let done = tokio::spawn(spill_stream(spill, stream, first, received, marked));
+        self.writer = Some(Writer {
+            pieces: Some(pieces),
+            pending: None,
+            done,
+        });
+    }
+
+    /// Whether it waits for its mark: it has a file to go to, and output
+    /// that is not there yet.
+    fn awaits_mark(&self) -> bool {
+        self.writer.is_none() && self.spill.is_some() && self.len() > 0
     }
 
     /// Wait for the writer, when the stream had one, to take what it was
     /// still to be handed and finish its file.
     async fn settle(&mut self) {
+        let unsent = self.unsent();
+        self.sent = self.len();
         if let Some(mut writer) = self.writer.take() {
+            if let (Some(unsent), Some(_)) = (unsent, &writer.pieces) {
+                writer
+                    .pending
+                    .get_or_insert_with(Vec::new)
+                    .extend_from_slice(&unsent);
+            }
             writer.hand(&self.waiting).await;
             drop(writer.pieces);
             self.spilled = writer.done.await.ok().flatten();
@@ -4188,6 +4413,18 @@ impl Captured {
 
     fn len(&self) -> usize {
         self.head.len() + self.tail.len()
+    }
+    /// `bytes`, just read: the head takes them up to `KEPT_END`, the tail
+    /// the rest.
+    fn store(&mut self, bytes: &[u8]) {
+        let room = match self.tail.is_empty() {
+            true => KEPT_END.saturating_sub(self.head.len()).min(bytes.len()),
+            false => 0,
+        };
+        self.head.extend_from_slice(&bytes[..room]);
+        if room < bytes.len() {
+            self.keep(&bytes[room..]);
+        }
     }
     /// Output past the head. Once the whole would pass the bound, the tail
     /// keeps only its last `KEPT_END` bytes.
@@ -4236,43 +4473,79 @@ impl Captured {
 /// goes: `first`, then each piece as it comes, up to `SPILL_BYTES`. None
 /// when the folder may not hold it or a write fails, the file removed, and
 /// the stream's bounded copy is kept as before. The disk is used only on
-/// blocking workers, a batch of pieces at a time: none is held while the
-/// command writes nothing, so idle streams never fill the blocking pool.
+/// blocking workers, a batch of pieces at a time, each batch written
+/// through to the system so a daemon that dies leaves it: none is held
+/// while the command writes nothing, so idle streams never fill the
+/// blocking pool. A stream its command's time sent there, `marked`, that
+/// ends within a preview's worth has its file removed: its answer shows it
+/// whole, as one that ended sooner.
 async fn spill_stream(
     spill: Spill,
     stream: &'static str,
     first: Vec<u8>,
     mut pieces: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    marked: bool,
 ) -> Option<Spilled> {
     let folder = spill.folder.clone();
-    let mut file = tokio::task::spawn_blocking(move || SpillFile::open(&spill, stream))
-        .await
-        .ok()??;
-    let mut batch = vec![first];
-    loop {
-        let (back, full) = tokio::task::spawn_blocking(move || {
-            let full = file.write(&batch)?;
+    // Made and given what was read so far in one trip to a worker.
+    let (mut file, mut full) = tokio::task::spawn_blocking(move || {
+        let mut file = SpillFile::open(&spill, stream)?;
+        let full = file.write(vec![first])?;
+        Some((file, full))
+    })
+    .await
+    .ok()??;
+    // What came after the last write as the stream ended, written as
+    // the file is finished, in the same trip.
+    let mut last = Vec::new();
+    while !full {
+        let written = tokio::time::Instant::now();
+        let Some(piece) = pieces.recv().await else {
+            break;
+        };
+        // What comes within `FLUSH_WITHIN` of the last write joins this
+        // piece, up to a batch, so a stream past the bound is written a
+        // batch at a time; one that comes later goes at once.
+        let mut bytes = piece.len();
+        let mut batch = vec![piece];
+        let due = written + FLUSH_WITHIN;
+        let mut closed = false;
+        while bytes < BATCH_BYTES {
+            match tokio::time::timeout_at(due, pieces.recv()).await {
+                Ok(Some(piece)) => {
+                    bytes += piece.len();
+                    batch.push(piece);
+                }
+                Ok(None) => {
+                    closed = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        // And what is already waiting, as a disk slower than the stream
+        // leaves it: the next write takes all of it.
+        while !closed && batch.len() < SPILL_PIECES {
+            match pieces.try_recv() {
+                Ok(piece) => batch.push(piece),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => closed = true,
+            }
+        }
+        if closed {
+            last = batch;
+            break;
+        }
+        (file, full) = tokio::task::spawn_blocking(move || {
+            let full = file.write(batch)?;
             Some((file, full))
         })
         .await
         .ok()??;
-        file = back;
-        if full {
-            break;
-        }
-        let Some(piece) = pieces.recv().await else {
-            break;
-        };
-        batch = vec![piece];
-        while batch.len() < SPILL_PIECES
-            && let Ok(piece) = pieces.try_recv()
-        {
-            batch.push(piece);
-        }
     }
     // Past the bound the reader stops sending once this end closes.
     pieces.close();
-    let (path, saved) = tokio::task::spawn_blocking(move || file.close(&folder))
+    let (path, saved) = tokio::task::spawn_blocking(move || file.close(&folder, marked, last))
         .await
         .ok()??;
     Some(Spilled {
@@ -4281,12 +4554,34 @@ async fn spill_stream(
     })
 }
 
+/// Write each of `texts`, in order, in as few writes as the system takes.
+fn write_all_of(out: &mut std::fs::File, texts: &[String]) -> std::io::Result<()> {
+    use std::io::{IoSlice, Write};
+    let mut slices: Vec<IoSlice> = texts
+        .iter()
+        .filter(|text| !text.is_empty())
+        .map(|text| IoSlice::new(text.as_bytes()))
+        .collect();
+    let mut slices = &mut slices[..];
+    while !slices.is_empty() {
+        match out.write_vectored(slices) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(written) => IoSlice::advance_slices(&mut slices, written),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// A stream's file while it is written, used on blocking workers only.
 struct SpillFile {
     path: PathBuf,
-    out: std::io::BufWriter<std::fs::File>,
+    out: std::fs::File,
     decoding: Decoding,
     saved: u64,
+    /// Bytes of text written for it.
+    told: usize,
 }
 
 impl SpillFile {
@@ -4305,45 +4600,71 @@ impl SpillFile {
             .ok()?;
         Some(SpillFile {
             path,
-            out: std::io::BufWriter::with_capacity(256 << 10, file),
+            out: file,
             decoding: Decoding::default(),
             saved: 0,
+            told: 0,
         })
     }
 
-    /// Write `batch`, as text, up to `SPILL_BYTES`: whether that bound
-    /// was reached, or None, the file removed, when a write failed.
-    fn write(&mut self, batch: &[Vec<u8>]) -> Option<bool> {
-        use std::io::Write;
-        for bytes in batch {
+    /// Write `batch`, as text, up to `SPILL_BYTES`, through to the system:
+    /// whether that bound was reached, or None, the file removed, when a
+    /// write failed.
+    fn write(&mut self, batch: Vec<Vec<u8>>) -> Option<bool> {
+        let (texts, full) = self.tell(batch);
+        if write_all_of(&mut self.out, &texts).is_err() {
+            let _ = std::fs::remove_file(&self.path);
+            return None;
+        }
+        Some(full)
+    }
+
+    /// `batch` as text, up to `SPILL_BYTES`, counted as written: whether
+    /// that bound was reached.
+    fn tell(&mut self, batch: Vec<Vec<u8>>) -> (Vec<String>, bool) {
+        let mut full = false;
+        // Each piece told as text in place, mostly, and the batch written
+        // at once: no buffer is kept or made for it.
+        let mut texts = Vec::with_capacity(batch.len());
+        for mut bytes in batch {
             let fits = (bytes.len() as u64).min(SPILL_BYTES - self.saved) as usize;
-            let told = self.decoding.feed(&bytes[..fits]);
-            if self.out.write_all(told.as_bytes()).is_err() {
-                let _ = std::fs::remove_file(&self.path);
-                return None;
-            }
+            full = fits < bytes.len();
+            bytes.truncate(fits);
             self.saved += fits as u64;
-            if fits < bytes.len() {
-                return Some(true);
+            let told = self.decoding.feed_owned(bytes);
+            self.told += told.len();
+            texts.push(told);
+            if full {
+                break;
             }
         }
-        Some(false)
+        (texts, full)
     }
 
     /// Finish the file, on disk with its name in `folder` before the store
     /// records it: its path and how many bytes of the stream it holds.
-    fn close(self, folder: &Path) -> Option<(PathBuf, u64)> {
-        use std::io::Write;
+    /// `last` is written first. One `marked` that holds no more than a
+    /// preview is removed instead.
+    fn close(mut self, folder: &Path, marked: bool, last: Vec<Vec<u8>>) -> Option<(PathBuf, u64)> {
+        let (mut texts, _) = self.tell(last);
         let SpillFile {
             path,
             mut out,
             decoding,
             saved,
+            told,
         } = self;
+        texts.push(decoding.finish());
+        let length = texts.last().map_or(0, String::len);
+        // Its answer shows it whole: what was not written yet never is.
+        if marked && told + length <= PREVIEW_BYTES {
+            drop(out);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
         let written = (|| {
-            out.write_all(decoding.finish().as_bytes())?;
-            out.flush()?;
-            out.get_ref().sync_all()?;
+            write_all_of(&mut out, &texts)?;
+            out.sync_all()?;
             std::fs::File::open(folder)?.sync_all()
         })();
         if written.is_err() {
@@ -4354,49 +4675,114 @@ impl SpillFile {
     }
 }
 
-/// Append a pipe's output to `captured` until it closes. What arrived stays
-/// there if the read is cancelled, as it is at a shell timeout.
-async fn capture(pipe: &mut (impl AsyncRead + Unpin), captured: &mut Captured) -> Result<()> {
-    let room = KEPT_END.saturating_sub(captured.head.len());
-    if room > 0 {
-        match &mut captured.peek {
-            // Read as it comes, so a client looking sees it at once.
-            Some(peek) => {
-                let mut chunk = vec![0; room.min(64 * 1024)];
-                while captured.head.len() < KEPT_END {
-                    let room = (KEPT_END - captured.head.len()).min(chunk.len());
-                    let read = pipe.read(&mut chunk[..room]).await?;
-                    if read == 0 {
-                        return Ok(());
-                    }
-                    captured.head.extend_from_slice(&chunk[..read]);
-                    peek.feed(&chunk[..read]);
-                }
-            }
-            None => {
-                (&mut *pipe)
-                    .take(room as u64)
-                    .read_to_end(&mut captured.head)
-                    .await?;
-                if captured.head.len() < KEPT_END {
-                    return Ok(());
-                }
-            }
-        }
+/// What a stream of a command the daemon lost while it ran left in its
+/// file, `FOLDER/NAME-STREAM` as [`Spill`] names it: the text a result
+/// shows of it, its first and last halves of a preview past one, and the
+/// file's path. None where there is no such file the daemon wrote. Read
+/// on a blocking worker, never through a link, a page at most.
+pub fn retained_stream(
+    folder: &Path,
+    name: &str,
+    stream: &str,
+) -> Option<(String, Option<String>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = folder.join(format!("{name}-{stream}"));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .ok()?;
+    let found = file.metadata().ok()?;
+    // SAFETY: geteuid takes nothing and cannot fail.
+    let daemon = unsafe { libc::geteuid() };
+    // As the daemon made it: a file of its own with no other name.
+    if !found.is_file() || found.nlink() != 1 || found.uid() != daemon {
+        return None;
     }
+    let length = found.len();
+    let text = |bytes: Vec<u8>| text_of(bytes);
+    // Within a preview the text is all of it, as a stream within one is
+    // shown whole, and names no file.
+    if length <= PREVIEW_BYTES as u64 {
+        let mut whole = Vec::with_capacity(length as usize);
+        file.take(PREVIEW_BYTES as u64)
+            .read_to_end(&mut whole)
+            .ok()?;
+        return Some((text(whole), None));
+    }
+    let half = PREVIEW_BYTES / 2;
+    let mut head = vec![0; half];
+    file.read_exact(&mut head).ok()?;
+    let mut tail = vec![0; half];
+    file.seek(SeekFrom::End(-(half as i64))).ok()?;
+    file.read_exact(&mut tail).ok()?;
+    // Cut on characters: a head's last unfinished one goes, as does what
+    // the tail begins inside one.
+    head.truncate(half - unfinished_char(&head));
+    let inside = tail
+        .iter()
+        .take(3)
+        .take_while(|&&b| b & 0xC0 == 0x80)
+        .count();
+    tail.drain(..inside);
+    let omitted = length - head.len() as u64 - tail.len() as u64;
+    let shown = format!(
+        "{}\n[... {omitted} bytes omitted; {LOST_RETAINED}: see this result's artifacts and read them with the read tool ...]\n{}",
+        text(head),
+        text(tail)
+    );
+    Some((shown, Some(path.to_str()?.to_owned())))
+}
+
+/// What a lost command's file holds, as its result says.
+const LOST_RETAINED: &str = "what the daemon read of it before it ended is retained";
+
+/// Append a pipe's output to `captured` until it closes. What arrived stays
+/// there if the read is cancelled, as it is at a shell timeout. Output
+/// read before the stream's mark goes to its file at the mark, should the
+/// command write nothing more by then.
+async fn capture(pipe: &mut (impl AsyncRead + Unpin), captured: &mut Captured) -> Result<()> {
     let mut chunk = vec![0; 64 * 1024];
+    // Armed only while the stream has a mark or output waiting to go to
+    // its file: none for a stream with no file to go to.
+    let mut timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    let mut armed = None;
     loop {
-        let read = pipe.read(&mut chunk).await?;
+        let deadline = captured.deadline();
+        if deadline != armed {
+            if let Some(deadline) = deadline {
+                timer.as_mut().reset(deadline);
+            }
+            armed = deadline;
+        }
+        let read = tokio::select! {
+            biased;
+            read = pipe.read(&mut chunk) => read?,
+            () = &mut timer, if armed.is_some() => {
+                armed = None;
+                match captured.awaits_mark() {
+                    true => captured.stream(true),
+                    false => captured.flush(true),
+                }
+                continue;
+            }
+        };
         if read == 0 {
             return Ok(());
         }
+        let bytes = &chunk[..read];
+        // Read as it comes, so a client looking sees it at once.
         if let Some(peek) = &captured.peek {
-            peek.feed(&chunk[..read]);
+            peek.feed(bytes);
         }
         if captured.spill.is_some() || captured.writer.is_some() {
-            captured.spill(&chunk[..read]).await;
+            captured.spill(bytes).await;
         }
-        captured.keep(&chunk[..read]);
+        captured.store(bytes);
+        if captured.writer.is_some() {
+            captured.flush(false);
+        }
         // Past the bound nothing more is shown, so a runaway writer is
         // drained slowly: the daemon's one thread serves every bot, and the
         // writer waits on the full pipe instead of spending it.
@@ -4410,10 +4796,26 @@ async fn capture(pipe: &mut (impl AsyncRead + Unpin), captured: &mut Captured) -
 /// which bounds its drain to about 64 MiB/s.
 const DRAIN_PAUSE: Duration = Duration::from_millis(1);
 
-/// How a shell command ended: on its own, or killed at its timeout.
+/// Resolves true once the daemon's stop is said on `stopping`; never, should
+/// no stop be said.
+async fn said(stopping: &mut watch::Receiver<bool>) -> bool {
+    stopping.wait_for(|stopping| *stopping).await.is_ok()
+}
+
+/// How a shell command ended: on its own, killed at its timeout, or
+/// ended by the daemon's stop.
 pub enum Exit {
     Status(std::process::ExitStatus),
     TimedOut,
+    Stopped,
+}
+
+/// What ended a running command's wait on it.
+#[cfg(unix)]
+enum Ended {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Stopped,
 }
 
 /// bash, as other harnesses run commands, where it is installed; else sh.
@@ -5187,6 +5589,12 @@ async fn shell(
     if let Some(peek) = peek {
         peek.runs_in(workspace);
     }
+    // The daemon's stop ends it, its output kept, as its timeout would; a
+    // command the stop came before never starts.
+    let mut stopping = registry.stopping.subscribe();
+    if *stopping.borrow_and_update() {
+        return Err(not_started_by_shutdown());
+    }
     let (mut process, ended) = sh(command, workspace, registry, environment, sandbox, false)?;
     let child = process
         .stdin(Stdio::null())
@@ -5222,8 +5630,8 @@ async fn shell(
         .ok_or(Error::new("shell_spawn_failed"))?;
     let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (mut out, mut err) = (
-        Captured::spilling(spill, "stdout", &waiting, peek),
-        Captured::spilling(spill, "stderr", &waiting, peek),
+        Captured::spilling(spill, "stdout", &waiting, peek, started),
+        Captured::spilling(spill, "stderr", &waiting, peek, started),
     );
     let status = {
         let reads =
@@ -5247,8 +5655,26 @@ async fn shell(
                     done?;
                     read = true;
                 }
-                status = child.wait() => break Some(status?),
-                () = &mut deadline => break None,
+                status = child.wait() => break Ended::Exited(status?),
+                () = &mut deadline => break Ended::TimedOut,
+                true = said(&mut stopping) => {
+                    // Asked to end, as a stop by its handle asks, what it
+                    // writes meanwhile still read; the rest goes below.
+                    terminate(group, sandbox.is_some()).await;
+                    let grace = tokio::time::sleep(STOP_GRACE);
+                    tokio::pin!(grace);
+                    loop {
+                        tokio::select! {
+                            done = &mut reads, if !read => {
+                                done?;
+                                read = true;
+                            }
+                            _ = child.wait() => break,
+                            () = &mut grace => break,
+                        }
+                    }
+                    break Ended::Stopped;
+                }
             }
         };
         // Finish cleanup before returning: what the command left in its
@@ -5277,7 +5703,11 @@ async fn shell(
         }
         status
     };
-    let exit = status.map_or(Exit::TimedOut, Exit::Status);
+    let exit = match status {
+        Ended::Exited(status) => Exit::Status(status),
+        Ended::TimedOut => Exit::TimedOut,
+        Ended::Stopped => Exit::Stopped,
+    };
     let elapsed = started.elapsed();
     // A stream's file is finished by its caller, once the command's slot
     // is given back: see `Captured::settle`.
@@ -6050,19 +6480,26 @@ mod tests {
     }
 
     /// Text cut anywhere reads as the whole: a character cut at a piece's
-    /// end is finished by the next, whatever invalid bytes came before.
+    /// end is finished by the next, whatever invalid bytes came before,
+    /// each piece told in place or copied.
     #[test]
     fn a_stream_cut_inside_a_character_reads_as_the_whole() {
         let text = b"before\xff after\xc3\xa9 end \xf0\x9f\x98\x80 \xe2\x82";
         let whole = String::from_utf8_lossy(text).into_owned();
         for size in 1..=text.len() {
-            let mut decoding = Decoding::default();
-            let mut out = String::new();
-            for piece in text.chunks(size) {
-                out.push_str(&decoding.feed(piece));
+            // Told in place or copied, alternately or not at all.
+            for owned in [0, 1, 2] {
+                let mut decoding = Decoding::default();
+                let mut out = String::new();
+                for (n, piece) in text.chunks(size).enumerate() {
+                    out.push_str(&match (n + owned) % 2 == 1 || owned == 2 {
+                        true => decoding.feed_owned(piece.to_vec()),
+                        false => decoding.feed(piece),
+                    });
+                }
+                out.push_str(&decoding.finish());
+                assert_eq!(out, whole, "in pieces of {size}, {owned}");
             }
-            out.push_str(&decoding.finish());
-            assert_eq!(out, whole, "in pieces of {size}");
         }
     }
     /// A piece handed to a stream's writer while it has no room stays
@@ -6261,6 +6698,125 @@ mod tests {
         assert_eq!(outcome.artifacts.len(), 1);
         assert!(outcome.output.contains("more past 1 MiB were not kept"));
         assert_eq!(std::fs::read_dir(dir.join("outputs")).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A command past its first second goes to its file as it runs, what
+    /// it wrote before then first, so a daemon that dies leaves it; one
+    /// that ends within a preview's worth answers as before, its file gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_command_goes_to_its_file_after_its_first_second() {
+        let dir = std::env::temp_dir().join(format!("agent-marked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("outputs")).unwrap();
+        let registry = Registry::new("shell").unwrap();
+        let spill = Spill {
+            folder: dir.join("outputs"),
+            name: "8-call".into(),
+            usable: Arc::new(|| true),
+        };
+        let run = tokio::spawn(registry.foreground(
+            "echo first; sleep 1.6; echo second".into(),
+            dir.clone(),
+            Some(60_000),
+            Vec::new(),
+            None,
+            registry.place(),
+            tokio::sync::oneshot::channel().0,
+            Some(spill),
+        ));
+        let file = dir.join("outputs/8-call-stdout");
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first\n");
+        // Nothing was written to stderr: it has no file.
+        assert!(!dir.join("outputs/8-call-stderr").exists());
+        let outcome = run.await.unwrap().unwrap();
+        assert!(outcome.files.is_empty());
+        let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
+        assert_eq!(value["stdout"], "first\nsecond\n");
+        assert!(!file.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The daemon's stop ends a running command with what it wrote, and
+    /// says the stop ended it; one the stop came before never starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_daemons_stop_ends_a_command_with_its_output() {
+        let registry = Registry::new("shell").unwrap();
+        let run = tokio::spawn(registry.foreground(
+            "echo before; sleep 30; echo after".into(),
+            std::env::temp_dir(),
+            Some(60_000),
+            Vec::new(),
+            None,
+            registry.place(),
+            tokio::sync::oneshot::channel().0,
+            None,
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let began = std::time::Instant::now();
+        registry.end_background();
+        let outcome = run.await.unwrap().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2));
+        let value: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
+        assert_eq!(
+            (&value["stdout"], &value["error"], &value["exit_code"]),
+            (&json!("before\n"), &json!("daemon_shutdown"), &json!(null))
+        );
+        assert!(outcome.failed);
+        let refused = registry
+            .foreground(
+                "echo never".into(),
+                std::env::temp_dir(),
+                Some(60_000),
+                Vec::new(),
+                None,
+                registry.place(),
+                tokio::sync::oneshot::channel().0,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "daemon_shutdown");
+    }
+
+    /// A lost command's file is read as the daemon wrote it: its ends past
+    /// a preview, cut on characters; a file with another name, or a link,
+    /// is not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_commands_file_shows_its_ends() {
+        let dir = std::env::temp_dir().join(format!("agent-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("9-call-stdout"), "short\n").unwrap();
+        assert_eq!(
+            retained_stream(&dir, "9-call", "stdout"),
+            Some(("short\n".to_owned(), None))
+        );
+        assert_eq!(retained_stream(&dir, "9-call", "stderr"), None);
+        // Three-byte characters, so each half's edge falls inside one.
+        let long = "€".repeat(40_000);
+        std::fs::write(dir.join("10-call-stdout"), &long).unwrap();
+        let (shown, file) = retained_stream(&dir, "10-call", "stdout").unwrap();
+        assert_eq!(file.as_deref(), dir.join("10-call-stdout").to_str());
+        let (head, rest) = shown.split_once("\n[... ").unwrap();
+        let (marker, tail) = rest.split_once(" ...]\n").unwrap();
+        assert!(head.chars().all(|c| c == '€') && tail.chars().all(|c| c == '€'));
+        assert_eq!((head.len(), tail.len()), (32_766, 32_766));
+        let omitted = 120_000 - head.len() - tail.len();
+        assert_eq!(
+            marker,
+            format!(
+                "{omitted} bytes omitted; {LOST_RETAINED}: see this result's artifacts and read them with the read tool"
+            )
+        );
+        // A second name, or a link to it, is no file the daemon wrote.
+        std::fs::hard_link(dir.join("9-call-stdout"), dir.join("11-call-stdout")).unwrap();
+        assert_eq!(retained_stream(&dir, "11-call", "stdout"), None);
+        std::os::unix::fs::symlink(dir.join("10-call-stdout"), dir.join("12-call-stdout")).unwrap();
+        assert_eq!(retained_stream(&dir, "12-call", "stdout"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

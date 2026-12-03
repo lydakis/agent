@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import unittest
+from pathlib import Path
 
 from bench.runtime_client import Client, node_item, poll, serve_args
 from bench.socket_client import SocketClient
@@ -108,23 +109,106 @@ class WaitTests(ModelFixture):
             self.assertLess(process.memory_info().rss - baseline, 8 * 1024 * 1024, phase)
         self.assertEqual(client.request('wait', handles=[pending], timeout_ms=0)['result']['pending'], [pending])
 
-    def test_a_clean_stop_ends_a_running_background_command_and_records_it_lost(self):
+    def test_a_clean_stop_ends_a_running_background_command_with_what_it_wrote(self):
         client = self.client('echo,shell,wait')
-        client.request('create', bot='Bob', workspace=str(self.path))
+        outputs = self.path / 'outputs'
+        client.request('create', bot='Bob', workspace=str(self.path), settings={'outputs': str(outputs)})
         turn = client.request('submit', bot='Bob', request_id='bg',
-                              prompt='bg:while [ ! -f finish ]; do sleep .01; done')['result']['message']
+                              prompt='bg:for i in $(seq 20); do echo line $i; sleep .1; done')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         handle = self.tool_output(client, 'Bob', 'bg-1')['handle']
-        # The stop ends the command and records its end itself, instead of
-        # leaving the row running for the next start to find.
+        time.sleep(1.5)
+        # The stop ends the command and records its end itself, with what it
+        # wrote, instead of leaving the row running for the next start.
         client.close()
         with sqlite3.connect(self.path / 'state.sqlite') as db:
             rows = db.execute('SELECT status,result FROM processes').fetchall()
         self.assertEqual([(status, json.loads(result)['error']) for status, result in rows],
-                         [('finished', 'process_lost')])
+                         [('finished', 'daemon_shutdown')])
+        again = self.client('echo,shell,wait')
+        result = again.request('wait', handles=[handle])['result']['results'][handle]
+        self.assertEqual((result['error'], result['exit_code'], result['success']), ('daemon_shutdown', None, False))
+        lines = result['stdout'].splitlines()
+        # About 1.5 s of a line each 0.1 s, the last a whole line.
+        self.assertGreaterEqual(len(lines), 10, result)
+        self.assertLess(len(lines), 20, result)
+        self.assertEqual(lines, [f'line {n}' for n in range(1, len(lines) + 1)])
+        # Shown whole, as a stream within a preview is: no file is kept.
+        self.assertEqual((list(outputs.iterdir()), 'files' in result), ([], False))
+
+    def test_a_killed_daemon_leaves_what_a_running_background_command_wrote(self):
+        client = self.client('echo,shell,wait')
+        outputs = self.path / 'outputs'
+        client.request('create', bot='Bob', workspace=str(self.path), settings={'outputs': str(outputs)})
+        # 100,000 bytes at once, then a line each 0.1 s.
+        command = 'head -c 100000 /dev/zero | tr "\\0" a; echo; for i in $(seq 30); do echo line $i; sleep .1; done'
+        turn = client.request('submit', bot='Bob', request_id='bg', prompt='bg:' + command)['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        handle = self.tool_output(client, 'Bob', 'bg-1')['handle']
+        time.sleep(1.5)
+        client.close(kill=True)
         again = self.client('echo,shell,wait')
         result = again.request('wait', handles=[handle])['result']['results'][handle]
         self.assertEqual(result['error'], 'process_lost')
+        # What went to the file by the kill: at least the first second's,
+        # written at once when the command passed its first second.
+        [file] = result['files']
+        written = Path(file).read_text()
+        self.assertTrue(written.startswith('a' * 100000 + '\nline 1\n'), written[100000:])
+        lines = written[100001:].splitlines()
+        self.assertGreaterEqual(len(lines), 8, written[100000:])
+        self.assertEqual(lines, [f'line {n}' for n in range(1, len(lines) + 1)])
+        # Past a preview, its ends are shown and the file named, as a
+        # finished command's are.
+        self.assertTrue(result['stdout'].startswith('a' * 32768 + '\n[... '), result['stdout'][32760:33000])
+        self.assertIn('what the daemon read of it before it ended is retained', result['stdout'])
+        self.assertTrue(result['stdout'].endswith(f'line {len(lines)}\n'), result['stdout'][-200:])
+        self.assertEqual((result['stderr'], result['artifacts']), ('', [f'{turn}/bg-1/stdout']))
+        self.assertEqual(Path(file).parent, outputs)
+
+    def test_a_killed_daemon_shows_a_short_lost_output_whole(self):
+        client = self.client('echo,shell,wait')
+        outputs = self.path / 'outputs'
+        client.request('create', bot='Bob', workspace=str(self.path), settings={'outputs': str(outputs)})
+        turn = client.request('submit', bot='Bob', request_id='bg', prompt='bg:echo first; sleep 10')['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        handle = self.tool_output(client, 'Bob', 'bg-1')['handle']
+        time.sleep(1.5)
+        self.assertEqual((outputs / f'{turn}-bg-1-stdout').read_text(), 'first\n')
+        client.close(kill=True)
+        again = self.client('echo,shell,wait')
+        result = again.request('wait', handles=[handle])['result']['results'][handle]
+        # Within a preview it is shown whole and names no file, as a
+        # finished command's is, and its file is gone.
+        self.assertEqual((result['error'], result['stdout'], result['stderr']), ('process_lost', 'first\n', ''))
+        self.assertNotIn('files', result)
+        self.assertEqual(list(outputs.iterdir()), [])
+
+    def test_a_command_ending_within_its_first_second_never_touches_the_disk(self):
+        client = self.client('echo,shell,wait')
+        outputs = self.path / 'outputs'
+        # Each read by a wait: none is told in a turn of its own.
+        client.request('create', bot='Bob', workspace=str(self.path),
+                       settings={'outputs': str(outputs), 'quiet_background': True})
+        def ran(request, command):
+            turn = client.request('submit', bot='Bob', request_id=request, prompt='bg:' + command)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            handle = self.tool_output(client, 'Bob', 'bg-1')['handle']
+            return turn, client.request('wait', handles=[handle])['result']['results'][handle]
+        _, quick = ran('quick', 'echo hi; sleep .2')
+        self.assertEqual((quick['stdout'], quick['exit_code']), ('hi\n', 0))
+        self.assertFalse(outputs.exists() and list(outputs.iterdir()))
+        # Past its first second with a preview's worth or less: shown whole,
+        # its file gone once it ends.
+        _, slow = ran('slow', 'echo hi; sleep 1.3; echo there')
+        self.assertEqual((slow['stdout'], 'files' in slow), ('hi\nthere\n', False))
+        self.assertEqual(list(outputs.iterdir()), [])
+        # More than a preview: its file is the one a finished command's
+        # output is kept in, whole.
+        turn, kept = ran('kept', 'sleep 1.2; head -c 100000 /dev/zero | tr "\\0" b')
+        self.assertEqual(kept['files'], [str(outputs / f'{turn}-bg-1-stdout')])
+        self.assertEqual(Path(kept['files'][0]).read_text(), 'b' * 100000)
+        self.assertIn('the full output is retained', kept['stdout'])
 
     def test_old_turn_outcomes_use_indexed_event_lookups(self):
         client = self.client()

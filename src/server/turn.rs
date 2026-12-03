@@ -21,8 +21,8 @@ use agent_runtime::{
     store::{
         AfterTurn, Answer, ArtifactLines, Bot, CallAnswer, Charge, ContextPrefix, ContextUsage,
         Database, DetachedRow, ElisionPlan, Gated, Halt, Halted, Joined, Lifted, LiftedRun, Limit,
-        ProcessKind, Retained, Settings, Slot, Spend, Store, Strip, TURN_VIEW_ACCOUNTING, Waiting,
-        Window, listed_command, unserved,
+        LostRow, ProcessKind, Retained, Settings, Slot, Spend, Store, Strip, TURN_VIEW_ACCOUNTING,
+        Waiting, Window, listed_command, unserved,
     },
     tools::{
         Agents, Cord, Files, HISTORY_PAGE_BYTES, Outcome, POLL_YIELD_MS, Place, Prepared,
@@ -8021,9 +8021,12 @@ impl Lifts {
             bot.to_owned(),
         );
         // A detached command runs on past the daemon: its collector lets
-        // the store go as the daemon stops, recording no end.
+        // the store go as the daemon stops, recording no end. Any other's
+        // end the daemon's stop waits for, as the stop ends it.
         let stopping = outlives.then(|| self.registry.until_stopping());
+        let recorded = (!outlives).then(|| self.registry.recording());
         tokio::spawn(async move {
+            let _recorded = recorded;
             let received = match stopping {
                 Some(stopping) => tokio::select! {
                     received = receiver => received,
@@ -8570,6 +8573,107 @@ impl Outputs {
             Err(_) => true,
         }
     }
+}
+
+/// Put in the result of each background command an earlier daemon lost
+/// while it ran, `lost`, what its streams' files hold: the output it read
+/// before it ended, shown as a finished command's is, and the files named
+/// where they hold more. Only where its bot's commands may not write the
+/// folder, as `keep` writes there: a file one put there is not read.
+pub(super) async fn lost_outputs(
+    store: &Store,
+    registry: &Registry,
+    lost: Vec<LostRow>,
+) -> Result<()> {
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let mut lost_by_bot: HashMap<String, Vec<LostRow>> = HashMap::new();
+    for row in lost {
+        lost_by_bot.entry(row.bot.clone()).or_default().push(row);
+    }
+    let names: Vec<String> = lost_by_bot.keys().cloned().collect();
+    let bots: Vec<Bot> = store
+        .read("lost_bots", move |db| {
+            Ok(names
+                .iter()
+                .filter_map(|name| db.inspect(name).ok())
+                .collect())
+        })
+        .await?;
+    let daemon = registry.daemon().clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let (mut found, mut shown) = (Vec::new(), Vec::new());
+        for bot in bots {
+            let Some(rows) = lost_by_bot.remove(&bot.name) else {
+                continue;
+            };
+            let root = PathBuf::from(bot.workspace.clone().unwrap_or_default());
+            let Some(outputs) = Outputs::of(&bot, root, &daemon) else {
+                continue;
+            };
+            if outputs.exposed() {
+                continue;
+            }
+            for row in rows {
+                let name = format!("{}-{}", row.turn, file_name(&row.call_id));
+                let streams = ["stdout", "stderr"].map(|stream| {
+                    let kept =
+                        agent_runtime::tools::retained_stream(&outputs.folder, &name, stream);
+                    (stream, kept)
+                });
+                if streams.iter().all(|(_, kept)| kept.is_none()) {
+                    continue;
+                }
+                let mut result = json!({"error":"process_lost"});
+                let mut files = Vec::new();
+                for (stream, kept) in streams {
+                    let Some((text, file)) = kept else {
+                        result[stream] = json!("");
+                        continue;
+                    };
+                    result[stream] = json!(text);
+                    match file {
+                        Some(file) => files.push((stream, file)),
+                        // Shown whole, as a stream within a preview is: its
+                        // file goes once the result holds it.
+                        None => shown.push(outputs.folder.join(format!("{name}-{stream}"))),
+                    }
+                }
+                // Named as `annotate` names a finished command's files.
+                if !files.is_empty() {
+                    let refs: Vec<String> = (files.iter())
+                        .map(|(stream, _)| format!("{}/{}/{stream}", row.turn, row.call_id))
+                        .collect();
+                    result["artifacts"] = json!(refs);
+                    result["files"] = json!(files.iter().map(|(_, file)| file).collect::<Vec<_>>());
+                }
+                found.push((row.id, result, files));
+            }
+        }
+        (found, shown)
+    })
+    .await
+    .map_err(|_| Error::new("tool_outcome_failed"))?;
+    let (found, shown) = found;
+    if found.is_empty() {
+        return Ok(());
+    }
+    store
+        .op("lost_output", move |db| {
+            for (id, result, files) in found {
+                db.lost_output(id, &result, &files)?;
+            }
+            Ok(())
+        })
+        .await?;
+    let _ = tokio::task::spawn_blocking(move || {
+        for path in shown {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+    .await;
+    Ok(())
 }
 
 /// A call's id as part of a file's name: letters, digits, `_` and `-`.

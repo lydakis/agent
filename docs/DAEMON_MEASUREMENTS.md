@@ -15051,3 +15051,71 @@ python -m bench.link_fanout --links 1
 python -m bench.link_fanout --links 4 --bulk 1
 python -m bench.link_fanout --links 4 --bulk 3
 ```
+
+## Shell output kept across a daemon stop or kill (Dec 2 feedback, item 23)
+
+2026-12-03, a 4-CPU cloud container, release builds of main (2f67e9b) and
+this change built with the same `cargo build --release --locked --workspace
+--bins`, glibc's allocator (the shipped Linux builds use jemalloc), synthetic
+model. `bench.shell_streams` runs each case on a fresh copy of one seed store
+with that many stored agents, the two daemons alternated, three runs each
+(flood100 at 50 agents four), medians. The agents running commands are made
+beside the fleet, each with an outputs folder.
+
+- storm, storm_quiet: 30 agents running `echo hi` (or `true`) in the
+  foreground back to back for 8 s, about 2,000 commands. Short commands, the
+  path that must not change.
+- short_bg: 30 agents each running a 0.3 s background command and waiting
+  for it, back to back.
+- trickle30, trickle300, trickle1000: that many concurrent 3 s background
+  commands writing a line every 0.1 s.
+- medium30, medium300: 3 s commands writing 10 KiB every 0.1 s (300 KiB).
+- flood30, flood100: 64 MB as fast as the pipe takes it.
+
+CPU is the daemon's own (user and system) per command; loop p99 is the
+answer to a `tools` request sent every 10 ms while the case runs; command
+p50 and p99 run from submit to the turn's end.
+
+{tables}
+
+The slow disk is `bench/held/slow_sync.c` with `SLOW_WRITES=1` and the new
+`SLOW_FILE_WRITES=1`: once the agents are made, every sync, every file
+created, renamed or removed, and every write(2) or writev(2) to a regular
+file waits 200 ms.
+
+What it shows:
+
+- Commands that end within their first second, the storms and short_bg, are
+  unchanged at every fleet size: within 2% on CPU, RSS and latency, both ways
+  between runs. No timer is armed for a command until it has output and a
+  file to go to, and none is made for one without an outputs folder.
+- A command that runs past its first second now writes its output to its
+  file: once at the mark, then at most once a second, or per 256 KiB. That is
+  real work main never did, and it costs 0.3 to 0.6 ms of daemon CPU per such
+  command (2 to 9%), about two trips to a blocking worker and an open, a
+  write or two and an unlink. Its latency, and the loop's, are unchanged. The
+  files it leaves are the same (none for the trickles, whose files end within
+  a preview and are removed; one per medium and flood stream, as on main).
+- Past 1 MiB, writes are batched up to 256 KiB as main's buffered writer
+  did, without its 256 KiB buffer per stream: floods take 15% less CPU and
+  18 to 85 MiB less memory. On a slow disk a batch takes everything already
+  waiting, up to 16 reads, so a flood finishes in half main's time there:
+  main makes the reader wait for 256 KiB writes that each take 200 ms.
+- Within 1 MiB the reader never waits for the disk: what was read waits with
+  the stream's kept bytes, which hold it already, and goes when the writer has
+  room. A slow disk never holds a pipe longer than main does.
+- medium300's peak RSS is 6.5 MiB higher: 300 streams reach their first
+  second together and each hands its first 100 KiB to its writer at once.
+
+A clean stop with 30 running background commands, each with a few hundred
+bytes of output: 32 ms on main and with this change, three runs each. Main
+records each as `process_lost` with no output; this change records each as
+ended by the stop with its output (`daemon_shutdown`).
+
+Profile (`perf record` on trickle300, both daemons): the daemon's threads
+take 2.6% more samples than main's, all of it opening, writing and removing
+the files and waking the workers that do. An earlier cut of this change
+copied each read for its writer and kept a 256 KiB buffer per file: medium300
+peaked 23 MiB above main and floods were 3 to 5% slower; writing from the
+kept bytes, one writev per batch and taking the first write and the last
+with the open and the close removed both.
