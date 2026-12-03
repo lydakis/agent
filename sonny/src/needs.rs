@@ -610,9 +610,11 @@ impl Needs {
                     self.stir(bot);
                 }
             }
+            // A new question leaves the oldest open one the oldest: it
+            // stays until the read says which is open.
             "tool_started" => {
                 let call = data["call_id"].as_str().map(str::to_owned);
-                self.asks.insert(bot.to_owned(), Open { call, ask: None });
+                self.asks.entry(bot.to_owned()).or_default().call = call;
                 self.version += 1;
                 self.unsure.insert(bot.to_owned());
                 self.stir(bot);
@@ -673,9 +675,15 @@ impl Needs {
                     let asking =
                         (self.asks.get(bot)).is_some_and(|a| a.call.as_deref() == Some(id));
                     if refused && asking {
-                        self.asks.remove(bot);
-                        self.version += 1;
-                        self.stir(bot);
+                        // An older question still open stays so.
+                        match self.asks.get_mut(bot) {
+                            Some(open) if open.ask.is_some() => open.call = None,
+                            _ => {
+                                self.asks.remove(bot);
+                                self.version += 1;
+                                self.stir(bot);
+                            }
+                        }
                     }
                     // Taken, the question is in its history whole, with what
                     // Sonny took it as: read now, not when the turn ends,
@@ -1191,6 +1199,28 @@ mod tests {
             json!({"call_id": "q1", "denied": true}),
         ));
         assert!(!needs.waits("p.fix"));
+    }
+
+    #[test]
+    fn a_new_question_leaves_the_older_one_open_in_view() {
+        let mut needs = Needs::default();
+        needs.asked("p.fix", Some(whole("Ship it?")));
+        // Every window above draws what this says: the older question
+        // never leaves it while the new one is read.
+        needs.event(&event("p.fix", 3, "tool_started", ask("q2", "Tag it?")));
+        let open: Vec<_> = needs.asks().map(|(_, a)| a.question.as_str()).collect();
+        assert_eq!(open, ["Ship it?"]);
+        assert_eq!(needs.asks["p.fix"].call.as_deref(), Some("q2"));
+        // Refused, the new one was never asked: the older one stays.
+        needs.event(&event(
+            "p.fix",
+            3,
+            "tool_completed",
+            json!({"call_id": "q2", "denied": true}),
+        ));
+        let open: Vec<_> = needs.asks().map(|(_, a)| a.question.as_str()).collect();
+        assert_eq!(open, ["Ship it?"]);
+        assert!(needs.asks["p.fix"].call.is_none());
     }
 
     #[test]
