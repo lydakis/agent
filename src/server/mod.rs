@@ -54,6 +54,10 @@ use turn::Turn;
 /// idle one waits for no company. Anything else waits for those already
 /// queued, and they are answered in the order they arrived.
 const ADMISSION_WINDOW: usize = 32;
+/// The longest the daemon's stop waits for the ends of the background
+/// commands it ended to be recorded: each is asked to end, given its
+/// grace, and its pipes read, so this bounds only a stuck disk.
+const BACKGROUND_RECORDED: Duration = Duration::from_secs(5);
 /// A canonical workspace in JSON: the path limit, every byte escaped.
 const PATH_JSON: usize = 6 * 4096 + 2;
 /// A model reference in JSON, at the limits `split_model` enforces.
@@ -3280,6 +3284,11 @@ pub async fn run(config: Configuration) -> Result<()> {
             handles.clone(),
         ));
     }
+    // Background commands an earlier daemon lost while they ran answer
+    // with the output their files kept, before any wait reads them: the
+    // parked waits below among them.
+    let lost = store.op("take_lost", |db| Ok(db.take_lost())).await?;
+    turn::lost_outputs(&store, &registry, lost).await?;
     // Turns parked before a restart keep waiting; their processes are gone.
     // Those parked on a closed pool wait for their time, not for handles.
     let mut wakes = Wakes::default();
@@ -4088,6 +4097,10 @@ pub async fn run(config: Configuration) -> Result<()> {
     // Daemon steps still running end now that stopping is said, but for a
     // change to files already begun, which finishes; each end is recorded.
     service.steps_stopping().await;
+    // Each background command the stop ended has its end, with what it
+    // wrote, recorded before the store closes: a row left running would
+    // read as lost at the next start.
+    service.registry.recorded(BACKGROUND_RECORDED).await;
     // Every completion is committed. Allow publication to drain before
     // releasing waiters. Background result tasks may still own Store clones,
     // keeping the stream open even after the service is dropped.

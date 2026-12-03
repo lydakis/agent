@@ -3197,6 +3197,9 @@ fn glob_in<T: Copy + Ord + From<u8>>(pattern: &[T], name: &[T]) -> bool {
 }
 pub struct Database {
     conn: Connection,
+    /// The background commands this open found lost, whose output the
+    /// daemon looks for in their files once (`take_lost`).
+    lost: Vec<LostRow>,
     /// Bounds on submissions waiting to start, turns and prompt bytes; zero
     /// is unbounded. Daemon configuration, set once after open.
     pending_limits: (usize, usize),
@@ -4407,6 +4410,16 @@ impl ProcessKind {
     }
 }
 
+/// A background command the daemon lost while it ran, found as the store
+/// opened: its handle, bot, and the turn and call its files are named by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LostRow {
+    pub id: i64,
+    pub bot: String,
+    pub turn: i64,
+    pub call_id: String,
+}
+
 /// A detached command an earlier daemon started, as its row keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetachedRow {
@@ -4485,6 +4498,7 @@ impl Database {
         ))?;
         Ok(Self {
             conn,
+            lost: Vec::new(),
             pending_limits: (0, 0),
             max_depth: None,
             pending: (0, 0),
@@ -4974,27 +4988,39 @@ impl Database {
         // A call a message lifted that ran as one of these commands was cut
         // off with it: its row in the audit trail says so, in the same
         // commit, so a stop between them never leaves it unknown.
+        // A command's output went to its file as it ran: the daemon finds
+        // what is there once it knows where the bot's folder is
+        // (`take_lost`, `lost_output`).
         let tx = conn.unchecked_transaction()?;
-        let lost: Vec<(i64, String)> = tx
+        let rows: Vec<(LostRow, bool, bool)> = tx
             .prepare(
                 "UPDATE processes SET status='lost',result=? WHERE status='running' AND detached IS NULL
                  AND id NOT IN (SELECT process FROM approvals INDEXED BY approvals_lifted WHERE process IS NOT NULL)
                  AND id NOT IN (SELECT process FROM answers INDEXED BY answers_lifted WHERE process IS NOT NULL)
-                 RETURNING turn,call_id,call IS NOT NULL",
+                 RETURNING id,bot,turn,call_id,kind='background',call IS NOT NULL",
             )?
             .query_map([json!({"error":"process_lost"}).to_string()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?))
+                let bot: Option<String> = r.get(1)?;
+                let shell = bot.is_some() && r.get::<_, Option<bool>>(4)? == Some(true);
+                let row = LostRow {
+                    id: r.get(0)?,
+                    bot: bot.unwrap_or_default(),
+                    turn: r.get(2)?,
+                    call_id: r.get(3)?,
+                };
+                Ok((row, shell, r.get(5)?))
             })?
-            .filter_map(|row| match row {
-                Ok((turn, call_id, true)) => Some(Ok((turn, call_id))),
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            })
             .collect::<rusqlite::Result<_>>()?;
-        for (turn, call_id) in lost {
-            lifted_audit(&tx, turn, &call_id, End::Interrupted)?;
+        for (row, _, lifted) in &rows {
+            if *lifted {
+                lifted_audit(&tx, row.turn, &row.call_id, End::Interrupted)?;
+            }
         }
         tx.commit()?;
+        // A terminal's output went to no file.
+        let lost = (rows.into_iter())
+            .filter_map(|(row, shell, _)| shell.then_some(row))
+            .collect();
         // A step lives only as long as the `approve_step` waiting on it,
         // which a restart ended: its call's time runs again.
         conn.execute(
@@ -5037,6 +5063,7 @@ impl Database {
             files_gone: Vec::new(),
             calls_ended: Vec::new(),
             call_ends: None,
+            lost,
         };
         // A switch a stop cut short is let go: what it wrote goes, and the
         // bot's turns go on in the family it is in.
@@ -17004,6 +17031,32 @@ impl Database {
             processes,
             next_after,
         })
+    }
+    /// The background commands this open found lost, once: their output,
+    /// if their files hold any, goes in with `lost_output`.
+    pub fn take_lost(&mut self) -> Vec<LostRow> {
+        std::mem::take(&mut self.lost)
+    }
+    /// Lost command `id`'s result, `result`, now with the output its files
+    /// held, and those files, `files`, as a finished command's are kept.
+    pub fn lost_output(&mut self, id: i64, result: &Value, files: &[(&str, String)]) -> Result<()> {
+        let tx = self.conn.savepoint()?;
+        let found: Option<(i64, String)> = tx
+            .prepare_cached(
+                "UPDATE processes SET result=? WHERE id=? AND status='lost' RETURNING turn,call_id",
+            )?
+            .query_row(params![result.to_string(), id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((turn, call_id)) = found else {
+            return Ok(());
+        };
+        for (stream, file) in files {
+            artifact::put_file(&tx, turn, &call_id, stream, file)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
     /// The outcome and its overflow become visible in one transaction.
     /// `failed` is whoever ran it saying the call failed, never read back
