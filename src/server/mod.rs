@@ -12202,7 +12202,9 @@ mod tests {
             )
         })
         .await;
-        (read.unwrap(), write.unwrap(), carried.unwrap().unwrap());
+        read.unwrap();
+        write.unwrap();
+        carried.unwrap().unwrap();
         // A job no request asked for names no one.
         store.read("pack", slow).await.unwrap();
         let slow = store.counters().slow();

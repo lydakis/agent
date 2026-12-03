@@ -4061,6 +4061,53 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// A store whose every step to the current schema only adds is migrated
+/// with no copy: 116 -> 117 adds two columns to `answers`, which
+/// release/store_down.py drops again. A step that does more is copied
+/// before, as above.
+#[test]
+fn a_store_whose_steps_only_add_is_migrated_with_no_copy() {
+    let folder = std::env::temp_dir().join(format!("agent-adds-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("state.sqlite");
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    }
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE answers DROP COLUMN parent; ALTER TABLE answers DROP COLUMN audit;
+             PRAGMA user_version=116;",
+        )
+        .unwrap();
+    drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    let at: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    let added: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('answers') WHERE name IN ('parent','audit')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let bots: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bots", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((at, added, bots), (Database::SCHEMA, 2, 1));
+    let copies: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".backup"))
+        .collect();
+    assert_eq!(copies, Vec::<String>::new());
+    drop(conn);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn a_store_that_cannot_be_copied_is_not_migrated() {
     let path = store_at_77("backup-fails");
