@@ -1369,9 +1369,11 @@ impl Attempt {
         let request = format!("wf-{}-{key}", plan.id);
         if let Some(told) = told {
             let config = agent_client::config::load().unwrap_or_default();
-            let info = match crate::project::read(&plan.roles) {
-                Ok(info) => info,
-                Err(why) => return failed(why),
+            // A project file it cannot read makes nothing, as a task's
+            // start fails on it, and recovers only a worker this call made.
+            let (info, unread) = match crate::project::read(&plan.roles) {
+                Ok(info) => (info, None),
+                Err(why) => (Value::Null, Some(why)),
             };
             let (model, effort, speed) = picks(&info, &config, asked, told.model.clone(), plan);
             let taken = told.disallowed_tools.as_deref();
@@ -1396,7 +1398,8 @@ impl Attempt {
             // makes nothing, and recovers only a worker this call made.
             let refused = (told.sandbox.as_deref())
                 .and_then(|mode| agent_client::policy::with_sandbox(&mut settings, mode).err())
-                .map(|why| format!("invalid_setting: {why}"));
+                .map(|why| format!("invalid_setting: {why}"))
+                .or(unread);
             if let Some(ttl) = agent_client::policy::cache_ttl(&model) {
                 settings.insert("cache_ttl".into(), json!(ttl));
             }
