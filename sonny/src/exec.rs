@@ -788,9 +788,24 @@ enum Runs {
 }
 
 /// Arguments sent with a step that is only recorded: whole up to
-/// [`RECORD_BYTES`], else `{"cut": FIRST}`, the first characters the
-/// audit trail keeps of them.
-const RECORD_BYTES: usize = 4 * 1024;
+/// [`RECORD_BYTES`], as the agent's history keeps them, else
+/// `{"cut": FIRST}`, the first characters the audit trail keeps of them,
+/// well inside what the daemon takes of a step's.
+const RECORD_BYTES: usize = 512 * 1024;
+/// The most of what a script read of a step that goes with its end, for
+/// the agent's history: the rest is cut, well inside what the daemon takes.
+const STEP_OUTPUT: usize = 512 * 1024;
+/// `text`, cut to at most `most` bytes at a character's edge.
+fn cut_to(mut text: String, most: usize) -> String {
+    if text.len() > most {
+        let mut end = most;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
 fn recorded(arguments: Value) -> Value {
     let text = arguments.to_string();
     if text.len() <= RECORD_BYTES {
@@ -872,6 +887,22 @@ fn stepped(reply: &Value) -> crate::mcp::Called {
     let is_error = reply["failed"] == true;
     let json = json!({"content": content, "isError": is_error}).to_string();
     crate::mcp::Called { json, is_error }
+}
+
+/// The words a script read from `called`: its text blocks, a line each,
+/// as its step is kept in the agent's history. Pictures are left out.
+fn words_read(called: &Result<crate::mcp::Called, String>) -> String {
+    let called = match called {
+        Ok(called) => called,
+        Err(error) => return error.clone(),
+    };
+    let Ok(result) = serde_json::from_str::<Value>(&called.json) else {
+        return called.json.clone();
+    };
+    let texts = (result["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str());
+    texts.collect::<Vec<_>>().join("\n")
 }
 
 /// An answer of parts, `[{type: "text", text} | {type: "image",
@@ -1216,7 +1247,8 @@ impl Steps {
         let called = ran
             .map(|reply| stepped(&reply))
             .map_err(|(code, detail)| format!("tools.{name} on {machine}: {code}: {detail}"));
-        self.ran(step, !matches!(&called, Ok(called) if !called.is_error))
+        let failed = !matches!(&called, Ok(called) if !called.is_error);
+        self.ran_saying(step, failed, Some(words_read(&called)))
             .await;
         called
     }
@@ -1225,7 +1257,17 @@ impl Steps {
     /// allowed, as Sonny runs the model's own call of it, within the time
     /// the tool declares for its answer: its output, or its error as the
     /// daemon gives a call's to the model, as an MCP `CallToolResult`.
-    async fn run_own(&self, name: &str, arguments: Value) -> Result<crate::mcp::Called, String> {
+    ///
+    /// Its call is the step, `CALL/STEP`, as the agent's history keeps it,
+    /// so what the person's window draws of it (a question, a note) is
+    /// the step's own; one that takes steps of its own runs as its script's
+    /// call, whose steps they are.
+    async fn run_own(
+        &self,
+        name: &str,
+        step: &str,
+        arguments: Value,
+    ) -> Result<crate::mcp::Called, String> {
         let (
             Some(own),
             Via::Daemon {
@@ -1235,11 +1277,21 @@ impl Steps {
         else {
             return Err(format!("tools.{name} runs only for the agent's own calls"));
         };
-        let expire = (own.tools.iter())
-            .find(|tool| tool["name"] == name)
-            .and_then(|tool| tool["expire_ms"].as_u64())
+        let declared = own.tools.iter().find(|tool| tool["name"] == name);
+        // One the daemon answers with a fixed result answers the script so.
+        if let Some(result) = declared
+            .filter(|tool| tool["answered_by"].is_null())
+            .and_then(|tool| tool["result"].as_str())
+        {
+            return Ok(stepped(&json!({"output": result, "failed": false})));
+        }
+        let expire = (declared.and_then(|tool| tool["expire_ms"].as_u64()))
             .unwrap_or(ANSWER_EXPIRE.as_millis() as u64);
-        let call = json!({"bot": bot, "turn": turn, "call_id": call_id, "name": name,
+        let id = match declared.is_some_and(|tool| tool["steps"] == true) {
+            true => call_id.clone(),
+            false => format!("{call_id}/{step}"),
+        };
+        let call = json!({"bot": bot, "turn": turn, "call_id": id, "name": name,
             "arguments": arguments, "expires_ms": now_ms() + expire});
         let reply = match (own.run)(call).await {
             Ok(Value::String(text)) => json!({"output": text, "failed": false}),
@@ -1282,6 +1334,13 @@ impl Steps {
     /// Tell the agent how an allowed step ended, so its judge counts it
     /// among the calls done. Its turn may be gone by then: nothing to tell.
     pub async fn ran(&self, step: String, failed: bool) {
+        self.ran_saying(step, failed, None).await
+    }
+
+    /// [`Steps::ran`], with what the script read of the step, which its
+    /// daemon keeps with the step in the agent's history. A step run for
+    /// another machine's agent tells only how it ended.
+    pub async fn ran_saying(&self, step: String, failed: bool, said: Option<String>) {
         match &self.via {
             Via::Daemon {
                 client,
@@ -1289,8 +1348,11 @@ impl Steps {
                 turn,
                 call_id,
             } => {
-                let ran = json!({"bot": bot, "turn": turn, "call_id": call_id,
+                let mut ran = json!({"bot": bot, "turn": turn, "call_id": call_id,
                     "step": step, "failed": failed});
+                if let Some(said) = said {
+                    ran["output"] = json!(cut_to(said, STEP_OUTPUT));
+                }
                 let _ = client.request("step_result", ran).await;
             }
             Via::Link(asker) => asker.ran(step, failed).await,
@@ -3504,8 +3566,9 @@ impl Caller {
         drop(waiting);
         if let Some((steps, step)) = allowed {
             let failed = !matches!(&result, Ok(called) if !called.is_error);
+            let read = words_read(&result);
             self.host
-                .spawn(async move { steps.ran(step, failed).await });
+                .spawn(async move { steps.ran_saying(step, failed, Some(read)).await });
         }
         result
     }
@@ -3581,10 +3644,10 @@ impl Caller {
         *self.calls.lock().unwrap().entry(id.clone()).or_default() += 1;
         *counted = Some(id.clone());
         let waiting = self.clock.wait();
-        let running = Arc::clone(&steps);
+        let (running, ran) = (Arc::clone(&steps), step.clone());
         let call = Abort(
             self.host
-                .spawn(async move { running.run_own(&id, arguments).await }),
+                .spawn(async move { running.run_own(&id, &ran, arguments).await }),
         );
         let result = call
             .await
@@ -3592,8 +3655,9 @@ impl Caller {
             .and_then(|called| called);
         drop(waiting);
         let failed = !matches!(&result, Ok(called) if !called.is_error);
+        let read = words_read(&result);
         self.host
-            .spawn(async move { steps.ran(step, failed).await });
+            .spawn(async move { steps.ran_saying(step, failed, Some(read)).await });
         result
     }
 }
@@ -3842,7 +3906,10 @@ mod tests {
     fn a_recorded_step_sends_only_the_start_of_large_arguments() {
         let small = json!({"text": "hello"});
         assert_eq!(recorded(small.clone()), small);
-        let large = json!({"content": "x".repeat(64 * 1024)});
+        // Whole as history keeps them, up to its bound.
+        let kept = json!({"content": "x".repeat(64 * 1024)});
+        assert_eq!(recorded(kept.clone()), kept);
+        let large = json!({"content": "x".repeat(RECORD_BYTES)});
         let sent = recorded(large.clone());
         let cut = sent["cut"].as_str().unwrap();
         assert_eq!(cut.chars().count(), 256);
@@ -4151,9 +4218,9 @@ mod tests {
                 tokio::spawn(async move {
                     // The daemon refuses one of its tools that runs only
                     // as a direct call as a step, in its own words.
-                    if request["op"] == "run_step" && request["name"] == "history" {
+                    if request["op"] == "run_step" && request["name"] == "wait" {
                         let reply = json!({"id": request["id"], "error": "invalid_step",
-                            "detail": "history runs only as a direct call: a history reader"});
+                            "detail": "wait runs only as a direct call: the script tool's second half"});
                         let mut write = write.lock().await;
                         write
                             .write_all(format!("{reply}\n").as_bytes())
@@ -4168,7 +4235,7 @@ mod tests {
                             {"name": "shell", "description": "Run a command.", "step": true,
                                 "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
                                     "required": ["command"]}},
-                            {"name": "history", "description": "Read a turn.", "step": false,
+                            {"name": "wait", "description": "Wait on handles.", "step": false,
                                 "parameters": {"type": "object"}}]}),
                         _ if request["op"] == "run_step" => json!({"failed": false,
                             "output": format!("ran {}", request["arguments"]["command"].as_str().unwrap_or_default())}),
@@ -4432,8 +4499,8 @@ text("done");"#;
     }
 
     /// Sonny's own tools as an agent declared them, as a script calls
-    /// them: `memory`, `follows`, `start_task` and `remove_task`, with
-    /// `ask` and `workflow` run only as the model's call. Each call it is
+    /// them: `memory`, `follows`, `start_task`, `remove_task` and `ask`,
+    /// with `exec` run only as the model's call. Each call it is
     /// run with is sent on, and answered with its name, or refused for a
     /// follow of `nothing`.
     fn sonny_own(ran: tokio::sync::mpsc::UnboundedSender<Value>) -> Own {
@@ -4455,9 +4522,10 @@ text("done");"#;
                 follows,
                 start,
                 tool(crate::served::REMOVE),
+                tool(crate::asks::TOOL),
             ]
             .into(),
-            held: [crate::asks::TOOL, crate::served::WORKFLOW]
+            held: [crate::served::EXEC]
                 .map(|name| (name.to_owned(), crate::served::direct_only(name).unwrap()))
                 .into(),
             run: Arc::new(move |call: Value| {
@@ -4493,7 +4561,7 @@ const followed = await tools.follows({add: "ci"});
 text(`${followed.content[0].text} ${followed.isError}`);
 const refused = await tools.follows({add: "nothing"});
 text(`${refused.content[0].text} ${refused.isError}`);
-text(["memory", "follows", "ask", "workflow"].map(n => ALL_TOOLS.some(t => t.name === n)).join(","));"#;
+text(["memory", "follows", "ask", "exec"].map(n => ALL_TOOLS.some(t => t.name === n)).join(","));"#;
         let said = run(
             &hub,
             Some(&dir),
@@ -4511,7 +4579,7 @@ text(["memory", "follows", "ask", "workflow"].map(n => ALL_TOOLS.some(t => t.nam
             said.ends_with(
                 "Output:\ndid memory false\ndid follows false\n\
                  {\"detail\":\"nothing to follow\",\"error\":\"follow_refused\"} true\n\
-                 true,true,false,false"
+                 true,true,true,false"
             ),
             "{said}"
         );
@@ -4527,18 +4595,22 @@ text(["memory", "follows", "ask", "workflow"].map(n => ALL_TOOLS.some(t => t.nam
             (
                 &called[0]["bot"],
                 &called[0]["turn"],
-                &called[0]["call_id"],
                 &called[0]["name"],
                 &called[0]["arguments"]
             ),
             (
                 &json!("shop.lead"),
                 &json!(7),
-                &json!("c1"),
                 &json!("memory"),
                 &json!({"save": "the build is make"})
             )
         );
+        // The call is the step, as the agent's history keeps it; one that
+        // takes steps of its own runs as the script's call, whose steps
+        // they are.
+        let memory = called[0]["call_id"].as_str().unwrap();
+        assert!(memory.starts_with("c1/"), "{memory}");
+        assert_eq!(called[1]["call_id"], "c1");
         let left = called[0]["expires_ms"]
             .as_u64()
             .unwrap()
@@ -4592,6 +4664,19 @@ text(["memory", "follows", "ask", "workflow"].map(n => ALL_TOOLS.some(t => t.nam
                 (steps_of[2], &json!(true))
             ]
         );
+        // With what the script read of it, which the agent's history keeps.
+        let read: Vec<&Value> = (told.iter())
+            .filter(|s| s["op"] == "step_result")
+            .map(|s| &s["output"])
+            .collect();
+        assert_eq!(
+            read,
+            [
+                &json!("did memory"),
+                &json!("did follows"),
+                &json!("{\"detail\":\"nothing to follow\",\"error\":\"follow_refused\"}")
+            ]
+        );
         hub.stop().await;
     }
 
@@ -4625,13 +4710,13 @@ text(r.content.map(c => c.type === "image" ? `${c.type} ${c.mimeType} ${c.data}`
     }
 
     #[tokio::test]
-    async fn tools_that_run_only_as_direct_calls_stay_out_of_scripts() {
+    async fn a_script_inside_a_script_and_the_daemon_s_direct_tools_stay_out() {
         let dir = scratch("sonny-direct");
         let hub = hub(&dir).await;
         let (client, mut steps) = gate(&dir, Duration::ZERO, None).await;
         let (ran, mut runs) = tokio::sync::mpsc::unbounded_channel();
         let asker = Steps::new(client, "shop.lead".into(), 7, "c1".into()).with_own(sonny_own(ran));
-        let script = r#"for (const name of ["workflow", "ask", "history", "exec", "plan"]) {
+        let script = r#"for (const name of ["exec", "wait", "plan"]) {
   try { await tools[name]({}); text(`${name} ran`); } catch (e) { text(e.message); }
 }"#;
         let said = run(
@@ -4651,13 +4736,11 @@ text(r.content.map(c => c.type === "image" ? `${c.type} ${c.mimeType} ${c.data}`
         assert_eq!(
             output.lines().collect::<Vec<_>>(),
             [
-                "tools.workflow runs only as a direct call: a workflow runs scripts of its own",
-                "tools.ask runs only as a direct call: the person's window draws it from the \
-                 call itself, which a script's step is not",
+                "tools.exec runs only as a direct call: a script runs no script inside it; \
+                 do that work in this one",
                 // The daemon's own words for its own.
-                "history runs only as a direct call: a history reader",
+                "wait runs only as a direct call: the script tool's second half",
                 // Not declared by this agent: none of its tools.
-                "tools.exec is not a tool; ALL_TOOLS lists them",
                 "tools.plan is not a tool; ALL_TOOLS lists them",
             ],
             "{said}"
@@ -4732,7 +4815,7 @@ text(`${started.content[0].text} ${started.isError}`);"#;
         let asker = Steps::new(client, "shop.lead".into(), 7, "c1".into());
         let script = r#"const r = await tools.shell({command: "ls"});
 text(`${r.content[0].text} ${r.isError}`);
-text(ALL_TOOLS.some(t => t.name === "history"));"#;
+text(ALL_TOOLS.some(t => t.name === "wait"));"#;
         let said = run(
             &hub,
             Some(&dir),

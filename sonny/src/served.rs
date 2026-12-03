@@ -1960,21 +1960,13 @@ async fn run_call(
 }
 
 /// Why one of Sonny's tools runs only as the model's own call, never as a
-/// step of a script: a script runs none inside it, and the person's
-/// window draws the rest from the call itself in the agent's history,
-/// which a step is not. `None` for one a script calls.
+/// step of a script: a script runs no script inside it, since its daemon
+/// takes steps only of the model's own call, and the script does that
+/// work itself. `None` for one a script calls: every other, whose step
+/// the agent's history keeps for the person's window to draw.
 pub fn direct_only(name: &str) -> Option<&'static str> {
     match name {
-        EXEC => Some("a script runs no script inside it"),
-        WORKFLOW => Some("a workflow runs scripts of its own"),
-        crate::asks::TOOL
-        | crate::asks::CLOSE
-        | crate::plan::TOOL
-        | crate::margin::TOOL
-        | crate::live::TOOL
-        | crate::reactions::TOOL => {
-            Some("the person's window draws it from the call itself, which a script's step is not")
-        }
+        EXEC => Some("a script runs no script inside it; do that work in this one"),
         _ => None,
     }
 }
@@ -2019,13 +2011,15 @@ fn own(host: &Arc<Host>, record: &Value) -> crate::exec::Own {
             tools.push(tool.clone());
         }
     }
-    // Sonny's tools Sonny declares with a fixed result are drawn from the
-    // call too: none of Sonny's is answered elsewhere.
-    for tool in declared().filter(|tool| tool["answered_by"].is_null()) {
-        let name = tool["name"].as_str().unwrap_or_default();
-        if let Some(why) = direct_only(name) {
-            held.push((name.to_owned(), why));
-        }
+    // Sonny's tools Sonny declares with a fixed result (the plan) answer a
+    // script with it, as the daemon answers the model's call.
+    let fixed = crate::declared::tools(Role::LEAD);
+    let sonny_s = |tool: &&Value| fixed.iter().any(|mine| mine["name"] == tool["name"]);
+    for tool in declared()
+        .filter(|tool| tool["answered_by"].is_null())
+        .filter(sonny_s)
+    {
+        tools.push(tool.clone());
     }
     // What the tools were read from: the declared tools, those a gate
     // keeps apart, and the allowed list that narrows them.
@@ -4710,13 +4704,17 @@ mod tests {
         let names: Vec<&str> = (mine.tools.iter())
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        for name in [START, REMOVE, PROJECT, FOLLOWS, SHOW, AUTOMATIONS, MEMORY] {
-            assert!(names.contains(&name), "{name} in {names:?}");
-        }
-        for name in [EXEC, WORKFLOW, "notes"] {
-            assert!(!names.contains(&name), "{name} in {names:?}");
-        }
+        // Every one of Sonny's, those the window draws from the call and
+        // the plan's fixed result included, but a script inside a script.
         for name in [
+            START,
+            REMOVE,
+            PROJECT,
+            FOLLOWS,
+            SHOW,
+            AUTOMATIONS,
+            MEMORY,
+            WORKFLOW,
             crate::asks::TOOL,
             crate::asks::CLOSE,
             crate::plan::TOOL,
@@ -4724,12 +4722,13 @@ mod tests {
             crate::live::TOOL,
             crate::reactions::TOOL,
         ] {
-            assert!(!names.contains(&name), "{name} in {names:?}");
-            assert!(
-                mine.held.iter().any(|(held, _)| held == name),
-                "{name} held"
-            );
+            assert!(names.contains(&name), "{name} in {names:?}");
         }
+        for name in [EXEC, "notes"] {
+            assert!(!names.contains(&name), "{name} in {names:?}");
+        }
+        let held: Vec<&str> = mine.held.iter().map(|(held, _)| held.as_str()).collect();
+        assert_eq!(held, [EXEC]);
         // A tool that takes steps of its own, under a gate that does not
         // judge scripts, runs only as its own call there; under the gate
         // that judges both, a script calls it.

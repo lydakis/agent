@@ -374,11 +374,19 @@ pub async fn walk(
             }
             next += items.len();
             for entry in &items {
-                let turn = entry["node"].as_i64().and_then(|node| turns.get(&node));
-                if let Some(turn) = turn
-                    && visit(*turn, entry)
-                {
+                let Some(turn) = entry["node"].as_i64().and_then(|node| turns.get(&node)) else {
+                    continue;
+                };
+                if visit(*turn, entry) {
                     return Ok(());
+                }
+                // The steps its calls' scripts ran, before it, newest
+                // first, each an entry of its own at its node.
+                let steps = crate::needs::steps_before(client, bot, entry).await;
+                for item in steps.into_iter().rev() {
+                    if visit(*turn, &json!({"node": entry["node"], "item": item})) {
+                        return Ok(());
+                    }
                 }
             }
         }

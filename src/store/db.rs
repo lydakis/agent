@@ -3251,6 +3251,266 @@ pub struct Database {
     calls_ended: Vec<(i64, String)>,
     /// Where an answered call's end is told: the daemon's steps of it.
     call_ends: Option<CallEnds>,
+    /// The daemon steps of calls still running, as they were asked and
+    /// how they ended, written to `step_calls` with their call's end.
+    held_steps: HeldSteps,
+}
+/// A savepoint whose statements are kept prepared, for the writes every
+/// daemon step makes: one rusqlite opens parses its SQL each time. Rolled
+/// back unless committed, as one rusqlite opens is.
+struct Quick<'a> {
+    conn: &'a Connection,
+    done: bool,
+}
+impl<'a> Quick<'a> {
+    fn savepoint(conn: &'a Connection) -> Result<Self> {
+        conn.prepare_cached("SAVEPOINT quick")?.execute([])?;
+        Ok(Self { conn, done: false })
+    }
+    fn commit(mut self) -> Result<()> {
+        self.conn.prepare_cached("RELEASE quick")?.execute([])?;
+        self.done = true;
+        Ok(())
+    }
+}
+impl std::ops::Deref for Quick<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+impl Drop for Quick<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.conn.execute_batch("ROLLBACK TO quick; RELEASE quick");
+        }
+    }
+}
+/// The most bytes of daemon steps held for their calls' ends: past it,
+/// the ended ones are written at once, as their calls' ends would.
+const HELD_STEP_BYTES: usize = 32 << 20;
+/// What a call's daemon steps were asked and how they ended, held from
+/// each step's start till its call ends, which writes the call's ended
+/// steps to `step_calls` in one go: keeping each as it ended would add a
+/// write to every step's commit. A daemon that stops without its store
+/// closing loses the steps of calls still running; their rows in the
+/// audit trail and their events stay.
+#[derive(Default)]
+struct HeldSteps {
+    /// By turn, then call: its steps, in the order they started.
+    turns: HashMap<i64, HashMap<String, Vec<HeldStep>>>,
+    /// The steps held, and their words' bytes.
+    steps: usize,
+    bytes: usize,
+    /// What to undo, newest last, if what changed them does not commit.
+    undo: Vec<HeldUndo>,
+}
+/// One step, its words in one piece: one allocation a step, where one for
+/// each part would multiply what memory holds.
+struct HeldStep {
+    audit: i64,
+    /// Its id (`CALL/STEP`), tool, arguments and, once it ended, its
+    /// output, one after another.
+    text: String,
+    /// Where its tool, its arguments and its output start in `text`.
+    at: [u32; 3],
+    /// Once it ended: whether it failed.
+    failed: Option<bool>,
+}
+enum HeldUndo {
+    Started(i64, String, i64),
+    Ended(i64, String, i64),
+    Taken(i64, String, Vec<HeldStep>),
+}
+/// Which held steps to write.
+enum HeldOf<'a> {
+    /// Every ended step of call `CALL`.
+    Call(&'a str),
+    /// Step `CALL/STEP`, once ended.
+    Step(&'a str),
+    /// Every ended step of the turn.
+    Turn,
+}
+impl HeldStep {
+    fn id(&self) -> &str {
+        &self.text[..self.at[0] as usize]
+    }
+    fn name(&self) -> &str {
+        &self.text[self.at[0] as usize..self.at[1] as usize]
+    }
+    fn arguments(&self) -> &str {
+        &self.text[self.at[1] as usize..self.at[2] as usize]
+    }
+    /// Its output, once it ended.
+    fn output(&self) -> Option<&str> {
+        self.failed.map(|_| &self.text[self.at[2] as usize..])
+    }
+}
+impl HeldSteps {
+    /// Daemon step `id` (`CALL/STEP`) of `turn` started, allowed as audit
+    /// row `audit`.
+    fn start(&mut self, turn: i64, id: &str, audit: i64, name: &str, arguments: &str) {
+        let Some(call) = step_parent(id) else {
+            return;
+        };
+        let mut text = String::with_capacity(id.len() + name.len() + arguments.len());
+        text.push_str(id);
+        text.push_str(name);
+        text.push_str(arguments);
+        let at = [
+            id.len() as u32,
+            (id.len() + name.len()) as u32,
+            text.len() as u32,
+        ];
+        self.steps += 1;
+        self.bytes += text.len();
+        let calls = self.turns.entry(turn).or_default();
+        match calls.get_mut(call) {
+            Some(steps) => steps.push(HeldStep {
+                audit,
+                text,
+                at,
+                failed: None,
+            }),
+            None => {
+                calls.insert(
+                    call.to_owned(),
+                    vec![HeldStep {
+                        audit,
+                        text,
+                        at,
+                        failed: None,
+                    }],
+                );
+            }
+        }
+        self.undo
+            .push(HeldUndo::Started(turn, call.to_owned(), audit));
+    }
+    /// Daemon step `id` of `turn` ended: `output`, as its script read it.
+    fn end(&mut self, turn: i64, id: &str, output: &str, failed: bool) {
+        let Some(call) = step_parent(id) else {
+            return;
+        };
+        let Some(steps) = self
+            .turns
+            .get_mut(&turn)
+            .and_then(|calls| calls.get_mut(call))
+        else {
+            return;
+        };
+        // Most often the newest: a call runs one daemon step at a time.
+        let Some(step) = steps.iter_mut().rev().find(|step| step.id() == id) else {
+            return;
+        };
+        if step.failed.is_none() {
+            step.text.push_str(output);
+            step.failed = Some(failed);
+            self.bytes += output.len();
+            self.undo
+                .push(HeldUndo::Ended(turn, call.to_owned(), step.audit));
+        }
+    }
+    /// Whether any step of call `call` of `turn` is held.
+    fn any(&self, turn: i64, call: &str) -> bool {
+        (self.turns.get(&turn))
+            .and_then(|calls| calls.get(call))
+            .is_some_and(|steps| !steps.is_empty())
+    }
+    /// Take out the ended steps of `turn` that `which` names, or of every
+    /// turn when `None`.
+    fn take(&mut self, turn: Option<i64>, which: HeldOf) -> Vec<(i64, &HeldStep)> {
+        let start = self.undo.len();
+        let turns: Vec<i64> = match turn {
+            Some(turn) => vec![turn],
+            None => self.turns.keys().copied().collect(),
+        };
+        for turn in turns {
+            let Some(calls) = self.turns.get_mut(&turn) else {
+                continue;
+            };
+            let named: Vec<String> = match which {
+                HeldOf::Call(call) => vec![call.to_owned()],
+                HeldOf::Step(id) => step_parent(id).map(str::to_owned).into_iter().collect(),
+                HeldOf::Turn => calls.keys().cloned().collect(),
+            };
+            for call in named {
+                let Some(steps) = calls.get_mut(&call) else {
+                    continue;
+                };
+                let (ended, running): (Vec<HeldStep>, Vec<HeldStep>) =
+                    std::mem::take(steps).into_iter().partition(|step| {
+                        step.failed.is_some()
+                            && match which {
+                                HeldOf::Step(id) => step.id() == id,
+                                _ => true,
+                            }
+                    });
+                *steps = running;
+                if steps.is_empty() {
+                    calls.remove(&call);
+                }
+                if !ended.is_empty() {
+                    self.steps -= ended.len();
+                    self.bytes -= ended.iter().map(|step| step.text.len()).sum::<usize>();
+                    self.undo.push(HeldUndo::Taken(turn, call, ended));
+                }
+            }
+            if calls.is_empty() {
+                self.turns.remove(&turn);
+            }
+        }
+        let mut taken: Vec<(i64, &HeldStep)> = (self.undo[start..].iter())
+            .flat_map(|undo| match undo {
+                HeldUndo::Taken(turn, _, steps) => steps.iter().map(|step| (*turn, step)).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        taken.sort_unstable_by_key(|(_, step)| step.audit);
+        taken
+    }
+    /// Put back what changed since the undo log held `mark` entries.
+    fn undo_to(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            let undo = self.undo.pop().expect("longer than mark");
+            let (turn, call) = match &undo {
+                HeldUndo::Started(turn, call, _)
+                | HeldUndo::Ended(turn, call, _)
+                | HeldUndo::Taken(turn, call, _) => (*turn, call.clone()),
+            };
+            let calls = self.turns.entry(turn).or_default();
+            let steps = calls.entry(call.clone()).or_default();
+            match undo {
+                HeldUndo::Started(_, _, audit) => {
+                    if let Some(at) = steps.iter().rposition(|step| step.audit == audit) {
+                        let step = steps.remove(at);
+                        self.steps -= 1;
+                        self.bytes -= step.text.len();
+                    }
+                }
+                HeldUndo::Ended(_, _, audit) => {
+                    if let Some(step) = steps.iter_mut().find(|step| step.audit == audit)
+                        && step.failed.take().is_some()
+                    {
+                        let words = step.at[2] as usize;
+                        self.bytes -= step.text.len() - words;
+                        step.text.truncate(words);
+                    }
+                }
+                HeldUndo::Taken(_, _, taken) => {
+                    self.steps += taken.len();
+                    self.bytes += taken.iter().map(|step| step.text.len()).sum::<usize>();
+                    steps.extend(taken);
+                }
+            }
+            if steps.is_empty() {
+                calls.remove(&call);
+            }
+            if calls.is_empty() {
+                self.turns.remove(&turn);
+            }
+        }
+    }
 }
 /// Told each answered call that ended, by turn and id, from the storage
 /// worker, before any job of the group that ended it is answered.
@@ -4160,7 +4420,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 117;
+    pub const SCHEMA: i32 = 118;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -4210,6 +4470,7 @@ impl Database {
             stepped: Vec::new(),
             steps_gone: Vec::new(),
             steps_ended: HashMap::new(),
+            held_steps: HeldSteps::default(),
             files_gone: Vec::new(),
             calls_ended: Vec::new(),
             call_ends: None,
@@ -4525,6 +4786,13 @@ impl Database {
                 step_of TEXT NOT NULL, bot TEXT NOT NULL, audit INTEGER, started_ms INTEGER NOT NULL,
                 ended_ms INTEGER, PRIMARY KEY(turn,call_id)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS steps_running ON steps(turn,call_id) WHERE ended_ms IS NULL;
+            CREATE TABLE IF NOT EXISTS step_calls(id INTEGER PRIMARY KEY, turn INTEGER NOT NULL,
+                call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, output TEXT,
+                failed INTEGER);
+            CREATE UNIQUE INDEX IF NOT EXISTS step_calls_call ON step_calls(turn,call_id);
+            CREATE TABLE IF NOT EXISTS stepped_calls(node INTEGER NOT NULL, call_id TEXT NOT NULL,
+                turn INTEGER NOT NULL, PRIMARY KEY(node,call_id)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS stepped_calls_turn ON stepped_calls(turn);
             CREATE TABLE IF NOT EXISTS bot_sequence(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 last_id INTEGER NOT NULL CHECK(last_id>=0));
             INSERT OR IGNORE INTO bot_sequence VALUES (1,0);
@@ -4735,6 +5003,7 @@ impl Database {
             stepped: Vec::new(),
             steps_gone: Vec::new(),
             steps_ended: HashMap::new(),
+            held_steps: HeldSteps::default(),
             files_gone: Vec::new(),
             calls_ended: Vec::new(),
             call_ends: None,
@@ -4854,6 +5123,7 @@ impl Database {
             self.abandon_group()?;
         }
         self.live_before.clear();
+        self.held_steps.undo.clear();
         // IMMEDIATE takes the write lock here, where SQLite waits out the
         // busy timeout for it. A group that read first and asked later would
         // get SQLITE_BUSY at once if the reader held the lock at that moment,
@@ -4874,6 +5144,7 @@ impl Database {
             self.calls_ended.len(),
         );
         let announced = self.outcomes.len();
+        let held = self.held_steps.undo.len();
         let done = work(self);
         if done.is_ok() {
             self.conn.execute_batch("RELEASE atomic")?;
@@ -4887,9 +5158,28 @@ impl Database {
             self.calls_ended.truncate(ended);
             self.outcomes.truncate(announced);
             self.restore_steps(gone);
+            self.held_steps.undo_to(held);
             self.recount_pending()?;
         }
         done
+    }
+    /// Where a job starts, for [`Database::job_failed`].
+    pub fn job_mark(&self) -> usize {
+        self.held_steps.undo.len()
+    }
+    /// The job started at `mark` failed, and its writes with it: what it
+    /// held goes back to what it was.
+    pub fn job_failed(&mut self, mark: usize) {
+        self.held_steps.undo_to(mark);
+    }
+    /// Write the ended steps held for calls still running, as their calls'
+    /// ends would: the store is closing.
+    pub fn keep_held_steps(&mut self) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        write_steps(&tx, &self.held_steps.take(None, HeldOf::Turn))?;
+        tx.commit()?;
+        self.held_steps.undo.clear();
+        Ok(())
     }
     /// Whether the group's transaction is still open. A full disk or an I/O
     /// error can make SQLite roll back the whole transaction mid-job.
@@ -4911,6 +5201,7 @@ impl Database {
         self.shared.forget_changed();
         self.live_before.clear();
         self.steps_gone.clear();
+        self.held_steps.undo.clear();
         artifact::remove(&std::mem::take(&mut self.files_gone));
         Ok(())
     }
@@ -4973,6 +5264,7 @@ impl Database {
         self.calls_ended.clear();
         self.files_gone.clear();
         self.restore_steps(0);
+        self.held_steps.undo_to(0);
         self.pending_stale = true;
         for (turn, before) in self.live_before.drain() {
             match before {
@@ -11312,7 +11604,7 @@ impl Database {
             artifact::put_file(&tx, turn, call_id, stream, file)?;
         }
         let gone = match stepped {
-            true => drop_step_outputs(&tx, turn, call_id)?,
+            true => drop_step_outputs(&tx, &mut self.held_steps, turn, call_id)?,
             false => Vec::new(),
         };
         // A parked answer's pictures were kept for the result, which now
@@ -11372,6 +11664,9 @@ impl Database {
         let mut data = json!({"call_id":call_id,"node":head,"artifacts":artifacts});
         if outcome.failed {
             data["failed"] = json!(true);
+        }
+        if called_stepped(&tx, &self.held_steps, head, turn, call_id)? {
+            data["stepped"] = json!(true);
         }
         let cursor = event(&tx, &bot.name, Some(turn), "tool_completed", data.clone())?;
         let served = match reannounce_rest {
@@ -12353,7 +12648,8 @@ impl Database {
             .collect();
         if record || gates.is_empty() {
             let tx = self.conn.savepoint()?;
-            audit::insert(
+            let arguments = arguments.to_string();
+            let row = audit::insert(
                 &tx,
                 now_ms as i64,
                 bot.bot_id,
@@ -12365,8 +12661,9 @@ impl Database {
                 facts,
                 "nobody",
                 "unknown",
-                &arguments.to_string(),
+                &arguments,
             )?;
+            keep_step(&tx, row, turn, &id, tool, &arguments)?;
             tx.commit()?;
             return Ok(Stepped {
                 step: Step::Decided(json!({"call_id":id,"decision":"allow","approvals":[]})),
@@ -12539,7 +12836,7 @@ impl Database {
             );
         }
         let tx = self.conn.savepoint()?;
-        audit::insert(
+        let row = audit::insert(
             &tx,
             now_ms as i64,
             bot.bot_id,
@@ -12553,6 +12850,7 @@ impl Database {
             "unknown",
             &text,
         )?;
+        keep_step(&tx, row, turn, id, tool, &text)?;
         tx.commit()?;
         Ok(Stepped {
             step: Step::Decided(json!({"call_id":id,"decision":"allow","approvals":[]})),
@@ -12758,6 +13056,7 @@ impl Database {
         };
         let resumed = end_step(
             &tx,
+            &mut self.held_steps,
             &bot,
             turn,
             &request,
@@ -12793,6 +13092,7 @@ impl Database {
         let tx = self.conn.savepoint()?;
         let resumed = end_step(
             &tx,
+            &mut self.held_steps,
             &bot,
             turn,
             &request,
@@ -12995,7 +13295,7 @@ impl Database {
                 stepped,
             });
         }
-        let tx = self.conn.savepoint()?;
+        let tx = Quick::savepoint(&self.conn)?;
         let row = audit::insert(
             &tx,
             now_ms as i64,
@@ -13010,7 +13310,17 @@ impl Database {
             "unknown",
             &ask.arguments,
         )?;
-        step_started(&tx, &bot.name, turn, &id, call_id, row, now_ms)?;
+        step_started(
+            &tx,
+            &mut self.held_steps,
+            &bot.name,
+            turn,
+            &id,
+            call_id,
+            row,
+            now_ms,
+            (&ask.tool, &ask.arguments),
+        )?;
         if ask.tool == "shell" {
             pause_call(&tx, turn, call_id, now_ms)?;
         }
@@ -13071,10 +13381,11 @@ impl Database {
         now_ms: u64,
     ) -> Result<Option<Resumed>> {
         let parent = step_parent(id).ok_or(Error::new("invalid_step"))?;
-        let tx = self.conn.savepoint()?;
+        let tx = Quick::savepoint(&self.conn)?;
         let Some(bot) = step_ended(&tx, turn, id, outcome.failed, error, now_ms)? else {
             return Ok(None);
         };
+        (self.held_steps).end(turn, id, &outcome.words(), outcome.failed);
         let waiting: bool = tx
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM answers WHERE turn=? AND call_id=? AND output IS NULL)",
@@ -13088,9 +13399,15 @@ impl Database {
                 artifact::put_file(&tx, turn, id, stream, file)?;
             }
         } else {
-            // Its call ended while it ran: nothing of it is kept.
+            // Its call ended while it ran: nothing of it is kept but its
+            // place in its turn's history.
+            keep_steps(&tx, &mut self.held_steps, turn, HeldOf::Step(id))?;
             tx.prepare_cached("DELETE FROM steps WHERE turn=? AND call_id=?")?
                 .execute(params![turn, id])?;
+        }
+        // Held past their bound: written now, as their calls' ends would.
+        if self.held_steps.bytes > HELD_STEP_BYTES {
+            write_steps(&tx, &self.held_steps.take(None, HeldOf::Turn))?;
         }
         // Read only when its time runs again: a step that never stopped
         // it, such as a file's, costs one keyed update that changes nothing.
@@ -13129,6 +13446,7 @@ impl Database {
         call_id: &str,
         step: &str,
         failed: bool,
+        output: Option<&str>,
     ) -> Result<Value> {
         self.step_turn(name, turn, Some(call_id))?;
         let id = format!("{call_id}/{step}");
@@ -13185,11 +13503,16 @@ impl Database {
             .as_ref()
             .filter(|(_, _, outcome)| outcome == "unknown")
             .map(|(row, _, _)| *row);
-        if unfinished.is_some() || (gated && allowed && !done) {
+        // Every step told of here was allowed: what came of it is kept
+        // with it, whatever else is left to finish.
+        {
             let tx = self.conn.savepoint()?;
             if let Some(row) = unfinished {
                 audit::finish(&tx, row, epoch_ms(), failed)?;
             }
+            // What came of it, kept with it in its turn's history: the
+            // words its client says its script read.
+            step_kept_end(&tx, turn, &id, output.unwrap_or_default(), failed)?;
             if gated && allowed && !done {
                 let mut data = json!({"call_id":id,"step_of":call_id});
                 if failed {
@@ -13224,11 +13547,8 @@ impl Database {
     fn step_turn(&self, name: &str, turn: i64, call_id: Option<&str>) -> Result<()> {
         let status: Option<String> = self
             .conn
-            .query_row(
-                "SELECT status FROM turns WHERE id=? AND bot=?",
-                params![turn, name],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT status FROM turns WHERE id=? AND bot=?")?
+            .query_row(params![turn, name], |r| r.get(0))
             .optional()?;
         match status {
             None => fail("turn_not_found"),
@@ -14908,6 +15228,11 @@ impl Database {
         }
         Ok(refused)
     }
+    /// The daemon steps held for their calls' ends, and their bytes, for
+    /// `stats`.
+    pub fn held_steps(&self) -> (usize, usize) {
+        (self.held_steps.steps, self.held_steps.bytes)
+    }
     /// Planned calls announced and not yet started or denied, for `stats`.
     pub fn approval_requests(&self) -> i64 {
         self.approvals
@@ -15097,6 +15422,7 @@ impl Database {
             let parked = waiting.is_some();
             (head, entries) = close_unanswered(
                 &tx,
+                &self.held_steps,
                 &bot,
                 turn,
                 head,
@@ -15200,10 +15526,11 @@ impl Database {
                 .query_map([turn], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             for call in &calls {
-                outputs_gone.extend(drop_step_outputs(&tx, turn, call)?);
+                outputs_gone.extend(drop_step_outputs(&tx, &mut self.held_steps, turn, call)?);
             }
             // The ended steps of a call that ended unanswered with its turn,
             // an interrupted one's; a running step's row goes as it ends.
+            keep_steps(&tx, &mut self.held_steps, turn, HeldOf::Turn)?;
             tx.prepare_cached(
                 "DELETE FROM steps WHERE turn=?1 AND ended_ms IS NOT NULL
                  AND step_of NOT IN (SELECT call_id FROM answers WHERE turn=?1)",
@@ -15844,6 +16171,7 @@ impl Database {
         };
         let (mut entries, released) = release_unanswered(
             &tx,
+            &mut self.held_steps,
             &bot,
             turn,
             reason,
@@ -16044,6 +16372,7 @@ impl Database {
         let kept = kept(&tx, &bot, turn)?;
         let (_, released) = release_unanswered(
             &tx,
+            &mut self.held_steps,
             &bot,
             turn,
             "the daemon's process ended",
@@ -17353,7 +17682,7 @@ impl Database {
         let tx = self.conn.savepoint()?;
         tx.prepare_cached("DELETE FROM answers WHERE turn=? AND call_id=?")?
             .execute(params![turn, call_id])?;
-        let gone = drop_step_outputs(&tx, turn, &call_id)?;
+        let gone = drop_step_outputs(&tx, &mut self.held_steps, turn, &call_id)?;
         lifted_ended(&tx, process, &result, failed, outcome)?;
         tx.commit()?;
         self.forget_files(gone);
@@ -17576,7 +17905,7 @@ impl Database {
         }
         tx.prepare_cached("DELETE FROM answers WHERE turn=? AND call_id=?")?
             .execute(params![turn, call_id])?;
-        let gone = drop_step_outputs(&tx, turn, &call_id)?;
+        let gone = drop_step_outputs(&tx, &mut self.held_steps, turn, &call_id)?;
         lifted_ended(&tx, process, &result, true, outcome)?;
         tx.commit()?;
         self.forget_files(gone);
@@ -18467,6 +18796,7 @@ impl Database {
                 }
                 // A step still running keeps its row until it ends, which
                 // finds its call gone and drops it.
+                keep_steps(&tx, &mut self.held_steps, *turn, HeldOf::Turn)?;
                 tx.prepare_cached("DELETE FROM steps WHERE turn=? AND ended_ms IS NOT NULL")?
                     .execute([turn])?;
                 events += tx
@@ -18485,6 +18815,24 @@ impl Database {
                 return Ok(out);
             }
         }
+        // Then the steps its turns kept, a few pieces' worth a job, since a
+        // turn's script may have taken thousands.
+        let most = piece * 64;
+        let steps = tx
+            .prepare_cached(
+                "DELETE FROM step_calls WHERE id IN (SELECT s.id FROM turns t
+                    JOIN step_calls s ON s.turn=t.id WHERE t.bot=?1 LIMIT ?2)",
+            )?
+            .execute(params![name, most])?;
+        if steps as i64 == most {
+            out["step_calls"] = json!(steps);
+            tx.commit()?;
+            return Ok(out);
+        }
+        tx.prepare_cached(
+            "DELETE FROM stepped_calls WHERE turn IN (SELECT id FROM turns WHERE bot=?1)",
+        )?
+        .execute(params![name])?;
         // Then the turn rows, the messages they opened with, and what
         // remains keyed by the bot alone.
         let has_messages: bool = tx
@@ -18765,6 +19113,7 @@ impl Database {
             .execute([turn])?;
             // A lifted call's steps stay while it waits; a running step's
             // row goes as it ends.
+            keep_steps(&tx, &mut self.held_steps, *turn, HeldOf::Turn)?;
             tx.prepare_cached(
                 "DELETE FROM steps WHERE turn=?1 AND ended_ms IS NOT NULL
                  AND step_of NOT IN (SELECT call_id FROM answers WHERE turn=?1 AND output IS NULL)",
@@ -19014,6 +19363,113 @@ impl Database {
             "next_newer":next_newer,"workspaces":workspaces}),
         )
     }
+    /// The calls the item kept at `node` answers whose scripts ran steps:
+    /// one keyed look.
+    fn calls_stepped(&self, node: i64) -> Result<Vec<String>> {
+        let mut stepped = self
+            .conn
+            .prepare_cached("SELECT call_id FROM stepped_calls WHERE node=?")?;
+        let calls = stepped.query_map([node], |r| r.get(0))?;
+        Ok(calls.collect::<rusqlite::Result<_>>()?)
+    }
+    /// A page of the steps call `call_id` ran, in the order they were
+    /// allowed: each its tool, arguments, and what came of it (`output`
+    /// and `failed`, absent while it runs). The call is the one kept at
+    /// `node`, of the bot's history, or one of the bot's own `turn`. A
+    /// call's daemon steps are written as it ends: while it runs, a read
+    /// finds its client steps only.
+    /// `after` is the last step of the page before; a page holds up to
+    /// `limit` steps, fewer past ~768 KiB.
+    pub fn step_calls(
+        &self,
+        name: &str,
+        at: StepsOf,
+        call_id: &str,
+        names: Option<&[String]>,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Value> {
+        let snapshot = self.conn.unchecked_transaction()?;
+        let turn = match at {
+            StepsOf::Node(node) => {
+                let head = self.inspect(name)?.head;
+                if !self.in_lineage(head, node)? {
+                    return fail("item_not_in_bot_history");
+                }
+                self.conn
+                    .prepare_cached("SELECT turn FROM stepped_calls WHERE node=? AND call_id=?")?
+                    .query_row(params![node, call_id], |r| r.get::<_, i64>(0))
+                    .optional()?
+            }
+            StepsOf::Turn(turn) => {
+                let own = self
+                    .conn
+                    .prepare_cached("SELECT 1 FROM turns WHERE id=? AND bot=?")?
+                    .exists(params![turn, name])?;
+                if !own {
+                    return fail("turn_not_found");
+                }
+                Some(turn)
+            }
+        };
+        let mut steps = Vec::new();
+        let mut next = None;
+        if let Some(turn) = turn {
+            let (from, to) = steps_range(call_id);
+            let mut read = self.conn.prepare_cached(
+                "SELECT id,call_id,name,arguments,output,failed FROM step_calls
+                 WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
+                    AND (?6 IS NULL OR name IN (SELECT value FROM json_each(?6)))
+                 ORDER BY id LIMIT ?5",
+            )?;
+            let names = names.map(|names| json!(names).to_string());
+            let rows = read.query_map(
+                params![
+                    turn,
+                    from,
+                    to,
+                    after.unwrap_or(0),
+                    limit.clamp(1, 1000) as i64 + 1,
+                    names
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<bool>>(5)?,
+                    ))
+                },
+            )?;
+            let mut bytes = 0;
+            for row in rows {
+                let (id, step, tool, arguments, output, failed) = row?;
+                if steps.len() >= limit.clamp(1, 1000) {
+                    next = steps.last().map(|step: &Value| step["id"].clone());
+                    break;
+                }
+                let size = step.len()
+                    + tool.len()
+                    + arguments.len()
+                    + output.as_ref().map_or(0, String::len);
+                if !steps.is_empty() && bytes + size > 768 * 1024 {
+                    next = steps.last().map(|step: &Value| step["id"].clone());
+                    break;
+                }
+                bytes += size;
+                let mut kept = json!({"id":id,"call_id":step,"name":tool,"arguments":arguments});
+                if let Some(output) = output {
+                    kept["output"] = json!(output);
+                    kept["failed"] = json!(failed.unwrap_or(false));
+                }
+                steps.push(kept);
+            }
+        }
+        snapshot.commit()?;
+        Ok(json!({"steps":steps,"next_after":next}))
+    }
     /// Fetch a byte-bounded batch after one ancestry walk for all requested IDs.
     pub fn history_items(&self, name: &str, wanted: &[i64]) -> Result<Value> {
         use std::collections::HashSet;
@@ -19094,6 +19550,11 @@ impl Database {
                 Some(raw) => json!({"node":node,"item":serde_json::from_slice::<Value>(&raw)?}),
                 None => json!({"node":node,"error":"item_too_large"}),
             };
+            // The calls it answers that ran steps, which `step_calls` reads.
+            let stepped = self.calls_stepped(node)?;
+            if !stepped.is_empty() {
+                entry["stepped"] = json!(stepped);
+            }
             // When it was written: none for items older than the store
             // keeping it.
             if let Some(written) = written {
@@ -20310,6 +20771,7 @@ fn audit_step(
 #[allow(clippy::too_many_arguments)]
 fn end_step(
     tx: &Connection,
+    held: &mut HeldSteps,
     bot: &Bot,
     turn: i64,
     request: &Request,
@@ -20344,10 +20806,24 @@ fn end_step(
         &arguments,
         now_ms,
     )?;
+    // A client's step is kept as allowed; a daemon step, once it ends.
+    if allowed && !daemon {
+        keep_step(tx, row, turn, &id, &name, &arguments)?;
+    }
     // A daemon step its gates allowed is started with its decision: the
     // daemon runs it next.
     if daemon && allowed {
-        step_started(tx, &bot.name, turn, &id, parent, row, now_ms)?;
+        step_started(
+            tx,
+            held,
+            &bot.name,
+            turn,
+            &id,
+            parent,
+            row,
+            now_ms,
+            (&name, &arguments),
+        )?;
         if name == "shell" {
             pause_call(tx, turn, parent, now_ms)?;
         }
@@ -20396,9 +20872,15 @@ fn resume_call(tx: &Connection, turn: i64, parent: &str, now_ms: u64) -> Result<
 }
 /// Let go of what call `call_id`'s daemon steps kept, `CALL/STEP`: the
 /// files that held some of it, for removal once this commits.
-fn drop_step_outputs(tx: &Connection, turn: i64, call_id: &str) -> Result<Vec<String>> {
+fn drop_step_outputs(
+    tx: &Connection,
+    held: &mut HeldSteps,
+    turn: i64,
+    call_id: &str,
+) -> Result<Vec<String>> {
     // Every id `CALL/...`, and none other: '0' follows '/'.
     let (from, to) = (format!("{call_id}/"), format!("{call_id}0"));
+    keep_steps(tx, held, turn, HeldOf::Call(call_id))?;
     // A step still running keeps its row until it ends, which drops it.
     tx.prepare_cached(
         "DELETE FROM steps WHERE turn=? AND call_id>=? AND call_id<? AND ended_ms IS NOT NULL",
@@ -20417,19 +20899,117 @@ fn drop_step_outputs(tx: &Connection, turn: i64, call_id: &str) -> Result<Vec<St
 /// opening to close as of unknown outcome when the daemon stopped first.
 /// Its row stays, ended, until its call ends: a step's name is one step
 /// for its call's life.
+/// Where the call whose steps `step_calls` reads was made: kept at a node
+/// of the bot's history, or in one of its own turns, still running.
+pub enum StepsOf {
+    Node(i64),
+    Turn(i64),
+}
+/// The keys of call `call_id`'s steps, `call_id/step`: from just past
+/// the slash to just before the character after it.
+fn steps_range(call_id: &str) -> (String, String) {
+    (format!("{call_id}/"), format!("{call_id}0"))
+}
+/// Whether call `call_id` of `turn`, answered at `node`, ran steps that
+/// were kept: one keyed look; if it did, the node names it, so a read of
+/// the node finds them.
+fn called_stepped(
+    conn: &Connection,
+    held: &HeldSteps,
+    node: i64,
+    turn: i64,
+    call_id: &str,
+) -> Result<bool> {
+    let (from, to) = steps_range(call_id);
+    // Kept, or still held: a step that runs on past its call's end.
+    let ran = held.any(turn, call_id)
+        || conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM step_calls WHERE turn=? AND call_id>=? AND call_id<?)",
+            )?
+            .query_row(params![turn, from, to], |r| r.get::<_, bool>(0))?;
+    if ran {
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO stepped_calls(node,call_id,turn) VALUES (?,?,?)",
+        )?
+        .execute(params![node, call_id, turn])?;
+    }
+    Ok(ran)
+}
+/// Keep client step `id` of a call in its turn's history, as allowed to
+/// run as audit row `audit`: its tool and arguments, as its decision read
+/// them. What came of it
+/// follows when it ends ([`step_kept_end`]). One kept already stays.
+fn keep_step(
+    tx: &Connection,
+    audit: i64,
+    turn: i64,
+    id: &str,
+    name: &str,
+    arguments: &str,
+) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO step_calls(id,turn,call_id,name,arguments) VALUES (?,?,?,?,?)",
+    )?
+    .execute(params![audit, turn, id, name, arguments])?;
+    Ok(())
+}
+/// Keep the ended daemon steps of `turn` that `which` names in its
+/// history as their rows go: each as it was asked and how it ended, in
+/// the order they were allowed (its audit row's).
+fn keep_steps(tx: &Connection, held: &mut HeldSteps, turn: i64, which: HeldOf) -> Result<()> {
+    write_steps(tx, &held.take(Some(turn), which))
+}
+/// Write held steps to `step_calls`. One kept already stays.
+fn write_steps(tx: &Connection, steps: &[(i64, &HeldStep)]) -> Result<()> {
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+         VALUES (?,?,?,?,?,?,?)",
+    )?;
+    for (turn, step) in steps {
+        insert.execute(params![
+            step.audit,
+            turn,
+            step.id(),
+            step.name(),
+            step.arguments(),
+            step.output(),
+            step.failed
+        ])?;
+    }
+    Ok(())
+}
+/// What came of kept step `id`: its output, as its script read it, and
+/// whether it failed. Told once: a second telling changes nothing.
+fn step_kept_end(tx: &Connection, turn: i64, id: &str, output: &str, failed: bool) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE step_calls SET output=?,failed=? WHERE turn=? AND call_id=? AND output IS NULL",
+    )?
+    .execute(params![output, failed, turn, id])?;
+    Ok(())
+}
+/// Start daemon step `id`, allowed as audit row `audit`: its row, and
+/// how it was asked, held till its call ends ([`keep_steps`]).
+#[allow(clippy::too_many_arguments)]
 fn step_started(
     tx: &Connection,
+    held: &mut HeldSteps,
     bot: &str,
     turn: i64,
     id: &str,
     parent: &str,
     audit: i64,
     now_ms: u64,
+    (name, arguments): (&str, &str),
 ) -> Result<()> {
     tx.prepare_cached(
         "INSERT INTO steps(turn,call_id,step_of,bot,audit,started_ms) VALUES (?,?,?,?,?,?)",
     )?
     .execute(params![turn, id, parent, bot, audit, now_ms as i64])?;
+    held.start(turn, id, audit, name, arguments);
     Ok(())
 }
 /// Mark a daemon step refused: ended as it was decided, its name spent.
@@ -21023,6 +21603,7 @@ fn stored_calls(item: &[u8]) -> Vec<ToolCall> {
 }
 fn release_unanswered(
     tx: &Connection,
+    held: &mut HeldSteps,
     bot: &Bot,
     turn: i64,
     reason: &str,
@@ -21041,7 +21622,7 @@ fn release_unanswered(
         .collect::<rusqlite::Result<_>>()?;
     // A call cut off while it ran may have had effects: its event says the
     // outcome is unknown, as its result does.
-    let (head, entries) = close_unanswered(tx, bot, turn, bot.head, kept, |executing| {
+    let (head, entries) = close_unanswered(tx, held, bot, turn, bot.head, kept, |executing| {
         (result(executing), executing)
     })?;
     if head != bot.head {
@@ -21085,7 +21666,7 @@ fn release_unanswered(
             // What its daemon steps kept goes with it, as when it ends.
             released
                 .files
-                .extend(drop_step_outputs(tx, turn, &call_id)?);
+                .extend(drop_step_outputs(tx, held, turn, &call_id)?);
             released.ended.push(call_id);
         }
     }
@@ -21097,6 +21678,7 @@ fn release_unanswered(
 /// than cancelled. Answers the new head and the `tool_completed` entries.
 fn close_unanswered(
     tx: &Connection,
+    held: &HeldSteps,
     bot: &Bot,
     turn: i64,
     mut head: Option<i64>,
@@ -21130,7 +21712,10 @@ fn close_unanswered(
         if let Some(row) = row {
             audit::interrupted(tx, row, now)?;
         }
-        let data = json!({"call_id":call_id,"node":id,"artifacts":[],"cancelled":!unknown,"outcome_unknown":unknown});
+        let mut data = json!({"call_id":call_id,"node":id,"artifacts":[],"cancelled":!unknown,"outcome_unknown":unknown});
+        if called_stepped(tx, held, id, turn, &call_id)? {
+            data["stepped"] = json!(true);
+        }
         let cursor = event(tx, &bot.name, Some(turn), "tool_completed", data.clone())?;
         entries.push(entry(cursor, &bot.name, Some(turn), "tool_completed", data));
     }
@@ -21978,7 +22563,7 @@ fn store_size(bytes: u64) -> String {
 /// takes no copy before steps that are all named here. Each step is named
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
-const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117];
+const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
 fn only_adds(from: i32) -> bool {
@@ -23613,6 +24198,21 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
                 conn.execute_batch(&format!("ALTER TABLE answers ADD COLUMN {column} {kind};"))?;
             }
         }
+    }
+    // 117 -> 118: a script's steps are kept with the call they are steps
+    // of, each its call and what came of it, as the model's own calls are
+    // kept in history, and the node that answers a call that ran some
+    // names it. None was before. release/store_down.py takes it back.
+    if from < 118 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS step_calls(id INTEGER PRIMARY KEY, turn INTEGER NOT NULL,
+                call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, output TEXT,
+                failed INTEGER);
+             CREATE UNIQUE INDEX IF NOT EXISTS step_calls_call ON step_calls(turn,call_id);
+             CREATE TABLE IF NOT EXISTS stepped_calls(node INTEGER NOT NULL, call_id TEXT NOT NULL,
+                turn INTEGER NOT NULL, PRIMARY KEY(node,call_id)) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS stepped_calls_turn ON stepped_calls(turn);",
+        )?;
     }
 
     Ok(())
@@ -25412,6 +26012,59 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_steps_go_back_to_what_they_were_when_what_changed_them_fails() {
+        let mut held = HeldSteps::default();
+        held.start(1, "c/1", 10, "echo", "{}");
+        held.end(1, "c/1", "hi", false);
+        let mark = held.undo.len();
+        held.start(1, "c/2", 11, "echo", "{\"a\":1}");
+        held.start(1, "c/3", 12, "shell", "{}");
+        held.end(1, "c/2", "ho", true);
+        let taken: Vec<String> = (held.take(Some(1), HeldOf::Call("c")).iter())
+            .map(|(turn, step)| {
+                let (id, arguments) = (step.id(), step.arguments());
+                format!(
+                    "{turn} {id} {arguments} {:?} {:?}",
+                    step.output(),
+                    step.failed
+                )
+            })
+            .collect();
+        assert_eq!(
+            taken,
+            [
+                "1 c/1 {} Some(\"hi\") Some(false)",
+                "1 c/2 {\"a\":1} Some(\"ho\") Some(true)"
+            ]
+        );
+        assert_eq!((held.steps, held.bytes), (1, "c/3shell{}".len()));
+        held.undo_to(mark);
+        assert_eq!(held.steps, 1);
+        let step = &held.turns[&1]["c"][0];
+        assert_eq!(
+            (step.audit, step.name(), step.output()),
+            (10, "echo", Some("hi"))
+        );
+        assert_eq!(held.bytes, "c/1echo{}hi".len());
+        held.undo_to(0);
+        assert_eq!((held.steps, held.bytes, held.turns.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn only_ended_held_steps_are_taken_and_a_running_one_still_counts() {
+        let mut held = HeldSteps::default();
+        held.start(2, "c/1", 20, "shell", "{}");
+        held.start(2, "c/2", 21, "echo", "{}");
+        held.end(2, "c/2", "ok", false);
+        assert!(held.any(2, "c"));
+        assert!(!held.any(2, "d"));
+        assert_eq!(held.take(Some(2), HeldOf::Step("c/1")).len(), 0);
+        assert_eq!(held.take(None, HeldOf::Turn).len(), 1);
+        assert!(held.any(2, "c"));
+        assert_eq!(held.bytes, "c/1shell{}".len());
+    }
 
     #[test]
     fn a_made_bot_s_outputs_are_its_creator_s_whatever_it_asks() {

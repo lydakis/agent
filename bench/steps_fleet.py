@@ -14,7 +14,11 @@ handed back: each yield's time, the store jobs a yield takes, and the
 daemon's memory with every call yielded, its turn ended, against the same
 fleet once each answer ended its call.
 
-    AGENT_TEST_RUNTIME=1 AGENTS=1000,10000 STEPS=5 [YIELD=1] [BINARY=PATH] \\
+With IDLE=N, N more bots that run nothing share the store, so a fleet of
+a few busy agents is measured among many. Each run reports the store's
+bytes on disk once its daemon stopped, and the kept steps' share of them.
+
+    AGENT_TEST_RUNTIME=1 AGENTS=1000,10000 STEPS=5 [IDLE=N] [YIELD=1] [BINARY=PATH] \\
         python3 -m bench.steps_fleet
 """
 import json
@@ -34,6 +38,7 @@ AGENTS = [int(n) for n in os.environ.get('AGENTS', '1000').split(',')]
 STEPS = int(os.environ.get('STEPS', '5'))
 SIDE = int(os.environ.get('SIDE', '32'))
 SIDE_TURNS = int(os.environ.get('SIDE_TURNS', '5'))
+IDLE = int(os.environ.get('IDLE', '0'))
 YIELD = os.environ.get('YIELD') == '1'
 EXEC = {'name': 'exec', 'description': 'Run a script.',
         'parameters': {'type': 'object', 'properties': {'code': {'type': 'string'}},
@@ -155,6 +160,20 @@ def side_process(path, go, stop, out):
         pipe.close()
 
 
+def store_bytes(path):
+    """The store's bytes on disk, its write-ahead log's included, and
+    those its kept steps take (none in a store that keeps none)."""
+    import sqlite3
+    on_disk = sum(p.stat().st_size for p in path.parent.glob(path.name + '*'))
+    steps = None
+    try:
+        with sqlite3.connect(f'file:{path}?mode=ro', uri=True) as db:
+            steps = db.execute("SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name LIKE 'step_calls%'").fetchone()[0]
+    except sqlite3.Error:
+        pass
+    return {'store_bytes': on_disk, 'kept_steps_bytes': steps}
+
+
 def percentile(values, p):
     if not values:
         return None
@@ -200,7 +219,12 @@ def store_ops(stats):
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class StepsFleet(ModelFixture):
     def test_fleet(self):
-        results = [self.run_fleet(agents) for agents in AGENTS]
+        results = []
+        for agents in AGENTS:
+            result = self.run_fleet(agents)
+            result['idle'] = IDLE
+            result.update(store_bytes(self.path / f'steps-{agents}.sqlite'))
+            results.append(result)
         for result in results:
             print(json.dumps(result), flush=True)
         (Path(__file__).resolve().parent.parent / '.local/steps_fleet.json').write_text(json.dumps(results, indent=1))
@@ -225,6 +249,9 @@ class StepsFleet(ModelFixture):
             create += [('create', dict(bot=f's.b{i}', workspace=str(self.path), model='openai/synthetic-model',
                                        instructions='Test agent.', tools=['echo'], declare=[EXEC]))
                        for i in range(SIDE)]
+            create += [('create', dict(bot=f'i.b{i}', workspace=str(self.path), model='openai/synthetic-model',
+                                       instructions='Test agent.', tools=['echo'], declare=[EXEC]))
+                       for i in range(IDLE)]
             for start in range(0, len(create), 500):
                 ids, _ = pipe.send_many(create[start:start + 500])
                 pipe.wait(lambda: all(i in pipe.replies for i in ids), 120)
@@ -339,6 +366,10 @@ class StepsFleet(ModelFixture):
                     for key in ('asked', 'in_line', 'in_flight', 'bytes'):
                         peak[key] = max(peak[key], stats[key])
                     peak['rss_kib'] = max(peak['rss_kib'], rss_kib(pid) or 0)
+                    # Ended steps the store holds for their calls' ends.
+                    held = stats.get('held', {})
+                    peak['held_steps'] = max(peak.get('held_steps', 0), held.get('steps', 0))
+                    peak['held_bytes'] = max(peak.get('held_bytes', 0), held.get('bytes', 0))
             steps_s = time.perf_counter() - started
             cpu = {name: round((spent - cpu_before.get(name, 0)) / steps_s, 2)
                    for name, spent in threads_cpu_s(pid).items() if spent - cpu_before.get(name, 0) > .01}

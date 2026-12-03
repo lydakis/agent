@@ -166,14 +166,10 @@ enum State {
         stop: Option<oneshot::Sender<&'static str>>,
         command: bool,
     },
-    /// A poll of `owner`'s terminal `handle` past its hold, parked as a
-    /// turn's is: no task, no timer of its own, its deadline and the
-    /// terminal's end on the handles' schedule under `waiter`.
-    Parked {
-        waiter: Waiter,
-        owner: i64,
-        handle: i64,
-    },
+    /// A poll of a terminal past its hold, or a wait, parked as a turn's
+    /// is: no task, no timer of its own, its deadline and its handles'
+    /// ends on the handles' schedule under `waiter`.
+    Parked { waiter: Waiter, parks: Parks },
     /// Its end is with the store.
     Ending,
 }
@@ -182,12 +178,11 @@ enum State {
 pub(super) enum Done {
     Opened(Result<StepOpened>),
     Ran(Result<Outcome>),
-    /// A poll of `owner`'s terminal past its hold, to park until
-    /// `deadline_ms` or the terminal's end.
-    Polls {
-        owner: i64,
-        handle: i64,
-        deadline_ms: u64,
+    /// A poll or a wait to park until `deadline_ms`, if any, or its
+    /// handles' ends.
+    Parks {
+        parks: Parks,
+        deadline_ms: Option<u64>,
     },
     /// A parked poll's waiter registered; let go if its step went meanwhile.
     Attached(Waiter),
@@ -511,11 +506,7 @@ impl Service {
         match done {
             Done::Opened(opened) => self.step_opened(key, opened),
             Done::Ran(ran) => self.step_ran(key, ran),
-            Done::Polls {
-                owner,
-                handle,
-                deadline_ms,
-            } => self.step_parks(key, owner, handle, deadline_ms),
+            Done::Parks { parks, deadline_ms } => self.step_parks(key, parks, deadline_ms),
             Done::Closed(closed, resumed) => {
                 if let Some(resumed) = resumed {
                     self.call_resumed(key.0, resumed);
@@ -823,15 +814,7 @@ impl Service {
         let (registry, serial) = (self.registry.clone(), flight.serial);
         self.steps.jobs.spawn(async move {
             let done = match run(registry, running, stopping).await {
-                Ok(Ran::Polls {
-                    owner,
-                    handle,
-                    deadline_ms,
-                }) => Done::Polls {
-                    owner,
-                    handle,
-                    deadline_ms,
-                },
+                Ok(Ran::Parks { parks, deadline_ms }) => Done::Parks { parks, deadline_ms },
                 Ok(Ran::Ended(outcome)) => Done::Ran(Ok(outcome)),
                 Err(error) => Done::Ran(Err(error)),
             };
@@ -850,10 +833,10 @@ impl Service {
             Some((self.steps.jobs).spawn(async move { (waiter_key(), 0, Done::Slot(slot.await)) }));
     }
 
-    /// A step's terminal poll past its hold parks, as a turn's does: its
-    /// task gone, until the terminal ends or the poll's time runs out. One
-    /// stopped meanwhile ends so.
-    fn step_parks(&mut self, key: Key, owner: i64, handle: i64, deadline_ms: u64) {
+    /// A step's terminal poll past its hold, or its wait, parks, as a
+    /// turn's does: its task gone, until what it waits on ends or its time
+    /// runs out. One stopped meanwhile ends so.
+    fn step_parks(&mut self, key: Key, parks: Parks, deadline_ms: Option<u64>) {
         let flight = self.steps.flights.get_mut(&key).expect("a flight");
         if let Some((why, _)) = flight.stopped {
             flight.state = State::Ending;
@@ -861,25 +844,17 @@ impl Service {
             return;
         }
         let waiter = self.handles.request_waiter();
-        flight.state = State::Parked {
-            waiter,
-            owner,
-            handle,
+        let (waited, any) = match &parks {
+            Parks::Poll { handle, .. } => (vec![format!("proc:{handle}")], true),
+            Parks::Wait { handles, any } => (handles.clone(), *any),
         };
+        flight.state = State::Parked { waiter, parks };
         let serial = flight.serial;
         self.steps.parked.insert(waiter, (key, serial));
         let (handles, store) = (self.handles.clone(), self.store.clone());
         self.steps.jobs.spawn(async move {
-            let polled = [format!("proc:{handle}")];
             (handles)
-                .attach(
-                    &store,
-                    waiter,
-                    &polled,
-                    Some(deadline_ms),
-                    true,
-                    Completion::Step,
-                )
+                .attach(&store, waiter, &waited, deadline_ms, any, Completion::Step)
                 .await;
             (waiter_key(), 0, Done::Attached(waiter))
         });
@@ -896,8 +871,26 @@ impl Service {
             else {
                 continue;
             };
-            let State::Parked { owner, handle, .. } = flight.state else {
+            let State::Parked { parks, .. } = &flight.state else {
                 continue;
+            };
+            let (owner, handle) = match *parks {
+                Parks::Poll { owner, handle } => (owner, handle),
+                // What each handle came to, as a turn's wait tells it.
+                Parks::Wait { .. } => {
+                    flight.state = State::Running {
+                        stop: None,
+                        command: false,
+                    };
+                    self.steps.jobs.spawn(async move {
+                        let ran = tokio::task::spawn_blocking(move || turn::waited(results))
+                            .await
+                            .map_err(|_| Error::new("turn_task_failed"))
+                            .flatten();
+                        (key, serial, Done::Ran(ran))
+                    });
+                    continue;
+                }
             };
             flight.state = State::Running {
                 stop: None,
@@ -1243,14 +1236,20 @@ fn handles_now() -> u64 {
 /// Run a step's tool: in the bot's sandbox when confined, in its turn's
 /// folder, with what the turn's commands get in their environment, until
 /// it ends, is stopped, or the pause or the daemon's stop pulls the cord.
-/// How a step's run came out: ended, or a terminal poll to park.
+/// How a step's run came out: ended, or a terminal poll or a wait to park.
 enum Ran {
     Ended(Outcome),
-    Polls {
-        owner: i64,
-        handle: i64,
-        deadline_ms: u64,
+    Parks {
+        parks: Parks,
+        deadline_ms: Option<u64>,
     },
+}
+
+/// What a parked step waits on: `owner`'s terminal `handle`, polled, or a
+/// wait's handles, all of them or `any`.
+pub(super) enum Parks {
+    Poll { owner: i64, handle: i64 },
+    Wait { handles: Vec<String>, any: bool },
 }
 
 async fn run(
@@ -1348,10 +1347,9 @@ async fn run(
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => {
                     let owner = bot.bot_id;
-                    return Ok(Ran::Polls {
-                        owner,
-                        handle,
-                        deadline_ms,
+                    return Ok(Ran::Parks {
+                        parks: Parks::Poll { owner, handle },
+                        deadline_ms: Some(deadline_ms),
                     });
                 }
                 Err(error) if error.code == "terminal_not_running" => {
@@ -1373,6 +1371,30 @@ async fn run(
             }
             return Ok(Ran::Ended(outcome));
         }
+    }
+    // A wait checks its handles as a turn's does, stops those it was told
+    // to, then parks: no task or timer until they end or its time runs out.
+    if let Prepared::Wait {
+        handles,
+        timeout_ms,
+        any,
+        terminate,
+    } = prepared
+    {
+        turn::wait_checked(
+            &store,
+            &registry,
+            &lifts.handles,
+            &bot.name,
+            turn,
+            &handles,
+            terminate,
+        )
+        .await??;
+        return Ok(Ran::Parks {
+            parks: Parks::Wait { handles, any },
+            deadline_ms: timeout_ms.map(|t| handles_now() + t),
+        });
     }
     let work = async {
         match prepared {
@@ -1687,6 +1709,39 @@ async fn run(
                 // Boxed: its future is large, and inline it would grow
                 // every step's, an echo's too.
                 Box::pin(call.agents(&id, &workspace, asked)).await
+            }
+            // As the same call made directly reads, as the bot, but whole
+            // pages: the script reads them, not the model's context.
+            Prepared::History {
+                bot: of,
+                turn: wanted,
+                handle,
+                offset,
+            } => {
+                let read = turn::history_read(
+                    &store,
+                    &bot.name,
+                    of,
+                    wanted,
+                    handle,
+                    offset,
+                    agent_runtime::tools::HISTORY_PAGE_BYTES,
+                )
+                .await?;
+                let (turn::HistoryRead::Turns(read) | turn::HistoryRead::Page(read)) = read;
+                Ok(Outcome::text(read.to_string()))
+            }
+            Prepared::HistoryAudit(query) => {
+                let page = store.read("audit", move |db| db.audit(&query)).await?;
+                Ok(Outcome::text(page.to_string()))
+            }
+            Prepared::HistorySearch {
+                bot: of,
+                query,
+                before,
+            } => {
+                let found = turn::history_found(&store, &bot.name, turn, of, query, before).await?;
+                Ok(Outcome::text(found.to_string()))
             }
             prepared @ (Prepared::Echo(_)
             | Prepared::Read { .. }

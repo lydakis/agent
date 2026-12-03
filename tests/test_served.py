@@ -447,8 +447,9 @@ class ServedToolTests(ServedFixture):
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
                                            check=True, capture_output=True, text=True).stdout)
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
-                            instructions='Lead.', declare=[script, {**declared('memory'), 'kind': 'file'}, declared('follows'),
-                                                           declared('ask')])
+                            instructions='Lead.', tools=['wait'],
+                            declare=[script, {**declared('memory'), 'kind': 'file'}, declared('follows'),
+                                     declared('ask')])
         self.host()
         fact = {'name': 'builds-with-make', 'type': 'project', 'description': 'make builds it.',
                 'source': 'the person, 2026-12-03', 'text': '-'}
@@ -456,21 +457,24 @@ class ServedToolTests(ServedFixture):
                 'text(saved.isError ? saved.content[0].text : false);\n'
                 'const followed = JSON.parse((await tools.follows({})).content[0].text);\n'
                 'text(JSON.stringify(followed.follows));\n'
-                'try { await tools.ask({question: "?"}); } catch (e) { text(e.message); }\n'
-                'try { await tools.wait({}); } catch (e) { text(e.message); }')
+                'try { await tools.exec({}); } catch (e) { text(e.message); }\n'
+                'const waited = await tools.wait({handles: ["calc.lead/999"], timeout_ms: 0});\n'
+                'text(waited.isError ? waited.content[0].text : "waited");')
         said = self.call('calc.lead', 'exec', code, wait=30)
         self.assertTrue(said.startswith('Script completed\n'), said)
         out = said.split('Output:\n', 1)[1].splitlines()
         self.assertEqual(out[:2], ['false', '[]'], said)
-        self.assertTrue(out[2].startswith('tools.ask runs only as a direct call: '), said)
-        self.assertTrue(out[3].startswith('wait runs only as a direct call: '), said)
+        # Only a script inside a script stays out; the daemon's wait is a
+        # step as every one of its tools but web_search.
+        self.assertTrue(out[2].startswith('tools.exec runs only as a direct call: '), said)
+        self.assertEqual(out[3], 'waited', said)
         self.assertIn('make builds it.', (self.path / '.agents/memory/MEMORY.md').read_text())
         # Each a step of the script's call in the audit trail, as the
         # agent's own call of it would be a row.
         rows = self.daemon.request('audit', bot='calc.lead')['result']['rows']
         [made] = [r for r in rows if r['tool'] == 'exec']
         steps = [r for r in rows if r['call_id'] == made['call_id'] and r['step'] is not None]
-        self.assertEqual(sorted(r['tool'] for r in steps), ['follows', 'follows', 'memory'], steps)
+        self.assertEqual(sorted(r['tool'] for r in steps), ['follows', 'follows', 'memory', 'wait'], steps)
         [memory] = [r for r in steps if r['tool'] == 'memory']
         self.assertEqual(memory['kind'], 'file')
 

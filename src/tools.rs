@@ -32,7 +32,7 @@ mod terminal;
 pub use patch::Patch;
 /// The daemon's tools a script may run as daemon steps (`run_step`): every
 /// one but those [`Tool::direct_only`] keeps for the model's own calls.
-pub const STEP_TOOLS: [&str; 13] = [
+pub const STEP_TOOLS: [&str; 15] = [
     "shell",
     "echo",
     "read",
@@ -46,6 +46,8 @@ pub const STEP_TOOLS: [&str; 13] = [
     "pause_agents",
     "spawn_agent",
     "close_agent",
+    "history",
+    "wait",
 ];
 /// The step tools a bot's `steps_only` entry `"*"` stands for: its shell
 /// and file tools, which code mode keeps for scripts. Its agent tools,
@@ -139,23 +141,21 @@ enum Tool {
     CloseAgent,
 }
 impl Tool {
-    /// Why the tool is a direct call only and never a step of a script: the
-    /// class Codex keeps out of its scripts (`ToolExposure`,
-    /// codex-rs/tools/src/tool_executor.rs). Every other tool is a step,
-    /// the agent tools too, as Codex's are with
-    /// `multi_agent_tools_in_code_mode`.
+    /// Why the tool is a direct call only and never a step of a script:
+    /// only one its provider runs inside the model call, which no script
+    /// can reach. Every other tool is a step, the agent tools, `history`
+    /// and `wait` too (protocol 110): a script reaches all a direct call
+    /// does.
     fn direct_only(self) -> Option<&'static str> {
         match self {
-            Tool::Wait => {
-                Some("the script tool's second half: it collects what a script hands back")
-            }
-            Tool::History => Some("a history reader, as Codex keeps its own out of scripts"),
             Tool::WebSearch => Some("hosted: its provider runs it inside the model call"),
             Tool::SendMessage
             | Tool::ListAgents
             | Tool::PauseAgents
             | Tool::SpawnAgent
             | Tool::CloseAgent
+            | Tool::History
+            | Tool::Wait
             | Tool::Echo
             | Tool::Shell
             | Tool::Read

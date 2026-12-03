@@ -11804,6 +11804,53 @@ impl App {
         }
     }
 
+    /// The steps call `id`'s script ran among `items`, drawn as the same
+    /// calls made directly, in the order they ran: a question asked, a
+    /// note put up, a reaction, a task started.
+    fn draw_steps(&mut self, id: &str, turn: Option<i64>, items: &[Value]) {
+        // Each step's tool, arguments, and for a reaction what it was.
+        type Called = (String, Value, Option<(String, bool)>);
+        let mut calls: HashMap<String, Called> = HashMap::new();
+        for item in items.iter().filter(|item| item["step_of"] == id) {
+            let step = item["call_id"].as_str().unwrap_or("").to_owned();
+            if item["type"] == "function_call" {
+                let arguments = (item["arguments"].as_str())
+                    .and_then(|a| serde_json::from_str(a).ok())
+                    .unwrap_or(Value::Null);
+                let name = item["name"].as_str().unwrap_or("tool").to_owned();
+                let reaction = (name == reactions::TOOL)
+                    .then(|| own_reaction(item))
+                    .flatten();
+                calls.insert(step, (name, arguments, reaction));
+                continue;
+            }
+            let Some((name, arguments, reaction)) = calls.remove(&step) else {
+                continue;
+            };
+            let (output, failed) = output(item);
+            let refused = reactions::refused(item);
+            if name == reactions::TOOL {
+                if let Some((emoji, remove)) = reaction.filter(|_| !failed && !refused) {
+                    reactions::apply(&mut self.bot_reactions, &emoji, remove);
+                }
+                continue;
+            }
+            if name == margin::TOOL && !failed && !refused {
+                self.note_call(&step, &arguments, turn, item["written_ms"].as_i64());
+            }
+            self.commit_call(&step, turn, &name, &arguments, &output, failed);
+            if name == asks::TOOL && !failed {
+                self.asked(&step, turn, &arguments);
+            }
+            if name == asks::CLOSE && !failed && !refused {
+                self.ask_closed(&arguments);
+            }
+            if resolves(&name) && !failed && !refused {
+                self.resolve(&name, &arguments, &output, turn, true);
+            }
+        }
+    }
+
     /// A finished call, quiet, as the view shows it: every call when
     /// verbose, else only those [`transcript::clean`] keeps.
     /// Calls like the one before it, with nothing drawn between, fold
@@ -16233,6 +16280,11 @@ impl App {
                         }
                     }
                 } else {
+                    // What its script did that the window shows, first,
+                    // as it ran first.
+                    if data["node"].is_i64() {
+                        self.draw_steps(id, turn, &read.items);
+                    }
                     // Taken: the margin shows it, once.
                     if name == margin::TOOL && !shown.1 {
                         self.note_call(id, &arguments, turn, None);
@@ -37176,6 +37228,70 @@ mod tests {
                 "• Updated.",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_script_s_steps_are_drawn_as_its_direct_calls_would_be() {
+        let items = json!({
+            "1": {"type": "message", "role": "user",
+                  "content": [{"type": "input_text", "text": "merged, thanks"}]},
+            "2": {"type": "function_call", "name": "exec", "call_id": "c9",
+                  "arguments": "{\"code\":\"await tools.react({emoji: '👍'})\"}"},
+            "3": {"type": "function_call_output", "call_id": "c9", "output": "Script completed"},
+            "4": {"type": "message", "role": "assistant",
+                  "content": [{"type": "output_text", "text": "Updated."}]},
+        });
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering(move |asked| {
+            seen.lock().unwrap().push(asked.clone());
+            match asked["op"].as_str() {
+                Some("history_nodes") => {
+                    json!({"nodes": (1..=4).rev().map(|node| json!({"node": node}))
+                    .collect::<Vec<_>>(), "next_from": null})
+                }
+                Some("step_calls") => json!({"steps": [
+                    {"id": 1, "call_id": "c9/1", "name": "react",
+                     "arguments": "{\"emoji\":\"👍\"}", "output": "Done.", "failed": false},
+                    {"id": 2, "call_id": "c9/2", "name": "react",
+                     "arguments": "{\"emoji\":\"🎉\"}", "output": "no", "failed": true}],
+                    "next_after": null}),
+                _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
+                    .map(|node| {
+                        let mut entry = json!({"node": node, "item": items[node.to_string()]});
+                        if node == 3 {
+                            entry["stepped"] = json!(["c9"]);
+                        }
+                        entry
+                    })
+                    .collect::<Vec<_>>()}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.history().await;
+        // Only the steps the window draws are read, of the call that ran
+        // them, at the node that answers it.
+        let reads: Vec<Value> = (asked.lock().unwrap().iter())
+            .filter(|asked| asked["op"] == "step_calls")
+            .cloned()
+            .collect();
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert_eq!(
+            (&reads[0]["node"], &reads[0]["call_id"]),
+            (&json!(3), &json!("c9"))
+        );
+        assert!(
+            reads[0]["names"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("react"))
+        );
+        // The reaction the script made is drawn as a direct call's is, the
+        // one that failed is not.
+        let drawn = drawn(&mut app);
+        assert!(drawn.contains(&"   👍 ".to_owned()), "{drawn:?}");
+        assert!(!drawn.iter().any(|line| line.contains('🎉')), "{drawn:?}");
     }
 
     #[tokio::test]

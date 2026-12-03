@@ -1788,13 +1788,20 @@ and the rest, whatever its role has. Each is a step of the `exec` call its
 daemon decides and records as the same call from the model, a gate that
 names the tool waiting for its verdict, then Sonny runs it as it runs that
 call, for the agent, its result a `CallToolResult` (an error is the
-`{"error", "detail"}` a direct call's model reads, with `isError`). `exec`
-and `workflow` stay out of scripts, as do the tools the window draws from
-the call itself (`ask`, `close_ask`, `plan`, `margin`, `live`, `react`):
-calling one says it runs only as a direct call, as the daemon says of
-`wait` and `history`. So does a tool that takes steps of its own
+`{"error", "detail"}` a direct call's model reads, with `isError`). Only
+`exec` stays out of scripts (a script runs no script inside it): calling
+it says it runs only as a direct call. The daemon's `wait` and `history`
+are steps too. The daemon keeps each step in the agent's history beside
+its `exec` call, so the window draws what a script did with the tools it
+draws from a direct call (`ask`, `close_ask`, `plan`, `margin`, `live`,
+`react`, `start_task`, `remove_task`, `workflow`, `send_message`,
+`spawn_agent`, `close_agent`) as it would those calls, under the script's
+row, live and when the history is read again; a script's commands and
+reads stay inside its row. A task's question or margin note from a script
+reaches its lead's lookout as one from a direct call does. A tool that
+takes steps of its own
 (`browser`, `desktop`, `follows`, `automations`) under a gate that does not
-judge `exec` too, since its steps from a script meet `exec`'s gates. The script's result names its calls by
+judge `exec` too runs only as a direct call, since its steps from a script meet `exec`'s gates. The script's result names its calls by
 server or tool (`Calls: shell 2, github 1`), and so does its line in the
 window. Off, every agent's model is shown its tools again from its next
 turn, and `exec` stays only while a server is on.
