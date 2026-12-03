@@ -118,6 +118,12 @@ def main():
     while '\nfn migrate' in source:
         head, _, tail = source.partition('\nfn migrate')
         source = head + '\nfn ' + tail.partition('\nfn ')[2]
+    # So is a shrink by hand (`store_shrink`), which reads every bot to say
+    # what it will pack before its VACUUM reads the whole file: never on a
+    # turn's path. Its method is `pub fn shrinkable`.
+    while '\n    pub fn shrinkable' in source:
+        head, _, tail = source.partition('\n    pub fn shrinkable')
+        source = head + '\n    pub fn ' + tail.partition('\n    pub fn ')[2]
     conn = connect(sys.argv[1])
     seen, scans, structural = set(), [], []
     for statement in statements(source):

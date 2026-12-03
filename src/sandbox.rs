@@ -483,6 +483,12 @@ pub fn temporary_room() -> Vec<Room> {
     rooms
 }
 
+/// The bytes free to this user on the file system of `path`
+/// (`statvfs`), or `None` when it cannot be read.
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    room(path).map(|room| room.bytes_free)
+}
+
 fn room(path: &Path) -> Option<Room> {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;

@@ -1017,10 +1017,11 @@ questions that names someone goes to the lead as their words: it reads
 them, but only your own pick answers the question in Sonny's windows.
 Questions come as forms only to a client that says it fills them in
 (`elicitation.form`); one without forms still shows each as the `ask` call.
-A thread that comes, new or resumed, is put the questions the lead's newest
-turn put and still has open, as Codex puts again on a resume only the
-requests its turn waits on; one an older turn put stays open in Sonny's
-windows, where a pick still answers it, but is not put to each new thread.
+A thread that comes, new or resumed, is put every question the lead put in
+the last week and still has open, the oldest first, each once, though the
+lead went on to other turns since; one asked longer ago stays open in
+Sonny's windows, where a pick still answers it, but is not put to each new
+thread.
 A question's form is taken back once the agent that asked closes it
 (`close_ask`), or once your answer reaches the lead from elsewhere (a pick
 in a window or in another client), as its card in a window settles. Words

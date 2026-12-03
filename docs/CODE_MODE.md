@@ -599,10 +599,10 @@ means. A step's `read` also needs a rule for paging, which a turn takes
 from its context budget (src/tools.rs:3313). Not planned: a tool that
 takes steps (no script inside a script). Never: `web_search`, which the
 provider runs. The tools about other bots run as steps since protocol 108
-(item 9), and `wait` and `history` since protocol 110, when the person
+(item 9), and `wait` and `history` since protocol 111, when the person
 asked that scripts reach every tool: a `history` step reads whole pages,
 since its script reads them and not the model's context, and a `wait`
-step parks as a terminal poll's step does. Since protocol 110 too, each
+step parks as a terminal poll's step does. Since protocol 111 too, each
 step allowed to run is kept in its bot's history beside its call (the
 `step_calls` table, outside the node chain the model reads), so a client
 draws a script's steps as it draws direct calls.

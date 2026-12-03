@@ -95,6 +95,7 @@ struct Options {
     compaction_model: Option<String>,
     fallback: Option<String>,
     discover: bool,
+    dry_run: bool,
     after: i64,
     /// Listing filters: a GLOB on bot names, bots with a turn running,
     /// newest first.
@@ -204,6 +205,7 @@ fn parse(args: &[String]) -> Result<Options> {
         compaction_model: None,
         fallback: None,
         discover: false,
+        dry_run: false,
         after: 0,
         name: None,
         active: false,
@@ -267,6 +269,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--agents" => options.agents = true,
             "--no-compaction" => options.compaction_instructions = None,
             "--discover" => options.discover = true,
+            "--dry-run" => options.dry_run = true,
             "--detach" => options.detach = true,
             "--all" => options.all = true,
             "--any" => options.any = true,
@@ -1635,12 +1638,48 @@ fn held_declared(bot: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// The tools a client answers that `maker` passes on to the bots it
+/// makes: each a generation fewer, as the daemon passes them, and none it
+/// keeps from them.
+fn passed_on(maker: &Value) -> impl Iterator<Item = Value> + Clone + '_ {
+    (maker["declared"].as_array().into_iter().flatten())
+        .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0)
+        .map(|tool| {
+            let mut tool = tool.clone();
+            if let Some(left) = tool["inherit"].as_u64() {
+                tool["inherit"] = match left - 1 {
+                    0 => json!(false),
+                    left => json!(left),
+                };
+            }
+            tool
+        })
+}
+
+/// What a bot `maker` makes in a profile whose `disallowedTools` are
+/// `taken` declares when it names none: the tools `maker` passes on and
+/// may call, less those taken. None when none it passes on is taken, so
+/// the bot takes them as any bot does.
+pub(crate) fn passed_without(maker: &Value, taken: Option<&[String]>) -> Option<Vec<Value>> {
+    let allows = |tool: &Value| {
+        agent_client::policy::allows(taken, tool["name"].as_str().unwrap_or_default())
+    };
+    if passed_on(maker).all(|tool| allows(&tool)) {
+        return None;
+    }
+    let allowed = maker["allowed"].as_array();
+    Some(
+        passed_on(maker)
+            .filter(allows)
+            .filter(|tool| allowed.is_none_or(|allowed| allowed.contains(&tool["name"])))
+            .collect(),
+    )
+}
+
 /// `named` split into the daemon's tools and the tools `maker` declared
-/// that are named, as it passes them on: each a generation fewer, as the
-/// daemon passes them, and none it keeps from the bots it makes.
+/// that are named, as it passes them on.
 fn named_tools(named: &[String], maker: &Value) -> (Vec<String>, Vec<Value>) {
-    let passed = (maker["declared"].as_array().into_iter().flatten())
-        .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0);
+    let passed = passed_on(maker);
     let (mut tools, mut declare) = (Vec::new(), Vec::new());
     for name in named {
         match passed.clone().find(|tool| tool["name"] == name.as_str()) {
@@ -1649,13 +1688,6 @@ fn named_tools(named: &[String], maker: &Value) -> (Vec<String>, Vec<Value>) {
                     .iter()
                     .any(|had: &Value| had["name"] == name.as_str()) =>
             {
-                let mut tool = tool.clone();
-                if let Some(left) = tool["inherit"].as_u64() {
-                    tool["inherit"] = match left - 1 {
-                        0 => json!(false),
-                        left => json!(left),
-                    };
-                }
                 declare.push(tool);
             }
             Some(_) => {}
@@ -1815,6 +1847,7 @@ pub fn main(args: Vec<String>) -> Result<i32> {
         "compact" => compact(&options),
         "approvals" => approvals(&options),
         "audit" => audit(&options),
+        "store" => store(&options),
         "answer" => answer(&options),
         "companion" => companion(&options),
         "models" => models(&options),
@@ -2233,7 +2266,7 @@ fn run(options: &Options) -> Result<i32> {
         let instructions = composed_instructions(options, workspace, role.as_ref())?;
         let (created_by, created_by_id) = made_by(options, &mut connection)?;
         // --tools, else the role's, else the default set for its model.
-        let tools: Vec<String> = match role.as_ref().and_then(|r| r.tools.clone()) {
+        let mut tools: Vec<String> = match role.as_ref().and_then(|r| r.tools.clone()) {
             Some(tools) if !options.tools_explicit => tools,
             _ if !options.tools_explicit => {
                 let config = config()?;
@@ -2254,15 +2287,23 @@ fn run(options: &Options) -> Result<i32> {
                 .map(str::to_owned)
                 .collect(),
         };
+        // None the role's disallowedTools takes away, whoever names it.
+        let taken = role.as_ref().and_then(|r| r.disallowed_tools.clone());
+        tools.retain(|tool| agent_client::policy::allows(taken.as_deref(), tool));
         // --tools names every tool it gets: the daemon's and, of those its
         // maker declared and passes on, the ones named. Without it, it gets
-        // every one its maker passes on.
+        // every one its maker passes on the role leaves it.
         let (tools, declare) = match (&created_by, options.tools_explicit) {
             (Some(by), true) => {
                 let maker =
                     connection.request("inspect", json!({"bot": by, "bot_id": created_by_id}))?;
                 let (tools, declare) = named_tools(&tools, &maker);
                 (tools, Some(declare))
+            }
+            (Some(by), false) if taken.is_some() => {
+                let maker =
+                    connection.request("inspect", json!({"bot": by, "bot_id": created_by_id}))?;
+                (tools, passed_without(&maker, taken.as_deref()))
             }
             _ => (tools, None),
         };
@@ -3117,6 +3158,46 @@ fn whole_arguments(connection: &mut Connection, calls: &mut [Value]) -> Result<(
 }
 
 /// `companion add`, `rm` or `ls`: what the daemon keeps running beside it.
+/// `store shrink`: what a shrink would do and need, on stderr (with
+/// `--dry-run`, as JSON on stdout, and nothing else), then the shrink,
+/// whose result is printed once it is done.
+fn store(options: &Options) -> Result<i32> {
+    if options.positional.iter().map(String::as_str).ne(["shrink"]) {
+        return fail_with("usage", "store needs shrink");
+    }
+    let mut connection = ensure_existing_daemon(options)?;
+    let plan = connection.request("store_shrink", json!({"dry_run": true}))?;
+    if options.dry_run {
+        print_json(&plan, options.pretty)?;
+        return Ok(0);
+    }
+    let gb = |bytes: &Value| format!("{:.1} GB", bytes.as_f64().unwrap_or(0.0) / 1e9);
+    let needs = (plan["needs"].as_array().into_iter().flatten())
+        .map(|need| {
+            let free = match need["free"].is_null() {
+                true => "unknown".to_owned(),
+                false => gb(&need["free"]),
+            };
+            format!(
+                "up to {} free on {}'s disk (has {free})",
+                gb(&need["bytes"]),
+                need["folder"].as_str().unwrap_or("?")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "agent: shrinking a {} store: {} agents to pack ({} of items), about {}s; needs {needs}",
+        gb(&plan["bytes"]),
+        plan["due_bots"],
+        gb(&plan["due_bytes"]),
+        plan["estimate_ms"].as_u64().unwrap_or(0).div_ceil(1000),
+    );
+    let shrunk = connection.request("store_shrink", json!({}))?;
+    print_json(&shrunk, options.pretty)?;
+    Ok(0)
+}
+
 fn companion(options: &Options) -> Result<i32> {
     let usage = || {
         fail_with(

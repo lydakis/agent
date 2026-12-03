@@ -507,6 +507,8 @@ fn automations() -> Value {
                         "if": {"type": "string", "minLength": 1,
                             "description": "A shell command run in your folder first; it runs only if that exits \
                                 0, so a check finding nothing costs no turn."},
+                        "if_timeout": {"type": "string", "pattern": "^[0-9]+[smh]$",
+                            "description": "How long if may run, as 5m, before the run fails; 60s when left out."},
                         "runs": {"type": "integer", "minimum": 1,
                             "description": "Ends it once its time or event came N times, whatever each run did."},
                         "until": {"type": "string", "description": "Ends it at YYYY-MM-DD HH:MM."},
@@ -527,7 +529,7 @@ fn automations() -> Value {
             "additionalProperties": false
         },
         "answered_by": TAG,
-        "expire_ms": 3 * 60 * 1000
+        "expire_ms": crate::trigger::CALL_TIME.as_millis() as u64
     })
 }
 
@@ -4606,6 +4608,7 @@ mod tests {
             dir: None,
             gate: None,
             gate_by: None,
+            gate_timeout: None,
             runs: None,
             until: None,
             file: None,

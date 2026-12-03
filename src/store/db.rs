@@ -3665,9 +3665,9 @@ impl Identity {
 /// The bots columns an `Identity` is read from: a change to any of them,
 /// or the bot's deletion, makes its kept identity stale.
 const IDENTITY_TRIGGERS: &str = "
-    CREATE TEMP TRIGGER identity_updated AFTER UPDATE OF name,id,workspace,allowed,declared,settings
+    CREATE TEMP TRIGGER IF NOT EXISTS identity_updated AFTER UPDATE OF name,id,workspace,allowed,declared,settings
         ON main.bots BEGIN SELECT agent_identity_changed(OLD.id); END;
-    CREATE TEMP TRIGGER identity_deleted AFTER DELETE ON main.bots
+    CREATE TEMP TRIGGER IF NOT EXISTS identity_deleted AFTER DELETE ON main.bots
         BEGIN SELECT agent_identity_changed(OLD.id); END;";
 /// Held verdicts as a listing sees them: the worker's own, in the group in
 /// progress, or the copy of its last commit's, on a reader.
@@ -4356,6 +4356,36 @@ impl Packing {
     /// The bot this batch packs: where the pass goes on from.
     pub fn bot_id(&self) -> i64 {
         self.bot_id
+    }
+    /// How many items it packs, or unpacks.
+    pub fn items(&self) -> usize {
+        self.items.len()
+    }
+    /// Whether it unpacks a woken bot's items.
+    pub fn unpacks(&self) -> bool {
+        self.unpack
+    }
+}
+/// The store as a shrink (`store_shrink`) finds it, read on a reader: its
+/// pages, and the bots packing would pack now with the bytes of their
+/// items still plain.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shrinkable {
+    pub page_size: i64,
+    pub pages: i64,
+    /// Pages free inside the file, which a `VACUUM` gives back.
+    pub free_pages: i64,
+    pub due_bots: i64,
+    /// The bytes of the items of their histories not yet packed, from
+    /// `total_bytes`: what packing reads, a fork's inherited part counted
+    /// with it, pictures left out.
+    pub due_bytes: i64,
+}
+impl Shrinkable {
+    /// The bytes of the pages that hold anything: the most a `VACUUM`
+    /// writes, both into its temporary copy and back through the WAL.
+    pub fn used_bytes(&self) -> i64 {
+        (self.pages - self.free_pages) * self.page_size
     }
 }
 /// What a process row runs: a background command, a terminal, or a
@@ -17404,6 +17434,66 @@ impl Database {
         tx.commit()?;
         Ok(held)
     }
+    /// What a shrink would find now (see [`Shrinkable`]): the bots packing
+    /// would pack, by the rule [`Self::to_pack`] uses when no turn runs.
+    pub fn shrinkable(&self, now_ms: i64) -> Result<Shrinkable> {
+        let pragma = |name: &str| -> Result<i64> {
+            Ok(self
+                .conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?)
+        };
+        let (due_bots, due_bytes) = self.conn.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(h.total_bytes-COALESCE(p.total_bytes,0)),0)
+             FROM bots b JOIN nodes h ON h.id=b.head LEFT JOIN nodes p ON p.id=b.packed_node
+             WHERE b.status!='deleting' AND b.running_turn IS NULL
+               AND b.head>COALESCE(b.packed_node,0) AND b.last_finished_ms<=?",
+            [now_ms - super::pack::IDLE_MS],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(Shrinkable {
+            page_size: pragma("page_size")?,
+            pages: pragma("page_count")?,
+            free_pages: pragma("freelist_count")?,
+            due_bots,
+            due_bytes,
+        })
+    }
+    /// Rewrite the file with no room left inside its pages (SQLite's
+    /// `VACUUM`), then copy the WAL back and empty it, as the one-time
+    /// rewrite at open does ([`incremental`]): lossless, one transaction
+    /// that a failure takes back whole. Its temporary copy goes to disk
+    /// (SQLite's temporary folder), never memory. The group this job is
+    /// in commits first, since a `VACUUM` runs outside any transaction,
+    /// and the jobs after it start a new one. Every write waits meanwhile.
+    pub fn vacuum(&mut self) -> Result<()> {
+        let grouped = self.in_group();
+        if grouped {
+            self.commit_group()?;
+        }
+        let vacuumed = self
+            .conn
+            .execute_batch("PRAGMA temp_store=FILE; VACUUM;")
+            .map_err(Error::from);
+        // Setting `temp_store` drops every TEMP object, the identity
+        // triggers among them: they go back whatever the VACUUM did.
+        let restored = self
+            .conn
+            .execute_batch("PRAGMA temp_store=MEMORY;")
+            .and_then(|()| self.conn.execute_batch(IDENTITY_TRIGGERS));
+        // A reader still on the old pages leaves the rest to the
+        // checkpoints that follow.
+        let copied = vacuumed.as_ref().ok().map(|()| {
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        });
+        if grouped {
+            self.begin_group()?;
+        }
+        vacuumed?;
+        restored?;
+        copied.transpose()?;
+        Ok(())
+    }
     /// How many commands run now: a call a message lifted that still
     /// waits for its verdict or its client's answer runs nothing here, and
     /// outlives a restart, so it is not one.
@@ -26454,6 +26544,54 @@ mod tests {
         assert_eq!(held.verdicts(7, 1, "call").map(<[_]>::len), Some(1));
         // The call announced again since, under a new row: unanswered.
         assert!(held.verdicts(7, 2, "call").is_none());
+    }
+
+    #[test]
+    fn a_kept_identity_is_still_dropped_on_a_change_after_a_vacuum() {
+        // Setting `temp_store`, as the rewrite does, drops every TEMP
+        // trigger; the identity triggers come back.
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let shared = db.shared();
+        db.conn
+            .execute_batch(
+                "INSERT INTO bots(name,id,status,provider,family,model)
+                 VALUES ('Bob',7,'idle','openai','responses','m');
+                 INSERT INTO texts(id,digest,text) VALUES
+                    (1,'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','');
+                 INSERT INTO bot_instructions(id,instructions) VALUES (7,1)",
+            )
+            .unwrap();
+        let read = |db: &Database| Arc::new(Identity::from(db.inspect_id(7).unwrap()));
+        for (grouped, workspace) in [(false, "/one"), (true, "/two")] {
+            let generation = shared.identity(7).unwrap_err();
+            shared.know(generation, read(&db));
+            assert!(shared.identity(7).is_ok());
+            if grouped {
+                db.begin_group().unwrap();
+            }
+            db.vacuum().unwrap();
+            if !grouped {
+                db.begin_group().unwrap();
+            }
+            db.conn
+                .execute("UPDATE bots SET workspace=? WHERE id=7", params![workspace])
+                .unwrap();
+            db.commit_group().unwrap();
+            assert!(shared.identity(7).is_err(), "{workspace}");
+        }
+        // Twice in a row, and the triggers are there once each.
+        db.vacuum().unwrap();
+        db.vacuum().unwrap();
+        let triggers: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='trigger'
+                 AND name IN ('identity_updated','identity_deleted')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 2);
     }
 
     #[test]

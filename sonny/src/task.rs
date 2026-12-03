@@ -725,10 +725,10 @@ fn env_of(start: &Start, key: &str) -> Option<String> {
 
 /// A model, effort and speed a task may start with.
 #[derive(Default)]
-struct Picks {
-    model: Option<String>,
-    effort: Option<String>,
-    speed: Option<String>,
+pub(crate) struct Picks {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub speed: Option<String>,
 }
 
 /// The declarations `maker` passes on to the agents it makes.
@@ -853,14 +853,9 @@ fn approved(
     (!approve.is_empty()).then(|| ["--approve".to_owned(), approve.join(",")])
 }
 
-/// The run flags with the task's model, effort and speed, unless they
-/// name their own, as the call or its role (--profile, which `told`
-/// names first) does: the project's `task_model`, else the lead's (`lead`,
-/// its AGENT_MODEL, AGENT_EFFORT and AGENT_SPEED); the
-/// project's `task_effort`, else
-/// the config's `[sonny] task_effort` (`task`), else the lead's own when
-/// the task runs its model; and the speed the same way, from
-/// `task_speed` and `[sonny] task_speed`. Standard needs no flag.
+/// The run flags with the task's model, effort and speed, as [`picks`]
+/// gives them, unless they name their own, as the call or its role
+/// (--profile, which `told` names first) does. Standard needs no flag.
 fn with_defaults(info: &Value, flags: &[&String], lead: Picks, task: Picks) -> Vec<String> {
     let mut flags: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
     // A value flag is --flag VALUE or --flag=VALUE.
@@ -873,45 +868,54 @@ fn with_defaults(info: &Value, flags: &[&String], lead: Picks, task: Picks) -> V
             None => flags.get(at + 1).cloned(),
         })
     };
-    let Picks {
-        model: lead_model,
-        effort: lead_effort,
-        speed: lead_speed,
-    } = lead;
-    let model = match value(&flags, "--model") {
-        Some(model) => model,
-        None => {
-            let model = info["task_model"]
-                .as_str()
-                .map(str::to_owned)
-                .or(lead_model.clone());
-            if let Some(model) = &model {
-                flags.extend(["--model".to_owned(), model.clone()]);
-            }
-            model
-        }
+    let (model, effort, speed) = (
+        value(&flags, "--model"),
+        value(&flags, "--effort"),
+        value(&flags, "--speed"),
+    );
+    let named = Picks {
+        model: model.clone().flatten(),
+        effort: effort.clone().flatten(),
+        speed: speed.clone().flatten(),
     };
-    if value(&flags, "--effort").is_none() {
-        let effort = info["task_effort"]
-            .as_str()
-            .map(str::to_owned)
-            .or(task.effort)
-            .or(lead_effort.filter(|_| model.is_some() && model == lead_model));
-        if let Some(effort) = effort {
-            flags.extend(["--effort".to_owned(), effort]);
-        }
+    let picked = picks(info, named, lead, task);
+    if let (None, Some(model)) = (model, picked.model) {
+        flags.extend(["--model".to_owned(), model]);
     }
-    if value(&flags, "--speed").is_none() {
-        let speed = info["task_speed"]
-            .as_str()
-            .map(str::to_owned)
-            .or(task.speed)
-            .or(lead_speed.filter(|_| model.is_some() && model == lead_model));
-        if let Some(speed) = speed.filter(|speed| speed != "standard") {
-            flags.extend(["--speed".to_owned(), speed]);
-        }
+    if let (None, Some(effort)) = (effort, picked.effort) {
+        flags.extend(["--effort".to_owned(), effort]);
+    }
+    if let (None, Some(speed)) = (speed, picked.speed.filter(|speed| speed != "standard")) {
+        flags.extend(["--speed".to_owned(), speed]);
     }
     flags
+}
+
+/// The model, effort and speed a task starts with, and a workflow's
+/// worker, with its caller as the lead: each `named` names, else the
+/// project's `task_model` (`info`), else the lead's (`lead`); the
+/// project's `task_effort`, else the config's `[sonny] task_effort`
+/// (`task`), else the lead's own when the task runs its model; and the
+/// speed the same way, from `task_speed` and `[sonny] task_speed`.
+pub(crate) fn picks(info: &Value, named: Picks, lead: Picks, task: Picks) -> Picks {
+    let project = |key: &str| info[key].as_str().map(str::to_owned);
+    let model = (named.model)
+        .or_else(|| project("task_model"))
+        .or(lead.model.clone());
+    let leads = model.is_some() && model == lead.model;
+    let effort = (named.effort)
+        .or_else(|| project("task_effort"))
+        .or(task.effort)
+        .or(lead.effort.filter(|_| leads));
+    let speed = (named.speed)
+        .or_else(|| project("task_speed"))
+        .or(task.speed)
+        .or(lead.speed.filter(|_| leads));
+    Picks {
+        model,
+        effort,
+        speed,
+    }
 }
 
 /// The run flags with the prompt-cache lifetime Sonny gives the model it

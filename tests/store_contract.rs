@@ -6,7 +6,7 @@ use agent_runtime::{
         Answered, ApprovalPolicy, Binding, Blocked, Bot, CacheTtl, CompactionPlan, ContextUsage,
         Counts, Database, Decision, Delivery, Fork, Gate, Gated, Halt, Halted, Joined, Lifted,
         Limit, PACK_IDLE_MS, Pack, Planning, ProcessKind, QuoteRef, Reclaim, Retained, Settings,
-        Strip, Switch, Trailer, TurnBudget, TurnOptions, Waiting, Wake,
+        Store, Strip, Switch, Trailer, TurnBudget, TurnOptions, Waiting, Wake,
     },
     tools::{Declared, Inherit, Outcome, ToolList},
 };
@@ -26365,6 +26365,163 @@ fn pack_all(db: &mut Database, now_ms: i64) -> usize {
         batches += 1;
     }
     batches
+}
+
+/// A store at `name` with Bob, idle a week, and Carol, at work: each
+/// turn's answer is long and repeats, so packing frees whole pages and a
+/// `VACUUM` the room left inside them. Bob's turns, and what a client
+/// reads of his history.
+fn shrinkable_store(name: &str) -> (std::path::PathBuf, Vec<i64>, Vec<Value>) {
+    let dir = std::env::temp_dir().join(format!("agent-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.sqlite");
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    db.create("Carol", Some("/synthetic"), binding()).unwrap();
+    let mut turns = Vec::new();
+    for index in 0..40 {
+        let turn = db
+            .begin(
+                "Bob",
+                &format!("r{index}"),
+                &format!("prompt {index}"),
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let words = format!("answer {index} repeats itself. ").repeat(800);
+        db.append(turn, vec![assistant(&words), assistant("ok")], &[], None)
+            .unwrap();
+        db.finish(turn, None).unwrap();
+        turns.push(turn);
+    }
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE bots SET last_finished_ms=last_finished_ms-? WHERE name='Bob'",
+            [PACK_IDLE_MS + 1_000],
+        )
+        .unwrap();
+    let reads = every_read(&mut db, "Bob", &turns);
+    drop(db);
+    (path, turns, reads)
+}
+
+fn remove_store(path: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A shrink by hand packs every bot due now and rewrites the file without
+/// the room inside its pages: the file is smaller, every read of a packed
+/// bot gives back what was written, and the store keeps giving freed
+/// pages back. Carol's turns, written all the while, all land.
+#[tokio::test]
+async fn a_shrink_packs_due_bots_and_rewrites_the_file_losslessly() {
+    let (path, turns, before) = shrinkable_store("shrink");
+    let (store, _publications) = Store::open(&path).await.unwrap();
+    let now = epoch_now() as i64;
+    let plan = store.shrink_plan(now, |_| Some(u64::MAX)).await.unwrap();
+    assert_eq!(plan.found.due_bots, 1);
+    assert!(plan.found.due_bytes > 40 * 20_000, "{plan:?}");
+    assert!(plan.room().is_ok());
+    // Carol works through the shrink, a turn at a time.
+    let writing = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            let mut written = Vec::new();
+            for index in 0..30 {
+                let turn = store
+                    .op("begin", move |db| {
+                        let turn = db
+                            .begin(
+                                "Carol",
+                                &format!("c{index}"),
+                                "hello",
+                                true,
+                                &TurnOptions::default(),
+                                allow_provider,
+                            )?
+                            .turn;
+                        db.append(turn, vec![assistant(&format!("reply {index}"))], &[], None)?;
+                        db.finish(turn, None)?;
+                        Ok(turn)
+                    })
+                    .await
+                    .unwrap();
+                written.push(turn);
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            written
+        })
+    };
+    let shrunk = store.shrink(now, |_| Some(u64::MAX)).await.unwrap();
+    let written = writing.await.unwrap();
+    assert_eq!(shrunk.packed_bots, 1);
+    assert!(shrunk.packed_items >= 40, "{shrunk:?}");
+    assert!(shrunk.bytes_after * 2 < shrunk.bytes_before, "{shrunk:?}");
+    // Nothing left to pack: a second shrink packs nothing.
+    let again = store.shrink(now, |_| Some(u64::MAX)).await.unwrap();
+    assert_eq!((again.packed_bots, again.packed_items), (0, 0));
+    drop(store);
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let reads = every_read(&mut db, "Bob", &turns);
+    let carol = (written.iter())
+        .map(|turn| db.turn_view("Carol", *turn))
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    drop(db);
+    let conn = Connection::open(&path).unwrap();
+    let mode: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        .unwrap();
+    let check: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+    assert_eq!(reads, before);
+    assert_eq!(carol.len(), 30);
+    assert!(
+        carol.iter().all(|view| view["status"] == "completed"),
+        "{carol:?}"
+    );
+    assert_eq!(mode, 2);
+    assert_eq!(check, "ok");
+    remove_store(&path);
+}
+
+/// A file system with less free than the `VACUUM` may write there: the
+/// shrink is refused before it changes anything, and says what it needs.
+#[tokio::test]
+async fn a_shrink_without_room_is_refused_and_changes_nothing() {
+    let (path, _, _) = shrinkable_store("shrink-no-room");
+    let (store, _publications) = Store::open(&path).await.unwrap();
+    let now = epoch_now() as i64;
+    let file = || std::fs::read(&path).unwrap();
+    let before = file();
+    let plan = store.shrink_plan(now, |_| Some(1)).await.unwrap();
+    assert!(!plan.needs.is_empty());
+    assert!(plan.needs.iter().all(|need| need.bytes > 1));
+    assert_eq!(plan.json()["room"], false);
+    let refused = store.shrink(now, |_| Some(1)).await.unwrap_err();
+    assert_eq!(refused.code, "store_shrink_no_room");
+    // So with a file system whose room cannot be read.
+    let unknown = store.shrink(now, |_| None).await.unwrap_err();
+    assert_eq!(unknown.code, "store_shrink_no_room");
+    let packed: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM nodes WHERE packed IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(packed, 0);
+    assert_eq!(file(), before);
+    drop(store);
+    remove_store(&path);
 }
 
 /// What a client reads of a bot's history, every way it can.
