@@ -112,7 +112,8 @@ def main():
         print(__doc__)
         return 2
     root = Path(__file__).resolve().parent.parent
-    source = '\n'.join((root / name).read_text().split('#[cfg(test)]', 1)[0] for name in ('src/store/db.rs', 'src/store/artifact.rs'))
+    modules = ('src/store/db.rs', 'src/store/db/message_pairs.rs', 'src/store/artifact.rs')
+    source = '\n'.join((root / name).read_text().split('#[cfg(test)]', 1)[0] for name in modules)
     # One-time migrations may read a whole table by design; audit the runtime
     # paths. Every `fn migrate*` is one, including the backfills it calls.
     while '\nfn migrate' in source:

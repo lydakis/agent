@@ -1,3 +1,5 @@
+mod message_pairs;
+
 use super::{artifact, audit};
 /// SQL for a node's item as it was written: a packed one (`packed` holds
 /// its length) unpacked, a plain one as it is. `unpacked!(n)` reads the

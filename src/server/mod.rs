@@ -686,6 +686,11 @@ enum Command {
         after: i64,
         limit: usize,
     },
+    MessagePairs {
+        before_ms: i64,
+        before: Option<i64>,
+        limit: usize,
+    },
     HistoryNodes {
         bot: String,
         from: Option<i64>,
@@ -1278,6 +1283,7 @@ impl Command {
                 | Command::Turns { .. }
                 | Command::Messages { .. }
                 | Command::Usage { .. }
+                | Command::MessagePairs { .. }
                 | Command::Events { .. }
                 | Command::HistoryNodes { .. }
                 | Command::HistoryItems { .. }
@@ -1370,7 +1376,8 @@ impl Command {
             | Command::Held { bot, .. }
             | Command::RetryHeld { bot, .. }
             | Command::Processes { bot, .. } => bot.as_deref(),
-            Command::AuditTrim { .. }
+            Command::MessagePairs { .. }
+            | Command::AuditTrim { .. }
             | Command::StoreShrink { .. }
             | Command::Usage { .. }
             | Command::Wait { .. }
@@ -1424,6 +1431,7 @@ impl Command {
             Command::Usage { .. } => "usage",
             Command::Submit { .. } => "submit",
             Command::Interrupt { .. } => "interrupt",
+            Command::MessagePairs { .. } => "message_pairs",
             Command::Events { .. } => "events",
             Command::HistoryNodes { .. } => "history_nodes",
             Command::HistoryItems { .. } => "history_items",
@@ -8445,6 +8453,20 @@ impl Service {
                     self.expire_by(tokio::time::Instant::now() + Duration::from_millis(ms));
                 }
                 Ok(created)
+            }
+            Command::MessagePairs {
+                before_ms,
+                before,
+                limit,
+            } => {
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    reader
+                        .read("message_pairs", move |db| {
+                            db.message_pairs(before_ms, before, limit)
+                        })
+                        .await
+                })
             }
             Command::Events { bot, after, limit } => {
                 let reader = store.reader();

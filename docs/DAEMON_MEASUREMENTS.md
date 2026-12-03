@@ -15215,3 +15215,32 @@ from its submit to its end):
   against 264 ms with no shrink; fewer turns ended in that stretch (the
   harness is one Python process, so turns per second here are not the
   daemon's).
+
+## Sky replay before the window (#598)
+
+Measured on macOS 27.2.1 arm64 on 2026-12-03. Both daemon/client pairs were built locally with the same locked release profile and Rust 1.100.0, using main `9f3485205` as the baseline. The clock runs from Sky’s first pre-window request until it asks for the bot list. This includes the daemon read, socket transfer, and Sky building its pair state. Drawing the frame and playing the replay window are outside the measurement.
+
+Each build opened a copy of the same persisted synthetic store with 1,010 bots and one accepted or steered event per turn. One in four events was a peer send. The dense history has enough distinct pairs to fill Sky’s 768 slots. The sparse history repeatedly uses only eight pairs. All timed events predate the requested hour. A transparent Unix-socket proxy counted reply bytes and forwarded the original traffic. The table gives medians from seven runs per build and history, alternating order after one excluded warmup per build. The benchmark also checked the returned cursors against a forward fold at the end and at a boundary inside each trace.
+
+| Retained turns | Pairs returned | History | Before, ms | After, ms | Speedup | Bytes before | Bytes after | Read requests after |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 768 | dense | 35.34 | 7.35 | 4.8× | 1,553,621 | 171,875 | 2 |
+| 10,000 | 8 | sparse | 35.64 | 7.35 | 4.9× | 1,548,859 | 6,925 | 5 |
+| 40,000 | 768 | dense | 146.02 | 7.35 | 19.9× | 6,388,898 | 175,970 | 2 |
+| 40,000 | 8 | sparse | 145.18 | 30.35 | 4.8× | 6,369,859 | 28,073 | 20 |
+| 80,000 | 768 | dense | 290.33 | 7.42 | 39.1× | 12,835,934 | 175,970 | 2 |
+| 80,000 | 8 | sparse | 292.95 | 61.10 | 4.8× | 12,797,859 | 56,247 | 40 |
+
+Sky seeks to the start of the requested window and reads older sends in descending cursor order through the existing `events_kind_cursor` index. The first send for each directed pair is its most recent. Dense histories can stop as soon as Sky has 768 pairs. Sparse histories can still require the entire retained prefix. Each reader job scans at most 2,048 candidate rows and returns up to 128 KiB of event data before releasing the reader. The change adds no schema migration, index, turn-path write, or per-bot state.
+
+Reproduce with `python3 -m bench.sky_prior --base BASE_BIN_DIR --new NEW_BIN_DIR --out results.json`. Each directory holds its revision’s optimized `agent` and `sonny`.
+
+The four standard daemon screens ran in two rounds with reversed build order. Admission and completion used 32 bots and three measured bursts per round. Footprint used 1,000 bots and lifecycle used 32 socket echo bots, one measured run per round. The store-operation comparisons found no increases.
+
+| Matched daemon screen | Before | After |
+| --- | ---: | ---: |
+| admission, burst submit p99, ms | 2.638 | 2.633 |
+| completion, release to terminal p99, ms | 5.844 | 6.024 |
+| footprint, idle RSS, MiB | 14.25 | 14.156 |
+| footprint, per idle bot, KiB | 2.672 | 2.848 |
+| lifecycle, p95 turn, ms | 602.174 | 596.76 |
