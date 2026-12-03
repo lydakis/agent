@@ -15085,7 +15085,8 @@ span between them (the A/A pair itself differs by up to 4.5 ms at p99), and
 each side's ranges overlap.
 
 `bench.fleet_screen --bots 5000 --max-active 32 --parked 2500`, three
-alternating rounds:
+alternating rounds (on the first build, before the lookup below moved out
+of line):
 
 | Measure | Main | This change |
 | --- | ---: | ---: |
