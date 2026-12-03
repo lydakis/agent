@@ -17,6 +17,7 @@ pub mod audit;
 pub use pack::IDLE_MS as PACK_IDLE_MS;
 mod context;
 mod db;
+mod history_index;
 mod pack;
 pub use context::{
     ContextPrefix, ContextUsage, STOPPED, pinned_item, thinking_bytes, without_thinking,
