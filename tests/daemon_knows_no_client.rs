@@ -1,4 +1,4 @@
-//! The daemon is mechanism its clients fill in (src/AGENTS.md): no client,
+//! The daemon is mechanism its clients fill in: no client,
 //! terminal or tool it serves is named in its source. A name found here is
 //! knowledge that belongs to a client, such as Sonny, which passes it in.
 use std::path::{Path, PathBuf};

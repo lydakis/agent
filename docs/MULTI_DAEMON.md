@@ -1,9 +1,9 @@
 # Several daemons, moving bots, and watching them
 
-Status: proposed roadmap. None of the additions below is implemented. The
-next implementation is bounded observation within one daemon, with behavior
-tests and a matched performance screen. Multi-daemon clients and bot mobility
-remain later phases; their design questions do not block that first slice.
+Roadmap proposed 2026-09-25. Phase 1 sets acceptance criteria for bounded
+observation within one daemon. Replay pages and indexed ancestry reads
+subsequently landed, as noted below. The multi-daemon client and bot
+mobility sections describe later proposals.
 
 The four goals are to watch a bot without changing its work, optionally run
 a daemon per workspace, use one client across daemons, and continue a bot's
@@ -39,36 +39,15 @@ instead of adding legacy modes. Preserving durable history is still required.
 
 ### Current paths
 
-The protocol already exposes most of the data an observer needs. Routing is
-in [`Service::dispatch`](../src/server/mod.rs); storage execution is in
-[`Store::op` and `Store::read`](../src/store.rs).
+At the pinned revision, observation shared resources with execution: listings
+used the storage worker, history shared readers with model-context construction,
+and live delivery consumed each session's output budget. A per-session cap
+could still permit many observers together to delay writes or model requests.
 
-| Read | Current execution path |
-| --- | --- |
-| `bots`, `turns`, `inspect`, `events`, `artifact`, store counts for `stats` | Storage worker shared with writes |
-| `history_nodes`, `history_items` | Reader shared with model-context construction |
-| `follow` | Bot inspection on the worker; replay pages on the reader pool; the switch to live on the worker; live delivery through the hub |
-| `wait` | Handle registration and settlement against durable outcomes |
-
-[`Hub::replay`](../src/server/hub.rs) reads its pages on the reader pool,
-at most all but one reader at a time across every replay, and holds no
-subscription lock while it reads. Only the final replay-to-live transition
-runs on the worker, as one job that reads at most one event, so no commit
-falls between those modes.
-`Hub::fan_out` visits subscriptions and clones events into their output
-queues. Slow socket followers close on a failed `try_send`; the stdio owner
-is backpressured and is not the observer transport.
-
-[`Output`](../src/output.rs) bounds each session's queue at 2 MiB and holds
-its byte permit until writing finishes. That does not bound the aggregate
-cost of many observers. Dispatch also awaits storage reads, so a read can
-delay the service loop even when it writes nothing.
-
-Compaction summaries already exist in the store,
-versioned with history. There is no protocol read for their text. A local
-fork can inspect a completed checkpoint, but inherits its source's tools
-and consumes model allowance if asked to summarize. Those are later client
-features, not prerequisites for measuring the observation path.
+Replay pages subsequently moved to the reader pool. The transition to live
+delivery stays ordered with writes so no committed event falls in the gap.
+See the [hub](../src/server/hub.rs), [output accounting](../src/output.rs)
+and [source map](#source-map).
 
 ### Implementation boundary
 

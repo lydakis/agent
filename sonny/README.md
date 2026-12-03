@@ -1,17 +1,12 @@
 # Sonny
 
-Sonny is a terminal workspace built on [Agent](../README.md) for supervising **several tasks in parallel**. Open it in a project folder and talk to that project's **lead**: it spins up isolated tasks in their own git worktrees, tracks their progress, and surfaces only the questions, decisions, and approvals that need your attention.
+Open Sonny in a project folder to talk to its **lead**. The lead can start tasks in parallel, follow their progress, and bring their questions and approvals into your conversation. [Agent](../README.md) keeps the conversations running when you close the window.
 
 [Install](#install) · [First run](#first-run) · [How it works](#how-it-works) · [Controls](#everyday-controls) · [Permissions](#permissions) · [Full reference](REFERENCE.md)
 
 ## Why Sonny
 
-- **Delegate to a lead, supervise in parallel.** Hand off multiple tasks at once. Each task gets its own git worktree and durable conversation; questions and approvals bubble up to your lead window. Scale across folders with `/projects` or the `superlead` profile.
-- **Calm, uncluttered terminal UI.** The default **words-only** view hides noisy tool churn (toggle `/verbose` whenever you want details). Structured **decision cards** show options, recommendations, and optional deadlines; `/zen` focuses on one topic; `/side` forks a quick side question mid-turn without interrupting work.
-- **Safe autonomy out of the box.** Leads and tasks start in **Auto** mode: sandboxed to their folder, with a model reviewer evaluating escalations and handing uncertain calls to you. `/pause` stops every agent across every project immediately.
-- **Event-driven, not polled.** The [Lookout](../docs/LOOKOUT.md) streams task updates and external sources (CI, PRs, chat, commons, memory) into leads via filters, digests, and instant steers—zero polling loops.
-- **Compounds across sessions and machines.** Built-in [shared memory, skills, commons & boards agents take work from, OS-scheduled automations, code-mode MCP (`exec`), JS workflows, browser/desktop tools, and `sonny link`](../docs/SONNY.md) to borrow your laptop's signed-in browser or MCP servers from a remote devbox.
-- **Works where you work.** Standalone terminal, multiplexer layouts (Rex, Herdr, cmux), or inside T3 Code and any ACP client (`sonny acp`).
+The default view shows what agents say to you. Use `/verbose` to see their tool calls, `/projects` to move between folders, or `/side` to ask a question while a task keeps working.
 
 <p align="center">
   <img src="../docs/sonny/words-only.png" width="760" alt="Sonny's clean words-only view: the lead hands two checks to parallel tasks and reports the results without noisy tool logs.">
@@ -93,7 +88,7 @@ Closing the window leaves the daemon and every running turn alive. Reopen `sonny
 ### Leads, tasks, and projects
 
 - **One lead per folder (or several):** Opening `sonny` connects to `<project>.lead` (or, with `[sonny] opens = "NAME"`, to that agent from any folder; `sonny .` is always the folder's lead). Start extra peer leads with `sonny --new-lead [NAME]`, switch agents with `/switch`, or jump across all projects with `/projects` (`←` on an empty composer).
-- **Isolated worktrees:** Each task runs in its own git worktree (`agent/NAME` branch) so parallel tasks never collide. Inside Rex, Herdr, or cmux, Sonny can also lay tasks out in tabs ([terminal layout](REFERENCE.md#terminal-layout)).
+- Tasks in a Git repository get their own worktree by default. A task can also work in the project folder or an empty folder. Rex, Herdr and cmux can display tasks in separate tabs. [Workspace choices](REFERENCE.md#creating-an-agent) · [Terminal layout](REFERENCE.md#terminal-layout)
 - **At-a-glance status:** The side pane shows active tasks, plans, and live notes beside your chat. Press `/status` for the full grouped view (`Needs you`, `Failed`, `Working`, `Idle`, `Done`), or `/sky` for a live constellation map and replay of your entire fleet.
 
 ### Decisions, side chats, and focus
@@ -105,14 +100,7 @@ Closing the window leaves the daemon and every running turn alive. Reopen `sonny
 
 ### Beyond one conversation
 
-Sonny extends Agent with background companions and shared tools—read [docs/SONNY.md](../docs/SONNY.md) and [docs/LOOKOUT.md](../docs/LOOKOUT.md) for the full guides:
-
-- **Lookout:** Event-driven pipe delivering task updates and external sources (chat, CI, PRs, email pollers, commons, memory, linked machines) with EventBridge-style filters, digests, and instant steers.
-- **Shared memory & skills:** Facts saved in `~/.agents/memory` are shared across worktrees and maintained by nightly cleanup; shipped skills live in `~/.agents/skills` and preserve your edits across upgrades.
-- **Commons & boards:** Cross-project discussion threads (`/commons`) and boards in the commons where a task's agents take work, and are told when they still hold it at a turn's end.
-- **Automations:** Cron, interval, file-watch, and git-commit triggers run by one OS scheduler (`launchd` / `systemd`), costing zero model calls when idle or skipped by an `--if` gate.
-- **Code-mode MCP (`exec`) & workflows:** Agents call your MCP servers (and built-in tools) inside a sandboxed QuickJS script (`exec`) with per-call approvals, or orchestrate multi-agent JS pipelines (`workflow`).
-- **Browser, desktop, and remote links:** Pinned `agent-browser` and `agent-desktop` tools, plus `sonny link HOST` so remote devbox agents can use your laptop's signed-in browser, desktop, or local MCP servers over SSH.
+The lookout delivers task updates and can follow external sources such as CI or chat. Automations can start an agent on a schedule or when a file changes. Agents share memory, skills and boards across projects, and can use MCP servers or a linked machine through Sonny. [Background tools and links](../docs/SONNY.md) · [Lookout sources and filters](../docs/LOOKOUT.md)
 
 ## Everyday controls
 
@@ -124,35 +112,17 @@ Sonny extends Agent with background companions and shared tools—read [docs/SON
 | Interrupt the running turn | `Esc` |
 | Boost effort for the next message | `Alt-T` (or `Ctrl-X`) |
 | Run a local shell command and share output | `!COMMAND` |
-| List agents and open their conversations | `/status` |
-| Browse and jump across all projects | `/projects`, or `←` on an empty composer |
-| Step to the previous / next agent in this project | `Alt-←` / `Alt-→` on an empty composer |
-| Jump to the next agent needing you (any project) | `Alt-N`, or click `← ? N` in the footer |
-| Switch this window to any agent | `/switch` |
-| Start a new agent with a profile and workspace | `/new [NAME]` |
-| Open a mid-turn side fork beside the chat | `/side [QUESTION]` |
-| Focus on one topic and hold other updates | `/zen FOCUS` |
-| Switch model, effort, or speed tier | `/model` |
-| Change settings | `/config` |
-| Inspect automations, follows, and running commands | `/background` |
-| Browse or delete saved memory | `/memory` |
-| View token usage, context fill, or audit trail | `/usage`, `/context`, `/audit` |
-| Watch the live fleet constellation & replay | `/sky` |
-| Pause or resume every agent across all projects | `/pause REASON`, `/resume` |
-| List commands or keyboard shortcuts | `/`, or `?` on an empty composer |
+| See tasks that need you | `/status` |
+| Switch to another agent or project | `/switch` or `/projects` |
+| Pause or resume agents across all projects | `/pause REASON` or `/resume` |
+
+Type `/` for available commands, or press `?` in an empty composer for keyboard shortcuts.
 
 Side chats inherit the agent's tools by default; set `[sonny] side_chat = "answer"` in `~/.agent/config.toml` for read-only Q&A. See [all commands](REFERENCE.md#commands).
 
 ## Permissions
 
-New leads start in **Auto**. Run `/permissions` to switch modes for the current agent, its descendants, and future agents it creates (busy agents switch after their current turn finishes).
-
-| Mode | Commands, writes, and edits | Calls outside the sandbox |
-| --- | --- | --- |
-| **Auto** *(default)* | Confined to workspace and allowed folders | Reviewed by a model; uncertain calls ask you |
-| **Ask me** | Confined to workspace and allowed folders | Ask you |
-| **Read only** | No writes or network from commands | Ask you |
-| **Full access** | Unconfined | Run without asking |
+The default **Auto** mode confines commands and writes to the sandbox and sends escalations to the reviewer. Open `/permissions` to choose who approves calls, switch to read-only, or enable full access. A change applies to this agent and its descendants. Busy agents switch after their current turn. [Auto review and handoffs](REVIEWER.md#how-auto-works-today)
 
 ### What the sandbox closes
 

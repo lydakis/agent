@@ -124,5 +124,5 @@ requires on each request. Median fixture-provider RSS was 48.6 MiB for Rust,
 These localhost HTTP/1.1 results do not establish TLS cost, live-provider
 compatibility, shell-tool cost, durability throughput, long-lived retention,
 or behavior under slow consumers. The [prototype](RUST_PROTOTYPE.md) specifies
-those implementation boundaries. Next measure durable lifecycle costs and
-profile growing histories and backpressure under sustained load.
+those implementation boundaries. Subsequent measurements cover the
+[durable lifecycle](LIFECYCLE_MEASUREMENTS.md) and [long histories](DAEMON_MEASUREMENTS.md#long-history).

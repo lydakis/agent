@@ -25,9 +25,8 @@ No model credentials or paid inference are used.
 
 ## Workload and limits
 
-Use `python -m bench.matrix --engines rust fx --out .local/bench/fx-matrix` after
-installing the locked benchmark dependencies and building Rust. See
-[benchmark setup](BENCHMARKS.md#fx-native-embedded-core).
+The [FX benchmark guide](BENCHMARKS.md#fx-native-embedded-core) gives the setup
+and matrix command. Use the versions above to reproduce the September screen.
 
 The matrix has six cases: 1, 8, or 32 simultaneous agents, each with either
 4 KiB or 64 KiB of new user text per turn. Each agent completes three turns;

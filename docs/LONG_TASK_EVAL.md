@@ -5,100 +5,38 @@ what it learned, and finish correctly? This page has two parts: acceptance
 cases that combine compaction with the runtime's other guarantees, run
 against scripted providers, and an evaluation of a real model on one
 synthetic repository task (roadmap [item 36](NEXT.md)). Written 2026-09-26.
-The acceptance cases pass. The evaluation has run twice live on the small
-task, recorded [below](#live-run-1), and twice on the large task at
-realistic budgets ([live runs 3 and 4](#live-run-3)). The
-[sustained task](#the-sustained-task), which outgrows a realistic budget
-several times in one turn, has run live twice, on one model and one seed
-per bot: with each step read whole ([run 9](#live-run-9)), compacting took
-39 to 45% less input per correct task than full context.
+The [live runs](#live-run-1) progress from a small task to a large one,
+then to six monthly closes in a single turn. In [run 9](#live-run-9),
+with each step read whole, the budgeted arms used 39 to 45% fewer input
+token-equivalents per correct task than full context, valuing cached input
+at one tenth. Each arm used one model and ten seeded workspaces.
 
 ## Acceptance cases
 
-Each case names its test and states the outcome that must hold. All run the
-release daemon against the scripted providers in `tests/test_runtime.py`
-(`AGENT_TEST_RUNTIME=1`). The scripted long task makes one shell call a
-round, and each call appends its round number to `rounds.log` in the
-workspace, so a replayed side effect shows as an extra line.
+The runtime cases use the release daemon with scripted providers
+(`AGENT_TEST_RUNTIME=1`). Each scripted shell call appends its round number
+to a workspace log, so a replayed side effect leaves a duplicate.
 
-1. **Compact, reconnect and replay, then fork from inside the split turn.**
-   `tests/test_turn_acceptance.py`,
-   `test_compaction_then_reconnect_and_replay_then_a_historical_fork`. A
-   40-round turn in a 24 KiB budget compacts while a client follows it over
-   the socket. The client disconnects, the turn compacts again with nobody
-   attached, and the client reconnects from the last cursor it saw.
-   Expected:
-   - the events the client received before and after reconnecting are every
-     stored event exactly once, in order, the missed compaction included,
-     ending in one `turn_finished` with status `completed`;
-   - every round ran once: `tool_completed` for `long-0` to `long-39` in
-     order, and `rounds.log` holds 0 to 39;
-   - every `compacted` event is pinned to the turn's prompt and covers turn 1
-     only.
-
-   Then a fork at a checkpoint two rounds after the second cut, into another
-   workspace. Expected:
-   - the fork binds the second compaction's version;
-   - its first request carries that summary (`covering the start of turn
-     1`), the turn's prompt whole, and the rounds from the cut to the
-     checkpoint, every call paired with its result, and nothing after the
-     checkpoint;
-   - creating and running the fork replays no tool call: its only
-     `tool_started` is its own new call, and neither workspace gains a
-     `rounds.log` line;
-   - the source bot's events are unchanged.
-2. **Restart after a cut inside the turn.**
-   `test_a_restart_after_a_cut_inside_the_turn_neither_reruns_nor_forgets`.
-   The daemon is killed mid-turn after at least one cut. Expected:
-   - on resume the bot is `interrupted`, with no model request and no tool
-     rerun, and its compaction is the last recorded version;
-   - completed calls are `long-0` onward in order; a call the kill cut short
-     ran at most once and is not run again;
-   - the next turn's request starts with the stored summary, carries the
-     interrupted turn's prompt whole, and pairs every call with its result.
-3. **A round that overflows before compaction is due.**
-   `tests/test_turn_compaction.py`,
-   `test_a_round_that_overflows_before_compaction_is_due_forces_a_summary`.
-   Four small rounds, then one large one, with `--compact-at 99` and no
-   `read` tool, so nothing can be elided. Expected: exactly one summary,
-   made after the overflowing round; the next request carries the summary,
-   the prompt whole, and only the newest exchange; the turn completes and
-   no request exceeds the budget. The same turn on a bot without summarizer
-   instructions fails with `context_limit`. Before this change the first
-   bot failed too.
-4. **Catch-up through a turn larger than the budget.** Store contract tests
-   `catch_up_through_a_turn_larger_than_the_budget_cuts_at_its_rounds` and
-   `catch_up_cuts_a_finished_turn_larger_than_the_budget_at_its_rounds`.
-   Expected: each step ends at a completed exchange, keeps that turn's
-   prompt pinned, and merges the previous summary; the walk's piece size
-   does not change a step; once the rest fits, an ordinary summary follows
-   (at the newest round in a running turn, at the newest prompt after a
-   finished one); the transcript keeps every item.
-5. **The existing single-feature cases.** One turn crossing several cuts
-   (`test_one_long_turn_crosses_several_compactions_and_finishes`), thinking
-   kept bound across cuts on the Anthropic family with prefix enforcement
-   (`test_thinking_stays_bound_across_cuts_inside_the_turn`), and the
-   elision cases in `tests/test_elision.py`.
-6. **A steer the turn has no room for.** `tests/test_elision.py`,
-   `test_a_steer_the_turn_had_no_room_for_goes_in_once_elision_makes_some`.
-   A strict steer arrives while the turn holds two whole results of about
-   11 KiB in a 24 KiB budget, more than the three quarters a steer may join.
-   Expected: it goes in at the next boundary, after elision stubs the older
-   result and before that boundary's model call, following a result the
-   model has not answered yet; its turn ends `steered` into the task. Before
-   the fix it stayed queued and failed with `stale_turn` when the task
-   ended, which is what the live run hit. In
-   `test_a_steer_goes_in_at_the_whole_budget_when_the_newest_result_fills_the_turn`
-   one result of about 15 KiB, the newest round, leaves no room within
-   three quarters and nothing a stub or summary can take. Expected: the
-   steer goes in against the whole budget, since the bot has a
-   summarizer, and the task finishes with it; before that fix it failed
-   with `stale_turn`, which is what run 5 hit.
-7. **The evaluation runner itself.** `tests/test_long_task_eval.py`: the
-   scorer reads each fact from a workspace where it was kept and where it
-   was lost, and the runner drives a scripted agent through the task below
-   to a correct finish, sending the correction as a steer, crossing a
-   compaction, and counting the summarizer's calls apart from the model's.
+- [Reconnect, restart and fork](../tests/test_turn_acceptance.py). A follower
+  reconnects across a compaction and gets each event once. A fork from within
+  the turn sees the summary and paired exchanges through its checkpoint. After
+  a kill the source turn continues from its stored summary and finishes
+  without repeating a shell call.
+- [Compaction within a turn](../tests/test_turn_compaction.py). A large round
+  can force a summary before the configured trigger. Check the prompt, newest
+  exchange and context limit, including the case without a summarizer.
+  The same suite covers repeated cuts and signed Anthropic thinking blocks.
+- [Catch-up cuts](../tests/store_contract.rs). Both running and finished turns
+  larger than the budget split at completed exchanges. The prompt stays
+  pinned and the transcript retains every item.
+- [Elision and queued steers](../tests/test_elision.py). A steer can enter
+  once elision frees space, or use the whole budget when only the newest
+  result remains and a summarizer is available. These cases reproduce the
+  stale steers in the live runs below.
+- [Evaluation runner](../tests/test_long_task_eval.py). The scorer must tell
+  retained facts from lost ones in the worktree. A scripted run takes the
+  correction, crosses a compaction and accounts for summarizer calls
+  separately.
 
 ## The task
 

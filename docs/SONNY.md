@@ -1256,7 +1256,9 @@ reply, as a task is. A task that will change files still starts with
 
 ## Upgrading
 
-`sonny upgrade` updates Sonny and its matching daemon cleanly with zero lost work:
+Run `sonny upgrade` to update Sonny and its matching daemon. Running turns
+park for handover. The [stop and recovery contract](RUST_PROTOTYPE.md#what-a-stop-keeps)
+explains what happens to tool calls already in flight.
 
 - **Homebrew (`sonny` / `sonny-nightly`):** Runs `brew update` and upgrades both formulas (or reinstalls nightly when `main` advances).
 - **Static Linux tarball (`install.sh`):** Downloads the latest release, verifies SHA-256 (and GitHub build attestation if `gh` is signed in), unpacks to `PREFIX/opt/sonny-VERSION-linux-ARCH`, and atomically updates `PREFIX/opt/sonny` and `PREFIX/bin/sonny`. (`--download` stages without switching.)
@@ -2089,27 +2091,9 @@ Sonny's UI event loop never blocks on daemon RPCs:
 <details>
 <summary><strong>Full details: responsive keys</strong></summary>
 
-A Sonny window takes every key at once, however slow its daemon is to answer.
-What the daemon says is read beside the window's loop and shown in the order it
-came, one event at a time between looks at the keys. What the person sends (a
-message, a steer, an answer, a pick, `/compact`, Esc's interrupt) goes out in
-order beside the loop, and a message shows under the conversation at once. Older
-pages, an open card's refresh and the reads Sonny repeats every few seconds
-(tasks, the calls of agents below, their questions, margin notes) run beside it
-too, as Codex's TUI sends its ops and hears back as events. A reconnect's
-read (what came since the last item drawn, the turn still running, its
-approvals and companions) is read beside the loop too, and drawn when it has
-all come. Going to another agent, a window's start and drawing the conversation
-again (`/verbose`, a theme) show at once and say `reading…` until their read
-comes ([below](#what-a-read-shows)); `/commons` and `/status` read beside the
-loop too.
-
-The window holds only the event it is showing, as Codex's TUI takes one at a
-time. The rest wait in the connection's own queue (4,096 events or 8 MiB), so a fast
-stream behind a slow read costs no more memory than before. A stream past that
-queue lets go of the connection, as any reader that falls behind does: the
-window drops what it had not shown yet, connects again and draws the rest from
-history, from the last item it drew, each line once and in order.
+The [UI tests](../sonny/src/key_loop_test.rs) hold back daemon and browser
+replies while typing, scrolling and switching views. The window continues
+to accept input. A view waiting on a read [shows its progress](#what-a-read-shows).
 
 With every answer held 5 s (`docs/demo/held`), before this change Enter waited for the
 daemon and the window stopped: the clock stayed at 8 s, the steer stayed in the
@@ -2178,31 +2162,6 @@ of the window it leaves, or anything that says none before its read.
 
 ## Checks
 
-- Unit tests: `cargo test -p agent-client` and `cargo test -p sonny`.
-- Runtime automation & scheduler integration tests: after `cargo build --release` and `cargo build -p sonny`, run `AGENT_TEST_RUNTIME=1 python3 -m unittest tests.test_trigger`.
-- Real OS scheduler tests: add `AGENT_TEST_LAUNCHD=1` on macOS or `AGENT_TEST_SYSTEMD=1` on Linux.
-
-<details>
-<summary><strong>Full details: what the tests cover</strong></summary>
-
-`cargo test -p agent-client` covers memory, project creation and a failed
-project-file write leaving neither a partial file nor a temporary. `cargo
-test -p sonny` covers automations' calendars, definitions, watched paths,
-idempotent `add`, `run`, `--runs`, `--if`, the commit check, move, each
-lifecycle step with no scheduler to run them, the scheduler's next times
-and its job, moving an earlier Sonny's per-automation jobs, and skills an edit
-makes the person's. With `AGENT_TEST_RUNTIME=1` after a release build and
-`cargo build -p sonny`, `python3 -m unittest tests.test_trigger` runs
-automations against a real daemon, including one that starts its stopped
-daemon with only a login shell's provider key, and runs `sonny scheduler`
-itself under a scratch `HOME`: of two schedulers one leaves it to the
-other, a one-off runs at its minute and ends itself, a write starts a file
-automation (the same `add` again being that automation, a different one refused
-naming `when`), `run` by name starts the stopped daemon, and a scheduler
-whose HOME is deleted lets its job go. On a Mac `AGENT_TEST_LAUNCHD=1`, and
-on Linux with a user manager running `AGENT_TEST_SYSTEMD=1`, add one test
-of the real system: the first automation writes the scheduler's job, the
-system runs it, it runs a one-off, and later adds and replaces leave the
-job's file as it was.
-
-</details>
+- Run `cargo test -p agent-client` and `cargo test -p sonny` for the client and Sonny unit tests.
+- After `cargo build --release` and `cargo build -p sonny`, run `AGENT_TEST_RUNTIME=1 python3 -m unittest tests.test_trigger` for [automation delivery and scheduler recovery](../tests/test_trigger.py).
+- To exercise the installed OS scheduler, also set `AGENT_TEST_LAUNCHD=1` on macOS or `AGENT_TEST_SYSTEMD=1` on Linux with a running user service manager.

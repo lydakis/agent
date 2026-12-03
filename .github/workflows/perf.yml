@@ -1,7 +1,7 @@
 name: Perf
 
 # Screens a pull request's daemon and Sonny against its base's on one
-# runner: the AGENTS.md hot-path benches (admission and completion bursts,
+# runner: the daemon hot-path benches (admission and completion bursts,
 # lifecycle, footprint) and Sonny's own at fleet scale (the lookout over 10
 # or 100 leads with 10 to 1,000 tasks, a quiet lead's window under unrelated traffic,
 # a sky replay of the hour), run alternately so both builds see the same

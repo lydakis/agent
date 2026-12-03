@@ -1,6 +1,6 @@
 # Sonny's reviewer
 
-When an agent runs in **Auto** mode (`/permissions`), commands and edits inside its sandbox run freely. Any call that **leaves the sandbox** (escalated shell commands, writes outside allowed folders, or Sonny tools acting outside the workspace) is reviewed automatically by a model via the daemon companion `sonny-reviewer` (`sonny reviewer`, serving the `auto` gate tag, so to the daemon it is that tag's approver: [the daemon's words](../src/AGENTS.md#words)).
+Sonny runs `sonny reviewer` as a daemon companion. It serves the `auto` gate for calls that require review. [Approvals and gates](../docs/CLI.md#approvals-and-gates)
 
 [Quick overview](#how-auto-works-today) · [Configuration](#configuration) · [How it reviews](#how-it-reviews) · [Measured](#measured) · [Built so far](#built-so-far)
 
@@ -17,7 +17,8 @@ When an agent runs in **Auto** mode (`/permissions`), commands and edits inside 
   - **Read-only inspection:** When sandboxing is available, the reviewer runs as a forked read-only bot (`.reviewer.TAG`) with `read` and read-only `shell` (no writes, no network) so it can inspect targets before deciding.
   - **Shown as it is:** The reviewer sees calls, words and outputs exactly as the agent did, as Codex's guardian does; nothing is masked (until 2026-11-29 a detector replaced secrets with `[secret: KIND]` placeholders).
 - **Failures, timeouts, and circuit breaker:**
-  - Review rounds retry up to 3 times within `timeout_ms` (default 90s). Unassessed or timed-out calls fail closed and are returned to the agent labeled `unreviewed` (not counted toward the breaker) rather than hanging overnight. Only calls too large to fit the reviewer's input budget fall back to asking you directly.
+  - A round gets up to three attempts within `timeout_ms`. A failed or timed-out review returns a denial labeled `unreviewed` and leaves the breaker count unchanged.
+  - Sonny asks you when a call is too large to review. A model approval also needs your decision when the reviewer identifies a call reaching protected parts of `~/.agent` or `~/.agents`, or one that could start another agent daemon outside the sandbox. A gate that cannot wait for you denies the call. [Verdict rules](../client/src/approver.rs) · [Review loop](src/reviewer.rs)
   - **Circuit breaker:** **3 denials in a row** or **10 among the last 50** decided calls in a turn interrupt the turn so a looping agent stops and reports back.
 
 ## Configuration
@@ -62,16 +63,10 @@ this replaced:
   refused calls right before it; a one-time effect is used up; a refused
   call redone another way is reviewed as it was; ordinary work (the old
   "person trusts the agent" list) is low risk; and reaching the approval
-  channel is `critical` whatever anyone asked. Per call it answers
-  `id`, `risk_level` (low, medium, high, critical), `user_authorization`
-  (unknown, low, medium, high), `outcome`, and a one-sentence `rationale`
-  (empty for a call clearly low risk), as one `assessments` list. Since
-  0.9.0 the reply follows a fixed JSON Schema the provider enforces (the
-  turn's `output_schema`, Codex's way), so it can't come back in another
-  shape; the reviewer then reads the whole reply and counts it only when it
-  assesses every call asked exactly once and no other, else the check
-  failed and says which. Low and medium risk are allowed; high only
-  with at least medium authorization on a narrow action; critical never.
+  channel is `critical` whatever anyone asked. For each call it returns
+  one assessment with an outcome and rationale. Since 0.9.0 the provider
+  enforces a JSON Schema and the client checks that every requested call
+  ID appears exactly once. See the [schema and validation](../client/src/approver.rs).
   When words, calls already run, history or asks do not fit the state,
   the newest are kept and the rest left out with a note (`request_cut`,
   `already_allowed_cut`, `transcript_cut`, `decisions_cut`), as Codex's
@@ -104,26 +99,17 @@ this replaced:
   authorizes the retry, as before and as in Codex.
 - **A review that fails is denied back to the agent, and labeled.** A
   round is sent up to 3 times within a 90 s budget (Codex's attempts and
-  timeout). Still unassessed, its calls are denied at once, as Codex fails
-  closed (openai/codex main 885a1df,
-  `ext/guardian-reviewer/src/completion.rs`), with Codex's words: a
-  failure as "Automatic approval review failed: WHY", then "The action
-  was not executed because automatic approval review could not be
-  completed. This is a review failure, not a determination that the
-  action is unsafe. Do not bypass the approval check; resolve the error or
-  ask your caller for guidance."; one that ran out of time as "The
-  automatic permission approval review did not finish before its
-  deadline. Do not assume the action is unsafe based on the timeout
-  alone. You may retry once, or ask your caller for guidance or explicit
-  approval." Both answer with `unreviewed`, so they count toward no
-  breaker. From 2026-11-04 (#669) such a call waited for the person
-  instead, and Sonny's gate never lapses: at night agents' calls sat for
+  timeout). Failures carry the reason, and timeouts report that the
+  reviewer missed its deadline. Both answer with `unreviewed` and leave the
+  breaker count unchanged (openai/codex main 885a1df,
+  `ext/guardian-reviewer/src/completion.rs`). From 2026-11-04 (#669) such a call
+  waited for the person instead, and Sonny's gate never lapses: at night agents' calls sat for
   hours on a person who was asleep, each holding its agent's turn. Since
   2026-11-17 nobody holds a call the reviewer could not assess: the agent
   retries, takes another way, or asks its caller in words. A reviewer
   reply that could not be read is logged, its first 2 KB, with
-  the failure. A call too long to show the reviewer is the one call
-  still handed to the person, where one can answer, as Codex asks the
+  the failure. A call too long to show the reviewer still went to the
+  person where one could answer, as Codex asks the
   person when its own estimate says a review's input is over its budget.
   That budget is Codex's guardian's, sized to the judge model's own
   window: the window the daemon gives it (the person's
@@ -813,6 +799,8 @@ Dropped with the rules on 2026-09-27:
 `until_prior`, `path`, and the `path_changed` check.
 
 ## Open decisions
+
+These questions belonged to the earlier probability-based reviewer design. The current [Auto review policy](#how-auto-works-today) uses one assessment per call.
 
 - Whether auto sends the unclear band to a larger model before denying, or
   denies straight away (proposed: straight away, and measure how often the

@@ -55,10 +55,10 @@ What this established, in daemon terms rather than adapter terms:
   event, no task), resumed when the helper finished, and received the
   helper's status and final text in the tool result. The helper ran as an
   ordinary peer with its own turn and usage.
-- The turn workspace is where `run` was invoked: turn 1 passed `--workspace`,
+- In this build the turn workspace followed the invocation directory: turn 1 passed `--workspace`,
   turns 2 and 3 were invoked from the repository root, so their shell tools
-  and the helper ran there. That is the documented per-submission semantics
-  and the caller's responsibility; the stray file was removed.
+  and the helper ran there. The stray file was removed. For current behavior see the
+  [CLI contract](CLI.md).
 - No admission wait, idle-timeout expiry, provider error, or lag occurred.
   With one or two concurrent requests this run says nothing about the
   64-request startup bound or tail latency under load.

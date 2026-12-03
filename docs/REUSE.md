@@ -39,11 +39,8 @@ on measured performance yet. A managed service can also qualify if it provides
 the same control, resumption/fork behavior, data handling, and acceptable total
 cost; moving compute elsewhere must not be counted as eliminating its cost.
 
-The [initial measurements](MEASUREMENTS.md) favored further Pi reuse investigation.
-That recommendation is historical; the explicit project direction is now our own
-loop, using Tokio scheduling, reqwest HTTP/TLS, and rusqlite/SQLite transactions.
-The streaming comparison does not establish equivalent durable or tool behavior
-across engines. No claim is made that existing products cannot satisfy the need.
+The [initial Pi/Codex screen](MEASUREMENTS.md) measured ephemeral streaming.
+The [durable lifecycle screen](LIFECYCLE_MEASUREMENTS.md) covers persistence and tools.
 
 The decision record must compare: required capabilities, equivalent-workload
 results, supported auth and deployment, license/commercial terms, integration

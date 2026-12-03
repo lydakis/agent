@@ -136,54 +136,15 @@ test that "requires resources for 2,048 live V8 isolates and OS threads".
 
 ## What Agent has today
 
-No code mode: no engine, no script tool, nothing that takes a script. What
-it has are the mechanisms a client builds one from
-([declared tools](RUST_PROTOTYPE.md#declared-tools)):
+At the design baseline (`e021f96a`), clients declared tools and served them
+from companions. They could run and submit their own steps for approval, but
+could neither call the bot's daemon tools nor hide a callable tool from the
+model. Each bot stored its own declared tool list. Those gaps motivated the
+slices below. The daemon still leaves the script engine to the client.
 
-- **Companions.** A command a client asks the daemon to keep running,
-  started again with backoff when it exits. The daemon knows nothing of
-  what it does (src/server/companions.rs).
-- **Declared tools a client answers.** A client declares tools on a bot,
-  up to 32 and 64 KiB. One declared with `answered_by` waits for
-  whichever client serves that tag: `tool_calls` lists the calls,
-  `take_call` takes one so that it runs once, `tool_result` answers it.
-- **A waiting call holds no task.** Past its hold the turn parks as a row.
-- **Steps.** A tool declared with `steps` reports the calls it makes
-  inside one call of its own. `approve_step` puts a step that asks to the
-  bot's gates with the call's clock stopped (src/server/mod.rs:5544,
-  src/store/db.rs:9243); a step its client only records is allowed at
-  once; `step_result` records how it ended. Either way it reaches the
-  audit trail. A step waiting on a gate adds one entry to the daemon's
-  map of waiting steps (src/server/mod.rs:1212).
-- **Yielding (protocol 85; declared `yields` since 92).** A tool's client may hand a call back with
-  what it wrote so far (`yield_call`), as Codex's `exec` yields at
-  `yield_time_ms`. The yield is a lift: the call becomes `proc:N`, waits on
-  its answer with no deadline, and `wait` collects it or, with `terminate`,
-  stops it. When to yield is the client's policy; the daemon has no timer.
-- **Its own tools,** `shell`, `read`, `write`, `edit`, `apply_patch`,
-  `web_fetch` and others, run in the bot's sandbox under the process
-  budget, the load gate and pause.
-- **Lending.** `lend` gives a client the bot's sandbox and environment to
-  run a command itself.
-
-What Agent lacks, whoever the client is:
-
-- **A client's tool cannot call the bot's own tools.** A step is something
-  the client runs and the daemon judges. Nothing lets a client ask the
-  daemon to run `shell` or `read` as a step, so a script reaches only
-  what its client can run itself.
-- **Shown and callable are one list.** A client cannot keep a tool
-  callable and out of the model's sight.
-- **`ready` lists the daemon's tools by name only**
-  (src/server/mod.rs:2200), so a client cannot describe them to a script
-  without copying their schemas.
-- **Declared tools are copied into every bot.**
-  [Measured below](#measured-today).
-- **A taken call has no second owner.** `take_call` records a time and
-  refuses every later take (src/store/db.rs:9790), so a call cannot be
-  handed back to a host that restarted.
-- **An engine,** on purpose: a client with none has no code mode, and
-  Agent's CLI ships none ([which half is Agent's](#which-half-is-agents)).
+For the shipped interfaces, see [declared tools](RUST_PROTOTYPE.md#declared-tools),
+the [step contract tests](../tests/test_steps.py) and the
+[yield contract tests](../tests/test_yield.py).
 
 ## What Sonny built on it
 
@@ -204,21 +165,14 @@ configured ones; none is measured against the other harnesses:
 - **`browser`, `desktop` and links** are declared tools the same host
   answers.
 
-What Sonny's lacks:
+At the design baseline, scripts reached MCP tools only. Sonny could expose
+its own browser and desktop directly, but needed daemon steps for the bot's
+shell and file tools. The host was about 3,400 lines.
 
-- **A script reaches MCP tools only.** `discover` lists the MCP servers'
-  tools and nothing else (sonny/src/exec.rs:1034). Sonny's own `browser`
-  and `desktop` it could offer a script today, with no change to Agent.
-  The bot's `shell`, `read`, `edit` and `apply_patch` it cannot, which is
-  the first of Agent's gaps.
-- **A restart no longer loses the script** (11-22). A call taken before
-  the host restarted was answered `tool_outcome_unknown`; now the next host
-  runs the script again from its journal, as Pi Durable does, and only a
-  call running when the host stopped is told it was cut off. As in Pi, a script reads
-  its own clock, which moves only when a result reaches it, and its own
-  seeded `Math.random()`, so a second run sees what the first saw.
-- **It is about 3,400 lines** (engine, description, limits, step handling)
-  that another client would write again.
+On 11-22 Sonny added restart recovery. The next host replays a script from
+its journal, including its clock and seeded random values. A step running
+when the host stopped is reported as interrupted. See the
+[script journal](../sonny/src/exec/journal.rs).
 
 ## Measured today
 
@@ -318,8 +272,7 @@ carries `shell`:
   takes its process with it. In a companion that is one restart with
   backoff; in the daemon it is every bot's turn.
 - **Text for a model.** The tool's description, the TypeScript it
-  declares, tool search and output budgets are what
-  [src/AGENTS.md](../src/AGENTS.md) leaves to clients.
+  declares, tool search and output budgets belong to the client.
 - **Hosts can multiply; the daemon cannot.** `take_call` is exclusive
   (src/store/db.rs:9790), so a call runs under one host. Sonny's host is
   not ready for a second: one that loses a take answers the call
@@ -798,52 +751,25 @@ client when it lands:
    screens ask for it.
 6. **Replay's daemon part:** a step's started and ended marks, a result
    kept until a host takes it, and a call handed to a new owner once.
-7. **The yield (slice Y), built in protocol 85.** `yield_call` lifts a
-   waiting call of a `yields` tool (`lift` until protocol 92) with its output so far, which the model
-   reads beside `"yielded":true`; a yielded call has no deadline (schema
-   106); `wait` takes `terminate`. Tested with a plain socket client
-   (tests/test_yield.py): the handle and the output so far, live or parked,
-   pictures included; steps running on and paging what earlier steps kept;
-   the answer collected whole past the tool's `expire_ms`; `terminate`
-   stopping the call and its running step, and a background command; a
-   steer ending a wait on it at once.
-8. **Every tool a step (slice A), built in protocol 86.** Every daemon
-   tool runs as a step but those Codex keeps out of its scripts, each
-   refused with its class: `wait`, the script tool's second half;
-   `history`, a history reader; `web_search`, hosted; and the agent
-   tools, which became steps in protocol 108 (item 9). One exhaustive match names each tool's class
-   (src/tools.rs, `Tool::direct_only`), and the `tools` op's `step`
-   follows it. `shell` with `detach` or `tty`, and `write_stdin`, run as
-   their direct calls: the command is the bot's, on a handle that
-   outlives the script; they take no process slot and no place in line,
-   and a detached command or a terminal holds a lasting slot as a direct
-   call's does. Tested with a plain socket client (tests/test_steps.py):
-   a terminal started, typed into and ended by steps, and one killed; a
-   background command's handle refused as a terminal and killed; a
-   detached command listed and stopped past its call; the `tools` op's
-   marks.
+7. **Yield, protocol 85.** A client can yield partial output and a handle
+   to its running call. The model can collect or terminate it through
+   `wait`. See the [yield and restart cases](../tests/test_yield.py).
+8. **Daemon tools as steps, protocol 86.** Scripts gained shell and
+   terminal handles that can outlive the call. The `tools` operation
+   reports which tools support steps. See the [tool definitions](../src/tools.rs)
+   and [step tests](../tests/test_steps.py).
 9. **The agent tools as steps, built in protocol 108.** `send_message`,
    `list_agents`, `pause_agents`, `spawn_agent` and `close_agent` run as
    steps, as Codex's run in its scripts with `multi_agent_tools_in_code_mode`
    (openai/codex #61854, 2026-11-16; its default still keeps them direct).
    Agents in code mode wanted to message other agents from a script and
    reached for `agent run` through `tools.shell` instead (George,
-   2026-12-01). Each step is its direct call's request, made as the calling
-   bot from its turn by the code both share (src/server/turn.rs,
-   `AgentCall`): a message's sender is `{bot, turn}`, an agent it makes is
-   its own, and a step that names no `request_id` is keyed by its id
-   `CALL/STEP`, so the same step asked again makes and sends nothing new. A
-   folder read a spawn waits on ends with the step's stop, where a turn's
-   steer ends it on a direct call. `"*"` keeps standing for the shell and
-   file tools alone, so the agent tools stay shown as direct calls too
-   (item 3). Tested with a plain socket client (tests/test_steps.py): a
-   message, a listing, a spawn and a close as steps, each made as the
-   calling bot and turn; one held on its gate and denied; `pause_agents`
-   pulling the cord and stopping its own script's step; `"*"` leaving them
-   shown.
+   2026-12-01). Agent steps use the calling bot and turn, and a retried
+   step keeps its request identity. The `"*"` shortcut still covers shell
+   and file tools. See the [socket behavior tests](../tests/test_steps.py).
 
 Each is a hot-path change and carries the matched screens against main
-that [AGENTS.md](../AGENTS.md) names. Not on the list, on purpose: an
+in the [Perf workflow](../.github/workflows/perf.yml). Not on the list, on purpose: an
 engine, a script tool, and a host.
 
 Sonny's changes, each after the one of Agent's it uses:

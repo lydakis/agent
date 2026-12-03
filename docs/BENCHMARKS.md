@@ -1,13 +1,8 @@
 # Performance measurement tools
 
-Status, 2026-09-07: the measurement kit runs Pi's real agent core and Responses
-transport, and one shared native Codex app-server, against a local synthetic
-Responses SSE endpoint. The original binary transport client remains a calibration
-target. The new Rust core runs the same workload through its shared provider
-transport and history implementation. These experiments measure
-ephemeral text conversations, not durable agent capacity or model quality.
-Task-quality benchmarks such as Terminal-Bench run through Harbor instead;
-see [HARBOR.md](HARBOR.md).
+The streaming matrix runs the same synthetic text conversations through real
+harnesses. The binary transport client calibrates the observer. For model
+task quality, see the [Harbor evaluations](HARBOR.md).
 
 ## Reuse decision
 
@@ -116,7 +111,7 @@ threads on one native app-server. **Target RSS/CPU includes the adapter process*
 one process for Pi or Rust, two for Codex in validated runs. This is the cost of the tested
 deployment arrangement, not an isolated per-engine or per-agent allocation count.
 
-All three use ephemeral state, the same short base instruction and synthetic prompts,
+All three use the same short base instruction and synthetic prompts,
 HTTP/1.1 over loopback, and no tool calls. Pi and Rust declare no tools; Codex still has
 native protocol, context, and harness machinery. Its adapter disables shell tools,
 plugins, hooks, remote model discovery, request compression, and WebSockets, but
@@ -146,7 +141,7 @@ chunk protocol. Rust captures therefore include SQLite FULL durability
 Pi, Codex, and FX profiles is exploratory only. Rust captures before 2026-09-15
 used a removed `agent benchmark` subcommand that bypassed the protocol and
 SQLite; they are not comparable with later ones.
-Change the output directory for every run. The source audit revisions in RUNTIMES
+The source audit revisions in RUNTIMES
 are separate evidence and must not be assumed identical to an installed binary.
 
 ## FX native embedded core
@@ -156,12 +151,10 @@ Added 2026-09-12. `libfx` is pinned to 0.0.16 in the benchmark dependency lockfi
 `@libfx/libfx-<os>-<arch>` package (`-gnu` on Linux), which the runner hashes.
 0.0.16 fetches the model catalog once per turn, where 0.0.8 fetched it once per
 agent; the fixture counts each in `catalog_requests`.
-Install the locked benchmark dependencies and run:
+After the [real-engine setup](#real-engine-adapters), run the FX tests and matrix:
 
 ```sh
-pnpm --dir bench/adapters install --frozen-lockfile --ignore-scripts
 AGENT_BENCH_TEST_FX=1 .local/venv/bin/python -m unittest discover -s tests -v
-.local/venv/bin/python -m bench run --engine fx --out .local/bench/fx
 .local/venv/bin/python -m bench.matrix --engines rust fx --out .local/bench/fx-matrix
 ```
 
@@ -437,58 +430,39 @@ the run as an invalid fixture request rather than being answered silently.
 
 ## Live fleet check
 
-`bench.live_fleet` is a paid, explicitly invoked check against a real
-provider, never part of the test suite. It starts one daemon, submits N
-detached turns at once on fresh bots, waits on all handles, and reports
-achieved concurrency, per-turn latency, outcomes, tokens, and daemon RSS and
-threads sampled from outside. The provider key comes from the caller's
-environment and is never printed or stored.
-
-```sh
-.local/venv/bin/python -m bench.live_fleet --bots 32 --model anthropic/claude-sonnet-5 \
-  --out .local/bench/fleet-sonnet-32
-```
-
-Results are `live_fleet_v1` records with the binary hash. See
-[LIVE_FLEET.md](LIVE_FLEET.md) for the recorded runs and their limits.
+[bench.live_fleet](../bench/live_fleet.py) submits a bounded burst of real
+provider calls and reports achieved concurrency, outcomes, latency, tokens and
+daemon resource use. The driver includes a 32-bot invocation. This uses a
+paid provider. [Live fleet results and limits](LIVE_FLEET.md).
 
 ## The 10,000-bot shape
 
-`bench.fleet_screen` runs the shape the goal is about: many bots exist, a
-bounded set is active, most wait. Everything goes through the daemon's stdio
-protocol, never CLI processes. Phases: create N bots; submit every bot once
-with `--max-active` bounding the live set, retrying the daemon's
-`active_agent_limit` refusals as turns finish; park P bots on one anchor turn
-the synthetic model holds open, then release it; submit a bounded wave held
-open by the provider, kill the daemon, confirm exit, and time recovery. Daemon
-RSS, threads, and open files are sampled from outside throughout. Synthetic by default with `--delay-ms` making replies
-slow enough that turns actually overlap at the bound; `--model` runs the burst
-against a real provider with the key from the environment. `--no-restart`
-keeps the daemon's exit clean for a heap profile. Synthetic parking requires
-`--max-active` of at least two, or zero for unbounded admission: the held
-anchor occupies one slot. A one-slot parking configuration is rejected before
-creating the workspace or starting the daemon.
+[bench.fleet_screen](../bench/fleet_screen.py) measures creation, bounded
+turns, parking and crash recovery in one daemon. The synthetic default
+holds requests to create overlap. With `--model`, the burst uses a paid provider.
+For a heap profile use `--no-restart` so the daemon exits cleanly.
 
 With `--max-active 0`, the driver submits up to the whole fleet before waiting
 for completions. Positive values cap outstanding submissions at that value.
 Earlier screens using zero incorrectly serialized submissions; discard those
 zero-limit runs as concurrency evidence. This is a driver correction.
 
-Results use `fleet_screen_v4`: `completed` counts only successful turns,
+In fleet results, `completed` counts only successful turns,
 `failed` counts all other terminal outcomes, and `finished` is their sum.
 `turns_per_second` measures successful work; `finished_per_second` includes
 failures. Latency runs from immediately before an accepted submission to the
 controller reader's receipt of its terminal event, including submission
 acknowledgment time and excluding later batch-processing delay. Percentiles
 include all finished outcomes. Earlier v1/v2 latency numbers used batch
-processing time and are not comparable to this boundary. The v4 restart phase
-holds `min(bots, max-active)` turns open (all bots when the limit is zero),
-waits for process exit before reopening the store, and verifies that every
-submitted bot recovered as interrupted. It works with a single bot and is
-independent of reply latency. Its controlled recovery workload differs from
-v1–v3, which tried to kill after half the fleet finished; do not compare their
-restart timings as matched work. Earlier v1 captures named all finished turns
-`completed`; their failure counts remain in `refusals` and must be subtracted when interpreting successful throughput.
+processing time. Version 1 also named all finished turns `completed`;
+subtract the failures in `refusals` to recover successful throughput.
+
+The current v5 restart phase holds a bounded wave open until the killed daemon
+exits. It records time until readiness and time until every cut-off turn has
+settled, counting completed and interrupted outcomes separately. Version 4
+required every cut-off turn to be interrupted. Versions 1–3 killed the daemon
+after about half the fleet had finished, so their restart times cover a
+different workload.
 
 ```sh
 .local/venv/bin/python -m bench.fleet_screen --bots 10000 --max-active 1024 \
@@ -542,34 +516,18 @@ the pacer, as Bedrock does.
 
 ## Sustained live load
 
-`bench.sustained` keeps N bots taking turns back to back for M minutes through
-one daemon against a real provider, resubmitting each bot as soon as its turn
-finishes whatever the outcome. It records completed and failed turns by error
-code per 30 s window with latency percentiles, daemon RSS, threads, and open
-files every 10 s, store growth, and token totals from the turn records.
-`--context-items` (default 8) keeps requests the same size as histories grow.
-Paid and explicitly invoked; results are `sustained_v1` records with the
-binary hash. See [LIVE_FLEET.md](LIVE_FLEET.md#sustained-load).
-
-```sh
-.local/venv/bin/python -m bench.sustained --bots 64 --minutes 5 \
-  --model openai/gpt-6-luna --out .local/bench/sustained-luna-64
-```
+[bench.sustained](../bench/sustained.py) resubmits each bot as its turn ends
+to measure live behavior over time. It uses a paid provider. The driver gives
+the 64-bot, five-minute invocation. The [sustained-load results](LIVE_FLEET.md#sustained-load)
+report outcomes and latency by window alongside resource use and store growth.
 
 ## Query plan audit
 
-`bench.query_plans STORE` runs `EXPLAIN QUERY PLAN` for runtime SQL extracted
-from `src/store/db.rs`, expanding both deletion templates for artifacts,
-processes, and tools with their actual predicates. It uses the source's column
-and history-view expressions and enables foreign-key checks as the daemon does.
-Against a store at the current schema, it exits nonzero when
-any statement scans a growing table without an index. Structural flags
-(`EXISTS` constant rows, named recursive walks, per-turn sorts, singleton
-configuration, and schema metadata) are counted separately; scan exemptions
-match exact plan steps. One-time migrations are excluded. The summary reports
-the Python interpreter's SQLite version, which can differ from the daemon's
-bundled SQLite. This is a plan check, not a runtime timing benchmark. Open a
-copy of a store once with the current binary to migrate it before auditing.
+Run `python -m bench.query_plans STORE` against a copy migrated by the current
+daemon. The [audit](../bench/query_plans.py) checks runtime SQL for unindexed
+scans of growing tables, separating structural scans and excluding migrations.
+Its plans use the Python interpreter's SQLite version. Measure runtime latency
+separately.
 
 ## Long history probe
 
@@ -677,12 +635,10 @@ nonzero target exits even if timing or memory appears better.
 
 ## Next useful extensions
 
-Add fixed tool-call fixtures, durable fork/resume cases, cancellation, and slow
-readers as distinct contracts. Retained text history is now checked on every
-model request; durable history and fork sharing remain unmeasured.
-Use the existing profiler appropriate to a demonstrated hotspot. A new engine
-requires a measured advantage or a feature gap after that reuse assessment.
-
+The [lifecycle screen](#rust-lifecycle-and-feature-costs) exercises tool calls,
+durable resume and historical forks. For cancellation and slow followers see the
+[mixed-workload soak](#mixed-workload-soak). Keep their results separate from
+the streaming matrix.
 
 ## Rust lifecycle and feature costs
 
@@ -823,20 +779,13 @@ newer captures must not be silently combined.
 
 ## Store scale
 
-```sh
-.local/venv/bin/python -m bench.store_scale --sizes-gb 1 10 --out .local/bench/store-scale
-```
-
-This separate screen grows one store through the stdio service with synthetic
-text and shell turns. A quarter of the turns go to eight heavy bots; both
-heavy and light groups receive equal numbers of text and shell turns. Each
-checkpoint measures 32 turns per shape, with at most eight concurrent heavy
-turns or 32 light turns. These are submission bounds, not measured stream
-concurrency. The result records the growth mix, binary hash, mean request body
-bytes, operation costs, and sampled daemon RSS and WAL size.
+[bench.store_scale](../bench/store_scale.py) gives the invocation for 1 GB and
+10 GB checkpoints and the heavy/light workload. The measured turn limits
+(eight heavy or 32 light) count submissions. Check actual provider concurrency
+before drawing conclusions about active streams.
 
 The crash probe waits for 32 new held requests to arrive at the provider,
-fails on timeout, and checks every interrupted turn after restart. Paging
+fails on timeout, and verifies each cut-off turn completes after restart. Paging
 results are first/repeated reads with uncontrolled cache state. The provider
 does not validate prior conversation content; provider, observer, and child
 process memory are not included in daemon RSS. This is an exploratory screen,
@@ -899,30 +848,15 @@ pattern as many clients, and this is not a capacity measurement.
 
 ## Mixed-workload soak
 
-```sh
-.local/venv/bin/python -m bench.soak --minutes 60 --out .local/bench/soak-60
-```
+[bench.soak](../bench/soak.py) gives the 60-minute synthetic workload, its roles
+and counters. Slow followers read at most 256 bytes every 50 ms while the fast
+followers spool durable events to temporary files.
 
-One daemon on the socket transport and the synthetic provider, no spend, with
-192 bots in seven roles running at once for the whole run: long histories
-compacting on a small window, shell output overflowing into artifacts,
-background-command bursts, parents parked on children, one-time provider
-failures, historical forks run and deleted, slow socket followers, and a
-running turn interrupted every 30 seconds (the first attempt uses a slow turn;
-later attempts select active work, or submit a slow turn if none is available), with retention pruning every bot as
-it goes. Every five seconds it samples daemon RSS, threads, file
-descriptors, descendant processes and their memory, store and WAL size, the
-store's queue and run time, active, waiting, paced, and queued turns,
-background work, and provider pools. It counts turns by outcome, compactions,
-forks, deletes, retries, cancellation latency, and observed slow-follower
-EOF/resets before restart. Four noisy-bot followers read at most 256 bytes
-every 50 ms; eight long-history followers spool durable events to temporary
-files. The observer does not infer eviction from a disconnect, and buffered
+The observer does not infer eviction from a disconnect, and buffered
 data can delay observing EOF. At the end it drains, pages through replay,
 waits for the fast followers to reach its endpoint, compares the complete
 retained interval, then kills the daemon with turns in flight and restarts
-it on the same store. The
-result records the binary hash, roles, counts, latency percentiles, the
+it on the same store. The result records the binary hash, roles, counts, latency percentiles, the
 restart outcome, and every sample. In `soak_v3`, turn latency runs from before
 sending `submit` through receipt of the terminal event, including acknowledgement
 delay. Earlier captures started after acknowledgement and are not directly
@@ -1073,16 +1007,6 @@ See [the exploratory results and their limits](DAEMON_MEASUREMENTS.md#context-qu
 
 ## Memory evaluation
 
-This opt-in screen runs on a real model and costs plan quota or API money.
-It checks whether a fact in memory reaches a later task in a fresh worktree,
-and whether a task catches a remembered fact that the code now contradicts.
-Each bot gets its own HOME and daemon. [MEMORY_EVAL.md](MEMORY_EVAL.md) has
-the scenarios, the instructions, a cost estimate and the first run
-(2026-10-10, `chatgpt/gpt-6.1-sol`): 9/9 correct with memory and 3/9
-without, at about 2.5 times the input tokens.
-
-```sh
-.local/venv/bin/python -m bench.memory_eval --model chatgpt/MODEL --out .local/memory-eval/MODEL.json
-python3 -m bench.memory_eval --self-check
-AGENT_TEST_RUNTIME=1 python3 -m unittest tests.test_memory_eval
-```
+The [memory evaluation](MEMORY_EVAL.md) gives the live invocation, offline
+checks and results for remembering a fact across tasks or correcting one that
+the code contradicts. Live runs use plan quota or API funds.

@@ -21,9 +21,7 @@ Workspaces are for leads: each project's lead has a cmux workspace of its own, a
 - Never make a cmux workspace, tab or split yourself (`cmux new-workspace`, `new-surface`, `new-split`, `new-pane`), and never leave out `--surface`: without it, cmux picks a tab that may not be yours.
 - Never close a tab the person has typed in or asked you to open; ask them first.
 
-- When the person asks for an agent somewhere else ("put it next to the lead", "open that in a split", "give it its own tab"), move it with the `show_agent` tool, before or after starting it: `split` puts it on that side of you, or of the agent `beside` names, and without `split` it gets its own tab again.
-
-- Another project's lead you hand work to (`PROJECT.lead`) has a cmux workspace of its own, not a tab in yours. When the person wants to watch it, or you start a lead that is not open anywhere yet, open it there with `show_agent` and no `split`; one already open is left as it is.
+- Move an agent with the show_agent tool, before or after starting it. When the person wants to watch another project's lead, or you start one with no window yet, show that lead without a split.
 
 ## cmux knows you
 

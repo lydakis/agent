@@ -35,11 +35,9 @@ performance and behavior requirements, reuse them.
 
 ## 2. Freeze a narrow software contract
 
-Freeze the minimum operations for named identity, submit/resume, inspect/follow,
-steer/interrupt, and checkpoint-based historical forks. Decide who owns history
-and which boundaries are resumable. Initial tool policy is full access, with
-one policy hook before execution. Keep programmatic input requests extensible;
-an approval UI and a rich permission language are deferred.
+The daemon owns named identities, durable history, cursor replay and historical
+forks. Clients choose the tool policy. The [controller tests](../tests/test_runtime.py)
+and [approval tests](../tests/test_approvals.py) exercise these boundaries.
 
 Deliverable: a controller creates Bob, completes several turns, forks an earlier
 checkpoint as Bob-alternative into a caller-supplied workspace, and continues
@@ -87,14 +85,8 @@ performance regression fixture. Human-readable logs remain a thin optional view.
 
 ## Immediate queue
 
-Sonny links (#1492, 2026-12-02): the runtime routes owned call and reply
-payloads through the local socket and SSH envelopes. Small lines encode and
-decode inline. Large lines share up to two codec workers per process. A
-sender reserves space before encoding and charges the queued buffer until it
-is written. Both ends enforce the 48 MiB limit including the newline. Browser
-uploads acquire a slot before the files are read. Saves stay on disk until
-the commands finish and their reply has a slot. Fitting that reply counts
-base64 lengths and includes the notices for files left out.
+Sonny links (#1492, 2026-12-02): the [link codec](../sonny/src/link/codec.rs)
+moved large encodes and decodes onto bounded workers.
 The [link transfer screen](../bench/link_transfer.py) times independent socket
 challenges while the relay forwards synthetic uploads and saves. With 40 MiB
 in each direction, challenge p99 fell from 1.88 ms to 0.63 ms on Linux.
@@ -125,12 +117,9 @@ opt-in bounded shell execution with process-group cancellation, bounded request
 startup, and a Rust-only
 lifecycle/feature screen. Historical measurements remain labeled exploratory.
 
-The first Interrogate review is complete. Its four accepted fixes cover canonical
-store ownership, byte-bounded replay, duplicate reconciliation under admission
-pressure, and selected provider-credential filtering for tools. Before expanding
-the protocol, also settle durable/live event alignment, slow-consumer handling,
-store versioning, and total versus idle provider deadlines. Unknown tool
-outcomes are explicit results in history; they never disable the named bot.
+The first Interrogate review fixed store ownership, bounded replay, duplicate
+reconciliation and selected credential filtering. The [runtime tests](../tests/test_runtime.py)
+exercise store ownership and replay under pressure.
 
 The 2026-09-14 slice (daemon, `agent` client, two provider families, file
 tools, per-turn workspace and model, review fixes) is described in
@@ -138,12 +127,10 @@ tools, per-turn workspace and model, review fixes) is described in
 [DAEMON_MEASUREMENTS.md](DAEMON_MEASUREMENTS.md) and the bounded live check in
 [OPENAI_SMOKE.md](OPENAI_SMOKE.md). Git history carries the per-fix detail.
 
-Implemented next: deferred tool results (`wait` as a tool, a protocol op, and a
-CLI command; `shell` `background`; turn and process handles with durable
-process results; parked turns that survive restart and resume their remaining
-calls) and the three configurable daemon limits in place of fixed constants; see
-[RUST_PROTOTYPE.md](RUST_PROTOTYPE.md#deferred-tool-results). Still to measure:
-bytes per parked turn versus per live process, on the lifecycle screen.
+The [wait tests](../tests/test_wait.py) exercise process and turn handles
+across restart. The [parked-turn measurements](DAEMON_MEASUREMENTS.md#parked-turns)
+report sampled RSS, including allocator retention. The matched
+comparison with live processes on the lifecycle screen was left open.
 
 1. Done: the [live fleet check](LIVE_FLEET.md) submitted batches of up to
    1,024 bots on gpt-5.6-luna and 256 on Sonnet 5 through one daemon. With
@@ -224,38 +211,22 @@ bytes per parked turn versus per live process, on the lifecycle screen.
    read-ahead batches are capped at 256 KiB as well as 64 items. Regression:
    one process slot, a running command, one in line, the next refused, the
    accepted ones resolving in order.
-6. Done: [fleet controller ergonomics](RUST_PROTOTYPE.md#fleet-controllers).
-   `follow` with `bot: "*"` subscribes one socket session to every bot with
-   replay from a store-wide cursor; `wait` with `any: true` answers on the
-   first resolved handle and leaves the rest valid, in the op, the tool, and
-   across restart; `stats` reports sessions, turns against their bounds,
-   daemon-wide in-flight requests per shared client shard, every pool's
-   learned allowance and level, store and WAL size, the storage worker's queued versus running
-   time, and the handle registry. CLI: `follow --all`, `wait --any`, `stats`.
-   The bench drivers can now read the daemon instead of sampling it; moving
-   them over is a follow-up when one is next touched.
+6. Done: [fleet controller operations](RUST_PROTOTYPE.md#fleet-controllers)
+   let a driver follow all bots, wait for the first resolved handle and read
+   daemon statistics. Bench drivers can use those statistics in place of
+   external sampling where the measurement boundaries match.
 7. Done: a running daemon is never silently different from what a client
    asked for. The client compares every daemon-scoped value it stated with
    the daemon's `ready` and fails with `daemon_configuration_mismatch`
    naming each difference. The store no longer binds a provider set or
    toolset at all: providers come and go between runs, and a bot's provider
    is checked by family before admission and again before queued work starts.
-8. Done: [delivery modes](RUST_PROTOTYPE.md#delivery-modes) on `submit`.
-   `reject` is the old behavior. `queue` is a durable turn row in `queued`
-   or `ready` state, started by the service when the bot and a slot are
-   free; the line is per bot in submission order, one ready head per bot,
-   and ready heads start oldest first. `steer` is a queued row the running
-   turn absorbs at its round boundary as a user item, finishing the steer as
-   `steered` with `into`; a steer that misses the last boundary starts as a
-   turn. Both survive restart. Not built: a way to flush a bot's whole line
-   in one call, and a per-bot cap on queued work; `turns` lists the line
-   and `interrupt` ends one entry at a time.
-9. An ACP bridge: a separate process speaking the Agent Client Protocol to an
-   editor or agent client on one side and the daemon's socket protocol on the
-   other, with no daemon changes. Create, submit, streamed text and thinking
-   deltas, tool events, interrupt, and resume are all already in the
-   protocol. This is the human way in; software keeps the protocol. Queued
-   here because it is wanted soon, not because it changes capacity.
+8. Done: [delivery modes](RUST_PROTOTYPE.md#delivery-modes) determine how
+   a busy bot receives a message. The [delivery tests](../tests/test_delivery.py)
+   exercise ordering and recovery.
+9. Done: [Sonny's ACP bridge](../sonny/src/acp.rs) connects editors to the
+   daemon through its existing socket protocol. The [ACP integration tests](../tests/test_acp.py)
+   drive the bridge over stdio.
 10. Done: [pacing and retries](RUST_PROTOTYPE.md#pacing-and-retries), the
     flood-control slice. Per-provider, per-model pools learned from the
     providers' own rate-limit headers, a fair FIFO gate at the model-call
@@ -352,9 +323,9 @@ bytes per parked turn versus per live process, on the lifecycle screen.
     reader/writer execution time does not establish writer saturation;
     measure them separately before claiming a capacity limit. The other
     half, real repository tasks with objective tests, is now item 36.
-17. Provider interface: decide whether cross-family handoff (thinking rendered
-    as text, tool history preserved) is worth a translation step, then freeze
-    the adapter contract.
+17. Provider interface: switching an existing bot's family now uses a
+    [one-time translation](../src/translate.rs). Provider-bound reasoning
+    stays behind. Tool calls and results remain paired.
    Separate runtime byte limits from model-context budgeting, and replace the
    fixed Anthropic output ceiling and the `legacy_thinking` name-prefix match
    with a small per-provider, per-model capability configuration. Preserve
@@ -373,45 +344,14 @@ bytes per parked turn versus per live process, on the lifecycle screen.
 19. Add equivalent lifecycle adapters for Pi/Codex only where native semantics
     can satisfy the same contract. Unsupported guarantees remain an explicit
     gap.
-20. Done: the daemon supplies no implicit agent behavior. The split that pays is mechanism in the daemon and policy
-    in the client: anything that must be true for every client at once
-    (durable truth, shared pacing and pooling, processes, cancellation, the
-    model and tool loop, the per-turn invariants, resource limits and
-    protocol defaults) stays in the daemon; anything that is an opinion
-    about an agent belongs to whoever is asking. Rendering, the delivery
-    default (`AGENT_DELIVERY`), and configuration judgment (item 7) already
-    live in the client. Three opinions remain in the daemon, and each is
-    also a configuration axis that can mismatch. The distinction to keep is
-    choosing a value versus retaining it: once a bot exists its model,
-    instructions, and tools are durable with it, and resuming or forking it
-    never depends on the environment of whichever client connects next.
-    Model and instructions are already retained in the bot's row, so those
-    two moves only change who supplies the value: `create` always names a
-    model (the CLI keeps the user's in `AGENT_MODEL`) and always sends
-    instructions. Tools are the real change: today they are daemon-wide,
-    so the daemon should register the universe of tools at start and each
-    bot select its set at `create`, durably, with the schemas the model
-    sees filtered per bot and the selection enforced at dispatch, not just
-    hidden from the model; definitions stay shared, never copied per bot.
-    Heterogeneous fleets need this anyway, and it retires the toolset
-    mismatch check. Afterwards daemon configuration is store, socket,
-    providers, and limits; everything about an agent is stated per bot or
-    per turn. Two slices: explicit model and instructions first, then
-    durable per-bot tool selection. Two cautions bound this: client-side
-    work is paid per invocation, and every bot's shell tool that runs
-    `agent run` is a client, so shared mechanisms must not move and the
-    measurement is daemon plus clients plus tool processes, including
-    frequent CLI invocations and detached execution; and the screen, not
-    the principle, decides whether a move was free. Removing a default
-    string saves little; the benefit is heterogeneous bots sharing one
-    runtime and its connections, with any performance change demonstrated,
-    not assumed. (Refined with Astra's review of the item.) Done in two
-    slices: `serve` takes no model, instructions, or tools; `create`
-    requires all three; the CLI resolves them from `--model`/`AGENT_MODEL`,
-    `--instructions`/its built-in text, and `--tools`/its default set; a
-    bot's tools are shown to the model and enforced at dispatch, with
-    definitions held once and encodings once per distinct selection. The
-    daemon's configuration is store, socket, providers, and limits.
+20. Done: shared pacing, process limits, durability and the model/tool loop
+    belong in the daemon. The client chooses a bot's model, instructions and
+    tools. The daemon retains those choices so a different client can resume
+    or fork the same bot. Keeping tool definitions shared lets heterogeneous
+    bots use the same runtime and connections. The [runtime tests](../tests/test_runtime.py)
+    exercise per-bot tools and dispatch.
+    Measure the cost across the daemon, clients and tool processes: each
+    `agent run` invoked by a bot's shell pays the client-side cost again.
 21. Done: durable events are published by the storage worker in commit
     order, through one publisher, with turn outcomes for waiters behind
     the events that end them. Tasks and the service no longer publish or
@@ -850,24 +790,13 @@ bytes per parked turn versus per live process, on the lifecycle screen.
     request path in every turn. `--cache-ttl 1h` is built, with one-hour
     writes priced at their own rate.
 
-43. Forking a running bot. `fork` without a checkpoint refuses a bot whose
-    turn is running, and a model has no way to find a closed node to fork
-    at. [The design](FORK_MID_TURN.md) forks at the newest finished round,
-    which the store keeps current per running turn so a fork reads no
-    transcript, and keeps the source's window start. It adds an optional
-    allowed-tools list checked at dispatch, which a fork inherits and can
-    only narrow, so a fork keeps its source's tool definitions and prompt
-    cache. The daemon and CLI add no text for the fork, and a fork takes
-    no instructions of its own: done, it is an exact copy. Done: a fork
-    with no checkpoint starts at a running or parked turn's newest finished
-    round, kept current in `bots.closed` so it reads no transcript, and
-    keeps its source's window start; a bot waits only on background
-    commands it started, and reads another branch's stored process output
-    only through the wait result that delivered it (schema 36). Done: the
-    allowed-tools list, `fork --allow`, which a fork inherits and can only
-    narrow; a call outside it is refused at dispatch (schema 37). Next,
-    measurement of the cache and of the fork-or-fresh rule, which is not
-    in the preamble yet, then the app's side chat.
+43. Done: a fork from a running bot takes its newest finished round and
+    inherits its context window. Keeping that boundary current avoids a
+    transcript scan. A fork can narrow its allowed tools while preserving
+    its source's tool definitions and prompt cache. See the [design](FORK_MID_TURN.md),
+    [fork and dispatch tests](../tests/test_runtime.py), and
+    [process-handle ownership tests](../tests/test_wait.py). Measuring the
+    cache benefit of a fork against a fresh bot remains a separate question.
 
 44. Storage commits on a slow disk. Done: the worker commits in groups,
     one sync for the jobs that queued together, and callers are answered
@@ -925,9 +854,8 @@ bytes per parked turn versus per live process, on the lifecycle screen.
     independent durability. See
     [the bisect](DAEMON_MEASUREMENTS.md#full-flush-bisect).
 
-45. Approving tool calls. Every allowed call runs without a verdict today,
-    and that stays the default. [The design](APPROVALS.md) adds two more
-    modes, chosen per bot with `--approval` or `AGENT_APPROVAL`: `auto`,
+45. Tool approval began as an optional gate. The [design](APPROVALS.md)
+    proposed two modes, chosen per bot with `--approval` or `AGENT_APPROVAL`: `auto`,
     where a model judges every gated round with a few narrow questions
     and denies what is dangerous or unclear without asking anyone, with no
     rules in front of it (George, 2026-09-27), Jev or whatever model is
@@ -970,144 +898,22 @@ bytes per parked turn versus per live process, on the lifecycle screen.
     during the parse and is one short string per event. Pricing stays on
     the requested name, which the price table knows and a dated snapshot
     may not ([the contract](COMPARISON_CONTRACT.md#task-comparisons)).
-47. The desktop app's projects design (the "Agent App Concepts" prototype,
-    2026-09-25 to 26). Compared with the daemon, CLI and app on 2026-09-27,
-    nearly all of it is client work; the daemon learns nothing about
-    projects, roles or swarms. Done: the model list. `~/.agent/models` is a
-    config file clients read (the app, and `agent models`, which the preamble
-    names so a bot starting a peer sees the same choices); `agent models
-    --discover` writes a first one from the providers' own listings through
-    the daemon's `provider_models`. Since 2026-11-07 every daemon start
-    rewrites discovery's catalog, `~/.agent/models.discovered`, whole, and
-    `~/.agent/models` is the person's own additions and `-` hides over it
-    (George: discover on every start, never on a timer; one owner per file). Source read 2026-09-27: Codex (9db8162)
-    refreshes its bundled catalog from the Codex backend's `/models`,
-    OpenCode (b471c2b) and Pi (badlogic/pi-mono 2b0a123) from models.dev
-    catalogs. The daemon never reads the list. Done
-    (2026-09-27): the app shell (the app, since deleted):
-    projects in the sidebar from coordinator bots and `.agents/project.toml`,
-    a side pane with its own composer, the model chip, Send with queue or
-    steer, one ⋯ menu, runs folded to one line. Done (2026-09-27): side
-    chats, forks of a running or resting bot opened beside, with their
-    source's tools in its folder: George (2026-09-27) wants them to edit,
-    as the same agent asked something else at once, never read-only
-    (the app, since deleted). Follow-up: `delete` and `fork` take only a name, so a
-    delete or fork the app started can land on a bot recreated under that
-    name meanwhile; both should take the bot's id, as `submit` does. The
-    same holds for a model menu left open across such a recreation. And a
-    `project.toml` another window writes between the app reading the folder
-    and creating the coordinator is refused only after the coordinator
-    exists; creation should re-check the file or remove that coordinator.
-    A coordinator on a model other than its file's opens without a word.
-    `created` and `forked` events carry no protocol family, so a bot on a
-    provider the window has not seen marks that family's models "new agent"
-    until the app reattaches. After a reattach, task cards inside the side
-    pane show no latest line until opened, since only the main pane's peers
-    are loaded.
-    Done (2026-09-27): tasks in worktrees, as the app's opinion. Its
-    coordinators are told to give an editing task `git worktree add` on
-    `agent/NAME`, the folder's `.agents/setup`, and `run --new --agents
-    --workspace`. A bot now keeps its folder: a message without
-    `--workspace` runs where the bot is, one with it moves the bot there,
-    and a fork starts where its source is (George, 2026-09-27); the app
-    shows a worktree bot's branch
-    (the app, since deleted). Follow-up: deleting a bot leaves
-    its worktree and branch, which hold its work; the app should offer to
-    remove them. Follow-up: the coordinator text continues a task by name,
-    so a task deleted and recreated under the same name gets its messages;
-    pinning continuations with `--bot-id` would refuse the replacement.
-    Follow-up: the app learns a bot's folder from its record, so a move by
-    another client shows after the app reattaches; and a project name with
-    `..` cannot prefix a valid branch name, so project names should refuse it.
-    Follow-up: a turn without a folder runs in the bot's retained one
-    unchecked, as the daemon's fallback always did; a folder deleted since
-    shows up as a tool spawn error rather than a refusal at submit.
-    Done (2026-09-27): profiles. Everything a client reads is under
-    `.agents` (George: one folder, the one the industry is converging on):
-    skills as `.agents/skills/NAME/SKILL.md`, profiles as
-    `.agents/agents/ROLE.md` with optional `description`, `model` and
-    `tools`, both indexed for every composed bot; `--profile ROLE` starts a
-    bot in one; the app's coordinator text is its shipped `coordinator`
-    profile ([CLIENT.md](CLIENT.md)). Done (2026-09-28): swarms, first
-    part (the app, since deleted): New swarm in a project's
-    menu, a swarm folder in `~/.agent/swarms` with its board, its agents as
-    ordinary bots with a budget share in the app's mode-specific profile, and a
-    `post` tool (the app's executable) that steers a post into the agents
-    working now and wakes only those it names; a Board and an Agents tab,
-    stop and add. Follow-up: a post's author is the `AGENT_BOT` its shell
-    names, which the daemon checks only as far as that bot having the named
-    turn; a model could still post as another member, so the board should
-    show a post as its author's only when the author's own tool call ran
-    it. Deleting a swarm is not built. Done (2026-09-28): roles, the
-    council and streams (the app, since deleted): a swarm is
-    one board or a council of 3 (its first agents) that votes on proposed
-    streams; you can decide any proposal; a stream's posts reach its own
-    agents unless posted to everyone. Not built: curator digests, ✓ checks
-    from real results, and ⚠ same-file edits from the v12 prototype. Done
-    (2026-09-28): a swarm's mix, rows of an identity (a profile, such as a
-    reviewer), a model and a share, dealt to whole agents; Start, Add and
-    Stop as one call each to the app's Rust side, which undoes a failed
-    start (Astra's review of #60); and each board line's `sent` count.
-    Also: the agent count and the budget (in millions) typed; helpers an
-    agent forks, named after it, counted in the swarm's tokens and stopped
-    with it; the board saying 50%, 75% and 90% of the budget; and
-    `swarm-flat.md` and `swarm-council.md` telling agents how to ask a peer's fork and check their
-    usage. Also: a project's coordinator starts a swarm when asked, through
-    a script the app writes (`~/.agent/swarms/start`), and Settings opens
-    the coordinator's and swarm agents' roles as your own files. An edit
-    reaches coordinators made afterwards; changing an existing bot's
-    instructions would be a daemon operation, not built. Also: a helper
-    whose maker was deleted still counts and stops, Stop holds the board
-    so a post during it cannot leave the swarm half resumed, an agent that
-    moves up into a council seat or a stream's lead is told, and
-    `swarm.toml` is never written past its 1 MiB cap. A deleted helper's
-    tokens used after the last look at the daemon's list are still lost;
-    counting them needs the daemon to keep deleted bots' usage. Done (2026-09-29): explicit assignments and atomic claims, council approval
-    before task execution, independent review records, stream departure and
-    final handoff; publication is silent unless targeted or explicitly
-    broadcast. Both modes decide their deliverable and completion criteria on
-    the board, guided by the independently editable flat or council profile rather than task-type
-    templates or a separate planning file. Peers can register assignments; council assignments still
-    need votes. A final result records achieved, partial or failed separately
-    from handoff publication, with evidence judged by the swarm. A read-only `status` operation exposes partial results and
-    exhaustion. Budgets default to 10M per agent; usage events check member
-    allowances during work at 50/65/80%, with reporting reserve in the role.
-    No tool or filesystem restriction is added. Next: the same goal three ways (a flat board, council and streams, one
-    lead) with equal models and budget, on George's Mac, comparing tokens,
-    wall time, result, and deliveries from the board (Astra: in a flat
-    swarm every post reaches every working agent, so 16 posting once each
-    is 240 deliveries, each re-read as context); Keep. Approvals in the app wait: George runs
-    with full access. Done (2026-10-10, S1 of the shipping plan, first
-    part): swarms are a skill (the app, since deleted):
-    `app/skills/swarm` holds the rules (`member.md`) and a Python 3 script
-    that starts, posts, stops and folds the board over the daemon's socket
-    under a `flock` on the board; the app's Rust engine, its
-    `--swarm-post`/`--swarm-start` modes and `~/.agent/swarms/start` are
-    gone, and the app runs the script. Measured first: a post through the
-    script costs no more than one through the app binary (the app's notes, since deleted). Flat
-    only for now: the council, its streams and its Settings role come back
-    as a second skill. A swarm started before this has a `swarm.toml` the
-    script does not read, so it is not listed.
-    A fork into another provider stays out: history is provider-native.
-    Done (2026-09-28): setup and settings, the first items of an app audit
-    (Sol, 2026-09-28) George put before swarms. A draft stays with the bot
-    it was typed for. A first run connects providers (keys, a ChatGPT plan,
-    or Bedrock, one provider for Claude and its other models, with its
-    region and AWS profile or API key) and lists what each offers; there is
-    no default model (George, 2026-09-28): a project or agent is given one
-    when it is made, from any provider, listed under its provider's name.
-    Settings is the same screen (the app, since deleted). Follow-up: a change restarts the
-    daemon and so stops running turns; a daemon that could take providers
-    while running would not, but that is a daemon op for the app's sake and
-    waits until restarts prove a cost. Follow-up: Settings shows the providers
-    the app would start a daemon with; a daemon started from a terminal with
-    other `--provider` flags runs providers it does not list until the app
-    restarts it, and so does a second window on another store after the first
-    changes settings. Asking the attached daemon instead means a
-    `provider_models` call, which asks every provider, on each open; that
-    waits for a cheap way to ask a daemon what it runs. Connecting a provider
-    rewrites only discovery's catalog, so a model added to `~/.agent/models`
-    by hand stays (done 2026-11-07).
+47. The retired desktop prototype (“Agent App Concepts”, 2026-09-25 to 26)
+    kept projects, roles, worktree assignment and swarms in the client.
+    Side chats were editable forks. Each bot retained its working folder.
+    Each new project or agent had an explicit model. Skills and profiles
+    shared the `.agents` folder ([client policy](CLIENT.md)). On 2026-11-07
+    discovery and the person's model overrides gained separate files so a
+    catalog refresh could preserve local choices. The 2026-09-27 references
+    were Codex 9db8162, OpenCode b471c2b and Pi 2b0a123.
+
+    The proposed experiment would compare a flat board, a voting council
+    with separate streams, and a single lead. It would hold the goal, models and budget fixed and measure
+    tokens, time, result and board deliveries. Sixteen members each posting
+    once to all peers would generate 240 deliveries. On 2026-10-10 the app
+    moved its flat board to a skill and script after observing that posting
+    through the script cost no more than posting through the binary. The
+    app and its measurement notes have since been removed.
 
 Kept out of the queue: process isolation beyond the built
 [sandbox](RUST_PROTOTYPE.md#sandbox), a container or VM, which is the host's job.

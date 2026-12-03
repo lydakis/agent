@@ -223,19 +223,12 @@ What this shows, and what it does not:
   loss. Node's heap is mostly runtime and package baseline at this scale;
   per-conversation growth was not separated.
 
-Commands, run sequentially from the repository root after
-`pnpm --dir bench/adapters install --frozen-lockfile --ignore-scripts` and
-`CARGO_TARGET_DIR=.local/target cargo build --release --locked`:
-
-```sh
-.local/venv/bin/python -m bench.lifecycle --engine rust --agents 32 --mode text --tools echo --out .local/bench/pi-durable-2026-10-02/rust-text
-.local/venv/bin/python -m bench.lifecycle --engine pi-durable --agents 32 --mode text --tools echo --out .local/bench/pi-durable-2026-10-02/pi-full-text
-.local/venv/bin/python -m bench.lifecycle --engine pi-durable --agents 32 --mode echo --tools echo --out .local/bench/pi-durable-2026-10-02/pi-full-echo
-.local/venv/bin/python -m bench.lifecycle --engine rust --agents 32 --mode echo --tools echo --out .local/bench/pi-durable-2026-10-02/rust-echo
-.local/venv/bin/python -m bench.lifecycle --engine rust --agents 32 --mode shell --tools echo,shell --out .local/bench/pi-durable-2026-10-02/rust-shell
-.local/venv/bin/python -m bench.lifecycle --engine pi-durable --agents 32 --mode shell --tools echo,shell --out .local/bench/pi-durable-2026-10-02/pi-full-shell
-.local/venv/bin/python -m bench.lifecycle --engine pi-durable --synchronous normal --agents 32 --mode echo --tools echo --out .local/bench/pi-durable-2026-10-02/pi-normal-echo
-```
+The [lifecycle runner](../bench/lifecycle.py) ran Agent text, Pi text, Pi echo,
+Agent echo, Agent shell and Pi shell at FULL, in that order. The seventh case
+was Pi echo at NORMAL. Text and echo registered `echo`. Shell registered
+`echo,shell`. The adapter used its frozen lockfile with install
+scripts disabled, and Agent used a locked release build. See the
+[Pi Durable setup](BENCHMARKS.md#pi-durable-adapter) for invocation examples.
 
 Raw captures are in the ignored `.local/bench/pi-durable-2026-10-02/`. The
 v3 echo and shell rows use streamed tool-call items, so they are not the same
@@ -243,7 +236,7 @@ workload as the 2026-09-07 Rust rows above (which were also on another host).
 
 ### Re-run, 2026-10-09
 
-The same seven commands on another container of the same shape (shared
+The same seven cases on another container of the same shape (shared
 4-vCPU, 15 GiB, Linux 6.18), Agent at `3ad9e2f` (release binary
 `6a50ffab…`), Pi Durable and its lockfile unchanged, captures under the
 ignored `.local/bench/pi-durable-2026-10-09/`. Pi Durable captures now
@@ -268,7 +261,7 @@ The summary change does not run in this workload, which never compacts.
 
 ### Re-run, 2026-11-01
 
-The same seven commands on a shared 4-vCPU Intel Xeon (2.8 GHz) Linux 6.18
+The same seven cases on a shared 4-vCPU Intel Xeon (2.8 GHz) Linux 6.18
 VM with 16 GiB RAM, 2026-11-01 10:25–10:32 UTC. Agent at `afafeec` (main
 `70637f9` plus benchmark pins; release binary `a84decc9…`), after the
 2026-10-31 daemon work. Pi Durable, chord and pi-ai at **1.4.0** (was 1.0.0;
@@ -317,7 +310,7 @@ What changed:
 
 ### Re-run after the SQLite fix, 2026-11-01
 
-The same seven commands on the same host class, 2026-11-01 14:32–14:38 UTC,
+The same seven cases on the same host class, 2026-11-01 14:32–14:38 UTC,
 at main `37ebb4d` (#617 merged; release binary `22a800ef…`), same Pi Durable
 1.4.0 and Node. Captures under the ignored
 `.local/bench/harness-nov01-37ebb4d-pi-durable/`. Every measured run completed

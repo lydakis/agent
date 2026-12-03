@@ -149,21 +149,15 @@ only as its outline.
 
 ## Running it
 
-Call `workflow` with the script inline as `script`: it is saved with the
-run, so write no script file in the person's folder. `script_path` runs a
-file already there, and `name` a saved one in `.agents/workflows/NAME.js`
-(the project's or `~/.agents/workflows/`), which you write only when the
-person asks for a workflow to keep. Pass `args` when the script reads
-them, and `budget_tokens` when the person gave one. It returns at once with the run's id and where its script is saved.
-Carry on, or end your turn: the run's one message wakes you when it ends,
-with its result, how many agents ran and failed, and where the whole result
-and each agent's value are.
+Use the workflow tool's `script` for a one-off run. Write a saved workflow
+in the person's folder only when they ask to keep it. Carry on or end
+your turn: the run's message wakes you with its result, the number of
+agents that ran and failed, and the paths to the whole result and each
+agent's value.
 
-To change a step and go again, edit the saved script and call `workflow`
-with `script_path` and `resume_from_run_id`: calls whose prompt and options
-did not change are answered from that run without a model call, and the
-rest run. The same script with the same args costs nothing. Call `workflow`
-with `stop` and a run's id to end it early; you still hear how it ended.
+To revise a step, edit the saved script and use `script_path` and
+`resume_from_run_id` to reuse unchanged calls. A stopped workflow
+still reports how it ended.
 
 The result is your agents' word. When the person asked for checked
 answers, spot-check what it claims against the source before you report it.

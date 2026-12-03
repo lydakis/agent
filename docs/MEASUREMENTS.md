@@ -86,17 +86,9 @@ a small tail sample. Neither runtime is a universal winner across these metrics.
 
 ## Decision and next experiment
 
-Keep Pi as the leading component-reuse candidate for the next narrow experiment,
-and Codex as the existing shared-server baseline. There is no demonstrated need
-yet to maintain a new provider/model loop or a Codex fork.
-
-Next test the actual lifecycle contract: named Bob, exact reload/resumption,
-forking a historical checkpoint into an independent branch, a deterministic tool
-call, cancellation, and bounded event replay with a slow reader. Compare equivalent
-durability and history retention. Pi's bare `Agent` wrapper alone has not established
-those behaviors; evaluate its existing session machinery before adding storage.
-
-Only after a missing behavior or a measured hotspot survives that reuse check
-should a narrow Rust prototype compete on the same workload. This screen says
-nothing about thousands of agents, long-lived memory growth, fork sharing,
-multiple real providers, paid-model latency, or model quality.
+The [Rust build decision](REUSE.md) superseded the original Pi-first
+recommendation. Subsequent [lifecycle measurements](LIFECYCLE_MEASUREMENTS.md)
+cover named conversations, restart, historical forks and tools. The streaming
+screen above left cancellation, slow-reader replay, large fleets, long-lived
+memory growth, real-provider behavior, paid-model latency and model quality
+unmeasured.

@@ -3,7 +3,7 @@
 Status: design note, 2026-09-26, revised 2026-09-27; split 2026-11-08, when
 the automatic approver's own design, now Sonny's reviewer, moved to
 [sonny/REVIEWER.md](../sonny/REVIEWER.md) and this note kept the daemon's
-mechanism in the daemon's words ([src/AGENTS.md](../src/AGENTS.md#words)).
+mechanism in the [CLI’s gate and approver terminology](CLI.md#approvals-and-gates).
 The daemon mechanism, manual answering, serving a tag to one approver, and
 the automatic approver (`agent approver` then, Sonny's `sonny reviewer`
 now) are built;
@@ -36,7 +36,7 @@ more ways to run a bot:
   compaction probes, and only the unclear cases go further.
 
 The daemon and CLI must stay unopinionated mechanisms
-([AGENTS.md](../AGENTS.md), George 2026-09-25), and performance comes first.
+(George, 2026-09-25), and performance comes first.
 An approver sits on the critical path of every call it decides, so its cost
 has to be counted per call.
 

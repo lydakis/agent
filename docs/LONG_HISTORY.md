@@ -1,18 +1,13 @@
 # Long conversations with bounded working memory
 
-Requirement recorded 2026-09-07. Extremely long conversation histories are a
-first-class design target. Since 2026-09-15 stored history is unbounded and each
-request carries a bounded context window of whole turns with an explicit
-omission note and a `history` tool for retrieval; see
-[RUST_PROTOTYPE.md](RUST_PROTOTYPE.md#long-history-and-context-windows) and the
-[measurements](DAEMON_MEASUREMENTS.md#long-history). Since 2026-09-19 the
-daemon also compacts a conversation of many turns into a versioned summary
-while keeping the original history and fork semantics
-([RUST_PROTOTYPE.md](RUST_PROTOTYPE.md#compaction),
-[measurements](DAEMON_MEASUREMENTS.md#compaction)). Still future work, as
-described below: compaction inside one long turn, and checkpoint indexes for
-old-node lookups. [EVIDENCE.md](EVIDENCE.md#operational-behavior) has the
-current state.
+Extremely long conversations have been a design target since 2026-09-07.
+Agent keeps the original history on disk. Requests use a bounded window,
+and the model can retrieve omitted items with `history`. Versioned
+summaries cover completed turns and closed tool rounds within a running
+turn. Skip pointers support old-node lookup. See the
+[runtime contract](RUST_PROTOTYPE.md#long-history-and-context-windows),
+[single-turn compaction tests](../tests/test_turn_compaction.py) and
+[store contract tests](../tests/store_contract.rs).
 
 ## Separate the lifetimes
 
@@ -33,11 +28,8 @@ Summarization can lose information; retain a way to retrieve the originals.
 
 ## Storage and context work
 
-Decouple stored-node count/bytes from per-request context limits. Add indexed
-range/ancestry lookup and periodic checkpoint indexes so resuming a long bot or
-forking an old checkpoint does not walk every prior node. Stream selected encoded
-items from disk with bounded read-ahead. A provider token budget and a byte budget
-are different constraints; neither can substitute for the other.
+An old checkpoint should remain cheap to reach as stored history grows.
+Bound the selected bytes and the provider's token budget independently.
 
 Keep the hot tail and shared context buffers under explicit cache budgets.
 Persist a new compacted view atomically; a crash during compaction must retain a
@@ -82,18 +74,12 @@ what the task needs to finish correctly. Those pull in different directions,
 so build it in layers, cheapest and most faithful first, and let the
 task-quality evaluation decide how far down the list to go.
 
-1. **Elide old tool results, keep everything else.** In a coding turn most
-   bytes are tool output, not the model's words. Once a turn is older than N,
-   the request carries each of its tool results as a one-line stub: the call,
-   the exit status, the size, and the artifact reference the `read` tool
-   already resolves. Prompts and replies stay verbatim. No model call,
-   deterministic, cache-friendly, and lossless because the original is one
-   tool call away. This should let the window hold several times as many
-   turns and composes with the window's hysteresis, artifacts, and the
-   history tool as they are. Built 2026-09-26 as [tool-result
-   elision](RUST_PROTOTYPE.md#tool-result-elision), triggered by size
-   rather than age, and within the running turn too: a versioned floor
-   below the model's newest output, a stub with the size, head and tail
+1. **Elide large tool results.** The original plan selected results by age.
+   The implementation shipped on 2026-09-26 and selects by size, including
+   results inside the running turn. The model sees a short preview and a
+   `result/NODE` reference to the original. This preserves access without a
+   model call. See [tool-result elision](RUST_PROTOTYPE.md#tool-result-elision)
+   and the [elision tests](../tests/test_elision.py).
    excerpts, and a `result/NODE` read reference.
 2. **A pinned, agent-owned note.** One durable item per bot, always first in
    context, and a tool that rewrites it. The agent records what it knows it

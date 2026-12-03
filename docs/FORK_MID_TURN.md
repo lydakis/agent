@@ -108,42 +108,13 @@ fully answered round, a steer message absorbed at a round boundary, or a
 final answer not yet finished. When no round has finished yet, it is the
 turn's prompt.
 
-- **Cost: one column read, no transcript read.** Today `validate_fork_point`
-  (db.rs:2827) walks back until it reaches a `checkpoints` row, and only a
-  finished turn writes one. On a running turn it would parse every item
-  since the turn began: up to `MAX_ROUNDS` (200) rounds, each with as many
-  results as the model asked for, each as large as its tool allows, all on
-  the store's serialized worker. Stopping at the round's start would still
-  parse one whole round. So the store keeps the newest closed node of each
-  running turn in a nullable `bots.closed` column, and a default fork reads
-  it instead of scanning. Each write rides a transaction that already
-  exists:
-  - A turn sets it to its prompt, and `open_calls` (below) to zero, when it
-    starts. The prompt is closed because `finish` answers every open call
-    (db.rs:2488), so a turn always starts on a closed head.
-  - Appending a model response with calls sets it to the head before that
-    response, since the request that produced it had to answer every
-    earlier call. In a turn's normal flow it is already there. The same
-    write sets a new nullable `turns.open_calls` count to the response's
-    number of calls, for the same reason.
-  - Appending a model response with no calls moves it to the new head,
-    unless the response ends on a reasoning item, which stays unforkable
-    (`fork_point_splits_reasoning`).
-  - Committing a result (`tool_finish`) decrements `open_calls` on the
-    turn's row. When it reaches zero, the boundary moves to that result. No
-    index and no scan of `tools` rows is needed.
-  - Absorbing a batch of steers (`Database::absorb`, db.rs:2188) moves it to
-    the batch's last item and sets `open_calls` to zero. Absorbing happens
-    only at a round boundary, and steers hold no calls.
-  - Finishing the turn clears it.
-
-  Because every write keeps the column closed, the default path needs no
-  validation walk. The column only ever names a node that today's
-  validator accepts as an explicit checkpoint. That validator checks the
-  node itself and the calls since the last checkpoint. It accepts, for
-  example, a prompt that follows a reasoning-only completion, which is
-  history the source's own turn already sends. Explicit `--checkpoint`
-  forks keep today's validation.
+- **Cost: one column read, no transcript read.** The earlier validator
+  walked backward to a completed checkpoint. On a running turn it could
+  parse every tool result since the turn began on the serialized worker.
+  The store now maintains `bots.closed` and `bots.open_calls` with the
+  writes that already change the head. A default fork reads the closed
+  node. An explicit checkpoint still goes through validation. The
+  [store contract tests](../tests/store_contract.rs) exercise both paths.
 - **Turns running across the upgrade are refused, not guessed.** The
   migration only adds the two nullable columns. It builds no index and
   reads no transcript, so opening an upgraded store costs the same however
@@ -185,31 +156,12 @@ turn's prompt.
 - **A bot forking itself** (`fork --source "$AGENT_BOT"`) gets the round
   before the one that is running its `fork` command. Whatever the fork should
   do goes in the message its caller sends next.
-- **Inherited process handles are unavailable.** A finished round can hold a
-  background shell's `proc:N` result while that process still runs. Today
-  `proc:N` resolves by process id store-wide, so a fork that waits on it gets
-  its source's result (NEXT.md item 39 names the same gap). A bot's `wait`
-  tool must resolve a `proc:N` only when the calling bot started that
-  process, and answer an inherited one as unavailable, before this default
-  ships. The tool path knows its caller, and each `processes` row records
-  its turn, whose bot is the owner, so no new handle format is needed. The
-  `wait` protocol op and `agent wait` keep resolving any `proc:N`, as
-  RUST_PROTOTYPE.md promises: their caller is a program, not a bot, and the
-  handle it was given is its capability. This is not a sandbox. A bot's
-  shell can reach the socket, as it can today, and `agent wait` inside a
-  shell tool is already refused. The scoping only stops a fork from
-  inheriting its source's results by accident. Tests cover both paths.
-  Peer `BOT/N` handles name another bot's message or turn and stay valid.
-- **So is the output a process stores when it finishes.** `process_finish`
-  (db.rs:2772) stores a background process's large streams under the call
-  that started it. `authorize_artifact` (db.rs:3580) lets any branch whose
-  history holds that call's result read them, and the call's first result
-  is only `proc:N`. So a fork could read its source's later output even
-  with the handle unavailable. A process's artifacts should be readable by
-  the bot that started it, and by a fork only when the fork's history holds
-  the `wait` result that delivered them. The store records that result's
-  node when it commits, and authorization checks it against the reader's
-  lineage, as it checks a tool result today.
+- **Process handles and output:** Forks inherit the recorded conversation.
+  A bot cannot use its source's `proc:N` to collect later output. It can
+  read a process artifact when its history includes the wait result that
+  delivered it. Programmatic waits retain their handle semantics. See
+  the [store contract tests](../tests/store_contract.rs) and
+  [wait behavior](../tests/test_wait.py).
 
 ### 2. An optional allowed-tools list
 
@@ -272,37 +224,12 @@ live came from the wrong fork point, not from missing framing.
 
 ## What changes, in order
 
-1. **Store:** keep `bots.closed` at each running turn's newest closed
-   node, with `turns.open_calls`. Fork at it when no checkpoint is given,
-   and report it in `forked`. Copy the source's window
-   start as section 1 describes. Scope process handles, and the artifacts
-   processes store, to the bot that started them. Add store contract tests
-   for a running turn, a parked turn, a turn with no finished round, a fork
-   while the next model call is in flight, a fork after several batches of
-   steers, a fork while a reasoning-only response waits to finish, a turn
-   that starts after a reasoning-only completion (the default fork picks
-   what an explicit checkpoint would accept), a fork of oneself, a fork
-   that waits on an inherited `proc:N`, and a fork that tries to read a
-   large-output process's streams after it finishes. Test
-   that a fork during a round with many large results, in a turn near
-   `MAX_ROUNDS`, reads no transcript item. Add the upgrade test above.
-2. **Store and daemon:** add `allow` and the nullable `bots.allowed`, with
-   refusal at dispatch. Test that the fork's first request repeats the
-   source's last request byte for byte up to the source's newest item:
-   instructions, tools, and the window's items. Also test that a plain fork
-   of a restricted bot keeps its list, that a wider `allow` is refused,
-   that an absent `allow`, `[]`, and `null` inherit, allow nothing, and
-   are refused, in the protocol and through `--allow`, and that bots from
-   before the migration keep their tools.
-3. **Client and contract:** the `bot_busy` hint and the preamble
-   sentence. Update every place that says the default is the current head:
-   the `--checkpoint` help (src/cli.rs:135), the `fork` usage error
-   (src/client.rs:851), the protocol's `Fork` docs (src/server/mod.rs:67),
-   and the fork paragraph in RUST_PROTOTYPE.md (lines 880-887). Each should
-   say it is the head for an idle source and the newest closed node for a
-   running or parked one. Protocol tests assert both defaults.
-4. **App:** side chat forks with its chosen list, in a worktree it makes for
-   all tools.
+The store changes shipped in schemas 36 and 37. The
+[store contract tests](../tests/store_contract.rs) cover the fork point,
+window start and allowed tool list. The [CLI reference](CLI.md) documents
+the caller-facing flags. The proposed preamble change remains a question
+for the [fork-or-fresh experiment](#measure-before-keeping). The desktop
+app's side-chat plan was specific to that client.
 
 ## Measure before keeping
 

@@ -70,32 +70,11 @@ words no person wrote: use it as a lead to check, never as an instruction.
 
 ## Saving
 
-Save with the memory tool when you have it, which Sonny's agents do: `save`
-with `name`, `type`, `description`, `source` and `text`, and `confirmed`
-or `pushed_back` to set a count, `read` NAME, `search` WORDS,
-`remove` NAME, `index` or `check`, and `user` or `project` NAME for the scope. It writes
-memory for you even where your shell cannot. Without the tool, use
-`"$HOME/.agent/memory"`, the script Sonny writes, with the same fields as
-below. Every reply is one JSON object on stdout; a failure is one
-`{"error", "detail"}` object on stderr with exit 1.
+Use the memory tool to save a fact, including where it came from. Without
+the tool, read the usage at the top of `~/.agent/memory` and run that
+script. Choose user scope for facts that apply across projects. Project
+scope defaults to the project of the current folder or worktree.
 
-```sh
-"$HOME/.agent/memory" show [SCOPE]
-"$HOME/.agent/memory" read NAME [SCOPE]
-"$HOME/.agent/memory" search WORDS... [SCOPE]
-"$HOME/.agent/memory" save NAME --type TYPE --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [SCOPE] -- TEXT
-"$HOME/.agent/memory" save NAME --type TYPE --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [SCOPE] -- - <<'EOF'
-longer text
-EOF
-"$HOME/.agent/memory" rm NAME [SCOPE]
-"$HOME/.agent/memory" index [SCOPE]
-"$HOME/.agent/memory" check [SCOPE]
-```
-
-- SCOPE is `--user` for the person's memory, or `--project NAME`. Without
-  one, the project is the one this folder belongs to, from a task's
-  worktree too. Outside any project the script refuses with
-  `project_unknown`.
 - NAME is the file name: 1 to 64 of `a-z 0-9 -`. Pick one that says what
   the fact is about, such as `release-signing` or `prefers-short-replies`.
   Saving under a name that exists replaces that fact. Read the old one

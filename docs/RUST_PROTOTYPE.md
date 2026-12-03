@@ -965,9 +965,12 @@ which reaches the turn's calls on its own model as the bot's `speed`
 setting does, and the agents it makes with `spawn_agent` and its commands'
 `AGENT_SPEED`. Each override is recorded
 on the turn and in its `accepted` event, and the bot's default is unchanged. A
-steer that names a level joins only a running turn at that level. Cross-family handoff of a
-conversation is not implemented; it would be an explicit lossy fork that
-discards provider-specific state such as thinking signatures.
+steer that names a level joins only a running turn at that level. To change the
+bot's provider family, use `configure` with the new model. The
+[history translator](../src/translate.rs) converts the conversation once,
+keeping text, pictures and paired tool calls/results while dropping
+provider-bound reasoning. The [runtime tests](../tests/test_runtime.py)
+exercise switching in both directions.
 
 Anthropic requests carry a `cache_control` breakpoint after the instructions
 and top-level automatic caching for the growing history, so repeated prefixes
@@ -3099,15 +3102,15 @@ character returns `invalid_history_page`. A read makes no summary and deletes no
 [compaction](#compaction) summarizes what a request carries and leaves the
 stored history whole.
 
-The window always contains the whole current turn. If that turn alone exceeds
-a budget even with its answered tool results [elided](#tool-result-elision),
-the turn fails with `context_limit` rather than sending a truncated request. Both limits are
+A long current turn can be [compacted at a round or message boundary](#cuts-inside-a-turn).
+If its remaining view exceeds the budget after compaction and [elision](#tool-result-elision),
+the turn fails with `context_limit`. Both limits are
 bot settings (`context_bytes`, `context_items`). Version 20 repairs previously blocked
 `uncertain` bots once, appending missing tool results without rewriting original
 history. If operational tool records were pruned, repair reconstructs unanswered
-calls from the interrupted turn's durable transcript. Supported migrations run at open. Store initialization and migration run in one
-transaction. [Project policy](../AGENTS.md#no-compatibility-branches) allows
-one-way migrations but no legacy runtime behavior for earlier Agent versions.
+calls from the interrupted turn's durable transcript. Store initialization
+and one-way migrations run in a transaction at open. The
+[release-store tests](../tests/test_release_stores.py) exercise upgrades.
 
 Each window request reads the head and saved-start accounting together, then
 walks the selected suffix once. Streaming batches copy item bytes directly from
@@ -5404,8 +5407,8 @@ typographic punctuation read as ASCII. On OpenAI's own API it is a custom tool w
 call is the patch itself, constrained by its Lark grammar, and its result a
 `custom_tool_call_output`; on any other endpoint, a function taking the patch as
 `input`. A history holding custom calls replays as it is: Bedrock's GPT takes
-it beside the function (checked 2026-11-07). Paths are relative to the workspace unless absolute; nothing confines a
-tool to the workspace, and tools run with the service's OS permissions.
+it beside the function (checked 2026-11-07). Relative paths resolve from the
+workspace. The bot's [sandbox mode](#sandbox) determines where it may write.
 Native file tools accept regular files, including symlinks to regular files.
 Known pipes, devices, and other special files return `file_not_regular`. Opens
 are nonblocking and the opened descriptor is checked before reading or
@@ -5444,21 +5447,13 @@ Shell children inherit the service environment except the provider key
 variables, plus the CLI location/context variables described above. Tool
 results carry output as it was printed, as in Codex (see
 [SECURITY.md](../SECURITY.md)). A command that escapes its process group, or
-a hard kill of the whole service, needs external process isolation/cleanup. A
-workspace snapshot is not a sandbox. MCP, dynamic external tool registration,
-and a richer permission policy remain unimplemented.
+a hard kill of the whole service, needs external process isolation/cleanup.
+See [sandbox modes](#sandbox), [client-declared tools](#declared-tools),
+[tool approval](#tool-approval) and [MCP in Sonny](SONNY.md#mcp-servers).
 
-The real-process tests cover killing/restarting the server, exact lookup,
-duplicate submission, historical forks with independent continuation,
-Unicode/SSE fragmentation, complete provider/tool/provider loops on both
-families, stale interruption, cancellation, rejection of a second storage owner,
-missing provider completion, the socket daemon started by `run`, delegation from
-a shell tool through `$AGENT_BIN`, follow replay then live delivery, and
-artifact retention. Additional regressions cover slow RPC readers, cancellation
-of replay on follow replacement, explicit store selection despite an inherited
-socket, and startup/reconnection with deeply nested store paths. Rust tests cover shared prefix allocation, history bounds,
-slow-consumer queue pressure, transactional tool outcomes, replay pagination,
-both stream parsers, file tools, and provider spec parsing.
+The [runtime suite](../tests/test_runtime.py) drives the daemon with scripted
+providers through tool calls, restart and historical forks. The [daemon tests](../tests/test_daemon.py)
+exercise socket sessions, replay and slow readers.
 
 The streaming benchmark drives the daemon through its stdio protocol on a fresh
 store with the echo tool registered but never called; there is no benchmark-only

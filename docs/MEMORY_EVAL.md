@@ -65,13 +65,10 @@ that path no longer exists to measure.
 
 ## Run it
 
-These steps run on George's Mac, with Codex logged in to ChatGPT. The
-build makes the daemon and Sonny from the same checkout, since the memory
-script is `sonny memory` and the skill comes from the checkout:
+From the repository root, build the daemon and Sonny together so the memory
+command and skill come from the same checkout.
 
 ```sh
-cd ~/Developer/agent
-git pull
 cargo build --release --locked -p agent-runtime -p sonny
 .local/venv/bin/python -m bench.memory_eval --model chatgpt/MODEL --out .local/memory-eval/MODEL.json
 ```
@@ -116,7 +113,8 @@ control's carry none. It needs the release `agent` and a built `sonny`
 
 ## Cost estimate
 
-What a model was told was measured on the synthetic run: about 1,300
+This estimate was made for the original 18-bot experiment, before the six
+two-day trials were added. The synthetic run measured about 1,300
 characters of instructions for `none` and about 2,100 for `memory`. That
 covers the preamble, the project's AGENTS.md, the skills index and the two
 memory indexes. Tool definitions come on top of that. Everything below is

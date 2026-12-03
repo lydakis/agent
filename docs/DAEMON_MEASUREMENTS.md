@@ -136,17 +136,9 @@ reported as feature-cost observations rather than like-for-like speedups.
 - Bounds: 30 seconds per run, 512 MiB per target/provider tree, 48 target
   processes. Each case has one excluded warmup and three measured repetitions.
 
-Reproduce from the repository root after a release build:
-
-```sh
-.local/venv/bin/python -m bench.lifecycle --transport socket --agents 32 \
-  --mode shell --tools echo,shell,read,write,edit \
-  --out .local/bench/daemon-socket-32
-```
-
-Repeat with `--transport stdio` and with `--agents 1` or `8`. Use a new output
-directory each time. Results use `rust_lifecycle_v2`, retain the binary hash and
-observer fingerprint, and record configured versus achieved provider concurrency.
+The captures use `rust_lifecycle_v2` and record the binary hash, observer
+fingerprint, and configured and achieved concurrency. The [lifecycle guide](BENCHMARKS.md#rust-lifecycle-and-feature-costs)
+documents the runner and the later change to streamed tool calls.
 
 ## Correctness and allocation checks
 
@@ -15404,7 +15396,8 @@ Each build opened a copy of the same persisted synthetic store with 1,010 bots a
 
 Sky seeks to the start of the requested window and reads older sends in descending cursor order through the existing `events_kind_cursor` index. The first send for each directed pair is its most recent. Dense histories can stop as soon as Sky has 768 pairs. Sparse histories can still require the entire retained prefix. Each reader job scans at most 2,048 candidate rows and returns up to 128 KiB of event data before releasing the reader. The change adds no schema migration, index, turn-path write, or per-bot state.
 
-Reproduce with `python3 -m bench.sky_prior --base BASE_BIN_DIR --new NEW_BIN_DIR --out results.json`. Each directory holds its revision’s optimized `agent` and `sonny`.
+The [sky replay benchmark](../bench/sky_prior.py) takes a directory of optimized
+`agent` and `sonny` binaries for each revision.
 
 The four standard daemon screens ran in two rounds with reversed build order. Admission and completion used 32 bots and three measured bursts per round. Footprint used 1,000 bots and lifecycle used 32 socket echo bots, one measured run per round. The store-operation comparisons found no increases.
 

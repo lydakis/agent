@@ -25,6 +25,6 @@ AGENT_DEMO_LIVE=1 AGENT_MODEL=anthropic/claude-opus-5-5 ANTHROPIC_API_KEY=... \
   vhs docs/demo/demo.tape
 ```
 
-`setup.sh` runs hidden before recording starts: it copies `tally/` and a
-throwaway store into a new temporary directory, which the tape removes when
-it finishes.
+`setup.sh` runs hidden before recording starts: it copies `tally/` to a new temporary
+directory and places the fresh store there. The tape removes the directory
+when it finishes.

@@ -13,63 +13,9 @@ For background capabilities (automations, memory, commons & boards, workflows, M
 
 ## Installation
 
-See [README.md#install](README.md#install) for full install instructions and [docs/SONNY.md#upgrading](../docs/SONNY.md#upgrading) for zero-downtime upgrades.
+For Homebrew, static Linux, nightly and Cargo installs, follow the [installation guide](README.md#install). Run `sonny agent --version` to check which daemon CLI your installation uses. See [upgrading](../docs/SONNY.md#upgrading) for how running turns and open windows move to a new build.
 
-```sh
-brew install lydakis/agent/sonny             # Sonny + matching agent daemon (macOS / Linux)
-brew install lydakis/agent/sonny-nightly     # Track main directly (brew unlink sonny first)
-curl -fsSL https://raw.githubusercontent.com/lydakis/agent/main/install.sh | sh  # Static Linux release
-sonny upgrade                                # Upgrade Sonny, daemon, companions, and open windows
-sonny agent ls --pretty                      # Run the exact daemon CLI Sonny uses
-```
-
-- **Cargo source installs:** Build both `agent` (`--path .`) and `sonny` (`--path sonny`) and set `AGENT_BIN="$HOME/.cargo/bin/agent"`. Sonny never resolves `agent` from `PATH` to avoid colliding with unrelated binaries.
-- **No CLI taught to agents:** Sonny's agents coordinate through built-in and Sonny-served tools (`send_message`, `wait`, `history`, `list_agents`, `pause_agents`, `start_task`, etc.), never by shelling out to `agent`.
-
-<details>
-<summary><strong>Full details: installation</strong></summary>
-
-    brew install lydakis/agent/sonny         # Sonny, and the daemon's `agent` formula with it
-    brew install lydakis/agent/agent         # just the daemon
-    sonny agent ls --pretty                  # the daemon's CLI, as Sonny runs it
-
-Both formulas build from the release's source on your machine (macOS or
-Linux), so nothing is signed; Sonny starts the `agent` formula's daemon by its
-`opt` path. On Linux, each release also has
-`sonny-VERSION-linux-ARCH.tar.gz` (x86_64 and aarch64): static builds of
-Sonny in `bin/` and its daemon in `libexec/`. Unpack it anywhere and run
-`bin/sonny`, or let [install.sh](../install.sh) fetch, check and link the
-latest one into `~/.local`:
-
-    curl -fsSL https://raw.githubusercontent.com/lydakis/agent/main/install.sh | sh
-
-`sonny upgrade` upgrades either install to the latest release, replaces the
-running daemon with the new one (its running turns continue on it) and has
-open windows reopen on it ([docs/SONNY.md](../docs/SONNY.md#upgrading)).
-
-For main without a version tag, `brew install lydakis/agent/sonny-nightly`
-fetches current main and builds Sonny and its matching daemon together. If
-stable Sonny is installed, run `brew unlink sonny` first. Upgrade with
-`brew update` and `brew reinstall lydakis/agent/sonny-nightly`: a reinstall
-fetches the latest main commit even when the formula's version is unchanged.
-No `--HEAD` or wait for a scheduled build is needed. `sonny --version` and
-`sonny agent --version` name the built commit. The
-[nightly workflow](../.github/workflows/nightly.yml) tests and installs the
-recipe at 07:17 UTC before updating the tap, and can also be run manually
-from main. Both channels build from source on macOS and Linux; stable
-`sonny` and `install.sh` continue to install versioned releases.
-
-With `cargo install`, build both (`--path .` for `agent` and
-`--path sonny`) and set `AGENT_BIN` to that `agent`; Sonny never takes an
-`agent` from `PATH`, which may be another program. `sonny agent ARGS` runs
-the one Sonny uses, whatever else is called
-`agent` on your `PATH`. Agents are told of no command line: they reach
-each other and the daemon through their tools (`send_message`, `wait`,
-`history`, `list_agents`, `pause_agents`, and Sonny's own).
-
-</details>
-
----
+For a manual Linux install, unpack the release archive for your architecture and run `bin/sonny`. Keep `libexec/` beside `bin/` so Sonny can find its matching daemon.
 
 ## Projects and leads
 
@@ -1360,7 +1306,7 @@ Controls both the OS sandbox and who reviews calls that leave it. Switching mode
 
 | Mode | Footer mark | Sandbox | Calls outside sandbox |
 | --- | --- | --- | --- |
-| **Auto** *(default)* | *(omitted)* | Workspace + `/tmp` + network + git commits | Reviewer model decides; uncertain/oversized calls ask you |
+| **Auto** *(default)* | *(omitted)* | Workspace + `/tmp` + network + git commits | [Auto reviewer and handoffs](REVIEWER.md#how-auto-works-today) |
 | **Ask me** | `⏸ ask me` | Same as Auto | You approve |
 | **Read only** | `⊘ read only` | Read-only, no network | You approve |
 | **Full access** | `⏵⏵ full access` | None | Run without asking |
@@ -1446,7 +1392,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
 ### Tasks, decisions (`ask`), and action steps
 
-- **Worktree tasks (`start_task` / `remove_task`):** Each task gets its own git worktree (`agent/NAME`), runs `.agents/setup` if present, rewrites lead-folder paths to its worktree, and stays under `[sonny] task_worktrees` (15 by default; oldest idle clean folders prune automatically). Tasks can spawn helpers up to `[daemon] depth` generations (default `2`).
+- **Worktree tasks (`start_task` / `remove_task`):** In a Git repository, a task gets its own worktree by default. A worktree task uses an `agent/NAME` branch, runs `.agents/setup` if present, rewrites lead-folder paths to its worktree, and stays under `[sonny] task_worktrees` (15 by default; oldest idle clean folders prune automatically). Tasks can spawn helpers up to `[daemon] depth` generations (default `2`).
 - **Decision cards (`ask`):** Presents 2–4 Markdown options with what each means, a recommendation, and whether it is a one-way door (`one_way`). One that can be undone goes on with the recommendation once `[sonny] ask_wait_minutes` passes (60 by default; 0 goes on at once); a one-way door waits, with a reminder at that time. Type a number, click an option, or type your own words; press `Esc` to set open questions aside and write freely. Agents check recent answers with `sonny ask list` and settle superseded cards with `close_ask`.
 - **Human-only steps (`ask` with no options):** The line to run (e.g., an interactive login) is in the card's why as a code block. Run it inside Sonny with `!COMMAND` while the card is focused to share output and answer the card in one step, or say in words how it went.
 
@@ -1531,19 +1477,9 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   soft limit, `post_turn_compact_percent` of the window (70 unless set),
   is summarized right after its reply instead, so most summaries land
   between turns rather than in the middle of one.
-- `/permissions` picks what agents may do, and who approves the rest, as
-  Codex's `/permissions` pairs a sandbox with a reviewer:
-
-  | Row | Sandbox | Anything more |
-  | --- | --- | --- |
-  | Auto (a new lead starts here) | its folder | a reviewer model approves |
-  | Ask me | its folder | you approve |
-  | Read only | reads anything, writes nothing, no network | you approve |
-  | Full access | none | nothing asks |
-
-  "Its folder" is Codex's `workspace-write`, loosened: commands, writes
-  and edits stay in the lead's folder (and `/tmp`), reach the network, and
-  may commit to the folder's repository, whose hooks and config stay
+- In the default workspace sandbox, commands, writes and edits can change
+  files in the configured writable folders, including the workspace and
+  `/tmp`. Commands have network access and may commit to the folder's repository, whose hooks and config stay
   read-only. Reads run without asking in every row. A call that leaves
   the sandbox waits for whoever approves; while the reviewer looks at one
   the status row says `Reviewing approval request` (Sonny keeps
@@ -1570,28 +1506,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
   ![The footer leading with ⏵⏵ full access, ? 1 needs you and 37% left in yellow on the right](../docs/sonny/permissions-full-footer.png)
 
-  Rows of your own follow Sonny's, as Codex's permission profiles do, from
-  `~/.agent/config.toml`:
-
-  ```toml
-  [sonny]
-  default_permissions = "strict"   # the row a new lead starts in
-
-  [sonny.permissions.strict]
-  description = "Offline, commits ask"
-  extends = "auto"        # auto, ask or read-only
-  network = false
-  git = "read-only"       # "write" lets commits run without asking
-  writable = ["~/.cargo"] # folders it writes besides its own, whole paths
-  unix_sockets = ["~/.colima/default/docker.sock"]  # the only sockets it reaches
-  reviewer = "model"      # model, you, or none: refused, and told to do without
-  ```
-
-  Tasks the lead makes take the row it had, each sandboxed in its own
-  folder (read only too); a pick reaches every agent the lead made, one
-  busy now once it is idle. In full access tasks run unconfined, as under
-  Codex's. A lead made before Sonny sandboxed leads is sandboxed when Sonny
-  opens it. On Linux sandboxes need bubblewrap.
+  Custom rows from `~/.agent/config.toml` appear after the built-in modes.
+  On Linux, sandboxed modes require bubblewrap.
 
   A tool that keeps a daemon of its own, such as mcpx, can't run inside a
   sandbox: a command rule in `~/.agent/rules/default.rules`,
@@ -2217,26 +2133,16 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   picture the host's Sonny can't open opens
   there. Anything that needs approval is asked in your Sonny on the host
   ([docs/SONNY.md](../docs/SONNY.md#links)).
-- Every task works in a git worktree of its own, at the last commit on
-  the branch `agent/NAME`, so only the lead works in the folder; outside
-  git, tasks work in the lead's folder. The lead starts each task with its
-  `start_task` tool (`name`, `brief`, `setup`, `profile`, `model`,
-  `effort`, `reason`), which makes its worktree, runs `.agents/setup`
-  there with `setup`, starts the task with `agent run`, and leaves no
+- By default, `start_task` creates a worktree on the branch `agent/NAME`
+  in a Git repository and uses the lead's folder outside Git. A project
+  with `task_in = "project"` shares its folder. A task can also request
+  an empty folder of its own. When Sonny creates a worktree it runs
+  the configured setup there, starts the task, and leaves no
   folder behind when that fails. While the lead has tasks still there, a
   start without a `reason` saying why the work is separate is refused
-  with those tasks listed, so work one of them holds goes to it. Every agent Sonny starts, leads and tasks
-  alike, is told that the person it works for may be under pressure, and
-  to care whether they succeed: take work off their plate, do or offer
-  what they will need next, and say plainly, as soon as they see it, what
-  they missed, a better way of working or a mistake, coaching a habit
-  once it repeats (in `lead.md`, and in `task.md` for the rest). A lead
-  also starts, or sets up with an automation, what the person said they will
-  do when nothing owns it, as far as their memory says they want. Both
-  files say to save what the person corrected and what they welcomed, and
-  that their memory overrides the files' defaults; so
-  `start_task` gives what `--agents` or `--profile` would compose as the
-  task's instructions, with `task.md` after it. Paths in the lead's folder
+  with those tasks listed, so work one of them holds goes to it. Sonny
+  composes the chosen profile into the task's instructions, followed by
+  [the task role](agents/task.md). Paths in the lead's folder
   that a brief names (through a link too) are turned into the same paths
   in the task's worktree, so the task never writes the lead's folder by
   its full path. The `remove_task` tool (`task`, `discard`) cleans up a
@@ -3310,11 +3216,4 @@ pictures, and code in syntax colors.
 
 ## Demo recordings
 
-`demo/` contains the scripted model and fixtures used to generate the screenshots and recordings above.
-
-<details>
-<summary><strong>Full details: demo recordings</strong></summary>
-
-`demo/` has the scripted model and folder the recordings use.
-
-</details>
+The [scripted model](demo/model.py) and [workspace setup](demo/setup-workspace.sh) reproduce the recording environment.

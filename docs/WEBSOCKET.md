@@ -155,26 +155,13 @@ a client attaching to a daemon compares it like the family and URL, and
   ids after its append (`Provider::recorded`), so a response the store did
   not accept is never continued from. The input is then the window's
   remaining items with `previous_response_id`.
-- `previous_response_not_found` resends the full input on the same
-  connection inside the same call, so it is not a retry. The refused
-  continuation settles at zero, and the resend takes its own pacing
-  reservation, since the provider counts both as requests. Any other
-  `error` event made no response, so the connection still holds the
-  previous one and the retry continues from it; every other failure sends
-  the next call in full. A failure in the
-  middle of a response closes the connection, since its remaining events
-  would reach the next call. `websocket_connection_limit_reached` becomes
-  the retryable `provider_socket_expired`.
-- An `error` event's `status` and `headers` stand in for an HTTP response's:
-  a 429 or 529 closes the pool with its `retry-after`, `insufficient_quota` is
-  `provider_quota_exhausted`, other statuses are `provider_http_N`, and the
-  pacer learns limits from these headers. The upgrade response's headers
-  predate the call, so they set the pool's balance without settling the
-  call, which is charged its own usage. A
-  refused upgrade is treated the same way, so its `retry-after` holds the
-  pool. A refusal with no usage settles at zero, since no inference ran, and
-  so does a request that could not be written to a connection the provider
-  had closed.
+- When the provider has forgotten a response, the daemon resends the full
+  input on the same connection. The resend needs its own pacing reservation
+  because the provider sees a second request. A failure mid-response closes
+  the connection so leftover events cannot reach a later call.
+- Socket errors and refused upgrades feed the same pacing and quota handling
+  as HTTP. The upgrade itself supplies limits; the call supplies usage. See
+  the [transport implementation and error cases](../src/provider/socket.rs).
 - A ChatGPT plan login's access token is read (and refreshed near expiry)
   as each call starts, and a new connection sends it as the upgrade's
   bearer; connections are keyed by that token, so one opened under an older
@@ -199,17 +186,8 @@ a client attaching to a daemon compares it like the family and URL, and
 - Not built: warmup with `generate: false`, lanes, and HTTP after a failed
   upgrade; a failed connection is retried like an HTTP connection failure.
 
-Tests: `provider::socket::tests` covers when a call continues and how error
-events are classified. `tests/test_responses_socket.py` runs the daemon
-against a minimal WebSocket server for two turns with a tool call each, and
-checks one connection, the beta header, no `stream` field, delta input on
-every continuation, a full resend with no retry after the server forgets a
-response, and the open-socket count. With continuation disabled it fails. A
-second test refuses the first upgrade with a 429 and `Retry-After: 1` and
-checks the turn waits it out; without the pacing it retries at once and fails.
-A third refuses a continuation with a 429 event and checks that the retry
-continues from the same response, and that deleting the bot closes its
-connection.
+The [socket integration tests](../tests/test_responses_socket.py) exercise
+continuation, full resend after a lost response and pacing on refusal.
 
 ## Measurement plan
 
