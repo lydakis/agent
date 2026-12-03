@@ -4534,10 +4534,10 @@ async fn run() -> Result<bool, String> {
             Some(_) => served::Role::LEAD,
             None => declared::role(&bot),
         };
-        app.declare = declared::declare(&bot, app.role);
+        app.declare = declared::declare(&bot, app.role, &maker_of);
         // Opened all the same, without the tools that do not fit, and said.
         if app.declare.is_none()
-            && let Some(why) = declared::too_many(&bot, app.role)
+            && let Some(why) = declared::too_many(&bot, app.role, &maker_of)
         {
             app.warnings
                 .push(format!("this agent keeps the tools it had: {why}"));
@@ -4997,6 +4997,13 @@ async fn create(client: &Client, options: &Options, bot: &str) -> Result<(), Str
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The bot that made the bot `at` describes, as the daemon lists it, read
+/// with the CLI: for [`declared::lead_by`], to find the lead whose folder
+/// a bot's profile is read from.
+pub(crate) fn maker_of(at: &Value) -> Option<Value> {
+    task::record_of_bot(at["created_by"].as_str()?)
 }
 
 /// What every agent Sonny makes starts with, whoever asks for it: the
@@ -7376,6 +7383,9 @@ struct App {
     profile: std::cell::RefCell<Option<(Seat, Option<String>)>>,
     /// The profile its agent was made in, as its record keeps it.
     made_profile: Option<String>,
+    /// How its record says it was made: its name, folder, maker and
+    /// profile, which say the tools its profile takes away.
+    made: Value,
     /// The tools to declare on the bot so it can react, sent once no turn
     /// runs.
     declare: Option<Value>,
@@ -9647,6 +9657,9 @@ impl App {
             react_to: None,
             profile: Default::default(),
             made_profile: record["profile"].as_str().map(str::to_owned),
+            made: json!({"name": bot, "bot_id": record["bot_id"],
+                "workspace": record["workspace"], "profile": record["profile"],
+                "created_by": record["created_by"], "created_by_id": record["created_by_id"]}),
             declare: None,
             role: served::Role::TASK,
             bot_reactions: Vec::new(),
@@ -10774,7 +10787,9 @@ impl App {
         // A bot that went without the tools Sonny gates, as its gate was
         // not Sonny's, has them with the mode the person picks.
         if declare.is_none() && gating.is_some() && self.mode.is_none() {
-            declare = declared::declare(&json!({"declared": self.declared}), self.role);
+            let mut held = self.made.clone();
+            held["declared"] = self.declared.clone();
+            declare = declared::declare(&held, self.role, &maker_of);
         }
         // New tools are gated as the bot's mode gates the rest, so a tool
         // Sonny gates never runs unjudged where the mode judges.
@@ -37173,7 +37188,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.declare = declared::declare(&json!({}), served::Role::TASK);
+        app.declare = declared::declare(&json!({}), served::Role::TASK, &|_| None);
         app.running = Some(Running {
             turn: 1,
             started: Instant::now(),
@@ -37743,7 +37758,7 @@ mod tests {
         app.tools = vec!["shell".into()];
         let custom = json!({"gates": [{"tag": "ci", "tools": ["shell"]}]});
         app.mode = approvals::mode(&custom);
-        app.declared = declared::declare(&custom, served::Role::LEAD).unwrap();
+        app.declared = declared::declare(&custom, served::Role::LEAD, &|_| None).unwrap();
         app.gating = Some("ask");
         assert!(app.configure());
         app.beside_done().await;
