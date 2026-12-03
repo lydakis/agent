@@ -4502,7 +4502,8 @@ parks as a terminal poll's step does: no task or timer until its handles
 resolve, its `timeout_ms` runs out (what is left reported pending, good
 for another wait) or its call ends, which stops it. Its output is the
 direct call's `{"results","pending"}`; a background command's end a step
-collected is still told to its bot, whose model did not read it. Kept
+collected is not told to its bot later, as one a direct wait collected is
+not. Kept
 steps go with the node that answered their call: a fork whose history
 holds it keeps them when the bot that ran them is deleted. Schema 118 adds `step_calls` and `stepped_calls`
 (which node answered a call that ran steps);

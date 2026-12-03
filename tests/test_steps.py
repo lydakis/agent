@@ -187,6 +187,11 @@ class DaemonStepTests(ModelFixture):
         self.assertFalse(waited['failed'], waited)
         said = json.loads(waited['output'])
         self.assertEqual((said['pending'], said['results'][handle]['stdout']), ([], 'later\n'), said)
+        # Collected, as a turn's wait collects it: its end is not told to
+        # the bot later.
+        with sqlite3.connect(self.path / 'state.sqlite') as db:
+            told = db.execute('SELECT told FROM processes WHERE id=?', (int(handle.split(':')[1]),)).fetchone()
+        self.assertEqual(told, (0,))
         # Out of time, what is still running is pending, the handle good
         # for another wait; and a wait on its own turn is refused.
         long = json.loads(self.step(client, turn, step='3', name='shell',

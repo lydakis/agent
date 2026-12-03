@@ -22,7 +22,7 @@
 //! way back in.
 use super::{
     Service, Stepping,
-    handles::{Completion, Waiter},
+    handles::{Completion, Handle, Waiter},
     turn,
 };
 use agent_runtime::{
@@ -882,11 +882,33 @@ impl Service {
                         stop: None,
                         command: false,
                     };
+                    // The background commands it collected, as a turn's
+                    // wait collects them: nothing is told of them later.
+                    let collected: Vec<i64> = (results.iter())
+                        .filter(|(_, result)| result["pending"] != true)
+                        .filter_map(|(handle, _)| match Handle::parse(handle) {
+                            Ok(Handle::Process(id)) => Some(id),
+                            _ => None,
+                        })
+                        .collect();
+                    let store = self.store.clone();
                     self.steps.jobs.spawn(async move {
-                        let ran = tokio::task::spawn_blocking(move || turn::waited(results))
-                            .await
-                            .map_err(|_| Error::new("turn_task_failed"))
-                            .flatten();
+                        let saw = match collected.is_empty() {
+                            true => Ok(()),
+                            false => {
+                                (store.op("saw_end", move |db| {
+                                    collected.iter().try_for_each(|id| db.saw_end(*id))
+                                }))
+                                .await
+                            }
+                        };
+                        let ran = match saw {
+                            Ok(()) => tokio::task::spawn_blocking(move || turn::waited(results))
+                                .await
+                                .map_err(|_| Error::new("turn_task_failed"))
+                                .flatten(),
+                            Err(error) => Err(error),
+                        };
                         (key, serial, Done::Ran(ran))
                     });
                     continue;
