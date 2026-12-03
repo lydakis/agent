@@ -439,6 +439,41 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(refused['error'], 'exec_refused')
         self.assertIn('`wait`', refused['detail'])
 
+    def test_an_agent_s_script_calls_the_tools_sonny_answers_for_it_as_steps(self):
+        server = Path(__file__).with_name('mcp_server.py')
+        (self.path / '.agent').mkdir(exist_ok=True)
+        (self.path / '.agent/config.toml').write_text(
+            f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n')
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', declare=[script, {**declared('memory'), 'kind': 'file'}, declared('follows'),
+                                                           declared('ask')])
+        self.host()
+        fact = {'name': 'builds-with-make', 'type': 'project', 'description': 'make builds it.',
+                'source': 'the person, 2026-12-03', 'text': '-'}
+        code = (f'const saved = await tools.memory({{save: {json.dumps(fact)}, user: true}});\n'
+                'text(saved.isError ? saved.content[0].text : false);\n'
+                'const followed = JSON.parse((await tools.follows({})).content[0].text);\n'
+                'text(JSON.stringify(followed.follows));\n'
+                'try { await tools.ask({question: "?"}); } catch (e) { text(e.message); }\n'
+                'try { await tools.wait({}); } catch (e) { text(e.message); }')
+        said = self.call('calc.lead', 'exec', code, wait=30)
+        self.assertTrue(said.startswith('Script completed\n'), said)
+        out = said.split('Output:\n', 1)[1].splitlines()
+        self.assertEqual(out[:2], ['false', '[]'], said)
+        self.assertTrue(out[2].startswith('tools.ask runs only as a direct call: '), said)
+        self.assertTrue(out[3].startswith('wait runs only as a direct call: '), said)
+        self.assertIn('make builds it.', (self.path / '.agents/memory/MEMORY.md').read_text())
+        # Each a step of the script's call in the audit trail, as the
+        # agent's own call of it would be a row.
+        rows = self.daemon.request('audit', bot='calc.lead')['result']['rows']
+        [made] = [r for r in rows if r['tool'] == 'exec']
+        steps = [r for r in rows if r['call_id'] == made['call_id'] and r['step'] is not None]
+        self.assertEqual(sorted(r['tool'] for r in steps), ['follows', 'follows', 'memory'], steps)
+        [memory] = [r for r in steps if r['tool'] == 'memory']
+        self.assertEqual(memory['kind'], 'file')
+
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_sonny_mcp_exec_in_an_agent_s_sandbox_runs_as_its_own_exec(self):
         server = Path(__file__).with_name('mcp_server.py')

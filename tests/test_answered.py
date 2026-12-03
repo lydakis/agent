@@ -702,6 +702,44 @@ class StepTests(ModelFixture):
         self.assertIn('result', self.answer(client, turn, output='sent after resume'))
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
 
+    def test_a_step_naming_a_tool_its_client_answers_is_decided_as_the_model_s_call_of_it(self):
+        # A script calls the bot's other declared tools as steps, as Sonny's
+        # scripts call its own: each decided as the same call from the model.
+        client = self.client('echo')
+        memory = {'name': 'memory', 'description': 'Keep facts.', 'kind': 'file',
+                  'parameters': {'type': 'object', 'properties': {'save': {'type': 'string'}},
+                                 'additionalProperties': False},
+                  'answered_by': 'sonny'}
+        client.request('create', bot='Lead', workspace=str(self.path), declare=[EXEC, START, memory],
+                       approve=['start_task'], approver='manual')
+        self.model.call_script = [('exec', {'code': 'run()'})]
+        turn = self.submit(client)
+        self.started(client, turn)
+        step = dict(bot='Lead', turn=turn, call_id='script-0')
+        # Read as its tool takes it, before anything else.
+        misfit = client.request('approve_step', **step, step='1', name='memory', arguments={'nope': 1})
+        self.assertEqual(misfit['error'], 'invalid_arguments')
+        # Under no gate: allowed at once.
+        allowed = client.request('approve_step', **step, step='2', name='memory',
+                                 arguments={'save': 'make builds it'})['result']
+        self.assertEqual(allowed['decision'], 'allow')
+        # One its gate names waits for that gate's verdict.
+        request = self.ask(client, turn, step='3', name='start_task', arguments={'name': 'fix'})
+        [call] = self.announced(client, turn)['calls']
+        self.assertEqual((call['call_id'], call['name'], call['gates']), ('script-0/3', 'start_task', ['manual']))
+        self.verdict(client, turn, 'script-0/3')
+        self.assertEqual(self.reply(client, request)['result']['decision'], 'allow')
+        for ran in ('2', '3'):
+            client.request('step_result', **step, step=ran, failed=False)
+        self.answer(client, turn, output='done')
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        # Each a row of its own in the audit trail, as its tool declares it.
+        rows = client.request('audit', bot='Lead')['result']['rows']
+        steps = {row['step']: row for row in rows if row['step'] is not None}
+        self.assertEqual(sorted(steps), ['2', '3'])
+        self.assertEqual((steps['2']['tool'], steps['2']['kind']), ('memory', 'file'))
+        self.assertEqual(steps['3']['tool'], 'start_task')
+
     def test_a_step_is_refused_what_its_call_would_refuse(self):
         client, turn, _ = self.script(tool=EXEC)
         ask = dict(bot='Lead', turn=turn, call_id='script-0', step='1', name='mcp__chat__send', arguments={})

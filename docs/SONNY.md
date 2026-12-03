@@ -1773,7 +1773,18 @@ opens). Its agent tools are on `tools` as well, `tools.send_message`,
 `tools.close_agent`, and stay direct calls too. The daemon runs each such call as a step of the `exec` call, decided
 as the same call from the model would be: the agent's rules, sandbox and
 approvals, its audit row and its stop. A command runs in the foreground,
-and one of them runs at a time. The script's result names its calls by
+and one of them runs at a time. The tools Sonny answers for the agent are
+on `tools` too, those it declared ([served.rs](../sonny/src/served.rs)):
+`tools.start_task`, `tools.memory`, `tools.follows`, `tools.automations`
+and the rest, whatever its role has. Each is a step of the `exec` call its
+daemon decides and records as the same call from the model, a gate that
+names the tool waiting for its verdict, then Sonny runs it as it runs that
+call, for the agent, its result a `CallToolResult` (an error is the
+`{"error", "detail"}` a direct call's model reads, with `isError`). `exec`
+and `workflow` stay out of scripts, as do the tools the window draws from
+the call itself (`ask`, `close_ask`, `plan`, `margin`, `live`, `react`):
+calling one says it runs only as a direct call, as the daemon says of
+`wait` and `history`. The script's result names its calls by
 server or tool (`Calls: shell 2, github 1`), and so does its line in the
 window. Off, every agent's model is shown its tools again from its next
 turn, and `exec` stays only while a server is on.
