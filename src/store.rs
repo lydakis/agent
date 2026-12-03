@@ -96,7 +96,7 @@ fn checkpoints(
                         {
                             short = counters.log.note(frames, copied) && copied < frames;
                         }
-                        counters.record("checkpoint", asked, started, found.is_err());
+                        counters.record("checkpoint", None, asked, started, found.is_err());
                         if short && !again {
                             again = true;
                             asked = std::time::Instant::now();
@@ -112,7 +112,9 @@ fn checkpoints(
                 place,
             );
         },
-        move |started, failed| own_counters.record("writer_checkpoint", started, started, failed),
+        move |started, failed| {
+            own_counters.record("writer_checkpoint", None, started, started, failed)
+        },
     )
 }
 
@@ -368,6 +370,7 @@ trait Job: Send {
     fn pruning_bot(&self) -> Option<&str>;
     fn error(&self) -> Option<&Error>;
     fn timing(&self) -> Timing;
+    fn who(&self) -> Option<&Who>;
     fn answer(self: Box<Self>, failure: Option<&Error>);
 }
 /// A job's clock readings, counted once its group is answered: when it was
@@ -388,6 +391,7 @@ struct Queued<F, T> {
     outcome: Option<Result<T>>,
     reply: oneshot::Sender<Result<T>>,
     timing: Timing,
+    who: Option<std::sync::Arc<Who>>,
 }
 impl<F, T> Job for Queued<F, T>
 where
@@ -412,6 +416,9 @@ where
     }
     fn timing(&self) -> Timing {
         self.timing
+    }
+    fn who(&self) -> Option<&Who> {
+        self.who.as_deref()
     }
     fn answer(self: Box<Self>, failure: Option<&Error>) {
         // A job's own error was decided against writes that the failed
@@ -452,26 +459,60 @@ struct Inner {
 }
 /// An operation slow enough to name, for `stats`: what it was, where it
 /// ran (a store job, a commit, or the service loop's hold on a request or
-/// a chore of its own), the program whose request it was, when it ended
-/// and how long it took.
+/// a chore of its own), the bot a store job's request named and the
+/// program whose request it was, when it ended and how long it took.
 #[derive(Clone)]
 struct Slow {
     at_ms: u64,
     op: &'static str,
     kind: &'static str,
+    bot: Option<String>,
     program: Option<String>,
     label: Option<String>,
     ns: u64,
+}
+/// Who asked for a store job: the bot its request names, when it names
+/// one, and the program of the session that sent it. It goes with the job
+/// and is read only when the job is slow, for its entry in `stats`.
+#[derive(Debug, Default)]
+pub struct Who {
+    pub bot: Option<Box<str>>,
+    pub program: Option<std::sync::Arc<str>>,
+}
+tokio::task_local! {
+    /// Who asked for the jobs queued in this scope: a request, around its
+    /// dispatch and the tasks that answer it.
+    static ASKED: Option<std::sync::Arc<Who>>;
+}
+/// Run `work` as asked by `who`: the store jobs it queues carry `who`.
+pub async fn asked_by<F: std::future::Future>(who: Who, work: F) -> F::Output {
+    ASKED.scope(Some(std::sync::Arc::new(who)), work).await
+}
+/// `work`, to run in a task of its own, its store jobs carrying who asked
+/// for this scope's.
+pub fn carry<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
+    ASKED.scope(asking(), work)
+}
+/// Who asked for the jobs queued now, if a request did.
+fn asking() -> Option<std::sync::Arc<Who>> {
+    ASKED.try_with(Clone::clone).ok().flatten()
 }
 /// What counts as slow: a second.
 pub const SLOW_NS: u64 = 1_000_000_000;
 /// How many slow operations are kept.
 const SLOW_KEPT: usize = 100;
 impl Inner {
+    /// A store job that ran `ns`, asked for by `who`: kept when it is slow.
+    fn job(&mut self, op: &'static str, who: Option<&Who>, ns: u64) {
+        let bot = who.and_then(|who| who.bot.as_deref());
+        let program = who.and_then(|who| who.program.as_deref());
+        self.slow(op, "store", bot, program, None, ns);
+    }
     fn slow(
         &mut self,
         op: &'static str,
         kind: &'static str,
+        bot: Option<&str>,
         program: Option<&str>,
         label: Option<&str>,
         ns: u64,
@@ -492,6 +533,7 @@ impl Inner {
             at_ms,
             op,
             kind,
+            bot: bot.map(str::to_owned),
             program: program.map(str::to_owned),
             label: label.map(str::to_owned),
             ns,
@@ -558,6 +600,7 @@ impl Counters {
     fn record(
         &self,
         label: &'static str,
+        who: Option<&Who>,
         queued: std::time::Instant,
         started: std::time::Instant,
         storage_error: bool,
@@ -570,14 +613,14 @@ impl Counters {
             queued.elapsed().as_nanos() as u64,
             storage_error,
         );
-        inner.slow(label, "store", None, None, ran_ns);
+        inner.job(label, who, ran_ns);
     }
     /// A hold of the service loop, by a request from a session of
     /// `program` with `label`, or by the loop's own chore: kept when it is
     /// slow.
     pub fn held(&self, op: &'static str, program: Option<&str>, label: Option<&str>, ns: u64) {
         if ns >= SLOW_NS {
-            (self.inner.lock().unwrap()).slow(op, "loop", program, label, ns);
+            (self.inner.lock().unwrap()).slow(op, "loop", None, program, label, ns);
         }
     }
     /// The slow operations kept, the store's and the loop's together,
@@ -596,6 +639,9 @@ impl Counters {
             .map(|slow| {
                 let mut row = serde_json::json!({"at_ms": slow.at_ms, "op": slow.op,
                     "kind": slow.kind, "ms": slow.ns / 1_000_000});
+                if let Some(bot) = &slow.bot {
+                    row["bot"] = bot.as_str().into();
+                }
                 if let Some(program) = &slow.program {
                     row["program"] = program.as_str().into();
                 }
@@ -608,12 +654,16 @@ impl Counters {
     }
     /// A group whose callers are answered once this lock is released, with
     /// its COMMIT time when it began.
-    fn group(&self, jobs: impl Iterator<Item = Timing>, commit_ns: Option<u64>) {
+    fn group<'a>(
+        &self,
+        jobs: impl Iterator<Item = (Timing, Option<&'a Who>)>,
+        commit_ns: Option<u64>,
+    ) {
         let mut inner = self.inner.lock().unwrap();
         // A `stats` snapshot holding the lock delays every answer.
         let answered = std::time::Instant::now();
         let (mut oldest, mut size) = (0, 0);
-        for job in jobs {
+        for (job, who) in jobs {
             size += 1;
             let residence = answered.saturating_duration_since(job.queued).as_nanos() as u64;
             oldest = oldest.max(residence);
@@ -627,7 +677,7 @@ impl Counters {
                 residence,
                 job.storage_error,
             );
-            inner.slow(job.label, "store", None, None, ran_ns);
+            inner.job(job.label, who, ran_ns);
         }
         if let Some(commit_ns) = commit_ns {
             inner
@@ -635,7 +685,7 @@ impl Counters {
                 .entry("commit")
                 .or_default()
                 .add(0, commit_ns, commit_ns, false);
-            inner.slow("commit", "store", None, None, commit_ns);
+            inner.slow("commit", "store", None, None, None, commit_ns);
         }
         let groups = &mut inner.groups;
         groups.count += 1;
@@ -730,6 +780,7 @@ impl Slot<'_> {
                 ran_ns: None,
                 storage_error: false,
             },
+            who: asking(),
         }));
         Answer(receiver)
     }
@@ -1011,10 +1062,15 @@ impl Store {
                             // Counted before answering, so a caller's own job is
                             // in any stats it reads next; about a microsecond.
                             worker_counters.group(
-                                group.iter().map(|job| Timing {
-                                    storage_error: failure.is_some()
-                                        || job.error().is_some_and(|e| e.code == "storage_error"),
-                                    ..job.timing()
+                                group.iter().map(|job| {
+                                    let timing = Timing {
+                                        storage_error: failure.is_some()
+                                            || job
+                                                .error()
+                                                .is_some_and(|e| e.code == "storage_error"),
+                                        ..job.timing()
+                                    };
+                                    (timing, job.who())
                                 }),
                                 commit_ns,
                             );
@@ -1156,7 +1212,7 @@ impl Store {
         operation: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let store = self.clone();
-        tokio::spawn(async move { store.op(label, operation).await })
+        tokio::spawn(carry(async move { store.op(label, operation).await }))
             .await
             .map_err(|_| Error::new("storage_worker_failed"))?
     }
@@ -1273,6 +1329,7 @@ impl Reader {
     ) -> Result<T> {
         let (sender, receiver) = oneshot::channel();
         let counters = self.counters.clone();
+        let who = asking();
         let queued = std::time::Instant::now();
         let pool = &self.reader.0;
         let place = (pool.room.clone().acquire_owned().await)
@@ -1283,6 +1340,7 @@ impl Reader {
                 let outcome = operation(db);
                 counters.record(
                     label,
+                    who.as_deref(),
                     queued,
                     started,
                     outcome.as_ref().is_err_and(|e| e.code == "storage_error"),
@@ -1309,7 +1367,7 @@ mod tests {
         counters.held("interrupt", Some("sonny"), Some("Ada"), 9_700_000_000);
         // A stall's worth of slow store jobs after it.
         for _ in 0..SLOW_KEPT + 5 {
-            (counters.inner.lock().unwrap()).slow("resume", "store", None, None, SLOW_NS);
+            (counters.inner.lock().unwrap()).job("resume", None, SLOW_NS);
         }
         let slow = counters.slow();
         let slow = slow.as_array().unwrap();
@@ -2416,6 +2474,7 @@ mod tests {
                     let now = std::time::Instant::now();
                     counters.record(
                         if index % 2 == 0 { "read" } else { "write" },
+                        None,
                         now,
                         now,
                         index % 3 == 0,

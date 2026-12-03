@@ -381,11 +381,17 @@ with its `session` id, `program`, `label` when it gave one, and its own
 `count`, `held_ms`, `waited_ms` and `delivered`; a session's row goes as it
 closes, and `programs` keeps counting every session's requests, open or
 closed, so the list is as long as the sessions open. `slow` lists the last
-100 store jobs and commits that took a second or more (`kind` `store`) and,
-kept apart so a stalled store's never push them out, the last 100 holds of
-the loop of a second or more on a request or a chore (`loop`, with the
-request's `program` and `label`), together, newest first, each with `at_ms`
-(when it ended), `op` and `ms`.
+100 store jobs and commits that took a second or more (`kind` `store`, a
+job with the `bot` its request named, when it named one, and the request's
+`program`; a job no request asked for, such as packing or a checkpoint,
+and a commit, name neither) and, kept apart so a stalled store's never push
+them out, the last 100 holds of the loop of a second or more on a request
+or a chore (`loop`, with the request's `program` and `label`), together,
+newest first, each with `at_ms` (when it ended), `op` and `ms`. A store
+job carries who asked from its request's dispatch, and from the tasks that
+answer the request (a read beside the loop, a recorded write, a deletion,
+prune or trim, a follow's replay, a `wait`'s stored results, a model
+switch's pages); a turn's own jobs name no one.
 
 The loop never waits for a parked turn's claim to land. Work that may look
 at running turns (a request that ends or holds turns or names no one bot,
