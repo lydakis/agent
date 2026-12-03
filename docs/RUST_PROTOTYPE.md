@@ -1384,7 +1384,7 @@ operations.
 
 Reads that decide nothing run beside the service loop, not in it:
 `history_nodes`, `history_items`, `history_search`, `turns`, `bots`,
-`events`, `usage`, `prompts` and `audit`. Each runs on one of the store's reader
+`events`, `message_pairs`, `usage`, `prompts` and `audit`. Each runs on one of the store's reader
 connections (at most `--max-readers`, one per logical CPU by default; WAL
 readers do not block each other or the writer). One reader opens with the
 store; another opens when a read is queued with no reader free to take
@@ -1992,6 +1992,18 @@ drains remaining replay tasks before joining the stdout worker. Socket paths hav
 symlinks, and unrelated files are never removed on startup; a refused stale
 socket can be recovered. Normal shutdown removes only the socket inode the
 service created. Do not replace ownership-lock files while a service runs.
+
+Protocol 111 adds `message_pairs`, a fleet-wide read of retained bot-to-bot
+sends strictly before `before_ms`. Pass a `limit` of 1 through 1024.
+Each page returns the newest `accepted` or `steered` event for each directed
+pair it encounters, newest cursor first, with `bot`, `turn`, `event`,
+`cursor`, `written_ms`, `data.from` and `data.message`. Events without a
+timestamp or a sending bot are skipped. To continue, pass `next_before` as
+the exclusive `before` cursor and keep the same `before_ms`. A page may be
+empty and still have a continuation. Stop at a null cursor or once enough
+distinct pairs have been seen. Across pages, keep the first event for each
+pair. Each read examines at most 2,048 eligible event rows and caps the
+encoded events at 128 KiB.
 
 `follow` takes the cursor as `after`, or as `since_ms` (a Unix ms; giving
 both is `invalid_event_page`): it then starts from the first event written at
