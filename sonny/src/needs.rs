@@ -414,7 +414,19 @@ pub async fn steps_before(client: &Client, bot: &str, entry: &Value) -> Vec<Valu
 /// reads them at its node: for a call a message lifted, whose steps are
 /// kept when its wait ends.
 pub async fn steps_of_turn(client: &Client, bot: &str, turn: i64, call: &str) -> Vec<Value> {
-    let asked = json!({"bot": bot, "turn": turn, "call_id": call, "names": DRAWN_STEPS});
+    steps_of(client, bot, turn, call, &DRAWN_STEPS).await
+}
+
+/// The items of the steps of tools `names` that call `call` of `turn`
+/// ran, so far for one still running, as [`steps_of_turn`] reads them.
+pub async fn steps_of(
+    client: &Client,
+    bot: &str,
+    turn: i64,
+    call: &str,
+    names: &[&str],
+) -> Vec<Value> {
+    let asked = json!({"bot": bot, "turn": turn, "call_id": call, "names": names});
     kept_steps(client, asked, call).await
 }
 
