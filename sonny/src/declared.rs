@@ -26,16 +26,28 @@ pub fn tools(role: Role) -> Vec<Value> {
     if role.worker {
         return crate::served::tools(role).into_iter().map(kinded).collect();
     }
-    let mut tools = vec![
+    let mut tools = own();
+    tools.extend(crate::served::tools(role));
+    tools.into_iter().map(kinded).collect()
+}
+
+/// The tools Sonny declares that no host answers, those every bot but a
+/// worker has before the ones it serves ([`crate::served::tools`]): built
+/// from no file, so a script's every call can read their names.
+fn own() -> Vec<Value> {
+    vec![
         crate::reactions::tool(),
         crate::asks::tool(),
         crate::asks::close_tool(),
         crate::plan::tool(),
         crate::margin::tool(),
         crate::live::tool(),
-    ];
-    tools.extend(crate::served::tools(role));
-    tools.into_iter().map(kinded).collect()
+    ]
+}
+
+/// The names of [`own`]'s tools.
+pub fn own_names() -> Vec<Value> {
+    own().into_iter().map(|tool| tool["name"].clone()).collect()
 }
 
 /// `tools`, Sonny's, without those a profile's `disallowedTools`

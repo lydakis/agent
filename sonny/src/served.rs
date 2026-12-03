@@ -2015,8 +2015,8 @@ fn own(host: &Arc<Host>, record: &Value) -> crate::exec::Own {
     }
     // Sonny's tools Sonny declares with a fixed result (the plan) answer a
     // script with it, as the daemon answers the model's call.
-    let fixed = crate::declared::tools(Role::LEAD);
-    let sonny_s = |tool: &&Value| fixed.iter().any(|mine| mine["name"] == tool["name"]);
+    let fixed = crate::declared::own_names();
+    let sonny_s = |tool: &&Value| fixed.contains(&tool["name"]);
     for tool in declared()
         .filter(|tool| tool["answered_by"].is_null())
         .filter(sonny_s)
