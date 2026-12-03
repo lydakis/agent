@@ -4457,7 +4457,7 @@ it as a daemon step: `{"tools":[{"name","description","parameters",
 "grammar"?,"step"}]}`. The settings change no stored shape; no schema
 change.
 
-Protocol version 111 keeps a script's steps in its bot's history, beside
+Protocol version 112 keeps a script's steps in its bot's history, beside
 the call they are steps of, and makes `history` and `wait` steps, so a
 script reaches every daemon tool a direct call does but `web_search`,
 which its provider runs inside the model call. Each step allowed to run

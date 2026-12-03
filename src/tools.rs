@@ -144,7 +144,7 @@ impl Tool {
     /// Why the tool is a direct call only and never a step of a script:
     /// only one its provider runs inside the model call, which no script
     /// can reach. Every other tool is a step, the agent tools, `history`
-    /// and `wait` too (protocol 111): a script reaches all a direct call
+    /// and `wait` too (protocol 112): a script reaches all a direct call
     /// does.
     fn direct_only(self) -> Option<&'static str> {
         match self {
