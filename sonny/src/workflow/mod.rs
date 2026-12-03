@@ -202,6 +202,8 @@ struct Told {
     instructions: String,
     model: Option<String>,
     tools: Option<Vec<String>>,
+    /// The tools its profile takes away, the daemon's or Sonny's.
+    disallowed_tools: Option<Vec<String>>,
     sandbox: Option<String>,
 }
 
@@ -962,8 +964,40 @@ fn compose(dir: &Path, roles: &Path, role: Option<&str>) -> Result<Told, String>
         instructions: format!("{}\n\n{}", composed.text, told_text()),
         model: role.as_ref().and_then(|role| role.model.clone()),
         sandbox: role.as_ref().and_then(|role| role.sandbox.clone()),
+        disallowed_tools: role.as_ref().and_then(|role| role.disallowed_tools.clone()),
         tools: role.and_then(|role| role.tools),
     })
+}
+
+/// The model, effort and speed of a worker asked `asked`, whose profile
+/// names `role`, in the project `info`: what it names, its profile's model
+/// as a role's, else what a task its caller started would run, the caller
+/// as the lead ([`crate::task::picks`]).
+fn picks(
+    info: &Value,
+    config: &agent_client::config::Config,
+    asked: &Opts,
+    role: Option<String>,
+    plan: &Plan,
+) -> (String, Option<String>, Option<String>) {
+    let named = crate::task::Picks {
+        model: asked.model.clone().or(role),
+        effort: asked.effort.clone(),
+        speed: asked.speed.clone(),
+    };
+    let caller = crate::task::Picks {
+        model: Some(plan.model.clone()),
+        effort: plan.effort.clone(),
+        speed: plan.speed.clone(),
+    };
+    let task = crate::task::Picks {
+        model: None,
+        effort: config.sonny.task_effort.clone(),
+        speed: config.sonny.task_speed.clone(),
+    };
+    let picked = crate::task::picks(info, named, caller, task);
+    let model = picked.model.unwrap_or_else(|| plan.model.clone());
+    (model, picked.effort, picked.speed)
 }
 
 /// One go at running a run's script, on one connection: a lost connection
@@ -1334,17 +1368,16 @@ impl Attempt {
         };
         let request = format!("wf-{}-{key}", plan.id);
         if let Some(told) = told {
-            let model = (asked.model.clone())
-                .or(told.model.clone())
-                .unwrap_or_else(|| plan.model.clone());
-            let effort = asked
-                .effort
-                .clone()
-                .or_else(|| plan.effort.clone().filter(|_| model == plan.model));
-            let speed = (asked.speed.clone())
-                .or_else(|| plan.speed.clone().filter(|_| model == plan.model));
             let config = agent_client::config::load().unwrap_or_default();
-            let tools = told.tools.clone().unwrap_or_else(|| {
+            // A project file it cannot read makes nothing, as a task's
+            // start fails on it, and recovers only a worker this call made.
+            let (info, unread) = match crate::project::read(&plan.roles) {
+                Ok(info) => (info, None),
+                Err(why) => (Value::Null, Some(why)),
+            };
+            let (model, effort, speed) = picks(&info, &config, asked, told.model.clone(), plan);
+            let taken = told.disallowed_tools.as_deref();
+            let mut tools = told.tools.clone().unwrap_or_else(|| {
                 agent_client::default_tools(
                     self.client.providers(),
                     &model,
@@ -1355,6 +1388,7 @@ impl Attempt {
                 .map(str::to_owned)
                 .collect()
             });
+            tools.retain(|tool| agent_client::policy::allows(taken, tool));
             // Confined as the caller's row confines it, in its own folder, no
             // more than the caller is; the rest of its settings, rules and
             // environment, its maker's.
@@ -1364,7 +1398,8 @@ impl Attempt {
             // makes nothing, and recovers only a worker this call made.
             let refused = (told.sandbox.as_deref())
                 .and_then(|mode| agent_client::policy::with_sandbox(&mut settings, mode).err())
-                .map(|why| format!("invalid_setting: {why}"));
+                .map(|why| format!("invalid_setting: {why}"))
+                .or(unread);
             if let Some(ttl) = agent_client::policy::cache_ttl(&model) {
                 settings.insert("cache_ttl".into(), json!(ttl));
             }
@@ -1386,7 +1421,10 @@ impl Attempt {
             }
             let create = json!({"bot": worker, "workspace": dir, "model": model,
                 "instructions": told.instructions, "effort": effort, "tools": tools,
-                "declare": crate::declared::tools(crate::served::Role::WORKER.within(&json!(settings))),
+                "declare": crate::declared::without(
+                    crate::declared::tools(crate::served::Role::WORKER.within(&json!(settings))),
+                    taken,
+                ),
                 "created_by": plan.caller, "created_by_id": plan.caller_id,
                 "compaction_instructions": agent_client::policy::DEFAULT_COMPACTION_INSTRUCTIONS,
                 "settings": settings,
@@ -2168,6 +2206,100 @@ mod tests {
         // Another run reads the file as it is now.
         assert!(child(&dir.join("other"), &reference, &dir, &dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_worker_naming_nothing_starts_as_a_task_would() {
+        let plan: Plan = serde_json::from_value(json!({"id": "r", "caller": "shop.lead",
+            "caller_id": 1, "turn": 1, "project": "shop", "roles": "/", "workspace": "/",
+            "model": "a/lead", "effort": "high", "speed": "fast", "mode": "auto",
+            "held": null, "state": null, "args": null, "budget": null, "meta": {},
+            "resumed_from": null, "started_ms": 0, "max_agents": 1000, "at_once": 4}))
+        .unwrap();
+        let config = |effort: Option<&str>, speed: Option<&str>| {
+            let mut config = agent_client::config::Config::default();
+            config.sonny.task_effort = effort.map(str::to_owned);
+            config.sonny.task_speed = speed.map(str::to_owned);
+            config
+        };
+        let opts = |opts: Value| Opts::of(&opts).unwrap();
+        let some = |s: &str| Some(s.to_owned());
+        let none = json!({});
+        let picks = |info: &Value, config, asked: Value, role: Option<&str>| {
+            picks(info, &config, &opts(asked), role.map(str::to_owned), &plan)
+        };
+        // Nothing set: the caller's model, effort and speed.
+        assert_eq!(
+            picks(&none, config(None, None), json!({}), None),
+            ("a/lead".to_owned(), some("high"), some("fast"))
+        );
+        // On another model, the caller's effort and speed are left.
+        assert_eq!(
+            picks(&none, config(None, None), json!({"model": "b/other"}), None),
+            ("b/other".to_owned(), None, None)
+        );
+        // The config's task speed, on any model.
+        assert_eq!(
+            picks(
+                &none,
+                config(None, some("ultrafast").as_deref()),
+                json!({"model": "b/other"}),
+                None
+            ),
+            ("b/other".to_owned(), None, some("ultrafast"))
+        );
+        // A worker naming nothing whose profile runs another model too: on
+        // main it ran standard, though the config set a task speed.
+        assert_eq!(
+            picks(
+                &none,
+                config(None, some("fast").as_deref()),
+                json!({}),
+                Some("r/s")
+            ),
+            ("r/s".to_owned(), None, some("fast"))
+        );
+        // The project's task_model when it names none; its own when it does.
+        let pinned = json!({"task_model": "p/q"});
+        assert_eq!(
+            picks(&pinned, config(None, None), json!({}), None),
+            ("p/q".to_owned(), None, None)
+        );
+        assert_eq!(
+            picks(&pinned, config(None, None), json!({"model": "c/d"}), None),
+            ("c/d".to_owned(), None, None)
+        );
+        // Its profile's model over the project's, as a task's role's.
+        assert_eq!(
+            picks(&pinned, config(None, None), json!({}), Some("r/s")),
+            ("r/s".to_owned(), None, None)
+        );
+        // The project's task effort and speed over the config's and the
+        // caller's.
+        let set = json!({"task_effort": "medium", "task_speed": "fast"});
+        assert_eq!(
+            picks(
+                &set,
+                config(some("low").as_deref(), some("ultrafast").as_deref()),
+                json!({}),
+                None
+            ),
+            ("a/lead".to_owned(), some("medium"), some("fast"))
+        );
+        assert_eq!(
+            picks(&set, config(None, None), json!({"model": "b/other"}), None),
+            ("b/other".to_owned(), some("medium"), some("fast"))
+        );
+        // What it names wins.
+        assert_eq!(
+            picks(
+                &set,
+                config(None, None),
+                json!({"model": "b/other", "effort": "low", "speed": "standard"}),
+                None
+            ),
+            ("b/other".to_owned(), some("low"), some("standard"))
+        );
     }
 
     #[test]

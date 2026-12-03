@@ -7081,7 +7081,11 @@ impl AgentCall<'_> {
             let sandbox = role.sandbox.clone()?;
             Some((role.name.clone(), sandbox))
         });
-        let tools: Vec<String> = match role.and_then(|role| role.tools) {
+        // None the profile's disallowedTools takes away: of the daemon's,
+        // nor of those a client answers that this one passes on.
+        let taken = role.as_ref().and_then(|role| role.disallowed_tools.clone());
+        let declare = crate::client::passed_without(me, taken.as_deref());
+        let mut tools: Vec<String> = match role.and_then(|role| role.tools) {
             Some(tools) => tools,
             None => {
                 let searches = (self.providers.get(provider))
@@ -7093,6 +7097,7 @@ impl AgentCall<'_> {
                     .collect()
             }
         };
+        tools.retain(|tool| agent_client::policy::allows(taken.as_deref(), tool));
         let mut settings = serde_json::to_value(self.settings)?;
         // The profile's sandbox over this agent's, never looser. One looser
         // is asked for as it is, so the daemon refuses a new agent and a
@@ -7112,13 +7117,14 @@ impl AgentCall<'_> {
             }
             looser = Some(format!("profile {role}: {why}"));
         }
-        Ok((
-            json!({"bot":name,"workspace":workspace,"model":model,"effort":effort,
+        let mut create = json!({"bot":name,"workspace":workspace,"model":model,"effort":effort,
             "instructions":instructions,"tools":tools,"settings":settings,
             "compaction_instructions":me["compaction_instructions"],
-            "compaction_model":compaction_model,"profile":profile}),
-            looser,
-        ))
+            "compaction_model":compaction_model,"profile":profile});
+        if let Some(declare) = declare {
+            create["declare"] = json!(declare);
+        }
+        Ok((create, looser))
     }
 
     /// `read`, which waits on the person's file system (the folder a new

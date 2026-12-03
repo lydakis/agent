@@ -1266,6 +1266,35 @@ class SocketAndCliTests(ModelFixture):
         self.assertNotEqual(kept.returncode, 0)
         self.assertIn('unsupported_tool_set', kept.stderr + kept.stdout)
 
+    def test_a_profile_takes_away_what_its_disallowed_tools_name(self):
+        roles = self.path / '.agents' / 'agents'
+        roles.mkdir(parents=True)
+        (roles / 'lean.md').write_text('---\ndisallowedTools: [shell, memory]\n---\nLean.\n')
+        self.agent('run', *self.common, '--new', '--bot', 'p.first', 'hello')
+        control = Connection(self.socket)
+        self.addCleanup(control.close)
+        declare = [{'name': 'ask', 'description': 'Ask.', 'parameters': {'type': 'object'}},
+                   {'name': 'memory', 'description': 'Notes.', 'parameters': {'type': 'object'},
+                    'answered_by': 'sonny', 'inherit': 2}]
+        made = control.request('create', bot='p.lead', workspace=str(self.path), declare=declare,
+                               model='openai/synthetic-model', tools=['echo', 'shell'])
+        self.assertIn('result', made, made)
+        inspect = lambda bot: control.request('inspect', bot=bot)['result']
+        declared = lambda bot: {tool['name']: tool.get('inherit', True) for tool in inspect(bot).get('declared') or []}
+        plain = self.common[:6]
+        # Without --tools: none the profile names, the daemon's or its maker's.
+        self.agent('run', *plain, '--profile', 'lean', '--new', '--created-by', 'p.lead', '--bot', 'p.lean',
+                   '--detach', 'hi')
+        self.assertNotIn('shell', inspect('p.lean')['tools'])
+        self.assertEqual(declared('p.lean'), {'ask': True})
+        # With --tools: those named, less those it names.
+        self.agent('run', *plain, '--profile', 'lean', '--tools', 'echo,shell,memory', '--new',
+                   '--created-by', 'p.lead', '--bot', 'p.named', '--detach', 'hi')
+        self.assertEqual((inspect('p.named')['tools'], declared('p.named')), (['echo'], {}))
+        # Made by no agent: the daemon's tools alone, less those it names.
+        self.agent('run', *self.common, '--profile', 'lean', '--new', '--bot', 'p.alone', '--detach', 'hi')
+        self.assertEqual(inspect('p.alone')['tools'], ['echo'])
+
     def test_a_client_makes_a_bot_for_another_while_the_prompt_stays_its_own(self):
         # As Sonny's /new starts a task for the lead in its window: the task
         # is the lead's, by its id, and what it was told has no bot author.

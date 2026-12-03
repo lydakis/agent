@@ -24,7 +24,7 @@ use agent_runtime::{
     store::{
         Answer, Binding, Bot, Decision, Delivery, ENV_JSON, FOLDERS_JSON, Fork, Gate, MAX_GATES,
         Publication, RULES_JSON, Replaced, Settings, Started, Step, Stepped, Store, TurnOptions,
-        Waiting, Wake,
+        Waiting, Wake, carry,
     },
     tools::{
         ANSWERED_ARGUMENTS, DECLARED_BYTES, Declare, MAX_DECLARED, Outcome, Prepared, Registry,
@@ -1063,7 +1063,7 @@ struct Commands {
     /// counted under its program.
     connections: HashMap<u64, Connection>,
     /// The programs sessions named in `hello`, as first heard.
-    names: Vec<String>,
+    names: Vec<std::sync::Arc<str>>,
     /// Where a hold of a second or more is kept, by name.
     slow: Option<std::sync::Arc<agent_runtime::store::Counters>>,
 }
@@ -1136,11 +1136,11 @@ impl Commands {
     /// A program's place, given it the first time it is heard while
     /// places are left.
     fn place(&mut self, program: &str) -> usize {
-        if let Some(at) = self.names.iter().position(|name| name == program) {
+        if let Some(at) = self.names.iter().position(|name| **name == *program) {
             return at + 2;
         }
         if self.names.len() + 2 < OTHER {
-            self.names.push(program.to_owned());
+            self.names.push(program.into());
             return self.names.len() + 1;
         }
         OTHER
@@ -1150,7 +1150,18 @@ impl Commands {
         match at {
             UNNAMED => "unnamed",
             AGENT => "agent",
-            _ => self.names.get(at - 2).map_or("other", String::as_str),
+            _ => self.names.get(at - 2).map_or("other", |name| name),
+        }
+    }
+    /// The name of the program at place `at`, shared, for the store jobs
+    /// of a request from a session of it to carry.
+    fn shared_name(&self, at: usize) -> std::sync::Arc<str> {
+        static FIXED: std::sync::LazyLock<[std::sync::Arc<str>; 3]> =
+            std::sync::LazyLock::new(|| ["unnamed".into(), "agent".into(), "other".into()]);
+        match at {
+            UNNAMED => FIXED[0].clone(),
+            AGENT => FIXED[1].clone(),
+            _ => (self.names.get(at - 2)).map_or_else(|| FIXED[2].clone(), Clone::clone),
         }
     }
     /// A request dispatched at `since`, whose line was read at `read`, from
@@ -1318,6 +1329,65 @@ impl Command {
             | Command::RunStep { bot, .. }
             | Command::ProcessOutput { bot, .. } => Some(vec![bot]),
             _ => None,
+        }
+    }
+    /// The one bot the request names, if it names one, for its store jobs
+    /// to carry: a fork's source, whose history it copies.
+    fn bot(&self) -> Option<&str> {
+        match self {
+            Command::Fork { source, .. } => Some(source),
+            Command::Create { bot, .. }
+            | Command::Lend { bot, .. }
+            | Command::Inspect { bot, .. }
+            | Command::Configure { bot, .. }
+            | Command::Compact { bot, .. }
+            | Command::Delete { bot, .. }
+            | Command::Prune { bot, .. }
+            | Command::Turns { bot, .. }
+            | Command::Messages { bot, .. }
+            | Command::Submit { bot, .. }
+            | Command::Interrupt { bot, .. }
+            | Command::Events { bot, .. }
+            | Command::HistoryNodes { bot, .. }
+            | Command::HistoryItems { bot, .. }
+            | Command::HistorySearch { bot, .. }
+            | Command::Prompts { bot, .. }
+            | Command::Artifact { bot, .. }
+            | Command::Follow { bot, .. }
+            | Command::Answer { bot, .. }
+            | Command::ToolResult { bot, .. }
+            | Command::YieldCall { bot, .. }
+            | Command::TakeCall { bot, .. }
+            | Command::ApproveStep { bot, .. }
+            | Command::RunStep { bot, .. }
+            | Command::CallOutput { bot, .. }
+            | Command::StepResult { bot, .. }
+            | Command::StopProcess { bot, .. }
+            | Command::ProcessOutput { bot, .. } => Some(bot),
+            Command::Close { bot, .. }
+            | Command::Audit { bot, .. }
+            | Command::Approvals { bot, .. }
+            | Command::Held { bot, .. }
+            | Command::RetryHeld { bot, .. }
+            | Command::Processes { bot, .. } => bot.as_deref(),
+            Command::AuditTrim { .. }
+            | Command::StoreShrink { .. }
+            | Command::Usage { .. }
+            | Command::Wait { .. }
+            | Command::Call { .. }
+            | Command::ToolCalls { .. }
+            | Command::ServeApprovals { .. }
+            | Command::RenewApprovals { .. }
+            | Command::Companions { .. }
+            | Command::Stats
+            | Command::Hello { .. }
+            | Command::ProviderModels
+            | Command::Tools
+            | Command::Bots { .. }
+            | Command::Shutdown { .. }
+            | Command::Pause { .. }
+            | Command::Pauses { .. }
+            | Command::Resume { .. } => None,
         }
     }
     /// It ends or holds turns, or stops a call: the clients' writes on their way land first,
@@ -6310,7 +6380,7 @@ impl Service {
     ) {
         self.switching.bots.insert(bot.clone());
         let (store, done) = (self.store.clone(), self.switching.done.clone());
-        self.retention.spawn(async move {
+        self.retention.spawn(carry(async move {
             let mut translation = translation;
             let translation = loop {
                 match store
@@ -6332,7 +6402,7 @@ impl Service {
                 asker,
                 translation,
             });
-        });
+        }));
     }
 
     /// A switch's history is all written, or its translation failed: the
@@ -6488,7 +6558,7 @@ impl Service {
                 output,
                 id,
             },
-            read,
+            carry(read),
         );
         Err(Error::new("deferred"))
     }
@@ -6597,6 +6667,7 @@ impl Service {
             self.writing.announcing += 1;
         }
         let output = output.clone();
+        let write = carry(write);
         (self.writing.lane).write(session, Write { output, id, then }, write);
         Err(Error::new("deferred"))
     }
@@ -6714,7 +6785,29 @@ impl Service {
         self.dispatch_request(request, session, output, bound).await
     }
 
+    /// Answer `request`, its store jobs carrying the bot it names and its
+    /// session's program, for their entries in `stats` if they are slow.
     async fn dispatch_request(
+        &mut self,
+        request: Request,
+        session: u64,
+        output: &Output,
+        bound: Bound,
+    ) -> Result<Value> {
+        let who = self.asked(&request.command, output);
+        let answer = self.answer_request(request, session, output, bound);
+        agent_runtime::store::asked_by(who, answer).await
+    }
+    /// Who asks for `command`'s store jobs: the bot it names and the
+    /// program of the session it came from.
+    fn asked(&self, command: &Command, output: &Output) -> agent_runtime::store::Who {
+        agent_runtime::store::Who {
+            bot: command.bot().map(Into::into),
+            program: Some(self.commands.shared_name(output.program())),
+        }
+    }
+
+    async fn answer_request(
         &mut self,
         request: Request,
         session: u64,
@@ -7118,11 +7211,11 @@ impl Service {
                 let (store, hub, output) = (store.clone(), self.hub.clone(), output.clone());
                 let providers = self.providers.clone();
                 let daemon = self.registry.daemon().clone();
-                self.retention.spawn(async move {
+                self.retention.spawn(carry(async move {
                     let result =
                         delete_pieces(store, hub, providers, daemon, bot, bot_id, false).await;
                     retention_reply(session, &output, id, result).await;
-                });
+                }));
                 Err(Error::new("deferred"))
             }
             Command::Prune { bot, keep_turns } => {
@@ -7133,7 +7226,7 @@ impl Service {
                     .op("identity", move |db| db.identity(&name, None))
                     .await?;
                 let (store, output) = (store.clone(), output.clone());
-                self.retention.spawn(async move {
+                self.retention.spawn(carry(async move {
                     let result = async {
                         let mut after = 0;
                         let mut events = 0;
@@ -7162,7 +7255,7 @@ impl Service {
                     }
                     .await;
                     retention_reply(session, &output, id, result).await;
-                });
+                }));
                 Err(Error::new("deferred"))
             }
             Command::Configure {
@@ -8225,11 +8318,11 @@ impl Service {
                         .settle_deadline(waiter, generation, &handles, deadline);
                 } else {
                     let (registry, seats) = (self.handles.clone(), self.lane.seats());
-                    tokio::spawn(async move {
+                    tokio::spawn(carry(async move {
                         (registry.settle_stored(&reader, Some(&seats), waiter, generation, stored))
                             .await;
                         registry.settle_deadline(waiter, generation, &handles, deadline);
-                    });
+                    }));
                 }
                 // The response is sent by the completion, not by this dispatch.
                 Err(Error::new("deferred"))
@@ -8423,7 +8516,7 @@ impl Service {
                     .op("audit_bound", move |db| db.audit_bound(before, before_ms))
                     .await?;
                 let (store, output) = (store.clone(), output.clone());
-                self.retention.spawn(async move {
+                self.retention.spawn(carry(async move {
                     let result = async {
                         let mut trimmed = 0;
                         loop {
@@ -8438,7 +8531,7 @@ impl Service {
                     }
                     .await;
                     retention_reply(session, &output, id, result).await;
-                });
+                }));
                 Err(Error::new("deferred"))
             }
             Command::StoreShrink { dry_run: true } => {
@@ -8563,11 +8656,11 @@ impl Service {
                 let (store, hub, replay_bot, output) =
                     (store.clone(), self.hub.clone(), bot.clone(), output.clone());
                 let replay_sub = sub.clone();
-                let task = self.replays.spawn(async move {
+                let task = self.replays.spawn(carry(async move {
                     if replay(store, hub, replay_bot, replay_sub).await.is_err() {
                         output.close();
                     }
-                });
+                }));
                 sub.lock().unwrap().set_replay(task);
                 Ok(json!({"following":bot,"after":after,"kinds":kinds}))
             }
@@ -12095,6 +12188,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_slow_store_job_names_the_bot_and_program_that_asked() {
+        let dir = scratch("asked");
+        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let mut service = admitting(&store, 1024);
+        let (output, _writer) = Output::stdout();
+        let hello = Command::Hello {
+            program: "window".into(),
+            label: None,
+        };
+        let named = service.dispatch(hello, 1, &output, json!(1), Bound::default());
+        named.await.unwrap();
+        let command = |request: Value| serde_json::from_value::<Command>(request).unwrap();
+        let search = command(json!({"op": "history_search", "bot": "X", "query": "q"}));
+        let (asked, again) = (
+            service.asked(&search, &output),
+            service.asked(&search, &output),
+        );
+        assert_eq!(asked.bot.as_deref(), Some("X"));
+        assert_eq!(asked.program.as_deref(), Some("window"));
+        // The program's name is shared from request to request, not copied.
+        assert!(std::sync::Arc::ptr_eq(
+            asked.program.as_ref().unwrap(),
+            again.program.as_ref().unwrap()
+        ));
+        // A fork names its source, whose history it copies; a listing, no bot.
+        let fork = command(json!({"op": "fork", "source": "A", "bot": "B"}));
+        assert_eq!(service.asked(&fork, &output).bot.as_deref(), Some("A"));
+        let bots = command(json!({"op": "bots"}));
+        assert_eq!(service.asked(&bots, &output).bot, None);
+        // The request's read and write, and a read in a task that answers
+        // it, each slow past a second.
+        let slow = |_: &agent_runtime::store::Database| {
+            std::thread::sleep(Duration::from_nanos(agent_runtime::store::SLOW_NS));
+            Ok(())
+        };
+        let (asking, reader) = (store.clone(), store.reader());
+        let (read, write, carried) = agent_runtime::store::asked_by(asked, async move {
+            tokio::join!(
+                asking.read("history_search", slow),
+                asking.op("record", move |db| slow(db)),
+                tokio::spawn(carry(async move { reader.read("replay", slow).await })),
+            )
+        })
+        .await;
+        read.unwrap();
+        write.unwrap();
+        carried.unwrap().unwrap();
+        // A job no request asked for names no one.
+        store.read("pack", slow).await.unwrap();
+        let slow = store.counters().slow();
+        let row = |op: &str| {
+            let rows = slow.as_array().unwrap();
+            rows.iter().find(|row| row["op"] == op).unwrap().clone()
+        };
+        for op in ["history_search", "record", "replay"] {
+            let row = row(op);
+            assert_eq!(
+                (&row["kind"], &row["bot"], &row["program"]),
+                (&json!("store"), &json!("X"), &json!("window")),
+                "{slow}"
+            );
+            assert!(row.get("label").is_none());
+        }
+        let pack = row("pack");
+        assert!(pack.get("bot").is_none() && pack.get("program").is_none());
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn stats_name_each_programs_requests_and_keep_slow_holds() {
         let dir = scratch("programs");
         let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
@@ -12212,6 +12376,7 @@ mod tests {
         assert_eq!(slow.as_array().unwrap().len(), 2, "{slow}");
         assert_eq!(slow[0]["op"], "reap");
         assert!(slow[0].get("label").is_none());
+        assert!(slow[1].get("bot").is_none(), "a loop hold names no bot");
         assert_eq!(
             (
                 &slow[1]["op"],
