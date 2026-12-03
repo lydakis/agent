@@ -3405,9 +3405,9 @@ impl Identity {
 /// The bots columns an `Identity` is read from: a change to any of them,
 /// or the bot's deletion, makes its kept identity stale.
 const IDENTITY_TRIGGERS: &str = "
-    CREATE TEMP TRIGGER identity_updated AFTER UPDATE OF name,id,workspace,allowed,declared,settings
+    CREATE TEMP TRIGGER IF NOT EXISTS identity_updated AFTER UPDATE OF name,id,workspace,allowed,declared,settings
         ON main.bots BEGIN SELECT agent_identity_changed(OLD.id); END;
-    CREATE TEMP TRIGGER identity_deleted AFTER DELETE ON main.bots
+    CREATE TEMP TRIGGER IF NOT EXISTS identity_deleted AFTER DELETE ON main.bots
         BEGIN SELECT agent_identity_changed(OLD.id); END;";
 /// Held verdicts as a listing sees them: the worker's own, in the group in
 /// progress, or the copy of its last commit's, on a reader.
@@ -17145,7 +17145,12 @@ impl Database {
             .conn
             .execute_batch("PRAGMA temp_store=FILE; VACUUM;")
             .map_err(Error::from);
-        let restored = self.conn.execute_batch("PRAGMA temp_store=MEMORY;");
+        // Setting `temp_store` drops every TEMP object, the identity
+        // triggers among them: they go back whatever the VACUUM did.
+        let restored = self
+            .conn
+            .execute_batch("PRAGMA temp_store=MEMORY;")
+            .and_then(|()| self.conn.execute_batch(IDENTITY_TRIGGERS));
         // A reader still on the old pages leaves the rest to the
         // checkpoints that follow.
         let copied = vacuumed.as_ref().ok().map(|()| {
@@ -25886,6 +25891,54 @@ mod tests {
         assert_eq!(held.verdicts(7, 1, "call").map(<[_]>::len), Some(1));
         // The call announced again since, under a new row: unanswered.
         assert!(held.verdicts(7, 2, "call").is_none());
+    }
+
+    #[test]
+    fn a_kept_identity_is_still_dropped_on_a_change_after_a_vacuum() {
+        // Setting `temp_store`, as the rewrite does, drops every TEMP
+        // trigger; the identity triggers come back.
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let shared = db.shared();
+        db.conn
+            .execute_batch(
+                "INSERT INTO bots(name,id,status,provider,family,model)
+                 VALUES ('Bob',7,'idle','openai','responses','m');
+                 INSERT INTO texts(id,digest,text) VALUES
+                    (1,'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','');
+                 INSERT INTO bot_instructions(id,instructions) VALUES (7,1)",
+            )
+            .unwrap();
+        let read = |db: &Database| Arc::new(Identity::from(db.inspect_id(7).unwrap()));
+        for (grouped, workspace) in [(false, "/one"), (true, "/two")] {
+            let generation = shared.identity(7).unwrap_err();
+            shared.know(generation, read(&db));
+            assert!(shared.identity(7).is_ok());
+            if grouped {
+                db.begin_group().unwrap();
+            }
+            db.vacuum().unwrap();
+            if !grouped {
+                db.begin_group().unwrap();
+            }
+            db.conn
+                .execute("UPDATE bots SET workspace=? WHERE id=7", params![workspace])
+                .unwrap();
+            db.commit_group().unwrap();
+            assert!(shared.identity(7).is_err(), "{workspace}");
+        }
+        // Twice in a row, and the triggers are there once each.
+        db.vacuum().unwrap();
+        db.vacuum().unwrap();
+        let triggers: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='trigger'
+                 AND name IN ('identity_updated','identity_deleted')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 2);
     }
 
     #[test]

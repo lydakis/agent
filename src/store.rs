@@ -1298,7 +1298,7 @@ impl Store {
         let started = std::time::Instant::now();
         let before = self.shrink_plan(now_ms, free).await?;
         before.room()?;
-        let (bytes_before, wal_bytes_before) = self.sizes();
+        let (bytes_before, wal_bytes_before) = self.sizes().await?;
         let mut shrunk = Shrunk {
             bytes_before,
             wal_bytes_before,
@@ -1330,17 +1330,24 @@ impl Store {
         self.shrink_plan(now_ms, free).await?.room()?;
         self.op("vacuum", |db| db.vacuum()).await?;
         shrunk.vacuum_ms = vacuum.elapsed().as_millis() as u64;
-        (shrunk.bytes_after, shrunk.wal_bytes_after) = self.sizes();
+        (shrunk.bytes_after, shrunk.wal_bytes_after) = self.sizes().await?;
         Ok(shrunk)
     }
 
-    /// The store file's bytes and its WAL's, as `stats` reads them.
-    fn sizes(&self) -> (u64, u64) {
-        let stats = self.stats();
-        (
-            stats["bytes"].as_u64().unwrap_or(0),
-            stats["wal_bytes"].as_u64().unwrap_or(0),
-        )
+    /// The store file's bytes and its WAL's, as `stats` reads them, off
+    /// the runtime's thread.
+    async fn sizes(&self) -> Result<(u64, u64)> {
+        let path = self.path.as_ref().clone();
+        tokio::task::spawn_blocking(move || {
+            let size = |suffix: &str| {
+                let mut name = path.as_os_str().to_owned();
+                name.push(suffix);
+                std::fs::metadata(name).map(|m| m.len()).unwrap_or(0)
+            };
+            (size(""), size("-wal"))
+        })
+        .await
+        .map_err(|_| Error::new("storage_worker_failed"))
     }
 }
 

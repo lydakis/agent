@@ -103,7 +103,10 @@ def main():
                 continue
             if done and done(message):
                 return message
-            client.saved[:] = []
+            # Drop the events no one waits for; keep every turn's end and
+            # the shrink's reply, which a submit's wait may have set aside.
+            client.saved[:] = [m for m in client.saved
+                               if m.get('event') == 'turn_finished' or (done and done(m))]
             entry = inflight.pop(message['turn'], None)
             if entry is None:
                 continue
