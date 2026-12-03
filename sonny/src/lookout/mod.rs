@@ -640,6 +640,31 @@ async fn read(client: &Client, pending: &activity::Pending) -> activity::Read {
             let text = activity::call_text(name.as_deref(), arguments);
             Read::Call { name, text }
         }
+        Kind::Steps { call } => Read::Steps(steps_told(client, task, turn, call).await),
+    }
+}
+
+/// The margin notes and questions call `call`'s script ran as steps, as
+/// the daemon kept them, page by page.
+async fn steps_told(client: &Client, task: &str, turn: i64, call: &str) -> Vec<Value> {
+    let mut steps = Vec::new();
+    let mut after = Value::Null;
+    loop {
+        let Ok(page) = client
+            .request(
+                "step_calls",
+                json!({"bot": task, "turn": turn, "call_id": call, "after": after,
+                    "names": [crate::margin::TOOL, crate::asks::TOOL]}),
+            )
+            .await
+        else {
+            return steps;
+        };
+        steps.extend(page["steps"].as_array().into_iter().flatten().cloned());
+        after = page["next_after"].clone();
+        if after.is_null() {
+            return steps;
+        }
     }
 }
 
@@ -660,6 +685,7 @@ fn unread(pending: &activity::Pending) -> activity::Read {
             name: name.clone(),
             text: activity::call_text(name.as_deref(), None),
         },
+        Kind::Steps { .. } => Read::Steps(Vec::new()),
     }
 }
 
@@ -2585,9 +2611,10 @@ pub(crate) fn number(event: &Value) -> Option<i64> {
 
 /// The events a lookout reads, of every bot: what bots there are and
 /// which are closed, how their messages go in line and are taken in or end
-/// there, how their turns end, the tools they call, and the calls that wait on the person.
+/// there, how their turns end, the tools they call (a lifted one's end
+/// too), and the calls that wait on the person.
 /// The text a model streams, most of all events, is no one's news here.
-const KINDS: [&str; 13] = [
+const KINDS: [&str; 14] = [
     "created",
     "forked",
     "deleted",
@@ -2599,6 +2626,7 @@ const KINDS: [&str; 13] = [
     "turn_finished",
     "tool_started",
     "tool_completed",
+    "lifted_ended",
     "approval_requested",
     "approval_asked",
 ];
@@ -3409,7 +3437,7 @@ impl Lookout {
         }) {
             self.reading.remove(at);
         }
-        if let Some(event) = activity::built(&self.lead, pending, read) {
+        for event in activity::built_all(&self.lead, pending, read) {
             self.hear(event, pending.order);
         }
     }
@@ -5231,6 +5259,7 @@ mod tests {
                 name: name.clone(),
                 text: text.to_owned(),
             },
+            activity::Kind::Steps { .. } => activity::Read::Steps(Vec::new()),
         }
     }
 

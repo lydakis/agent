@@ -22499,7 +22499,7 @@ fn a_tool_hosts_steps_are_kept_with_the_facts_it_declares() {
     assert_eq!(step["arguments"], json!({"to":"x"}));
     // A step waiting has no row yet, so it cannot be reported.
     let early = db
-        .step_result("Lead", turn, "c1", "2", false)
+        .step_result("Lead", turn, "c1", "2", false, None)
         .err()
         .unwrap();
     assert_eq!(early.code, "no_allowed_step");
@@ -22521,9 +22521,11 @@ fn a_tool_hosts_steps_are_kept_with_the_facts_it_declares() {
         Step::Decided(_)
     ));
     // Each report ends its step's row; told twice, the first holds.
-    db.step_result("Lead", turn, "c1", "1", false).unwrap();
-    db.step_result("Lead", turn, "c1", "2", true).unwrap();
-    db.step_result("Lead", turn, "c1", "2", false).unwrap();
+    db.step_result("Lead", turn, "c1", "1", false, None)
+        .unwrap();
+    db.step_result("Lead", turn, "c1", "2", true, None).unwrap();
+    db.step_result("Lead", turn, "c1", "2", false, None)
+        .unwrap();
     let rows = trail(&db);
     assert_eq!(
         rows.iter()
@@ -22551,7 +22553,7 @@ fn a_tool_hosts_steps_are_kept_with_the_facts_it_declares() {
     assert_eq!(rows[0]["preview"], json!({"to":"x"}).to_string());
     // A step never announced cannot be reported.
     let unknown = db
-        .step_result("Lead", turn, "c1", "9", false)
+        .step_result("Lead", turn, "c1", "9", false, None)
         .err()
         .unwrap();
     assert_eq!(unknown.code, "no_allowed_step");
@@ -22611,7 +22613,8 @@ fn a_step_under_no_gate_is_recorded_even_when_it_would_ask() {
         )
         .unwrap();
     assert!(matches!(stepped.step, Step::Decided(_)));
-    db.step_result("Lead", turn, "c1", "1", false).unwrap();
+    db.step_result("Lead", turn, "c1", "1", false, None)
+        .unwrap();
     assert_eq!(
         facts(&trail(&db)[0]),
         json!(["click", null, null, "nobody", "unknown", "completed"])
@@ -23020,10 +23023,11 @@ fn a_gated_step_is_told_done_once_even_when_its_row_was_trimmed() {
     let bound = db.audit_bound(None, Some(i64::MAX)).unwrap();
     assert_eq!(db.audit_trim(bound).unwrap(), 2);
     let before = db.last_event_id().unwrap();
-    db.step_result("Lead", turn, "c1", "1", true).unwrap();
+    db.step_result("Lead", turn, "c1", "1", true, None).unwrap();
     // Its end is still told, once: a judge sees it done.
     assert_eq!(db.last_event_id().unwrap(), before + 1);
-    db.step_result("Lead", turn, "c1", "1", false).unwrap();
+    db.step_result("Lead", turn, "c1", "1", false, None)
+        .unwrap();
     assert_eq!(db.last_event_id().unwrap(), before + 1);
     assert!(trail(&db).is_empty());
 }

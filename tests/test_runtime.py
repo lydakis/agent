@@ -2070,6 +2070,39 @@ class SwitchFamilyTests(unittest.TestCase):
             self.assertIn('line-0', read.get('result', {}).get('text', ''), (bot, read, big))
         self.assert_all_freed(client, path, 'Copy', 'Bob')
 
+    def test_a_script_s_kept_steps_follow_its_call_to_the_other_family(self):
+        client, openai, anthropic, path = self.start()
+        script = {'name': 'exec', 'description': 'Run a script.',
+                  'parameters': {'type': 'object', 'properties': {'code': {'type': 'string'}},
+                                 'required': ['code'], 'additionalProperties': False},
+                  'answered_by': 'sonny', 'steps': True}
+        client.request('create', bot='Bob', workspace=str(path), effort='low', declare=[script])
+        openai.call_script = [('exec', {'code': 'run()'})]
+        turn = client.request('submit', bot='Bob', request_id='s', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
+        ran = client.request('run_step', bot='Bob', turn=turn, call_id='script-0', step='1', name='echo',
+                             arguments={'text': 'one'})
+        self.assertEqual(ran['result']['output'], 'one', ran)
+        client.request('tool_result', bot='Bob', turn=turn, call_id='script-0', output='done')
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        client.request('configure', bot='Bob', model='anthropic/synthetic-claude', effort='low')
+        self.run_turn(client, 'after', 'hello')
+
+        def stepped(bot):
+            nodes = client.request('history_nodes', bot=bot, limit=64)['result']['nodes']
+            items = client.request('history_items', bot=bot, nodes=[n['node'] for n in nodes])['result']['items']
+            return [(entry['node'], entry['stepped']) for entry in items if 'stepped' in entry]
+        # The copy of the call's answer names the call, and reads its steps.
+        [(node, calls)] = stepped('Bob')
+        self.assertEqual(calls, ['script-0'])
+        kept = client.request('step_calls', bot='Bob', node=node, call_id='script-0')['result']['steps']
+        self.assertEqual([(s['call_id'], s['output']) for s in kept], [('script-0/1', 'one')])
+        # They go with the last node that names them.
+        self.assert_all_freed(client, path, 'Bob')
+        with closing(sqlite3.connect(path / 'state.sqlite')) as db:
+            self.assertEqual([db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                              for table in ('step_calls', 'stepped_calls')], [0, 0])
+
     def test_a_branch_left_behind_is_freed_by_whichever_agent_goes_last(self):
         # A fork holds the summary written for the new family, which points
         # back at the one on the branch Bob left: Bob deleted first cannot

@@ -6258,17 +6258,6 @@ async fn taped(client: &Client, event: Value, bytes: usize, send: &Feeder) -> On
 /// One that falls behind reads on from the last event it put on the tape,
 /// on a new connection.
 async fn tape(socket: PathBuf, from: i64, send: Feeder) {
-    match prior(&socket, from).await {
-        Ok(prior) => {
-            if send.send(Feed::Prior(prior)).is_err() {
-                return;
-            }
-        }
-        Err(error) => {
-            let _ = send.send(Feed::Down(error));
-            return;
-        }
-    }
     let mut cursor: Option<i64> = None;
     let mut resumed = None;
     loop {
@@ -6279,6 +6268,19 @@ async fn tape(socket: PathBuf, from: i64, send: Feeder) {
                 return;
             }
         };
+        if cursor.is_none() {
+            match prior(&client, from).await {
+                Ok(prior) => {
+                    if send.send(Feed::Prior(prior)).is_err() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let _ = send.send(Feed::Down(error));
+                    return;
+                }
+            }
+        }
         if cursor.is_none() && !roll(&client, &send).await {
             return;
         }
@@ -6345,28 +6347,46 @@ async fn tape(socket: PathBuf, from: i64, send: Feeder) {
     }
 }
 
-/// Who told whom before `from` (Unix ms), from the turns kept, as live
-/// reads them: on a connection of its own, closed once read, so nothing
-/// it brings mixes into the tape's.
-async fn prior(socket: &std::path::Path, from: i64) -> Result<Prior, String> {
-    let (client, mut events) = Client::connect(socket).await.map_err(|e| e.to_string())?;
-    client
-        .request(
-            "follow",
-            json!({"bot": "*", "after": 0, "kinds": ["accepted", "steered"]}),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+/// Walk the retained sends newest first. Once the web is full, no older
+/// message can add a pair or replace the latest send of one already seen.
+async fn prior(client: &Client, from: i64) -> Result<Prior, String> {
     let mut prior = Prior::default();
-    while let Some(event) = events.recv().await {
-        match event["event"].as_str() {
-            Some("follow_live") => return Ok(prior),
-            Some("lagged" | "follow_lagged") => return Err("fell behind the daemon".into()),
-            _ if event["written_ms"].as_i64().is_some_and(|at| at < from) => prior.keep(&event),
-            _ => {}
+    let mut before = None::<i64>;
+    loop {
+        let mut page = client
+            .request(
+                "message_pairs",
+                json!({"before_ms": from, "before": before, "limit": PRIOR}),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(Value::Array(events)) = page.get_mut("events") else {
+            return Err("missing message pairs".into());
+        };
+        for event in events.drain(..) {
+            let (Some(to), Some(by), Some(at)) = (
+                event["bot"].as_str(),
+                event["data"]["from"]["bot"].as_str(),
+                event["cursor"].as_u64(),
+            ) else {
+                return Err("invalid message pair".into());
+            };
+            if let std::collections::hash_map::Entry::Vacant(pair) =
+                prior.pairs.entry((to.into(), by.into()))
+            {
+                pair.insert(at);
+                prior.told.insert(at, event);
+                prior.next = prior.next.max(at + 1);
+                if prior.pairs.len() == PRIOR {
+                    return Ok(prior);
+                }
+            }
+        }
+        before = page["next_before"].as_i64();
+        if before.is_none() {
+            return Ok(prior);
         }
     }
-    Err("the daemon closed the connection".into())
 }
 
 /// Every agent the daemon keeps, page after page, as one roll; false when
@@ -7146,6 +7166,31 @@ mod tests {
         // Esc watches live again.
         assert!(view.press(KeyCode::Esc));
         assert!(!view.replaying());
+    }
+
+    #[tokio::test]
+    async fn reverse_pages_keep_the_latest_send_then_the_tape_can_advance() {
+        let send = |cursor, bot| {
+            json!({"cursor":cursor, "bot":bot, "event":"steered",
+            "data":{"from":{"bot":"lead"}, "message":cursor}})
+        };
+        let client = crate::tests::daemon_answering(move |q| match q["before"].as_i64() {
+            None => json!({"events":[send(6,"a")],"next_before":6}),
+            Some(6) => json!({"events":[],"next_before":4}),
+            Some(4) => json!({"events":[send(3,"b"),send(2,"a")],"next_before":null}),
+            _ => unreachable!(),
+        })
+        .await;
+        let mut prior = prior(&client, 100).await.unwrap();
+        let messages = |p: &Prior| {
+            p.told
+                .values()
+                .map(|e| e["data"]["message"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(messages(&prior), [3, 6]);
+        prior.keep(&send(8, "b"));
+        assert_eq!(messages(&prior), [6, 8]);
     }
 
     #[tokio::test]

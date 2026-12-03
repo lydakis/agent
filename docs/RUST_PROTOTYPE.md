@@ -1384,7 +1384,7 @@ operations.
 
 Reads that decide nothing run beside the service loop, not in it:
 `history_nodes`, `history_items`, `history_search`, `turns`, `bots`,
-`events`, `usage`, `prompts` and `audit`. Each runs on one of the store's reader
+`events`, `message_pairs`, `usage`, `prompts` and `audit`. Each runs on one of the store's reader
 connections (at most `--max-readers`, one per logical CPU by default; WAL
 readers do not block each other or the writer). One reader opens with the
 store; another opens when a read is queued with no reader free to take
@@ -1992,6 +1992,18 @@ drains remaining replay tasks before joining the stdout worker. Socket paths hav
 symlinks, and unrelated files are never removed on startup; a refused stale
 socket can be recovered. Normal shutdown removes only the socket inode the
 service created. Do not replace ownership-lock files while a service runs.
+
+Protocol 111 adds `message_pairs`, a fleet-wide read of retained bot-to-bot
+sends strictly before `before_ms`. Pass a `limit` of 1 through 1024.
+Each page returns the newest `accepted` or `steered` event for each directed
+pair it encounters, newest cursor first, with `bot`, `turn`, `event`,
+`cursor`, `written_ms`, `data.from` and `data.message`. Events without a
+timestamp or a sending bot are skipped. To continue, pass `next_before` as
+the exclusive `before` cursor and keep the same `before_ms`. A page may be
+empty and still have a continuation. Stop at a null cursor or once enough
+distinct pairs have been seen. Across pages, keep the first event for each
+pair. Each read examines at most 2,048 eligible event rows and caps the
+encoded events at 128 KiB.
 
 `follow` takes the cursor as `after`, or as `since_ms` (a Unix ms; giving
 both is `invalid_event_page`): it then starts from the first event written at
@@ -4444,6 +4456,58 @@ tools as a model is shown them, each with `step`, whether a script can run
 it as a daemon step: `{"tools":[{"name","description","parameters",
 "grammar"?,"step"}]}`. The settings change no stored shape; no schema
 change.
+
+Protocol version 112 keeps a script's steps in its bot's history, beside
+the call they are steps of, and makes `history` and `wait` steps, so a
+script reaches every daemon tool a direct call does but `web_search`,
+which its provider runs inside the model call. Each step allowed to run
+is kept: its call id `CALL/STEP`, tool and arguments as its decision read
+them, and what came of it, `output` and `failed`. A client's step
+(`approve_step`) is kept as it is decided, in the same commit, and its
+output as its client tells it with `step_result`'s optional `output` (up
+to the bytes an answered call's arguments take, else
+`step_output_limit`). A daemon step (`run_step`) is held by the store's
+writer from its start, with its output as its script read it, and
+written with its call's end, in the commit that ends the call: one write
+for all of them, where keeping each as it ended would add one to every
+step's commit. Past 32 MiB held, the ended ones are written at once, and
+a store that closes writes them first; a daemon that stops without
+closing its store loses the steps of calls still running, whose rows in
+the audit trail and events stay. `stats` reports `steps.held`, the ended
+steps held and their bytes. Kept steps are outside the node chain: the model never reads
+them, and compaction, elision, forks and token counts are as before. An
+entry of `history_items` whose item answers a call that ran kept steps
+names those calls in `stepped`, one keyed look per answer, none for an
+item that answers no call; `tool_completed` carries `stepped: true` for
+such a call, the same look in the commit that answers it, and
+`lifted_ended` for one whose script yielded, whose steps are
+linked to the node that answered its handle and named there once its wait
+ends. A switch to the other family's items copies the link with the node,
+and kept steps stay while any node names them.
+`{"op":"step_calls","bot","node"|"turn","call_id","names"?,"after"?,"limit"?}`
+reads them, in the order they were allowed, as an observer reads history:
+with `node`, one in the bot's history (else `item_not_in_bot_history`);
+with `turn`, one of the bot's turns, running or not (else
+`turn_not_found`), where a call still running has only its client steps
+and any written early; one of the two (else `invalid_step_calls`). `names`
+keeps only steps of those tools. A page holds up to `limit` (default 200,
+at most 1,000) steps and 768 KiB: `{"steps":[{"id","call_id","name",
+"arguments","output"?,"failed"?}],"next_after"}`, `next_after` passed as
+`after` reading the next. A `history` step reads as the bot reads with
+its direct call, in whole pages of 64 KiB, since its script and not its
+model's context reads them. A `wait` step checks its handles as the
+direct call does (a message's turn never the step's own, a command one
+its bot started, `terminate` only commands, each stopped first), then
+parks as a terminal poll's step does: no task or timer until its handles
+resolve, its `timeout_ms` runs out (what is left reported pending, good
+for another wait) or its call ends, which stops it. Its output is the
+direct call's `{"results","pending"}`; a background command's end a step
+collected is not told to its bot later, as one a direct wait collected is
+not. Kept
+steps go with the node that answered their call: a fork whose history
+holds it keeps them when the bot that ran them is deleted. Schema 118 adds `step_calls` and `stepped_calls`
+(which node answered a call that ran steps);
+`release/store_down.py` takes it back, dropping them.
 
 Protocol version 109 lets a sandboxed command call one of its bot's
 declared tools, as `sonny mcp exec` runs a script as the agent's own

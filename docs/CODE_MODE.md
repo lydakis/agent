@@ -597,9 +597,15 @@ things are specified for them: their place under the coordinator's bound
 itself; src/tools.rs:3290, src/tools.rs:3351), and what stopping one
 means. A step's `read` also needs a rule for paging, which a turn takes
 from its context budget (src/tools.rs:3313). Not planned: a tool that
-takes steps (no script inside a script), `wait` and `history`. Never:
-`web_search`, which the provider runs. The tools about other bots run as
-steps since protocol 108 (item 9).
+takes steps (no script inside a script). Never: `web_search`, which the
+provider runs. The tools about other bots run as steps since protocol 108
+(item 9), and `wait` and `history` since protocol 112, when the person
+asked that scripts reach every tool: a `history` step reads whole pages,
+since its script reads them and not the model's context, and a `wait`
+step parks as a terminal poll's step does. Since protocol 112 too, each
+step allowed to run is kept in its bot's history beside its call (the
+`step_calls` table, outside the node chain the model reads), so a client
+draws a script's steps as it draws direct calls.
 Background `shell` runs as a step since 2026-11-16, and detached and
 terminal `shell` and `write_stdin` since protocol 86, each command the
 bot's as a turn's is, not the call's.

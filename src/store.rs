@@ -30,8 +30,8 @@ pub use db::{
     NEVER_ASKS, PROCESSES_PAGE, Pack, Packing, ParkedFallback, Plan, Planning, ProcessKind,
     ProcessesPage, Publication, QuoteRef, RESTART_LIMIT, RULES_JSON, Reclaim, Replaced, Resumed,
     Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable, Spend, Started, Step, StepAsk,
-    StepOpened, Stepped, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer, Translation,
-    TurnBudget, TurnOptions, UsageQuery, Waiting, Wake, Window, Work, cache_hit, glob,
+    StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer,
+    Translation, TurnBudget, TurnOptions, UsageQuery, Waiting, Wake, Window, Work, cache_hit, glob,
     listed_command, share, unserved,
 };
 
@@ -402,7 +402,12 @@ where
     fn run(&mut self, db: &mut Database) {
         let started = std::time::Instant::now();
         if let Some(operation) = self.operation.take() {
-            self.outcome = Some(operation(db));
+            let mark = db.job_mark();
+            let outcome = operation(db);
+            if outcome.is_err() {
+                db.job_failed(mark);
+            }
+            self.outcome = Some(outcome);
         }
         self.timing.waited_ns = (started - self.timing.queued).as_nanos() as u64;
         self.timing.ran_ns = Some(started.elapsed().as_nanos() as u64);
@@ -1090,7 +1095,9 @@ impl Store {
                                 publisher.blocking_send(publication).is_ok()
                             });
                         }
-                        // Closed before the owner lock is let go.
+                        // What it holds for calls still running is kept,
+                        // and it closes, before the owner lock is let go.
+                        let _ = db.keep_held_steps();
                         drop(db);
                     }
                     Err(error) => {

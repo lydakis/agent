@@ -6490,43 +6490,26 @@ impl Turn {
         offset: u64,
     ) -> Result<Outcome> {
         let (family, budget) = self.page_budget(2, "history_context_exhausted").await?;
-        // A handle names its bot and the store's number for the turn.
-        let (bot, wanted) = match handle.as_deref().map(Handle::parse).transpose()? {
-            Some(Handle::Message { bot, message: turn }) => {
-                let named = bot.clone();
-                let number = self
-                    .store
-                    .read("history_number", move |db| db.history_number(&named, turn))
-                    .await?;
-                (bot, Some(number))
+        let read = history_read(
+            &self.store,
+            &self.bot,
+            bot,
+            wanted,
+            handle,
+            offset,
+            HISTORY_PAGE_BYTES.min(budget),
+        )
+        .await?;
+        let mut page = match read {
+            HistoryRead::Turns(listed) => {
+                let output = listed.to_string();
+                if family.tool_result_item(call_id, false, &output)?.len() > budget {
+                    return fail("history_context_exhausted");
+                }
+                return Ok(Outcome::text(output));
             }
-            Some(Handle::Process(_)) => {
-                return Err(Error::with(
-                    "invalid_handle",
-                    "history reads turns, not commands",
-                ));
-            }
-            None => (bot.unwrap_or_else(|| self.bot.clone()), wanted),
+            HistoryRead::Page(page) => page,
         };
-        let Some(wanted) = wanted else {
-            let listed = self
-                .store
-                .read("history_turns", move |db| {
-                    db.history_turns(&bot, HISTORY_TURNS)
-                })
-                .await?;
-            let output = listed.to_string();
-            if family.tool_result_item(call_id, false, &output)?.len() > budget {
-                return fail("history_context_exhausted");
-            }
-            return Ok(Outcome::text(output));
-        };
-        let mut page = self
-            .store
-            .read("history_read", move |db| {
-                db.history_read(&bot, wanted, offset, HISTORY_PAGE_BYTES.min(budget))
-            })
-            .await?;
         loop {
             let output = page.to_string();
             // Page metadata, JSON escaping, and the provider's tool
@@ -7214,6 +7197,153 @@ async fn on_folder<T: Send + 'static>(
     }
 }
 
+/// A wait's `handles`, made by bot `bot` in `turn`, checked before it
+/// parks, a turn's or a script's step's alike: each one a handle, a
+/// message's never its own turn's, a command's one the bot started, and
+/// with `terminate` only commands, each stopped as a kill stops it, the
+/// wait then collecting how it ended. The inner error is the wait's
+/// refusal, its result; the outer, the daemon's own failure.
+pub(super) async fn wait_checked(
+    store: &Store,
+    registry: &Registry,
+    handles: &Handles,
+    bot: &str,
+    turn: i64,
+    waited: &[String],
+    terminate: bool,
+) -> Result<Result<()>> {
+    let mut processes = Vec::new();
+    for text in waited {
+        match Handle::parse(text) {
+            Err(refused) => return Ok(Err(refused)),
+            // A message's turn is its bot's: wait stops only commands.
+            Ok(Handle::Message { .. }) if terminate => {
+                return Ok(Err(Error::with(
+                    "invalid_handle",
+                    format!("{text}: terminate stops only proc:N handles"),
+                )));
+            }
+            Ok(Handle::Message { bot: of, message }) if of == bot && message == turn => {
+                return Ok(Err(Error::with(
+                    "invalid_handle",
+                    "a turn cannot wait on itself",
+                )));
+            }
+            Ok(Handle::Process(id)) => processes.push(id),
+            Ok(Handle::Message { .. }) => {}
+        }
+    }
+    // A bot waits only on commands it started; one its history inherited
+    // from a fork's source is not its to collect. An owned command stays
+    // owned, so checking before the wait parks is enough.
+    if !processes.is_empty() {
+        let (owner, ids) = (bot.to_owned(), processes.clone());
+        let refused = store
+            .op("unowned_process", move |db| {
+                db.unowned_process(&owner, &ids)
+            })
+            .await?;
+        if let Some(refused) = refused {
+            return Ok(Err(refused));
+        }
+        // Waited on, as Codex counts a poll: the last its bot prunes.
+        registry.used(&processes);
+    }
+    if terminate {
+        for &process in &processes {
+            stop_handle(store, registry, handles, bot, process).await?;
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// What a script's wait step reads once its handles resolved or its time
+/// ran out: each handle's result as a turn's wait tells it, pictures
+/// among its parts. Off the runtime thread: pictures run to megabytes.
+pub(super) fn waited(results: BTreeMap<String, Arc<Value>>) -> Result<Outcome> {
+    let mut results = for_model(results);
+    let parts = pictures_of(&mut results)?;
+    let mut outcome = Outcome::text(wait_result(results).to_string());
+    outcome.parts = parts;
+    Ok(outcome)
+}
+
+/// What a history read finds: with no turn named, the bot's newest turns;
+/// else a page of the turn.
+pub(super) enum HistoryRead {
+    Turns(Value),
+    Page(Value),
+}
+
+/// What the history tool reads for bot `own`, a direct call's or a
+/// script's step's alike: the turn a handle or `bot` and `wanted` name,
+/// from `offset`, in a page of at most `bytes`; with no turn, the bot's
+/// newest turns.
+pub(super) async fn history_read(
+    store: &Store,
+    own: &str,
+    bot: Option<String>,
+    wanted: Option<i64>,
+    handle: Option<String>,
+    offset: u64,
+    bytes: usize,
+) -> Result<HistoryRead> {
+    // A handle names its bot and the store's number for the turn.
+    let (bot, wanted) = match handle.as_deref().map(Handle::parse).transpose()? {
+        Some(Handle::Message { bot, message: turn }) => {
+            let named = bot.clone();
+            let number = store
+                .read("history_number", move |db| db.history_number(&named, turn))
+                .await?;
+            (bot, Some(number))
+        }
+        Some(Handle::Process(_)) => {
+            return Err(Error::with(
+                "invalid_handle",
+                "history reads turns, not commands",
+            ));
+        }
+        None => (bot.unwrap_or_else(|| own.to_owned()), wanted),
+    };
+    let Some(wanted) = wanted else {
+        let listed = store
+            .read("history_turns", move |db| {
+                db.history_turns(&bot, HISTORY_TURNS)
+            })
+            .await?;
+        return Ok(HistoryRead::Turns(listed));
+    };
+    let page = store
+        .read("history_read", move |db| {
+            db.history_read(&bot, wanted, offset, bytes)
+        })
+        .await?;
+    Ok(HistoryRead::Page(page))
+}
+
+/// Matches of literal text in bot `own`'s history or `bot`'s, or with a
+/// GLOB pattern every matching bot's, newest first; `own`'s turn `turn`,
+/// the one searching, is left out of a search that holds it.
+pub(super) async fn history_found(
+    store: &Store,
+    own: &str,
+    turn: i64,
+    bot: Option<String>,
+    query: String,
+    before: Option<i64>,
+) -> Result<Value> {
+    let mine = bot.is_none() || bot.as_deref() == Some(own);
+    let bot = bot.unwrap_or_else(|| own.to_owned());
+    // No name holds a GLOB's metacharacters, so one names many bots.
+    let many = bot.contains(['*', '?', '[']);
+    store
+        .read("history_search", move |db| match many {
+            true => db.history_search_bots(&bot, &query, before, Some(turn)),
+            false => db.history_search(&bot, &query, before, mine),
+        })
+        .await
+}
+
 impl Turn {
     async fn history_audit(
         &self,
@@ -7240,18 +7370,7 @@ impl Turn {
         before: Option<i64>,
     ) -> Result<Outcome> {
         let (family, budget) = self.page_budget(2, "history_context_exhausted").await?;
-        let own = bot.is_none() || bot.as_deref() == Some(self.bot.as_str());
-        let bot = bot.unwrap_or_else(|| self.bot.clone());
-        // No name holds a GLOB's metacharacters, so one names many bots.
-        let many = bot.contains(['*', '?', '[']);
-        let turn = self.turn;
-        let found = self
-            .store
-            .read("history_search", move |db| match many {
-                true => db.history_search_bots(&bot, &query, before, Some(turn)),
-                false => db.history_search(&bot, &query, before, own),
-            })
-            .await?;
+        let found = history_found(&self.store, &self.bot, self.turn, bot, query, before).await?;
         let output = found.to_string();
         if family.tool_result_item(call_id, false, &output)?.len() > budget {
             return fail("history_context_exhausted");
@@ -7273,57 +7392,18 @@ impl Turn {
         route: Option<&str>,
         summary_retry_ms: Option<u64>,
     ) -> Result<ControlFlow<Stop, Outcome>> {
-        let mut processes = Vec::new();
-        for text in &handles {
-            match Handle::parse(text) {
-                Err(error) => return Ok(ControlFlow::Continue(failure(error))),
-                // A message's turn is its bot's: wait stops only commands.
-                Ok(Handle::Message { .. }) if terminate => {
-                    return Ok(ControlFlow::Continue(failure(Error::with(
-                        "invalid_handle",
-                        format!("{text}: terminate stops only proc:N handles"),
-                    ))));
-                }
-                Ok(Handle::Message { bot, message: turn })
-                    if bot == self.bot && turn == self.turn =>
-                {
-                    return Ok(ControlFlow::Continue(failure(Error::with(
-                        "invalid_handle",
-                        "a turn cannot wait on itself",
-                    ))));
-                }
-                Ok(Handle::Process(id)) => processes.push(id),
-                Ok(_) => {}
-            }
-        }
-        // A bot waits only on commands it started; one its history
-        // inherited from a fork's source is not its to collect. An owned
-        // command stays owned, so checking before the wait parks is enough.
-        if !processes.is_empty() {
-            let (bot, ids) = (self.bot.clone(), processes.clone());
-            let refused = self
-                .store
-                .op("unowned_process", move |db| db.unowned_process(&bot, &ids))
-                .await?;
-            if let Some(error) = refused {
-                return Ok(ControlFlow::Continue(failure(error)));
-            }
-            // Waited on, as Codex counts a poll: the last its bot prunes.
-            self.registry.used(&processes);
-        }
-        // Each stopped as a kill stops it; the wait then collects how it
-        // ended, as any end of a command it waits on.
-        if terminate {
-            for &process in &processes {
-                stop_handle(
-                    &self.store,
-                    &self.registry,
-                    &self.handles,
-                    &self.bot,
-                    process,
-                )
-                .await?;
-            }
+        if let Err(refused) = wait_checked(
+            &self.store,
+            &self.registry,
+            &self.handles,
+            &self.bot,
+            self.turn,
+            &handles,
+            terminate,
+        )
+        .await?
+        {
+            return Ok(ControlFlow::Continue(failure(refused)));
         }
         // A steer waiting for the next boundary makes the wait a poll: it
         // reports what resolved, and the rest pending.

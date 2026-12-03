@@ -690,6 +690,11 @@ enum Command {
         after: i64,
         limit: usize,
     },
+    MessagePairs {
+        before_ms: i64,
+        before: Option<i64>,
+        limit: usize,
+    },
     HistoryNodes {
         bot: String,
         from: Option<i64>,
@@ -701,6 +706,20 @@ enum Command {
     HistoryItems {
         bot: String,
         nodes: Vec<i64>,
+    },
+    /// The steps a call's script ran, in the order they were allowed, each
+    /// its call and what came of it: the call answered at `node` of the
+    /// bot's history (a `history_items` entry's `stepped`), or one of the
+    /// bot's own `turn`, still running. A read.
+    StepCalls {
+        bot: String,
+        node: Option<i64>,
+        turn: Option<i64>,
+        call_id: String,
+        /// Only steps of these tools.
+        names: Option<Vec<String>>,
+        after: Option<i64>,
+        limit: Option<usize>,
     },
     /// Literal text in a bot's history, or with a GLOB pattern every
     /// matching bot's, newest first, as the history tool's query finds
@@ -880,6 +899,9 @@ enum Command {
         step: String,
         #[serde(default)]
         failed: bool,
+        /// What came of it, as its script read it: kept with the step in
+        /// its turn's history, bounded as a step's arguments are.
+        output: Option<String>,
     },
     /// Calls still waiting for the client `tag` names, oldest first.
     ToolCalls {
@@ -1282,9 +1304,11 @@ impl Command {
                 | Command::Turns { .. }
                 | Command::Messages { .. }
                 | Command::Usage { .. }
+                | Command::MessagePairs { .. }
                 | Command::Events { .. }
                 | Command::HistoryNodes { .. }
                 | Command::HistoryItems { .. }
+                | Command::StepCalls { .. }
                 | Command::HistorySearch { .. }
                 | Command::Audit { .. }
                 | Command::Prompts { .. }
@@ -1355,6 +1379,7 @@ impl Command {
             | Command::HistoryNodes { bot, .. }
             | Command::HistoryItems { bot, .. }
             | Command::HistorySearch { bot, .. }
+            | Command::StepCalls { bot, .. }
             | Command::Prompts { bot, .. }
             | Command::Artifact { bot, .. }
             | Command::Follow { bot, .. }
@@ -1374,7 +1399,8 @@ impl Command {
             | Command::Held { bot, .. }
             | Command::RetryHeld { bot, .. }
             | Command::Processes { bot, .. } => bot.as_deref(),
-            Command::AuditTrim { .. }
+            Command::MessagePairs { .. }
+            | Command::AuditTrim { .. }
             | Command::StoreShrink { .. }
             | Command::Usage { .. }
             | Command::Wait { .. }
@@ -1428,9 +1454,11 @@ impl Command {
             Command::Usage { .. } => "usage",
             Command::Submit { .. } => "submit",
             Command::Interrupt { .. } => "interrupt",
+            Command::MessagePairs { .. } => "message_pairs",
             Command::Events { .. } => "events",
             Command::HistoryNodes { .. } => "history_nodes",
             Command::HistoryItems { .. } => "history_items",
+            Command::StepCalls { .. } => "step_calls",
             Command::HistorySearch { .. } => "history_search",
             Command::Prompts { .. } => "prompts",
             Command::Artifact { .. } => "artifact",
@@ -7657,7 +7685,7 @@ impl Service {
                 Ok(json!({}))
             }
             Command::Stats => {
-                let (waiting, running, queued, paced, pending_bytes, approvals) = store
+                let (waiting, running, queued, paced, pending_bytes, approvals, held) = store
                     .op("counts", |db| {
                         let (waiting, running, queued, paced) = db.counts()?;
                         Ok((
@@ -7667,10 +7695,14 @@ impl Service {
                             paced,
                             db.pending()?.1,
                             db.approval_requests(),
+                            db.held_steps(),
                         ))
                     })
                     .await?;
                 let (waiters, retained) = self.handles.stats();
+                let mut steps = self.steps.counts();
+                // Ended steps of calls still running, held till they end.
+                steps["held"] = json!({"steps": held.0, "bytes": held.1});
                 // A folder read, the process's own record and a statvfs on
                 // each temporary folder, off the run loop.
                 let ((open_files, file_limit), process, temp) = tokio::task::spawn_blocking(|| {
@@ -7724,7 +7756,7 @@ impl Service {
                     // Daemon steps asked and not answered, those in line,
                     // the commands they run, the bytes they and their
                     // unsent replies hold, and counts since start.
-                    "steps": self.steps.counts(),
+                    "steps": steps,
                     // What the daemon holds open against its limit, so a
                     // leak (growing while idle) is told from a busy peak.
                     "files": {"open": open_files, "limit": file_limit},
@@ -8180,13 +8212,23 @@ impl Service {
                 call_id,
                 step,
                 failed,
+                output: said,
             } => {
+                if said
+                    .as_ref()
+                    .is_some_and(|said| said.len() > ANSWERED_ARGUMENTS)
+                {
+                    return fail_with(
+                        "step_output_limit",
+                        format!("output may be up to {ANSWERED_ARGUMENTS} bytes"),
+                    );
+                }
                 let store = store.clone();
                 self.write(session, output, id, Then::Reply, async move {
                     Written::Value(
                         store
                             .op("step_result", move |db| {
-                                db.step_result(&bot, turn, &call_id, &step, failed)
+                                db.step_result(&bot, turn, &call_id, &step, failed, said.as_deref())
                             })
                             .await,
                     )
@@ -8459,6 +8501,20 @@ impl Service {
                 }
                 Ok(created)
             }
+            Command::MessagePairs {
+                before_ms,
+                before,
+                limit,
+            } => {
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    reader
+                        .read("message_pairs", move |db| {
+                            db.message_pairs(before_ms, before, limit)
+                        })
+                        .await
+                })
+            }
             Command::Events { bot, after, limit } => {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
@@ -8484,6 +8540,29 @@ impl Service {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
                     (reader.read("history_items", move |db| db.history_items(&bot, &nodes))).await
+                })
+            }
+            Command::StepCalls {
+                bot,
+                node,
+                turn,
+                call_id,
+                names,
+                after,
+                limit,
+            } => {
+                let at = match (node, turn) {
+                    (Some(node), None) => agent_runtime::store::StepsOf::Node(node),
+                    (None, Some(turn)) => agent_runtime::store::StepsOf::Turn(turn),
+                    _ => return fail_with("invalid_step_calls", "name a node or a turn"),
+                };
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    (reader.read("step_calls", move |db| {
+                        let names = names.as_deref();
+                        db.step_calls(&bot, at, &call_id, names, after, limit.unwrap_or(200))
+                    }))
+                    .await
                 })
             }
             Command::Audit {
@@ -12474,6 +12553,7 @@ mod tests {
             call_id: "c".into(),
             step: "1".into(),
             failed: false,
+            output: None,
         };
         // Each goes to the store from its own task, and its session waits
         // for it while the loop goes on.

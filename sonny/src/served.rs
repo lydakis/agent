@@ -1878,59 +1878,16 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
     loop {
         if let Ok((client, _events)) = Client::connect(&socket).await {
             loop {
-                let run = {
-                    let (client, me, store, socket, hub) = (
-                        client.clone(),
-                        me.clone(),
-                        store.clone(),
-                        socket.clone(),
-                        hub.clone(),
-                    );
-                    move |call: Value, place: Place| {
-                        let (client, me, store, socket, hub) = (
-                            client.clone(),
-                            me.clone(),
-                            store.clone(),
-                            socket.clone(),
-                            hub.clone(),
-                        );
-                        async move {
-                            match call["name"].as_str() {
-                                // In the host, where the servers stay up.
-                                Some(EXEC) => script(&hub, &client, &call, &store).await,
-                                Some(BROWSER) => browse(&client, &call).await,
-                                Some(DESKTOP) => desktop(&client, &call).await,
-                                // Started here, where it runs on after
-                                // its call is answered.
-                                Some(WORKFLOW) => {
-                                    crate::workflow::call(&client, &call, &store, &socket).await
-                                }
-                                // Light, and answered as it is taken, so it
-                                // lands on what the person had written then.
-                                Some(crate::reactions::TOOL) => crate::reactions::answer(
-                                    &client,
-                                    &store,
-                                    &str_of(&call["bot"]),
-                                    &call["arguments"],
-                                )
-                                .await
-                                .map(Value::String),
-                                Some(AUTOMATIONS) => {
-                                    automate(&client, &call, &me, &store, &socket, place)
-                                        .await
-                                        .map(Value::String)
-                                }
-                                Some(FOLLOWS) => {
-                                    follow(&client, &call, &me, &store, &socket, place)
-                                        .await
-                                        .map(Value::String)
-                                }
-                                _ => answer(&client, &call, &me, &store, &socket, place)
-                                    .await
-                                    .map(Value::String),
-                            }
-                        }
-                    }
+                let host = Arc::new(Host {
+                    client: client.clone(),
+                    me: me.clone(),
+                    store: store.clone(),
+                    socket: socket.clone(),
+                    hub: hub.clone(),
+                });
+                let run = move |call: Value, place: Place| {
+                    let host = Arc::clone(&host);
+                    async move { run_call(&host, call, place).await }
                 };
                 let Ok(unsent) = sweep(&client, &serving, &nudge, admit, run).await else {
                     break;
@@ -1950,6 +1907,140 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// What the tool host answers calls with: its connection to the daemon,
+/// the program it runs Sonny's tools as, the daemon's store and socket,
+/// and the MCP servers scripts call.
+pub(crate) struct Host {
+    client: Arc<Client>,
+    me: PathBuf,
+    store: PathBuf,
+    socket: PathBuf,
+    hub: crate::mcp::Hub,
+}
+
+/// Answer `call`, one of Sonny's tools, in `place`: as the model's own
+/// call, or as a step of a script's ([`own`]).
+async fn run_call(
+    host: &Arc<Host>,
+    call: Value,
+    place: Place,
+) -> Result<Value, (&'static str, String)> {
+    let Host {
+        client,
+        me,
+        store,
+        socket,
+        hub,
+    } = &**host;
+    match call["name"].as_str() {
+        // In the host, where the servers stay up.
+        Some(EXEC) => script(host, hub, client, &call, store).await,
+        Some(BROWSER) => browse(client, &call).await,
+        Some(DESKTOP) => desktop(client, &call).await,
+        // Started here, where it runs on after its call is answered.
+        Some(WORKFLOW) => crate::workflow::call(client, &call, store, socket).await,
+        // Light, and answered as it is taken, so it lands on what the
+        // person had written then.
+        Some(crate::reactions::TOOL) => {
+            crate::reactions::answer(client, store, &str_of(&call["bot"]), &call["arguments"])
+                .await
+                .map(Value::String)
+        }
+        Some(AUTOMATIONS) => automate(client, &call, me, store, socket, place)
+            .await
+            .map(Value::String),
+        Some(FOLLOWS) => follow(client, &call, me, store, socket, place)
+            .await
+            .map(Value::String),
+        _ => answer(client, &call, me, store, socket, place)
+            .await
+            .map(Value::String),
+    }
+}
+
+/// Why one of Sonny's tools runs only as the model's own call, never as a
+/// step of a script: a script runs no script inside it, since its daemon
+/// takes steps only of the model's own call, and the script does that
+/// work itself. `None` for one a script calls: every other, whose step
+/// the agent's history keeps for the person's window to draw.
+pub fn direct_only(name: &str) -> Option<&'static str> {
+    match name {
+        EXEC => Some("a script runs no script inside it; do that work in this one"),
+        _ => None,
+    }
+}
+
+/// Why a tool that takes steps of its own, under a gate apart from
+/// `exec`'s, runs only as its own call.
+const JUDGED_APART: &str = "a gate judges its steps that does not judge your scripts'";
+
+/// Sonny's tools the agent `record` describes has, as a script of its
+/// `exec` call calls them: those it declared that Sonny answers, but those
+/// [`direct_only`], each run by [`run_call`] as the model's own call is.
+/// A tool that takes steps of its own puts them to the gates that name the
+/// call they are steps of, from a script its `exec`: one a gate names
+/// that does not name `exec` too runs only as its own call, so the gate
+/// that judges it there judges each of its steps.
+fn own(host: &Arc<Host>, record: &Value) -> crate::exec::Own {
+    let declared = record["declared"].as_array().map_or(&[][..], Vec::as_slice);
+    let gates = record["gates"].as_array().map_or(&[][..], Vec::as_slice);
+    let names = |gate: &Value, tool: &str| {
+        (gate["tools"].as_array().into_iter().flatten()).any(|named| named == tool)
+    };
+    let judged_apart =
+        |tool: &str| (gates.iter()).any(|gate| names(gate, tool) && !names(gate, EXEC));
+    // A fork's allowed list narrows its declared tools as the daemon's
+    // `may_call` does: a tool it leaves out is none of the script's.
+    let allowed = record["allowed"].as_array();
+    let reachable = |tool: &&Value| {
+        allowed.is_none_or(|allowed| allowed.iter().any(|name| *name == tool["name"]))
+    };
+    let declared = || declared.iter().filter(reachable);
+    let sonnys = declared().filter(|tool| tool["answered_by"] == TAG);
+    let (mut tools, mut held) = (Vec::new(), Vec::new());
+    let mut apart = Vec::new();
+    for tool in sonnys {
+        let name = tool["name"].as_str().unwrap_or_default();
+        if let Some(why) = direct_only(name) {
+            held.push((name.to_owned(), why));
+        } else if tool["steps"] == true && judged_apart(name) {
+            held.push((name.to_owned(), JUDGED_APART));
+            apart.push(name);
+        } else {
+            tools.push(tool.clone());
+        }
+    }
+    // Sonny's tools Sonny declares with a fixed result (the plan) answer a
+    // script with it, as the daemon answers the model's call.
+    let fixed = crate::declared::tools(Role::LEAD);
+    let sonny_s = |tool: &&Value| fixed.iter().any(|mine| mine["name"] == tool["name"]);
+    for tool in declared()
+        .filter(|tool| tool["answered_by"].is_null())
+        .filter(sonny_s)
+    {
+        tools.push(tool.clone());
+    }
+    // What the tools were read from: the declared tools, those a gate
+    // keeps apart, and the allowed list that narrows them.
+    let digest = (record["declared_digest"].as_str()).map(|digest| {
+        let apart = apart.iter().map(|n| format!(" {n}")).collect::<String>();
+        match allowed {
+            Some(allowed) => format!("{digest}{apart} allowed {}", Value::from(allowed.clone())),
+            None => format!("{digest}{apart}"),
+        }
+    });
+    let host = Arc::clone(host);
+    crate::exec::Own {
+        digest,
+        tools: tools.into(),
+        held: held.into(),
+        run: Arc::new(move |call: Value| {
+            let host = Arc::clone(&host);
+            Box::pin(async move { run_call(&host, call, Place::Free).await })
+        }),
     }
 }
 
@@ -2385,6 +2476,7 @@ fn cut_parts(output: Value) -> Value {
 /// An `exec` call answered here, with its script's time bounded by the
 /// call's: its text, and the pictures it showed.
 async fn script(
+    host: &Arc<Host>,
     hub: &crate::mcp::Hub,
     client: &Arc<Client>,
     call: &Value,
@@ -2395,7 +2487,11 @@ async fn script(
     // The journal of a script this host takes again, held from here.
     let journals = crate::exec::journals(store);
     let again = crate::exec::retaken(&journals, call);
-    unreviewed(client, &bot, &Value::Null, EXEC).await?;
+    // Read to judge it, the agent's record says which of Sonny's tools it
+    // has, as its daemon holds them.
+    let record = unreviewed(client, &bot, &Value::Null, EXEC)
+        .await?
+        .unwrap_or_default();
     let steps = crate::exec::Steps::new(
         client.clone(),
         bot.clone(),
@@ -2428,6 +2524,9 @@ async fn script(
         }
         return Ok(answer["answer"].clone());
     }
+    // Sonny's own tools are its steps too, each decided and run as the
+    // model's own call of it.
+    let steps = steps.with_own(own(host, &record));
     // What it is given is recorded as it runs, so a host that takes the
     // call again after this one stops runs it on from there.
     let journal = again.or_else(|| crate::exec::begun(&journals, call));
@@ -2818,21 +2917,22 @@ async fn desktop(client: &Arc<Client>, call: &Value) -> Result<Value, (&'static 
 /// Refuses `tool`, one Sonny gates, to `bot` when it acts outside a
 /// sandbox no one reviews calls from. The sandbox is read from `inspect`,
 /// which a `bots` listing leaves out; `bot_id`, when given, pins the bot.
+/// The record it read, when it read one.
 async fn unreviewed(
     client: &Client,
     bot: &str,
     bot_id: &Value,
     tool: &str,
-) -> Result<(), (&'static str, String)> {
+) -> Result<Option<Value>, (&'static str, String)> {
     if !GATED.contains(&tool) {
-        return Ok(());
+        return Ok(None);
     }
     let inspected = client
         .request("inspect", json!({"bot": bot, "bot_id": bot_id}))
         .await
         .map_err(|e| ("caller_unknown", e.to_string()))?;
     match crate::approvals::may_run(&inspected, tool) {
-        true => Ok(()),
+        true => Ok(Some(inspected)),
         false => Err((
             "escalation_refused",
             format!(
@@ -4565,6 +4665,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_script_calls_the_tools_sonny_answers_for_its_agent_as_its_model_would() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sonny-served-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Sonny's tool, standing in: it answers which tool it ran.
+        let me = dir.join("sonny");
+        std::fs::write(
+            &me,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"output\":\"ran %s\"}\\n' \"$2\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&me, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let workspace = dir.to_string_lossy().into_owned();
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("bots") => json!({"bots": [{"name": "calc.lead", "bot_id": 1,
+                "workspace": workspace}]}),
+            Some("inspect") => json!({"name": "calc.lead", "bot_id": 1,
+                "settings": {"sandbox": "danger-full-access"}}),
+            Some("turns") => json!({"turns": []}),
+            _ => json!({"error": {"code": "unexpected"}}),
+        })
+        .await;
+        let hub = crate::mcp::Hub::new(None);
+        let host = Arc::new(Host {
+            client,
+            me,
+            store: dir.join("state.sqlite"),
+            socket: dir.join("daemon.sock"),
+            hub,
+        });
+        // What the agent declared: Sonny's, a fixed result of Sonny's, and
+        // another client's tool.
+        let mut declared: Vec<Value> = crate::declared::tools(Role::LEAD);
+        declared.push(json!({"name": "notes", "description": "Another client's.",
+            "answered_by": "other"}));
+        let record = json!({"name": "calc.lead", "declared": declared, "declared_digest": "d9"});
+        let mine = own(&host, &record);
+        assert_eq!(mine.digest.as_deref(), Some("d9"));
+        let names: Vec<&str> = (mine.tools.iter())
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        // Every one of Sonny's, those the window draws from the call and
+        // the plan's fixed result included, but a script inside a script.
+        for name in [
+            START,
+            REMOVE,
+            PROJECT,
+            FOLLOWS,
+            SHOW,
+            AUTOMATIONS,
+            MEMORY,
+            WORKFLOW,
+            crate::asks::TOOL,
+            crate::asks::CLOSE,
+            crate::plan::TOOL,
+            crate::margin::TOOL,
+            crate::live::TOOL,
+            crate::reactions::TOOL,
+        ] {
+            assert!(names.contains(&name), "{name} in {names:?}");
+        }
+        for name in [EXEC, "notes"] {
+            assert!(!names.contains(&name), "{name} in {names:?}");
+        }
+        let held: Vec<&str> = mine.held.iter().map(|(held, _)| held.as_str()).collect();
+        assert_eq!(held, [EXEC]);
+        // A tool that takes steps of its own, under a gate that does not
+        // judge scripts, runs only as its own call there; under the gate
+        // that judges both, a script calls it.
+        let browser = json!({"name": BROWSER, "description": "Browse.", "steps": true,
+            "parameters": {"type": "object"}, "answered_by": TAG});
+        let mut record = record.clone();
+        record["declared"].as_array_mut().unwrap().push(browser);
+        let record = &record;
+        let gated = |tools: Value| {
+            let mut record = record.clone();
+            record["gates"] = json!([{"tag": "manual", "tools": tools}]);
+            own(&host, &record)
+        };
+        let apart = gated(json!([BROWSER]));
+        assert!(!apart.tools.iter().any(|tool| tool["name"] == BROWSER));
+        assert!(apart.held.iter().any(|(held, _)| held == BROWSER));
+        assert_ne!(apart.digest, mine.digest);
+        let together = gated(json!([EXEC, BROWSER]));
+        assert!(together.tools.iter().any(|tool| tool["name"] == BROWSER));
+        // A fork narrowed to scripts alone holds none of Sonny's tools: its
+        // allowed list leaves them out, as the daemon's would.
+        let mut narrowed = record.clone();
+        narrowed["allowed"] = json!([EXEC]);
+        let fork = own(&host, &narrowed);
+        assert!(fork.tools.is_empty(), "{:?}", fork.tools);
+        assert!(
+            fork.held.iter().all(|(held, _)| held == EXEC),
+            "{:?}",
+            fork.held
+        );
+        assert_ne!(fork.digest, mine.digest);
+        narrowed["allowed"] = json!([EXEC, MEMORY]);
+        let fork = own(&host, &narrowed);
+        let names: Vec<_> = fork.tools.iter().map(|tool| &tool["name"]).collect();
+        assert_eq!(names, [MEMORY]);
+        // Each run as the tool host runs the model's own call of it.
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        let call = json!({"bot": "calc.lead", "turn": 3, "call_id": "c1", "name": MEMORY,
+            "arguments": {}, "expires_ms": expires});
+        assert_eq!((mine.run)(call).await, Ok(json!("ran memory")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_confined_agent_no_one_reviews_is_refused_a_task() {
         // The listing leaves the sandbox out; the bot's own record says it.
         let client = crate::tests::daemon_answering(|asked| match asked["op"].as_str() {
@@ -4585,7 +4800,14 @@ mod tests {
         let script_call = json!({"bot": "calc", "turn": 1, "call_id": "c1", "name": EXEC,
             "arguments": {"input": "1"}});
         let hub = crate::mcp::Hub::new(None);
-        let refused = script(&hub, &client, &script_call, none).await;
+        let host = Arc::new(Host {
+            client: client.clone(),
+            me: none.into(),
+            store: none.into(),
+            socket: none.into(),
+            hub: hub.clone(),
+        });
+        let refused = script(&host, &hub, &client, &script_call, none).await;
         assert_eq!(refused.map_err(|(code, _)| code), Err("escalation_refused"));
     }
 

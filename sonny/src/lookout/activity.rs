@@ -128,6 +128,10 @@ pub enum Kind {
         node: Option<i64>,
         from: String,
     },
+    /// The steps call `call`'s script ran, kept in the task's history:
+    /// the margin notes it put and the questions it asked, told as its
+    /// own calls of them are.
+    Steps { call: String },
 }
 
 /// An event to build once something is read.
@@ -378,11 +382,27 @@ impl Activity {
                         .insert((task.to_owned(), call.to_owned()), asked);
                 }
             }
+            // A script that ran on past the handle that answered its call
+            // may have put notes or asked meanwhile: read what it ran.
+            "lifted_ended" if data["stepped"] == true => {
+                if let Some(call) = data["call_id"].as_str() {
+                    out.push(Out::Read(pending(Kind::Steps {
+                        call: call.to_owned(),
+                    })));
+                }
+            }
             "tool_completed" => {
                 let call = (
                     task.to_owned(),
                     data["call_id"].as_str().unwrap_or("").to_owned(),
                 );
+                // A script that ran steps may have put notes or asked:
+                // read what it ran.
+                if data["stepped"] == true {
+                    out.push(Out::Read(pending(Kind::Steps {
+                        call: call.1.clone(),
+                    })));
+                }
                 let carried = data["failed"] != true && data["denied"] != true;
                 if let Some((id, removed)) = self.margin_calls.remove(&call)
                     && carried
@@ -680,6 +700,40 @@ fn question(
     made
 }
 
+/// The events a pending one builds from what was read: a script's steps
+/// make one for each note it put and question it asked, as its own calls
+/// of them would, each but those that failed; any other, at most one, as
+/// [`built`] has it.
+pub fn built_all(lead: &str, pending: &Pending, read: Read) -> Vec<Event> {
+    let Read::Steps(steps) = read else {
+        return built(lead, pending, read).into_iter().collect();
+    };
+    let (task, maker, turn) = (
+        pending.task.as_str(),
+        pending.maker.as_deref(),
+        pending.turn,
+    );
+    (steps.iter())
+        .filter(|step| step["failed"] != true && step["output"].is_string())
+        .filter_map(|step| {
+            let call = step["call_id"].as_str()?;
+            match step["name"].as_str()? {
+                name if name == crate::margin::TOOL => {
+                    let (id, removed) = crate::margin::called(step)?;
+                    Some(margin(task, maker, turn, call, &id, removed))
+                }
+                name if name == crate::asks::TOOL => {
+                    let arguments: Value =
+                        serde_json::from_str(step["arguments"].as_str()?).ok()?;
+                    let asked = crate::asks::call("", &arguments)?;
+                    Some(question(task, maker, turn, call, &asked))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Builds a pending event from what was read: `None` when it is no event,
 /// as an automation's quiet run, or the words of a message that turned
 /// out to be no one's.
@@ -834,6 +888,8 @@ pub enum Read {
     },
     /// The call's tool and what it wants to run.
     Call { name: Option<String>, text: String },
+    /// A script's steps, as the daemon keeps them.
+    Steps(Vec<Value>),
 }
 
 /// What a call waiting for approval wants to run, from its arguments: the
@@ -1218,6 +1274,67 @@ mod tests {
             made.from.as_deref(),
             Some("calc.ui replied to the person, completed")
         );
+    }
+
+    #[test]
+    fn a_script_s_questions_and_margin_notes_are_events_as_its_own_calls_are() {
+        let mut activity = Activity::new("calc.lead");
+        let plain = activity.event(
+            &ev("calc.ui", 2, "tool_completed", json!({"call_id": "s0"})),
+            None,
+            1,
+        );
+        assert!(plain.is_empty());
+        let pending = reads(activity.event(
+            &ev(
+                "calc.ui",
+                2,
+                "tool_completed",
+                json!({"call_id": "s1", "stepped": true}),
+            ),
+            None,
+            2,
+        ));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, Kind::Steps { call: "s1".into() });
+        // A lifted call's script tells at its end, its handle's answer
+        // having told nothing.
+        let lifted = reads(activity.event(
+            &ev(
+                "calc.ui",
+                2,
+                "lifted_ended",
+                json!({"call_id": "s9", "stepped": true, "outcome": "answered"}),
+            ),
+            None,
+            3,
+        ));
+        assert_eq!(lifted.len(), 1);
+        assert_eq!(lifted[0].kind, Kind::Steps { call: "s9".into() });
+        let ask = json!({"question": "Ship dark mode first?",
+            "options": [{"label": "Yes"}, {"label": "No"}], "recommended": 0})
+        .to_string();
+        let steps = vec![
+            json!({"call_id": "s1/1", "name": "margin", "output": "ok",
+                "arguments": json!({"id": "release", "text": "v2"}).to_string()}),
+            json!({"call_id": "s1/2", "name": "ask", "output": "asked", "arguments": ask}),
+            json!({"call_id": "s1/3", "name": "ask", "output": "no", "failed": true,
+                "arguments": ask}),
+            json!({"call_id": "s1/4", "name": "margin",
+                "arguments": json!({"id": "never", "text": "v3"}).to_string()}),
+        ];
+        let made = built_all("calc.lead", &pending[0], Read::Steps(steps));
+        let froms: Vec<_> = made.iter().map(|event| event.from.as_deref()).collect();
+        assert_eq!(
+            froms,
+            [
+                Some("calc.ui put the margin note \"release\""),
+                Some("calc.ui asked the person")
+            ]
+        );
+        assert_eq!(made[1].id.as_deref(), Some("calc.ui/2/question/s1/2"));
+        assert!(made[1].steer);
+        assert!(built_all("calc.lead", &pending[0], Read::Steps(Vec::new())).is_empty());
     }
 
     #[test]

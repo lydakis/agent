@@ -11804,6 +11804,53 @@ impl App {
         }
     }
 
+    /// The steps call `id`'s script ran among `items`, drawn as the same
+    /// calls made directly, in the order they ran: a question asked, a
+    /// note put up, a reaction, a task started.
+    fn draw_steps(&mut self, id: &str, turn: Option<i64>, items: &[Value]) {
+        // Each step's tool, arguments, and for a reaction what it was.
+        type Called = (String, Value, Option<(String, bool)>);
+        let mut calls: HashMap<String, Called> = HashMap::new();
+        for item in items.iter().filter(|item| item["step_of"] == id) {
+            let step = item["call_id"].as_str().unwrap_or("").to_owned();
+            if item["type"] == "function_call" {
+                let arguments = (item["arguments"].as_str())
+                    .and_then(|a| serde_json::from_str(a).ok())
+                    .unwrap_or(Value::Null);
+                let name = item["name"].as_str().unwrap_or("tool").to_owned();
+                let reaction = (name == reactions::TOOL)
+                    .then(|| own_reaction(item))
+                    .flatten();
+                calls.insert(step, (name, arguments, reaction));
+                continue;
+            }
+            let Some((name, arguments, reaction)) = calls.remove(&step) else {
+                continue;
+            };
+            let (output, failed) = output(item);
+            let refused = reactions::refused(item);
+            if name == reactions::TOOL {
+                if let Some((emoji, remove)) = reaction.filter(|_| !failed && !refused) {
+                    reactions::apply(&mut self.bot_reactions, &emoji, remove);
+                }
+                continue;
+            }
+            if name == margin::TOOL && !failed && !refused {
+                self.note_call(&step, &arguments, turn, item["written_ms"].as_i64());
+            }
+            self.commit_call(&step, turn, &name, &arguments, &output, failed);
+            if name == asks::TOOL && !failed {
+                self.asked(&step, turn, &arguments);
+            }
+            if name == asks::CLOSE && !failed && !refused {
+                self.ask_closed(&arguments);
+            }
+            if resolves(&name) && !failed && !refused {
+                self.resolve(&name, &arguments, &output, turn, true);
+            }
+        }
+    }
+
     /// A finished call, quiet, as the view shows it: every call when
     /// verbose, else only those [`transcript::clean`] keeps.
     /// Calls like the one before it, with nothing drawn between, fold
@@ -15643,6 +15690,9 @@ impl App {
                 let key = (self.bot.clone(), turn.unwrap_or(-1), id.to_owned());
                 wants.verdicts = self.verdicts_to_read(vec![key]);
             }
+            "lifted_ended" if data["stepped"] == true => {
+                wants.steps = turn.map(|turn| (turn, id.to_owned()));
+            }
             _ => {}
         }
         wants
@@ -16239,6 +16289,12 @@ impl App {
                         }
                     }
                 } else {
+                    // What its script did that the window shows, first,
+                    // as it ran first. One a message lifted is drawn when
+                    // its wait ends, its steps kept then.
+                    if data["node"].is_i64() && data["stepped"] == true {
+                        self.draw_steps(id, turn, &read.items);
+                    }
                     // Taken: the margin shows it, once.
                     if name == margin::TOOL && !shown.1 {
                         self.note_call(id, &arguments, turn, None);
@@ -16305,6 +16361,12 @@ impl App {
                     }
                 }
                 (self.approvals).retain(|call| call["handle"] != data["handle"]);
+                // What its script did that the window shows, all of it,
+                // the steps before it yielded and after.
+                if data["stepped"] == true {
+                    let id = data["call_id"].as_str().unwrap_or("");
+                    self.draw_steps(id, turn, &read.items);
+                }
             }
             "turn_waiting" => {
                 if let Some(running) = &mut self.running
@@ -27687,6 +27749,9 @@ struct Wants {
     prompt: Option<i64>,
     /// Verdicts of calls written out here, from the audit trail.
     verdicts: Vec<(CallKey, i64)>,
+    /// The steps this call of this turn ran that the window draws: one a
+    /// message lifted, whose steps are kept when it ends.
+    steps: Option<(i64, String)>,
 }
 
 impl Wants {
@@ -27697,6 +27762,7 @@ impl Wants {
             || self.record
             || self.prompt.is_some()
             || !self.verdicts.is_empty()
+            || self.steps.is_some()
     }
 
     async fn read(self, client: Arc<Client>, bot: String) -> Read {
@@ -27708,6 +27774,9 @@ impl Wants {
         }
         if let Some(id) = &self.call {
             read.call = read_call(&client, &bot, id).await;
+        }
+        if let Some((turn, call)) = &self.steps {
+            read.items = needs::steps_of_turn(&client, &bot, *turn, call).await;
         }
         if let Some(turn) = self.approvals {
             read.approvals = read_approvals(client.clone(), bot.clone(), turn).await;
@@ -37239,6 +37308,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_script_s_steps_are_drawn_as_its_direct_calls_would_be() {
+        let items = json!({
+            "1": {"type": "message", "role": "user",
+                  "content": [{"type": "input_text", "text": "merged, thanks"}]},
+            "2": {"type": "function_call", "name": "exec", "call_id": "c9",
+                  "arguments": "{\"code\":\"await tools.react({emoji: '👍'})\"}"},
+            "3": {"type": "function_call_output", "call_id": "c9", "output": "Script completed"},
+            "4": {"type": "message", "role": "assistant",
+                  "content": [{"type": "output_text", "text": "Updated."}]},
+        });
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering(move |asked| {
+            seen.lock().unwrap().push(asked.clone());
+            match asked["op"].as_str() {
+                Some("history_nodes") => {
+                    json!({"nodes": (1..=4).rev().map(|node| json!({"node": node}))
+                    .collect::<Vec<_>>(), "next_from": null})
+                }
+                Some("step_calls") => json!({"steps": [
+                    {"id": 1, "call_id": "c9/1", "name": "react",
+                     "arguments": "{\"emoji\":\"👍\"}", "output": "Done.", "failed": false},
+                    {"id": 2, "call_id": "c9/2", "name": "react",
+                     "arguments": "{\"emoji\":\"🎉\"}", "output": "no", "failed": true}],
+                    "next_after": null}),
+                _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
+                    .map(|node| {
+                        let mut entry = json!({"node": node, "item": items[node.to_string()]});
+                        if node == 3 {
+                            entry["stepped"] = json!(["c9"]);
+                        }
+                        entry
+                    })
+                    .collect::<Vec<_>>()}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.history().await;
+        // Only the steps the window draws are read, of the call that ran
+        // them, at the node that answers it.
+        let reads: Vec<Value> = (asked.lock().unwrap().iter())
+            .filter(|asked| asked["op"] == "step_calls")
+            .cloned()
+            .collect();
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert_eq!(
+            (&reads[0]["node"], &reads[0]["call_id"]),
+            (&json!(3), &json!("c9"))
+        );
+        assert!(
+            reads[0]["names"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("react"))
+        );
+        // The reaction the script made is drawn as a direct call's is, the
+        // one that failed is not.
+        let drawn = drawn(&mut app);
+        assert!(drawn.contains(&"   👍 ".to_owned()), "{drawn:?}");
+        assert!(!drawn.iter().any(|line| line.contains('🎉')), "{drawn:?}");
+    }
+
+    #[tokio::test]
+    async fn a_yielded_script_s_steps_are_drawn_when_its_wait_ends() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering(move |asked| {
+            seen.lock().unwrap().push(asked.clone());
+            match asked["op"].as_str() {
+                Some("step_calls") => json!({"steps": [
+                    {"id": 1, "call_id": "c9/1", "name": "react",
+                     "arguments": "{\"emoji\":\"👍\"}", "output": "Done.", "failed": false},
+                    {"id": 2, "call_id": "c9/2", "name": "react",
+                     "arguments": "{\"emoji\":\"🎉\"}", "output": "Done.", "failed": false}],
+                    "next_after": null}),
+                _ => json!({"items": []}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        let reads = |asked: &std::sync::Mutex<Vec<Value>>| -> Vec<Value> {
+            (asked.lock().unwrap().iter())
+                .filter(|asked| asked["op"] == "step_calls")
+                .cloned()
+                .collect()
+        };
+        // Its yield answers the call, told as one that ran no steps yet:
+        // nothing of its script is read or drawn.
+        app.daemon(json!({"event": "tool_completed", "bot": "b", "turn": 3,
+            "data": {"call_id": "c9", "node": 7, "output": "yielded"}}))
+            .await;
+        assert!(reads(&asked).is_empty());
+        assert!(app.bot_reactions.is_empty());
+        // Its wait ends: every step it ran, before its yield and after, is
+        // read by its turn and drawn once.
+        app.daemon(json!({"event": "lifted_ended", "bot": "b", "turn": 3,
+            "data": {"call_id": "c9", "handle": "proc:4", "outcome": "answered",
+                "failed": false, "stepped": true}}))
+            .await;
+        let read = reads(&asked);
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert_eq!(
+            (&read[0]["turn"], &read[0]["call_id"], read[0].get("node")),
+            (&json!(3), &json!("c9"), None)
+        );
+        assert_eq!(app.bot_reactions, ["👍", "🎉"]);
+    }
+
+    #[tokio::test]
     async fn the_bot_is_given_react_once_no_turn_runs() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
@@ -42196,8 +42375,9 @@ mod tests {
     }
 
     /// A question a task asked and goes on working past is read as its
-    /// call completes, not held back for the turn's end; a read the
-    /// person's words overtook is not shown.
+    /// call completes, not held back for the turn's end, the one it had
+    /// open shown meanwhile; a read the person's words overtook is not
+    /// taken.
     #[tokio::test]
     async fn a_task_s_question_is_read_as_asked_unless_answered_meanwhile() {
         let (client, events) = project_waiting().await;
@@ -42212,9 +42392,16 @@ mod tests {
         let ask = json!({"name": "ask", "call_id": "q2", "arguments": "{}"});
         fleet.event(&event("tool_started", 3, ask.clone()));
         fleet.event(&event("tool_completed", 3, json!({"call_id": "q2"})));
-        assert!(!asking(&fleet), "not read yet");
+        // Not read yet: the question it had open stays shown meanwhile,
+        // as a new one leaves the oldest open the oldest.
+        assert!(asking(&fleet), "the older question stays");
+        assert!(fleet.needs.unsure("calc.new"), "not read yet");
         fleet.rescan_through().await;
         assert!(asking(&fleet), "read while the turn goes on");
+        assert!(
+            !fleet.needs.unsure("calc.new"),
+            "read while the turn goes on"
+        );
         // Asked again, and answered while the read is out.
         fleet.event(&event(
             "tool_started",
@@ -42226,8 +42413,13 @@ mod tests {
         fleet.event(&event("steered", 3, json!({"message": 5})));
         let read = fleet.rescanning.take().unwrap().await.unwrap();
         fleet.rescanned(read);
-        assert!(!asking(&fleet), "the answer stands");
-        assert!(fleet.needs.unsure("calc.new"), "the turn's end reads it");
+        // What was read before the person's words is not taken: what
+        // they answered, the read they started says.
+        assert!(
+            fleet.needs.unsure("calc.new"),
+            "the read the words overtook is not taken"
+        );
+        assert!(asking(&fleet), "the question shown before stays until then");
     }
 
     /// An outer lead's footer counts the questions its window shows from
