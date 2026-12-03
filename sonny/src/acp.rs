@@ -1487,8 +1487,9 @@ impl Session {
         // cursor say; the inspection's only when they say none.
         let running = open.or(record["running_turn"].as_i64());
         // The turn a thread coming now finds newest, read before the
-        // person's words that bring it start one of their own: its
-        // questions still open are put to it.
+        // person's words that bring it start one of their own: the
+        // questions still open that it and the turns before it put are
+        // put to it, and a later turn's come with their calls.
         let newest = newest_turn(&client, &bot).await;
         let model = format!(
             "{}/{}",
@@ -2966,12 +2967,12 @@ impl Session {
 }
 
 impl Session {
-    /// The lead's questions from before this thread followed it that its
-    /// turn `newest` put and are still open, each put to the person as a
-    /// form. As Codex puts again on a thread's resume only the requests
-    /// its turn still waits on: one an older turn put stays open, in
-    /// Sonny's windows and to a pick, but is not put again to every
-    /// thread that comes, the conversation having gone on past it.
+    /// The lead's questions from before this thread followed it, put in
+    /// the last [`LATELY_MS`] up to its turn `newest` and still open, each
+    /// put to the person as a form, the oldest first, once a session. A
+    /// client that comes late, after the lead went on to other turns, is
+    /// put every question still waiting on the person, as Sonny's windows
+    /// show them; one asked longer ago than that is not put again.
     async fn questions(&self, agent: &Arc<Agent>, client: &Arc<Client>, bot: &str, newest: i64) {
         for ask in open_asks(client, bot, newest).await {
             let (asked, bot_id) = {
@@ -3402,18 +3403,20 @@ impl History<'_> {
     }
 }
 
-/// The questions with options to pick from that `bot`'s turn `turn` put
-/// and are still open, the oldest first, as they were asked. Read back
-/// from its history newest first, as far as that turn: what came after
-/// says where each stands.
-async fn open_asks(client: &Client, bot: &str, turn: i64) -> Vec<asks::Ask> {
+/// The questions with options to pick from that `bot` put in the last
+/// [`LATELY_MS`], in its turns up to `upto`, and are still open, the
+/// oldest first, as they were asked. Read back from its history newest
+/// first, no further back than that: what came after says where each
+/// stands. A later turn's entries are read for what they say of the
+/// asks, and its own asks are left to the live follow, which puts each
+/// with the call it came in.
+async fn open_asks(client: &Client, bot: &str, upto: i64) -> Vec<asks::Ask> {
     let (mut asked, mut open) = (asks::Asked::default(), Vec::new());
-    let _ = crate::said::walk(client, bot, turn, |at, entry| {
-        // A later turn's entries are read for what they say of its asks,
-        // and its own asks are not this turn's.
+    let since = now_ms() - LATELY_MS;
+    let _ = crate::said::walk_since(client, bot, since, |at, entry| {
         let put = asked.entry(at, entry);
         open.extend(
-            (put.into_iter().filter(|_| at == turn))
+            (put.into_iter().filter(|_| at <= upto))
                 .filter(|(ask, state)| *state == asks::State::Open && !ask.options.is_empty())
                 .map(|(ask, _)| ask),
         );
@@ -3516,9 +3519,10 @@ fn shown_open(process: &Value) -> bool {
     process["kind"].as_str().unwrap_or("call") == "call"
 }
 
-/// How far back a task's question is looked for when a thread comes:
-/// one idle longer has none the person is waited on for, as `sonny ask
-/// list` reads it.
+/// How far back a lead's or a task's question is looked for when a
+/// thread comes: one asked longer ago is not put to it, and a task idle
+/// longer has none the person is waited on for, as `sonny ask list`
+/// reads it.
 const LATELY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Whether `task`, as `bots` lists it, ran lately, before `now` (ms).
@@ -5877,13 +5881,22 @@ mod tests {
         assert_eq!(cursor, 12);
     }
 
-    /// A thread that comes is put the questions its lead's newest turn
-    /// put and still has open, as Codex puts again on a resume only the
-    /// requests the turn still waits on: one an older turn put stays open
-    /// but is not put again to every thread that comes. With the person's
-    /// words since, that turn put none.
+    /// The forms put to `agent`'s client, by the first line of each.
+    fn forms_put(agent: &Agent) -> Vec<String> {
+        (written(agent).iter())
+            .filter(|m| m["method"] == "elicitation/create")
+            .map(|m| m["params"]["message"].as_str().unwrap_or("").to_owned())
+            .map(|text| text.lines().next().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    /// A thread that comes late is put every question its lead put in
+    /// the last week and still has open, the oldest first, not only its
+    /// newest turn's: the lead went on to other turns, a check-in or a
+    /// task's report, with them still waiting on the person. Each is put
+    /// once a session, and a later turn's is left to the live follow.
     #[tokio::test]
-    async fn a_thread_that_comes_is_put_only_the_newest_turns_open_questions() {
+    async fn a_thread_that_comes_is_put_the_last_weeks_open_questions_oldest_first() {
         for moved_on in [false, true] {
             let history = older_and_newer_asks(moved_on);
             let client = crate::tests::daemon_answering(move |request| {
@@ -5894,51 +5907,135 @@ mod tests {
             let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
             let newest = newest_turn(&client, "calc.lead").await;
             assert_eq!(newest, Some(if moved_on { 5 } else { 4 }));
-            // Both stay open: neither was picked nor closed.
-            assert_eq!(open_asks(&client, "calc.lead", 2).await.len(), 1);
             session
                 .questions(&agent, &client, "calc.lead", newest.unwrap())
                 .await;
-            let forms: Vec<String> = (written(&agent).iter())
-                .filter(|m| m["method"] == "elicitation/create")
-                .map(|m| m["params"]["message"].as_str().unwrap_or("").to_owned())
-                .collect();
-            match moved_on {
-                false => {
-                    assert_eq!(forms.len(), 1);
-                    assert!(forms[0].starts_with("Ship it?"));
-                }
-                true => assert!(forms.is_empty()),
-            }
+            assert_eq!(forms_put(&agent), ["Old?", "Ship it?"]);
+            // Put once: the same session coming again puts none.
+            session
+                .questions(&agent, &client, "calc.lead", newest.unwrap())
+                .await;
+            assert!(forms_put(&agent).is_empty());
         }
-    }
-
-    /// A lead's task idle with a question open from an older turn only is
-    /// not its subagent when the lead's thread comes: nothing waits on
-    /// the person there.
-    #[tokio::test]
-    async fn a_task_whose_open_question_is_an_older_turns_is_not_adopted() {
-        let agent = test_agent();
+        // Up to the turn the thread found newest: one a later turn put
+        // comes with its call.
         let history = older_and_newer_asks(true);
-        let now = now_ms();
-        let client = crate::tests::daemon_answering(move |asked| {
-            if let Some(read) = crate::tests::history_read(&history, asked) {
-                return read;
-            }
-            match asked["op"].as_str() {
-                Some("bots") => json!({"bots": [{"name": "calc.fix", "bot_id": 9,
-                    "created_by": "calc.lead", "running_turn": null,
-                    "last": {"finished_ms": now}}], "next_after": null}),
-                Some("messages") => json!({"messages": [], "next_after": null}),
-                Some("inspect") => json!({"name": "calc.fix", "bot_id": 9, "workspace": "/w"}),
-                _ => json!({}),
-            }
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
         })
         .await;
+        let titles = |asks: Vec<asks::Ask>| -> Vec<String> {
+            asks.into_iter().map(|ask| ask.question).collect()
+        };
+        assert_eq!(titles(open_asks(&client, "calc.lead", 3).await), ["Old?"]);
+        assert!(open_asks(&client, "calc.lead", 1).await.is_empty());
+    }
+
+    /// A question answered, or closed by its agent, is not put; one still
+    /// open is.
+    #[tokio::test]
+    async fn a_thread_that_comes_is_not_put_a_question_settled_since() {
+        // Answered by a pick in turn 5, then "Tag it?" asked in turn 6.
+        let history = crate::tests::asked_history(true, true);
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let agent = test_agent();
         let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
-        session.adopt_tasks(&agent, &client, 3).await;
-        let sessions = agent.sessions.lock().unwrap();
-        assert!(!sessions.keys().any(|id| id.starts_with("s1/")));
+        session.questions(&agent, &client, "calc.lead", 6).await;
+        assert_eq!(forms_put(&agent), ["Tag it?"]);
+        // "Old?" withdrawn by the lead with close_ask in turn 5.
+        let mut history = older_and_newer_asks(false);
+        let close = json!({"type": "function_call", "name": asks::CLOSE, "call_id": "k1",
+            "arguments": json!({"id": "ask:2/c0", "outcome": "withdrawn",
+                "note": "moot"}).to_string()});
+        let closed = json!({"type": "function_call_output", "call_id": "k1",
+            "output": json!({"closed": "ask:2/c0"}).to_string()});
+        history.splice(0..0, [(41, 5, closed), (40, 5, close)]);
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let agent = test_agent();
+        let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
+        session.questions(&agent, &client, "calc.lead", 5).await;
+        assert_eq!(forms_put(&agent), ["Ship it?"]);
+    }
+
+    /// An open question asked more than a week ago is not put to a thread
+    /// that comes, nor read: the history is read back no further than a
+    /// week, as `sonny ask list` reads it. The questions open from before
+    /// the asks outlived their turns are all older than that.
+    #[tokio::test]
+    async fn a_thread_that_comes_is_not_put_a_question_older_than_a_week() {
+        let history = older_and_newer_asks(true);
+        let now = now_ms();
+        // "Old?", turn 2, was written a week and a minute ago.
+        let written = move |node: i64| match node {
+            ..=11 => now - LATELY_MS - 60_000,
+            _ => now - 60_000,
+        };
+        let items = Arc::new(Mutex::new(Vec::new()));
+        let read = items.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            if request["op"] == "history_items" {
+                read.lock()
+                    .unwrap()
+                    .extend(request["nodes"].as_array().cloned().unwrap());
+            }
+            crate::tests::history_read_written(&history, &written, request)
+                .unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let agent = test_agent();
+        let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
+        session.questions(&agent, &client, "calc.lead", 5).await;
+        assert_eq!(forms_put(&agent), ["Ship it?"]);
+        assert!(
+            !items
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|node| node.as_i64() <= Some(11))
+        );
+    }
+
+    /// A lead's task idle with a question open from an older turn, the
+    /// person's words since, is its subagent when the lead's thread
+    /// comes: the question still waits on the person there. One whose
+    /// open question is older than a week is not.
+    #[tokio::test]
+    async fn a_task_with_an_older_turns_open_question_is_adopted() {
+        for stale in [false, true] {
+            let agent = test_agent();
+            let history = older_and_newer_asks(true);
+            let now = now_ms();
+            // With `stale`, every question the task asked is over a week
+            // old, and only the person's words since are newer.
+            let written = move |node: i64| match node {
+                ..=21 if stale => now - LATELY_MS - 60_000,
+                _ => now - 60_000,
+            };
+            let client = crate::tests::daemon_answering(move |asked| {
+                if let Some(read) = crate::tests::history_read_written(&history, &written, asked) {
+                    return read;
+                }
+                match asked["op"].as_str() {
+                    Some("bots") => json!({"bots": [{"name": "calc.fix", "bot_id": 9,
+                        "created_by": "calc.lead", "running_turn": null,
+                        "last": {"finished_ms": now}}], "next_after": null}),
+                    Some("messages") => json!({"messages": [], "next_after": null}),
+                    Some("inspect") => json!({"name": "calc.fix", "bot_id": 9, "workspace": "/w"}),
+                    _ => json!({}),
+                }
+            })
+            .await;
+            let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
+            session.adopt_tasks(&agent, &client, 3).await;
+            let sessions = agent.sessions.lock().unwrap();
+            assert_eq!(sessions.keys().any(|id| id.starts_with("s1/")), !stale);
+        }
     }
 
     #[test]
