@@ -4688,9 +4688,10 @@ pub fn retained_stream(
     use std::io::{Read, Seek, SeekFrom};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let path = folder.join(format!("{name}-{stream}"));
+    // Never waiting on what is not a file: a pipe put there opens at once.
     let mut file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
         .ok()?;
     let found = file.metadata().ok()?;
@@ -6782,8 +6783,8 @@ mod tests {
     }
 
     /// A lost command's file is read as the daemon wrote it: its ends past
-    /// a preview, cut on characters; a file with another name, or a link,
-    /// is not read.
+    /// a preview, cut on characters; a file with another name, a link or a
+    /// pipe is not read.
     #[cfg(unix)]
     #[test]
     fn a_lost_commands_file_shows_its_ends() {
@@ -6817,6 +6818,11 @@ mod tests {
         assert_eq!(retained_stream(&dir, "11-call", "stdout"), None);
         std::os::unix::fs::symlink(dir.join("10-call-stdout"), dir.join("12-call-stdout")).unwrap();
         assert_eq!(retained_stream(&dir, "12-call", "stdout"), None);
+        // Nor is a pipe, which is not waited on for a writer.
+        let fifo = std::ffi::CString::new(dir.join("13-call-stdout").to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string names the pipe to make.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(retained_stream(&dir, "13-call", "stdout"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

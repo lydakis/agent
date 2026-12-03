@@ -3264,6 +3264,11 @@ pub async fn run(config: Configuration) -> Result<()> {
             handles.clone(),
         ));
     }
+    // Background commands an earlier daemon lost while they ran answer
+    // with the output their files kept, before any wait reads them: the
+    // parked waits below among them.
+    let lost = store.op("take_lost", |db| Ok(db.take_lost())).await?;
+    turn::lost_outputs(&store, &registry, lost).await?;
     // Turns parked before a restart keep waiting; their processes are gone.
     // Those parked on a closed pool wait for their time, not for handles.
     let mut wakes = Wakes::default();
@@ -3415,13 +3420,6 @@ pub async fn run(config: Configuration) -> Result<()> {
         .read("lifted_waiting", |db| db.lifted_waiting())
         .await?;
     service.check_lifted(lifted);
-    // Background commands an earlier daemon lost while they ran answer
-    // with the output their files kept, before any wait reads them.
-    let lost = service
-        .store
-        .op("take_lost", |db| Ok(db.take_lost()))
-        .await?;
-    turn::lost_outputs(&service.store, &service.registry, lost).await?;
     // Detached commands an earlier daemon started run on: each is watched
     // again, and stopped by its handle, or its end is recorded now.
     let detached = service

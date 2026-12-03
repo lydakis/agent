@@ -184,6 +184,22 @@ class WaitTests(ModelFixture):
         self.assertNotIn('files', result)
         self.assertEqual(list(outputs.iterdir()), [])
 
+    def test_a_turn_parked_on_a_lost_command_gets_what_it_wrote(self):
+        client = self.client('echo,shell,wait')
+        outputs = self.path / 'outputs'
+        client.request('create', bot='Dave', workspace=str(self.path), settings={'outputs': str(outputs)})
+        dave = client.request('submit', bot='Dave', request_id='d',
+                              prompt='bgwait:echo early; sleep 10')['result']['message']
+        client.receive(lambda m: m.get('event') == 'turn_waiting' and m.get('turn') == dave)
+        time.sleep(1.5)
+        client.close(kill=True)
+        client = self.client('echo,shell,wait')
+        # The wait restored at start reads the result with the output its
+        # file kept, not the bare loss.
+        self.assertEqual(client.finished(dave, timeout=15)['data']['status'], 'completed')
+        [result] = self.tool_output(client, 'Dave', 'wait-1')['results'].values()
+        self.assertEqual((result['error'], result['stdout']), ('process_lost', 'early\n'))
+
     def test_a_command_ending_within_its_first_second_never_touches_the_disk(self):
         client = self.client('echo,shell,wait')
         outputs = self.path / 'outputs'
