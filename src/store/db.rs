@@ -4394,9 +4394,13 @@ impl Database {
         )?;
         conn.execute_batch(&format!("PRAGMA journal_size_limit={WAL_KEPT};"))?;
         // An older store is copied and the copy checked before migrating,
-        // so a release can go back to the store as it was.
+        // so a release can go back to the store as it was, unless every
+        // step it takes only adds ([`ADDS_ONLY`]): release/store_down.py
+        // takes those back with nothing lost.
         if version != 0 && version < Self::SCHEMA {
-            back_up(&conn, version)?;
+            if !only_adds(version) {
+                back_up(&conn, version)?;
+            }
             // A migration that rebuilds a table others point at runs with
             // foreign keys off, as SQLite's rebuild steps ask, and checks
             // them itself before it commits. Off only outside a transaction.
@@ -21857,6 +21861,14 @@ fn back_up(conn: &Connection, version: i32) -> Result<()> {
             })
             .map_err(|error| format!("could not create {}: {error}", path.display()))
     };
+    // Copying, checking and packing read the whole store before the
+    // daemon serves, so its output says so first, with the store's size.
+    let size = std::fs::metadata(&store).map_or(0, |meta| meta.len());
+    eprintln!(
+        "agent: copying the store ({}) before migrating it from schema {version} to {}",
+        store_size(size),
+        Database::SCHEMA
+    );
     let checked = private(&partial)
         .and_then(|_| {
             conn.execute("VACUUM INTO ?1", [partial.to_string_lossy()])
@@ -21948,6 +21960,29 @@ fn back_up(conn: &Connection, version: i32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A store's size as the copy line gives it: GB to one decimal from 1 GB,
+/// whole MB below.
+fn store_size(bytes: u64) -> String {
+    match bytes {
+        1_000_000_000.. => format!("{:.1} GB", bytes as f64 / 1e9),
+        _ => format!("{} MB", bytes.div_ceil(1_000_000)),
+    }
+}
+
+/// The schemas whose step from the one before only adds: tables, columns
+/// with a default or none, indexes, views or triggers, and nothing else.
+/// Nothing the store held changes, so the step's way back in
+/// release/store_down.py gives the store back as it was, and the daemon
+/// takes no copy before steps that are all named here. Each step is named
+/// here by whoever writes it, as it is written; a step not named here is
+/// copied before, as every step was.
+const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117];
+
+/// Whether every step from `from` to [`Database::SCHEMA`] only adds.
+fn only_adds(from: i32) -> bool {
+    (from + 1..=Database::SCHEMA).all(|schema| ADDS_ONLY.contains(&schema))
 }
 
 /// Bring an older versioned store forward to the current schema inside the
@@ -25400,6 +25435,35 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(made.under(&sandboxed).outputs, creator.outputs);
+    }
+
+    /// A step the daemon takes no copy before is one release/store_down.py
+    /// takes back: each named in [`ADDS_ONLY`] has its way back there.
+    #[test]
+    fn each_step_that_only_adds_has_its_way_back() {
+        let down = include_str!("../../release/store_down.py");
+        for &schema in ADDS_ONLY {
+            assert!(schema <= Database::SCHEMA, "{schema}");
+            assert!(
+                down.contains(&format!("def back_{schema}(conn)"))
+                    && down.contains(&format!("{schema}: back_{schema}")),
+                "schema {schema} only adds, so release/store_down.py takes it back"
+            );
+        }
+        // A step not named is copied before, whatever the steps after it.
+        assert!(!only_adds(113));
+        assert_eq!(
+            only_adds(Database::SCHEMA - 1),
+            ADDS_ONLY.contains(&Database::SCHEMA)
+        );
+    }
+
+    #[test]
+    fn the_copy_line_gives_the_store_s_size() {
+        assert_eq!(store_size(20_400_000_000), "20.4 GB");
+        assert_eq!(store_size(1_370_000_000), "1.4 GB");
+        assert_eq!(store_size(381_500_000), "382 MB");
+        assert_eq!(store_size(4096), "1 MB");
     }
 
     #[test]
