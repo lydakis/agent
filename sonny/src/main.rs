@@ -16991,7 +16991,12 @@ impl App {
         if let Some(state) = view.scheduler_query() {
             let woken = woken.clone();
             tokio::task::spawn_blocking(move || {
-                state.came(scheduler::not_running());
+                // The card says only what the system answered: a read
+                // that could not be made says nothing of whether it runs.
+                state.came(match scheduler::read() {
+                    Some(scheduler::Read::NotRunning(words)) => Some(words),
+                    Some(scheduler::Read::Unknown(_)) | None => None,
+                });
                 woken.notify_one();
             });
         }

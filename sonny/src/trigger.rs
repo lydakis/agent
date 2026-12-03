@@ -2951,13 +2951,20 @@ pub fn tool(arguments: &Value, caller: &Caller, shell: &Shell) -> Result<Value, 
 
 /// A listing of automations, and the scheduler's state when it lists
 /// any and the scheduler does not run, in the system's own words: none
-/// of them fires until it runs again.
-fn with_scheduler(mut listed: Value) -> Value {
+/// of them fires until it runs again. When the system could not be
+/// asked from here, that goes under its own key instead.
+fn with_scheduler(listed: Value) -> Value {
+    with_read(listed, crate::scheduler::read)
+}
+
+/// A listing of automations with what `read` says of the scheduler, when
+/// it lists any.
+fn with_read(mut listed: Value, read: impl FnOnce() -> Option<crate::scheduler::Read>) -> Value {
     let any = listed["automations"]
         .as_array()
         .is_some_and(|rows| !rows.is_empty());
-    if any && let Some(state) = crate::scheduler::not_running() {
-        listed[crate::scheduler::NOT_RUNNING] = json!(state);
+    if any && let Some(read) = read() {
+        listed[read.key()] = json!(read.words());
     }
     listed
 }
@@ -7391,5 +7398,34 @@ pub(crate) mod tests {
         assert_eq!(home_tag(OsStr::new("/Users/ana/")), "21fce129");
         assert_eq!(home_tag(OsStr::new("/tmp/eval-1")), "535e3091");
         assert_eq!(home_tag(OsStr::new("/")), "29622bb2");
+    }
+
+    #[test]
+    fn a_listing_says_a_scheduler_it_could_not_read_apart_from_one_stopped() {
+        use crate::scheduler::{NOT_RUNNING, Read, STATE_UNKNOWN};
+        let listing = || json!({"automations": [{"name": "nightly"}]});
+        // 12-02: an agent's sandbox could not reach the user's bus.
+        let unknown = with_read(listing(), || {
+            Some(Read::Unknown(
+                "Failed to connect to bus: No data available".into(),
+            ))
+        });
+        assert_eq!(
+            unknown[STATE_UNKNOWN],
+            "Failed to connect to bus: No data available"
+        );
+        assert!(unknown.get(NOT_RUNNING).is_none());
+        // The service manager said it failed: as before.
+        let stopped = with_read(listing(), || {
+            Some(Read::NotRunning("failed (Result: resources)".into()))
+        });
+        assert_eq!(stopped[NOT_RUNNING], "failed (Result: resources)");
+        assert!(stopped.get(STATE_UNKNOWN).is_none());
+        // Running: neither.
+        let running = with_read(listing(), || None);
+        assert!(running.get(NOT_RUNNING).is_none() && running.get(STATE_UNKNOWN).is_none());
+        // No automations: the scheduler is not asked.
+        let none = with_read(json!({"automations": []}), || panic!("asked"));
+        assert!(none.get(NOT_RUNNING).is_none() && none.get(STATE_UNKNOWN).is_none());
     }
 }

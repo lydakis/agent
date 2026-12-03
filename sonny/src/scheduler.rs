@@ -217,50 +217,104 @@ fn start(scheduler: Scheduler, file: &Path, label: &str) -> Result<(), String> {
 /// run: its key, and the system's own words for the job's state.
 pub const NOT_RUNNING: &str = "scheduler_not_running";
 
+/// What a listing of the automations adds when the system could not be
+/// asked from where the listing runs, as in an agent's sandbox with no
+/// way to the user's service manager: its key, and the system's own
+/// words for why. The scheduler may well run; this shell cannot tell.
+pub const STATE_UNKNOWN: &str = "scheduler_state_unknown";
+
+/// What one read of the system said of this HOME's scheduler, when it
+/// did not say that it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Read {
+    /// The service manager answered: the job does not run, in its own
+    /// words for its state, as `failed (Result: resources)`.
+    NotRunning(String),
+    /// The service manager could not be asked from here: its command
+    /// failed to run or exited with an error, or there is no user
+    /// manager to ask. The system's own words for why.
+    Unknown(String),
+}
+
+impl Read {
+    /// The key a listing of automations says it under.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Read::NotRunning(_) => NOT_RUNNING,
+            Read::Unknown(_) => STATE_UNKNOWN,
+        }
+    }
+    /// The system's own words.
+    pub fn words(&self) -> &str {
+        match self {
+            Read::NotRunning(words) | Read::Unknown(words) => words,
+        }
+    }
+}
+
 /// Whether this HOME's scheduler runs, as one read of the system says:
-/// none while it runs, else the service manager's own words for its
-/// state, as `failed (Result: resources)`. A fact only: nothing is
-/// started or changed.
-pub fn not_running() -> Option<String> {
+/// none while it runs. Only a read the service manager answered says it
+/// does not run; a read that could not be made says so apart, by the
+/// command's exit status and never by its words. A fact only: nothing
+/// is started or changed.
+pub fn read() -> Option<Read> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let label = label(&home);
     match Scheduler::here() {
-        Scheduler::Systemd => {
-            let manager = match UserManager::find() {
-                Ok(manager) => manager,
-                Err(error) => return Some(error),
-            };
-            let out = std::process::Command::new(systemctl())
-                .arg("--user")
-                .args([
-                    "show",
-                    &format!("{label}.service"),
-                    "--property=LoadState,ActiveState,SubState,Result,NRestarts",
-                ])
-                .env("XDG_RUNTIME_DIR", &manager.runtime)
-                .stdin(std::process::Stdio::null())
-                .output();
-            match out {
-                Ok(out) if out.status.success() => {
-                    systemd_state(&String::from_utf8_lossy(&out.stdout))
-                }
-                Ok(out) => Some(last_line(&out.stderr, &out.stdout)),
-                Err(error) => Some(format!("systemctl: {error}")),
+        Scheduler::Systemd => match UserManager::find() {
+            Ok(manager) => systemd_read(Path::new(systemctl()), &manager.runtime, &label),
+            Err(error) => Some(Read::Unknown(error)),
+        },
+        Scheduler::Launchd => launchd_read(Path::new("/bin/launchctl"), &launchd_domain(), &label),
+    }
+}
+
+/// `systemctl --user show` of the job, by `systemctl`. It answers for a
+/// unit it has no file of too (`LoadState=not-found`), so a failed exit
+/// is only ever a manager it could not reach.
+fn systemd_read(systemctl: &Path, runtime: &Path, label: &str) -> Option<Read> {
+    let out = std::process::Command::new(systemctl)
+        .arg("--user")
+        .args([
+            "show",
+            &format!("{label}.service"),
+            "--property=LoadState,ActiveState,SubState,Result,NRestarts",
+        ])
+        .env("XDG_RUNTIME_DIR", runtime)
+        .stdin(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(out) if out.status.success() => {
+            systemd_state(&String::from_utf8_lossy(&out.stdout)).map(Read::NotRunning)
+        }
+        Ok(out) => Some(Read::Unknown(last_line(&out.stderr, &out.stdout))),
+        Err(error) => Some(Read::Unknown(format!("systemctl: {error}"))),
+    }
+}
+
+/// `launchctl print` of the job in `domain`, by `launchctl`. It fails for
+/// a job launchd has not loaded as for a launchd it could not reach, so
+/// when it fails the domain itself is printed: a domain that prints
+/// without the job is a job not loaded, which does not run.
+fn launchd_read(launchctl: &Path, domain: &str, label: &str) -> Option<Read> {
+    let print = |target: &str| {
+        std::process::Command::new(launchctl)
+            .args(["print", target])
+            .stdin(std::process::Stdio::null())
+            .output()
+    };
+    match print(&format!("{domain}/{label}")) {
+        Ok(out) if out.status.success() => {
+            launchd_state(&String::from_utf8_lossy(&out.stdout)).map(Read::NotRunning)
+        }
+        Ok(out) => {
+            let words = last_line(&out.stderr, &out.stdout);
+            match print(domain).is_ok_and(|out| out.status.success()) {
+                true => Some(Read::NotRunning(words)),
+                false => Some(Read::Unknown(words)),
             }
         }
-        Scheduler::Launchd => {
-            let out = std::process::Command::new("/bin/launchctl")
-                .args(["print", &format!("{}/{label}", launchd_domain())])
-                .stdin(std::process::Stdio::null())
-                .output();
-            match out {
-                Ok(out) if out.status.success() => {
-                    launchd_state(&String::from_utf8_lossy(&out.stdout))
-                }
-                Ok(out) => Some(last_line(&out.stderr, &out.stdout)),
-                Err(error) => Some(format!("launchctl: {error}")),
-            }
-        }
+        Err(error) => Some(Read::Unknown(format!("launchctl: {error}"))),
     }
 }
 
@@ -3038,5 +3092,114 @@ mod tests {
             ),
             "Could not find service \"sonny.scheduler.0a\" in domain for user gui: 501"
         );
+    }
+
+    /// A folder of its own for a test's stand-in service manager.
+    fn stand_in_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("agent-scheduler-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_service_manager_that_could_not_be_asked_is_no_scheduler_stopped() {
+        let dir = stand_in_dir("systemctl");
+        let systemctl = dir.join("systemctl");
+        // 12-02: an agent's sandbox has no way to the user's bus.
+        crate::testing::script(
+            &systemctl,
+            "#!/bin/sh\necho 'Failed to connect to bus: No data available' >&2\nexit 1\n",
+        );
+        assert_eq!(
+            systemd_read(&systemctl, &dir, "sonny.scheduler.0a"),
+            Some(Read::Unknown(
+                "Failed to connect to bus: No data available".into()
+            ))
+        );
+        // A systemctl that is not there is the same: nothing was asked.
+        let gone = dir.join("no-systemctl");
+        let read = systemd_read(&gone, &dir, "sonny.scheduler.0a");
+        assert!(matches!(&read, Some(Read::Unknown(words)) if words.starts_with("systemctl: ")));
+        assert_eq!(read.as_ref().map(Read::key), Some(STATE_UNKNOWN));
+
+        // The manager answered that the job failed: not running, as before.
+        crate::testing::script(
+            &systemctl,
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=failed\\nSubState=failed\\nResult=resources\\nNRestarts=5\\n'\n",
+        );
+        let read = systemd_read(&systemctl, &dir, "sonny.scheduler.0a");
+        assert_eq!(
+            read,
+            Some(Read::NotRunning(
+                "failed (Result: resources) · restart counter is at 5".into()
+            ))
+        );
+        assert_eq!(read.as_ref().map(Read::key), Some(NOT_RUNNING));
+        // Inactive, as a job stopped by hand.
+        crate::testing::script(
+            &systemctl,
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nResult=success\\nNRestarts=0\\n'\n",
+        );
+        assert_eq!(
+            systemd_read(&systemctl, &dir, "sonny.scheduler.0a"),
+            Some(Read::NotRunning("inactive (dead)".into()))
+        );
+        // Active: nothing to say.
+        crate::testing::script(
+            &systemctl,
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nResult=success\\nNRestarts=0\\n'\n",
+        );
+        assert_eq!(systemd_read(&systemctl, &dir, "sonny.scheduler.0a"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_job_launchd_has_not_loaded_is_not_running_and_a_launchd_not_reached_is_unknown() {
+        let dir = stand_in_dir("launchctl");
+        let launchctl = dir.join("launchctl");
+        // The domain prints; the job is not in it.
+        crate::testing::script(
+            &launchctl,
+            "#!/bin/sh\ncase \"$2\" in\n  */*/*) echo 'Bad request.' >&2; echo 'Could not find service \"sonny.scheduler.0a\" in domain for user gui: 501' >&2; exit 1 ;;\n  *) echo 'gui/501 = {'; echo '}' ;;\nesac\n",
+        );
+        assert_eq!(
+            launchd_read(&launchctl, "gui/501", "sonny.scheduler.0a"),
+            Some(Read::NotRunning(
+                "Could not find service \"sonny.scheduler.0a\" in domain for user gui: 501".into()
+            ))
+        );
+        // Neither prints: launchd could not be asked from here.
+        crate::testing::script(
+            &launchctl,
+            "#!/bin/sh\necho 'Could not print: Operation not permitted' >&2\nexit 1\n",
+        );
+        assert_eq!(
+            launchd_read(&launchctl, "gui/501", "sonny.scheduler.0a"),
+            Some(Read::Unknown(
+                "Could not print: Operation not permitted".into()
+            ))
+        );
+        // The job prints, stopped; then running.
+        crate::testing::script(
+            &launchctl,
+            "#!/bin/sh\nprintf 'gui/501/sonny.scheduler.0a = {\\n\\tstate = not running\\n\\tlast exit code = 78: EX_CONFIG\\n}\\n'\n",
+        );
+        assert_eq!(
+            launchd_read(&launchctl, "gui/501", "sonny.scheduler.0a"),
+            Some(Read::NotRunning(
+                "state = not running · last exit code = 78: EX_CONFIG".into()
+            ))
+        );
+        crate::testing::script(
+            &launchctl,
+            "#!/bin/sh\nprintf 'gui/501/sonny.scheduler.0a = {\\n\\tstate = running\\n}\\n'\n",
+        );
+        assert_eq!(
+            launchd_read(&launchctl, "gui/501", "sonny.scheduler.0a"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
