@@ -9,6 +9,10 @@
 // does while the disk's journal is held by another's sync: opening a file
 // to write or create it, a rename, an unlink, a mkdir. Linux only.
 //
+// With SLOW_FILE_WRITES=1, every write(2) or writev(2) to a regular file
+// waits too, as a disk whose queue is full holds a writer; writes to pipes
+// and sockets do not, nor SQLite's, which uses pwrite(2).
+//
 //   cc -O2 -shared -fPIC -o slow_sync.so slow_sync.c -ldl
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -16,6 +20,8 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -125,4 +131,29 @@ int mkdir(const char *path, mode_t mode) {
     if (!real) real = (int (*)(const char *, mode_t))dlsym(RTLD_NEXT, "mkdir");
     if (writes()) wait_out();
     return real(path, mode);
+}
+
+static int file_writes(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *set = getenv("SLOW_FILE_WRITES");
+        on = set && atoi(set) == 1;
+    }
+    return on;
+}
+
+ssize_t write(int fd, const void *buffer, size_t count) {
+    static ssize_t (*real)(int, const void *, size_t);
+    if (!real) real = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
+    struct stat found;
+    if (file_writes() && fstat(fd, &found) == 0 && S_ISREG(found.st_mode)) wait_out();
+    return real(fd, buffer, count);
+}
+
+ssize_t writev(int fd, const struct iovec *slices, int count) {
+    static ssize_t (*real)(int, const struct iovec *, int);
+    if (!real) real = (ssize_t (*)(int, const struct iovec *, int))dlsym(RTLD_NEXT, "writev");
+    struct stat found;
+    if (file_writes() && fstat(fd, &found) == 0 && S_ISREG(found.st_mode)) wait_out();
+    return real(fd, slices, count);
 }

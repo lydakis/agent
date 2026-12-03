@@ -293,8 +293,16 @@ Parked turns survive a daemon restart: they are re-registered at
 startup, peer handles resolve from durable state (a peer interrupted by the
 restart reports `interrupted`), and commands that were still running resolve
 to `process_lost`: their supervision ended with the daemon, whether or not the
-OS process did. A daemon that stops cleanly does not wait for them: it kills
-each one's process group and records `process_lost` itself. Interrupting a parked
+OS process did. A command that runs past its first second has its output
+written to its stream's file in the bot's outputs folder as it runs, at most a
+second behind and without a sync, as Pi keeps a running call's output; one that
+ends sooner never touches the disk, and a file that ends within a preview is
+removed as the command ends. So a lost background command answers with what
+its files kept: the text as a finished command's is shown, and the files where
+they hold more. A daemon that stops cleanly asks each running command to end,
+as a stop by its handle does, keeps reading it through the grace, and records
+its end with its output as `daemon_shutdown`, waiting up to 5 s for those ends
+to be recorded; only a row still running at the next start becomes lost. Interrupting a parked
 turn ends it as `interrupted`: the wait and any planned calls behind it get a
 `cancelled` tool result in the same transaction, so the conversation stays
 valid and the bot is not left uncertain. A bot whose turn is parked reports
