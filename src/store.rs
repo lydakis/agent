@@ -1349,11 +1349,14 @@ impl Store {
 pub type Free = fn(&Path) -> Option<u64>;
 
 /// About how many bytes of plain items packing packs a second, and how
-/// many bytes of a store's pages a `VACUUM` rewrites a second (copy and
-/// WAL copied back): measured on synthetic stores, docs/DAEMON_MEASUREMENTS.md
-/// ("Shrinking the store by hand"). A shrink's estimate, never a limit.
+/// many bytes of a store's used pages a `VACUUM` rewrites a second (its
+/// copy, then the WAL copied back): a 20.6 GB synthetic store packed 10.7
+/// GB of items in 494 s and rewrote its pages in 279 s, on a Linux
+/// container with 4 cores; smaller stores, whose pages the page cache
+/// holds, go faster (docs/DAEMON_MEASUREMENTS.md, "Shrinking the store by
+/// hand"). A shrink's estimate, never a limit.
 const PACK_BYTES_PER_SECOND: i64 = 20_000_000;
-const VACUUM_BYTES_PER_SECOND: i64 = 140_000_000;
+const VACUUM_BYTES_PER_SECOND: i64 = 70_000_000;
 
 /// What a shrink would do and need (see [`Store::shrink_plan`]).
 #[derive(Clone, Debug)]

@@ -15082,3 +15082,62 @@ The store: 5,000 agents, 38,277 coding-shaped turns grown by
   `agent: copying the store (1.4 GB) before migrating it from schema 113 to 117`.
 - A reported 0.12.0 upgrade (20.4 GB store, two empty columns added) spent
   333 s in this copy; with this change a step like it takes none.
+
+## Shrinking the store by hand
+
+2026-12-03, Linux container (4 cores, 15 GiB RAM), release build of this
+branch on main e8a0129, `bench/store_shrink.py`. Objective: a store whose
+daemon never has a quiet moment can still be packed and its file made
+smaller, losslessly, when someone asks (`agent store shrink`). Guardrails:
+nothing changes when there isn't room for it, no turn fails, and a daemon
+that is never asked does exactly what it did (`store_shrink` runs only when
+asked; the Perf screen on the PR compares normal turns with main).
+
+Stores grown by `bench.grow_store` (coding-shaped turns, 5,000 agents per
+pass), every agent's last turn moved back eight days so all are due. The
+1.4 and 5.5 GB rows ran while the 20.6 GB store was still being grown
+beside them on the same cores; the 20.6 GB rows ran alone.
+
+| Store | Agents packed | File before | File after | Pack | VACUUM | Estimate said |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.4 GB, 5,000 agents, 38k turns | 4,976 | 1,375 MB | 905 MB (-34%) | 32 s | 5 s | 46 s |
+| 5.5 GB, 20,000 agents | 19,895 | 5,512 MB | 3,633 MB (-34%) | 187 s | 50 s | 184 s |
+| 20.6 GB, 75,000 agents, 573k turns | 73,977 | 20,607 MB | 13,605 MB (-34%) | 494 s | 279 s | 681 s |
+
+- Packing ran at 15 to 23 MB of plain items a second; the `VACUUM` at 275
+  MB of pages a second at 1.4 GB, 74 MB a second at 20.6 GB, once the store
+  no longer fits the page cache. The estimate now uses 20 MB/s and 70 MB/s,
+  the 20.6 GB rates: for that store it says 828 s, against 773 s taken.
+- **Disk.** At 20.6 GB, free space fell by at most 26.2 GB during the
+  `VACUUM` (sampled every 2 s): the 13.6 GB copy in SQLite's temporary
+  folder plus the WAL, which peaked at 13.7 GB. Both went once the WAL was
+  copied back and emptied. So a `VACUUM` needs about twice the size it
+  leaves, and the shrink asks for twice the used bytes it starts from, the
+  most that can be: 41.2 GB here. A 935 MB SQLite file that vacuumed to
+  400 MB showed the same, 834 MB at its peak.
+- A second shrink of a shrunk store packs nothing and leaves the file the
+  same size.
+
+With 30 agents running turns the whole time (`--active 30`; each turn's time
+from its submit to its end):
+
+| Store | Stretch | Turns | p50 | p99 | Longest |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1.4 GB | before | 1,204 | 119 ms | 277 ms | 391 ms |
+| | packing (37 s) | 656 | 88 ms | 359 ms | 776 ms |
+| | the `VACUUM` (5.5 s) and the second after | 23 | 71 ms | 5,573 ms | 5,573 ms |
+| | after | 377 | 62 ms | 252 ms | 362 ms |
+| 1.4 GB, no shrink (`--control 42`) | the same 42 s | 1,265 | 64 ms | 264 ms | 431 ms |
+| 5.5 GB | packing (147 s) | 1,207 | 89 ms | 383 ms | 786 ms |
+| | the `VACUUM` (38 s) | 10 | 107 ms | 37,727 ms | 37,727 ms |
+| 13.6 GB (the 20.6 GB store, shrunk) | the `VACUUM` (218 s) | 42 | 64 ms | 218,148 ms | 218,148 ms |
+| | after | 768 | 56 ms | 272 ms | 393 ms |
+
+- **Every write waits while the `VACUUM` runs, so every turn that writes
+  waits that long:** about 5 s at 1.4 GB, 38 s at 5.5 GB, 218 s for a
+  13.6 GB file. No turn failed; each went on once the `VACUUM` ended, and
+  the turns after it were as fast as before.
+- While it packs, turns go on beside its 1 MiB batches: p99 359 to 383 ms,
+  against 264 ms with no shrink; fewer turns ended in that stretch (the
+  harness is one Python process, so turns per second here are not the
+  daemon's).
