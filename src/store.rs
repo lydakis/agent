@@ -493,7 +493,9 @@ pub async fn asked_by<F: std::future::Future>(who: Who, work: F) -> F::Output {
 pub fn carry<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
     ASKED.scope(asking(), work)
 }
-/// Who asked for the jobs queued now, if a request did.
+/// Who asked for the jobs queued now, if a request did. Not inlined: each
+/// of the many kinds of job queued would carry its own copy.
+#[inline(never)]
 fn asking() -> Option<std::sync::Arc<Who>> {
     ASKED.try_with(Clone::clone).ok().flatten()
 }
