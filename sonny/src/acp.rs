@@ -3248,22 +3248,31 @@ impl Session {
                 .await
                 .map_err(|e| e.to_string())?;
             // Fewer than asked when they are large.
-            let items = read["items"].as_array().cloned().unwrap_or_default();
-            if items.is_empty() {
+            let Some(items) = read["items"].as_array().filter(|items| !items.is_empty()) else {
                 return Err("the history read came back empty".into());
-            }
+            };
             next += items.len();
-            for entry in &items {
+            for entry in items {
                 let Some(node) = entry["node"].as_i64() else {
                     continue;
                 };
                 let Some(turn) = turns.get(&node) else {
                     continue;
                 };
+                let Some(raw) = entry.get("item") else {
+                    if entry["error"] == "item_too_large" {
+                        out.replayed(
+                            &self.id,
+                            json!({"sessionUpdate": "notice", "severity": "warning",
+                            "title": crate::oversized_history_notice(node)}),
+                        );
+                    }
+                    continue;
+                };
                 // The message it holds by its handle, the bot it was sent
                 // to and its number: a fork's history keeps its source's.
                 let handle = entry["handle"].as_str();
-                for item in crate::responses(&entry["item"]) {
+                for item in crate::responses(raw) {
                     history.item(*turn, node, &item, handle);
                 }
             }
@@ -5655,6 +5664,43 @@ mod tests {
                 Some(INVALID_PARAMS)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_history_replays_a_notice_between_the_surrounding_messages() {
+        let agent = test_agent();
+        let session = bound_session(
+            &agent,
+            "s1",
+            crate::tests::oversized_history().await,
+            "b",
+            None,
+        );
+        agent.out.hold("s1");
+        session.replay(&agent.out).await.unwrap();
+        let replay = updates(&written(&agent));
+        let visible: Vec<_> = replay
+            .iter()
+            .map(|(_, update)| {
+                (
+                    update["sessionUpdate"].as_str(),
+                    update["content"][0]["text"]
+                        .as_str()
+                        .or(update["title"].as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                (Some("agent_message"), Some("Before the gap")),
+                (
+                    Some("notice"),
+                    Some("History item 2 is too large to display.")
+                ),
+                (Some("agent_message"), Some("After the gap")),
+            ]
+        );
     }
 
     #[tokio::test]

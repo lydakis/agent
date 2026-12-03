@@ -282,6 +282,17 @@ fn asks(item: &Value) -> bool {
 /// the turn was interrupted. Whether the read came back short too, the
 /// daemon gone or the nodes pruned.
 pub async fn items(client: &Client, bot: &str, nodes: &[i64]) -> (Vec<(i64, Value)>, bool) {
+    read_items(client, bot, nodes, false).await
+}
+
+/// A transcript keeps an oversized node in order as a null item. Normal
+/// provider items never normalize to null. Content-only readers skip it.
+pub async fn read_items(
+    client: &Client,
+    bot: &str,
+    nodes: &[i64],
+    show_gaps: bool,
+) -> (Vec<(i64, Value)>, bool) {
     let mut items = Vec::new();
     let mut rest = nodes;
     while !rest.is_empty() {
@@ -293,14 +304,22 @@ pub async fn items(client: &Client, bot: &str, nodes: &[i64]) -> (Vec<(i64, Valu
         else {
             return (items, true);
         };
-        let entries = read["items"].as_array().cloned().unwrap_or_default();
-        if entries.is_empty() {
+        let Some(entries) = read["items"]
+            .as_array()
+            .filter(|entries| !entries.is_empty())
+        else {
             return (items, true);
-        }
+        };
         rest = &rest[entries.len().min(rest.len())..];
         let shown = entries.iter().filter(|entry| entry["stop_note"] != true);
-        items.extend(shown.flat_map(|entry| {
+        for entry in shown {
             let node = entry["node"].as_i64().unwrap_or(0);
+            let Some(raw) = entry.get("item") else {
+                if show_gaps && entry["error"] == "item_too_large" {
+                    items.push((node, Value::Null));
+                }
+                continue;
+            };
             // Who sent a prompt, when another bot did, a client from
             // outside (the commons, an automation) or another person.
             let from = crate::transcript::sender(
@@ -308,46 +327,43 @@ pub async fn items(client: &Client, bot: &str, nodes: &[i64]) -> (Vec<(i64, Valu
                 entry["origin"].as_str(),
                 entry["person"].as_str(),
             );
-            let quotes = entry.get("quotes").cloned();
-            crate::responses(&entry["item"])
-                .into_iter()
-                .map(move |mut item| {
-                    if let Some(from) = from.as_ref().filter(|_| item["role"] == "user") {
-                        item["from"] = json!(from);
-                        // A person, not an agent or a client, wrote it.
-                        if entry["person"].is_string() && entry["from"].is_null() {
-                            item["person"] = json!(true);
-                        }
-                        // An agent sent it: its name opens it.
-                        if entry["from"]["bot"].is_string() {
-                            item["agent"] = json!(true);
-                        }
+            for mut item in crate::responses(raw) {
+                if let Some(from) = from.as_ref().filter(|_| item["role"] == "user") {
+                    item["from"] = json!(from);
+                    // A person, not an agent or a client, wrote it.
+                    if entry["person"].is_string() && entry["from"].is_null() {
+                        item["person"] = json!(true);
                     }
-                    // It rode along on a call rather than coming as a message.
-                    if entry["attached"] == true && item["role"] == "user" {
-                        item["attached"] = json!(true);
+                    // An agent sent it: its name opens it.
+                    if entry["from"]["bot"].is_string() {
+                        item["agent"] = json!(true);
                     }
-                    // Where its quoted words are among its parts, and who
-                    // wrote them.
-                    if let Some(quotes) = quotes.as_ref().filter(|_| item["role"] == "user") {
-                        item["quotes"] = quotes.clone();
-                    }
-                    // When a message joined the history, which the window
-                    // shows on hover, and when a call's output did, which
-                    // dates the margin note it put up.
-                    if (item["role"].is_string() || item["type"] == "function_call_output")
-                        && entry["written_ms"].is_i64()
-                    {
-                        item["written_ms"] = entry["written_ms"].clone();
-                    }
-                    // The message it holds, by its handle, which the window
-                    // shows beside that time.
-                    if item["role"] == "user" && entry["handle"].is_string() {
-                        item["handle"] = entry["handle"].clone();
-                    }
-                    (node, item)
-                })
-        }));
+                }
+                // It rode along on a call rather than coming as a message.
+                if entry["attached"] == true && item["role"] == "user" {
+                    item["attached"] = json!(true);
+                }
+                // Where its quoted words are among its parts, and who
+                // wrote them.
+                if let Some(quotes) = entry.get("quotes").filter(|_| item["role"] == "user") {
+                    item["quotes"] = quotes.clone();
+                }
+                // When a message joined the history, which the window
+                // shows on hover, and when a call's output did, which
+                // dates the margin note it put up.
+                if (item["role"].is_string() || item["type"] == "function_call_output")
+                    && entry["written_ms"].is_i64()
+                {
+                    item["written_ms"] = entry["written_ms"].clone();
+                }
+                // The message it holds, by its handle, which the window
+                // shows beside that time.
+                if item["role"] == "user" && entry["handle"].is_string() {
+                    item["handle"] = entry["handle"].clone();
+                }
+                items.push((node, item));
+            }
+        }
     }
     (items, false)
 }

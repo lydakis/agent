@@ -2846,7 +2846,7 @@ async fn read_latest(client: &Client, bot: &str) -> Option<Latest> {
         .iter()
         .find(|item| item["role"] == "assistant")
         .and_then(|item| status::pull_request(&text(item)));
-    // Who sent each prompt, as `items_of` keeps it: another agent's
+    // Who sent each prompt, as `needs::items` keeps it: another agent's
     // message sets no question aside, nor does the note a stopped turn
     // leaves the model.
     let flat: Vec<Value> = entries
@@ -14489,12 +14489,12 @@ impl App {
 
     /// [`App::items`], each with the node it is kept at.
     async fn items_at(&self, nodes: &[i64]) -> Vec<(i64, Value)> {
-        self.items_of(&self.bot, nodes).await
+        self.read_items(nodes, false).await
     }
 
-    /// [`App::items_at`] for any bot.
-    async fn items_of(&self, bot: &str, nodes: &[i64]) -> Vec<(i64, Value)> {
-        let (items, short) = needs::items(&self.client, bot, nodes).await;
+    /// Read a chunk for the window, retaining gaps when drawing the transcript.
+    async fn read_items(&self, nodes: &[i64], show_gaps: bool) -> Vec<(i64, Value)> {
+        let (items, short) = needs::read_items(&self.client, &self.bot, nodes, show_gaps).await;
         if short {
             self.short_read.set(true);
         }
@@ -14788,10 +14788,10 @@ impl App {
                         }
                         items
                     }
-                    None => self.items_at(chunk).await,
+                    None => self.read_items(chunk, true).await,
                 },
                 (Some(_), Some(_)) => Vec::new(),
-                (Some(chunk), None) => self.items_at(chunk).await,
+                (Some(chunk), None) => self.read_items(chunk, true).await,
                 (None, _) => match after.take() {
                     Some(after) => after,
                     None => break,
@@ -14822,6 +14822,12 @@ impl App {
                     self.draw_kept_answer(entry);
                 }
                 match (item["type"].as_str(), item["role"].as_str()) {
+                    (None, None) if item.is_null() => {
+                        if let Some((at, lines)) = said.take() {
+                            self.commit_said(at, lines);
+                        }
+                        self.commit_quiet(vec![Line::from(oversized_history_notice(node)).dim()]);
+                    }
                     // A reaction is drawn under the reply it answers.
                     (_, Some("user")) if reactions::is_reaction(&text(&item)) => {}
                     // The person took a note away: the margin shows it.
@@ -27174,7 +27180,7 @@ const DRAW_CHUNK: usize = 100;
 /// The items at `nodes` of `bot`, and with `prompts` the words that
 /// started each turn of `turns`.
 async fn read_page(client: &Client, bot: &str, nodes: &[i64], turns: &[i64]) -> PageRead {
-    let (items, short) = needs::items(client, bot, nodes).await;
+    let (items, short) = needs::read_items(client, bot, nodes, true).await;
     let mut prompts = HashMap::new();
     for &turn in turns {
         if let Ok(read) = client.request("prompts", prompts_asked(bot, turn)).await {
@@ -27202,7 +27208,7 @@ async fn read_gap(client: &Arc<Client>, bot: &str, nodes: &[i64], turns: &[i64])
         tokio::spawn(async move {
             for chunk in later.chunks(DRAW_CHUNK) {
                 if send
-                    .send(needs::items(&client, &bot, chunk).await)
+                    .send(needs::read_items(&client, &bot, chunk, true).await)
                     .await
                     .is_err()
                 {
@@ -28132,6 +28138,10 @@ fn output(item: &Value) -> (String, bool) {
         }
         _ => (raw, failed),
     }
+}
+
+fn oversized_history_notice(node: i64) -> String {
+    format!("History item {node} is too large to display.")
 }
 
 /// An item as the Responses family shapes it, which the transcript reads.
@@ -31813,6 +31823,56 @@ mod tests {
             _ => json!({}),
         })
         .await
+    }
+
+    /// A byte-bounded page ends at the unreadable item. The next read
+    /// must still reach the following message.
+    pub(crate) async fn oversized_history() -> Arc<Client> {
+        daemon_answering(|asked| match asked["op"].as_str() {
+            Some("history_nodes") => json!({"nodes": [
+                {"node": 3, "turn": 2}, {"node": 2, "turn": 1}, {"node": 1, "turn": 1}
+            ]}),
+            Some("history_items") => {
+                let mut items = Vec::new();
+                for node in asked["nodes"].as_array().unwrap() {
+                    if node == 2 {
+                        items.push(json!({"node": 2, "error": "item_too_large"}));
+                        break;
+                    }
+                    let words = if node == 1 {
+                        "Before the gap"
+                    } else {
+                        "After the gap"
+                    };
+                    items.push(json!({"node": node, "item": {"role": "assistant",
+                        "content": [{"type": "text", "text": words}]}}));
+                }
+                json!({"items": items})
+            }
+            _ => json!({}),
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn oversized_history_draws_a_notice_between_the_surrounding_messages() {
+        let mut app = app(oversized_history().await);
+        app.width = 80;
+        app.history().await;
+        let rows = drawn(&mut app);
+        let visible: Vec<_> = rows
+            .iter()
+            .map(|row| row.trim())
+            .filter(|row| !row.is_empty())
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                "• Before the gap",
+                "History item 2 is too large to display.",
+                "• After the gap"
+            ]
+        );
     }
 
     #[tokio::test]
