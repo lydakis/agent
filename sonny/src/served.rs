@@ -1998,7 +1998,14 @@ fn own(host: &Arc<Host>, record: &Value) -> crate::exec::Own {
     };
     let judged_apart =
         |tool: &str| (gates.iter()).any(|gate| names(gate, tool) && !names(gate, EXEC));
-    let sonnys = (declared.iter()).filter(|tool| tool["answered_by"] == TAG);
+    // A fork's allowed list narrows its declared tools as the daemon's
+    // `may_call` does: a tool it leaves out is none of the script's.
+    let allowed = record["allowed"].as_array();
+    let reachable = |tool: &&Value| {
+        allowed.is_none_or(|allowed| allowed.iter().any(|name| *name == tool["name"]))
+    };
+    let declared = || declared.iter().filter(reachable);
+    let sonnys = declared().filter(|tool| tool["answered_by"] == TAG);
     let (mut tools, mut held) = (Vec::new(), Vec::new());
     let mut apart = Vec::new();
     for tool in sonnys {
@@ -2014,19 +2021,20 @@ fn own(host: &Arc<Host>, record: &Value) -> crate::exec::Own {
     }
     // Sonny's tools Sonny declares with a fixed result are drawn from the
     // call too: none of Sonny's is answered elsewhere.
-    for tool in declared.iter().filter(|tool| tool["answered_by"].is_null()) {
+    for tool in declared().filter(|tool| tool["answered_by"].is_null()) {
         let name = tool["name"].as_str().unwrap_or_default();
         if let Some(why) = direct_only(name) {
             held.push((name.to_owned(), why));
         }
     }
-    // What the tools were read from: the declared tools, and those a gate
-    // keeps apart.
+    // What the tools were read from: the declared tools, those a gate
+    // keeps apart, and the allowed list that narrows them.
     let digest = (record["declared_digest"].as_str()).map(|digest| {
-        format!(
-            "{digest}{}",
-            apart.iter().map(|n| format!(" {n}")).collect::<String>()
-        )
+        let apart = apart.iter().map(|n| format!(" {n}")).collect::<String>();
+        match allowed {
+            Some(allowed) => format!("{digest}{apart} allowed {}", Value::from(allowed.clone())),
+            None => format!("{digest}{apart}"),
+        }
     });
     let host = Arc::clone(host);
     crate::exec::Own {
@@ -4741,6 +4749,22 @@ mod tests {
         assert_ne!(apart.digest, mine.digest);
         let together = gated(json!([EXEC, BROWSER]));
         assert!(together.tools.iter().any(|tool| tool["name"] == BROWSER));
+        // A fork narrowed to scripts alone holds none of Sonny's tools: its
+        // allowed list leaves them out, as the daemon's would.
+        let mut narrowed = record.clone();
+        narrowed["allowed"] = json!([EXEC]);
+        let fork = own(&host, &narrowed);
+        assert!(fork.tools.is_empty(), "{:?}", fork.tools);
+        assert!(
+            fork.held.iter().all(|(held, _)| held == EXEC),
+            "{:?}",
+            fork.held
+        );
+        assert_ne!(fork.digest, mine.digest);
+        narrowed["allowed"] = json!([EXEC, MEMORY]);
+        let fork = own(&host, &narrowed);
+        let names: Vec<_> = fork.tools.iter().map(|tool| &tool["name"]).collect();
+        assert_eq!(names, [MEMORY]);
         // Each run as the tool host runs the model's own call of it.
         let expires = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
