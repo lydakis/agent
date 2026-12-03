@@ -425,13 +425,21 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     let roles = here;
     // The role first, so its model is named before the defaults fill one,
     // as `spawn_agent` and `agent run --profile` take it.
-    let (flags, role_sandbox) = match told(&place.told, roles, here, &info, &flags) {
+    let (flags, role_sandbox, taken) = match told(&place.told, roles, here, &info, &flags) {
         Ok(told) => told,
         Err(error) => return failed(&place, false, error),
     };
     let flags: Vec<&String> = flags.iter().collect();
     let mut flags = with_defaults(&info, &flags, lead_picks, task_picks);
     with_cache(&mut flags);
+    let search = (config.web_search, config.web_search_off.as_slice());
+    let taken = taken.unwrap_or_default();
+    if !taken.is_empty()
+        && let Err(error) =
+            without_taken(&mut flags, &taken, lead.as_ref(), &start.providers, search)
+    {
+        return failed(&place, false, error);
+    }
     // A task works in its lead's mode's sandbox: confined to its folder,
     // committing to its repository and running the commands the config
     // lets out of it, or, in `full`, unconfined, as nothing would answer a
@@ -443,8 +451,7 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
         (Some(row), lead) => {
             if let Some(approval) = crate::approvals::added(row, lead.as_ref()) {
                 flags.extend(["--approval".to_owned(), approval.to_owned()]);
-                let search = (config.web_search, config.web_search_off.as_slice());
-                let list = approved(row, &flags, lead.as_ref(), &start.providers, search);
+                let list = approved(row, &flags, lead.as_ref(), &taken, &start.providers, search);
                 flags.extend(list.into_iter().flatten());
             }
         }
@@ -724,16 +731,87 @@ struct Picks {
     speed: Option<String>,
 }
 
+/// The declarations `maker` passes on to the agents it makes.
+fn passed_on(maker: Option<&Value>) -> impl Iterator<Item = &Value> + Clone {
+    (maker.map(|maker| &maker["declared"]))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0)
+}
+
+/// The run flags with `--tools` naming every tool a task whose profile
+/// takes `taken` away gets, as the CLI gives a task the tools `--tools`
+/// names: its own, those `--tools` names, else its model's defaults, and
+/// each `maker` passes on, Sonny's, none of them taken. Its own can't be
+/// known without the daemon's providers or a model, and then it is not
+/// started: it would get what its profile takes away.
+fn without_taken(
+    flags: &mut Vec<String>,
+    taken: &[String],
+    maker: Option<&Value>,
+    providers: &Value,
+    (search, off): (agent_client::config::WebSearch, &[String]),
+) -> Result<(), String> {
+    let at = |flags: &[String], name: &str| {
+        flags.iter().position(|flag| {
+            flag == name || flag.strip_prefix(name).is_some_and(|r| r.starts_with('='))
+        })
+    };
+    let value = |flags: &[String], at: usize| match flags[at].split_once('=') {
+        Some((_, value)) => value.to_owned(),
+        None => flags.get(at + 1).cloned().unwrap_or_default(),
+    };
+    let own: Vec<String> = match at(flags, "--tools") {
+        Some(named) => {
+            let tools = value(flags, named);
+            let width = if flags[named].contains('=') { 1 } else { 2 };
+            flags.drain(named..(named + width).min(flags.len()));
+            (tools.split(','))
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .collect()
+        }
+        None => {
+            let model = at(flags, "--model").map(|named| value(flags, named));
+            match model.filter(|_| providers.is_object()) {
+                Some(model) => agent_client::default_tools(providers, &model, search, off)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                None => {
+                    return Err(format!(
+                        "its profile takes away {}, and the tools it would get without them can't be told here",
+                        taken.join(", ")
+                    ));
+                }
+            }
+        }
+    };
+    let mut tools: Vec<String> = Vec::new();
+    let names = (own.into_iter())
+        .chain(passed_on(maker).filter_map(|tool| tool["name"].as_str().map(str::to_owned)));
+    for name in names {
+        if !taken.contains(&name) && !tools.contains(&name) {
+            tools.push(name);
+        }
+    }
+    flags.extend(["--tools".to_owned(), tools.join(",")]);
+    Ok(())
+}
+
 /// The `--approve` list for the gate a task in `row` adds to its maker's,
 /// as Sonny gates the row: the tools it will have, its own as the CLI picks
 /// them (`--tools`, else its model's defaults) and the ones it inherits
 /// from `maker` that Sonny gates, but those the row leaves ungated, such
-/// as reads. None when its tools can't be known here, which leaves the
-/// list to the CLI.
+/// as reads, and those its profile takes away (`taken`). A name `--tools`
+/// gives that `maker` passes on is one it inherits. None when its tools
+/// can't be known here, which leaves the list to the CLI.
 fn approved(
     row: &crate::approvals::Mode,
     flags: &[String],
     maker: Option<&Value>,
+    taken: &[String],
     providers: &Value,
     (search, off): (agent_client::config::WebSearch, &[String]),
 ) -> Option<[String; 2]> {
@@ -746,10 +824,15 @@ fn approved(
             None => flags.get(at + 1).cloned(),
         }
     };
+    // Its maker's declarations, those it passes on, but those taken away.
+    let inherited: Vec<Value> = passed_on(maker)
+        .filter(|tool| !taken.iter().any(|name| tool["name"] == name.as_str()))
+        .cloned()
+        .collect();
     let own: Vec<String> = match named("--tools") {
         Some(tools) => tools
             .split(',')
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && !passed_on(maker).any(|tool| tool["name"] == *t))
             .map(str::to_owned)
             .collect(),
         None if providers.is_object() => {
@@ -760,14 +843,6 @@ fn approved(
         }
         None => return None,
     };
-    // Its maker's declarations, those it passes on.
-    let inherited: Vec<Value> = (maker.map(|maker| &maker["declared"]))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0)
-        .cloned()
-        .collect();
     let tools = crate::approvals::gateable(&own, &Value::Array(inherited));
     let gate = crate::approvals::gate(row.name, &tools);
     let approve: Vec<&str> = (gate.get("approve").and_then(Value::as_array))
@@ -865,14 +940,16 @@ fn with_cache(flags: &mut Vec<String>) {
 /// names) after it, and the role's model and tools unless the flags name
 /// their own, so the role's model comes before the project's `task_model`
 /// and the lead's, which `with_defaults` fills after; and the role's
-/// sandbox. Roles are found from `roles`. Other flags pass as they are.
+/// sandbox and the tools it takes away ([`without_taken`] takes them once
+/// the model is known). Roles are found from `roles`. Other flags pass as
+/// they are.
 fn told(
     dir: &Path,
     roles: &Path,
     lead: &Path,
     info: &Value,
     flags: &[&String],
-) -> Result<(Vec<String>, Option<String>), String> {
+) -> Result<(Vec<String>, Option<String>, Option<Vec<String>>), String> {
     let mut kept = Vec::new();
     let (mut agents, mut profile) = (false, None);
     let mut flags = flags.iter().map(|flag| flag.as_str());
@@ -887,7 +964,7 @@ fn told(
         }
     }
     if !agents && profile.is_none() {
-        return Ok((kept, None));
+        return Ok((kept, None, None));
     }
     // A value flag is --flag VALUE or --flag=VALUE.
     let named = |flag: &str| {
@@ -932,7 +1009,9 @@ fn told(
         crate::project::as_task(roles, info, &composed.text)?,
     ]);
     kept.extend(added);
-    Ok((kept, role.and_then(|role| role.sandbox)))
+    let role = role.map(|role| (role.sandbox, role.disallowed_tools));
+    let (sandbox, taken) = role.unwrap_or_default();
+    Ok((kept, sandbox, taken))
 }
 
 /// `brief` with each path in the folder `from` turned into the same path
@@ -2766,6 +2845,65 @@ mod tests {
     }
 
     #[test]
+    fn a_task_goes_without_what_its_profile_takes_away() {
+        use agent_client::config::WebSearch;
+        let off: Vec<String> = Vec::new();
+        let search = (WebSearch::Disabled, off.as_slice());
+        let providers = serde_json::json!({"openai": {"family": "responses", "web_search": false}});
+        // Its lead passes on Sonny's tools, but one only a lead keeps.
+        let maker = serde_json::json!({"declared": [{"name": "start_task"},
+            {"name": "new_project", "inherit": false}, {"name": "memory"},
+            {"name": "commons"}, {"name": "exec"}]});
+        let taken: Vec<String> = ["memory", "commons", "write"].map(str::to_owned).to_vec();
+        let tools = |flags: &[String]| -> Vec<String> {
+            let at = flags.iter().position(|flag| flag == "--tools").unwrap();
+            assert_eq!(
+                flags
+                    .iter()
+                    .filter(|flag| flag.starts_with("--tools"))
+                    .count(),
+                1
+            );
+            flags[at + 1].split(',').map(str::to_owned).collect()
+        };
+        // The tools its profile names, and its lead's, none taken.
+        let mut flags: Vec<String> = ["--model", "openai/m", "--tools=read,write"]
+            .map(str::to_owned)
+            .to_vec();
+        without_taken(&mut flags, &taken, Some(&maker), &providers, search).unwrap();
+        assert_eq!(tools(&flags), ["read", "start_task", "exec"]);
+        assert_eq!(flags[..2], ["--model", "openai/m"]);
+        // Naming none, its model's defaults, none taken.
+        let mut flags: Vec<String> = ["--model", "openai/m"].map(str::to_owned).to_vec();
+        without_taken(&mut flags, &taken, Some(&maker), &providers, search).unwrap();
+        let mut expected: Vec<String> =
+            agent_client::default_tools(&providers, "openai/m", WebSearch::Disabled, &off)
+                .into_iter()
+                .filter(|tool| *tool != "write")
+                .map(str::to_owned)
+                .collect();
+        expected.extend(["start_task", "exec"].map(str::to_owned));
+        assert_eq!(tools(&flags), expected);
+        // Without them known, it is not started.
+        let mut flags: Vec<String> = ["--model", "openai/m"].map(str::to_owned).to_vec();
+        let why =
+            without_taken(&mut flags, &taken, Some(&maker), &Value::Null, search).unwrap_err();
+        assert!(why.contains("memory, commons, write"), "{why}");
+        // Its gate holds none of them, nor Sonny's names as its own.
+        let row = crate::approvals::find("ask").unwrap();
+        let named: Vec<String> = ["--tools", "read,shell,start_task,exec"]
+            .map(str::to_owned)
+            .to_vec();
+        let gated = |taken: &[String]| {
+            let [_, list] =
+                approved(&row, &named, Some(&maker), taken, &providers, search).unwrap();
+            list
+        };
+        assert_eq!(gated(&["exec".to_owned()]), "shell,start_task");
+        assert_eq!(gated(&[]), "shell,start_task,exec");
+    }
+
+    #[test]
     fn a_tighter_row_gates_the_task_as_sonny_gates_the_row() {
         use agent_client::config::WebSearch;
         let row = crate::approvals::find("ask").unwrap();
@@ -2778,6 +2916,7 @@ mod tests {
             &row,
             &flags,
             Some(&maker),
+            &[],
             &providers,
             (WebSearch::Disabled, &off),
         )
@@ -2798,6 +2937,7 @@ mod tests {
             &row,
             &named,
             None,
+            &[],
             &Value::Null,
             (WebSearch::Disabled, &off),
         )
@@ -2809,6 +2949,7 @@ mod tests {
                 &row,
                 &flags,
                 None,
+                &[],
                 &Value::Null,
                 (WebSearch::Disabled, &off)
             )
@@ -3447,7 +3588,7 @@ mod tests {
         // As start_task runs them: the role first, then the defaults.
         let run = |info: Value, flags: &[&str]| {
             let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
-            let (flags, _) =
+            let (flags, _, _) =
                 told(&dir, &dir, &dir, &info, &flags.iter().collect::<Vec<_>>()).unwrap();
             let lead = Picks {
                 model: Some("x/y".to_owned()),
@@ -3657,7 +3798,7 @@ mod tests {
                 &project.borrow(),
                 &flags.iter().collect::<Vec<_>>(),
             )
-            .map(|(flags, _)| flags)
+            .map(|(flags, _, _)| flags)
         };
         let person = |flags: &[String]| {
             let at = flags.iter().position(|f| f == "--instructions").unwrap();
@@ -3692,6 +3833,25 @@ mod tests {
         );
         assert_eq!(sandbox(&["--profile", "reviewer"]), None);
         assert_eq!(sandbox(&["--agents"]), None);
+        // And what it takes away, which its tools go without once its
+        // model is known.
+        std::fs::write(
+            dir.join(".agents/agents/reader.md"),
+            "---\nextends: reviewer\ndisallowedTools: memory, shell\n---\nRead it.\n",
+        )
+        .unwrap();
+        let taken = |flags: &[&str]| {
+            let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+            let flags: Vec<&String> = flags.iter().collect();
+            super::told(&dir, &dir, &dir, &project.borrow(), &flags)
+                .unwrap()
+                .2
+        };
+        assert_eq!(
+            taken(&["--profile", "reader"]),
+            Some(vec!["memory".to_owned(), "shell".to_owned()])
+        );
+        assert_eq!(taken(&["--profile", "reviewer"]), None);
         std::fs::remove_file(dir.join(".agents/agents/reader.md")).unwrap();
         // The task's own picks win over the role's.
         let flags = told(&["--profile", "reviewer", "--model", "x/y"]).unwrap();

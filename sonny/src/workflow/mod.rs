@@ -202,6 +202,8 @@ struct Told {
     instructions: String,
     model: Option<String>,
     tools: Option<Vec<String>>,
+    /// The tools its profile takes away, the daemon's or Sonny's.
+    disallowed_tools: Option<Vec<String>>,
     sandbox: Option<String>,
 }
 
@@ -962,6 +964,7 @@ fn compose(dir: &Path, roles: &Path, role: Option<&str>) -> Result<Told, String>
         instructions: format!("{}\n\n{}", composed.text, told_text()),
         model: role.as_ref().and_then(|role| role.model.clone()),
         sandbox: role.as_ref().and_then(|role| role.sandbox.clone()),
+        disallowed_tools: role.as_ref().and_then(|role| role.disallowed_tools.clone()),
         tools: role.and_then(|role| role.tools),
     })
 }
@@ -1344,7 +1347,8 @@ impl Attempt {
             let speed = (asked.speed.clone())
                 .or_else(|| plan.speed.clone().filter(|_| model == plan.model));
             let config = agent_client::config::load().unwrap_or_default();
-            let tools = told.tools.clone().unwrap_or_else(|| {
+            let taken = told.disallowed_tools.as_deref();
+            let mut tools = told.tools.clone().unwrap_or_else(|| {
                 agent_client::default_tools(
                     self.client.providers(),
                     &model,
@@ -1355,6 +1359,7 @@ impl Attempt {
                 .map(str::to_owned)
                 .collect()
             });
+            tools.retain(|tool| agent_client::policy::allows(taken, tool));
             // Confined as the caller's row confines it, in its own folder, no
             // more than the caller is; the rest of its settings, rules and
             // environment, its maker's.
@@ -1386,7 +1391,10 @@ impl Attempt {
             }
             let create = json!({"bot": worker, "workspace": dir, "model": model,
                 "instructions": told.instructions, "effort": effort, "tools": tools,
-                "declare": crate::declared::tools(crate::served::Role::WORKER.within(&json!(settings))),
+                "declare": crate::declared::without(
+                    crate::declared::tools(crate::served::Role::WORKER.within(&json!(settings))),
+                    taken,
+                ),
                 "created_by": plan.caller, "created_by_id": plan.caller_id,
                 "compaction_instructions": agent_client::policy::DEFAULT_COMPACTION_INSTRUCTIONS,
                 "settings": settings,

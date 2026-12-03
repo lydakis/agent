@@ -38,6 +38,37 @@ pub fn tools(role: Role) -> Vec<Value> {
     tools.into_iter().map(kinded).collect()
 }
 
+/// `tools`, Sonny's, without those a profile's `disallowedTools`
+/// (`disallowed`) take away.
+pub fn without(tools: Vec<Value>, disallowed: Option<&[String]>) -> Vec<Value> {
+    (tools.into_iter())
+        .filter(|tool| {
+            agent_client::policy::allows(disallowed, tool["name"].as_str().unwrap_or_default())
+        })
+        .collect()
+}
+
+/// The tools the profile of the bot `record` describes takes away, as it
+/// reads now in the folder its line's profiles come from: its lead's,
+/// which `maker` finds as [`lead_by`] does, or its own when no agent made
+/// it. `None` when it runs as no profile or takes nothing away; an error
+/// when that can't be told: its profile is gone, or its lead.
+fn taken_away(
+    record: &Value,
+    maker: &dyn Fn(&Value) -> Option<Value>,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(name) = record["profile"].as_str() else {
+        return Ok(None);
+    };
+    let folder = match lead_by(record, maker) {
+        Some(lead) => lead["workspace"].clone(),
+        None if !record["created_by"].is_string() => record["workspace"].clone(),
+        None => return Err(format!("the lead whose profile {name} it runs as is gone")),
+    };
+    let folder = folder.as_str().ok_or("no folder")?;
+    crate::project::disallowed_tools(std::path::Path::new(folder), name)
+}
+
 /// `tool` with the kind its calls' rows in the agent's audit trail name:
 /// what it does, in the trail's words. Memory is files; a script's calls
 /// are MCP's, and the browser and the desktop their own; the rest work
@@ -118,10 +149,16 @@ pub fn role(record: &Value) -> Role {
 }
 
 /// The tools the bot `record` describes, in `role`, should declare: its
-/// own with Sonny's, or `None` when it has those already, or when they
-/// would not fit beside its own ([`too_many`] says so).
-pub fn declare(record: &Value, role: Role) -> Option<Value> {
-    let declared = wanted(record, role)?;
+/// own with Sonny's but those its profile takes away, or `None` when it
+/// has those already, or when they would not fit beside its own
+/// ([`too_many`] says so). `maker` gives the bot that made a bot, as
+/// [`lead_by`] takes it, to find the lead whose folder its profile is in.
+pub fn declare(
+    record: &Value,
+    role: Role,
+    maker: &dyn Fn(&Value) -> Option<Value>,
+) -> Option<Value> {
+    let declared = wanted(record, role, maker)?;
     fits(&declared).then_some(Value::Array(declared))
 }
 
@@ -145,8 +182,12 @@ pub fn held(declared: &Value, settings: &Value) -> Option<Value> {
 /// Why the bot `record` describes cannot take this build's tools in
 /// `role`: its own beside Sonny's are past what the daemon takes. `None`
 /// when they fit, or it has them already.
-pub fn too_many(record: &Value, role: Role) -> Option<String> {
-    let declared = wanted(record, role)?;
+pub fn too_many(
+    record: &Value,
+    role: Role,
+    maker: &dyn Fn(&Value) -> Option<Value>,
+) -> Option<String> {
+    let declared = wanted(record, role, maker)?;
     (!fits(&declared)).then(|| too_large(&declared))
 }
 
@@ -161,7 +202,11 @@ fn too_large(declared: &[Value]) -> String {
 
 /// The tools [`declare`] would give the bot `record` describes, in
 /// `role`, fitting or not; `None` when it has them already.
-fn wanted(record: &Value, role: Role) -> Option<Vec<Value>> {
+fn wanted(
+    record: &Value,
+    role: Role,
+    maker: &dyn Fn(&Value) -> Option<Value>,
+) -> Option<Vec<Value>> {
     let declared: &[Value] = record["declared"].as_array().map_or(&[], Vec::as_slice);
     let mut ours = tools(role.within(&record["settings"]));
     // A gate Sonny did not set, as another client's tag or several, is
@@ -171,6 +216,17 @@ fn wanted(record: &Value, role: Role) -> Option<Vec<Value>> {
         ours.retain(|tool| {
             !(tool["name"].as_str()).is_some_and(|name| crate::served::GATED.contains(&name))
         });
+    }
+    // A tool it would be given that it has none of, it goes without when
+    // its profile takes it away, as its profile reads now; when that can't
+    // be told, it is given none it has none of. Its profile is read only
+    // then: a bot that has every tool by name reads nothing.
+    let has = |tool: &Value| declared.iter().any(|have| have["name"] == tool["name"]);
+    if !ours.iter().all(has) {
+        match taken_away(record, maker) {
+            Ok(taken) => ours = without(ours, taken.as_deref()),
+            Err(_) => ours.retain(has),
+        }
     }
     // The commons is Sonny's while it is off, too, so it gives way, and
     // so does any tool Sonny answers that this build no longer declares.
@@ -212,7 +268,10 @@ fn fits(declared: &[Value]) -> bool {
 /// task's; and a tool Sonny gates is gated as the bot's mode gates the
 /// rest. Why not, when its own beside Sonny's are past what the daemon
 /// takes ([`too_many`]).
-pub fn refresh(record: &Value) -> Result<Option<Map<String, Value>>, String> {
+pub fn refresh(
+    record: &Value,
+    maker: &dyn Fn(&Value) -> Option<Value>,
+) -> Result<Option<Map<String, Value>>, String> {
     // Sonny's own by a tool its lookout answers, not by a name another
     // client's tool could share.
     let Some(declared) = record["declared"].as_array() else {
@@ -230,7 +289,7 @@ pub fn refresh(record: &Value) -> Result<Option<Map<String, Value>>, String> {
         false => declared_role(declared),
     };
     // Read once: what it should declare, and why not when it can't.
-    let Some(declare) = wanted(record, role) else {
+    let Some(declare) = wanted(record, role, maker) else {
         return Ok(None);
     };
     if !fits(&declare) {
@@ -275,6 +334,20 @@ fn given(record: &Value, declare: Value) -> Map<String, Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// No maker found: every record here is a lead's, or made by none.
+    fn nobody(_: &Value) -> Option<Value> {
+        None
+    }
+    fn declare(record: &Value, role: Role) -> Option<Value> {
+        super::declare(record, role, &nobody)
+    }
+    fn too_many(record: &Value, role: Role) -> Option<String> {
+        super::too_many(record, role, &nobody)
+    }
+    fn refresh(record: &Value) -> Result<Option<Map<String, Value>>, String> {
+        super::refresh(record, &nobody)
+    }
 
     /// A lead, and any other agent: a task of it, or a task of that task's,
     /// as a record with no sandbox in its settings holds them.
@@ -529,6 +602,78 @@ mod tests {
         let approve = fields["approve"].as_array().unwrap();
         assert!(approve.iter().any(|tool| tool == "shell"));
         assert!(approve.iter().any(|tool| tool == crate::served::REMOVE));
+    }
+
+    #[test]
+    fn tools_a_profile_takes_away_are_never_declared_nor_given_back() {
+        let dir = std::env::temp_dir().join(format!("sonny-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".agents/agents")).unwrap();
+        std::fs::write(
+            dir.join(".agents/agents/reader.md"),
+            "---\ndisallowedTools: memory, commons, follows, automations\n---\nRead.",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".agents/agents/plain.md"),
+            "---\ntools: [read]\n---\nDo.",
+        )
+        .unwrap();
+        let taken = [
+            crate::served::MEMORY,
+            crate::served::COMMONS,
+            crate::served::FOLLOWS,
+            crate::served::AUTOMATIONS,
+        ];
+        let names = |tools: &Value| -> Vec<String> {
+            (tools.as_array().unwrap().iter())
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        // A lead made in the profile: Sonny's tools but those taken away.
+        let lead = json!({"name": "calc.lead", "bot_id": 7, "workspace": dir, "profile": "reader"});
+        let given = declare(&lead, a_lead()).unwrap();
+        for tool in taken {
+            assert!(!names(&given).contains(&tool.to_owned()), "{tool}");
+        }
+        for tool in [
+            crate::served::START,
+            crate::served::SHOW,
+            crate::served::PROJECT,
+        ] {
+            assert!(names(&given).contains(&tool.to_owned()), "{tool}");
+        }
+        // Holding them, it is given nothing back, opened or refreshed.
+        let mut held = lead.clone();
+        held["declared"] = given.clone();
+        assert_eq!(declare(&held, a_lead()), None);
+        assert_eq!(refresh(&held), Ok(None));
+        // A task its lead made, from an older build: the tool added since
+        // comes, read in its lead's folder, never one taken away.
+        let mut old = without(tools(a_task()), Some(&taken.map(str::to_owned)));
+        old.retain(|tool| tool["name"] != crate::served::REMOVE);
+        let task = json!({"name": "calc.read", "bot_id": 8, "created_by": "calc.lead",
+            "created_by_id": 7, "workspace": dir.join("elsewhere"), "profile": "reader",
+            "declared": old});
+        let maker = |at: &Value| (at["created_by"] == "calc.lead").then(|| lead.clone());
+        let fields = super::refresh(&task, &maker).unwrap().unwrap();
+        let declared = names(&fields["declare"]);
+        assert!(declared.contains(&crate::served::REMOVE.to_owned()));
+        for tool in taken {
+            assert!(!declared.contains(&tool.to_owned()), "{tool}");
+        }
+        // Its lead gone, what it takes away can't be told: it is given no
+        // tool it has none of.
+        assert_eq!(refresh(&task), Ok(None));
+        // A profile without the key gives what no profile does.
+        let plain = json!({"name": "calc.lead", "bot_id": 7, "workspace": dir, "profile": "plain"});
+        let none = json!({"name": "calc.lead", "bot_id": 7, "workspace": dir});
+        assert_eq!(declare(&plain, a_lead()), declare(&none, a_lead()));
+        assert_eq!(
+            names(&declare(&plain, a_lead()).unwrap()),
+            names(&json!(tools(a_lead())))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

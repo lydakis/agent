@@ -3985,7 +3985,7 @@ async fn setup_lead(
             asked["instructions"] = json!(text);
         }
     }
-    let mut declare = declared::declare(&record, crate::served::Role::LEAD);
+    let mut declare = declared::declare(&record, crate::served::Role::LEAD, &crate::maker_of);
     let mode = approvals::mode(&record);
     let state = crate::state::of(&record, &lead.bot);
     let sandbox = |mode| approvals::sandbox(mode, Path::new(&workspace), state.as_deref());

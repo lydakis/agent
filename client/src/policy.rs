@@ -387,6 +387,10 @@ pub struct Front {
     /// Skills whose whole text a profile carries, as a Claude Code
     /// subagent's `skills` preloads them.
     pub skills: Option<Vec<String>>,
+    /// Tools its agent goes without, whoever else gives them, as a Claude
+    /// Code subagent's `disallowedTools` removes them: written as `tools`
+    /// is, an entry's `(specifier)` removing the whole tool.
+    pub disallowed_tools: Option<Vec<String>>,
 }
 
 fn unquote(value: &str) -> String {
@@ -417,10 +421,39 @@ fn uncomment(value: &str) -> &str {
     value
 }
 
+/// A `disallowedTools` entry's tool: `Bash(git push *)` names `Bash`, as
+/// Claude Code removes the whole tool for an entry with a specifier.
+fn tool_of(entry: String) -> String {
+    match entry.split_once('(') {
+        Some((tool, _)) if entry.ends_with(')') => tool.trim().to_owned(),
+        _ => entry,
+    }
+}
+
+/// `items`, a comma-separated line, split at the commas outside an entry's
+/// `(specifier)`.
+fn entries(items: &str) -> Vec<&str> {
+    let (mut entries, mut depth, mut from) = (Vec::new(), 0usize, 0);
+    for (i, c) in items.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                entries.push(&items[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&items[from..]);
+    entries
+}
+
 /// Split front matter from the body, reading the subset of YAML agent files
 /// use. Scalars are one line or a `|`/`>` block below the key, joined by
-/// spaces; `tools` and `skills` are a comma-separated line, a `[a, b]` flow
-/// list, or `- a` items below it. Comments are dropped.
+/// spaces; `tools`, `disallowedTools` and `skills` are a comma-separated
+/// line, a `[a, b]` flow list, or `- a` items below it. Comments are
+/// dropped.
 pub fn front_matter(text: &str) -> (Front, &str) {
     let mut front = Front::default();
     let Some(rest) = text
@@ -439,7 +472,7 @@ pub fn front_matter(text: &str) -> (Front, &str) {
     };
     // The list whose `- a` items the lines below its key hold.
     let mut in_list: Option<&mut Option<Vec<String>>> = None;
-    let (mut tools, mut skills) = (None, None);
+    let (mut tools, mut skills, mut disallowed) = (None, None, None);
     let mut lines = block.lines().peekable();
     while let Some(line) = lines.next() {
         if uncomment(line).trim().is_empty() {
@@ -497,6 +530,7 @@ pub fn front_matter(text: &str) -> (Front, &str) {
             }
             "tools" => &mut tools,
             "skills" => &mut skills,
+            "disallowedTools" => &mut disallowed,
             _ => continue,
         };
         if value.is_empty() {
@@ -504,9 +538,13 @@ pub fn front_matter(text: &str) -> (Front, &str) {
             in_list = Some(list);
         } else {
             let items = value.trim_start_matches('[').trim_end_matches(']');
+            let split: Vec<&str> = match key.trim() {
+                "disallowedTools" => entries(items),
+                _ => items.split(',').collect(),
+            };
             *list = Some(
-                items
-                    .split(',')
+                split
+                    .into_iter()
                     .map(unquote)
                     .filter(|t| !t.is_empty())
                     .collect(),
@@ -515,6 +553,12 @@ pub fn front_matter(text: &str) -> (Front, &str) {
     }
     front.tools = tools;
     front.skills = skills;
+    front.disallowed_tools = disallowed.map(|entries| {
+        (entries.into_iter())
+            .map(tool_of)
+            .filter(|tool| !tool.is_empty())
+            .collect()
+    });
     (front, body)
 }
 
@@ -1093,10 +1137,10 @@ fn scan(
 }
 
 /// A role a bot is started in: the body of `.agents/agents/<name>.md`, and
-/// the model, tools and sandbox its front matter names, if any. A profile
-/// that `extends` another has that one's body first and its model, tools
-/// and sandbox where it names none; the skills either names follow, each
-/// whole.
+/// the model, tools, tools taken away and sandbox its front matter names,
+/// if any. A profile that `extends` another has that one's body first and
+/// its model, tools, tools taken away and sandbox where it names none; the
+/// skills either names follow, each whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
     pub name: String,
@@ -1104,6 +1148,11 @@ pub struct Profile {
     pub path: Option<PathBuf>,
     pub model: Option<String>,
     pub tools: Option<Vec<String>>,
+    /// Its `disallowedTools`: tools its agent goes without, whichever
+    /// gives them, the daemon or its client; a name no tool has is passed
+    /// over. Taken away first, as Claude Code takes them, so one `tools`
+    /// names as well is gone too.
+    pub disallowed_tools: Option<Vec<String>>,
     /// One of [`SANDBOXES`] once composed ([`profile_with`] refuses any
     /// other); [`with_sandbox`] puts a bot's settings in it.
     pub sandbox: Option<String>,
@@ -1118,10 +1167,23 @@ impl Profile {
             path,
             model: front.model.filter(|m| !m.is_empty()),
             tools: front.tools,
+            disallowed_tools: front.disallowed_tools,
             sandbox: front.sandbox.filter(|s| !s.is_empty()),
             body: body.trim().to_owned(),
         }
     }
+
+    /// Whether its agent may have the tool `name`: none its
+    /// `disallowedTools` names.
+    pub fn allows(&self, name: &str) -> bool {
+        allows(self.disallowed_tools.as_deref(), name)
+    }
+}
+
+/// Whether a profile whose `disallowedTools` are `disallowed` lets its
+/// agent have the tool `name`.
+pub fn allows(disallowed: Option<&[String]>, name: &str) -> bool {
+    !disallowed.is_some_and(|taken| taken.iter().any(|tool| tool == name))
 }
 
 /// The sandboxes a profile's `sandbox` names, strictest first: the
@@ -1236,6 +1298,7 @@ fn profile_in(
     role.name = name.to_owned();
     role.model = None;
     role.tools = None;
+    role.disallowed_tools = None;
     role.sandbox = None;
     let mut bodies = Vec::new();
     let shipped = skills;
@@ -1246,6 +1309,7 @@ fn profile_in(
         }
         role.model = profile.model.clone().or(role.model);
         role.tools = profile.tools.clone().or(role.tools);
+        role.disallowed_tools = (profile.disallowed_tools.clone()).or(role.disallowed_tools);
         if let Some(sandbox) = &profile.sandbox {
             if !SANDBOXES.contains(&sandbox.as_str()) {
                 return Err(Failure::Invalid {
@@ -1269,6 +1333,26 @@ fn profile_in(
     }
     role.body = bodies.join("\n\n");
     Ok(Some(role))
+}
+
+/// The `disallowedTools` of the profile `name` in `workspace`, as
+/// [`profile_with`] composes them with what it extends, read without its
+/// body's skills: `None` when it names none. A profile there is none of is
+/// [`Failure::Missing`].
+pub fn disallowed_tools(
+    workspace: &Path,
+    name: &str,
+    builtins: &[(&str, &str)],
+) -> Result<Option<Vec<String>>, Failure> {
+    let Some(chain) = chain(&layers(workspace), name, builtins)? else {
+        return Err(Failure::Missing {
+            name: name.to_owned(),
+            kind: "profile",
+        });
+    };
+    Ok((chain.into_iter().rev()).fold(None, |taken, (profile, _)| {
+        profile.disallowed_tools.or(taken)
+    }))
 }
 
 /// The profiles `name` is built from in `workspace`, by name, itself first
@@ -1902,6 +1986,85 @@ mod tests {
     }
 
     #[test]
+    fn disallowed_tools_read_as_claude_code_writes_them_and_extends_carries_them() {
+        // A comma-separated line, a flow list or `- a` items, as `tools`;
+        // an entry's specifier takes the whole tool away.
+        for text in [
+            "---\ndisallowedTools: memory, commons, Bash(git push *, -f)\n---\n",
+            "---\ndisallowedTools: [memory, 'commons', Bash(git push *)]\n---\n",
+            "---\ndisallowedTools:\n  - memory # notes\n  - \"commons\"\n  - Bash(git push *)\n---\n",
+        ] {
+            let (front, _) = front_matter(text);
+            assert_eq!(
+                front.disallowed_tools,
+                Some(vec!["memory".into(), "commons".into(), "Bash".into()]),
+                "{text}"
+            );
+        }
+        // No key: nothing taken away.
+        let (front, _) = front_matter("---\ntools: [read]\n---\n");
+        assert_eq!(front.disallowed_tools, None);
+
+        let root = temp("disallowed");
+        let agents = root.join(".agents/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("reader.md"),
+            "---\ntools: [read, history, write]\ndisallowedTools: write, memory, commons, follows, automations, nothing_by_this_name\n---\nRead it.",
+        )
+        .unwrap();
+        let reader = profile(&root, "reader").unwrap().unwrap();
+        for tool in ["write", "memory", "commons", "follows", "automations"] {
+            assert!(!reader.allows(tool), "{tool}");
+        }
+        // Taken away first, as Claude Code does: a tool `tools` names too
+        // is gone; the rest stay.
+        assert!(reader.allows("read") && reader.allows("history") && reader.allows("exec"));
+        assert_eq!(
+            disallowed_tools(&root, "reader", &[]).unwrap(),
+            reader.disallowed_tools
+        );
+        // A variant takes them where it names none, and its own stands,
+        // as `tools` does.
+        std::fs::write(
+            agents.join("careful.md"),
+            "---\nextends: reader\n---\nCareful.",
+        )
+        .unwrap();
+        let careful = profile(&root, "careful").unwrap().unwrap();
+        assert_eq!(careful.disallowed_tools, reader.disallowed_tools);
+        assert_eq!(
+            disallowed_tools(&root, "careful", &[]).unwrap(),
+            reader.disallowed_tools
+        );
+        std::fs::write(
+            agents.join("careful.md"),
+            "---\nextends: reader\ndisallowedTools: [commons]\n---\nCareful.",
+        )
+        .unwrap();
+        let careful = profile(&root, "careful").unwrap().unwrap();
+        assert_eq!(careful.disallowed_tools, Some(vec!["commons".to_owned()]));
+        assert!(careful.allows("memory") && !careful.allows("commons"));
+        assert_eq!(
+            disallowed_tools(&root, "careful", &[]).unwrap(),
+            careful.disallowed_tools
+        );
+        // A profile without the key takes nothing away; one there is none
+        // of can't say.
+        std::fs::write(agents.join("plain.md"), "---\ntools: [read]\n---\nPlain.").unwrap();
+        assert_eq!(
+            profile(&root, "plain").unwrap().unwrap().disallowed_tools,
+            None
+        );
+        assert_eq!(disallowed_tools(&root, "plain", &[]).unwrap(), None);
+        assert_eq!(
+            disallowed_tools(&root, "nobody", &[]).unwrap_err().code(),
+            "profile_not_found"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_profile_names_its_sandbox_which_extends_carries_and_never_loosens() {
         let root = temp("sandbox");
         let agents = root.join(".agents/agents");
@@ -2346,6 +2509,7 @@ mod tests {
             path: None,
             model: None,
             tools: None,
+            disallowed_tools: None,
             sandbox: None,
             body: "r".repeat(20_000),
         };
