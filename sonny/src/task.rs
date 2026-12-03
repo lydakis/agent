@@ -934,6 +934,10 @@ fn with_cache(flags: &mut Vec<String>) {
     }
 }
 
+/// What [`told`] gives: the run flags, and its role's sandbox and the
+/// tools it takes away.
+type Told = (Vec<String>, Option<String>, Option<Vec<String>>);
+
 /// The run flags with what `--agents` or `--profile ROLE` would compose
 /// for a task in `dir` given as `--instructions`, with what every task is
 /// told (`task.md`, or the task profile the project `info` or the config
@@ -949,7 +953,7 @@ fn told(
     lead: &Path,
     info: &Value,
     flags: &[&String],
-) -> Result<(Vec<String>, Option<String>, Option<Vec<String>>), String> {
+) -> Result<Told, String> {
     let mut kept = Vec::new();
     let (mut agents, mut profile) = (false, None);
     let mut flags = flags.iter().map(|flag| flag.as_str());
