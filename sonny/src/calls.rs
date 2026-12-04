@@ -1204,6 +1204,12 @@ pub fn declared(name: &str, arguments: &Value, failed: bool) -> Option<Said> {
                 _ => said("Listed automations", ""),
             },
         ),
+        // With no question, it lists what was asked: no card.
+        crate::asks::TOOL if crate::asks::lists(arguments) => Some(match field("read") {
+            Some(id) => said("Read the question", id),
+            None if arguments["open"] == true => said("Listed the open questions", ""),
+            None => said("Listed the questions", ""),
+        }),
         crate::asks::TOOL => {
             let ask = crate::asks::call("", arguments)?;
             let mut said = Said {

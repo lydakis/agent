@@ -82,7 +82,7 @@ pub(crate) fn paged(answer: &mut Value, key: &str, items: Vec<Value>, from: usiz
 
 /// The `from` a tool that pages takes: where its page starts, in the
 /// same words in each.
-fn from_arg() -> Value {
+pub(crate) fn from_arg() -> Value {
     json!({"type": "integer", "minimum": 0, "description": "An answer's next."})
 }
 
@@ -1370,6 +1370,31 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             crate::asks::served_close(arguments, &asker, this)
                 .await
                 .map_err(|e| ("ask_close_refused", e))
+        }
+        // With no question, what was asked: the caller's lead's tree, as
+        // `sonny ask list` reads it from the agent's shell.
+        crate::asks::TOOL if crate::asks::lists(arguments) => {
+            let (_, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
+            let (client, _events) = Client::connect(&socket)
+                .await
+                .map_err(|e| ("ask_list_unread", e.to_string()))?;
+            let listed = crate::asked::served(&client, &caller, arguments).await;
+            client.close().await;
+            listed.map(|listed| listed.to_string()).map_err(|e| {
+                let detail = e.strip_prefix("ask_list_unread: ").unwrap_or(&e);
+                ("ask_list_unread", detail.to_owned())
+            })
+        }
+        crate::asks::TOOL
+            if ["open", "read", "from"]
+                .iter()
+                .any(|f| arguments.get(f).is_some()) =>
+        {
+            Err((
+                "ask_refused",
+                "invalid_arguments: open, read and from list what was asked, with no question"
+                    .into(),
+            ))
         }
         crate::asks::TOOL => {
             // A deadline is a trigger, whose add runs on a runtime of its own.

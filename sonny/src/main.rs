@@ -11877,7 +11877,8 @@ impl App {
         }
         // Words only, the agent's questions are all of its calls drawn,
         // and its plan is the margin's alone.
-        if self.words() && name != asks::TOOL && name != live::TOOL {
+        let asking = name == asks::TOOL && !asks::lists(arguments);
+        if self.words() && !asking && name != live::TOOL {
             if name == plan::TOOL
                 && !failed
                 && let Some(steps) = plan::steps(arguments)
@@ -35237,6 +35238,47 @@ mod tests {
         assert_eq!(buffer[(4, at)].symbol(), "W");
     }
 
+    /// An ask with no question lists what was asked: no card, nothing
+    /// pinned over the composer, as it is taken or from history; words
+    /// only, no row; verbose, a row that says it listed.
+    #[tokio::test]
+    async fn an_ask_that_lists_draws_no_card() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.width = 120;
+        let rows = |app: &App| -> Vec<String> {
+            (app.pending.iter())
+                .map(|line| line.to_string())
+                .filter(|row| !row.trim().is_empty())
+                .collect()
+        };
+        let listing = json!({"open": true});
+        let listed = r#"{"asks": [{"id": "ask:2/c1", "stands": "open", "question": "Ship it?"}]}"#;
+        app.words_only = true;
+        app.commit_call("c1", Some(4), asks::TOOL, &listing, listed, false);
+        app.asked("c1", Some(4), &listing);
+        app.pin_unless_settled(&asks::id(4, "c1"));
+        assert!(rows(&app).is_empty(), "{:?}", rows(&app));
+        app.words_only = false;
+        app.verbose = true;
+        app.commit_call(
+            "c2",
+            Some(4),
+            asks::TOOL,
+            &json!({}),
+            r#"{"asks": []}"#,
+            false,
+        );
+        app.asked("c2", Some(4), &json!({}));
+        assert!(app.asks.is_empty() && app.cards.is_empty());
+        assert!(app.asking().is_none());
+        let rows = rows(&app);
+        assert!(
+            rows.iter().any(|row| row.contains("Listed the questions")),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains('?')), "{rows:?}");
+    }
+
     #[tokio::test]
     async fn words_only_draws_what_was_said_and_none_of_the_steps() {
         let client = daemon_answering(|asked| {
@@ -42359,7 +42401,8 @@ mod tests {
             fleet.doing["calc.new"], "needs you",
             "the person's words leave its question open"
         );
-        let ask = json!({"name": "ask", "call_id": "q2", "arguments": "{}"});
+        let ask =
+            json!({"name": "ask", "call_id": "q2", "arguments": r#"{"question": "Ship it?"}"#});
         fleet.event(&event("tool_started", 3, ask));
         assert_eq!(fleet.doing["calc.new"], "needs you");
         fleet.event(&event("tool_completed", 3, json!({"call_id": "q2"})));
@@ -42395,7 +42438,8 @@ mod tests {
         let event = |kind: &str, turn: i64, data: Value| json!({"event": kind, "bot": "calc.new", "turn": turn, "data": data});
         let asking = |fleet: &Fleet| fleet.needs.asks().any(|(bot, _)| bot == "calc.new");
         fleet.event(&event("accepted", 3, json!({})));
-        let ask = json!({"name": "ask", "call_id": "q2", "arguments": "{}"});
+        let ask =
+            json!({"name": "ask", "call_id": "q2", "arguments": r#"{"question": "Ship it?"}"#});
         fleet.event(&event("tool_started", 3, ask.clone()));
         fleet.event(&event("tool_completed", 3, json!({"call_id": "q2"})));
         // Not read yet: the question it had open stays shown meanwhile,
@@ -42412,7 +42456,7 @@ mod tests {
         fleet.event(&event(
             "tool_started",
             3,
-            json!({"name": "ask", "call_id": "q3", "arguments": "{}"}),
+            json!({"name": "ask", "call_id": "q3", "arguments": r#"{"question": "Tag it?"}"#}),
         ));
         fleet.event(&event("tool_completed", 3, json!({"call_id": "q3"})));
         fleet.rescan(&Arc::new(tokio::sync::Notify::new())).await;

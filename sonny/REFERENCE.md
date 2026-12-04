@@ -1447,7 +1447,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 ### Tasks, decisions (`ask`), and action steps
 
 - **Worktree tasks (`start_task` / `remove_task`):** Each task gets its own git worktree (`agent/NAME`), runs `.agents/setup` if present, rewrites lead-folder paths to its worktree, and stays under `[sonny] task_worktrees` (15 by default; oldest idle clean folders prune automatically). Tasks can spawn helpers up to `[daemon] depth` generations (default `2`).
-- **Decision cards (`ask`):** Presents 2–4 Markdown options with what each means, a recommendation, and whether it is a one-way door (`one_way`). One that can be undone goes on with the recommendation once `[sonny] ask_wait_minutes` passes (60 by default; 0 goes on at once); a one-way door waits, with a reminder at that time. Type a number, click an option, or type your own words; press `Esc` to set open questions aside and write freely. Agents check recent answers with `sonny ask list` and settle superseded cards with `close_ask`.
+- **Decision cards (`ask`):** Presents 2–4 Markdown options with what each means, a recommendation, and whether it is a one-way door (`one_way`). One that can be undone goes on with the recommendation once `[sonny] ask_wait_minutes` passes (60 by default; 0 goes on at once); a one-way door waits, with a reminder at that time. Type a number, click an option, or type your own words; press `Esc` to set open questions aside and write freely. Agents check recent answers by calling `ask` with no question (`sonny ask list` from a shell) and settle superseded cards with `close_ask`.
 - **Human-only steps (`ask` with no options):** The line to run (e.g., an interactive login) is in the card's why as a code block. Run it inside Sonny with `!COMMAND` while the card is focused to share output and answer the card in one step, or say in words how it went.
 
 ![Three decisions: one the lead goes ahead with meanwhile, one that goes ahead at 21:17 unless you pick, and one that waits for you with a reminder](../docs/sonny/ask-meanwhile.png)
@@ -2302,12 +2302,17 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   answered (`✓` and the answer) or withdrawn (a muted `–` and why), and a
   settled card folds to its question and that row until a click on the
   question opens it. A pick of yours on a withdrawn card, or on one the
-  agent closed for you, still answers it. Before it asks, an agent runs
-  `sonny ask list`: the newest 20 questions its lead's agents asked in the
-  last week, each with who asked it, when, what a yes covers, and where it stands (`--before NODE` for older
-  ones, `--all` for every agent, `--json`), so it goes with an answer you
-  already gave instead of asking again; the agent reads and decides, and
-  nothing matches wording. The lead does not wait on you blindly: each
+  agent closed for you, still answers it. Before it asks, an agent calls
+  `ask` with no question: every question its lead's agents asked in the
+  last week, a line each, newest first, with who asked it, when and where
+  it stands (`open` for those still open, `read ID` for one whole, with
+  what a yes covers; `from` pages, as other tools' lists do), so it goes
+  with an answer you already gave instead of asking again; the agent
+  reads and decides, and nothing matches wording. Such a call draws no
+  card, only a `Listed the questions` row in the verbose view. From a
+  shell, `sonny ask list` gives the newest 20 (`--before NODE` for older
+  ones, `--open` for every one still open, `--all` for every agent,
+  `--json`). The lead does not wait on you blindly: each
   ask says whether it is a one-way door (`one_way`), and the card's last
   row says what that means. One that can be undone goes on with the
   option it recommends once your wait passes (`Goes with 2 at 21:30

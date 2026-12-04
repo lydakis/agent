@@ -1,13 +1,17 @@
-//! `sonny ask list`: the questions a lead's agents asked lately, newest
-//! first, each with where it stands, so an agent about to ask sees whether
-//! one of them asked it already or the person settled it. The agent reads
-//! and decides; nothing here matches wording.
+//! The questions a lead's agents asked lately, newest first, each with
+//! where it stands, so an agent about to ask sees whether one of them
+//! asked it already or the person settled it: the `ask` tool called with
+//! no question ([`served`]), and `sonny ask list`. The agent reads and
+//! decides; nothing here matches wording.
 //!
 //! The tree is the lead the calling agent's line leads to and every agent
-//! made under it (`--all`: every agent). Node IDs grow along every
-//! history, so an agent whose newest node is older than the last question
+//! made under it (`--all`: every agent). Each history is read no further
+//! back than a week. The tool, and `--open`, read the week once and list
+//! every question it holds, or every one still open; `sonny ask list`
+//! alone lists the newest [`LISTED`], and as node IDs grow along every
+//! history, an agent whose newest node is older than the last question
 //! kept holds none newer and is not read, and each history is read only
-//! down to that question, and no further back than a week.
+//! down to that question.
 use crate::asks::{Ask, Asked, State};
 use agent_client::Client;
 use serde_json::{Value, json};
@@ -39,6 +43,8 @@ struct Asking {
     all: bool,
     before: Option<i64>,
     json: bool,
+    /// Only the questions still open, every one of them.
+    open: bool,
 }
 
 fn parse(args: &[String]) -> Result<Asking, String> {
@@ -48,6 +54,7 @@ fn parse(args: &[String]) -> Result<Asking, String> {
         match arg.as_str() {
             "--all" => asking.all = true,
             "--json" => asking.json = true,
+            "--open" => asking.open = true,
             "--before" => {
                 let node = args.next().and_then(|n| n.parse::<i64>().ok());
                 asking.before = Some(node.ok_or("--before takes the number a list ended at")?);
@@ -58,7 +65,7 @@ fn parse(args: &[String]) -> Result<Asking, String> {
     Ok(asking)
 }
 
-const USAGE: &str = "usage: sonny ask list [--all] [--before NODE] [--json]";
+const USAGE: &str = "usage: sonny ask list [--all] [--open] [--before NODE] [--json]";
 
 /// `sonny ask list`, run from an agent's shell (or, outside one, for
 /// every agent).
@@ -80,7 +87,7 @@ pub fn cli(args: &[String]) -> i32 {
             0
         }
         Ok((found, next)) => {
-            print!("{}", text(&found, next, asking.all));
+            print!("{}", text(&found, next, &asking));
             0
         }
         Err(error) => {
@@ -98,7 +105,74 @@ async fn list(caller: Option<&str>, asking: &Asking) -> Result<(Vec<Found>, Opti
         (Some(caller), false) => tree(&client, caller).await?,
         _ => every(&client).await?,
     };
-    newest(&client, bots, asking.before).await
+    let kept = match asking.open {
+        true => Kept::OPEN,
+        false => Kept::NEWEST,
+    };
+    newest(&client, bots, asking.before, kept).await
+}
+
+/// What a list keeps of the questions it reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Kept {
+    /// The most it lists, the newest, with where a next list starts; none
+    /// lists every one, from one read of the week.
+    most: Option<usize>,
+    /// Only those still open.
+    open: bool,
+}
+
+impl Kept {
+    const NEWEST: Kept = Kept {
+        most: Some(LISTED),
+        open: false,
+    };
+    const EVERY: Kept = Kept {
+        most: None,
+        open: false,
+    };
+    const OPEN: Kept = Kept {
+        most: None,
+        open: true,
+    };
+}
+
+/// The answer to an `ask` call with no question, from `caller`: the
+/// questions its lead's agents asked this week, a line each, newest
+/// first, as every tool that lists pages them ([`crate::served::paged`]),
+/// `open` keeping those still open; `read` one whole, as `--json` gives
+/// it.
+pub async fn served(client: &Client, caller: &str, arguments: &Value) -> Result<Value, String> {
+    let bots = tree(client, caller).await?;
+    let read = arguments["read"].as_str().map(str::trim);
+    let kept = match arguments["open"] == true && read.is_none() {
+        true => Kept::OPEN,
+        false => Kept::EVERY,
+    };
+    let (found, _) = newest(client, bots, None, kept).await?;
+    if let Some(id) = read {
+        let found = (found.iter().find(|found| found.ask.id == id))
+            .ok_or_else(|| format!("no question {id} this week by your lead's agents"))?;
+        return Ok(to_json(found));
+    }
+    let now = now_ms();
+    let lines = found.iter().map(|found| line(found, now)).collect();
+    let from = arguments["from"].as_u64().unwrap_or(0) as usize;
+    let mut said = json!({});
+    crate::served::paged(&mut said, "asks", lines, from, crate::served::PAGE_BYTES);
+    Ok(said)
+}
+
+/// The most of where a question stands that its line says: `read` says
+/// the rest.
+const STANDS_CHARS: usize = 160;
+
+/// A question's line in the tool's list: its ID, the agent that asked it,
+/// how long ago, where it stands and the question.
+fn line(found: &Found, now: i64) -> Value {
+    let stands = crate::lookout::sources::cut(&stands(found), STANDS_CHARS);
+    json!({"id": found.ask.id, "bot": found.bot, "asked": found.written_ms.map(|ms| ago(ms, now)),
+        "stands": stands, "question": found.ask.question})
 }
 
 /// The agents of `caller`'s lead's tree: the lead its line leads to, or
@@ -168,12 +242,13 @@ async fn every(client: &Client) -> Result<Vec<Value>, String> {
     }
 }
 
-/// The newest [`LISTED`] questions `bots` put before node `before`, and
-/// where a next list starts when there may be more.
+/// The questions `bots` put before node `before`, newest first, as `kept`
+/// keeps them, and where a next list starts when there may be more.
 async fn newest(
     client: &Client,
     mut bots: Vec<Value>,
     before: Option<i64>,
+    kept_as: Kept,
 ) -> Result<(Vec<Found>, Option<i64>), String> {
     // Newest history first, so the reading can stop at the first agent
     // with nothing newer than what it keeps.
@@ -182,37 +257,42 @@ async fn newest(
     let mut kept: Vec<Found> = Vec::new();
     let mut more = false;
     for bot in &bots {
-        let floor = floor(&kept);
+        let floor = floor(&kept, kept_as);
         if floor.is_some_and(|floor| bot["head"].as_i64() < Some(floor)) {
             more = true;
             break;
         }
         let name = bot["name"].as_str().unwrap_or_default();
-        let (found, past) = asked(client, name, floor, before).await?;
+        let (found, past) = asked(client, name, floor, before, kept_as).await?;
         more |= past;
         for mut found in found {
             found.bot_id = bot["bot_id"].as_i64().unwrap_or(i64::MAX);
             keep(&mut kept, found);
         }
-        more |= trim(&mut kept);
+        more |= trim(&mut kept, kept_as);
+    }
+    // Only once each shared question is its first agent's, as answered
+    // there: a fork may hold it open still.
+    if kept_as.open {
+        kept.retain(|found| found.state == State::Open);
     }
     let next = more.then(|| kept.last().map(|found| found.node)).flatten();
     Ok((kept, next))
 }
 
-/// `kept` newest first and cut to [`LISTED`] questions, and whether any
-/// were cut. A node's questions stay together, one more or less, as the
-/// next list starts before a node: an Anthropic message holds every call
-/// it made.
-fn trim(kept: &mut Vec<Found>) -> bool {
+/// `kept` newest first and cut to the most `kept_as` lists, and whether
+/// any were cut. A node's questions stay together, one more or less, as
+/// the next list starts before a node: an Anthropic message holds every
+/// call it made.
+fn trim(kept: &mut Vec<Found>, kept_as: Kept) -> bool {
     kept.sort_by_key(|found| std::cmp::Reverse(found.node));
-    let Some(edge) = kept.get(LISTED - 1).map(|found| found.node) else {
+    let Some(most) = kept_as.most else {
         return false;
     };
-    let whole = LISTED
-        + (kept[LISTED..].iter())
-            .take_while(|f| f.node == edge)
-            .count();
+    let Some(edge) = kept.get(most - 1).map(|found| found.node) else {
+        return false;
+    };
+    let whole = most + (kept[most..].iter()).take_while(|f| f.node == edge).count();
     let cut = whole < kept.len();
     kept.truncate(whole);
     cut
@@ -231,22 +311,24 @@ fn keep(kept: &mut Vec<Found>, found: Found) {
 }
 
 /// The node of the oldest question kept once the list is full: nothing
-/// older makes it.
-fn floor(kept: &[Found]) -> Option<i64> {
-    (kept.len() >= LISTED)
+/// older makes it. A list of every one is never full.
+fn floor(kept: &[Found], kept_as: Kept) -> Option<i64> {
+    (kept_as.most.is_some_and(|most| kept.len() >= most))
         .then(|| kept.last().map(|found| found.node))
         .flatten()
 }
 
 /// The questions `bot` put from node `floor` on and before node `before`,
-/// newest first, about [`LISTED`] and a node's whole, and whether it holds
-/// more. The floor's own node is read too: a fork read first may keep a
-/// question it shares with its source, which [`keep`] gives the source.
+/// newest first, about the most `kept` lists and a node's whole, and
+/// whether it holds more. The floor's own node is read
+/// too: a fork read first may keep a question it shares with its source,
+/// which [`keep`] gives the source.
 async fn asked(
     client: &Client,
     bot: &str,
     floor: Option<i64>,
     before: Option<i64>,
+    kept: Kept,
 ) -> Result<(Vec<Found>, bool), String> {
     let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
     let since = now_ms() - LATELY_MS;
@@ -304,7 +386,9 @@ async fn asked(
                 }
                 // A node's questions stay together, a script's at its
                 // call's node too, as the next list starts before a node.
-                if found.len() >= LISTED && found.last().is_some_and(|last| last.node != node) {
+                if kept.most.is_some_and(|most| found.len() >= most)
+                    && found.last().is_some_and(|last| last.node != node)
+                {
                     return Ok((found, true));
                 }
                 for (ask, state) in asks {
@@ -361,7 +445,10 @@ fn now_ms() -> i64 {
 
 /// The list as an agent reads it: per question its agent, ID, age and
 /// where it stands, then the question and its options.
-fn text(found: &[Found], next: Option<i64>, all: bool) -> String {
+fn text(found: &[Found], next: Option<i64>, asking: &Asking) -> String {
+    if found.is_empty() && asking.open {
+        return "No open questions asked lately.\n".into();
+    }
     if found.is_empty() {
         return "No questions asked lately.\n".into();
     }
@@ -397,7 +484,7 @@ fn text(found: &[Found], next: Option<i64>, all: bool) -> String {
         }
     }
     if let Some(next) = next {
-        let all = if all { " --all" } else { "" };
+        let all = if asking.all { " --all" } else { "" };
         out += &format!("More: sonny ask list{all} --before {next}\n");
     }
     out
@@ -509,7 +596,7 @@ mod tests {
             ),
             found("calc.lead", 7, State::Withdrawn("no longer needed".into())),
         ];
-        let text = text(&listed, Some(7), false);
+        let text = text(&listed, Some(7), &Asking::default());
         assert!(text.starts_with("calc.fix  ask:12/c1  3h ago  open\n  Bump the major version?\n  1 Bump it · 2 Keep 0.x (recommends 1)\n"), "{text}");
         assert!(text.contains("calc.lead  ask:9/c1  3h ago  answered in their words, going with Keep 0.x: they said keep it\n"), "{text}");
         assert!(text.contains("withdrawn: no longer needed\n"), "{text}");
@@ -525,8 +612,15 @@ mod tests {
         assert_eq!(asked["recommended"], 1);
         // A list of every agent goes on as one; a yes says what it covers.
         assert!(
-            super::text(&listed, Some(7), true)
-                .ends_with("More: sonny ask list --all --before 7\n")
+            super::text(
+                &listed,
+                Some(7),
+                &Asking {
+                    all: true,
+                    ..Asking::default()
+                }
+            )
+            .ends_with("More: sonny ask list --all --before 7\n")
         );
         let mut approving = found("calc.fix", 12, State::Answered("Bump it".into()));
         approving.ask.covers = Some(crate::asks::Covers {
@@ -534,7 +628,7 @@ mod tests {
             target: "calc#4".into(),
             revision: Some("3f2a9c1".into()),
         });
-        let shown = super::text(std::slice::from_ref(&approving), None, false);
+        let shown = super::text(std::slice::from_ref(&approving), None, &Asking::default());
         assert!(
             shown.contains("  covers: merge · calc#4 · at 3f2a9c1\n"),
             "{shown}"
@@ -554,9 +648,18 @@ mod tests {
         crate::tests::daemon_answering(move |request| {
             let held = (histories.iter()).find(|(bot, _)| bot["name"] == request["bot"]);
             match request["op"].as_str() {
+                Some("inspect") => held.map(|(bot, _)| bot.clone()).unwrap_or_default(),
+                // The agents one made, when asked for those.
                 Some("bots") => {
-                    json!({"bots": histories.iter().map(|(bot, _)| bot.clone()).collect::<Vec<_>>(),
-                        "next_after": null})
+                    let made = |bot: &Value| {
+                        request["created_by_id"].is_null()
+                            || bot["created_by_id"] == request["created_by_id"]
+                    };
+                    let bots: Vec<Value> = (histories.iter())
+                        .map(|(bot, _)| bot.clone())
+                        .filter(made)
+                        .collect();
+                    json!({"bots": bots, "next_after": null})
                 }
                 Some("history_nodes") => {
                     let least = request["min_node"].as_i64().unwrap_or(0);
@@ -633,12 +736,16 @@ mod tests {
         history.extend(asking(10, 10, "o"));
         let bot = json!({"name": "calc.lead", "bot_id": 1, "head": 137});
         let client = daemon_holding(vec![(bot.clone(), history)]).await;
-        let (found, next) = newest(&client, vec![bot.clone()], None).await.unwrap();
+        let (found, next) = newest(&client, vec![bot.clone()], None, Kept::NEWEST)
+            .await
+            .unwrap();
         let ids: Vec<&str> = found.iter().map(|f| f.ask.id.as_str()).collect();
         assert_eq!(ids.len(), 21);
         assert_eq!(&ids[19..], ["ask:50/p", "ask:50/q"]);
         assert_eq!(next, Some(50));
-        let (found, next) = newest(&client, vec![bot], next).await.unwrap();
+        let (found, next) = newest(&client, vec![bot], next, Kept::NEWEST)
+            .await
+            .unwrap();
         let ids: Vec<&str> = found.iter().map(|f| f.ask.id.as_str()).collect();
         assert_eq!((ids, next), (vec!["ask:10/o"], None));
     }
@@ -664,9 +771,15 @@ mod tests {
             json!({"name": "calc.lead", "bot_id": 1, "head": 5}),
         ];
         let client = daemon_holding(vec![(bots[0].clone(), fork), (bots[1].clone(), source)]).await;
-        let (found, _) = newest(&client, bots, None).await.unwrap();
+        let (found, _) = newest(&client, bots.clone(), None, Kept::NEWEST)
+            .await
+            .unwrap();
         let last = found.last().unwrap();
         assert_eq!(found.len(), 20);
+        // Open in the fork, answered in its source: not open.
+        let (open, _) = newest(&client, bots, None, Kept::OPEN).await.unwrap();
+        assert_eq!(open.len(), 19);
+        assert!(open.iter().all(|found| found.ask.id != "ask:1/s"));
         assert_eq!(
             (last.bot.as_str(), last.ask.id.as_str()),
             ("calc.lead", "ask:1/s")
@@ -674,8 +787,122 @@ mod tests {
         assert_eq!(last.state, State::Answered("Keep 0.x".into()));
     }
 
+    /// The person's answer to `ask`, picking `option`, as an entry.
+    fn answering(ask: &str, option: &str) -> Value {
+        let ask = crate::asks::call(ask, &arguments()).unwrap();
+        json!({"from": null, "origin": null, "item": {"role": "user",
+            "content": [{"type": "input_text", "text": crate::asks::answer(&ask, option)}]}})
+    }
+
+    /// A lead and its task: the task asked 22 questions lately, each
+    /// answered; the lead one it withdrew and, before them all, one still
+    /// open.
+    async fn a_busy_tree() -> (std::sync::Arc<Client>, Vec<Value>) {
+        let mut task = Vec::new();
+        for n in (0..22).rev() {
+            let (node, turn) = (200 + 3 * n, 200 + n);
+            task.push((node + 2, turn, answering(&crate::asks::id(turn, "c"), "1")));
+            task.extend(asking(node, turn, "c"));
+        }
+        let close = json!({"id": "ask:50/w", "outcome": "withdrawn", "note": "moot"});
+        let mut lead = vec![
+            (
+                53,
+                51,
+                json!({"item": {"type": "function_call_output", "call_id": "k",
+                    "output": "closed"}}),
+            ),
+            (
+                52,
+                51,
+                json!({"item": {"type": "function_call", "name": crate::asks::CLOSE,
+                    "call_id": "k", "arguments": close.to_string()}}),
+            ),
+        ];
+        lead.extend(asking(50, 50, "w"));
+        lead.extend(asking(10, 10, "o"));
+        let bots = vec![
+            json!({"name": "calc.lead", "bot_id": 1, "head": 53}),
+            json!({"name": "calc.fix", "bot_id": 2, "head": 265, "created_by": "calc.lead",
+                "created_by_id": 1}),
+        ];
+        let histories = vec![(bots[0].clone(), lead), (bots[1].clone(), task)];
+        (daemon_holding(histories).await, bots)
+    }
+
+    /// Past the newest 20, an old question still open is listed by a list
+    /// of the open ones, all at once; those answered or withdrawn are not.
+    #[tokio::test]
+    async fn open_lists_every_open_question_of_the_week_at_once() {
+        let (client, bots) = a_busy_tree().await;
+        let (found, next) = newest(&client, bots.clone(), None, Kept::NEWEST)
+            .await
+            .unwrap();
+        assert_eq!((found.len(), next.is_some()), (20, true));
+        assert!(found.iter().all(|found| found.ask.id != "ask:10/o"));
+        let (found, next) = newest(&client, bots.clone(), None, Kept::OPEN)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = found.iter().map(|f| f.ask.id.as_str()).collect();
+        assert_eq!((ids, next), (vec!["ask:10/o"], None));
+        let (found, next) = newest(&client, bots, None, Kept::EVERY).await.unwrap();
+        assert_eq!((found.len(), next), (24, None));
+        let withdrawn = found.iter().find(|f| f.ask.id == "ask:50/w").unwrap();
+        assert_eq!(withdrawn.state, State::Withdrawn("moot".into()));
+        assert_eq!(
+            text(
+                &[],
+                None,
+                &Asking {
+                    open: true,
+                    ..Asking::default()
+                }
+            ),
+            "No open questions asked lately.\n"
+        );
+    }
+
+    /// The `ask` tool with no question lists the caller's lead's tree a
+    /// line each, newest first, as every tool that lists pages; open keeps
+    /// the open ones and read shows one whole.
+    #[tokio::test]
+    async fn the_ask_tool_with_no_question_lists_what_was_asked() {
+        let (client, _) = a_busy_tree().await;
+        let listed = served(&client, "calc.fix", &json!({})).await.unwrap();
+        let asks = listed["asks"].as_array().unwrap();
+        assert_eq!((asks.len(), &listed["next"]), (24, &Value::Null));
+        assert_eq!(
+            asks[0],
+            json!({"id": "ask:221/c", "bot": "calc.fix", "asked": "now",
+                "stands": "answered: Bump it", "question": "Bump it?"})
+        );
+        assert_eq!(asks[22]["stands"], "withdrawn: moot");
+        let open = served(&client, "calc.lead", &json!({"open": true}))
+            .await
+            .unwrap();
+        assert_eq!(open["asks"].as_array().unwrap().len(), 1);
+        assert_eq!(open["asks"][0]["id"], "ask:10/o");
+        assert_eq!(open["asks"][0]["stands"], "open");
+        let read = served(&client, "calc.fix", &json!({"read": "ask:50/w"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            (&read["state"], &read["note"]),
+            (&json!("withdrawn"), &json!("moot"))
+        );
+        assert_eq!(read["options"][1]["label"], "Keep 0.x");
+        let unknown = served(&client, "calc.fix", &json!({"read": "ask:9/z"})).await;
+        assert!(unknown.unwrap_err().contains("ask:9/z"));
+        // A page holds what fits, and says where the rest start.
+        let paged = served(&client, "calc.fix", &json!({"from": 23}))
+            .await
+            .unwrap();
+        assert_eq!(paged["asks"].as_array().unwrap().len(), 1);
+        assert_eq!(paged["asks"][0]["id"], "ask:10/o");
+    }
+
     fn text_of_none() -> String {
-        text(&[], None, false)
+        text(&[], None, &Asking::default())
     }
 
     #[test]
@@ -683,8 +910,11 @@ mod tests {
         let kept: Vec<Found> = (0..LISTED as i64)
             .map(|n| found("a", 100 - n, State::Open))
             .collect();
-        assert_eq!(floor(&kept), Some(100 - LISTED as i64 + 1));
-        assert_eq!(floor(&kept[1..]), None);
+        assert_eq!(floor(&kept, Kept::NEWEST), Some(100 - LISTED as i64 + 1));
+        assert_eq!(floor(&kept[1..], Kept::NEWEST), None);
+        // A list of every one, or every open one, reads the whole week.
+        assert_eq!(floor(&kept, Kept::EVERY), None);
+        assert_eq!(floor(&kept, Kept::OPEN), None);
     }
 
     #[test]
@@ -713,7 +943,15 @@ mod tests {
             Ok(Asking {
                 all: true,
                 before: Some(42),
-                json: true
+                json: true,
+                open: false,
+            })
+        );
+        assert_eq!(
+            parse(&args(&["--open"])),
+            Ok(Asking {
+                open: true,
+                ..Asking::default()
             })
         );
         assert!(parse(&args(&["--before"])).is_err());

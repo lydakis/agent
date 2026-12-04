@@ -2532,7 +2532,8 @@ impl View {
                     let key = (name.to_owned(), turn, call.to_owned());
                     self.bookings.insert(key, booking);
                 }
-                if tool == crate::asks::TOOL && own && !waiting {
+                if tool == crate::asks::TOOL && own && !waiting && !crate::asks::lists_started(data)
+                {
                     let said = format!("? {} asks you", self.short(at));
                     self.say(now, said, Some(NEEDS), &[at]);
                 }
