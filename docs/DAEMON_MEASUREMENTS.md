@@ -15474,3 +15474,30 @@ alternating branch and main.
 - The store is 1.1 MB larger, the 30,000 kept steps.
 - Writing each daemon step as it ended, an earlier layout, cost 3 to 9% at
   this load, about 7 µs of writer time per extra statement.
+
+## Replies the output limit cuts short, kept and marked (Dec 3 feedback, item 11)
+
+A cut reply is kept, its calls answered unrun in the same commit, and the
+turn counts it (`turns.cut`). On the hot path a round's commit gains one
+parameter in its `turns` update and nothing else; a cut writes its mark,
+answers and note only when the model's output limit cut the reply. Screened
+here as the Perf workflow screens a pull request (`bench/perf_gate.py`), a
+4-CPU Linux container, branch and main alternated two rounds.
+
+| Bench | Measure | Main | Branch | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 40.143 | 39.401 | -1.8% |
+| admission | burst submit p99, ms | 6.524 | 6.442 | -1.2% |
+| completion | release to terminal p99, ms | 14.707 | 13.027 | -11.4% |
+| footprint | idle RSS, MiB | 18.465 | 18.416 | -0.3% |
+| footprint | per idle bot, KiB | 1.896 | 2.0 | +5.5% |
+| footprint | RSS after a turn each, MiB | 36.43 | 35.879 | -1.5% |
+| footprint | CPU per turn, ms | 0.885 | 0.896 | +1.2% |
+| footprint | written to disk per turn, KiB | 46.096 | 43.932 | -4.7% |
+| lifecycle | CPU, s | 0.6 | 0.605 | +0.8% |
+| lifecycle | p95 turn, ms | 615.465 | 590.931 | -4.0% |
+| lifecycle | peak RSS, MiB | 28.619 | 28.705 | +0.3% |
+
+- Store jobs per turn are 6.01 on both, so no turn does more store work.
+- Every move is inside run-to-run spread. Per idle bot reads 1.82 to 2.01
+  KiB across both sides' runs.

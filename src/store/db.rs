@@ -11466,10 +11466,11 @@ impl Database {
             .execute_batch("ROLLBACK TO trial; RELEASE trial")?;
         tried
     }
-    /// Tell the model its reply was cut short by its own output cap, after
-    /// a reply with no calls was kept so: a strict steer for this turn from
-    /// the `limit` origin whose words are `{"cut":facts}`, which the next
-    /// boundary takes, so the turn goes on.
+    /// Tell the model its reply was cut short by its own output cap, as a
+    /// reply with no calls is kept so, in the same commit (see
+    /// [`Database::atomic`]): a strict steer for this turn from the `limit` origin
+    /// whose words are `{"cut":facts}`, which the next boundary takes, so
+    /// the turn goes on.
     pub fn cut_note(&mut self, turn: i64, facts: &Value) -> Result<()> {
         let bot = self.active(turn)?;
         let rounds: i64 =

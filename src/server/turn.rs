@@ -4229,17 +4229,43 @@ impl Turn {
             let limit = accounting.limit.take();
             wrapped |= limit.is_some_and(|limit| limit != Limit::Rounds);
             let appended_facts = facts.clone();
+            // A cut reply that called nothing and does not end the turn is
+            // told to the model in a note committed with it, so a restart
+            // between the two never keeps the reply without the note. What
+            // was kept beside the reply stays there: it can be as long as
+            // the reply.
+            let note = (facts.as_ref())
+                .filter(|_| calls.is_empty() && drops < self.settings().max_drops())
+                .map(|facts| {
+                    let mut note = facts.clone();
+                    if let Some(note) = note.as_object_mut() {
+                        note.remove("arguments");
+                        note.remove("thinking");
+                    }
+                    note
+                });
+            let noted = note.is_some();
             let append = self.store.op("append", move |db| {
-                let entries = db.append_under(
-                    turn,
-                    items,
-                    &calls,
-                    usage.as_ref(),
-                    &rules,
-                    limit,
-                    added,
-                    appended_facts.as_ref(),
-                )?;
+                let append = |db: &mut Database| {
+                    db.append_under(
+                        turn,
+                        items,
+                        &calls,
+                        usage.as_ref(),
+                        &rules,
+                        limit,
+                        added,
+                        appended_facts.as_ref(),
+                    )
+                };
+                let entries = match &note {
+                    None => append(db)?,
+                    Some(note) => db.atomic(|db| {
+                        let entries = append(db)?;
+                        db.cut_note(turn, note)?;
+                        Ok(entries)
+                    })?,
+                };
                 if let Some((bytes, tokens)) = sent {
                     db.record_sent(&name, bytes, tokens)?;
                 }
@@ -4310,8 +4336,9 @@ impl Turn {
             // A cut reply: its calls were answered unrun as it was kept.
             // The cap cutting `max_drops` replies in a row ends the turn on
             // the last, each costing a whole reply's output; before then
-            // one that called nothing is told to the model, in a note the
-            // next boundary takes, and the turn goes on as after calls.
+            // one that called nothing was told to the model in the note
+            // committed with it, which the next boundary takes, and the
+            // turn goes on as after calls.
             if let Some(mut cut) = cut {
                 // What was kept beside the reply stays there: it can be as
                 // long as the reply.
@@ -4322,11 +4349,7 @@ impl Turn {
                 if drops >= self.settings().max_drops() {
                     return Err(cut);
                 }
-                if response.calls.is_empty() {
-                    let note = Value::Object(cut.facts.as_deref().cloned().unwrap_or_default());
-                    self.store
-                        .op("cut_note", move |db| db.cut_note(turn, &note))
-                        .await?;
+                if noted {
                     self.steers.store(true, Relaxed);
                 }
                 last = if installed {
