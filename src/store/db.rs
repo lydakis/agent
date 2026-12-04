@@ -4465,7 +4465,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 118;
+    pub const SCHEMA: i32 = 119;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -4923,6 +4923,7 @@ impl Database {
                 step TEXT, tool TEXT NOT NULL, kind TEXT, place TEXT, approved TEXT NOT NULL,
                 access TEXT NOT NULL, ms INTEGER, outcome TEXT NOT NULL, preview TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS audit_person ON audit(id,bot) WHERE approved='person';
+            CREATE INDEX IF NOT EXISTS audit_tool ON audit(tool,id);
             CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY AUTOINCREMENT, turn INTEGER NOT NULL REFERENCES turns(id),
                 call_id TEXT NOT NULL, name TEXT NOT NULL, node INTEGER NOT NULL, request INTEGER NOT NULL,
                 announced_ms INTEGER NOT NULL, gates TEXT NOT NULL, verdicts TEXT, arguments TEXT NOT NULL, asked TEXT,
@@ -24390,6 +24391,8 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
              CREATE INDEX IF NOT EXISTS stepped_calls_turn ON stepped_calls(turn);",
         )?;
     }
+    // 118 -> 119: the audit trail read by tool; the index is in the shared
+    // DDL.
 
     Ok(())
 }
