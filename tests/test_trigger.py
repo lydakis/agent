@@ -157,9 +157,9 @@ class TriggerFireTests(ModelFixture):
             self.assertEqual(item['origin'], 'automation')
         finally:
             connection.close()
-        # A working bot is not interrupted: the fire waits behind its work,
-        # as anacron runs a missed job once, and one fire of the trigger at
-        # a time waits there.
+        # A working bot is not interrupted: the fire waits for its turn's
+        # next step, as a note does, and one fire of the trigger at a time
+        # waits there, as anacron runs a missed job once.
         self.model.release_headers = threading.Event()
         self.model.all_streaming = self.model.release_headers
         self.addCleanup(self.model.release_headers.set)
@@ -173,16 +173,26 @@ class TriggerFireTests(ModelFixture):
         self.assertEqual(again['last']['outcome'], 'skipped', again)
         self.model.release_headers.set()
         busy = next(t['turn'] for t in self.turns('p.task') if t['prompt_preview'] == 'gate')
-        self.agent('wait', '--store', str(self.store), f"p.task/{late['last']['turn']}")
+        self.agent('wait', '--store', str(self.store), f"p.task/{busy}")
+        # The turn at work took it in: a turn that never ends, taking notes,
+        # would never let a fire queued behind it start.
+        self.assertEqual(self.taken_by('p.task', late['last']['turn']), busy)
         turns = self.turns('p.task')
-        waited = next(t for t in turns if t['turn'] == late['last']['turn'])
-        self.assertGreater(waited['turn'], busy)
-        self.assertEqual(waited['status'], 'completed')
         # The skipped fires start no turn and leave no note: the waiting
-        # turn already carries what they were for, and a "not sent" note
+        # fire already carries what they were for, and a "not sent" note
         # read as the fire never waking the bot (H18).
-        self.assertEqual(len(turns), 4)
+        self.assertEqual(len(turns), 3)
         self.assertFalse(any('not sent' in t['prompt_preview'] for t in turns), turns)
+
+    def taken_by(self, bot, message):
+        """The turn that took `message` in, as the daemon lists it."""
+        connection = Connection(str(self.store) + '.sock')
+        try:
+            sent = connection.request('messages', bot=bot, after=message - 1, limit=1)['result']['messages'][0]
+        finally:
+            connection.close()
+        self.assertEqual((sent['message'], sent['status']), (message, 'taken'), sent)
+        return sent['turn']
 
     def test_a_recurring_fire_waits_for_its_first_interval(self):
         self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
@@ -217,8 +227,9 @@ class TriggerFireTests(ModelFixture):
         self.model.release_headers.set()
         self.settle('p.task')
         previews = [t['prompt_preview'] for t in self.turns('p.task')][1:]
-        self.assertEqual(previews[0], 'gate')
-        self.assertTrue(previews[1].endswith(']\nLook again.'), previews)
+        self.assertEqual(previews, ['gate'])
+        # The turn at work read it at its next step.
+        self.assertEqual(self.taken_by('p.task', fired['last']['turn']), self.turns('p.task')[-1]['turn'])
 
     def test_a_fire_starts_its_stopped_daemon_on_the_socket_it_was_made_with(self):
         self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
@@ -347,7 +358,7 @@ class TriggerFireTests(ModelFixture):
         # went under, which the daemon takes once; not the new message under
         # the new generation.
         submit = {'bot': 'p.task', 'bot_id': self.bot_id('p.task'), 'request_id': turn['request_id'],
-                  'prompt': prompt, 'delivery': 'queue', 'origin': 'automation'}
+                  'prompt': prompt, 'delivery': 'steer', 'origin': 'automation'}
         kept = {'store_id': self.store_identity(), 'generation': 'g1', 'submit': submit}
         (taking / '100.1.1').write_text(json.dumps(kept))
         # Cut short before it settled: the row has no result of it.
