@@ -96,6 +96,7 @@ ALTER TABLE bots ADD COLUMN tool_choice TEXT;
 CREATE TABLE tool_sets(name TEXT PRIMARY KEY, digest TEXT NOT NULL,
     inherit INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;
 CREATE INDEX tool_sets_digest ON tool_sets(digest);
+CREATE TABLE turn_sets(turn INTEGER PRIMARY KEY, sets TEXT NOT NULL);
 PRAGMA user_version=121;
 """
 

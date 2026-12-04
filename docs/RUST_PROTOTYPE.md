@@ -4651,9 +4651,12 @@ keeps its source's. `configure` of either (`null` clears it) answers
 A set's change reaches each bot that follows it at its next turn; a turn
 that is running keeps the tools it was shown for every read of its bot,
 its own and the store's (a call, a gated call's verdict, a script's step),
-until it ends, held in memory, as Pi Durable fixes a request's tools when
-it is prepared. A turn resumed after a restart reads the stored sets,
-which are the same unless one changed in between.
+until it ends, as Pi Durable fixes a request's tools when it is
+prepared. Only a change keeps them: the sets that turn was shown are
+stored with the change (`turn_sets`, with the lists only they hold) and
+let go as it ends, so a turn resumed after a restart, a call waiting on a
+person among them, is checked as it was shown; a turn no set changed
+under writes nothing.
 
 A digest `declare` names is a list the store holds, a bot's own
 (`own_digest`) or a set's, the same whether or not it is in use:

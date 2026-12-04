@@ -4102,7 +4102,9 @@ fn drop_list(conn: &Connection, digest: Option<&str>) -> Result<()> {
         conn.prepare_cached(
             "DELETE FROM tool_lists WHERE digest=?1
               AND NOT EXISTS(SELECT 1 FROM bots WHERE declared=?1)
-              AND NOT EXISTS(SELECT 1 FROM tool_sets WHERE digest=?1)",
+              AND NOT EXISTS(SELECT 1 FROM tool_sets WHERE digest=?1)
+              AND NOT EXISTS(SELECT 1 FROM turn_sets, json_each(turn_sets.sets) j
+                             WHERE json_extract(j.value,'$[0]')=?1)",
         )?
         .execute([digest])?;
     }
@@ -4120,6 +4122,61 @@ fn stored_sets(conn: &Connection) -> Result<Sets> {
         sets.0.insert(name.into(), ToolSet { tools, inherit });
     }
     Ok(sets)
+}
+/// The sets a turn was shown, as `turn_sets` keeps them: each name with
+/// its list's digest and whether its followers' bots follow it.
+fn pinned_sets(sets: &Sets) -> Result<String> {
+    let kept: BTreeMap<&str, (Option<&str>, bool)> = (sets.0.iter())
+        .map(|(name, set)| (&**name, (set.tools.digest(), set.inherit)))
+        .collect();
+    Ok(serde_json::to_string(&kept)?)
+}
+/// The running turns a set changed under, each with the sets it was
+/// shown. A kept turn that is no longer running ends here, with the lists
+/// only it held.
+fn stored_pins(conn: &Connection) -> Result<HashMap<i64, Arc<Sets>>> {
+    let rows: Vec<(i64, String, bool)> = conn
+        .prepare_cached(
+            "SELECT turn,sets,EXISTS(SELECT 1 FROM bots WHERE running_turn=turn_sets.turn)
+             FROM turn_sets",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut pins = HashMap::new();
+    for (turn, kept, running) in rows {
+        let kept: BTreeMap<String, (Option<String>, bool)> = serde_json::from_str(&kept)?;
+        if !running {
+            unpin(
+                conn,
+                turn,
+                kept.values().map(|(digest, _)| digest.as_deref()),
+            )?;
+            continue;
+        }
+        let mut sets = Sets::default();
+        for (name, (digest, inherit)) in kept {
+            let tools = match digest {
+                Some(digest) => tool_list(conn, &digest)?,
+                None => ToolList::default(),
+            };
+            sets.0.insert(name.into(), ToolSet { tools, inherit });
+        }
+        pins.insert(turn, Arc::new(sets));
+    }
+    Ok(pins)
+}
+/// Let go of `turn`'s kept sets, and of each list only they held.
+fn unpin<'a>(
+    conn: &Connection,
+    turn: i64,
+    digests: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<()> {
+    conn.prepare_cached("DELETE FROM turn_sets WHERE turn=?")?
+        .execute([turn])?;
+    for digest in digests {
+        drop_list(conn, digest)?;
+    }
+    Ok(())
 }
 fn split_tools(joined: &str) -> Vec<String> {
     joined
@@ -4958,6 +5015,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS tool_sets(name TEXT PRIMARY KEY, digest TEXT NOT NULL,
                 inherit INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS tool_sets_digest ON tool_sets(digest);
+            CREATE TABLE IF NOT EXISTS turn_sets(turn INTEGER PRIMARY KEY, sets TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS steps(turn INTEGER NOT NULL, call_id TEXT NOT NULL,
                 step_of TEXT NOT NULL, bot TEXT NOT NULL, audit INTEGER, started_ms INTEGER NOT NULL,
                 ended_ms INTEGER, PRIMARY KEY(turn,call_id)) WITHOUT ROWID;
@@ -5279,6 +5337,7 @@ impl Database {
         db.conn.execute_batch(IDENTITY_TRIGGERS)?;
         *db.shared.sets.lock().unwrap_or_else(|e| e.into_inner()) =
             Arc::new(stored_sets(&db.conn)?);
+        db.pins = stored_pins(&db.conn)?;
         Ok(db)
     }
     /// What the worker shares with the readers and the service.
@@ -6165,6 +6224,15 @@ impl Database {
             None => {
                 tx.prepare_cached("DELETE FROM tool_sets WHERE name=?")?
                     .execute([name])?;
+            }
+        }
+        // Kept in the store too, so a turn resumed after a restart is
+        // checked as it was shown.
+        if !pins.is_empty() {
+            let kept = pinned_sets(&sets)?;
+            for &turn in &pins {
+                tx.prepare_cached("INSERT INTO turn_sets(turn,sets) VALUES (?,?)")?
+                    .execute(params![turn, kept])?;
             }
         }
         drop_list(&tx, old.as_deref())?;
@@ -16216,6 +16284,9 @@ impl Database {
             data["compaction"] = serde_json::from_str(&failed)?;
         }
         let cursor = event(&tx, &bot.name, Some(turn), "turn_finished", data.clone())?;
+        if let Some(sets) = self.pins.get(&turn) {
+            unpin(&tx, turn, sets.0.values().map(|set| set.tools.digest()))?;
+        }
         tx.commit()?;
         self.forget_files(outputs_gone);
         // Its answered calls end with it, but a lifted one's.
@@ -24880,7 +24951,8 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     }
     // 120 -> 121: a client may declare a tool set once, under a name, and a
     // bot may follow sets by name and select of what they give it
-    // (`tool_choice`). No bot followed one before: each keeps its own
+    // (`tool_choice`); a turn a set changed under keeps the sets it was
+    // shown (`turn_sets`). No bot followed one before: each keeps its own
     // list as it was. release/store_down.py takes it back.
     if from < 121 {
         let has: bool = conn.query_row(
@@ -24894,7 +24966,8 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS tool_sets(name TEXT PRIMARY KEY, digest TEXT NOT NULL,
                 inherit INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS tool_sets_digest ON tool_sets(digest);",
+            CREATE INDEX IF NOT EXISTS tool_sets_digest ON tool_sets(digest);
+            CREATE TABLE IF NOT EXISTS turn_sets(turn INTEGER PRIMARY KEY, sets TEXT NOT NULL);",
         )?;
     }
 

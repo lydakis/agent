@@ -26,6 +26,7 @@ class BackFromSets(unittest.TestCase):
             "CREATE TABLE tool_lists(digest TEXT PRIMARY KEY, tools TEXT NOT NULL);"
             "CREATE TABLE tool_sets(name TEXT PRIMARY KEY, digest TEXT NOT NULL,"
             " inherit INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;"
+            "CREATE TABLE turn_sets(turn INTEGER PRIMARY KEY, sets TEXT NOT NULL);"
             "CREATE TABLE bots(id INTEGER PRIMARY KEY, name TEXT, declared TEXT,"
             " configure_pending TEXT, tool_choice TEXT);")
 
@@ -55,6 +56,10 @@ class BackFromSets(unittest.TestCase):
         # One that follows a set, with a configure kept that only declares.
         self.add("Declares", own=[tool("note")], choice={"sets": ["later"]},
                  pending={"declare": [tool("private")], "instructions": "Hi."})
+        # A running turn was kept to the sets as they were before one changed.
+        shown = kept(self.conn, [tool("exec", "Run, as it was.")])
+        self.conn.execute("INSERT INTO turn_sets(turn,sets) VALUES (7,?)",
+                          (json.dumps({"base": [base, True], "later": [shown, True]}),))
         store_down.back_121(self.conn)
         self.assertEqual(self.tools("Lead"), [("memory", "A tool."), ("exec", "Run it."), ("note", "A tool.")])
         self.assertEqual(self.tools("Task"), [("memory", "A tool.")])
@@ -71,7 +76,8 @@ class BackFromSets(unittest.TestCase):
         # The sets go, and lists no agent holds go with them.
         columns = [row[1] for row in self.conn.execute("PRAGMA table_info(bots)")]
         self.assertNotIn("tool_choice", columns)
-        self.assertEqual(self.conn.execute("SELECT name FROM sqlite_master WHERE name='tool_sets'").fetchall(), [])
+        self.assertEqual(self.conn.execute("SELECT name FROM sqlite_master WHERE name IN ('tool_sets','turn_sets')")
+                         .fetchall(), [])
         held = {d for (d,) in self.conn.execute("SELECT declared FROM bots WHERE declared IS NOT NULL")}
         listed = {d for (d,) in self.conn.execute("SELECT digest FROM tool_lists")}
         self.assertEqual(listed, held)

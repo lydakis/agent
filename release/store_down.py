@@ -170,11 +170,14 @@ def back_121(conn):
     tools; what it followed and selected is not kept, so a set's later
     change no longer reaches it. A configure kept for a running turn's end
     that chose, or that declares for an agent that chose, is taken into
-    what the agent has, as the turn's end would have taken it. A list no
-    agent holds then goes."""
+    what the agent has, as the turn's end would have taken it. The sets a
+    running turn was kept to when one changed under it go too; it goes on
+    with the list its agent now has. A list no agent holds then goes."""
     lists = dict(conn.execute("SELECT digest,tools FROM tool_lists"))
     sets = {name: json.loads(lists[digest]) for name, digest in conn.execute("SELECT name,digest FROM tool_sets")}
     held = {digest for (digest,) in conn.execute("SELECT digest FROM tool_sets")}
+    for (kept,) in conn.execute("SELECT sets FROM turn_sets"):
+        held.update(digest for digest, _ in json.loads(kept).values() if digest)
     rows = conn.execute("SELECT id,declared,tool_choice,configure_pending FROM bots "
                         "WHERE tool_choice IS NOT NULL OR configure_pending LIKE '%\"sets\"%' "
                         "OR configure_pending LIKE '%\"select\"%'").fetchall()
@@ -211,7 +214,7 @@ def back_121(conn):
     for digest in held:
         conn.execute("DELETE FROM tool_lists WHERE digest=? AND NOT EXISTS(SELECT 1 FROM bots WHERE declared=?)",
                      (digest, digest))
-    run(conn, "DROP TABLE tool_sets; ALTER TABLE bots DROP COLUMN tool_choice")
+    run(conn, "DROP TABLE tool_sets; DROP TABLE turn_sets; ALTER TABLE bots DROP COLUMN tool_choice")
 
 
 def back_120(conn):

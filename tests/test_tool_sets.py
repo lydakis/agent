@@ -1,6 +1,7 @@
 """Tool sets: a client declares its tools once, by name, and each bot follows
 sets by name and selects of what they give it, resolved at each read."""
 import os
+import sqlite3
 import unittest
 
 from bench.runtime_client import node_item
@@ -231,6 +232,31 @@ class ToolSetTests(test_runtime.ModelFixture):
         events = client.request('events', bot='Lead', after=0, limit=256)['result']['events']
         [done] = [e for e in events if e['event'] == 'tool_completed']
         self.assertEqual(node_item(client, 'Lead', done['data']['node'])['result']['output'], 'ok')
+
+    def test_a_waiting_call_is_checked_as_it_was_shown_after_a_restart(self):
+        client = self.client('echo')
+        client.request('declare_set', set='base', tools=[strict('note', 'text')])
+        self.make(client, 'Lead', sets=['base'], approve=['note'], approver='manual',
+                  settings={'approval_hold_ms': 0})
+        self.model.call_script = [('note', {'text': 'hi'})]
+        turn = client.request('submit', bot='Lead', request_id='1', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'turn_waiting' and m.get('turn') == turn)
+        client.request('declare_set', set='base', tools=[strict('note', 'emoji')])
+        # The daemon stops while the call waits; the turn it resumes is
+        # checked as it was shown.
+        client.close()
+        client = self.client('echo')
+        client.request('answer', bot='Lead', turn=turn, call_id='script-0', request=1, decision='allow', by='t')
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        events = client.request('events', bot='Lead', after=0, limit=256)['result']['events']
+        [done] = [e for e in events if e['event'] == 'tool_completed']
+        self.assertEqual(node_item(client, 'Lead', done['data']['node'])['result']['output'], 'ok')
+        # Once the turn ends, the sets it was kept to go, and the list only
+        # they held with them.
+        client.close()
+        with sqlite3.connect(self.path / 'state.sqlite') as store:
+            self.assertEqual(store.execute('SELECT count(*) FROM turn_sets').fetchone(), (0,))
+            self.assertEqual(store.execute('SELECT count(*) FROM tool_lists').fetchone(), (1,))
 
     def test_a_script_step_is_checked_as_its_turn_was_shown_when_a_set_changes(self):
         exec_tool = {'name': 'exec', 'description': 'Run a script.',
