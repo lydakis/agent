@@ -6,7 +6,7 @@ use agent_runtime::{
         Answered, ApprovalPolicy, Binding, Blocked, Bot, CacheTtl, CompactionPlan, ContextUsage,
         Counts, Database, Decision, Delivery, Fork, Gate, Gated, Halt, Halted, Joined, Lifted,
         Limit, PACK_IDLE_MS, Pack, Planning, ProcessKind, QuoteRef, Reclaim, Retained, Settings,
-        Store, Strip, Switch, Trailer, TurnBudget, TurnOptions, Waiting, Wake,
+        Store, Strip, Switch, Trailer, TurnBudget, TurnOptions, Unproven, Waiting, Wake,
     },
     tools::{Declared, Inherit, Outcome, ToolList},
 };
@@ -3818,7 +3818,7 @@ fn a_turn_held_on_its_call_says_so_and_is_woken_to_try_again() {
             Some(blocked),
             None,
             None,
-            (false, None),
+            (false, None, None),
             false,
         )
         .unwrap();
@@ -3873,7 +3873,7 @@ fn an_ordinary_retry_between_holds_keeps_when_they_began() {
             None,
             Some("provider_stream_failed".into()),
             Some(5),
-            (false, None),
+            (false, None, None),
             false,
         )
         .unwrap();
@@ -13598,8 +13598,19 @@ fn a_store_from_before_skip_pointers_places_every_node() {
 fn a_halt_keeps_where_a_refusal_s_recovery_was() {
     let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
     for (bot, full) in [
-        ("Bob", (false, Some("past the window".to_owned()))),
-        ("Ann", (true, None)),
+        ("Bob", (false, Some("past the window".to_owned()), None)),
+        ("Ann", (true, None, None)),
+        (
+            "Cid",
+            (
+                false,
+                Some("prompt is too long".to_owned()),
+                Some(Unproven {
+                    sent: (60_000, 20_000),
+                    before: Some((80_000, 20_000)),
+                }),
+            ),
+        ),
     ] {
         db.create(bot, Some("/synthetic"), binding()).unwrap();
         let turn = db
@@ -13617,7 +13628,10 @@ fn a_halt_keeps_where_a_refusal_s_recovery_was() {
             .unwrap();
         let parked = db.waiting_turns().unwrap();
         let parked = parked.iter().find(|w| w.turn == turn).unwrap();
-        assert_eq!((parked.refilled, parked.refused.clone()), full);
+        assert_eq!(
+            (parked.refilled, parked.refused.clone(), parked.unproven),
+            full
+        );
     }
 }
 
@@ -13638,7 +13652,7 @@ fn a_turn_parked_by_a_stop_continues_and_one_a_pull_parked_before_74_keeps_its_p
         )
         .unwrap()
         .turn;
-    db.suspend_halted(turn, Halt::Shutdown, (0, 0, 0), None, (false, None))
+    db.suspend_halted(turn, Halt::Shutdown, (0, 0, 0), None, (false, None, None))
         .unwrap();
     // A stop leaves no deadline: the next start wakes it at once.
     let parked = db.waiting_turns().unwrap();
@@ -13709,7 +13723,7 @@ fn a_halt_says_a_call_it_cut_off_has_an_unknown_outcome_and_keeps_one_it_never_s
         db.append(turn, items, &calls, None).unwrap();
         db.tool_start(turn, &calls[0], false, false).unwrap();
         let Halted::Parked(events) = db
-            .suspend_halted(turn, halt, (0, 0, 0), None, (false, None))
+            .suspend_halted(turn, halt, (0, 0, 0), None, (false, None, None))
             .unwrap()
         else {
             panic!("a running turn parks");
@@ -22307,7 +22321,7 @@ fn a_call_an_interrupt_a_halt_or_a_crash_cut_off_is_interrupted_in_the_trail() {
                     "pause" => Halt::Pause,
                     _ => Halt::Shutdown,
                 };
-                db.suspend_halted(turn, halt, (0, 0, 0), None, (false, None))
+                db.suspend_halted(turn, halt, (0, 0, 0), None, (false, None, None))
                     .unwrap();
             }
             _ => db.continue_cut_off(Some(5), |_| 0).unwrap(),
@@ -23067,7 +23081,7 @@ fn paced(db: &mut Database, turn: i64) {
         Some(blocked),
         None,
         None,
-        (false, None),
+        (false, None, None),
         false,
     )
     .unwrap();
@@ -24845,7 +24859,7 @@ fn an_answered_call_s_end_is_told_once_its_group_commits() {
     // A pause keeps the call a client answers: the turn waits on for
     // its answer, as it would once parked on it.
     let parked = db
-        .suspend_halted(halted, Halt::Pause, (0, 0, 0), None, (false, None))
+        .suspend_halted(halted, Halt::Pause, (0, 0, 0), None, (false, None, None))
         .unwrap();
     assert!(matches!(parked, agent_runtime::store::Halted::Kept(..)));
     assert_eq!(heard(&mut db), vec![]);

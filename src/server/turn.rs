@@ -535,6 +535,19 @@ struct Accounting {
     /// The unfinished call went once more after such a refusal, kept in
     /// the park record: a second refusal ends the turn.
     refilled: bool,
+    /// The turn's call ended on a 400 it had nothing left to resend
+    /// without: no replayed thinking, or none left to withhold. No error
+    /// type says a view is past the model's window for every provider
+    /// (Anthropic's and Bedrock's say it in words alone), so the turn
+    /// takes the view as one the model cannot take, as a refusal of a
+    /// full window: summarized and sent once more.
+    unaccepted: bool,
+    /// The estimate such a 400 took from the refused view, as the whole
+    /// window, and what the bot knew before: put back if the view sent once
+    /// more is refused too, as then its size was not the cause. A call
+    /// accepted after it records what it measured, as any. Kept in the
+    /// park record until then.
+    unproven: Option<agent_runtime::store::Unproven>,
     /// Set when a call parked the turn on a closed pool.
     parked_until: u64,
     /// Persist the call's phase with its existing park transaction.
@@ -577,8 +590,13 @@ impl Accounting {
     /// waiting on its summary, and whether the call already went once more.
     fn resume_refusal(&mut self, waiting: &agent_runtime::store::Waiting) {
         self.refilled = waiting.refilled;
+        self.unproven = waiting.unproven;
+        let code = match waiting.unproven {
+            Some(_) => "provider_http_400",
+            None => agent_runtime::provider::CONTEXT_FULL,
+        };
         self.full = waiting.refused.clone().map(|detail| {
-            let mut error = Error::new(agent_runtime::provider::CONTEXT_FULL);
+            let mut error = Error::new(code);
             error.detail = Some(detail).filter(|detail| !detail.is_empty());
             (error, false)
         });
@@ -826,7 +844,7 @@ impl Turn {
             let blocked = accounting.blocked.take();
             let retrying = accounting.backing_off.take();
             let held_since = accounting.held_since;
-            let refilled = accounting.refilled;
+            let (refilled, unproven) = (accounting.refilled, accounting.unproven);
             // A refusal whose summary has not yet made room.
             let refused = accounting
                 .full
@@ -851,7 +869,7 @@ impl Turn {
                         blocked,
                         retrying,
                         held_since,
-                        (refilled, refused),
+                        (refilled, refused, unproven),
                         standard,
                     )
                     .map(|_| ())
@@ -866,6 +884,7 @@ impl Turn {
                     .full
                     .as_ref()
                     .map(|(error, _)| error.detail.clone().unwrap_or_default()),
+                accounting.unproven,
             );
             let parked = self
                 .store
@@ -3472,6 +3491,10 @@ impl Turn {
                 accounting.call_fallback = waiting.fallback.clone();
                 accounting.call_standard = waiting.standard;
                 accounting.resume_refusal(waiting);
+                // A 400's view counts as the window again, as before the park.
+                if let Some(unproven) = &accounting.unproven {
+                    record.sent = Some(unproven.sent);
+                }
                 resume_window = !waiting.compaction;
                 copied = waiting.copied.clone().filter(|_| waiting.compaction);
                 // A stop or a cut-off kept the calls that had not started:
@@ -4123,12 +4146,27 @@ impl Turn {
             // as one that fills it, as Codex marks the window full: the
             // bot's token estimate takes this view's bytes for the whole
             // window, so this turn's next boundary and the bot's next
-            // turn summarize before calling.
-            if let Err(error) = &called
-                && error.code == agent_runtime::provider::CONTEXT_FULL
+            // turn summarize before calling. A view refused with a 400
+            // alone (`unaccepted`) counts so for this turn only, until a
+            // call after it is accepted; refused once more, its size was
+            // not the cause, and the bot keeps what it knew before.
+            let unaccepted = std::mem::take(&mut accounting.unaccepted);
+            if unaccepted && accounting.refilled {
+                if let Some(unproven) = accounting.unproven.take() {
+                    record.sent = unproven.before;
+                    self.estimate_from(&record, tools.get().len());
+                }
+            } else if let Err(error) = &called
+                && (error.code == agent_runtime::provider::CONTEXT_FULL || unaccepted)
             {
                 let bytes = context.usage().bytes + record.instructions.len() + tools.get().len();
                 let window = self.window.get().copied().unwrap_or(200_000);
+                if unaccepted {
+                    accounting.unproven = Some(agent_runtime::store::Unproven {
+                        sent: (bytes as u64, window),
+                        before: record.sent,
+                    });
+                }
                 record.sent = Some((bytes as u64, window));
                 self.estimate_from(&record, tools.get().len());
                 // Said as a retry when the turn goes on to make room.
@@ -4139,7 +4177,9 @@ impl Turn {
                 let name = self.bot.clone();
                 self.store
                     .op("context_full", move |db| {
-                        db.record_sent(&name, bytes as u64, window)?;
+                        if !unaccepted {
+                            db.record_sent(&name, bytes as u64, window)?;
+                        }
                         match retry {
                             Some(retry) => db.retried(turn, retry),
                             None => Ok(()),
@@ -4157,12 +4197,13 @@ impl Turn {
                     };
                     // Each call may go once more after a refusal.
                     accounting.refilled = false;
+                    accounting.unproven = None;
                     response
                 }
                 // The view did not fit the model's window: summarized at the
                 // next boundary, as Pi Durable compacts and asks once more.
                 Err(error)
-                    if error.code == agent_runtime::provider::CONTEXT_FULL
+                    if (error.code == agent_runtime::provider::CONTEXT_FULL || unaccepted)
                         && !accounting.refilled =>
                 {
                     let installed = self
@@ -4992,6 +5033,7 @@ impl Turn {
                     "cooldown_ms":cooldown.as_millis() as u64});
             } else if let Body::Window(context) = body
                 && withheld.is_none()
+                && !(accounting.refilled && accounting.unproven.is_some())
                 && let Some(strip) = withhold_thinking(context, &error)
             {
                 withheld = Some(strip);
@@ -5070,6 +5112,13 @@ impl Turn {
                         facts.insert("unused_fallback".into(), unusable);
                     }
                 }
+                // A 400 from the bot's own model with nothing left to send
+                // without: the turn takes its view as one the model cannot
+                // take.
+                accounting.unaccepted = matches!(body, Body::Window(_))
+                    && !resend
+                    && fallback.is_none()
+                    && error.code == "provider_http_400";
                 return Err(error);
             }
             // A pool closed by a rate limit for a while is not this turn's to
