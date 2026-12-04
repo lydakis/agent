@@ -5987,6 +5987,30 @@ impl Database {
     /// What the creating bot chose of the client tools, which a bot it
     /// creates takes unless its own client chooses: the sets it follows
     /// but those whose followers do not pass them on, and its selection.
+    /// The tools bot `id` has now, the daemon's and those a client
+    /// answers, by the names its gates hold.
+    fn holds_now(
+        conn: &Connection,
+        id: i64,
+        sets: &Sets,
+        resolved: &std::sync::Mutex<HashMap<Box<str>, ToolList>>,
+    ) -> Result<Vec<String>> {
+        let (tools, declared, choice): (String, Option<String>, Option<String>) = conn.query_row(
+            "SELECT tools,declared,tool_choice FROM bots WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let own = match declared {
+            Some(digest) => tool_list(conn, &digest)?,
+            None => ToolList::default(),
+        };
+        let has = Choice::from_stored(choice.as_deref())?.resolve(sets, &own, resolved)?;
+        let tools: Vec<String> = (tools.split(','))
+            .filter(|tool| !tool.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(gateable(&tools, &has))
+    }
     fn creator_choice(conn: &Connection, creator: Option<i64>, sets: &Sets) -> Result<Choice> {
         let Some(id) = creator else {
             return Ok(Choice::default());
@@ -7612,8 +7636,24 @@ impl Database {
         if let Some(gate) = binding.gate {
             not_in_tools(&gate.tools, &tools)?;
         }
+        // Its creator's gates hold what they hold for it too, but a tool it
+        // was made without: a name its creator lacks as well, such as one
+        // out of a set for now, stays, so the set's next change finds it
+        // held.
         let inherited = Self::creator_gates(&tx, created_by_id)?;
-        let gates = stored_gates(&merge_gates(inherited.iter().chain(binding.gate), &tools))?;
+        let mut held = tools.clone();
+        let absent: Vec<&String> = (inherited.iter().flat_map(|gate| &gate.tools))
+            .filter(|name| !tools.contains(name))
+            .collect();
+        if let (false, Some(creator)) = (absent.is_empty(), created_by_id) {
+            let has = Self::holds_now(&tx, creator, &sets, &memo.resolved)?;
+            held.extend(
+                (absent.into_iter())
+                    .filter(|name| !has.contains(name))
+                    .cloned(),
+            );
+        }
+        let gates = stored_gates(&merge_gates(inherited.iter().chain(binding.gate), &held))?;
         let settings = match Self::creator_settings(&tx, created_by_id)? {
             Some(creator) => {
                 if let Some(why) = binding.settings.beyond(&creator) {

@@ -68,16 +68,19 @@ def turns(client, bots, key):
     """One text turn of each of `bots`, submitted together: each turn's
     time from submit to its end, and the store jobs and time per turn."""
     before = operations(client)
-    began = {}
+    # From the moment the batch is sent to the moment each end was read
+    # off the socket, so admission and a choice's first resolution count.
+    sent = time.monotonic()
+    began = []
     for reply in pipelined(client, [('submit', dict(bot=bot, request_id=key, prompt='hi', delivery='reject'))
                                     for bot in bots]):
         assert 'result' in reply, reply
-        began[reply['result']['message']] = time.perf_counter()
+        began.append(reply['result']['message'])
     times = []
-    for turn, at in began.items():
+    for turn in began:
         event = client.finished(turn, timeout=120)
         assert event['data']['status'] == 'completed', event
-        times.append((time.perf_counter() - at) * 1000)
+        times.append((event['_received_at'] - sent) * 1000)
     jobs, ran = spent(before, operations(client))
     return {**summary(times), 'store_jobs': round(jobs / len(bots), 2), 'store_ms': round(ran / len(bots), 3)}
 

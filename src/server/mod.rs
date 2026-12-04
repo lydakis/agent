@@ -4630,7 +4630,11 @@ impl Service {
                     .await
                     .map_err(|_| Error::new("storage_error"))??;
                     if resolved.iter().any(|tool| !passes(tool)) {
-                        if select.is_some() {
+                        // An exact list, which names each tool it keeps, is
+                        // refused; a selection that only removes keeps, as
+                        // a bot made without one does, those the caller
+                        // may pass on.
+                        if matches!(select, Some(Some(Select::Only(_)))) {
                             return refuse("select a tool a client answers that it can't pass on");
                         }
                         *select = Some(Some(Select::Only(

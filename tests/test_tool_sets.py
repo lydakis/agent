@@ -154,6 +154,23 @@ class ToolSetTests(test_runtime.ModelFixture):
                          first['bot_id'])
         self.assertEqual(self.make(client, 'Keyed', sets=['lead'], request_id='k')['error'], 'idempotency_conflict')
 
+    def test_a_gate_on_a_tool_out_of_a_set_for_now_stays_on_an_agent_made_meanwhile(self):
+        client = self.client()
+        self.assertIn('result', client.request('declare_set', set='notes', tools=[tool('memory'), tool('note')]))
+        made = self.make(client, 'Lead', sets=['notes'], approve=['note'], approver='manual')
+        self.assertIn('result', made, made)
+        lead = made['result']['bot_id']
+        # Out of the set while the lead makes a helper, then back.
+        client.request('declare_set', set='notes', tools=[tool('memory')])
+        helper = self.make(client, 'Helper', created_by='Lead', created_by_id=lead)
+        self.assertIn('result', helper, helper)
+        client.request('declare_set', set='notes', tools=[tool('memory'), tool('note')])
+        gates = client.request('inspect', bot='Helper')['result']['gates']
+        self.assertEqual([gate['tools'] for gate in gates], [['note']], gates)
+        # A tool its maker has and it was made without leaves its gates.
+        narrow = self.make(client, 'Narrow', created_by='Lead', created_by_id=lead, select={'remove': ['note']})
+        self.assertEqual(narrow['result'].get('gates') or [], [], narrow)
+
     def test_a_configure_of_the_choice_is_kept_and_null_clears_it(self):
         client = self.client('echo')
         client.request('declare_set', set='base', tools=[MEMORY])

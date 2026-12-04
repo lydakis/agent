@@ -354,6 +354,26 @@ class AgentToolsTests(ModelFixture):
         asked = client.request('inspect', bot='shop.asked')['result']
         self.assertEqual((helper['tools'], asked['tools']), (['echo', 'spawn_agent'], ['echo']))
 
+    def test_a_caller_kept_to_some_tools_makes_an_agent_of_its_sets_in_a_profile(self):
+        agents = self.path / '.agents' / 'agents'
+        agents.mkdir(parents=True)
+        (agents / 'lean.md').write_text('---\ndisallowedTools: echo\n---\nLean.\n')
+        client = self.client(TOOLS)
+        memory = {'name': 'memory', 'description': 'memory', 'parameters': {'type': 'object'}, 'answered_by': 'sonny'}
+        self.assertIn('result', client.request('declare_set', set='notes', tools=[memory]))
+        client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'),
+                       sets=['notes'])
+        client.request('fork', source='shop.lead', bot='shop.narrow', allow=['echo', 'spawn_agent'])
+        # A profile that takes away a tool keeps it from what the caller may
+        # not pass on, as a helper made without one is.
+        self.run_calls(client, 'shop.narrow', 'go',
+                       ('spawn_agent', {'name': 'helper', 'message': 'q'}),
+                       ('spawn_agent', {'name': 'lean', 'message': 'q', 'profile': 'lean'}))
+        helper = client.request('inspect', bot='shop.helper')['result']
+        lean = client.request('inspect', bot='shop.lean')['result']
+        self.assertEqual((helper.get('declared') or [], lean.get('declared') or []), ([], []), (helper, lean))
+        self.assertEqual(lean['tools'], ['spawn_agent'])
+
     def test_a_profile_takes_away_what_its_disallowed_tools_name(self):
         agents = self.path / '.agents' / 'agents'
         agents.mkdir(parents=True)
