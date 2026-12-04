@@ -714,8 +714,11 @@ impl Needs {
                     self.wait(bot, turn, id, data["step_of"].as_str());
                 }
             }
-            // A call allowed starts; a question is asked as it starts.
-            "tool_started" if data["name"] != crate::asks::TOOL => {
+            // A call allowed starts; a question is asked as it starts, and
+            // an ask with none lists what was asked, as other calls run.
+            "tool_started"
+                if data["name"] != crate::asks::TOOL || crate::asks::lists_started(data) =>
+            {
                 if let Some(id) = data["call_id"].as_str() {
                     self.let_go(bot, turn, id);
                 }
@@ -863,7 +866,8 @@ impl Needs {
         };
         match kind {
             "step_decided"
-                if (data["name"] == crate::asks::TOOL || data["name"] == crate::asks::CLOSE)
+                if ((data["name"] == crate::asks::TOOL && !crate::asks::lists_started(data))
+                    || data["name"] == crate::asks::CLOSE)
                     && data["decision"] != "deny" =>
             {
                 if let Some(of) = data["step_of"].as_str() {

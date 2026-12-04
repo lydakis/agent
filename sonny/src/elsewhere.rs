@@ -1291,7 +1291,10 @@ fn waits_from(event: &Value) -> bool {
         Some("approval_requested") => {
             (event["data"]["calls"].as_array().into_iter().flatten()).any(needs::person_call)
         }
-        Some("tool_started") => event["data"]["name"] == crate::asks::TOOL,
+        Some("tool_started") => {
+            event["data"]["name"] == crate::asks::TOOL
+                && !crate::asks::lists_started(&event["data"])
+        }
         _ => false,
     }
 }
