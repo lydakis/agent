@@ -4584,8 +4584,9 @@ impl Service {
                 // Without its own list, a bot takes the tools its creator
                 // passes on, a generation fewer: none a client answers that
                 // the caller may not call.
+                let mut passed: Vec<_> = Vec::new();
                 if declare.is_none() {
-                    let passed: Vec<_> = (me.own().iter())
+                    passed = (me.own().iter())
                         .filter(|own| own.inherit.passes())
                         .map(|own| agent_runtime::tools::Declared {
                             inherit: own.inherit.passed(),
@@ -4593,9 +4594,8 @@ impl Service {
                         })
                         .collect();
                     if passed.iter().any(|tool| !passes(tool)) {
-                        *declare = Some(Declare::Held(ToolList::new(
-                            passed.into_iter().filter(|tool| passes(tool)).collect(),
-                        )?));
+                        passed.retain(|tool| passes(tool));
+                        *declare = Some(Declare::Held(ToolList::new(passed.clone())?));
                     }
                 }
                 // What it will have of its creator's sets and its own list
@@ -4603,9 +4603,11 @@ impl Service {
                 // only narrows. Taken as the creator's, it keeps none the
                 // caller may not call, as an exact list.
                 if !me.choice().sets.is_empty() || select.is_some() {
+                    // Its own list as it will have it: its creator's passed
+                    // on, a generation fewer, without its own.
                     let own = match declare.as_ref().map(Declare::tools) {
-                        Some(tools) => ToolList::new(tools.to_vec())?,
-                        None => me.own().clone(),
+                        Some(tools) => tools.to_vec(),
+                        None => passed,
                     };
                     let held = self.store.sets();
                     let mut choice = Choice {
@@ -4618,7 +4620,15 @@ impl Service {
                     if let Some(given) = select {
                         choice.select = given.clone();
                     }
-                    let resolved = self.store.resolve(&choice, &own)?;
+                    // A choice not resolved before copies and hashes every
+                    // tool it takes, up to a set's bytes for each set: done
+                    // off the runtime thread, as the store does.
+                    let store = self.store.clone();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        store.resolve(&choice, &ToolList::new(own)?)
+                    })
+                    .await
+                    .map_err(|_| Error::new("storage_error"))??;
                     if resolved.iter().any(|tool| !passes(tool)) {
                         if select.is_some() {
                             return refuse("select a tool a client answers that it can't pass on");

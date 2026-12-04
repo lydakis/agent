@@ -7122,7 +7122,15 @@ impl AgentCall<'_> {
         // None the profile's disallowedTools takes away: of the daemon's,
         // nor of those a client answers that this one passes on.
         let taken = role.as_ref().and_then(|role| role.disallowed_tools.clone());
-        let declare = crate::client::passed_without(me, taken.as_deref());
+        // Of those a client answers, it copies its creator's and goes
+        // without the ones taken, by name: an entry that is no tool's
+        // name, such as a command pattern, takes none away.
+        let named: Vec<String> = (taken.iter().flatten())
+            .filter(|name| agent_runtime::tools::tool_name(name))
+            .cloned()
+            .collect();
+        let select =
+            (!named.is_empty()).then(|| crate::client::going_without(&me["select"], &named));
         let mut tools: Vec<String> = match role.and_then(|role| role.tools) {
             Some(tools) => tools,
             None => {
@@ -7159,8 +7167,8 @@ impl AgentCall<'_> {
             "instructions":instructions,"tools":tools,"settings":settings,
             "compaction_instructions":me["compaction_instructions"],
             "compaction_model":compaction_model,"profile":profile});
-        if let Some(declare) = declare {
-            create["declare"] = json!(declare);
+        if let Some(select) = select {
+            create["select"] = select;
         }
         Ok((create, looser))
     }

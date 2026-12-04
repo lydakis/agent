@@ -383,6 +383,24 @@ class AgentToolsTests(ModelFixture):
         self.assertEqual((inspect('plain')['tools'], declared('plain')),
                          (TOOLS.split(','), {'memory': 1, 'ask': True}))
 
+    def test_a_profile_takes_away_a_tool_of_a_set_its_maker_follows(self):
+        agents = self.path / '.agents' / 'agents'
+        agents.mkdir(parents=True)
+        (agents / 'lean.md').write_text('---\ndisallowedTools: note, Bash(git push *)\n---\nLean.\n')
+        client = self.client(TOOLS)
+        tool = lambda name: {'name': name, 'description': name, 'parameters': {'type': 'object'},
+                             'answered_by': 'sonny'}
+        self.assertIn('result', client.request('declare_set', set='notes', tools=[tool('memory'), tool('note')]))
+        made = client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'),
+                              sets=['notes'])
+        self.assertIn('result', made, made)
+        self.run_calls(client, 'shop.lead', 'go',
+                       ('spawn_agent', {'name': 'lean', 'message': 'q', 'profile': 'lean'}))
+        lean = client.request('inspect', bot='shop.lean')['result']
+        self.assertEqual(lean['sets'], ['notes'], lean)
+        self.assertIn('note', lean['select']['remove'])
+        self.assertEqual([tool['name'] for tool in lean['declared']], ['memory'])
+
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_profile_starts_its_agent_in_its_sandbox_and_never_looser(self):
         agents = self.path / '.agents' / 'agents'

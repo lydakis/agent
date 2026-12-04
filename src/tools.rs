@@ -844,9 +844,8 @@ impl Choice {
 /// The most resolved lists kept: each is a pointer to a list in use, so a
 /// fleet of a few choices resolves each once.
 const RESOLVED: usize = 4096;
-/// Whether `name` is a declared tool's name: 1 to 64 letters, digits, `_`
-/// or `-`.
-fn tool_name(name: &str) -> bool {
+/// Whether `name` is a tool's name: 1 to 64 letters, digits, `_` or `-`.
+pub fn tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
