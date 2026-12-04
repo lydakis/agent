@@ -4977,12 +4977,18 @@ async fn create(client: &Client, options: &Options, bot: &str) -> Result<(), Str
         None => std::env::current_dir().map_err(|e| e.to_string())?,
     };
     let memory = agent_client::policy::memory_indexes(&workspace).map_err(|e| e.to_string())?;
+    let info = crate::project::read(&workspace)?;
+    let end = project::task_text(&workspace, &info)?;
     let composed = agent_client::policy::hiding(&agent_client::hidden::known(), || {
-        agent_client::policy::instructions(&workspace, None, &memory)
+        agent_client::policy::instructions_before(
+            &workspace,
+            None,
+            &memory,
+            project::end_room(&end),
+        )
     })
     .map_err(|e| e.to_string())?;
-    let info = crate::project::read(&workspace)?;
-    let instructions = project::as_task(&workspace, &info, &composed.text)?;
+    let instructions = project::ended(&composed.text, &end);
     let mut asked = json!({"bot": bot, "workspace": workspace, "model": model,
         "instructions": instructions, "request_id": unique("tui-create")});
     // The state folder of the agent whose shell runs this, else of the
