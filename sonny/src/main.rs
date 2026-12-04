@@ -16115,26 +16115,17 @@ impl App {
             "tool_calls_withheld" => {
                 self.notice = Some("at the round limit: this reply ends the turn".into())
             }
-            "dropped" => {
+            "reply_cut" => {
                 // The model's own output cap cut its reply short: the
-                // daemon kept none of it and told the agent, whose next
-                // call streams afresh. What was shown stays, as a retry's
-                // does, part of it in the scrollback already; the notice
-                // says the agent did not keep it.
-                self.live_item = None;
-                self.end_live(Words::Said);
-                self.ahead.clear();
-                self.streamed = false;
-                self.said.clear();
-                self.unseen.clear();
-                self.replay = None;
+                // daemon kept what it wrote, as its messages show, and the
+                // turn goes on, the agent told.
                 self.notice = Some(match data["in"].as_str() {
                     Some(what) => format!(
                         "the model's output limit cut its reply short while writing {what}; \
-                         the agent did not keep it and was told"
+                         the agent kept it and was told"
                     ),
                     None => "the model's output limit cut its reply short; \
-                             the agent did not keep it and was told"
+                             the agent kept it and was told"
                         .into(),
                 });
             }
@@ -34951,7 +34942,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_the_model_s_cap_cut_short_stays_as_shown_and_the_next_follows() {
+        // Longer than half the screen, so part of it is in the scrollback
+        // before the cut.
+        let long: String = (0..40)
+            .map(|n| format!("Line {n} of the whole file\n"))
+            .collect();
         let client = daemon_with(json!({
+            "2": {"type": "message", "role": "assistant",
+                  "content": [{"type": "output_text", "text": format!("{long}and the last")}]},
             "3": {"type": "message", "role": "assistant",
                   "content": [{"type": "output_text", "text": "Written in parts."}]}
         }))
@@ -34965,19 +34963,15 @@ mod tests {
             (delta["item"], delta["text"]) = (json!(item), json!(text));
             delta
         };
-        // Longer than half the screen, so part of it is in the scrollback
-        // before the cut.
-        let long: String = (0..40)
-            .map(|n| format!("Line {n} of the whole file\n"))
-            .collect();
         app.daemon(said(1, &long)).await;
         app.daemon(said(1, "and the last")).await;
+        // Kept as written, and marked.
+        app.daemon(event("message", json!({"node": 2}))).await;
         app.daemon(event(
-            "dropped",
-            json!({"limit": "max_tokens", "output_tokens": 32000, "in": "text"}),
+            "reply_cut",
+            json!({"limit": "max_tokens", "output_tokens": 32000, "in": "text", "node": 2}),
         ))
         .await;
-        assert!(app.live.is_none() && app.said.is_empty() && app.ahead.is_empty());
         assert!(
             app.notice
                 .as_deref()
@@ -35878,9 +35872,9 @@ mod tests {
             Some("└ started ◌ docs · Write the docs"),
             "{shown:?}"
         );
-        // Words the model's output limit cut, or a retry dropped, are not
-        // the reply either: the daemon goes on with the turn.
-        for (turn, event, node) in [(6, "dropped", 21), (7, "retry", 23)] {
+        // Words a retry dropped are not the reply either: the daemon goes
+        // on with the turn.
+        for (turn, event, node) in [(7, "retry", 23)] {
             app.pending.clear();
             app.daemon(turn_event("accepted", turn, json!({"node": node})))
                 .await;

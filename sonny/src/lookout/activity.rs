@@ -110,6 +110,9 @@ pub enum Kind {
         error: Option<String>,
         done: bool,
         asked_by: Option<String>,
+        /// The model's output limit cut a reply of the turn short, which
+        /// the turn kept and went on past: the reply read may be its end.
+        cut: bool,
     },
     /// A call waiting on the person, whose arguments are in the history
     /// or the approvals listing; `reason` is the reviewer's, when it
@@ -467,6 +470,7 @@ impl Activity {
                     error,
                     done,
                     asked_by,
+                    cut: data["cut"].as_i64().is_some_and(|cut| cut > 0),
                 })));
             }
             _ => {}
@@ -783,6 +787,7 @@ pub fn built(lead: &str, pending: &Pending, read: Read) -> Option<Event> {
                 error,
                 done,
                 asked_by,
+                cut,
                 ..
             },
             Read::Reply { text, asker },
@@ -809,6 +814,9 @@ pub fn built(lead: &str, pending: &Pending, read: Read) -> Option<Event> {
             from.push_str(&format!(", {status}"));
             if let Some(error) = error {
                 from.push_str(&format!(": {error}"));
+            }
+            if *cut {
+                from.push_str(", cut by the output limit and continued");
             }
             if *done {
                 from.push_str(", closed itself");

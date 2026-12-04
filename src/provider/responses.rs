@@ -40,6 +40,10 @@ pub struct State {
     id: Option<String>,
     /// When the model began its first output item: what it took to start.
     first_output: Option<tokio::time::Instant>,
+    /// The output item begun and not yet done, as it opened, and what has
+    /// streamed of its text or arguments: what a reply the output cap cuts
+    /// partway through it keeps of it.
+    open: Option<(Bytes, String)>,
 }
 
 impl State {
@@ -74,6 +78,9 @@ impl State {
             "response.output_text.delta" => {
                 let part = event.delta.ok_or(Error::new("missing_text_delta"))?;
                 self.text.push_str(&part);
+                if let Some((_, written)) = &mut self.open {
+                    written.push_str(&part);
+                }
                 Ok(Frame::Delta(Delta::Text(
                     event.output_index,
                     part.into_owned(),
@@ -90,6 +97,7 @@ impl State {
                 let item = event.item.ok_or(Error::new("missing_output_item"))?;
                 self.items
                     .push(Bytes::copy_from_slice(item.get().as_bytes()));
+                self.open = None;
                 Ok(Frame::Quiet)
             }
             // An item begins: a few bytes before its content streams.
@@ -97,6 +105,16 @@ impl State {
                 self.first_output
                     .get_or_insert_with(tokio::time::Instant::now);
                 self.writing = event.item.and_then(|item| writing(item.get()));
+                self.open = event
+                    .item
+                    .map(|item| (Bytes::copy_from_slice(item.get().as_bytes()), String::new()));
+                Ok(Frame::Quiet)
+            }
+            // A call's arguments, or a custom tool's input, as they stream.
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                if let (Some((_, written)), Some(part)) = (&mut self.open, event.delta) {
+                    written.push_str(&part);
+                }
                 Ok(Frame::Quiet)
             }
             "response.completed" => {
@@ -216,12 +234,73 @@ impl State {
                 });
             let tokens = self.usage.as_ref().map_or(0, |usage| usage.output_tokens);
             let writing = self.writing.take().or(last);
-            return Err(super::cut_short("max_output_tokens", tokens, writing));
+            let cut = super::cut_short("max_output_tokens", tokens, writing);
+            self.completion = Some(self.cut(&value["response"]["output"], cut)?);
+            return Ok(Frame::Quiet);
         }
         match detail {
             Some(detail) => fail_with(code, detail),
             None => fail(code),
         }
+    }
+    /// The reply the output cap cut, kept as Pi keeps it: the items that
+    /// streamed whole, else the response's own output, then the item it was
+    /// writing as far as it streamed. Reasoning cut partway has no
+    /// encrypted content to send back and is left out. A socket chains
+    /// nothing on it: what is kept is not what the server holds, so the
+    /// next call sends its whole input (no response id is kept).
+    fn cut(&mut self, output: &Value, cut: Error) -> Result<Completion> {
+        let mut items = std::mem::take(&mut self.items);
+        if items.is_empty()
+            && let Some(output) = output.as_array().filter(|output| !output.is_empty())
+        {
+            self.open = None;
+            for item in output {
+                items.push(Bytes::from(serde_json::to_vec(item)?));
+            }
+        }
+        if let Some((opened, written)) = self.open.take() {
+            let mut item: Value =
+                serde_json::from_slice(&opened).map_err(|e| unparsed(e, &opened))?;
+            let kept = match item["type"].as_str() {
+                Some("function_call") => {
+                    item["arguments"] = Value::String(written);
+                    true
+                }
+                Some("custom_tool_call") => {
+                    item["input"] = Value::String(written);
+                    true
+                }
+                Some("message") if !written.is_empty() => {
+                    item["content"] = serde_json::json!([
+                        {"type":"output_text","text":written,"annotations":[]}]);
+                    true
+                }
+                _ => false,
+            };
+            if kept {
+                item["status"] = "incomplete".into();
+                items.push(Bytes::from(serde_json::to_vec(&item)?));
+            }
+        }
+        let items: Vec<Bytes> = items
+            .into_iter()
+            .filter(|raw| {
+                serde_json::from_slice::<Value>(raw).is_ok_and(|item| {
+                    item["type"] != "reasoning" || item["encrypted_content"].is_string()
+                })
+            })
+            .collect();
+        let (items, calls, _) = read_output(items, &self.usage)?;
+        Ok(Completion {
+            thinking_dropped: 0,
+            fallbacks: Vec::new(),
+            items,
+            calls,
+            usage: self.usage.clone(),
+            paused: false,
+            cut: Some(cut),
+        })
     }
     pub fn usage(&self) -> Option<Usage> {
         self.usage.clone()
@@ -282,9 +361,6 @@ fn parse_completion_with_usage(
     if response.status != "completed" {
         return fail("provider_incomplete");
     }
-    let mut items = Vec::new();
-    let mut calls = Vec::new();
-    let mut text = String::new();
     let output = if streamed_items.is_empty() {
         (response.output.iter())
             .map(|raw| Bytes::copy_from_slice(raw.get().as_bytes()))
@@ -292,6 +368,31 @@ fn parse_completion_with_usage(
     } else {
         streamed_items
     };
+    let (items, calls, text) = read_output(output, reported)?;
+    if text != streamed {
+        return fail("stream_terminal_mismatch");
+    }
+    let usage = reported.clone();
+    Ok(Completion {
+        thinking_dropped: 0,
+        fallbacks: Vec::new(),
+        items,
+        calls,
+        usage,
+        paused: false,
+        cut: None,
+    })
+}
+
+/// A response's output items as kept, the calls among them, and the text
+/// its messages hold.
+fn read_output(
+    output: Vec<Bytes>,
+    reported: &Option<Usage>,
+) -> Result<(Vec<Bytes>, Vec<ToolCall>, String)> {
+    let mut items = Vec::new();
+    let mut calls = Vec::new();
+    let mut text = String::new();
     for raw in output {
         let item: Value = serde_json::from_slice(&raw).map_err(|e| unparsed(e, &raw))?;
         match item["type"].as_str() {
@@ -363,18 +464,7 @@ fn parse_completion_with_usage(
         }
         items.push(raw);
     }
-    if text != streamed {
-        return fail("stream_terminal_mismatch");
-    }
-    let usage = reported.clone();
-    Ok(Completion {
-        thinking_dropped: 0,
-        fallbacks: Vec::new(),
-        items,
-        calls,
-        usage,
-        paused: false,
-    })
+    Ok((items, calls, text))
 }
 
 /// The speed a response's `service_tier` names: `priority` is fast, as
@@ -772,10 +862,6 @@ mod tests {
                 r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"busy"}}}"#,
                 "provider_server_error",
             ),
-            (
-                r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
-                "provider_incomplete",
-            ),
         ] {
             let error = State::default().frame(frame.as_bytes()).unwrap_err();
             assert_eq!(error.code, code, "{frame}");
@@ -819,50 +905,80 @@ mod tests {
         assert_eq!(error.facts.unwrap()["explanation"], "Flagged.");
     }
     #[test]
-    fn a_reply_cut_at_max_output_tokens_names_what_it_was_writing() {
+    fn a_reply_cut_at_max_output_tokens_is_kept_and_names_what_it_was_writing() {
         let incomplete = r#"{"type":"response.incomplete","response":{"status":"incomplete",
             "incomplete_details":{"reason":"max_output_tokens"},"output":[],
             "usage":{"input_tokens":10,"output_tokens":32000}}}"#
             .replace('\n', "");
-        let facts = |error: Error| {
+        let cut = |mut state: State, frame: &str| {
+            assert!(matches!(state.frame(frame.as_bytes()), Ok(Frame::Quiet)));
+            assert!(state.done());
+            // Nothing chains on it: what is kept is not what the server holds.
+            assert_eq!(state.id(), None);
+            let completion = state.finish().unwrap();
+            let error = completion.cut.clone().unwrap();
             assert!(super::super::was_cut_short(&error));
             assert_eq!(error.detail.as_deref(), Some("max_output_tokens"));
-            serde_json::Value::Object(*error.facts.unwrap())
+            let facts = serde_json::Value::Object(*error.facts.unwrap());
+            (completion, facts)
         };
-        // The item the response began, by the tool it calls.
+        let item = |completion: &Completion, at: usize| -> Value {
+            serde_json::from_slice(&completion.items[at]).unwrap()
+        };
+        // A whole message, then the call it was writing, kept as far as it
+        // streamed, arguments as written.
         let mut state = State::default();
-        state
-            .frame(br#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"write","call_id":"c1","arguments":""}}"#)
-            .unwrap();
-        state
-            .frame(br#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\""}"#)
-            .unwrap();
+        for frame in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}"#,
+            r#"{"type":"response.output_text.delta","output_index":0,"delta":"Writing it."}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Writing it."}]}}"#,
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","name":"write","call_id":"c1","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\""}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":":\"a"}"#,
+        ] {
+            state.frame(frame.as_bytes()).unwrap();
+        }
+        let (completion, facts) = cut(state, &incomplete);
         assert_eq!(
-            facts(state.frame(incomplete.as_bytes()).unwrap_err()),
+            facts,
             serde_json::json!({"limit":"max_tokens","output_tokens":32000,"in":"write"})
         );
-        // Words; and with nothing begun, the last item the response holds.
+        assert_eq!(completion.items.len(), 2);
+        assert_eq!(item(&completion, 0)["content"][0]["text"], "Writing it.");
+        let call = item(&completion, 1);
+        assert_eq!(
+            (&call["arguments"], &call["status"]),
+            (&json!(r#"{"path":"a"#), &json!("incomplete"))
+        );
+        assert_eq!(completion.calls.len(), 1);
+        assert_eq!(completion.calls[0].arguments, r#"{"path":"a"#);
+        assert_eq!(completion.usage.unwrap().output_tokens, 32000);
+        // Words cut partway are kept as far as they streamed.
         let mut state = State::default();
         state
             .frame(br#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}"#)
             .unwrap();
-        assert_eq!(
-            facts(state.frame(incomplete.as_bytes()).unwrap_err())["in"],
-            "text"
-        );
+        state
+            .frame(
+                br#"{"type":"response.output_text.delta","output_index":0,"delta":"Half a sen"}"#,
+            )
+            .unwrap();
+        let (completion, facts) = cut(state, &incomplete);
+        assert_eq!(facts["in"], "text");
+        assert_eq!(item(&completion, 0)["content"][0]["text"], "Half a sen");
+        assert!(completion.calls.is_empty());
+        // Reasoning cut before its encrypted content is not kept; the
+        // response's own output stands in when nothing streamed whole.
         let held = incomplete.replace(
             r#""output":[]"#,
             r#""output":[{"type":"reasoning","summary":[]}]"#,
         );
-        assert_eq!(
-            facts(State::default().frame(held.as_bytes()).unwrap_err())["in"],
-            "reasoning"
-        );
-        // Nothing said: no `in`.
-        assert!(
-            facts(State::default().frame(incomplete.as_bytes()).unwrap_err())
-                .get("in")
-                .is_none()
-        );
+        let (completion, facts) = cut(State::default(), &held);
+        assert_eq!(facts["in"], "reasoning");
+        assert!(completion.items.is_empty());
+        // Nothing said: no `in`, nothing kept.
+        let (completion, facts) = cut(State::default(), &incomplete);
+        assert!(facts.get("in").is_none());
+        assert!(completion.items.is_empty());
     }
 }

@@ -728,7 +728,7 @@ when it sets either.
 | `post_turn_compact_percent` (`--post-turn-compact-percent`) | The soft limit: percent of the model's context window at which a turn that ends on its reply is summarized then, [after the turn](#summaries-after-the-turn), rather than mid-turn once a call reaches `compact_tokens`, the hard limit. At most the hard limit; like `compact_tokens` it needs the view's token estimate. 0 to 100; 0 leaves only the hard limit. Codex's `model_post_turn_compact_threshold_percent`. | 70 |
 | `usable_window_percent` (`--usable-window-percent`) | The share of the model's context window a request may send once the bot's last call gives its bytes a token: the input limit when it comes before `context_bytes`, the rest headroom for what the estimate misses (see [compaction](#compaction)). Codex's `effective_context_window_percent`. From 1 to 100. | 95 |
 | `max_rounds` (`--max-rounds`) | Model calls each turn may make; the last goes with no tool call allowed, and the turn fails `tool_round_limit` past it. | none |
-| `max_drops` (`--max-drops`) | Replies in a row the model's own output cap may cut short in a turn; each before the last is dropped and the model told, and the last ends the turn `provider_incomplete`. | 3 |
+| `max_drops` (`--max-drops`) | Replies in a row the model's own output cap may cut short in a turn; each is kept, marked as cut, and the model told, and the last ends the turn `provider_incomplete`. | 3 |
 | `max_restarts` (`--max-restarts`) | Times in a row the daemon's process may end unplanned while one of its turns runs, with nothing recorded for it between, before the next start ends that turn `process_interrupted` rather than continuing it ([Durable state and recovery](#durable-state-and-recovery)). 0 continues it always. | the daemon's `--restarts` (5) |
 | `keep_turns` (`--keep-turns`) | After each of its turns finishes, prune the bot to this many turns' records (see [Retention](#retention)). | none |
 | `approval_policy` (`--approval never`) | `never`: a call a gate would hold is refused with `approval_refused` and no one is asked, as Codex's `approval_policy = "never"` refuses what would need approval; the bot keeps its gates, so what they name is what it refuses, and a call its sandbox confines still runs inside it. A bot another made takes its creator's `never`, and it can't be configured away from a bot whose creator never asks (see [tool approval](#tool-approval)). | none (ask) |
@@ -2837,25 +2837,50 @@ Unbilled failures remain bounded by the attempt and time limits above.
 
 A reply the model's own output cap cuts short (Anthropic's `max_tokens` stop,
 Responses' `response.incomplete` for `max_output_tokens`) is not retried, as
-the same request would write the same reply. It is dropped: nothing of it is
-recorded, so no partial tool call can run, and the turn goes on with every
-earlier round kept. One commit counts its round (its usage does when the
-provider reported it), records a durable `dropped` event, and queues a strict
-steer for the turn from the `limit` origin, which the next boundary takes as
-it takes any steer. Its words are the facts, and the event's data the same:
+the same request would write the same reply. It is kept, as Pi keeps a
+`length` stop, in one commit with its round and usage like any reply: what of
+it the provider takes back is its item, and its last item is marked
+(`cut_replies`), which a history read shows as `cut`:
 
 ```json
-{"dropped":{"limit":"max_tokens","output_tokens":32000,"in":"write"}}
+{"limit":"max_tokens","output_tokens":32000,"in":"write",
+ "arguments":{"toolu_1":"{\"path\":\"a.txt\",\"content\":\"par"}}
 ```
 
 `in` is what the reply was writing when cut, `text`, `reasoning`, or the tool
-it called, when the stream said. No budget refuses that steer: the turn's
-calls are what the budget bounds, and a spent one still makes the turn's last
-call, which reads it. The cap cutting `max_drops` replies of a turn in a row
-(unset, three) ends the turn on the last, `provider_incomplete` with the same
-facts on its `turn_finished`, since each can cost a whole reply's output. The
-turn keeps the count, so a park or a restart counts on; a reply it keeps sets
-it back to none. The daemon puts
+it called, when the stream said. What the item leaves out to stay sendable is
+kept there instead, so nothing is lost: Anthropic arguments that did not parse
+(`arguments`, as written; the item holds them closed as written so far) and
+thinking cut before its signature (`thinking`, never sent back). Responses
+keeps a call's arguments as written in its item, and a call or words the cut
+ended before `response.output_item.done` as far as they streamed; reasoning
+without its encrypted content is left out. A socket chains nothing on a cut
+response: the next call sends its whole input. A durable `reply_cut` event
+carries the facts, less what was kept beside the items, and the `node` marked.
+
+None of its calls runs: each is answered in the same commit with an error
+result, as Pi answers them, and a `tool_completed` event with `cut: true`:
+
+```json
+{"error":"output_limit","detail":"not run: the output limit cut this reply short, so its arguments may be incomplete; re-issue the call with complete arguments"}
+```
+
+A cut reply with no calls (words or thinking) is told to the model in a strict
+steer for the turn from the `limit` origin, which the next boundary takes as
+it takes any steer, so the turn goes on:
+
+```json
+{"cut":{"limit":"max_tokens","output_tokens":32000,"in":"text"}}
+```
+
+No budget refuses that steer: the turn's calls are what the budget bounds, and
+a spent one still makes the turn's last call, which reads it. The cap cutting
+`max_drops` replies of a turn in a row (unset, three) ends the turn on the
+last, kept and its calls answered, `provider_incomplete` with the same facts
+on its `turn_finished`, since each can cost a whole reply's output. The turn
+keeps the count in a row, so a park or a restart counts on, and a whole reply
+sets it back to none; it also keeps how many replies were cut in all, which
+its record, `wait` and `turn_finished` give as `cut`. The daemon puts
 no bound of its own on a reply: events carry
 previews of calls (2 KiB of arguments), text streams live in pieces of at most
 128 KiB, and a history read answers `item_too_large` for one item past a line.

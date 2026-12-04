@@ -60,9 +60,9 @@ pub(crate) fn writes(kind: &str, name: Option<&str>) -> String {
 }
 
 /// The model's own output cap cut its reply short (`detail` names the cap as
-/// the provider does): the facts a turn tells the model after dropping that
-/// reply, and names if the turn ends on it. `in`: what the reply was writing,
-/// when the stream said.
+/// the provider does): the facts the reply is marked with, and a turn or a
+/// summary that ends on it names. `in`: what the reply was writing, when the
+/// stream said.
 pub(crate) fn cut_short(detail: &str, output_tokens: u64, writing: Option<String>) -> Error {
     let mut facts = json!({"limit":"max_tokens","output_tokens":output_tokens});
     if let Some(writing) = writing {
@@ -89,9 +89,9 @@ pub fn refused_mid_stream(error: &Error) -> bool {
         && (error.facts.as_ref()).is_some_and(|facts| facts.get("mid_stream") == Some(&json!(true)))
 }
 
-/// Whether a reply was cut short by the model's own output cap, which a turn
-/// drops and goes on past. Other incomplete answers carry facts too (the
-/// provider's request id) without `limit`, so it is looked up, not indexed.
+/// Whether a reply was cut short by the model's own output cap. Other
+/// incomplete answers carry facts too (the provider's request id) without
+/// `limit`, so it is looked up, not indexed.
 pub fn was_cut_short(error: &Error) -> bool {
     error.code == "provider_incomplete"
         && (error.facts.as_ref()).is_some_and(|facts| {
@@ -99,6 +99,97 @@ pub fn was_cut_short(error: &Error) -> bool {
                 .get("limit")
                 .is_some_and(|limit| limit == "max_tokens")
         })
+}
+
+/// What a cut reply's facts keep beside it, of what its items leave out to
+/// stay sendable: the exact text of each call's arguments that did not
+/// parse (`arguments`, by call id), and the thinking a cut ended before it
+/// was signed (`thinking`). Nothing of the reply is lost.
+pub(crate) fn cut_facts(
+    error: &mut Error,
+    arguments: serde_json::Map<String, Value>,
+    thinking: Option<String>,
+) {
+    let facts = error.facts.get_or_insert_with(Default::default);
+    if !arguments.is_empty() {
+        facts.insert("arguments".into(), Value::Object(arguments));
+    }
+    if let Some(thinking) = thinking {
+        facts.insert("thinking".into(), json!(thinking));
+    }
+}
+
+/// The object a call's arguments the output cap cut partway hold, closed
+/// as written so far, as Pi salvages them: an open string, array or object
+/// is closed, and a member or element the cut left without a whole value
+/// is left out. `{}` when nothing of it reads as an object.
+pub(crate) fn salvage(partial: &str) -> Value {
+    // Where a member or element ends or a container opens, outside a
+    // string: the text before it closes as a whole value. The latest few,
+    // each with what is open there.
+    const KEPT: usize = 8;
+    let mut open: Vec<u8> = Vec::new();
+    let mut ends: std::collections::VecDeque<(usize, Vec<u8>)> = Default::default();
+    let (mut string, mut escaped) = (false, false);
+    for (at, byte) in partial.bytes().enumerate() {
+        if string {
+            match (escaped, byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => string = false,
+                _ => {}
+            }
+            continue;
+        }
+        let end = match byte {
+            b'"' => {
+                string = true;
+                None
+            }
+            b'{' | b'[' => {
+                open.push(if byte == b'{' { b'}' } else { b']' });
+                Some(at + 1)
+            }
+            b'}' | b']' => {
+                open.pop();
+                None
+            }
+            b',' => Some(at),
+            _ => None,
+        };
+        if let Some(end) = end {
+            if ends.len() == KEPT {
+                ends.pop_front();
+            }
+            ends.push_back((end, open.clone()));
+        }
+    }
+    let closed = |text: &str, open: &[u8]| -> Option<Value> {
+        let mut whole = String::with_capacity(text.len() + open.len());
+        whole.push_str(text);
+        whole.extend(open.iter().rev().map(|&b| b as char));
+        serde_json::from_str::<Value>(&whole)
+            .ok()
+            .filter(Value::is_object)
+    };
+    // All of it, an open string closed: what was left of an escape goes.
+    let mut whole = partial.to_owned();
+    if string {
+        if let Some(at) = whole.rfind('\\').filter(|&at| whole.len() - at <= 6) {
+            let tail = &whole[at + 1..];
+            if tail.is_empty() || (tail.starts_with('u') && tail.len() < 5) {
+                whole.truncate(at);
+            }
+        }
+        whole.push('"');
+    }
+    closed(&whole, &open)
+        .or_else(|| {
+            ends.iter()
+                .rev()
+                .find_map(|(end, open)| closed(&partial[..*end], open))
+        })
+        .unwrap_or_else(|| json!({}))
 }
 
 /// The code every provider's refusal of a request past the model's context
@@ -704,6 +795,13 @@ pub struct Completion {
     /// The provider paused a long run of its own tools (Anthropic's
     /// `pause_turn`): sending the history again, reply included, resumes it.
     pub paused: bool,
+    /// The model's own output cap cut the reply short, as Pi's `length`
+    /// stop: `items` hold what of it each provider takes back, and `calls`
+    /// its calls, which never run. The error is the one the reply ends a
+    /// call that cannot keep it (a summary) with, as [`cut_short`] makes
+    /// it; its facts name what was left out of `items` to keep them
+    /// sendable (see [`cut_facts`]).
+    pub cut: Option<Error>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ToolCall {
@@ -907,8 +1005,8 @@ where
 }
 
 enum Parser {
-    Responses(responses::State),
-    Anthropic(anthropic::State),
+    Responses(Box<responses::State>),
+    Anthropic(Box<anthropic::State>),
 }
 impl Parser {
     fn frame(&mut self, frame: &[u8]) -> Result<Frame> {
@@ -2006,10 +2104,10 @@ impl Provider {
             ));
         }
         let mut parser = match self.family {
-            Family::Responses => Parser::Responses(responses::State::default()),
-            Family::Anthropic => {
-                Parser::Anthropic(anthropic::State::new(self.cache_hour_for(request.model)))
-            }
+            Family::Responses => Parser::Responses(Box::default()),
+            Family::Anthropic => Parser::Anthropic(Box::new(anthropic::State::new(
+                self.cache_hour_for(request.model),
+            ))),
         };
         let unnamed = content_type.is_none();
         let mut frames = 0usize;
@@ -4200,7 +4298,7 @@ mod tests {
         let gap = Duration::from_millis(100);
         let bound = Duration::from_millis(300);
         let body = pings(6, gap).map(Ok::<_, std::convert::Infallible>);
-        let mut parser = Parser::Anthropic(anthropic::State::new(false));
+        let mut parser = Parser::Anthropic(Box::new(anthropic::State::new(false)));
         let mut text = String::new();
         let mut delta = |delta| {
             if let Delta::Text(_, part) = delta {
@@ -4247,7 +4345,7 @@ mod tests {
                 .chain(std::iter::repeat_n(Bytes::from(delta), pieces))
                 .map(Ok::<_, std::convert::Infallible>),
         );
-        let mut parser = Parser::Anthropic(anthropic::State::new(false));
+        let mut parser = Parser::Anthropic(Box::new(anthropic::State::new(false)));
         let mut read = 0usize;
         let mut delta = |delta| {
             if let Delta::Text(_, part) = delta {
@@ -4496,6 +4594,30 @@ mod tests {
             Some(&reqwest::header::HeaderValue::from_static("req_015")),
         );
         assert!(was_cut_short(&capped));
+    }
+
+    #[test]
+    fn arguments_the_cap_cut_close_as_written_so_far() {
+        for (partial, salvaged) in [
+            (
+                r#"{"path":"a.txt","content":"par"#,
+                json!({"path":"a.txt","content":"par"}),
+            ),
+            (r#"{"path":"a.txt","cont"#, json!({"path":"a.txt"})),
+            (r#"{"path":"a.txt","content":"#, json!({"path":"a.txt"})),
+            (r#"{"n":12"#, json!({"n":12})),
+            (r#"{"ok":tru"#, json!({})),
+            (r#"{"a":[1,2,{"b":"c"#, json!({"a":[1,2,{"b":"c"}]})),
+            (r#"{"a":[1,2,"#, json!({"a":[1,2]})),
+            (r#"{"text":"line\"#, json!({"text":"line"})),
+            (r#"{"text":"\u00e"#, json!({"text":""})),
+            (r#"{"text":"q\"uote"#, json!({"text":"q\"uote"})),
+            (r#"{"#, json!({})),
+            ("", json!({})),
+            ("[1,2", json!({})),
+        ] {
+            assert_eq!(salvage(partial), salvaged, "{partial}");
+        }
     }
 
     #[test]
