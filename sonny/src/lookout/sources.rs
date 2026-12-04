@@ -1180,14 +1180,14 @@ async fn emit(
 
 /// IDs a source printed lately.
 #[derive(Default)]
-struct Seen {
+pub(super) struct Seen {
     order: VecDeque<String>,
     ids: HashSet<String>,
 }
 
 impl Seen {
     /// Whether the ID is new, remembering it.
-    fn first(&mut self, id: &str) -> bool {
+    pub(super) fn first(&mut self, id: &str) -> bool {
         if !self.ids.insert(id.to_owned()) {
             return false;
         }
@@ -1501,6 +1501,12 @@ fn lookout_line(told: &Event, since_ms: Option<u128>) -> String {
 /// An event as kept to test filters on: whole, or with its fields cut as
 /// a shape's examples are when they are too big, which it then says.
 fn recent_line(event: &Event) -> String {
+    recent_kept(event).to_string()
+}
+
+/// What [`recent_line`] writes, before it is written: the agent source
+/// adds to it what a test needs of who made each task.
+pub(super) fn recent_kept(event: &Event) -> Value {
     let mut kept = event.to_json();
     if kept.to_string().len() > RECENT_EVENT_BYTES {
         let short = |text: &str| super::cut(text, RECENT_TEXT_CHARS);
@@ -1510,7 +1516,19 @@ fn recent_line(event: &Event) -> String {
             .unwrap_or_else(|| json!({"text": short(&event.text)}));
         kept["cut"] = json!(true);
     }
-    kept.to_string()
+    kept
+}
+
+/// A line added to a file of what a source printed lately, as a source's
+/// own are, by the one thread that writes them.
+pub(super) fn keep_line(file: PathBuf, line: String) {
+    shapes::append(file, line);
+}
+
+/// Waits for every line and shape handed over before it to be written.
+#[cfg(test)]
+pub(super) fn kept_written() {
+    shapes::written();
 }
 
 /// A line that clears what its source last said of a topic, as an MQTT
@@ -1634,6 +1652,16 @@ pub struct Recent {
 
 /// The events `source` printed since `since_ms`, oldest first, as kept.
 pub fn recent(store: &Path, source: &str, since_ms: u128) -> Recent {
+    recent_and(store, source, since_ms, |_| ())
+}
+
+/// As [`recent`], handing `also` each event's line as kept, in order.
+pub fn recent_and(
+    store: &Path,
+    source: &str,
+    since_ms: u128,
+    mut also: impl FnMut(&Value),
+) -> Recent {
     let file = recent_file(&super::beside(store, ".sources"), source);
     let Ok(text) = std::fs::read_to_string(file) else {
         return Recent::default();
@@ -1653,6 +1681,7 @@ pub fn recent(store: &Path, source: &str, since_ms: u128) -> Recent {
         if let Some((_, held)) = &mut whole_from {
             *held += 1;
         }
+        also(&kept);
         recent.events.push((event, kept["cut"] == true));
     }
     recent.whole_from = whole_from.filter(|&(from, _)| from > since_ms);
@@ -2141,6 +2170,42 @@ pub fn listed(store: &Path, names: &[String], subs: &[super::subs::Sub]) -> (Vec
         })
         .collect();
     (listed, examples)
+}
+
+/// Each field the events `heard` had, newest first, by name: its kinds
+/// and an example from the newest event that had it, as a source's shape
+/// says them ([`listed`]), at most `SHAPE_FIELDS`. Words a note quotes
+/// from where they were written are said as the note says them.
+pub fn heard_fields<'a>(
+    heard: impl IntoIterator<Item = &'a Event>,
+) -> serde_json::Map<String, Value> {
+    let mut fields: std::collections::BTreeMap<String, (Vec<&'static str>, String)> =
+        std::collections::BTreeMap::new();
+    for event in heard {
+        let mut seen = Vec::new();
+        flatten("", &event.fields, 0, &mut seen);
+        for (name, value) in seen {
+            let example = match (name.as_str(), event.quote.is_some()) {
+                ("text", true) => json!(event.text),
+                _ => value.clone(),
+            };
+            let full = fields.len() >= SHAPE_FIELDS;
+            match fields.get_mut(&name) {
+                Some((kinds, _)) if !kinds.contains(&kind(value)) => kinds.push(kind(value)),
+                Some(_) => {}
+                None if !full => {
+                    let example = cut(&example.to_string(), EXAMPLE_CHARS);
+                    fields.insert(name, (vec![kind(value)], example));
+                }
+                None => {}
+            }
+        }
+    }
+    (fields.into_iter())
+        .map(|(name, (kinds, example))| {
+            (name, json!(format!("{}, as {example}", kinds.join(" or "))))
+        })
+        .collect()
 }
 
 /// These sources by name, each with how many events its shape counts,

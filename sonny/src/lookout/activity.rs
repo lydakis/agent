@@ -925,6 +925,87 @@ pub fn call_text(name: Option<&str>, arguments: Option<&str>) -> String {
     }
 }
 
+/// Which event one kept to test follows on is, though several
+/// subscribers heard it: its ID, but for an answer, which each heard on
+/// the agent it watches above the asker: the asker and its turn.
+pub fn kept_key(event: &Event) -> String {
+    match event.fields["type"] == "answered" {
+        true => format!(
+            "answered/{}/{}",
+            event.fields["asker"].as_str().unwrap_or_default(),
+            event.fields["turn"]
+        ),
+        false => event.id.clone().unwrap_or_default(),
+    }
+}
+
+/// An event `lead`'s lookout heard, as it is kept to test follows on,
+/// the same whoever tests: who asked for a turn is named, not `you`.
+/// The agent whose makers a test needs: the task, or for an answer the
+/// asker, from whom it rises to the nearest agent a follow watches.
+pub fn as_kept(lead: &str, event: &mut Event) -> String {
+    if event.fields["asked_by"] == "you" {
+        Arc::make_mut(&mut event.fields)["asked_by"] = json!(lead);
+    }
+    match event.fields["type"] == "answered" {
+        true => event.fields["asker"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        false => event.topic.clone().unwrap_or_default(),
+    }
+}
+
+/// An event kept to test on, as `sub`, a follow of `subscriber`'s, would
+/// have heard it, before its filter: none when it watches no agent the
+/// event is news on, as the lookout watches them. `makers` are those of
+/// the agent [`as_kept`] named, nearest first. An answer is news on the
+/// nearest of them the follow watches, unless it watches the asker, where
+/// it heard the answer written; who asked for a turn is `you` to the one
+/// who did.
+pub fn as_heard(
+    sub: &super::subs::Sub,
+    subscriber: &str,
+    event: &Event,
+    makers: &[String],
+) -> Option<Event> {
+    // As the lookout's `sub_watches`: a workflow's workers wake no one,
+    // and the subscriber's own doings are no news.
+    let watches = |bot: &str, makers: &[String]| {
+        bot != subscriber
+            && !crate::workflow::is_worker(bot)
+            && ((sub.tasks_of.iter()).any(|root| makers.contains(root))
+                || (sub.agents.iter()).any(|glob| super::subs::matches(glob, bot)))
+    };
+    let mut heard = event.clone();
+    if event.fields["type"] == "answered" {
+        let asker = event.fields["asker"].as_str().unwrap_or_default();
+        if watches(asker, makers) {
+            return None;
+        }
+        let at = (0..makers.len()).find(|&at| watches(&makers[at], &makers[at + 1..]))?;
+        let task = &makers[at];
+        let fields = Arc::make_mut(&mut heard.fields);
+        fields["bot"] = json!(task);
+        match makers.get(at + 1) {
+            Some(maker) => fields["maker"] = json!(maker),
+            None => {
+                if let Some(fields) = fields.as_object_mut() {
+                    fields.remove("maker");
+                }
+            }
+        }
+        heard.id = Some(format!("{task}/answered/{asker}/{}", event.fields["turn"]));
+        heard.topic = Some(task.clone());
+    } else if !watches(event.topic.as_deref().unwrap_or_default(), makers) {
+        return None;
+    }
+    if heard.fields["asked_by"] == subscriber {
+        Arc::make_mut(&mut heard.fields)["asked_by"] = json!("you");
+    }
+    Some(heard)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
