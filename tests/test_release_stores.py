@@ -100,6 +100,20 @@ class ReleaseStoreTests(ModelFixture):
         results = client.request('wait', handles=handles, timeout_ms=15000)['result']['results']
         self.assertEqual([results[h].get('status') for h in handles], ['completed', 'completed'], results)
         self.runs(client, 'new')
+        # Agents on tool sets: one following a set, one with an exact list
+        # over a set and its own, one with over 32 tools.
+        note = {'name': 'note', 'description': 'Note.', 'parameters': {'type': 'object'}}
+        many = [dict(note, name=f'tool_{n:02d}') for n in range(30)]
+        for name, tools in (('first', many[:20]), ('second', many[20:])):
+            self.assertIn('result', client.request('declare_set', set=name, tools=tools))
+        chosen = {'Helper': dict(sets=['first']), 'Helper.fork': dict(sets=['first', 'second'], declare=[
+            dict(note, name='own_a'), dict(note, name='own_b'), dict(note, name='own_c'),
+            dict(note, name='own_d')]), 'Lead.task': dict(sets=['first'], select=['tool_00', 'note'])}
+        for bot, choice in chosen.items():
+            self.assertIn('result', client.request('configure', bot=bot, **choice))
+        had = {bot: [t['name'] for t in client.request('inspect', bot=bot)['result'].get('declared', [])]
+               for bot in BOTS}
+        self.assertEqual(len(had['Helper.fork']), 34)
         client.close()
 
         down = subprocess.run([sys.executable, ROOT / 'release' / 'store_down.py', store, str(schema)],
@@ -107,6 +121,24 @@ class ReleaseStoreTests(ModelFixture):
         self.assertEqual(down.returncode, 0, down.stderr)
         self.assertEqual(json.loads(down.stdout)['schema'], schema)
         self.assertEqual(json.loads(down.stdout)['from'], current)
+        # Going back keeps each agent's tools as its own list, not its choice;
+        # up again, each has the same tools, and chose nothing.
+        with sqlite3.connect(store) as conn:
+            columns = [row[1] for row in conn.execute('PRAGMA table_info(bots)')]
+        conn.close()
+        self.assertNotIn('tool_choice', columns)
+        again = self.open(self.binary, store)
+        for bot in BOTS:
+            record = again.request('inspect', bot=bot)['result']
+            self.assertEqual([t['name'] for t in record.get('declared', [])], had[bot], bot)
+            self.assertNotIn('sets', record)
+        again.close()
+        # The first pass's copy, named by the second, makes way for this one's.
+        for copy in Path(store).parent.glob(Path(store).name + '.schema-*.backup'):
+            copy.unlink()
+        down = subprocess.run([sys.executable, ROOT / 'release' / 'store_down.py', store, str(schema)],
+                              capture_output=True, text=True)
+        self.assertEqual(down.returncode, 0, down.stderr)
 
         binary = released(tag)
         if binary is None:

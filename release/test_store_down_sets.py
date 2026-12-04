@@ -1,0 +1,75 @@
+"""The way back from tool sets (schema 121): each agent keeps the tools it
+has as its own list, and what it chose goes."""
+import hashlib
+import json
+import sqlite3
+import unittest
+
+import store_down
+
+
+def tool(name, description="A tool."):
+    return {"name": name, "description": description, "parameters": {"type": "object"}}
+
+
+def kept(conn, tools):
+    text = json.dumps(tools, separators=(",", ":"))
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    conn.execute("INSERT OR IGNORE INTO tool_lists(digest,tools) VALUES (?,?)", (digest, text))
+    return digest
+
+
+class BackFromSets(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.conn.executescript(
+            "CREATE TABLE tool_lists(digest TEXT PRIMARY KEY, tools TEXT NOT NULL);"
+            "CREATE TABLE tool_sets(name TEXT PRIMARY KEY, digest TEXT NOT NULL,"
+            " inherit INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;"
+            "CREATE TABLE bots(id INTEGER PRIMARY KEY, name TEXT, declared TEXT,"
+            " configure_pending TEXT, tool_choice TEXT);")
+
+    def add(self, name, own=None, choice=None, pending=None):
+        digest = kept(self.conn, own) if own else None
+        self.conn.execute("INSERT INTO bots(name,declared,tool_choice,configure_pending) VALUES (?,?,?,?)",
+                          (name, digest, json.dumps(choice) if choice else None,
+                           json.dumps(pending) if pending else None))
+
+    def tools(self, name):
+        (digest,) = self.conn.execute("SELECT declared FROM bots WHERE name=?", (name,)).fetchone()
+        if digest is None:
+            return []
+        (text,) = self.conn.execute("SELECT tools FROM tool_lists WHERE digest=?", (digest,)).fetchone()
+        self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), digest)
+        return [(t["name"], t["description"]) for t in json.loads(text)]
+
+    def test_each_agent_keeps_the_tools_it_has_as_its_own_list(self):
+        base = kept(self.conn, [tool("memory"), tool("exec", "Run.")])
+        later = kept(self.conn, [tool("exec", "Run it.")])
+        self.conn.executemany("INSERT INTO tool_sets(name,digest) VALUES (?,?)", [("base", base), ("later", later)])
+        self.add("Lead", own=[tool("note")], choice={"sets": ["base", "later", "gone"]})
+        self.add("Task", choice={"sets": ["base"], "select": {"remove": ["exec"]}})
+        self.add("Exact", own=[tool("private")], choice={"sets": ["base"], "select": ["memory"]})
+        self.add("Plain", own=[tool("note")])
+        self.add("Kept", own=[tool("note")], pending={"sets": ["later"], "instructions": "Hi."})
+        store_down.back_121(self.conn)
+        self.assertEqual(self.tools("Lead"), [("memory", "A tool."), ("exec", "Run it."), ("note", "A tool.")])
+        self.assertEqual(self.tools("Task"), [("memory", "A tool.")])
+        self.assertEqual(self.tools("Exact"), [("memory", "A tool.")])
+        self.assertEqual(self.tools("Plain"), [("note", "A tool.")])
+        # A configure kept for a turn's end that chose is taken in, and the
+        # rest of it stays for that end.
+        self.assertEqual(self.tools("Kept"), [("exec", "Run it."), ("note", "A tool.")])
+        (pending,) = self.conn.execute("SELECT configure_pending FROM bots WHERE name='Kept'").fetchone()
+        self.assertEqual(json.loads(pending), {"instructions": "Hi."})
+        # The sets go, and lists no agent holds go with them.
+        columns = [row[1] for row in self.conn.execute("PRAGMA table_info(bots)")]
+        self.assertNotIn("tool_choice", columns)
+        self.assertEqual(self.conn.execute("SELECT name FROM sqlite_master WHERE name='tool_sets'").fetchall(), [])
+        held = {d for (d,) in self.conn.execute("SELECT declared FROM bots WHERE declared IS NOT NULL")}
+        listed = {d for (d,) in self.conn.execute("SELECT digest FROM tool_lists")}
+        self.assertEqual(listed, held)
+
+
+if __name__ == "__main__":
+    unittest.main()

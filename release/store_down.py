@@ -8,6 +8,8 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    121 -> 120  tool sets go: each agent keeps the tools it has now as
+                its own list, not what it chose of them (see back_121)
     120 -> 119  replies the model's output limit cut stay in history as
                 written, no longer marked as cut; what was kept beside
                 them (arguments as written, unsigned thinking) and each
@@ -58,6 +60,7 @@ agent)/libexec/ from Homebrew. Run the one of the release being left, since
 only it knows that release's steps.
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -73,7 +76,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 120
+NEWEST = 121
 OLDEST = 106
 
 
@@ -127,6 +130,85 @@ def unpacked_file():
     except ImportError:
         return None
     return lambda path: zstandard.open(path, "rb")
+
+
+def resolved(sets, choice, own):
+    """The tools an agent with `choice` and its own list `own` has, as the
+    daemon resolves them (src/tools.rs, Choice::resolve): each set it
+    follows in order, then its own, a later tool of the same name taking
+    an earlier one's place, then its selection."""
+    tools = []
+    for tool in [t for name in choice.get("sets", []) for t in sets.get(name, [])] + own:
+        at = next((i for i, held in enumerate(tools) if held["name"] == tool["name"]), None)
+        if at is None:
+            tools.append(tool)
+        else:
+            tools[at] = tool
+    select = choice.get("select")
+    if isinstance(select, list):
+        tools = [t for t in tools if t["name"] in select]
+    elif isinstance(select, dict):
+        tools = [t for t in tools if t["name"] not in select["remove"]]
+    return tools
+
+
+def keep_list(conn, tools):
+    """`tools` kept once by the digest of its bytes, as the daemon keeps a
+    list (src/tools.rs, ToolList); the digest, or None for no tools."""
+    if not tools:
+        return None
+    text = json.dumps(tools, separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    conn.execute("INSERT OR IGNORE INTO tool_lists(digest,tools) VALUES (?,?)", (digest, text))
+    return digest
+
+
+def back_121(conn):
+    """Tool sets go, and what each agent chose of them: the older store
+    keeps only a list on each agent. Each agent that followed a set or
+    selected gets the tools it has now as its own list, so it keeps its
+    tools; what it followed and selected is not kept, so a set's later
+    change no longer reaches it. A configure kept for a running turn's end
+    that chose is taken into what the agent has, as the turn's end would
+    have taken it. A list no agent holds then goes."""
+    lists = dict(conn.execute("SELECT digest,tools FROM tool_lists"))
+    sets = {name: json.loads(lists[digest]) for name, digest in conn.execute("SELECT name,digest FROM tool_sets")}
+    held = {digest for (digest,) in conn.execute("SELECT digest FROM tool_sets")}
+    rows = conn.execute("SELECT id,declared,tool_choice,configure_pending FROM bots "
+                        "WHERE tool_choice IS NOT NULL OR configure_pending LIKE '%\"sets\"%' "
+                        "OR configure_pending LIKE '%\"select\"%'").fetchall()
+    for bot, declared, choice, raw in rows:
+        choice = json.loads(choice) if choice else {}
+        pending = json.loads(raw) if raw else None
+        chose = pending is not None and ("sets" in pending or "select" in pending)
+        if not choice and not chose:
+            continue
+        own = json.loads(lists[declared]) if declared else []
+        if chose:
+            for field in ("sets", "select"):
+                if field in pending:
+                    value = pending.pop(field)
+                    if value is None:
+                        choice.pop(field, None)
+                    else:
+                        choice[field] = value
+            # Its own list as that configure would leave it.
+            if isinstance(pending.get("declare"), list):
+                own = pending.pop("declare")
+            elif isinstance(pending.get("declare"), str):
+                own = json.loads(lists[pending.pop("declare")])
+            pending = json.dumps(pending, separators=(",", ":"), ensure_ascii=False) if pending else None
+        else:
+            pending = raw
+        if declared:
+            held.add(declared)
+        digest = keep_list(conn, resolved(sets, choice, own))
+        conn.execute("UPDATE bots SET declared=?,configure_pending=? WHERE id=?",
+                     (digest, pending, bot))
+    for digest in held:
+        conn.execute("DELETE FROM tool_lists WHERE digest=? AND NOT EXISTS(SELECT 1 FROM bots WHERE declared=?)",
+                     (digest, digest))
+    run(conn, "DROP TABLE tool_sets; ALTER TABLE bots DROP COLUMN tool_choice")
 
 
 def back_120(conn):
@@ -289,7 +371,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):
