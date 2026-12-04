@@ -253,6 +253,10 @@ async fn newest(
     // Newest history first, so the reading can stop at the first agent
     // with nothing newer than what it keeps.
     bots.retain(|bot| bot["head"].is_i64());
+    // Only the agents the audit trail says called the tool this week: no
+    // other history holds a question of the week.
+    let askers = askers(client).await?;
+    bots.retain(|bot| bot["bot_id"].as_i64().is_some_and(|id| askers.contains(&id)));
     bots.sort_by_key(|bot| std::cmp::Reverse(bot["head"].as_i64()));
     let mut kept: Vec<Found> = Vec::new();
     let mut more = false;
@@ -273,6 +277,31 @@ async fn newest(
     }
     let next = more.then(|| kept.last().map(|found| found.node)).flatten();
     Ok((kept, next))
+}
+
+/// The agents whose rows in the audit trail say they called `ask` this
+/// week, by bot ID, read newest first a page at a time.
+async fn askers(client: &Client) -> Result<std::collections::HashSet<i64>, String> {
+    let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
+    let since = now_ms() - LATELY_MS;
+    let mut askers = std::collections::HashSet::new();
+    let mut before = Value::Null;
+    loop {
+        let page = client
+            .request(
+                "audit",
+                json!({"tool": crate::asks::TOOL, "since_ms": since, "before": before, "limit": 500}),
+            )
+            .await
+            .map_err(failed)?;
+        for row in page["rows"].as_array().into_iter().flatten() {
+            askers.extend(row["bot_id"].as_i64());
+        }
+        before = page["next_before"].clone();
+        if before.is_null() {
+            return Ok(askers);
+        }
+    }
 }
 
 /// `kept` newest first and cut to the most `kept_as` lists, and whether
