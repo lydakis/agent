@@ -28,7 +28,7 @@ class BackFromSets(unittest.TestCase):
             " inherit INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;"
             "CREATE TABLE turn_sets(turn INTEGER PRIMARY KEY, sets TEXT NOT NULL);"
             "CREATE TABLE bots(id INTEGER PRIMARY KEY, name TEXT, declared TEXT,"
-            " configure_pending TEXT, tool_choice TEXT);")
+            " configure_pending TEXT, tool_choice TEXT, gates TEXT, settings TEXT);")
 
     def add(self, name, own=None, choice=None, pending=None):
         digest = kept(self.conn, own) if own else None
@@ -81,6 +81,20 @@ class BackFromSets(unittest.TestCase):
         held = {d for (d,) in self.conn.execute("SELECT declared FROM bots WHERE declared IS NOT NULL")}
         listed = {d for (d,) in self.conn.execute("SELECT digest FROM tool_lists")}
         self.assertEqual(listed, held)
+
+    def test_a_gate_kept_for_a_turn_s_end_names_the_tools_of_its_sets(self):
+        acts = kept(self.conn, [tool("browser"), tool("desktop")])
+        self.conn.execute("INSERT INTO tool_sets(name,digest) VALUES ('acts',?)", (acts,))
+        self.add("Lead", own=[tool("note")], choice={"sets": ["acts"]},
+                 pending={"approve": ["note"], "approve_sets": ["acts"], "approver": "manual"})
+        self.add("Other", own=[tool("note")],
+                 pending={"approve_sets": ["acts"], "approver": "manual", "approve_expire_ms": 5})
+        store_down.back_121(self.conn)
+        (pending,) = self.conn.execute("SELECT configure_pending FROM bots WHERE name='Lead'").fetchone()
+        self.assertEqual(json.loads(pending), {"approve": ["note", "browser", "desktop"], "approver": "manual"})
+        # One that follows none of them would hold nothing: no gate.
+        (pending,) = self.conn.execute("SELECT configure_pending FROM bots WHERE name='Other'").fetchone()
+        self.assertEqual(json.loads(pending), {"approve": []})
 
 
 if __name__ == "__main__":

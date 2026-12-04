@@ -306,6 +306,70 @@ class ToolSetTests(test_runtime.ModelFixture):
         self.answer(client, turn, call_id='script-1', output='done')
         client.finished(turn)
 
+    def call_waits(self, client, bot, key, script):
+        """Whether the scripted call of a turn on `bot` waits for a
+        verdict; it is allowed if it does, and the turn completes."""
+        self.model.call_script = script
+        turn = client.request('submit', bot=bot, request_id=key, prompt='script')['result']['message']
+        seen = client.receive(lambda m: m.get('turn') == turn and m.get('event') in (
+            'approval_requested', 'turn_finished'))
+        waited = seen['event'] == 'approval_requested'
+        if waited:
+            [call] = seen['data']['calls']
+            client.request('answer', bot=bot, turn=turn, call_id=call['call_id'], request=call['request'],
+                           decision='allow', by='t')
+            seen = client.finished(turn)
+        self.assertEqual(seen['data']['status'], 'completed')
+        return waited
+
+    def test_a_gate_that_names_a_set_holds_its_tools_one_added_later_too(self):
+        client = self.client('echo')
+        client.request('declare_set', set='acts', tools=[tool('note')])
+        lead = self.make(client, 'Lead', sets=['acts'], approve_sets=['acts', 'later'],
+                         approver='manual')['result']
+        self.assertEqual(lead['gates'], [{'tag': 'manual', 'tools': [], 'sets': ['acts', 'later']}])
+        self.assertTrue(self.call_waits(client, 'Lead', '1', [('note', {'text': 'hi'})]))
+        self.assertFalse(self.call_waits(client, 'Lead', '2', [None, ('echo', {'text': 'hi'})]))
+        # A tool that joins the set is held with no write to the bot.
+        client.request('declare_set', set='acts', tools=[tool('note'), tool('wave')])
+        self.assertEqual(client.request('inspect', bot='Lead')['result']['gates'], lead['gates'])
+        self.assertTrue(self.call_waits(client, 'Lead', '3', [None, None, ('wave', {'text': 'hi'})]))
+        # A bot it makes keeps the gate and the sets it names.
+        task = self.make(client, 'Task', created_by='Lead', created_by_id=lead['bot_id'])['result']
+        self.assertEqual(task['gates'], lead['gates'])
+        # A set the bot does not follow holds nothing; the gate names it still.
+        other = self.make(client, 'Other', declare=[tool('note')], approve_sets=['acts'],
+                          approver='manual')['result']
+        self.assertEqual(other['gates'], [{'tag': 'manual', 'tools': [], 'sets': ['acts']}])
+        self.assertFalse(self.call_waits(client, 'Other', '1', [('note', {'text': 'hi'})]))
+        # A gate with tools and sets; `approve_sets: []` alone removes it.
+        both = client.request('configure', bot='Other', approve=['echo'], approve_sets=['acts'],
+                              approver='manual')['result']
+        self.assertEqual(both['changed'], ['gates'])
+        self.assertEqual(client.request('inspect', bot='Other')['result']['gates'],
+                         [{'tag': 'manual', 'tools': ['echo'], 'sets': ['acts']}])
+        self.assertEqual(client.request('configure', bot='Other', approve_sets=[])['result']['changed'], ['gates'])
+        self.assertEqual(client.request('inspect', bot='Other')['result']['gates'], [])
+        for fields in ({'approve_sets': ['a b'], 'approver': 'manual'}, {'approve_sets': ['acts']},
+                       {'approve_sets': [], 'approver': 'manual'}):
+            self.assertEqual(client.request('configure', bot='Other', **fields)['error'], 'invalid_gate', fields)
+
+    def test_a_sandboxed_bot_is_shown_a_tool_s_sandboxed_description(self):
+        client = self.client('echo')
+        client.request('declare_set', set='base', tools=[tool('run', 'Runs.', description_sandboxed='Runs boxed.')])
+        self.make(client, 'Open', sets=['base'])
+        boxed = self.make(client, 'Boxed', sets=['base'], settings={'sandbox': 'read-only'})
+        if boxed.get('error') == 'sandbox_unavailable':
+            self.skipTest('no sandbox here')
+        self.assertIn('result', boxed, boxed)
+        for bot, text in (('Open', 'Runs.'), ('Boxed', 'Runs boxed.')):
+            request = self.run_turn(client, bot)
+            [shown] = [t for t in request['tools'] if t['name'] == 'run']
+            self.assertEqual(shown['description'], text, bot)
+        # The record shows the definition as declared.
+        [run] = client.request('inspect', bot='Boxed')['result']['declared']
+        self.assertEqual((run['description'], run['description_sandboxed']), ('Runs.', 'Runs boxed.'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -9,7 +9,10 @@ time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
     121 -> 120  tool sets go: each agent keeps the tools it has now as
-                its own list, not what it chose of them (see back_121)
+                its own list, not what it chose of them; a gate that
+                names sets names their tools instead, and a tool's
+                sandboxed description is the description of an agent
+                in a sandbox (see back_121)
     120 -> 119  replies the model's output limit cut stay in history as
                 written, no longer marked as cut; what was kept beside
                 them (arguments as written, unsigned thinking) and each
@@ -163,6 +166,42 @@ def keep_list(conn, tools):
     return digest
 
 
+def plain(tools, sandboxed):
+    """`tools` as the older daemon reads a list: no `description_sandboxed`,
+    which its `Declared` refuses, and an agent whose commands run in a
+    sandbox shown the text it was shown, in place of `description`."""
+    kept = []
+    for tool in tools:
+        if "description_sandboxed" in tool:
+            tool = dict(tool)
+            text = tool.pop("description_sandboxed")
+            if sandboxed:
+                tool["description"] = text
+        kept.append(tool)
+    return kept
+
+
+def named_tools(names, choice, sets, has):
+    """The tools an agent has, of those `has` names, from the sets `names`
+    names that it follows: what a gate naming those sets holds."""
+    followed = [name for name in names if name in choice.get("sets", [])]
+    return sorted({tool["name"] for name in followed for tool in sets.get(name, [])} & has)
+
+
+def plain_gates(gates, choice, sets, has):
+    """Gates as the older daemon keeps them: a gate that names sets names
+    those sets' tools the agent has instead, and goes if it then names
+    none."""
+    kept = []
+    for gate in gates:
+        names = gate.pop("sets", [])
+        gate["tools"] = gate["tools"] + [t for t in named_tools(names, choice, sets, has)
+                                         if t not in gate["tools"]]
+        if gate["tools"]:
+            kept.append(gate)
+    return kept
+
+
 def back_121(conn):
     """Tool sets go, and what each agent chose of them: the older store
     keeps only a list on each agent. Each agent that followed a set or
@@ -172,25 +211,31 @@ def back_121(conn):
     that chose, or that declares for an agent that chose, is taken into
     what the agent has, as the turn's end would have taken it. The sets a
     running turn was kept to when one changed under it go too; it goes on
-    with the list its agent now has. A list no agent holds then goes."""
+    with the list its agent now has. A tool's `description_sandboxed` goes,
+    an agent in a sandbox keeping that text as its description; a gate that
+    names sets names their tools the agent has instead. A list no agent
+    holds then goes."""
     lists = dict(conn.execute("SELECT digest,tools FROM tool_lists"))
     sets = {name: json.loads(lists[digest]) for name, digest in conn.execute("SELECT name,digest FROM tool_sets")}
     held = {digest for (digest,) in conn.execute("SELECT digest FROM tool_sets")}
     for (kept,) in conn.execute("SELECT sets FROM turn_sets"):
         held.update(digest for digest, _ in json.loads(kept).values() if digest)
-    rows = conn.execute("SELECT id,declared,tool_choice,configure_pending FROM bots "
+    texts = {digest for digest, tools in lists.items() if '"description_sandboxed"' in tools}
+    rows = conn.execute("SELECT id,declared,tool_choice,configure_pending,gates,settings FROM bots "
                         "WHERE tool_choice IS NOT NULL OR configure_pending LIKE '%\"sets\"%' "
-                        "OR configure_pending LIKE '%\"select\"%'").fetchall()
-    for bot, declared, choice, raw in rows:
+                        "OR configure_pending LIKE '%\"select\"%' "
+                        "OR configure_pending LIKE '%\"approve_sets\"%' "
+                        "OR gates LIKE '%\"sets\"%' OR declared IN (SELECT value FROM json_each(?))",
+                        (json.dumps(sorted(texts)),)).fetchall()
+    for bot, declared, choice, raw, gates, settings in rows:
         choice = json.loads(choice) if choice else {}
         pending = json.loads(raw) if raw else None
-        chose = pending is not None and ("sets" in pending or "select" in pending)
-        if not choice and not chose:
-            continue
         own = json.loads(lists[declared]) if declared else []
+        chose = pending is not None and ("sets" in pending or "select" in pending)
         # A kept configure that chose, or gives an agent that chose its own
         # list, is taken in: its own list changes under the choice it had.
-        if pending is not None and (chose or "declare" in pending):
+        took = chose or (pending is not None and bool(choice) and "declare" in pending)
+        if took:
             for field in ("sets", "select"):
                 if field in pending:
                     value = pending.pop(field)
@@ -203,15 +248,36 @@ def back_121(conn):
                 own = pending.pop("declare")
             elif isinstance(pending.get("declare"), str):
                 own = json.loads(lists[pending.pop("declare")])
+        settings = json.loads(settings) if settings else {}
+        sandbox = ((pending or {}).get("settings") or {}).get("sandbox", settings.get("sandbox"))
+        tools = resolved(sets, choice, own)
+        has = {tool["name"] for tool in tools}
+        gated = pending is not None and "approve_sets" in pending
+        if gated:
+            names = named_tools(pending.pop("approve_sets") or [], choice, sets, has)
+            approve = pending.get("approve") or []
+            approve = approve + [t for t in names if t not in approve]
+            pending["approve"] = approve
+            if not approve:
+                # A gate that would hold nothing is none.
+                pending.pop("approver", None)
+                pending.pop("approve_expire_ms", None)
+        if took or gated:
             pending = json.dumps(pending, separators=(",", ":"), ensure_ascii=False) if pending else None
         else:
             pending = raw
-        if declared:
-            held.add(declared)
-        digest = keep_list(conn, resolved(sets, choice, own))
-        conn.execute("UPDATE bots SET declared=?,configure_pending=? WHERE id=?",
-                     (digest, pending, bot))
-    for digest in held:
+        if gates and '"sets"' in gates:
+            gates = plain_gates(json.loads(gates), choice, sets, has)
+            gates = json.dumps(gates, separators=(",", ":"), ensure_ascii=False) if gates else None
+        if choice or chose or declared in texts:
+            if declared:
+                held.add(declared)
+            digest = keep_list(conn, plain(tools, sandbox in ("read-only", "workspace-write")))
+        else:
+            digest = declared
+        conn.execute("UPDATE bots SET declared=?,configure_pending=?,gates=? WHERE id=?",
+                     (digest, pending, gates, bot))
+    for digest in held | texts:
         conn.execute("DELETE FROM tool_lists WHERE digest=? AND NOT EXISTS(SELECT 1 FROM bots WHERE declared=?)",
                      (digest, digest))
     run(conn, "DROP TABLE tool_sets; DROP TABLE turn_sets; ALTER TABLE bots DROP COLUMN tool_choice")

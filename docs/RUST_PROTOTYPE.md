@@ -4692,6 +4692,21 @@ a set for now, which a set's next change brings back held. Schema 121 adds `tool
 `release/store_down.py` takes it back, each bot keeping the tools it has
 then as its own list, and not what it followed or selected.
 
+A gate may name sets: `create`, `configure` and `fork` take
+`approve_sets` beside `approve`, and a gate holds calls of the tools it
+names and of every tool the bot has from a set it names and follows, a
+tool that joins the set later too, with no write to any bot. A gate needs
+a tool or a set (`invalid_gate`); `approve_sets: []` alone, like
+`approve: []`, removes a root bot's gates. Set names are kept as given and
+copied to the bots it makes with the gate, whether the daemon holds the
+set or the bot follows it yet: a set the bot does not follow holds
+nothing. A bot's gates' set names together take at most 64 KiB
+(`invalid_gate`). A tool's definition may give `description_sandboxed`,
+shown to a bot whose commands run in a sandbox in place of `description`,
+as the daemon's own `shell` reads differently there. Going back,
+`store_down.py` gives a gate that names sets those sets' tools the bot
+has, and a sandboxed bot the text it was shown as its description.
+
 ### Tool approval
 
 A bot may be created with a gate (one no bot made, which a client

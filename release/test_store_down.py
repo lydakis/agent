@@ -264,6 +264,29 @@ class StoreDownTest(unittest.TestCase):
         self.assertNotIn("tool_choice", {row[1] for row in self.read("PRAGMA table_info(bots)")})
         self.assertEqual(self.read("SELECT name FROM sqlite_master WHERE name LIKE 'tool_sets%'"), [])
 
+    def test_a_gate_that_named_sets_names_their_tools_and_a_sandboxed_text_stays_shown(self):
+        conn = sqlite3.connect(self.store)
+        acts = ('[{"name":"browser","description":"Opens.","description_sandboxed":"Opens boxed.",'
+                '"parameters":{"type":"object"}}]')
+        digest = hashlib.sha256(acts.encode()).hexdigest()
+        conn.execute("INSERT INTO tool_lists(digest,tools) VALUES (?,?)", (digest, acts))
+        conn.execute("INSERT INTO tool_sets(name,digest) VALUES ('acts',?)", (digest,))
+        conn.execute("""UPDATE bots SET tool_choice='{"sets":["base","acts"]}',
+                        settings=json_set(coalesce(settings,'{}'),'$.sandbox','read-only'),
+                        gates='[{"tag":"manual","tools":[],"sets":["acts","later"]}]' WHERE name='Helper'""")
+        conn.commit()
+        conn.close()
+        self.down("120")
+        [(declared, gates)] = self.read("SELECT declared,gates FROM bots WHERE name='Helper'")
+        [(tools,)] = self.read(f"SELECT tools FROM tool_lists WHERE digest='{declared}'")
+        [browser] = [t for t in json.loads(tools) if t["name"] == "browser"]
+        self.assertEqual(browser, {"name": "browser", "description": "Opens boxed.",
+                                   "parameters": {"type": "object"}})
+        self.assertEqual(json.loads(gates), [{"tag": "manual", "tools": ["browser"]}])
+        # No list left holds the field the older daemon refuses.
+        self.assertEqual(self.read("SELECT count(*) FROM tool_lists WHERE tools LIKE '%description_sandboxed%'"),
+                         [(0,)])
+
     def test_cut_marks_go_and_the_replies_stay(self):
         nodes = self.read("SELECT count(*) FROM nodes")
         self.assertEqual(self.down("119")["from"], 121)
