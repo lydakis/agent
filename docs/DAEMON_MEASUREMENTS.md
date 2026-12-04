@@ -14462,6 +14462,105 @@ median is 51.8 ms on 0.12.0 and 50.2 ms on 0.12.1.
 0.12.0's: each opens on main, runs, goes down with `store_down.py` and
 opens on its release. It passes.
 
+## Release 0.12.2 against 0.12.1
+
+0.12.2 is a patch release. It holds every pull request since 0.12.1
+(#1557 to #1563, #1565 to #1569 and #1571). Protocol goes from 112 to 114
+and the schema from 118 to 120. Both steps only add (#1565 a companion
+field, #1562 the cut-reply mark), so no store copy is taken before them.
+
+This measures v0.12.1 (9bb2325) against v0.12.2 (d567898). Setup:
+
+- release builds (glibc) on one 4-core Linux container, both sides built
+  with `cargo build --release --locked --workspace --bins`, each in its own
+  worktree and target folder
+- each side its own daemon and Sonny, with its own 10,000-agent seed
+- base and head alternated
+- the page cache dropped before each run
+
+### Low end
+
+`bench.ends --end low`, twelve rounds a side (six, then six more).
+
+| Measure | 0.12.1 | 0.12.2 |
+| --- | ---: | ---: |
+| window start, s | 0.047 / 0.05 / 0.041 / 0.043 / 0.047 / 0.048 / 0.072 / 0.053 / 0.04 / 0.049 / 0.043 / 0.045 | 0.051 / 0.06 / 0.048 / 0.053 / 0.051 / 0.047 / 0.05 / 0.051 / 0.046 / 0.055 / 0.047 / 0.042 |
+| key p99, ms | 1.37 / 2.63 / 0.95 / 0.97 / 2.21 / 1.09 / 1.13 / 1.14 / 1.05 / 1.17 / 1.15 / 1.44 | 1.05 / 2.92 / 1.35 / 1.22 / 1.73 / 1.02 / 1.36 / 1.73 / 1.41 / 0.99 / 4.85 / 0.97 |
+| turn p50, ms | 48.07 / 47.99 / 47.84 / 47.82 / 47.77 / 48.0 / 48.0 / 47.99 / 47.98 / 48.02 / 48.0 / 48.06 | 48.04 / 48.13 / 48.03 / 47.99 / 48.06 / 47.84 / 48.05 / 47.98 / 48.06 / 48.01 / 47.97 / 47.92 |
+| turn p99, ms | 52.05 / 60.13 / 50.41 / 53.0 / 49.82 / 52.55 / 52.59 / 49.35 / 51.05 / 51.97 / 52.47 / 56.59 | 51.68 / 66.57 / 54.64 / 52.24 / 52.17 / 70.67 / 49.4 / 48.85 / 51.06 / 48.46 / 52.96 / 51.64 |
+| idle daemon PSS, MiB | 18.7 / 19.2 / 18.9 / 19.2 / 19.2 / 19.1 / 18.8 / 18.8 / 18.5 / 18.5 / 19.7 / 19.5 | 19.5 / 19.4 / 19.8 / 19.2 / 19.3 / 19.9 / 19.3 / 19.6 / 19.3 / 19.4 / 18.6 / 18.7 |
+| idle window PSS, MiB | 16.5 / 16.8 / 16.7 / 16.6 / 16.4 / 16.6 / 16.6 / 16.8 / 16.7 / 16.7 / 16.1 / 16.3 | 16.9 / 16.4 / 16.3 / 16.3 / 16.9 / 17.1 / 16.2 / 17.1 / 16.7 / 16.4 / 16.7 / 16.3 |
+| idle window wakeups, /s | 4.6 / 4.6 / 4.5 / 4.6 / 4.6 / 4.5 / 4.5 / 4.5 / 4.6 / 4.5 / 4.5 / 4.5 | 4.6 / 4.6 / 4.5 / 4.6 / 4.5 / 4.7 / 4.5 / 4.5 / 4.6 / 4.6 / 4.6 / 4.6 |
+
+- **Turn p99** read 66.6 and 70.7 ms in two of 0.12.2's first six rounds,
+  so six more a side were run. Over twelve, the medians are 52.3 ms on
+  0.12.1 and 51.9 ms on 0.12.2; 0.12.1 reached 60.1 itself. Turn p50 is
+  48.0 on both.
+- **Idle daemon PSS** reads 19.0 and 19.35 MiB at the median (+0.35 MiB);
+  the ranges overlap (18.5 to 19.7 against 18.6 to 19.9).
+- Key p99's medians are 1.15 and 1.35 ms, with overlapping ranges; one
+  0.12.2 round read 4.85 ms. Window start and the idle window are even.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.1 | 0.12.2 |
+| --- | ---: | ---: |
+| turns finished | 8481 / 8593 / 8548 / 8740 | 8687 / 8513 / 8491 / 8441 |
+| scripts finished | 1029 / 1037 / 1044 / 1065 | 1050 / 1041 / 1039 / 1025 |
+| windows CPU, % | 4.69 / 5.13 / 5.09 / 4.9 | 4.99 / 4.95 / 5.28 / 5.08 |
+| windows PSS, MiB | 171.2 / 171.7 / 173.0 / 172.4 | 172.9 / 172.7 / 172.9 / 173.5 |
+| daemon CPU, % | 141.28 / 139.69 / 139.9 / 138.28 | 141.45 / 138.51 / 139.95 / 139.62 |
+| daemon PSS, MiB | 38.2 / 37.9 / 37.4 / 37.1 | 38.2 / 37.7 / 37.2 / 37.9 |
+| key p50, ms | 1.33 / 1.63 / 1.83 / 1.5 | 1.62 / 1.37 / 1.67 / 1.51 |
+| key p99, ms | 11.49 / 17.38 / 11.96 / 10.58 | 13.04 / 13.04 / 11.28 / 13.25 |
+| window start p50, ms | 17.4 / 11.4 / 11.45 / 14.29 | 13.09 / 11.21 / 12.41 / 11.86 |
+| window start p99, ms | 48.37 / 50.11 / 50.19 / 47.07 | 55.77 / 49.8 / 49.38 / 48.13 |
+
+- **Windows PSS** is 172.05 and 172.9 MiB at the median, +0.85 MiB across
+  32 windows (about 27 KiB a window), the same step 0.12.1 measured.
+- Key p99's medians are 11.7 and 13.0 ms; 0.12.1 reached 17.4. Turns,
+  scripts, daemon CPU and PSS, and window start are even.
+
+### Lookout
+
+`bench/lookout_scale.py --phases idle,load,restart --load-s 20 --deltas 10
+--delta-ms 50`, as projects x tasks: 5x9 (50 agents), 100x49 (5,000) and
+200x49 (10,000). Three rounds a side.
+
+| Size | Measure | 0.12.1 | 0.12.2 |
+| --- | --- | ---: | ---: |
+| 5x9 | start, s | 0.1 / 0.1 / 0.1 | 0.1 / 0.1 / 0.1 |
+| 5x9 | lookout CPU over load, s | 0.18 / 0.18 / 0.19 | 0.18 / 0.19 / 0.17 |
+| 5x9 | note delay p95, ms | 1927 / 2140 / 2142 | 1952 / 2120 / 2068 |
+| 5x9 | restart replay, s | 0.1 / 0.1 / 0.1 | 0.1 / 0.1 / 0.1 |
+| 5x9 | daemon CPU over load, s | 1.82 / 1.99 / 1.78 | 1.87 / 1.9 / 1.73 |
+| 100x49 | start, s | 0.2 / 0.2 / 0.2 | 0.2 / 0.3 / 0.2 |
+| 100x49 | lookout CPU over load, s | 3.16 / 3.08 / 2.89 | 2.66 / 3.05 / 2.9 |
+| 100x49 | note delay p95, ms | 3984 / 3763 / 4073 | 3802 / 3862 / 3872 |
+| 100x49 | restart replay, s | 0.34 / 0.34 / 0.23 | 0.23 / 0.23 / 0.34 |
+| 100x49 | load peak RSS lookout, MiB | 60.6 / 61.0 / 60.3 | 60.9 / 60.3 / 60.5 |
+| 100x49 | daemon CPU over load, s | 35.06 / 33.74 / 30.63 | 28.63 / 33.45 / 30.74 |
+| 200x49 | start, s | 0.5 / 0.5 / 0.4 | 0.4 / 0.4 / 0.4 |
+| 200x49 | lookout CPU over load, s | 3.84 / 3.79 / 3.52 | 3.88 / 3.72 / 3.9 |
+| 200x49 | note delay p95, ms | 4946 / 4744 / 5341 | 5391 / 5341 / 4954 |
+| 200x49 | restart replay, s | 0.56 / 0.55 / 0.46 | 0.57 / 0.55 / 0.57 |
+| 200x49 | load peak RSS lookout, MiB | 104.5 / 104.2 / 105.1 | 103.8 / 104.4 / 104.6 |
+| 200x49 | daemon CPU over load, s | 36.25 / 36.55 / 35.06 | 37.05 / 36.14 / 37.83 |
+
+- No note went untold on either side; every 200x49 load ran 29,400 turns.
+- At 200x49 the daemon's CPU over the load is 36.25 and 37.05 s at the
+  median (+2%), with overlapping ranges; at 100x49 it is 33.7 and 30.7 s.
+  Everything else is even.
+
+### Store test
+
+`tests/test_release_stores.py` with the 0.12.2 fixture
+(`tests/fixtures/store-v0.12.2.sql`, made from the published daemon) and
+0.12.1's: each opens on main, runs, goes down with `store_down.py` and
+opens on its release. It passes.
+
 ## A faster tier falls back to standard on capacity errors
 
 Measured 2026-11-28 in a 4-CPU cloud container, as the Perf workflow runs
