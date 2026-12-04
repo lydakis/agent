@@ -618,6 +618,10 @@ fn print_flags(flags: &str) {
                 "",
                 "Run while stdin stays open: once it closes, the call stops, its commands with it",
             ),
+            "--workdir" => (
+                "DIR",
+                "The folder the call runs in and reads relative paths from; default here",
+            ),
             "--outputs" => (
                 "PATH",
                 "Where a new bot's tool outputs cut for the model are written whole, one file per stream; default the outputs folder beside the store",
@@ -737,7 +741,7 @@ fn print_flags(flags: &str) {
                 "DURATION",
                 "A new bot's gated calls wait this long for a verdict, and its terminal reads for output, before the turn parks; default 2s",
             ),
-            _ => unreachable!("flag missing help"),
+            _ => unreachable!("{flag} has no help"),
         };
         println!(
             "  {:<28} {description}",
@@ -1102,6 +1106,15 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_command_prints_its_help() {
+        // A flag with no help row panics, naming it.
+        for c in COMMANDS {
+            help(Some(c.name)).unwrap();
+        }
+        help(None).unwrap();
+    }
 
     #[test]
     fn durations_name_their_unit() {
