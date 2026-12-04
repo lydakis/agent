@@ -337,7 +337,7 @@ impl Tool {
                 "required":["name","message"],"additionalProperties":false}),
             ),
             Tool::CloseAgent => (
-                "Close an agent this one made by its whole name; several by names; or, with name a pattern where * is any run of characters and ? any one, such as shop.*, every open agent it names that this one made, with no_turn_since_ms (Unix ms) only those running no turn and with none since: a turn one is running stops. Close this agent itself by its own name alone: the turn closing it runs on to its end. list_agents leaves a closed agent out unless asked for closed agents, and its history stays whole. A message sent to it later, or one already waiting in line for it, opens it again. Returns closed, each with its name (bot), whether it was open and the turn stopped, if any, and refused, each with why. A pattern closes a page of up to limit (default 64, at most 256) in name order; pass next_after as after for the next.",
+                "Close an agent this one made by its whole name; several by names; or, with name a pattern where * is any run of characters and ? any one, such as shop.*, every open agent it names that this one made, with no_turn_since_ms (Unix ms) only those running no turn and with none since: a turn one is running stops. Close this agent itself by its own name alone: as the round's only call, that ends the turn; beside others, the turn runs on to its end. list_agents leaves a closed agent out unless asked for closed agents, and its history stays whole. A message sent to it later, or one already waiting in line for it, opens it again. Returns closed, each with its name (bot), whether it was open and the turn stopped, if any, and refused, each with why. A pattern closes a page of up to limit (default 64, at most 256) in name order; pass next_after as after for the next.",
                 json!({"type":"object","properties":{
                 "name":{"type":"string","minLength":1,"maxLength":256},
                 "names":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":1,"maxItems":256},
@@ -422,6 +422,11 @@ pub struct Declared {
     /// calls' rows there name; none when its client says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Whether its `result` carries the end mark ([`Outcome::ends_turn`]):
+    /// a round whose every result carries it ends the turn, as Pi's
+    /// `terminate` does. Only for a tool the daemon answers with `result`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_turn: bool,
 }
 /// A command that asks to leave its sandbox with no gate to let it.
 pub fn escalation_refused() -> Error {
@@ -774,6 +779,12 @@ pub fn validate_declared(declared: &[Declared]) -> Result<()> {
                 );
             }
             None => {}
+        }
+        if tool.ends_turn && tool.answered_by.is_some() {
+            return fail_with(
+                "invalid_declare",
+                format!("{name}: ends_turn marks the result the daemon gives, not an answer"),
+            );
         }
     }
     Ok(())
@@ -1453,6 +1464,10 @@ pub struct Outcome {
     /// many of its bytes none holds. Not recorded: what it says is for the
     /// call's own reply.
     pub dropped: Vec<(&'static str, u64)>,
+    /// The result carries the end mark, as Pi's `terminate`: a round whose
+    /// every result carries it ends the turn with no further model call.
+    /// Only a result that did not fail carries it.
+    pub ends_turn: bool,
 }
 impl Outcome {
     /// The pictures among its parts.
@@ -1481,6 +1496,7 @@ impl Outcome {
             parts: Vec::new(),
             failed: false,
             dropped: Vec::new(),
+            ends_turn: false,
         }
     }
 }
@@ -2879,6 +2895,7 @@ impl Registry {
             parts: Vec::new(),
             failed: !success,
             dropped: Vec::new(),
+            ends_turn: false,
         }
     }
 
@@ -2965,6 +2982,7 @@ impl Registry {
             parts: Vec::new(),
             failed: !success,
             dropped: lost,
+            ends_turn: false,
         }
     }
 
