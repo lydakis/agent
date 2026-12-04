@@ -3709,6 +3709,17 @@ impl Turn {
         // Replies in a row the model's own output cap cut short, kept on
         // the turn so a park or a restart counts on.
         let mut drops = context.drops;
+        // A restart after the commit that kept the `max_drops`th in a row,
+        // before the turn ended on it, ends it now, as it would have.
+        if drops >= self.settings().max_drops() {
+            let detail = match provider.family() {
+                agent_runtime::codec::Family::Anthropic => "max_tokens",
+                agent_runtime::codec::Family::Responses => "max_output_tokens",
+            };
+            return Err(
+                Error::with("provider_incomplete", detail).facts(json!({"limit":"max_tokens"}))
+            );
+        }
         // Whether this task has made a call, whose cache a summary beside
         // the next one reads.
         let mut sent_here = false;
@@ -4038,8 +4049,6 @@ impl Turn {
             inherited = false;
             // A summary planned at this boundary runs beside the call.
             let running = beside.take();
-            // Rounds before the call, to tell whether its failure counted one.
-            let rounds_before = model_rounds;
             // The call and its retries count from what is left after the
             // summary's share: its two rounds and the tokens it holds.
             let held = running
@@ -4140,7 +4149,12 @@ impl Turn {
             }
             let mut response = match called {
                 Ok(Some(response)) => {
-                    drops = 0;
+                    // Replies the output cap cut in a row, which the commit
+                    // below keeps on the turn too.
+                    drops = match response.cut {
+                        Some(_) => drops + 1,
+                        None => 0,
+                    };
                     // Each call may go once more after a refusal.
                     accounting.refilled = false;
                     response
@@ -4161,39 +4175,6 @@ impl Turn {
                         )
                         .await?;
                     accounting.full = Some((error, installed));
-                    continue;
-                }
-                // The model's own output cap cut its reply short. The reply
-                // is dropped, nothing of it recorded, so no partial call can
-                // run; the model is told what cut it, in a steer from the
-                // `limit` origin that the next boundary takes, and the turn
-                // goes on. The round counts, billed or not. The cap cutting
-                // the bot's `max_drops` replies in a row ends the turn on it:
-                // each can cost a whole reply's output.
-                Err(error)
-                    if agent_runtime::provider::was_cut_short(&error)
-                        && drops + 1 < self.settings().max_drops() =>
-                {
-                    let count = model_rounds == rounds_before;
-                    self.join_summary(
-                        running,
-                        landed,
-                        Some(&mut record),
-                        &mut model_rounds,
-                        accounting,
-                    )
-                    .await?;
-                    drops += 1;
-                    if count {
-                        model_rounds += 1;
-                    }
-                    let facts = error
-                        .facts
-                        .map_or(Value::Null, |facts| Value::Object(*facts));
-                    self.store
-                        .op("drop_reply", move |db| db.drop_reply(turn, &facts, count))
-                        .await?;
-                    self.steers.store(true, Relaxed);
                     continue;
                 }
                 // It lands before the turn parks or fails.
@@ -4244,17 +4225,58 @@ impl Turn {
             self.estimate_from(&record, tools.get().len());
             let name = self.bot.clone();
             let rules = self.rules();
-            let gated = calls
-                .iter()
-                .any(|call| record.gated(call, &workspace, &rules));
+            // A reply the output cap cut is kept, marked, and its calls
+            // answered unrun (see `append_under`), as Pi keeps it.
+            let cut = response.cut.take();
+            let facts = (cut.as_ref())
+                .map(|cut| Value::Object(cut.facts.as_deref().cloned().unwrap_or_default()));
+            let gated = cut.is_none()
+                && calls
+                    .iter()
+                    .any(|call| record.gated(call, &workspace, &rules));
             // Taken before the commit that stamps the gates' announcement,
             // so a gate's first lapse is never counted late.
             let planned = tokio::time::Instant::now();
             let limit = accounting.limit.take();
             wrapped |= limit.is_some_and(|limit| limit != Limit::Rounds);
+            let appended_facts = facts.clone();
+            // A cut reply that called nothing and does not end the turn is
+            // told to the model in a note committed with it, so a restart
+            // between the two never keeps the reply without the note. What
+            // was kept beside the reply stays there: it can be as long as
+            // the reply.
+            let note = (facts.as_ref())
+                .filter(|_| calls.is_empty() && drops < self.settings().max_drops())
+                .map(|facts| {
+                    let mut note = facts.clone();
+                    if let Some(note) = note.as_object_mut() {
+                        note.remove("arguments");
+                        note.remove("thinking");
+                    }
+                    note
+                });
+            let noted = note.is_some();
             let append = self.store.op("append", move |db| {
-                let entries =
-                    db.append_under(turn, items, &calls, usage.as_ref(), &rules, limit, added)?;
+                let append = |db: &mut Database| {
+                    db.append_under(
+                        turn,
+                        items,
+                        &calls,
+                        usage.as_ref(),
+                        &rules,
+                        limit,
+                        added,
+                        appended_facts.as_ref(),
+                    )
+                };
+                let entries = match &note {
+                    None => append(db)?,
+                    Some(note) => db.atomic(|db| {
+                        let entries = append(db)?;
+                        db.cut_note(turn, note)?;
+                        Ok(entries)
+                    })?,
+                };
                 if let Some((bytes, tokens)) = sent {
                     db.record_sent(&name, bytes, tokens)?;
                 }
@@ -4321,6 +4343,32 @@ impl Turn {
                 .await?;
             if installed && capped.is_some() {
                 self.steers.store(true, Relaxed);
+            }
+            // A cut reply: its calls were answered unrun as it was kept.
+            // The cap cutting `max_drops` replies in a row ends the turn on
+            // the last, each costing a whole reply's output; before then
+            // one that called nothing was told to the model in the note
+            // committed with it, which the next boundary takes, and the
+            // turn goes on as after calls.
+            if let Some(mut cut) = cut {
+                // What was kept beside the reply stays there: it can be as
+                // long as the reply.
+                if let Some(facts) = cut.facts.as_deref_mut() {
+                    facts.remove("arguments");
+                    facts.remove("thinking");
+                }
+                if drops >= self.settings().max_drops() {
+                    return Err(cut);
+                }
+                if noted {
+                    self.steers.store(true, Relaxed);
+                }
+                last = if installed {
+                    None
+                } else {
+                    LastCall::of(&context, true)
+                };
+                continue;
             }
             if installed && response.calls.is_empty() {
                 // A steer that came during the call is weighed against the
@@ -4742,7 +4790,14 @@ impl Turn {
                     },
                     &mut accounting.report,
                 );
-            let result = call.await;
+            // A summary the output cap cut is no summary: it fails as
+            // before, its usage spent as a failed call's.
+            let result = call
+                .await
+                .and_then(|mut completion| match completion.cut.take() {
+                    Some(cut) if summary => Err(cut),
+                    cut => Ok(agent_runtime::provider::Completion { cut, ..completion }),
+                });
             // The daemon's clock runs again from the answer to the turn's
             // own call, whatever it was.
             if accounting.since.is_some() && !summary {

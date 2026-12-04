@@ -490,8 +490,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<usize>,
     /// Replies in a row the model's own output cap may cut short in one of
-    /// its turns, the last ending the turn on it; each before goes dropped,
-    /// the model told. Unset, `MAX_DROPS`.
+    /// its turns, the last ending the turn on it; each is kept, marked as
+    /// cut, and the model told. Unset, `MAX_DROPS`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_drops: Option<usize>,
     /// Times in a row the daemon's process may end while one of its turns
@@ -1808,9 +1808,14 @@ const UNTELLING: &str = "UPDATE processes SET told=0 WHERE id IN (
 /// The origin of the message that tells a bot its background commands
 /// ended.
 pub const BACKGROUND_ORIGIN: &str = "background";
-/// The origin of the message that tells a bot its last reply was dropped:
-/// the model's own output cap cut it short.
+/// The origin of the message that tells a bot its last reply was cut short
+/// by the model's own output cap.
 pub const LIMIT_ORIGIN: &str = "limit";
+/// The error a call in a reply the model's output cap cut is answered
+/// with, never run, as Pi answers it; and its detail.
+pub const CUT_CALL: &str = "output_limit";
+pub const CUT_CALL_DETAIL: &str =
+    "not run: the output limit cut this reply short, so its arguments may be incomplete";
 /// The fields of a result that say how its command ended, in the order
 /// `UNTOLD` reads them.
 const ENDED: [&str; 9] = [
@@ -3749,11 +3754,11 @@ const TURN_VIEW: &str = "m.id,m.bot,b.id,m.request_id,COALESCE(t.status,m.status
     json_extract(t.waiting,'$.halt'),json_extract(t.waiting,'$.load'),
     json_extract(t.waiting,'$.blocked'),m.held,m.due_ms,COALESCE(t.work,0),t.limited,m.turn,
     t.error,json_extract(t.waiting,'$.retrying'),json_extract(t.waiting,'$.holder'),
-    json_extract(t.waiting,'$.since_ms')";
+    json_extract(t.waiting,'$.since_ms'),COALESCE(t.cut,0)";
 /// Where `TURN_VIEW` reads: the message, its bot, and the turn it opened.
 const MESSAGE_FROM: &str = "messages m JOIN bots b ON b.name=m.bot LEFT JOIN turns t ON t.id=m.id";
 /// Columns `TURN_VIEW` takes, for queries that select more after it.
-const TURN_VIEW_COLUMNS: usize = 31;
+const TURN_VIEW_COLUMNS: usize = 32;
 /// A message's words, from `messages m` joined by `MESSAGE_NODE`: kept on
 /// the message, or once 4 KiB or more were taken in, read from its node.
 const MESSAGE_TEXT: &str = concat!(
@@ -3856,6 +3861,12 @@ fn turn_view(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     // limit, and keeps it only if it completes.
     if let Some(limit) = r.get::<_, Option<String>>(25)? {
         view["limit"] = json!(limit);
+    }
+    // Replies the model's output cap cut short in the turn, each kept and
+    // marked in its history: none is left out.
+    let cut = r.get::<_, i64>(31)?;
+    if cut > 0 {
+        view["cut"] = json!(cut);
     }
     // A turn that failed says how: its error and detail, and the facts
     // beside them, under the view's own names where they meet.
@@ -4465,7 +4476,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 119;
+    pub const SCHEMA: i32 = 120;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -4771,6 +4782,8 @@ impl Database {
             CREATE TABLE IF NOT EXISTS declined(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 item BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS stop_notes(node INTEGER PRIMARY KEY REFERENCES nodes(id));
+            CREATE TABLE IF NOT EXISTS cut_replies(node INTEGER PRIMARY KEY REFERENCES nodes(id),
+                facts TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS openings(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 text TEXT, chars INTEGER);
             CREATE TABLE IF NOT EXISTS senders(node INTEGER PRIMARY KEY REFERENCES nodes(id),
@@ -4894,7 +4907,8 @@ impl Database {
                 tools_until_ms INTEGER, timed_rounds INTEGER NOT NULL DEFAULT 0,
                 timed_output_tokens INTEGER NOT NULL DEFAULT 0, model_ms INTEGER NOT NULL DEFAULT 0,
                 first_token_ms INTEGER NOT NULL DEFAULT 0,
-                restarts INTEGER NOT NULL DEFAULT 0, restart_head INTEGER, speed TEXT);
+                restarts INTEGER NOT NULL DEFAULT 0, restart_head INTEGER, speed TEXT,
+                cut INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS turns_bot_id ON turns(bot,id);
             CREATE INDEX IF NOT EXISTS turns_started_ms ON turns(started_ms);
             CREATE TABLE IF NOT EXISTS turn_models(turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
@@ -11067,11 +11081,27 @@ impl Database {
     ) -> Result<Vec<Value>> {
         // All its input new, as a bot's first call's is.
         let added = usage.map_or(0, |usage| usage.input_tokens);
-        self.append_under(turn, items, calls, usage, &Rules::default(), None, added)
+        self.append_under(
+            turn,
+            items,
+            calls,
+            usage,
+            &Rules::default(),
+            None,
+            added,
+            None,
+        )
     }
     /// A round's items and calls, under the `rules` its turn runs with, the
     /// `limit` that sent its call without tool calls, if one did, and the
     /// input tokens its request `added` (see [`Work`]).
+    ///
+    /// A reply the model's output cap `cut` (its facts, as
+    /// `provider::cut_short` made them) is kept as any other, as Pi keeps
+    /// it: its last item is marked with the facts, the turn counts it, and
+    /// its calls never run. Each is answered in this commit with an error
+    /// result naming the cut, as Pi answers them, so none is ever gated,
+    /// planned to run, or found open after a restart.
     #[allow(clippy::too_many_arguments)]
     pub fn append_under(
         &mut self,
@@ -11082,11 +11112,13 @@ impl Database {
         rules: &Rules,
         limit: Option<Limit>,
         added: u64,
+        cut: Option<&Value>,
     ) -> Result<Vec<Value>> {
         let bot = self.active(turn)?;
         // A gated round notes which item plans each call. Whether a
         // sandboxed bot's call is gated can turn on the folder it runs in.
-        let workspace: Option<String> = match calls.is_empty() || !bot.sandboxed() {
+        let workspace: Option<String> = match calls.is_empty() || !bot.sandboxed() || cut.is_some()
+        {
             true => None,
             false => self
                 .conn
@@ -11100,7 +11132,7 @@ impl Database {
         let tx = self.conn.savepoint()?;
         let mut head = bot.head;
         let mut entries = Vec::new();
-        let gated = calls.iter().any(|call| bot.gated(call, workspace, rules));
+        let gated = cut.is_none() && calls.iter().any(|call| bot.gated(call, workspace, rules));
         let mut planned = HashMap::new();
         let last_reasoning = items.last().is_some_and(|item| {
             serde_json::from_slice::<Kind>(item).is_ok_and(|k| k.kind == "reasoning")
@@ -11120,6 +11152,23 @@ impl Database {
         if let Some(usage) = usage {
             entries.push(record_usage(&tx, &bot, turn, usage, added, head)?);
         }
+        // A cut reply's last item carries its mark, and the facts kept
+        // beside it whole; the event says it with them, less what was kept
+        // beside the items, which can be as long as the reply.
+        if let Some(facts) = cut {
+            let mut data = facts.clone();
+            if let Some(data) = data.as_object_mut() {
+                data.remove("arguments");
+                data.remove("thinking");
+            }
+            if let Some(node) = head.filter(|_| head != bot.head) {
+                tx.prepare_cached("INSERT INTO cut_replies(node,facts) VALUES (?,?)")?
+                    .execute(params![node, facts.to_string()])?;
+                data["node"] = json!(node);
+            }
+            let cursor = event(&tx, &bot.name, Some(turn), "reply_cut", data.clone())?;
+            entries.push(entry(cursor, &bot.name, Some(turn), "reply_cut", data));
+        }
         // A turn keys its calls by id. The provider checks one response's ids;
         // one that reuses an id from an earlier round of the turn is refused
         // the same way, and the round commits nothing.
@@ -11135,6 +11184,26 @@ impl Database {
                 .execute(params![turn, call.call_id, call.custom, ruling])?;
             if planned == 0 {
                 return Err(Error::new("invalid_tool_call_id"));
+            }
+        }
+        // A cut reply's calls are answered here, each never run.
+        if cut.is_some() {
+            let family = bot.family()?;
+            for call in calls {
+                let output = json!({"error":CUT_CALL,"detail":CUT_CALL_DETAIL}).to_string();
+                let item = family.tool_result_item(&call.call_id, call.custom, &output)?;
+                tx.prepare_cached(
+                    "UPDATE tools SET status='completed' WHERE turn=? AND call_id=? AND status='planned'",
+                )?
+                .execute(params![turn, call.call_id])?;
+                let id = node(&tx, head, &item)?;
+                head = Some(id);
+                let mut data = started(call);
+                data["node"] = json!(id);
+                data["artifacts"] = json!([]);
+                data["cut"] = json!(true);
+                let cursor = event(&tx, &bot.name, Some(turn), "tool_completed", data.clone())?;
+                entries.push(entry(cursor, &bot.name, Some(turn), "tool_completed", data));
             }
         }
         // Every gated call of the round is announced in the commit that
@@ -11227,8 +11296,14 @@ impl Database {
         // request that produced it began, since that request answered every
         // earlier call; one without calls closes at its last item, unless
         // that item is reasoning, which a fork cannot split off.
+        // A cut reply's calls, answered, close at their last result.
+        let open = match cut {
+            Some(_) => 0,
+            None => calls.len(),
+        };
         let closed = match (calls.len(), last_reasoning) {
             (0, false) => head,
+            _ if open == 0 && !calls.is_empty() => head,
             _ => bot.head,
         };
         tx.prepare_cached(
@@ -11238,15 +11313,19 @@ impl Database {
             head,
             closed,
             calls.is_empty() && last_reasoning,
-            calls.len() as i64,
+            open as i64,
             bot.name
         ])?;
         // A successful response consumes a round in the same durable commit
         // as its messages and tool plans. Failed requests end the turn.
+        // `drops` counts the replies cut in a row, `cut` every one of the
+        // turn's, which the turn keeps when it ends.
+        let cut = cut.is_some() as i64;
         tx.prepare_cached(
-            "UPDATE turns SET model_rounds=model_rounds+1,view_sent=1,limited=?,drops=0 WHERE id=?",
+            "UPDATE turns SET model_rounds=model_rounds+1,view_sent=1,limited=?,
+                drops=CASE WHEN ?3 THEN drops+1 ELSE 0 END,cut=cut+?3 WHERE id=?2",
         )?
-        .execute(params![limit.map(Limit::as_str), turn])?;
+        .execute(params![limit.map(Limit::as_str), turn, cut])?;
         tx.commit()?;
         self.approvals += announced_calls;
         self.served.extend(served);
@@ -11387,58 +11466,38 @@ impl Database {
             .execute_batch("ROLLBACK TO trial; RELEASE trial")?;
         tried
     }
-    /// Drop a turn's reply that the model's own output cap cut short: none
-    /// of it is recorded. One commit tells the model what cut it, a strict
-    /// steer for this turn from the `limit` origin whose words are
-    /// `{"dropped":facts}`, records the `dropped` event windows read, and,
-    /// when the provider billed nothing for the call (`count`), counts its
-    /// round, as a billed failure's usage counts it.
-    pub fn drop_reply(&mut self, turn: i64, facts: &Value, count: bool) -> Result<()> {
+    /// Tell the model its reply was cut short by its own output cap, as a
+    /// reply with no calls is kept so, in the same commit (see
+    /// [`Database::atomic`]): a strict steer for this turn from the `limit` origin
+    /// whose words are `{"cut":facts}`, which the next boundary takes, so
+    /// the turn goes on.
+    pub fn cut_note(&mut self, turn: i64, facts: &Value) -> Result<()> {
         let bot = self.active(turn)?;
-        self.conn.execute_batch("SAVEPOINT drop_reply")?;
-        let dropped = (|| {
-            self.conn.execute(
-                "UPDATE turns SET model_rounds=model_rounds+?,drops=drops+1 WHERE id=?",
-                params![count as i64, turn],
-            )?;
-            event(&self.conn, &bot.name, Some(turn), "dropped", facts.clone())?;
-            let rounds: i64 =
-                self.conn
-                    .query_row("SELECT model_rounds FROM turns WHERE id=?", [turn], |r| {
-                        r.get(0)
-                    })?;
-            let options = TurnOptions {
-                delivery: Delivery::Steer,
-                expected_turn: Some(turn),
-                origin: Some(LIMIT_ORIGIN.to_owned()),
-                fact: true,
-                ..TurnOptions::default()
-            };
-            // Not held to the bounds on submissions, as a background note
-            // is not: the turn's own calls bound it.
-            let limits = std::mem::take(&mut self.pending_limits);
-            let begun = self.begin(
-                &bot.name,
-                &format!("{LIMIT_ORIGIN}-{turn}-{rounds}"),
-                &json!({"dropped": facts}).to_string(),
-                false,
-                &options,
-                |_, _| Ok(()),
-            );
-            self.pending_limits = limits;
-            begun.map(|_| ())
-        })();
-        match dropped {
-            Ok(()) => {
-                self.conn.execute_batch("RELEASE drop_reply")?;
-                Ok(())
-            }
-            Err(error) => {
-                self.conn
-                    .execute_batch("ROLLBACK TO drop_reply; RELEASE drop_reply")?;
-                Err(error)
-            }
-        }
+        let rounds: i64 =
+            self.conn
+                .query_row("SELECT model_rounds FROM turns WHERE id=?", [turn], |r| {
+                    r.get(0)
+                })?;
+        let options = TurnOptions {
+            delivery: Delivery::Steer,
+            expected_turn: Some(turn),
+            origin: Some(LIMIT_ORIGIN.to_owned()),
+            fact: true,
+            ..TurnOptions::default()
+        };
+        // Not held to the bounds on submissions, as a background note
+        // is not: the turn's own calls bound it.
+        let limits = std::mem::take(&mut self.pending_limits);
+        let begun = self.begin(
+            &bot.name,
+            &format!("{LIMIT_ORIGIN}-{turn}-{rounds}"),
+            &json!({"cut": facts}).to_string(),
+            false,
+            &options,
+            |_, _| Ok(()),
+        );
+        self.pending_limits = limits;
+        begun.map(|_| ())
     }
     /// Record a model call's retry: its attempt, the error it answers and
     /// how long it waits.
@@ -15698,14 +15757,16 @@ impl Database {
         // at that limit, not failing; one that did not keeps no limit.
         let finished = epoch_ms();
         let mut started: Option<i64> = None;
+        let mut cut: i64 = 0;
         let limit: Option<String> = tx
             .prepare_cached(&format!(
                 "UPDATE turns SET status=?1,finished_ms=?2,reply_node={REPLY_NODE},
                     limited=CASE WHEN ?1='completed' THEN limited END,error=?4
-                  WHERE id=?3 RETURNING limited,started_ms"
+                  WHERE id=?3 RETURNING limited,started_ms,cut"
             ))?
             .query_row(params![status, finished, turn, failure], |r| {
                 started = r.get(1)?;
+                cut = r.get(2)?;
                 r.get(0)
             })?;
         // An expiring bot's clock starts again from this turn's end. It
@@ -15746,6 +15807,9 @@ impl Database {
         }
         if let Some(limit) = limit {
             data["limit"] = json!(limit);
+        }
+        if cut > 0 {
+            data["cut"] = json!(cut);
         }
         if summary_after {
             data["summary_after"] = json!(true);
@@ -19661,6 +19725,9 @@ impl Database {
              LEFT JOIN senders s ON s.node=n.id LEFT JOIN messages m ON m.id=n.message
              LEFT JOIN stop_notes x ON x.node=n.id"
         ))?;
+        let mut cuts = self
+            .conn
+            .prepare_cached("SELECT facts FROM cut_replies WHERE node=?")?;
         for &node in wanted {
             type Row = (
                 Option<Vec<u8>>,
@@ -19729,6 +19796,14 @@ impl Database {
             // sent: a client shows it or not as it likes.
             if stop_note {
                 entry["stop_note"] = json!(true);
+            }
+            // A reply the model's output cap cut: what cut it, and what of
+            // it was kept beside the item, which the model is not sent.
+            if let Some(facts) = cuts
+                .query_row([node], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                entry["cut"] = serde_json::from_str(&facts)?;
             }
             sender_fields(
                 &mut entry,
@@ -22739,7 +22814,7 @@ fn store_size(bytes: u64) -> String {
 /// takes no copy before steps that are all named here. Each step is named
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
-const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119];
+const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119, 120];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
 fn only_adds(from: i32) -> bool {
@@ -24393,6 +24468,24 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // 118 -> 119: a companion's spec may name the daemon's variables it
     // keeps (`env_vars`), which an older daemon refuses. None did, so
     // nothing changes. release/store_down.py takes it back.
+    // 119 -> 120: a reply the model's output cap cut is kept, marked with
+    // what cut it (`cut_replies`), and a turn counts the ones it had
+    // (`cut`). Before, such a reply was dropped. release/store_down.py
+    // takes it back.
+    if from < 120 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name='cut')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE turns ADD COLUMN cut INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cut_replies(node INTEGER PRIMARY KEY REFERENCES nodes(id),
+                facts TEXT NOT NULL);",
+        )?;
+    }
 
     Ok(())
 }
@@ -25012,7 +25105,7 @@ fn migrate_bot_status(conn: &Connection) -> Result<()> {
             json_extract(t.waiting,'$.handles'),json_extract(t.waiting,'$.any'),
             json_extract(t.waiting,'$.deadline_ms'),json_extract(t.waiting,'$.answer'),
             json_extract(t.waiting,'$.halt'),json_extract(t.waiting,'$.load'),
-            json_extract(t.waiting,'$.blocked'),t.held,t.due_ms,0,NULL,t.id,NULL,NULL,NULL,NULL
+            json_extract(t.waiting,'$.blocked'),t.held,t.due_ms,0,NULL,t.id,NULL,NULL,NULL,NULL,0
          FROM turns t JOIN bots b ON b.name=t.bot WHERE t.id=?",
     )?;
     let mut update = conn.prepare("UPDATE bots SET waiting_on=? WHERE name=?")?;
@@ -25862,6 +25955,10 @@ impl Translation {
                         "INSERT INTO stop_notes(node) SELECT ?1 FROM stop_notes WHERE node=?2",
                     )?
                     .execute(params![new, old])?;
+                    conn.prepare_cached(
+                        "INSERT INTO cut_replies(node,facts) SELECT ?1,facts FROM cut_replies WHERE node=?2",
+                    )?
+                    .execute(params![new, old])?;
                     // The calls it answers that ran steps: the copy names
                     // them too, and they stay while either is kept.
                     conn.prepare_cached(
@@ -26001,6 +26098,7 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         "DELETE FROM stubs WHERE node=?",
         "DELETE FROM declined WHERE node=?",
         "DELETE FROM stop_notes WHERE node=?",
+        "DELETE FROM cut_replies WHERE node=?",
         "DELETE FROM openings WHERE node=?",
         "DELETE FROM senders WHERE node=?",
         "DELETE FROM translated WHERE node=?",

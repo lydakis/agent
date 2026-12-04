@@ -85,6 +85,12 @@ CREATE INDEX stepped_calls_turn ON stepped_calls(turn);
 PRAGMA user_version=118;
 """
 
+UP_120 = """
+ALTER TABLE turns ADD COLUMN cut INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE cut_replies(node INTEGER PRIMARY KEY REFERENCES nodes(id), facts TEXT NOT NULL);
+PRAGMA user_version=120;
+"""
+
 # What a configure kept for a turn's end carries, whole, as 113 kept it.
 KEPT = {"instructions": "New rules.", "declare": [{"name": "exec", "description": "Run it."}],
         "settings": {"speed": None}}
@@ -211,6 +217,10 @@ class StoreDownTest(unittest.TestCase):
         conn.execute("INSERT INTO companions(name,spec) VALUES (?,?)",
                      ("whole", '{"command":"helper","args":[],"env":{},"cwd":null}'))
         conn.execute("PRAGMA user_version=119")
+        # 120 keeps a reply the output cap cut, marked: one here.
+        conn.executescript(UP_120)
+        conn.execute("INSERT INTO cut_replies(node,facts) VALUES (?,?)", (1, '{"limit":"max_tokens"}'))
+        conn.execute("UPDATE turns SET cut=1 WHERE id=?", (self.turn,))
         conn.commit()
         conn.close()
 
@@ -227,8 +237,16 @@ class StoreDownTest(unittest.TestCase):
             store_down.main([self.store, *args])
         return json.loads(out.getvalue())
 
+    def test_cut_marks_go_and_the_replies_stay(self):
+        nodes = self.read("SELECT count(*) FROM nodes")
+        self.assertEqual(self.down("119")["from"], 120)
+        self.assertEqual(self.read("PRAGMA user_version"), [(119,)])
+        self.assertEqual(self.read("SELECT name FROM sqlite_master WHERE name='cut_replies'"), [])
+        self.assertNotIn("cut", {row[1] for row in self.read("PRAGMA table_info(turns)")})
+        self.assertEqual(self.read("SELECT count(*) FROM nodes"), nodes)
+
     def test_companions_no_longer_name_the_variables_they_keep(self):
-        self.assertEqual(self.down("118")["from"], 119)
+        self.assertEqual(self.down("118")["from"], 120)
         self.assertEqual(self.read("PRAGMA user_version"), [(118,)])
         specs = dict(self.read("SELECT name,spec FROM companions"))
         self.assertEqual(json.loads(specs["named"]),
@@ -236,12 +254,12 @@ class StoreDownTest(unittest.TestCase):
         self.assertEqual(specs["whole"], '{"command":"helper","args":[],"env":{},"cwd":null}')
 
     def test_kept_steps_go(self):
-        self.assertEqual(self.down("117")["from"], 119)
+        self.assertEqual(self.down("117")["from"], 120)
         self.assertEqual(self.read("PRAGMA user_version"), [(117,)])
         self.assertEqual(self.read("SELECT name FROM sqlite_master WHERE name LIKE 'step%_calls%'"), [])
 
     def test_commands_calls_go(self):
-        self.assertEqual(self.down("116")["from"], 119)
+        self.assertEqual(self.down("116")["from"], 120)
         self.assertEqual(self.read("PRAGMA user_version"), [(116,)])
         columns = {row[1] for row in self.read("PRAGMA table_info(answers)")}
         self.assertFalse({"parent", "audit"} & columns)
@@ -249,7 +267,7 @@ class StoreDownTest(unittest.TestCase):
         self.assertEqual(self.read("SELECT count(*) FROM answers WHERE call_id='m1'"), [(1,)])
 
     def test_messages_and_turns_lose_their_speed(self):
-        self.assertEqual(self.down("115")["from"], 119)
+        self.assertEqual(self.down("115")["from"], 120)
         self.assertEqual(self.read("PRAGMA user_version"), [(115,)])
         for table in ("messages", "turns"):
             self.assertNotIn("speed", {row[1] for row in self.read(f"PRAGMA table_info({table})")})
@@ -257,7 +275,7 @@ class StoreDownTest(unittest.TestCase):
 
     def test_stop_notes_stay_in_history_unmarked(self):
         node = self.read(f"SELECT item FROM nodes WHERE id={self.stop_note}")
-        self.assertEqual(self.down("114")["from"], 119)
+        self.assertEqual(self.down("114")["from"], 120)
         self.assertEqual(self.read("PRAGMA user_version"), [(114,)])
         self.assertEqual(self.read("SELECT name FROM sqlite_master WHERE name='stop_notes'"), [])
         # The model reads the same history as before.
@@ -266,7 +284,7 @@ class StoreDownTest(unittest.TestCase):
     @unittest.skipUnless(packer(), "needs Python 3.14, or the zstandard module")
     def test_packed_messages_and_texts_come_back_whole(self):
         self.assertEqual(self.read(f"SELECT packed FROM nodes WHERE id={self.packed_node}"), [(len(self.item),)])
-        self.assertEqual(self.down("113")["from"], 119)
+        self.assertEqual(self.down("113")["from"], 120)
         self.assertEqual(self.read("PRAGMA user_version"), [(113,)])
         self.assertEqual(self.read(f"SELECT item FROM nodes WHERE id={self.packed_node}"), [(self.item,)])
         self.assertNotIn("packed", {row[1] for row in self.read("PRAGMA table_info(nodes)")})
@@ -289,23 +307,23 @@ class StoreDownTest(unittest.TestCase):
             store_down.unpacker = real
         self.assertIn("packed messages need Python 3.14", str(refused.exception))
         # Taken back as one transaction: the store is as it was.
-        self.assertEqual(self.read("PRAGMA user_version"), [(119,)])
+        self.assertEqual(self.read("PRAGMA user_version"), [(120,)])
 
     def test_prompts_lose_their_effort(self):
-        self.assertEqual(self.down("112")["from"], 119)
+        self.assertEqual(self.down("112")["from"], 120)
         self.assertEqual(self.read("PRAGMA user_version"), [(112,)])
         self.assertNotIn("effort", {row[1] for row in self.read("PRAGMA table_info(nodes)")})
         self.assertEqual(self.read(f"SELECT count(*) FROM nodes WHERE id={self.switched}"), [(1,)])
 
     def test_turns_lose_their_count_of_cut_offs(self):
-        self.assertEqual(self.down("111")["from"], 119)
+        self.assertEqual(self.down("111")["from"], 120)
         self.assertEqual(self.read("PRAGMA user_version"), [(111,)])
         columns = {row[1] for row in self.read("PRAGMA table_info(turns)")}
         self.assertFalse({"restarts", "restart_head"} & columns)
         self.assertEqual(self.read(f"SELECT count(*) FROM turns WHERE id={self.turn}"), [(1,)])
 
     def test_a_switched_agent_stays_where_it_is_and_each_turn_has_one_node(self):
-        self.assertEqual(self.down("110")["from"], 119)
+        self.assertEqual(self.down("110")["from"], 120)
         self.assertEqual(self.read("PRAGMA user_version"), [(110,)])
         self.assertEqual(self.read(f"SELECT id FROM nodes WHERE turn={self.turn}"), [(self.switched,)])
         self.assertEqual(self.read(f"SELECT turn FROM nodes WHERE id={self.original}"), [(None,)])
@@ -316,7 +334,7 @@ class StoreDownTest(unittest.TestCase):
                          [(1,)])
 
     def test_back_to_0_10_1_s_shape(self):
-        self.assertEqual(self.down("106")["from"], 119)
+        self.assertEqual(self.down("106")["from"], 120)
         self.assertEqual(self.read("PRAGMA user_version"), [(106,)])
         columns = {row[1] for row in self.read("PRAGMA table_info(bots)")}
         self.assertTrue({"instructions", "compaction_instructions"} <= columns)
@@ -334,7 +352,7 @@ class StoreDownTest(unittest.TestCase):
         # Every bot names a list the store keeps.
         self.assertEqual(self.read("SELECT count(*) FROM bots WHERE declared IS NOT NULL"
                                    " AND declared NOT IN (SELECT digest FROM tool_lists)"), [(0,)])
-        self.assertEqual(len(glob.glob(self.store + ".schema-119.*.backup")), 1)
+        self.assertEqual(len(glob.glob(self.store + ".schema-120.*.backup")), 1)
 
     def test_to_0_10_2_only_the_settings_it_refuses_go(self):
         lists = self.read("SELECT * FROM tool_lists")
@@ -372,14 +390,14 @@ class StoreDownTest(unittest.TestCase):
                     self.down("111")
                 finally:
                     store_down.back_up = vacuum
-                [copy] = glob.glob(self.store + ".schema-119.*.backup")
+                [copy] = glob.glob(self.store + ".schema-120.*.backup")
                 self.assertEqual(stat.S_IMODE(os.stat(copy).st_mode), mode)
                 # Already the store's before the copy is written.
                 self.assertEqual(made, [mode])
                 self.assertEqual(stat.S_IMODE(os.stat(self.store + ".owner-lock").st_mode), 0o600)
                 with sqlite3.connect(copy) as conn:
-                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (119,))
-                # The next pass starts from 119 again.
+                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (120,))
+                # The next pass starts from 120 again.
                 Path(self.store).write_bytes(Path(copy).read_bytes())
 
     def test_a_copy_that_fails_is_removed(self):
@@ -399,7 +417,7 @@ class StoreDownTest(unittest.TestCase):
         finally:
             store_down.back_up = back_up
         self.assertEqual(glob.glob(self.store + ".*.backup"), [])
-        self.assertEqual(self.read("PRAGMA user_version"), [(119,)])
+        self.assertEqual(self.read("PRAGMA user_version"), [(120,)])
 
     def test_help_says_how_to_use_it(self):
         out = io.StringIO()
@@ -415,14 +433,14 @@ class StoreDownTest(unittest.TestCase):
 
     def packed_copy(self):
         """The store as it is now, copied and packed as the daemon keeps
-        its copy before it migrates: STORE.schema-119.backup.zst."""
+        its copy before it migrates: STORE.schema-120.backup.zst."""
         plain = self.store + ".plain"
         conn = sqlite3.connect(self.store)
         try:
             conn.execute("VACUUM INTO ?", (plain,))
         finally:
             conn.close()
-        copy = self.store + ".schema-119.backup.zst"
+        copy = self.store + ".schema-120.backup.zst"
         try:
             from compression import zstd
         except ImportError:
@@ -449,12 +467,12 @@ class StoreDownTest(unittest.TestCase):
         conn.commit()
         conn.close()
         out = self.down("--restore", copy)
-        self.assertEqual((out["schema"], out["dry_run"]), (119, False))
+        self.assertEqual((out["schema"], out["dry_run"]), (120, False))
         self.assertEqual(self.read("SELECT id,item FROM nodes ORDER BY id"), before)
         self.assertEqual(self.read("PRAGMA integrity_check"), [("ok",)])
         self.assertEqual(stat.S_IMODE(os.stat(self.store).st_mode), 0o640)
         # The store as it was is aside, the later work in it.
-        [aside] = glob.glob(self.store + ".schema-119.*.backup")
+        [aside] = glob.glob(self.store + ".schema-120.*.backup")
         self.assertTrue(os.path.samefile(out["store_copy"], aside))
         with sqlite3.connect(aside) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM nodes WHERE id=?", (self.original,)).fetchone(),
@@ -470,7 +488,7 @@ class StoreDownTest(unittest.TestCase):
         conn.execute("DELETE FROM nodes WHERE id=?", (self.original,))
         conn.commit()
         conn.close()
-        self.assertEqual(self.down("--restore", copy)["schema"], 119)
+        self.assertEqual(self.down("--restore", copy)["schema"], 120)
         self.assertEqual(self.read("SELECT id,item FROM nodes ORDER BY id"), before)
 
     @unittest.skipUnless(store_down.unpacked_file(), "needs Python 3.14, or the zstandard module")
@@ -491,7 +509,7 @@ class StoreDownTest(unittest.TestCase):
         copy = self.packed_copy()
         before = Path(self.store).read_bytes()
         out = self.down("--restore", copy, "--dry-run")
-        self.assertEqual((out["schema"], out["store_copy"], out["dry_run"]), (119, None, True))
+        self.assertEqual((out["schema"], out["store_copy"], out["dry_run"]), (120, None, True))
         self.assertEqual(Path(self.store).read_bytes(), before)
         self.assertEqual(glob.glob(self.store + ".*.backup"), [])
         self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
@@ -505,7 +523,7 @@ class StoreDownTest(unittest.TestCase):
         self.store = store
         copy = self.packed_copy()
         out = self.down("--restore", copy)
-        self.assertEqual((out["schema"], out["dry_run"]), (119, False))
+        self.assertEqual((out["schema"], out["dry_run"]), (120, False))
         self.assertEqual(self.read("PRAGMA integrity_check"), [("ok",)])
 
     def test_an_empty_copy_is_refused_and_changes_nothing(self):
@@ -535,13 +553,13 @@ class StoreDownTest(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX)
             with self.assertRaisesRegex(SystemExit, "a daemon holds this store"):
                 self.down("106")
-        for to in ("105", "120"):
-            with self.assertRaisesRegex(SystemExit, "goes back to 106 through 119"):
+        for to in ("105", "121"):
+            with self.assertRaisesRegex(SystemExit, "goes back to 106 through 120"):
                 self.down(to)
         os.link(self.store, self.store + ".alias")
         with self.assertRaisesRegex(SystemExit, "another hard link"):
             self.down("106")
-        self.assertEqual(self.read("PRAGMA user_version"), [(119,)])
+        self.assertEqual(self.read("PRAGMA user_version"), [(120,)])
 
 
 if __name__ == "__main__":

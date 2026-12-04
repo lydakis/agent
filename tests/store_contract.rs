@@ -7903,6 +7903,7 @@ fn round(db: &mut Database, turn: i64, text: &str, usage: Usage, added: u64) {
         &Default::default(),
         None,
         added,
+        None,
     )
     .unwrap();
 }
@@ -8742,6 +8743,7 @@ fn a_turn_that_completes_on_a_limits_last_call_names_the_limit() {
         &Default::default(),
         Some(Limit::TurnBudget),
         110,
+        None,
     )
     .unwrap();
     let ended = db.finish(turn, None).unwrap();
@@ -8766,6 +8768,7 @@ fn a_turn_that_completes_on_a_limits_last_call_names_the_limit() {
             &Default::default(),
             limit,
             0,
+            None,
         )
         .unwrap();
     };
@@ -20994,7 +20997,7 @@ fn a_planned_call_keeps_what_the_rules_made_of_it() {
     let (git, git_call) = shell_call("fc_2", "c2", "git push");
     let (ls, ls_call) = shell_call("fc_3", "c3", "ls");
     let calls = [rm_call.clone(), git_call.clone(), ls_call.clone()];
-    db.append_under(turn, vec![rm, git, ls], &calls, None, &rules, None, 0)
+    db.append_under(turn, vec![rm, git, ls], &calls, None, &rules, None, 0, None)
         .unwrap();
     // The prompt one is announced.
     let page = db.approvals(Some("Bob"), None, 0, None, 64).unwrap();
@@ -21886,7 +21889,7 @@ fn messages_that_joined_a_declined_request_go_back_in_line_as_sent() {
         allow_provider,
     )
     .unwrap();
-    db.drop_reply(turn, &json!({"limit":"max_tokens","output_tokens":7}), true)
+    db.cut_note(turn, &json!({"limit":"max_tokens","output_tokens":7}))
         .unwrap();
     db.absorb(
         turn,
@@ -22097,7 +22100,7 @@ fn a_message_sent_again_keeps_who_sent_it_and_what_it_quoted() {
     };
     db.begin("Carol", "p1", "see this", true, &steer, allow_provider)
         .unwrap();
-    db.drop_reply(turn, &json!({"limit":"max_tokens","output_tokens":7}), true)
+    db.cut_note(turn, &json!({"limit":"max_tokens","output_tokens":7}))
         .unwrap();
     db.absorb(
         turn,
@@ -22158,7 +22161,7 @@ fn a_cut_reply_s_note_reaches_its_turn_with_a_steer_for_another_folder_before_it
     };
     db.begin("Bob", "p3", "and then", true, &steer, allow_provider)
         .unwrap();
-    db.drop_reply(turn, &json!({"limit":"max_tokens","output_tokens":7}), true)
+    db.cut_note(turn, &json!({"limit":"max_tokens","output_tokens":7}))
         .unwrap();
     let absorbed = db
         .absorb(

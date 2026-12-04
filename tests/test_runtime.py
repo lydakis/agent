@@ -614,11 +614,22 @@ class Model(http.server.BaseHTTPRequestHandler):
                 events = [{'type': 'response.incomplete', 'response': {'status': 'incomplete',
                     'incomplete_details': {'reason': 'max_output_tokens'}, 'output': [],
                     'usage': {'input_tokens': 100, 'output_tokens': 10}}}]
+            if (cut := getattr(self.server, 'cut_words', None)) and cut(request, user):
+                # The model's own output cap cuts its words short.
+                events = [{'type': 'response.output_item.added', 'output_index': 0,
+                           'item': {'type': 'message', 'role': 'assistant', 'content': []}},
+                          {'type': 'response.output_text.delta', 'output_index': 0, 'delta': 'Half a sen'},
+                          {'type': 'response.incomplete', 'response': {
+                              'status': 'incomplete', 'incomplete_details': {'reason': 'max_output_tokens'},
+                              'output': [], 'usage': {'input_tokens': 100, 'output_tokens': 32000}}}]
             if (cut := getattr(self.server, 'cut_short', None)) and cut(request, user):
                 # The model's own output cap cuts a reply short while it
-                # writes a call, as the endpoint reports it.
+                # writes a call, as the endpoint reports it. Each cut's call
+                # has an id of its own, as a model's does.
+                cuts = sum(1 for i in request['input'] if i.get('call_id', '').startswith('cut-')) // 2
                 events = [{'type': 'response.output_item.added', 'output_index': 0,
-                           'item': {'type': 'function_call', 'name': 'write', 'call_id': 'cut-1', 'arguments': ''}},
+                           'item': {'type': 'function_call', 'name': 'write', 'call_id': f'cut-{cuts + 1}',
+                                    'arguments': ''}},
                           {'type': 'response.function_call_arguments.delta', 'output_index': 0,
                            'delta': '{"path":"a.txt","content":"partial'},
                           {'type': 'response.incomplete', 'response': {
@@ -1832,13 +1843,14 @@ class AnthropicRuntimeTests(unittest.TestCase):
                          'provider_unavailable')
         client.request('create', bot='Capped', workspace=str(path), budget_tokens=10)
         capped = client.request('submit', bot='Capped', request_id='cap', prompt='incomplete')['result']['message']
-        # Cut short at max_tokens while it wrote words: dropped, and with the
-        # budget spent the turn's one more call, told why, ends it.
+        # Cut short at max_tokens while it wrote words: kept and marked, and
+        # with the budget spent the turn's one more call, told why, ends it.
         ended = client.finished(capped)['data']
-        self.assertEqual((ended['status'], ended['limit']), ('completed', 'budget'))
-        dropped = [e['data'] for e in client.request('events', bot='Capped', after=0, limit=256)['result']['events']
-                   if e['event'] == 'dropped']
-        self.assertEqual(dropped, [{'limit': 'max_tokens', 'output_tokens': 7, 'in': 'text'}])
+        self.assertEqual((ended['status'], ended['limit'], ended['cut']), ('completed', 'budget', 1))
+        cut = [e['data'] for e in client.request('events', bot='Capped', after=0, limit=256)['result']['events']
+               if e['event'] == 'reply_cut']
+        self.assertEqual([{k: v for k, v in c.items() if k != 'node'} for c in cut],
+                         [{'limit': 'max_tokens', 'output_tokens': 7, 'in': 'text'}])
         self.assertEqual(client.request('inspect', bot='Capped')['result']['tokens_used'], 28)  # twice 5 + 2 cached in, 7 out
         self.assertEqual(client.request('submit', bot='Capped', request_id='retry', prompt='hello')['error'],
                          'budget_exhausted')
