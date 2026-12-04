@@ -154,7 +154,7 @@ class ToolSetTests(test_runtime.ModelFixture):
                          first['bot_id'])
         self.assertEqual(self.make(client, 'Keyed', sets=['lead'], request_id='k')['error'], 'idempotency_conflict')
 
-    def test_a_gate_on_a_tool_out_of_a_set_for_now_stays_on_an_agent_made_meanwhile(self):
+    def test_a_gate_on_a_tool_out_of_a_set_for_now_stays_on_an_agent_made_or_forked_meanwhile(self):
         client = self.client()
         self.assertIn('result', client.request('declare_set', set='notes', tools=[tool('memory'), tool('note')]))
         made = self.make(client, 'Lead', sets=['notes'], approve=['note'], approver='manual')
@@ -164,9 +164,12 @@ class ToolSetTests(test_runtime.ModelFixture):
         client.request('declare_set', set='notes', tools=[tool('memory')])
         helper = self.make(client, 'Helper', created_by='Lead', created_by_id=lead)
         self.assertIn('result', helper, helper)
+        copy = client.request('fork', source='Lead', bot='Copy')
+        self.assertIn('result', copy, copy)
         client.request('declare_set', set='notes', tools=[tool('memory'), tool('note')])
-        gates = client.request('inspect', bot='Helper')['result']['gates']
-        self.assertEqual([gate['tools'] for gate in gates], [['note']], gates)
+        for bot in ('Helper', 'Copy'):
+            gates = client.request('inspect', bot=bot)['result']['gates']
+            self.assertEqual([gate['tools'] for gate in gates], [['note']], (bot, gates))
         # A tool its maker has and it was made without leaves its gates.
         narrow = self.make(client, 'Narrow', created_by='Lead', created_by_id=lead, select={'remove': ['note']})
         self.assertEqual(narrow['result'].get('gates') or [], [], narrow)

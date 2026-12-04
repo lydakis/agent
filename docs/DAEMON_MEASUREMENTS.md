@@ -15558,26 +15558,30 @@ bots and two at 5,000 (medians):
 | 5,000 | 69.2 (64.4–73.0) | 69.2 (63.0–71.8) |
 | 10,000 | 136.1 (129.3–140.1) | 139.3 (134.5–142.0) |
 
-`bench.tool_sets`, 30 active bots, five rounds (medians). `own` gives every
-bot sixteen tools of about 3 KB as its own list, which main runs too;
-`sets` gives the same tools as three sets every bot follows:
+`bench.tool_sets`, 30 active bots, five rounds (medians; ten at 10,000
+bots with own lists). Each turn is timed from the moment its batch of 30
+is sent to the moment its end is read, so admission and a choice's first
+resolution count. `own` gives every bot sixteen tools of about 3 KB as its
+own list, which main runs too; `sets` gives the same tools as three sets
+every bot follows:
 
-| Bots | Turn p50 ms, own: main / branch | Turn p50 ms, sets | Open ms, own: main / branch | Store MiB, own / sets |
-| ---: | ---: | ---: | ---: | ---: |
-| 50 | 62.5 / 62.9 | 63.9 | 13.5 / 13.4 | 0.7 / 1.0 |
-| 5,000 | 27.1 / 23.9 | 32.0 | 15.7 / 19.6 | 4.6 / 5.0 |
-| 10,000 | 36.7 / 41.5 | 36.7 | 20.0 / 22.2 | 8.5 / 8.5 |
+| Bots | Turn p50 ms, own: main / branch | Turn p95 ms, own: main / branch | Turn p50 / p95 ms, sets | Open ms, own: main / branch | Store MiB, own / sets |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 60.7 / 59.4 | 66.4 / 65.3 | 57.6 / 62.6 | 11.4 / 10.8 | 0.7 / 1.0 |
+| 5,000 | 57.6 / 57.0 | 72.6 / 74.6 | 57.8 / 69.6 | 13.3 / 13.1 | 4.3 / 4.7 |
+| 10,000 | 46.4 / 50.1 | 78.7 / 84.8 | 43.7 / 72.6 | 21.7 / 19.9 | 8.0 / 7.9 |
 
-- Store jobs per turn are 6.5 to 7.2 on every row, so a turn does no more
-  store work with sets. Turn times at this load swing 10 ms between rounds
-  (5,000 own: 16 to 37 ms on the branch, 23 to 37 on main).
+- At 10,000 bots with own lists the branch reads 50.1 against 46.4 ms p50
+  and 84.8 against 78.7 p95, inside the spread of ten rounds a side (p50
+  28 to 60 ms on main, 38 to 60 on the branch; Mann-Whitney z 0.3 for
+  p50, 1.0 for p95). Store jobs per turn are 6.4 to 7.4 on every row and
+  store time 0.5 to 1.0 ms a turn, so a turn does no more store work with
+  sets.
 - A selection costs nothing measured: `remove` and exact lists turn in
-  26 to 62 ms, as plain sets do.
-- `declare_set` unchanged answers in 0.5 to 1.2 ms and changed in 1.3 to
-  1.8 ms at every size, with no write to any bot.
-- 300 bots with 300 distinct exact selections, turning together, take
-  360 to 420 ms p50 at 10,000 bots in the bench; the same 300 turns of
-  bots with their own lists take 285 to 312 ms on main and 294 to 338 on
-  the branch, and 300 distinct selections 295 to 328, run side by side.
-  The wait is 300 turns at once, not resolving: selections are no slower
-  than own lists.
+  27 to 64 ms p50, as plain sets do.
+- `declare_set` unchanged answers in 0.2 to 1.7 ms and changed in 0.6 to
+  2.2 ms at every size, with no write to any bot.
+- 300 bots with 300 distinct exact selections, sent together, take 292 to
+  460 ms p50 at 5,000 bots and 505 to 816 at 10,000, from the send: the
+  wait is 300 turns admitted at once, each choice resolved on its first
+  read, where the rows above send 30.

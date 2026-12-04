@@ -18877,6 +18877,7 @@ impl Database {
                 .filter(|start| *start <= node),
             _ => None,
         };
+        let (now, shared) = (self.sets(), self.shared.clone());
         let tx = self.conn.savepoint()?;
         let id = identity(&tx)?;
         let creator = Self::creator(&tx, created_by, created_by_id)?;
@@ -18890,10 +18891,30 @@ impl Database {
         };
         Self::within_depth(self.max_depth, name, depth)?;
         // A fork keeps its source's gates and its creator's, and adds its own.
+        // It has its source's tools, so a name its source's gates hold that
+        // neither has, such as one out of a set for now, stays, and one its
+        // creator's hold that the creator lacks too, as `create` keeps.
         let inherited = Self::creator_gates(&tx, created_by_id)?;
+        let mut held = tools.clone();
+        held.extend(
+            (parent.gates.iter().flat_map(|gate| &gate.tools))
+                .filter(|name| !tools.contains(name))
+                .cloned(),
+        );
+        let absent: Vec<&String> = (inherited.iter().flat_map(|gate| &gate.tools))
+            .filter(|name| !held.contains(name))
+            .collect();
+        if let (false, Some(creator)) = (absent.is_empty(), created_by_id) {
+            let has = Self::holds_now(&tx, creator, &now, &shared.resolved)?;
+            let kept: Vec<String> = (absent.into_iter())
+                .filter(|name| !has.contains(name))
+                .cloned()
+                .collect();
+            held.extend(kept);
+        }
         let gates = stored_gates(&merge_gates(
             parent.gates.iter().chain(&inherited).chain(gate),
-            &tools,
+            &held,
         ))?;
         // And the stricter of its source's sandbox and its creator's.
         let settings = match Self::creator_settings(&tx, created_by_id)? {
