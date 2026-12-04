@@ -453,7 +453,7 @@ class StoreDownTest(unittest.TestCase):
         conn.commit()
         conn.close()
         out = self.down("--restore", copy)
-        self.assertEqual((out["schema"], out["dry_run"]), (118, False))
+        self.assertEqual((out["schema"], out["dry_run"]), (119, False))
         self.assertEqual(self.read("SELECT id,item FROM nodes ORDER BY id"), before)
         self.assertEqual(self.read("PRAGMA integrity_check"), [("ok",)])
         self.assertEqual(stat.S_IMODE(os.stat(self.store).st_mode), 0o640)
@@ -495,7 +495,7 @@ class StoreDownTest(unittest.TestCase):
         copy = self.packed_copy()
         before = Path(self.store).read_bytes()
         out = self.down("--restore", copy, "--dry-run")
-        self.assertEqual((out["schema"], out["store_copy"], out["dry_run"]), (118, None, True))
+        self.assertEqual((out["schema"], out["store_copy"], out["dry_run"]), (119, None, True))
         self.assertEqual(Path(self.store).read_bytes(), before)
         self.assertEqual(glob.glob(self.store + ".*.backup"), [])
         self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
@@ -509,7 +509,7 @@ class StoreDownTest(unittest.TestCase):
         self.store = store
         copy = self.packed_copy()
         out = self.down("--restore", copy)
-        self.assertEqual((out["schema"], out["dry_run"]), (118, False))
+        self.assertEqual((out["schema"], out["dry_run"]), (119, False))
         self.assertEqual(self.read("PRAGMA integrity_check"), [("ok",)])
 
     def test_an_empty_copy_is_refused_and_changes_nothing(self):
