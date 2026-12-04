@@ -28,7 +28,11 @@ ODD_CALL_ID = "odd $(touch pwned) 'x'\n" + 'L' * 300
 
 def input_tokens(server, request):
     """What the provider counts for a request: 100, or with
-    `bytes_per_token` set, its encoded size in those."""
+    `bytes_per_token` set, its encoded size in those, or what a `tokens`
+    function counts, as a tokenizer reading the content does."""
+    tokens = getattr(server, 'tokens', None)
+    if tokens:
+        return tokens(request)
     per = getattr(server, 'bytes_per_token', None)
     return len(json.dumps(request)) // per if per else 100
 

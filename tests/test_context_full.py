@@ -178,14 +178,46 @@ class ResponsesContextFullTests(Overflow, ModelFixture):
         self.assertEqual([is_summary(r) for r in self.drain()], [False])
         self.assertEqual(self.events(client, 'Bob', turn, 'compacted'), [])
 
-    def test_another_400_is_not_read_as_a_full_window(self):
+    def test_a_400_that_outlasts_a_summary_ends_the_turn_and_is_not_taken_for_a_full_window(self):
+        # A 400 that is not about size, refused whatever the request: sent
+        # without the replayed reasoning, then summarized and sent once
+        # more, then the turn ends on the 400.
         client = self.client()
-        self.history(client, 'Bob')
+        self.history(client, 'Bob', turns=16, size=500)
         self.model.refused_prompts = {'go'}
         turn = client.request('submit', bot='Bob', request_id='go', prompt='go')['result']['message']
         end = client.finished(turn, timeout=30)['data']
         self.assertEqual((end['status'], end['error']), ('failed', 'provider_http_400'), end)
-        self.assertFalse(any(is_summary(r) for r in self.drain()))
+        self.assertEqual([is_summary(r) for r in self.drain()], [False, False, True, False])
+        retries = self.events(client, 'Bob', turn, 'retry')
+        self.assertEqual([r['error'] for r in retries if r.get('compact')], ['provider_http_400'])
+        # Nothing of it is kept as the window's size: the next turn goes
+        # without a summary first.
+        self.model.refused_prompts = set()
+        turn = client.request('submit', bot='Bob', request_id='next', prompt='next')['result']['message']
+        end = client.finished(turn, timeout=30)['data']
+        self.assertEqual(end['status'], 'completed', end)
+        self.assertEqual([is_summary(r) for r in self.drain()], [False])
+
+    def test_a_400_whose_summary_parks_keeps_its_recovery_across_the_park(self):
+        # The summary after the 400 parks on a rate limit: as the turn
+        # resumes it summarizes, the call goes once more, and its 400 ends
+        # the turn with no second withheld resend.
+        client = self.client(settings={'compact_tokens': 0})
+        self.history(client, 'Bob', turns=16, size=500)
+        self.model.refused_prompts = {'go'}
+        self.model.compaction_refusals = 1
+        turn = client.request('submit', bot='Bob', request_id='go', prompt='go')['result']['message']
+        end = client.finished(turn, timeout=30)['data']
+        self.assertEqual((end['status'], end['error']), ('failed', 'provider_http_400'), end)
+        self.assertEqual([is_summary(r) for r in self.drain()], [False, False, True, True, False])
+        self.assertEqual(len(self.events(client, 'Bob', turn, 'turn_paced')), 1)
+        retries = self.events(client, 'Bob', turn, 'retry')
+        self.assertEqual([r['error'] for r in retries if r.get('compact')], ['provider_http_400'])
+        self.model.refused_prompts = set()
+        turn = client.request('submit', bot='Bob', request_id='next', prompt='next')['result']['message']
+        self.assertEqual(client.finished(turn, timeout=30)['data']['status'], 'completed')
+        self.assertEqual([is_summary(r) for r in self.drain()], [False])
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires built Rust runtime')
@@ -422,3 +454,71 @@ class WindowLimitTests(ModelFixture):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires built Rust runtime')
+class UntypedRefusalTests(ModelFixture):
+    """A provider that refuses a prompt too long with a 400 naming no code,
+    as Anthropic and Bedrock do, after the bot's bytes a token misled its
+    estimate (Dec 3 feedback: leads failed every turn on it). The turn
+    summarizes and sends once more, and the bot's turns after it go on."""
+    WINDOW = 20_000
+
+    def setUp(self):
+        super().setUp()
+        # Ordinary text at 4 bytes a token for the request's model, and
+        # '#' (dense content: JSON, hashes, base64) at 2; past the window,
+        # a 400 naming no code.
+        self.per_model = {'synthetic-model': 4.0}
+
+        def tokens(request):
+            text = json.dumps(request)
+            dense = text.count('#')
+            return int((len(text) - dense) / self.per_model.get(request['model'], 4.0) + dense / 2)
+        self.model.tokens, self.model.refuse_past = tokens, self.WINDOW
+        self.model.models = ('synthetic-model', 'synthetic-model-b')
+
+    def lead(self):
+        client = self.client(settings={'context_windows': {'openai/*': self.WINDOW},
+                                       'compact_tokens': 0})
+        client.request('create', bot='Lead', workspace=str(self.path),
+                       compaction_instructions='Summarize.')
+        for n in range(20):
+            turn = client.request('submit', bot='Lead', request_id=f'h{n}',
+                                  prompt=f'{n}:' + 'h' * 2000)['result']['message']
+            self.assertEqual(client.finished(turn, timeout=30)['data']['status'], 'completed')
+        while not self.model.requests.empty():
+            self.model.requests.get_nowait()
+        return client
+
+    def recovers(self, client, prompt):
+        """The turn past the window summarizes once and completes; the next
+        turns complete with nothing refused."""
+        turn = client.request('submit', bot='Lead', request_id='past',
+                              prompt=prompt)['result']['message']
+        end = client.finished(turn, timeout=60)['data']
+        self.assertEqual(end['status'], 'completed', end)
+        events = client.request('events', bot='Lead', after=0, limit=256)['result']['events']
+        retries = [e['data'] for e in events if e['event'] == 'retry' and e['turn'] == turn]
+        self.assertEqual([r['error'] for r in retries if r.get('compact')], ['provider_http_400'])
+        self.assertTrue([e for e in events if e['event'] == 'compacted' and e['turn'] == turn])
+        refused = getattr(self.model, 'refused_long', 0)
+        for n in range(3):
+            turn = client.request('submit', bot='Lead', request_id=f'next{n}',
+                                  prompt=f'next {n}')['result']['message']
+            end = client.finished(turn, timeout=60)['data']
+            self.assertEqual(end['status'], 'completed', end)
+        self.assertEqual(getattr(self.model, 'refused_long', 0), refused)
+
+    def test_content_denser_than_the_history_recovers(self):
+        # The estimate reads the dense message at the history's 4 bytes a
+        # token; the provider counts it at 2.
+        self.recovers(self.lead(), 'dense:' + '#' * 22_000)
+
+    def test_a_model_with_a_denser_tokenizer_recovers(self):
+        # The history counted at 4 bytes a token, then the lead moves to a
+        # model whose tokenizer takes 2: the old model's ratio misleads.
+        client = self.lead()
+        self.per_model['synthetic-model-b'] = 2.0
+        client.request('configure', bot='Lead', model='openai/synthetic-model-b')
+        self.recovers(client, 'switched: ' + 'm' * 4_000)

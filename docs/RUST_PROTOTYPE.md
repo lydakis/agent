@@ -2902,6 +2902,24 @@ or a socket `error` event, as Codex reads it), Anthropic's
 `request_too_large`). Anthropic's and Bedrock's refusal of an input past the
 window names no code, only words, so it stays `provider_http_400`.
 
+Such a 400 is still recovered, by what the call tries, never by its words.
+A 400 on the turn's own call to the bot's model goes once more without
+replayed thinking where there is some (see thinking above); a 400 with
+nothing left to withhold, or on that resend, takes the view as one the model
+cannot take, and the turn recovers as from `provider_context_full` below:
+its `retry` event (`error: "provider_http_400"`, `compact: true`), a summary
+whose spans the estimate sizes from the refused view, and the call once
+more. A 400 on that call ends the turn on it, with no further withheld
+resend. Its estimate counts the refused view as the window for this turn
+alone: a call after it that is accepted records what the provider counted,
+as any does, and a turn that ends on the 400 keeps the estimate it had, so
+a 400 that size did not cause costs one summary and changes no later turn.
+A park before then keeps that estimate in the park record (`unproven`), not
+on the bot.
+Before this, a bot whose estimate fell short of the provider's count (content
+denser than its history, or a model with a denser tokenizer) sent the same
+refused view every turn (Dec 3 feedback).
+
 The refused view then counts as one that fills the window, as Codex marks
 the window full: the bot's token estimate takes its bytes for the model's
 whole window, so the threshold falls under it. The turn says so in a `retry`
