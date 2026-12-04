@@ -271,6 +271,11 @@ async fn newest(
         }
         more |= trim(&mut kept, kept_as);
     }
+    // Only once each shared question is its first agent's, as answered
+    // there: a fork may hold it open still.
+    if kept_as.open {
+        kept.retain(|found| found.state == State::Open);
+    }
     let next = more.then(|| kept.last().map(|found| found.node)).flatten();
     Ok((kept, next))
 }
@@ -314,8 +319,8 @@ fn floor(kept: &[Found], kept_as: Kept) -> Option<i64> {
 }
 
 /// The questions `bot` put from node `floor` on and before node `before`,
-/// newest first, as `kept` keeps them: about the most it lists and a
-/// node's whole, and whether it holds more. The floor's own node is read
+/// newest first, about the most `kept` lists and a node's whole, and
+/// whether it holds more. The floor's own node is read
 /// too: a fork read first may keep a question it shares with its source,
 /// which [`keep`] gives the source.
 async fn asked(
@@ -375,8 +380,7 @@ async fn asked(
                 let Some(turn) = listed.and_then(|n| n["turn"].as_i64()) else {
                     continue;
                 };
-                let mut asks = reading.entry(turn, entry);
-                asks.retain(|(_, state)| !kept.open || *state == State::Open);
+                let asks = reading.entry(turn, entry);
                 if before.is_some_and(|before| node >= before) || asks.is_empty() {
                     continue;
                 }
@@ -767,9 +771,15 @@ mod tests {
             json!({"name": "calc.lead", "bot_id": 1, "head": 5}),
         ];
         let client = daemon_holding(vec![(bots[0].clone(), fork), (bots[1].clone(), source)]).await;
-        let (found, _) = newest(&client, bots, None, Kept::NEWEST).await.unwrap();
+        let (found, _) = newest(&client, bots.clone(), None, Kept::NEWEST)
+            .await
+            .unwrap();
         let last = found.last().unwrap();
         assert_eq!(found.len(), 20);
+        // Open in the fork, answered in its source: not open.
+        let (open, _) = newest(&client, bots, None, Kept::OPEN).await.unwrap();
+        assert_eq!(open.len(), 19);
+        assert!(open.iter().all(|found| found.ask.id != "ask:1/s"));
         assert_eq!(
             (last.bot.as_str(), last.ask.id.as_str()),
             ("calc.lead", "ask:1/s")
