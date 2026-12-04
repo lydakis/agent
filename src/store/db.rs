@@ -4476,7 +4476,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 119;
+    pub const SCHEMA: i32 = 120;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -22814,7 +22814,7 @@ fn store_size(bytes: u64) -> String {
 /// takes no copy before steps that are all named here. Each step is named
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
-const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119];
+const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119, 120];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
 fn only_adds(from: i32) -> bool {
@@ -24465,11 +24465,14 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
              CREATE INDEX IF NOT EXISTS stepped_calls_turn ON stepped_calls(turn);",
         )?;
     }
-    // 118 -> 119: a reply the model's output cap cut is kept, marked with
+    // 118 -> 119: a companion's spec may name the daemon's variables it
+    // keeps (`env_vars`), which an older daemon refuses. None did, so
+    // nothing changes. release/store_down.py takes it back.
+    // 119 -> 120: a reply the model's output cap cut is kept, marked with
     // what cut it (`cut_replies`), and a turn counts the ones it had
     // (`cut`). Before, such a reply was dropped. release/store_down.py
     // takes it back.
-    if from < 119 {
+    if from < 120 {
         let has: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name='cut')",
             [],

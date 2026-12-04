@@ -2885,6 +2885,12 @@ no bound of its own on a reply: events carry
 previews of calls (2 KiB of arguments), text streams live in pieces of at most
 128 KiB, and a history read answers `item_too_large` for one item past a line.
 
+Protocol version 114 keeps these replies: the `dropped` event is gone, a
+`reply_cut` event marks one, and a turn's record, `wait` and
+`turn_finished` give `cut`. Schema 120 keeps the marks (`cut_replies`) and
+each turn's count (`turns.cut`); `release/store_down.py` takes them back,
+the replies staying in history as written.
+
 ### Views past the model's window
 
 A provider's refusal of a request as past the model's context window ends in
@@ -4481,6 +4487,18 @@ tools as a model is shown them, each with `step`, whether a script can run
 it as a daemon step: `{"tools":[{"name","description","parameters",
 "grammar"?,"step"}]}`. The settings change no stored shape; no schema
 change.
+
+Protocol version 113 lets a companion name the daemon's variables it
+keeps: `companions`' `add` takes `env_vars`, a list of names, as Codex's
+`env_vars` for an MCP server. One that names any (an empty list too) is
+started with only those of the daemon's variables and Codex's
+`DEFAULT_ENV_VARS` (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `USER`,
+`__CF_USER_TEXT_ENCODING`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `TZ`),
+each the daemon has, then `AGENT_*` and its `env` over them; one without
+gets the daemon's whole environment, as before. Listings show
+`env_vars`, null when absent. Schema 119 keeps it in the companion's
+stored spec, which 118 refuses; nothing stored changes, and
+`release/store_down.py` takes it back by dropping each `env_vars`.
 
 Protocol version 112 keeps a script's steps in its bot's history, beside
 the call they are steps of, and makes `history` and `wait` steps, so a

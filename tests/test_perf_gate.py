@@ -41,6 +41,34 @@ class PerfGateTests(unittest.TestCase):
         _, failed, _ = self.screen([footprint(1.0), footprint(1.0)], [footprint(1.0), footprint(1.0, jobs=4)])
         self.assertEqual(failed, ['footprint: begin rose from 3 to 4'])
 
+    def test_timing_with_zero_base_median(self):
+        for base, head, change, warnings in [
+            ([0], [0], '+0.0%', []),
+            ([0], [-1], '+0.0%', []),
+            ([0, 0, 1], [2, 3, 4], 'new', ['footprint: CPU per turn, ms 0 -> 3 (new)']),
+            ([0, 0, 2], [2, 3, 4], 'new', []),
+            ([0, 0, 4], [2, 3, 4], 'new', []),
+        ]:
+            with self.subTest(base=base, head=head):
+                rows, failed, warned = self.screen([footprint(v) for v in base], [footprint(v) for v in head])
+                self.assertIn(('footprint', 'CPU per turn, ms', 0, head[len(head) // 2], change), rows)
+                self.assertEqual(failed, [])
+                self.assertEqual(warned, warnings)
+
+    def test_missing_or_warmup_only_round_cannot_be_pooled_with_another(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for side, index, warmup in [('base', 1, False), ('head', 1, True),
+                                        ('head', 2, False)]:
+                output = root / f'footprint-{side}-{index}'
+                output.mkdir()
+                run = {**footprint(1), 'warmup': warmup}
+                (output / 'result.json').write_text(json.dumps({'runs': [run]}))
+            rows, failed, warned = compare(root, ['footprint'])
+        self.assertEqual(failed, ['footprint: no measured head runs in round 1',
+                                  'footprint: no measured base runs in round 2'])
+        self.assertEqual((rows, warned), ([], []))
+
     def test_gate_requires_both_sides_and_reports_failed_lifecycle_runs(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

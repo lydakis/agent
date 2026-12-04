@@ -127,11 +127,32 @@ fn named(
 /// fields, names (`task.md`, the folder's or the person's, else Sonny's,
 /// unless set to another).
 pub fn as_task(dir: &Path, info: &Value, text: &str) -> Result<String, String> {
-    let task = profile(dir, &task_profile(info)?)?;
-    Ok(match task.body.as_str() {
+    Ok(ended(text, &task_text(dir, info)?))
+}
+
+/// What every agent but a lead is told after its composed instructions:
+/// the body of the task profile `info` names ([`as_task`]).
+pub fn task_text(dir: &Path, info: &Value) -> Result<String, String> {
+    Ok(profile(dir, &task_profile(info)?)?.body)
+}
+
+/// `text`, composed instructions, with `end` after a blank line, unless
+/// `end` is empty.
+pub fn ended(text: &str, end: &str) -> String {
+    match end {
         "" => text.to_owned(),
-        body => format!("{text}\n\n{body}"),
-    })
+        end => format!("{text}\n\n{end}"),
+    }
+}
+
+/// The bytes `end` takes after composed instructions ([`ended`]): what
+/// composing leaves room for, so memory and the lists shorten to make it
+/// and the whole stays within the daemon's limit.
+pub fn end_room(end: &str) -> usize {
+    match end {
+        "" => 0,
+        end => 2 + end.len(),
+    }
 }
 
 /// The mark that starts the name of each bot Sonny makes for itself, not
@@ -521,11 +542,29 @@ fn memory(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// skills and memory, in no role, then what every task is told.
 pub fn plain(dir: &Path) -> Result<String, String> {
     let memory = agent_client::policy::memory_indexes(dir).map_err(|e| e.to_string())?;
+    composed_as_task(dir, dir, &read(dir)?, None, &memory)
+}
+
+/// What an agent but a lead in `dir` is told: the folder's rules and
+/// skills and the heads of the `memory` indexes, in `role` when given,
+/// then what every agent but a lead is told after ([`as_task`]), the task
+/// profile the project `info` names, found from `roles`. That text counts
+/// as a role does: memory and the lists shorten to make room for it, so
+/// the whole stays within what composing keeps to, under the daemon's
+/// limit.
+pub fn composed_as_task(
+    dir: &Path,
+    roles: &Path,
+    info: &Value,
+    role: Option<&agent_client::policy::Profile>,
+    memory: &[PathBuf],
+) -> Result<String, String> {
+    let end = task_text(roles, info)?;
     let composed = agent_client::policy::hiding(&agent_client::hidden::known(), || {
-        agent_client::policy::instructions(dir, None, &memory)
+        agent_client::policy::instructions_before(dir, role, memory, end_room(&end))
     })
     .map_err(|e| format!("{}: {e}", e.code()))?;
-    as_task(dir, &read(dir)?, &composed.text)
+    Ok(ended(&composed.text, &end))
 }
 
 /// The folder's instructions for a lead, when they are not the ones it
@@ -2069,6 +2108,85 @@ mod tests {
         std::fs::remove_dir_all(dir.join(".agents/skills")).unwrap();
         assert!(renewed(&skills).is_some());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// What every task is told after its composed instructions counts as a
+    /// role does: as memory grows, its head shortens to make room, and a
+    /// task's instructions never cross the daemon's 64 KiB (Dec 3: every
+    /// start_task failed once a project's reached 65,540 bytes).
+    #[test]
+    fn a_task_s_instructions_stay_under_the_limit_as_memory_grows() {
+        let dir = std::env::temp_dir().join(format!("sonny-task-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for n in 0..12 {
+            let about = format!("Use skill {n} when {}", "the subject comes up ".repeat(8));
+            let skill = format!("---\nname: skill{n}\ndescription: {about}\n---\nDo it.");
+            write(
+                &dir.join(format!(".agents/skills/skill{n}/SKILL.md")),
+                &skill,
+            );
+        }
+        write(
+            &dir.join("AGENTS.md"),
+            &format!("Run the tests.\n{}\n", "x".repeat(45_000)),
+        );
+        // Two indexes, the person's and the project's, each past a head's
+        // room, as a busy project's are.
+        let index = |scope: &str| {
+            let facts: String = (0..300)
+                .map(|n| {
+                    format!(
+                        "- {scope}-{n:03}.md (project): {}\n",
+                        "a saved fact ".repeat(20)
+                    )
+                })
+                .collect();
+            format!("# Memory in {scope}\n\n{facts}")
+        };
+        let memory = [dir.join("memory/user.md"), dir.join("memory/project.md")];
+        write(&memory[0], &index("user"));
+        write(&memory[1], &index("shop"));
+        let info = json!({"task_profile": "task"});
+        let role = agent_client::policy::Profile::parse("worker", None, &"You work. ".repeat(200));
+        // Sonny's task.md, and a person's own, larger.
+        for size in [4_085, 9_000] {
+            let task = format!("{}\n", "t".repeat(size - 1));
+            write(&dir.join(".agents/agents/task.md"), &task);
+            let alone = agent_client::policy::instructions(&dir, None, &memory).unwrap();
+            assert!(
+                alone.text.len() + 2 + task.trim_end().len() > 60 * 1024,
+                "the cliff it was: {}",
+                alone.text.len()
+            );
+            for role in [None, Some(&role)] {
+                let told = composed_as_task(&dir, &dir, &info, role, &memory).unwrap();
+                assert!(
+                    told.len() <= agent_client::policy::MAX_INSTRUCTIONS,
+                    "{}",
+                    told.len()
+                );
+                assert!(told.len() < 64 * 1024);
+                // The task text whole, last; memory shortened, not gone.
+                assert!(told.ends_with(task.trim_end()));
+                assert!(told.contains("- user-000.md") && told.contains("- shop-000.md"));
+                assert!(told.contains("Run the tests."));
+            }
+        }
+        // With room for all of it, the text is as before: composed, then
+        // what every task is told.
+        write(&dir.join("AGENTS.md"), "Run the tests.\n");
+        write(&memory[1], "# Memory in shop\n\n- first.md: a fact\n");
+        std::fs::remove_file(&memory[0]).unwrap();
+        let composed = agent_client::policy::instructions(&dir, None, &memory).unwrap();
+        assert_eq!(
+            composed_as_task(&dir, &dir, &info, None, &memory).unwrap(),
+            as_task(&dir, &info, &composed.text).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
