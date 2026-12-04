@@ -3747,7 +3747,9 @@ impl Identity {
     /// Its own list: all of `declared` for a bot that follows no set and
     /// selects nothing.
     pub fn own(&self) -> &ToolList {
-        self.chosen.as_ref().map_or(&self.declared.0, |chosen| &chosen.own)
+        self.chosen
+            .as_ref()
+            .map_or(&self.declared.0, |chosen| &chosen.own)
     }
     /// The tool sets it follows and which of their tools and its own it
     /// takes.

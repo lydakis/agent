@@ -15501,3 +15501,83 @@ here as the Perf workflow screens a pull request (`bench/perf_gate.py`), a
 - Store jobs per turn are 6.01 on both, so no turn does more store work.
 - Every move is inside run-to-run spread. Per idle bot reads 1.82 to 2.01
   KiB across both sides' runs.
+
+## Tool sets a client declares once (tool ownership, part 1)
+
+A client declares its tools once as named sets and each bot keeps its
+choice of them (`bots.tool_choice`); a bot's tools are resolved where its
+row becomes a record, memoized by content. A bot that follows no set reads
+as before: one more column, `NULL`, and no resolution. Branch and main were
+built into separate target folders with the same commands (`cargo build
+--release --locked --bin agent`, then `-p sonny --bin sonny`), the branch
+binary checked for a string only it holds, and the two compared unequal
+before any run. A 4-CPU Linux container, branch and main alternated.
+
+Perf workflow screen (`bench/perf_gate.py`), two rounds:
+
+| Bench | Measure | Main | Branch | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 44.889 | 42.285 | -5.8% |
+| admission | burst submit p99, ms | 6.02 | 5.822 | -3.3% |
+| completion | release to terminal p99, ms | 12.675 | 12.596 | -0.6% |
+| footprint | CPU per turn, ms | 0.933 | 0.954 | +2.3% |
+| footprint | written to disk per turn, KiB | 44.08 | 43.808 | -0.6% |
+| lifecycle | CPU, s | 0.68 | 0.71 | +4.4% |
+| lifecycle | p95 turn, ms | 592.652 | 597.496 | +0.8% |
+| lifecycle | peak RSS, MiB | 29.646 | 30.674 | +3.5% |
+
+Footprint again on the final branch, four measured runs a side at 1,000
+bots and two at 5,000 (medians):
+
+| Measure | Main | Branch |
+| --- | ---: | ---: |
+| idle RSS, MiB | 18.50 | 18.60 |
+| per idle bot, KiB (1,000 / 5,000) | 1.96 / 0.58 | 2.20 / 0.64 |
+| RSS after a turn each, MiB (1,000 / 5,000) | 35.69 / 55.73 | 34.46 / 61.72 |
+| CPU per turn, ms (1,000 / 5,000) | 0.939 / 1.055 | 0.941 / 1.068 |
+| anonymous memory idle, MiB | 2.50 | 2.52 |
+| anonymous memory with 1,000 bots, MiB | 3.54 | 3.57 |
+| anonymous memory after 5,000 turns, MiB (6 runs) | 35.5 (29.4–47.7) | 35.8 (33.6–38.5) |
+
+- RSS moves are the executable's own mapped pages, not the heap. The first
+  screen read idle RSS 20.04 MiB on main and 21.85 on the branch; in
+  `/proc/<pid>/smaps` the anonymous memory was 2.56 against 2.58 MiB and
+  the binary's resident code 13.97 against 15.48 MiB. A one-struct change
+  to the branch then read 1.5 MiB *under* main's resident code, so these
+  pages follow code layout, which moves either way (as in "Sandbox (#265)" above,
+  0.4 MiB there). Anonymous memory per bot is about 30 bytes
+  more, inside the run spread; a kept identity grows by one pointer.
+- The store is the same size: 29.4 to 29.6 MB after 5,000 turns on both.
+
+`bench.bot_listing`, warm `bots` listing p50 in ms, five rounds a side
+(medians, ranges):
+
+| Bots | Main | Branch |
+| ---: | ---: | ---: |
+| 50 | 1.21 (1.01–1.51) | 1.07 (1.06–1.24) |
+| 5,000 | 69.2 (64.4–73.0) | 69.2 (63.0–71.8) |
+| 10,000 | 136.1 (129.3–140.1) | 139.3 (134.5–142.0) |
+
+`bench.tool_sets`, 30 active bots, five rounds (medians). `own` gives every
+bot sixteen tools of about 3 KB as its own list, which main runs too;
+`sets` gives the same tools as three sets every bot follows:
+
+| Bots | Turn p50 ms, own: main / branch | Turn p50 ms, sets | Open ms, own: main / branch | Store MiB, own / sets |
+| ---: | ---: | ---: | ---: | ---: |
+| 50 | 62.5 / 62.9 | 63.9 | 13.5 / 13.4 | 0.7 / 1.0 |
+| 5,000 | 27.1 / 23.9 | 32.0 | 15.7 / 19.6 | 4.6 / 5.0 |
+| 10,000 | 36.7 / 41.5 | 36.7 | 20.0 / 22.2 | 8.5 / 8.5 |
+
+- Store jobs per turn are 6.5 to 7.2 on every row, so a turn does no more
+  store work with sets. Turn times at this load swing 10 ms between rounds
+  (5,000 own: 16 to 37 ms on the branch, 23 to 37 on main).
+- A selection costs nothing measured: `remove` and exact lists turn in
+  26 to 62 ms, as plain sets do.
+- `declare_set` unchanged answers in 0.5 to 1.2 ms and changed in 1.3 to
+  1.8 ms at every size, with no write to any bot.
+- 300 bots with 300 distinct exact selections, turning together, take
+  360 to 420 ms p50 at 10,000 bots in the bench; the same 300 turns of
+  bots with their own lists take 285 to 312 ms on main and 294 to 338 on
+  the branch, and 300 distinct selections 295 to 328, run side by side.
+  The wait is 300 turns at once, not resolving: selections are no slower
+  than own lists.

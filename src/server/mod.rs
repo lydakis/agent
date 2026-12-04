@@ -13587,7 +13587,11 @@ mod tests {
         let mut chosen = named.clone();
         for n in 0.. {
             chosen.push(format!("m{n:063}"));
-            if serde_json::to_vec(&json!({ "sets": chosen })).unwrap().len() > DECLARED_BYTES {
+            if serde_json::to_vec(&json!({ "sets": chosen }))
+                .unwrap()
+                .len()
+                > DECLARED_BYTES
+            {
                 chosen.pop();
                 break;
             }
