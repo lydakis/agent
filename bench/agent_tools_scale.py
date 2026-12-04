@@ -26,7 +26,12 @@ from bench.runtime_client import Client, clean_env, node_item, serve_args
 # before them), for the same cases against it.
 COMMANDS = os.environ.get('COMMANDS') == '1'
 TOOLS = 'echo,shell,wait' if COMMANDS else 'echo,shell,wait,send_message,list_agents,pause_agents'
+# NEW=0 leaves out list_agents' record and usage, for a base without them.
+NEW = os.environ.get('NEW', '1') == '1'
+# ONLY=list_agents keeps the cases of that tool alone.
+ONLY = os.environ.get('ONLY')
 ROUNDS = int(os.environ.get('ROUNDS', '15'))
+WEEK_MS = 7 * 24 * 3600 * 1000
 AGENTS = [int(n) for n in os.environ.get('AGENTS', '5,5000').split(',')]
 
 
@@ -50,7 +55,20 @@ def cases(agents):
         'agent ls --active (shell)': ['shell', {'command': '"$AGENT_BIN" ls --name "p.*" --active'}],
         'agent approvals (shell)': ['shell', {'command': '"$AGENT_BIN" approvals --bot "p.*"'}],
     }
-    return {name: called for name, called in every.items() if not COMMANDS or called[0] == 'shell'}
+    if NEW:
+        week = int(time.time() * 1000) - WEEK_MS
+        every.update({
+            'list_agents record, first 50': ['list_agents', {'name': 'p.*', 'record': True}],
+            'list_agents record, 256 from the middle': ['list_agents', {'name': 'p.*', 'record': True,
+                                                                        'limit': 256, 'after': middle}],
+            'list_agents record p.b1': ['list_agents', {'name': 'p.b1', 'record': True}],
+            'agent inspect p.b1 (shell)': ['shell', {'command': '"$AGENT_BIN" inspect --bot p.b1'}],
+            'list_agents usage p.*, a week': ['list_agents', {'name': 'p.*', 'usage': True, 'since_ms': week}],
+            'list_agents usage p.b1, a week': ['list_agents', {'name': 'p.b1', 'usage': True, 'since_ms': week}],
+            'agent usage p.*, a week (shell)': ['shell', {'command': '"$AGENT_BIN" usage --name "p.*" --since 7d --limit 50'}],
+        })
+    return {name: called for name, called in every.items()
+            if (not COMMANDS or called[0] == 'shell') and (not ONLY or called[0] == ONLY)}
 
 
 class SocketClient(Client):
@@ -133,9 +151,17 @@ class Bench(ModelFixture):
         for i in range(agents):
             assert 'result' in client.request('create', bot=f'p.b{i}', workspace=str(self.path))
         made = time.perf_counter() - started
-        # A socket session hears a bot's turns once it follows them.
-        client.request('follow', bot='p.b1')
         print(f'{agents} bots made in {made:.1f} s', flush=True)
+        # A turn each, so usage has a week of them to sum: sent together,
+        # and every one waited for.
+        started = time.perf_counter()
+        for i in range(agents):
+            client.request('follow', bot=f'p.b{i}')
+        sent = [client.request('submit', bot=f'p.b{i}', request_id='seed', prompt='hello')['result']['message']
+                for i in range(agents)]
+        for message in sent:
+            client.finished(message, timeout=120)
+        print(f'{agents} turns run in {time.perf_counter() - started:.1f} s', flush=True)
         rows = []
         # Round by round through every case, so a drift over the run falls
         # on all of them alike.
@@ -159,7 +185,8 @@ class Bench(ModelFixture):
                     if called[0] == 'list_agents':
                         answer = json.loads(out)
                         key = 'approvals' if 'approvals' in answer else 'bots'
-                        note = f"{len(answer[key])} listed, next_after {answer['next_after']!r}"
+                        note = (f"{len(answer[key])} listed, {answer.get('turns')} turns" if 'turns' in answer
+                                else f"{len(answer[key])} listed, next_after {answer['next_after']!r}")
                     elif called[0] == 'shell':
                         note = f"exit {json.loads(out).get('exit_code', 'none')}"
                     rows.append((name, statistics.median(times[name]), max(times[name]),
