@@ -3822,9 +3822,11 @@ fn sent_by(trigger: &Trigger) -> String {
 pub const SENT_PREFIX: &str = "trigger_";
 
 /// Send the fire's message: a new turn when the agent is resting; a working
-/// agent, or one with work waiting, gets it after its work, a repeating
-/// trigger's only when no fire of it waits there already. A deleted agent's
-/// trigger goes.
+/// agent reads it at its running turn's next step, as a note is read, and
+/// as a Codex heartbeat steers a thread's active turn: a turn that never
+/// ends, taking notes, never lets work queued behind it start. A repeating
+/// trigger's goes only when no fire of it waits there already. A deleted
+/// agent's trigger goes.
 async fn deliver(
     client: &Client,
     places: &Places,
@@ -3846,7 +3848,7 @@ async fn deliver(
         trigger.message,
     );
     let asking = json!({"bot": trigger.bot, "bot_id": trigger.bot_id,
-        "request_id": request_id(trigger, ask), "prompt": prompt, "delivery": "queue",
+        "request_id": request_id(trigger, ask), "prompt": prompt, "delivery": "steer",
         "origin": ORIGIN});
     if let Some(ask) = ask {
         let sent = json!({"store_id": trigger.store_id, "generation": trigger.generation,
@@ -3909,8 +3911,8 @@ async fn submit(
     asking: Value,
     ask: Option<&Asked>,
 ) -> Value {
-    // A repeating trigger's fire that finds its agent busy waits behind its
-    // work, as anacron runs a missed job once: one fire of the trigger
+    // A repeating trigger's fire that finds its agent busy waits for its
+    // next step, as anacron runs a missed job once: one fire of the trigger
     // waits at a time, so a frequent one does not pile up. A one-off and a
     // fire asked for always go.
     let repeating = trigger.at.is_none() && !ask.is_some_and(|a| a.kind.sends());
@@ -3923,7 +3925,7 @@ async fn submit(
         Ok(turn) => {
             let mut sent = json!({"outcome": "sent", "turn": turn["message"],
                 "handle": format!("{bot}/{}", turn["message"])});
-            // Behind the agent's work, or waiting for room to run.
+            // For the agent's next step, or waiting for room to run.
             if matches!(turn["status"].as_str(), Some("queued" | "ready")) {
                 sent["late"] = json!(true);
             }
@@ -4036,7 +4038,8 @@ fn request_id(trigger: &Trigger, ask: Option<&Asked>) -> String {
     }
 }
 
-/// Whether another fire of `trigger` already waits behind `bot`'s work.
+/// Whether another fire of `trigger` already waits for `bot`: its own
+/// sends (`request_id`), not the notes its `--if` sends (`note`).
 /// Queued work starts in order, so nothing older than a turn that started
 /// still waits: the messages are read newest first, a page at a time,
 /// until one that opened a turn. Those that opened none (a steer the
@@ -4049,7 +4052,7 @@ fn request_id(trigger: &Trigger, ask: Option<&Asked>) -> String {
 /// Every repeating fire asks, so the first page is small: an agent at rest
 /// or at work is answered by its newest message.
 async fn waiting_fire(client: &Client, trigger: &Trigger, bot: &str, request: &str) -> bool {
-    let ours = sent_by(trigger);
+    let ours = format!("{}{}.", sent_by(trigger), trigger.bot_id);
     let mut before: Option<i64> = None;
     let mut limit = 8;
     loop {
@@ -4147,7 +4150,11 @@ pub fn forget_among(
             && row["store_id"] == store_id
             && (said_no(row)
                 || (sent(row).is_some()
-                    && ended_for(row, ended).is_some_and(|e| e["status"] == "completed")))
+                    && ended_for(row, ended).is_some_and(|e| {
+                        // Its message read in a turn already running is
+                        // as done as a turn of its own that completed.
+                        e["status"] == "completed" || e["status"] == "taken"
+                    })))
     };
     let done = |name: &str| {
         read_json(&places.last(name)).is_some_and(|row| done_row(&row, name))
@@ -5361,6 +5368,12 @@ pub(crate) mod tests {
         assert!(notes.lock().unwrap().is_empty());
         // Once the waiting turn runs, the next save waits behind it again.
         turns.lock().unwrap()[0]["status"] = json!("running");
+        // A note its `--if` sent, still waiting, is no fire of it.
+        let note = format!("{}note.{}.1.2.3", sent_by(&s), s.bot_id);
+        turns.lock().unwrap().insert(
+            0,
+            json!({"message": 9, "status": "queued", "request_id": note}),
+        );
         let third = deliver(&client, &w.places, &s, "notes.md changed", None).await;
         assert_eq!(
             (&third["outcome"], &third["late"]),
@@ -6574,6 +6587,20 @@ pub(crate) mod tests {
         while gone == 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
             gone = forget_done(&w.places, "00ab", &ended("completed"));
+        }
+        assert_eq!(gone, 1);
+        assert_eq!(w.state(&one.name), (false, false));
+        // One a running turn took in is as done.
+        w.install(&one).unwrap();
+        w.settle(
+            &one,
+            json!({"outcome": "sent", "turn": 2, "handle": handle}),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut gone = forget_done(&w.places, "00ab", &ended("taken"));
+        while gone == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            gone = forget_done(&w.places, "00ab", &ended("taken"));
         }
         assert_eq!(gone, 1);
         assert_eq!(w.state(&one.name), (false, false));
