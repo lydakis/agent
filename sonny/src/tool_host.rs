@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::lookout::{beside, hold, identity, replace};
-use crate::served::Server;
+use crate::served::{Role, Server};
 
 /// What the daemon and this companion call it.
 pub const NAME: &str = "tool-host";
@@ -58,7 +58,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         None => replace(&store, NAME)?,
     };
     let Some(_held) = held else {
-        println!("{}", json!({"event": "already_serving"}));
+        say(json!({"event": "already_serving"}));
         return Ok(());
     };
     let _ = std::fs::write(beside(&store, &format!(".{NAME}.sonny")), identity());
@@ -85,7 +85,7 @@ pub fn with_status(lookout: String, store: &Path) -> String {
 }
 
 async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
-    println!("{}", json!({"event": "serving", "pid": std::process::id()}));
+    say(json!({"event": "serving", "pid": std::process::id()}));
     // Asked to give way, as by another build's host: the calls it still
     // answers stop first. They were taken, so that one answers that their
     // outcome is unknown and never runs them again.
@@ -130,18 +130,17 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                         }
                     }
                     keep(&store, cursor, &mut kept);
-                    println!("{}", json!({"event": "disconnected", "cursor": cursor}));
+                    say(json!({"event": "disconnected", "cursor": cursor}));
                 }
-                Err(error) => println!(
-                    "{}",
-                    json!({"event": "follow_refused", "error": error.code, "after": cursor})
-                ),
+                Err(error) => {
+                    say(json!({"event": "follow_refused", "error": error.code, "after": cursor}))
+                }
             }
             server.disconnected();
             following.abort();
         }
         if gone.get_or_insert_with(Instant::now).elapsed() >= GONE_AFTER {
-            println!("{}", json!({"event": "daemon_gone"}));
+            say(json!({"event": "daemon_gone"}));
             // As when asked to give way: no call or MCP server goes on
             // behind a host that has left.
             crate::served::stop();
@@ -213,52 +212,90 @@ fn listed(bots: &[Value]) -> Listed {
         .collect()
 }
 
+/// What came of bringing one agent up to Sonny's tools, or to what the
+/// config gives it.
+#[derive(Clone, Copy, PartialEq)]
+enum Done {
+    /// It had them already.
+    Had,
+    Configured,
+    /// It was at work: to ask again.
+    Busy,
+    Failed,
+}
+
+/// What a pass over the agents did, for its line in the log.
+#[derive(Default)]
+struct Tally {
+    read: usize,
+    refreshed: usize,
+    configured: usize,
+    busy: usize,
+    failed: usize,
+}
+
+impl Tally {
+    fn add(&mut self, done: Done, configured: fn(&mut Tally) -> &mut usize) {
+        match done {
+            Done::Had => {}
+            Done::Configured => *configured(self) += 1,
+            Done::Busy => self.busy += 1,
+            Done::Failed => self.failed += 1,
+        }
+    }
+}
+
 /// Bring the agent `record` describes, listed as `bot`, up to this build's
-/// tools when Sonny declared on it, as opening its window would, so one no
-/// one opens after an upgrade, such as a task out of sight, gets a tool
-/// added since; its lead is found among those `listed`. Whether it was at
-/// work, to ask again.
-async fn refresh(client: &Client, bot: &Value, record: &Value, listed: &Listed) -> bool {
+/// tools, `built`, when Sonny declared on it, as opening its window would,
+/// so one no one opens after an upgrade, such as a task out of sight, gets
+/// a tool added since; its lead is found among those `listed`.
+async fn refresh(
+    client: &Client,
+    bot: &Value,
+    record: &Value,
+    listed: &Listed,
+    built: &crate::declared::Built,
+) -> Done {
     let maker = |at: &Value| listed.get(at["created_by"].as_str()?).cloned();
-    let fields = match crate::declared::refresh(record, &maker) {
+    let fields = match crate::declared::refresh(record, &maker, built) {
         Ok(Some(fields)) => fields,
-        Ok(None) => return false,
+        Ok(None) => return Done::Had,
         // Said, not skipped in silence: the agent goes on without the
         // tools added since.
         Err(why) => {
-            println!(
-                "{}",
-                json!({"event": "tools_refresh_failed", "bot": bot["name"], "error": "tools_too_large", "why": why})
+            say(
+                json!({"event": "tools_refresh_failed", "bot": bot["name"], "error": "tools_too_large", "why": why}),
             );
-            return false;
+            return Done::Failed;
         }
     };
     match client.request("configure", Value::Object(fields)).await {
-        Ok(_) => println!(
-            "{}",
-            json!({"event": "tools_refreshed", "bot": bot["name"]})
-        ),
-        Err(error) if error.code == "bot_busy" => return true,
-        Err(error) => println!(
-            "{}",
-            json!({"event": "tools_refresh_failed", "bot": bot["name"], "error": error.code})
-        ),
+        Ok(_) => {
+            say(json!({"event": "tools_refreshed", "bot": bot["name"]}));
+            Done::Configured
+        }
+        Err(error) if error.code == "bot_busy" => Done::Busy,
+        Err(error) => {
+            say(json!({"event": "tools_refresh_failed", "bot": bot["name"], "error": error.code}));
+            Done::Failed
+        }
     }
-    false
 }
 
 /// Ask the agents found at work for this build's tools again each minute,
-/// for the rest of the hour.
+/// for the rest of the hour: Sonny's tools built again each round, once
+/// for all of them.
 async fn refresh_again(client: Arc<Client>, mut busy: Vec<Value>, listed: Listed) {
     for _ in 1..REFRESH_ROUNDS {
         if busy.is_empty() {
             return;
         }
         tokio::time::sleep(REFRESH_AGAIN).await;
+        let built = crate::declared::Built::default();
         let mut left = Vec::new();
         for bot in busy {
             if let Some(record) = inspect(&client, &bot).await
-                && refresh(&client, &bot, &record, &listed).await
+                && refresh(&client, &bot, &record, &listed, &built).await == Done::Busy
             {
                 left.push(bot);
             }
@@ -280,9 +317,11 @@ const CONFIG_EVERY: Duration = Duration::from_secs(5);
 /// its next round; the rest it is asked again until it is idle, since
 /// `configure` otherwise waits for the turn to end.
 ///
-/// With `tools`, and whenever what `exec` reaches changes (code mode, or
-/// what linked machines lend), every agent is brought up to this build's
-/// tools too, on the same read of it: one `inspect` an agent for both.
+/// With `tools`, and whenever Sonny's tools come out otherwise than the
+/// last pass built them (what linked machines lend, code mode, an MCP
+/// server's tools), every agent is brought up to them too, on the same
+/// read of it: one `inspect` an agent for both. A file rewritten to say
+/// what its agents' tools don't show starts none.
 async fn follow_config(client: Arc<Client>, tools: bool) {
     let stamp = || {
         let found = agent_client::config::path().and_then(|path| std::fs::metadata(path).ok());
@@ -292,62 +331,116 @@ async fn follow_config(client: Arc<Client>, tools: bool) {
     let mut waiting: Vec<Value> = Vec::new();
     let mut live = std::collections::HashSet::new();
     let mut tools = tools;
-    // What the machines linked here lend, which their agents' tools say.
-    let mut lent = crate::link::stamp();
-    // Code mode, which says what `exec` reaches, read as the file changes.
-    let mut coded = crate::exec::code_mode();
+    // Sonny's tools as every agent was last brought up to them, in the
+    // role that has them all, as any other role's differ from them only
+    // by role; built again to compare whenever a file they are built from
+    // changes.
+    let mut declared = crate::declared::tools(Role::ALL);
+    let mut read = inputs();
     loop {
-        let now_lent = crate::link::stamp();
-        if now_lent != lent {
-            lent = now_lent;
-            tools = true;
+        let now_read = inputs();
+        if now_read != read {
+            read = now_read;
+            let now_declared = crate::declared::tools(Role::ALL);
+            if now_declared != declared {
+                declared = now_declared;
+                tools = true;
+            }
         }
         let rules = crate::rules::given();
         let now = (stamp(), rules.clone());
         let changed = seen.as_ref() != Some(&now);
         if changed {
             seen = Some(now);
-            if crate::exec::code_mode() != coded {
-                coded = !coded;
-                tools = true;
-            }
         }
-        if changed || tools {
+        let started = Instant::now();
+        let passing = changed || tools;
+        if passing {
             waiting = crate::lookout::all_bots(&client).await;
             live = (waiting.iter())
                 .filter_map(|bot| bot["bot_id"].as_i64())
                 .collect();
         }
+        let bots = waiting.len();
         if !waiting.is_empty() {
             let config = agent_client::config::load();
             // Its next change is read again.
             if let Err(error) = &config {
-                println!("{}", json!({"event": "config_unread", "error": error}));
+                say(json!({"event": "config_unread", "error": error}));
             }
             let given = config.as_ref().ok().map(|config| Given {
                 config,
                 rules: rules.as_ref(),
                 live: &live,
             });
-            let mut refreshing = tools.then(Vec::new);
+            // Built once for every agent of the pass, from what was read
+            // above: a change since starts the next.
+            let built = tools.then(|| crate::declared::Built::with_all(declared.clone()));
+            let mut busy = Vec::new();
             let listed = match tools {
                 true => listed(&waiting),
                 false => Listed::new(),
             };
-            waiting = match (&given, &refreshing) {
+            let mut tally = Tally::default();
+            waiting = match (&given, &built) {
                 (None, None) => Vec::new(),
                 _ => {
-                    let refreshing = refreshing.as_mut().map(|busy| (busy, &listed));
-                    apply_config(&client, given.as_ref(), waiting, refreshing).await
+                    let refreshing = (built.as_ref()).map(|built| Refreshing {
+                        busy: &mut busy,
+                        listed: &listed,
+                        built,
+                    });
+                    apply_config(&client, given.as_ref(), waiting, refreshing, &mut tally).await
                 }
             };
-            if let Some(busy) = refreshing.filter(|busy| !busy.is_empty()) {
+            if passing {
+                say(
+                    json!({"event": "pass", "tools": tools, "config": changed, "bots": bots,
+                    "read": tally.read, "refreshed": tally.refreshed,
+                    "configured": tally.configured, "busy": tally.busy, "failed": tally.failed,
+                    "ms": started.elapsed().as_millis() as u64}),
+                );
+            }
+            if !busy.is_empty() {
                 tokio::spawn(refresh_again(client.clone(), busy, listed));
             }
         }
         tools = false;
         tokio::time::sleep(CONFIG_EVERY).await;
     }
+}
+
+/// The files Sonny's tools are built from, each by its size and time: the
+/// config, the person's models, what each linked machine lends and each
+/// MCP server's last listing. A host at rest reads these, not the files.
+fn inputs() -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
+    let stamp = |path: PathBuf| {
+        let found = std::fs::metadata(&path).ok();
+        let (len, at) = found.map_or((0, None), |found| (found.len(), found.modified().ok()));
+        (path, len, at)
+    };
+    let mut files: Vec<PathBuf> = [agent_client::config::path(), agent_client::models::path()]
+        .into_iter()
+        .flatten()
+        .collect();
+    for dir in [crate::link::here(), crate::mcp::cache_dir()]
+        .into_iter()
+        .flatten()
+    {
+        let mut each: Vec<PathBuf> = (std::fs::read_dir(dir).into_iter().flatten().flatten())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        each.sort();
+        files.extend(each);
+    }
+    files.into_iter().map(stamp).collect()
+}
+
+/// One line of the host's log on its output, with when it happened, as
+/// the lookout's.
+fn say(line: Value) {
+    crate::lookout::say(line);
 }
 
 /// What Sonny gives an agent it makes, that the agent follows after.
@@ -359,22 +452,28 @@ struct Given<'a> {
     live: &'a std::collections::HashSet<i64>,
 }
 
+/// A pass's bringing every agent up to Sonny's tools, `built` once for
+/// all: the agents found at work go in `busy`, and each one's lead is
+/// found among those `listed`.
+struct Refreshing<'a> {
+    busy: &'a mut Vec<Value>,
+    listed: &'a Listed,
+    built: &'a crate::declared::Built,
+}
+
 /// Read each of `bots` once, and configure each that `given` would make
-/// otherwise and, with `tools`, each this build's tools would, its lead
-/// found among those listed; those at work, to ask again: the config's
-/// returned, the tools' put in `tools`. The next agent is read while this
+/// otherwise and, with `tools`, each this build's tools would; those at
+/// work, to ask again: the config's returned, the tools' put in `tools`.
+/// What came of each goes in `tally`. The next agent is read while this
 /// one's `configure`s are out, and both go out at once, as two passes
 /// apart kept two requests out.
 async fn apply_config(
     client: &Client,
     given: Option<&Given<'_>>,
     bots: Vec<Value>,
-    tools: Option<(&mut Vec<Value>, &Listed)>,
+    mut tools: Option<Refreshing<'_>>,
+    tally: &mut Tally,
 ) -> Vec<Value> {
-    let (mut tools, listed) = match tools {
-        Some((tools, listed)) => (Some(tools), Some(listed)),
-        None => (None, None),
-    };
     let mut busy = Vec::new();
     let mut bots = bots.into_iter();
     let mut read = match bots.next() {
@@ -386,22 +485,25 @@ async fn apply_config(
     };
     while let Some((bot, record)) = read.take() {
         let next = bots.next();
+        let refreshing = tools.as_ref().map(|tools| (tools.listed, tools.built));
         let ((refreshed, applied), after) = tokio::join!(
             async {
                 let Some(record) = &record else {
-                    return (false, false);
+                    return (Done::Had, Done::Had);
                 };
                 tokio::join!(
                     async {
-                        match listed {
-                            Some(listed) => refresh(client, &bot, record, listed).await,
-                            None => false,
+                        match refreshing {
+                            Some((listed, built)) => {
+                                refresh(client, &bot, record, listed, built).await
+                            }
+                            None => Done::Had,
                         }
                     },
                     async {
                         match given {
                             Some(given) => apply(client, given, &bot, record).await,
-                            None => false,
+                            None => Done::Had,
                         }
                     },
                 )
@@ -413,11 +515,16 @@ async fn apply_config(
                 }
             },
         );
+        tally.read += usize::from(record.is_some());
+        tally.add(refreshed, |tally| &mut tally.refreshed);
+        tally.add(applied, |tally| &mut tally.configured);
         read = next.map(|next| (next, after));
-        if refreshed && let Some(tools) = tools.as_deref_mut() {
-            tools.push(bot.clone());
+        if refreshed == Done::Busy
+            && let Some(tools) = tools.as_mut()
+        {
+            tools.busy.push(bot.clone());
         }
-        if applied {
+        if applied == Done::Busy {
             busy.push(bot);
         }
     }
@@ -425,11 +532,10 @@ async fn apply_config(
 }
 
 /// Configure the agent `record` describes, listed as `bot`, to what
-/// `given` gives it, when that is not what it has; whether it was at work,
-/// to ask again.
-async fn apply(client: &Client, given: &Given<'_>, bot: &Value, record: &Value) -> bool {
+/// `given` gives it, when that is not what it has.
+async fn apply(client: &Client, given: &Given<'_>, bot: &Value, record: &Value) -> Done {
     let Some(mut fields) = configured(record, given) else {
-        return false;
+        return Done::Had;
     };
     fields.insert("bot".into(), bot["name"].clone());
     fields.insert("bot_id".into(), bot["bot_id"].clone());
@@ -437,10 +543,12 @@ async fn apply(client: &Client, given: &Given<'_>, bot: &Value, record: &Value) 
         .and_then(|settings| settings.get("rules"))
         .cloned();
     match client.request("configure", Value::Object(fields)).await {
-        Ok(answer) => println!(
-            "{}",
-            json!({"event": "config_applied", "bot": bot["name"], "changed": answer["changed"]})
-        ),
+        Ok(answer) => {
+            say(
+                json!({"event": "config_applied", "bot": bot["name"], "changed": answer["changed"]}),
+            );
+            Done::Configured
+        }
         Err(error) if error.code == "bot_busy" => {
             // The rules alone reach an agent at work, at its next round;
             // the rest waits for it to be idle.
@@ -448,21 +556,17 @@ async fn apply(client: &Client, given: &Given<'_>, bot: &Value, record: &Value) 
                 let alone = json!({"bot": bot["name"], "bot_id": bot["bot_id"],
                     "settings": {"rules": rules}});
                 if let Ok(answer) = client.request("configure", alone).await {
-                    println!(
-                        "{}",
-                        json!({"event": "config_applied", "bot": bot["name"],
-                            "changed": answer["changed"]})
-                    );
+                    say(json!({"event": "config_applied", "bot": bot["name"],
+                        "changed": answer["changed"]}));
                 }
             }
-            return true;
+            Done::Busy
         }
-        Err(error) => println!(
-            "{}",
-            json!({"event": "config_failed", "bot": bot["name"], "error": error.code})
-        ),
+        Err(error) => {
+            say(json!({"event": "config_failed", "bot": bot["name"], "error": error.code}));
+            Done::Failed
+        }
     }
-    false
 }
 
 /// The `configure` fields that bring one of Sonny's agents, as `inspect`

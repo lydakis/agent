@@ -31,6 +31,48 @@ pub fn tools(role: Role) -> Vec<Value> {
     tools.into_iter().map(kinded).collect()
 }
 
+/// Sonny's tools, built once for each role they are asked for in and
+/// read after: what a pass over every agent builds once for all of them,
+/// rather than twice an agent. Built from the files of the moment it
+/// first builds a role's, and kept as they were then.
+#[derive(Default)]
+pub struct Built {
+    /// [`tools`] in each role, by [`Built::at`].
+    roles: [std::sync::OnceLock<Vec<Value>>; 8],
+    /// The names of every tool of Sonny's, the commons' too.
+    names: std::sync::OnceLock<std::collections::HashSet<String>>,
+}
+
+impl Built {
+    /// One that has `all`, [`tools`] in [`Role::ALL`], built already.
+    pub fn with_all(all: Vec<Value>) -> Built {
+        let built = Built::default();
+        let _ = built.roles[Built::at(Role::ALL)].set(all);
+        built
+    }
+
+    /// [`tools`] in `role`.
+    pub fn tools(&self, role: Role) -> &[Value] {
+        self.roles[Built::at(role)].get_or_init(|| tools(role))
+    }
+
+    fn at(role: Role) -> usize {
+        usize::from(role.lead) * 4 + usize::from(role.worker) * 2 + usize::from(role.escalates)
+    }
+
+    /// Whether `tool` is one of Sonny's by its name: one this build
+    /// declares in any role, or the commons, Sonny's while it is off too.
+    fn sonnys(&self, tool: &Value) -> bool {
+        let names = self.names.get_or_init(|| {
+            (self.tools(Role::ALL).iter())
+                .chain([&crate::served::commons()])
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect()
+        });
+        (tool["name"].as_str()).is_some_and(|name| names.contains(name))
+    }
+}
+
 /// The tools Sonny declares that no host answers, those every bot but a
 /// worker has before the ones it serves ([`crate::served::tools`]): built
 /// from no file, so a script's every call can read their names.
@@ -178,7 +220,7 @@ pub fn declare(
     role: Role,
     maker: &dyn Fn(&Value) -> Option<Value>,
 ) -> Option<Value> {
-    let declared = wanted(record, role, maker)?;
+    let declared = wanted(record, role, maker, &Built::default())?;
     fits(&declared).then_some(Value::Array(declared))
 }
 
@@ -207,7 +249,7 @@ pub fn too_many(
     role: Role,
     maker: &dyn Fn(&Value) -> Option<Value>,
 ) -> Option<String> {
-    let declared = wanted(record, role, maker)?;
+    let declared = wanted(record, role, maker, &Built::default())?;
     (!fits(&declared)).then(|| too_large(&declared))
 }
 
@@ -221,14 +263,19 @@ fn too_large(declared: &[Value]) -> String {
 }
 
 /// The tools [`declare`] would give the bot `record` describes, in
-/// `role`, fitting or not; `None` when it has them already.
+/// `role`, fitting or not, of those `built`; `None` when it has them
+/// already.
 fn wanted(
     record: &Value,
     role: Role,
     maker: &dyn Fn(&Value) -> Option<Value>,
+    built: &Built,
 ) -> Option<Vec<Value>> {
     let declared: &[Value] = record["declared"].as_array().map_or(&[], Vec::as_slice);
-    let mut ours = tools(role.within(&record["settings"]));
+    let mut ours: Vec<&Value> = built
+        .tools(role.within(&record["settings"]))
+        .iter()
+        .collect();
     // A gate Sonny did not set, as another client's tag or several, is
     // not one Sonny can add its gated tools to, so that bot goes without
     // them rather than run them unjudged.
@@ -242,20 +289,20 @@ fn wanted(
     // be told, it is given none it has none of. Its profile is read only
     // then: a bot that has every tool by name reads nothing.
     let has = |tool: &Value| declared.iter().any(|have| have["name"] == tool["name"]);
-    if !ours.iter().all(has) {
+    if !ours.iter().all(|tool| has(tool)) {
         match taken_away(record, maker) {
-            Ok(taken) => ours = without(ours, taken.as_deref()),
-            Err(_) => ours.retain(has),
+            Ok(taken) => ours.retain(|tool| {
+                agent_client::policy::allows(
+                    taken.as_deref(),
+                    tool["name"].as_str().unwrap_or_default(),
+                )
+            }),
+            Err(_) => ours.retain(|tool| has(tool)),
         }
     }
     // The commons is Sonny's while it is off, too, so it gives way, and
     // so does any tool Sonny answers that this build no longer declares.
-    let mut names = tools(Role::ALL);
-    names.push(crate::served::commons());
-    let sonnys = |other: &Value| {
-        other["answered_by"] == crate::served::TAG
-            || names.iter().any(|tool| tool["name"] == other["name"])
-    };
+    let sonnys = |other: &Value| other["answered_by"] == crate::served::TAG || built.sonnys(other);
     if ours
         .iter()
         .all(|tool| declared.iter().any(|have| same(have, tool)))
@@ -270,7 +317,7 @@ fn wanted(
         .filter(|other| !sonnys(other))
         .cloned()
         .collect();
-    declared.extend(ours);
+    declared.extend(ours.into_iter().cloned());
     Some(declared)
 }
 
@@ -291,6 +338,7 @@ fn fits(declared: &[Value]) -> bool {
 pub fn refresh(
     record: &Value,
     maker: &dyn Fn(&Value) -> Option<Value>,
+    built: &Built,
 ) -> Result<Option<Map<String, Value>>, String> {
     // Sonny's own by a tool its lookout answers, not by a name another
     // client's tool could share.
@@ -309,7 +357,7 @@ pub fn refresh(
         false => declared_role(declared),
     };
     // Read once: what it should declare, and why not when it can't.
-    let Some(declare) = wanted(record, role, maker) else {
+    let Some(declare) = wanted(record, role, maker, built) else {
         return Ok(None);
     };
     if !fits(&declare) {
@@ -366,7 +414,7 @@ mod tests {
         super::too_many(record, role, &nobody)
     }
     fn refresh(record: &Value) -> Result<Option<Map<String, Value>>, String> {
-        super::refresh(record, &nobody)
+        super::refresh(record, &nobody, &Built::default())
     }
 
     /// A lead, and any other agent: a task of it, or a task of that task's,
@@ -625,6 +673,71 @@ mod tests {
         assert!(approve.iter().any(|tool| tool == crate::served::REMOVE));
     }
 
+    /// A pass over every agent builds Sonny's tools once for all of them:
+    /// what each agent is given from that one build is what it is given
+    /// from a build of its own, whatever its role, sandbox, gate or tools.
+    #[test]
+    fn one_build_for_every_agent_gives_each_what_its_own_build_does() {
+        let confined = json!({"sandbox": "workspace-write"});
+        let free = json!({"sandbox": "danger-full-access"});
+        let old = |role: Role, drop: &str| -> Vec<Value> {
+            let mut tools = tools(role);
+            tools.retain(|tool| tool["name"] != drop);
+            tools
+        };
+        let theirs = json!({"name": "theirs", "description": "Another client's."});
+        let mut with_theirs = old(a_task(), crate::served::REMOVE);
+        with_theirs.push(theirs.clone());
+        let records = [
+            // Leads and tasks, in and out of a sandbox, each missing a tool.
+            json!({"name": "calc.lead", "bot_id": 1, "workspace": "/synthetic/calc",
+                "settings": confined, "declared": old(Role::LEAD.within(&confined), crate::served::START)}),
+            json!({"name": "calc.lead", "bot_id": 2, "workspace": "/synthetic/calc",
+                "settings": free, "declared": old(Role::LEAD.within(&free), crate::served::MEMORY)}),
+            json!({"name": "calc.fix", "bot_id": 3, "settings": confined,
+                "declared": old(Role::TASK.within(&confined), crate::served::REMOVE)}),
+            json!({"name": "calc.fix", "bot_id": 4, "settings": free,
+                "declared": old(Role::TASK.within(&free), crate::served::REMOVE)}),
+            // A worker, and one under auto, whose new tools are gated.
+            json!({"name": "calc.wf-1-a", "bot_id": 5, "settings": confined,
+                "declared": old(Role::WORKER.within(&confined), crate::served::MEMORY)}),
+            json!({"name": "calc.fix", "bot_id": 6, "tools": ["shell", "read"],
+                "gates": [{"tag": "auto", "tools": ["shell"]}],
+                "declared": old(a_task(), crate::served::REMOVE)}),
+            // Another client's tool beside Sonny's stays.
+            json!({"name": "calc.fix", "bot_id": 7, "declared": with_theirs}),
+            // Up to date already, in a sandbox and out.
+            json!({"name": "calc.fix", "bot_id": 8, "settings": confined,
+                "declared": tools(Role::TASK.within(&confined))}),
+            json!({"name": "calc.lead", "bot_id": 9, "workspace": "/synthetic/calc",
+                "settings": free, "declared": tools(Role::LEAD.within(&free))}),
+        ];
+        let once = Built::default();
+        let mut refreshed = Vec::new();
+        for record in &records {
+            let alone = refresh(record);
+            assert_eq!(super::refresh(record, &nobody, &once), alone, "{record}");
+            refreshed.push(alone.as_ref().is_ok_and(Option::is_some));
+        }
+        // Each but the up-to-date lead is given something, the task with
+        // no gate of Sonny's losing the tools Sonny gates.
+        assert_eq!(
+            refreshed,
+            [true, true, true, true, true, true, true, true, false]
+        );
+        // Built once a role, whichever asked first.
+        for role in [Role::LEAD, Role::TASK, Role::WORKER, Role::ALL] {
+            for settings in [&confined, &free] {
+                let role = role.within(settings);
+                assert_eq!(once.tools(role), tools(role).as_slice());
+            }
+        }
+        assert_eq!(
+            Built::with_all(tools(Role::ALL)).tools(Role::ALL),
+            tools(Role::ALL)
+        );
+    }
+
     #[test]
     fn tools_a_profile_takes_away_are_never_declared_nor_given_back() {
         let dir = std::env::temp_dir().join(format!("sonny-taken-{}", std::process::id()));
@@ -677,7 +790,9 @@ mod tests {
             "created_by_id": 7, "workspace": dir.join("elsewhere"), "profile": "reader",
             "declared": old});
         let maker = |at: &Value| (at["created_by"] == "calc.lead").then(|| lead.clone());
-        let fields = super::refresh(&task, &maker).unwrap().unwrap();
+        let fields = super::refresh(&task, &maker, &Built::default())
+            .unwrap()
+            .unwrap();
         let declared = names(&fields["declare"]);
         assert!(declared.contains(&crate::served::REMOVE.to_owned()));
         for tool in taken {
