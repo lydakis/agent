@@ -1190,7 +1190,13 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         // Its turn runs: what it has open now, as a running task's is
         // read, never kept; read again once the turn ends.
         if bot.running_turn.is_some() {
-            if let Some(seen) = needs::scan(client, &bot.name, None).await {
+            // Only the nodes since what a window kept, where one did, as
+            // an idle agent's are read.
+            let seen = match kept.get(&bot.name) {
+                Some((_, was)) => needs::scan_since(client, &bot.name, None, was).await,
+                None => needs::scan(client, &bot.name, None).await,
+            };
+            if let Some(seen) = seen {
                 let open = seen.clone().open(false, true);
                 if open.is_some() {
                     seen_of.insert(bot.name.clone(), seen);
