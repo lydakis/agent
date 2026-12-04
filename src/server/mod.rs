@@ -4585,7 +4585,7 @@ impl Service {
                 // passes on, a generation fewer: none a client answers that
                 // the caller may not call.
                 if declare.is_none() {
-                    let passed: Vec<_> = (me.own.iter())
+                    let passed: Vec<_> = (me.own().iter())
                         .filter(|own| own.inherit.passes())
                         .map(|own| agent_runtime::tools::Declared {
                             inherit: own.inherit.passed(),
@@ -4602,18 +4602,18 @@ impl Service {
                 // must be what the caller may pass on: a selection given
                 // only narrows. Taken as the creator's, it keeps none the
                 // caller may not call, as an exact list.
-                if !me.choice.sets.is_empty() || select.is_some() {
+                if !me.choice().sets.is_empty() || select.is_some() {
                     let own = match declare.as_ref().map(Declare::tools) {
                         Some(tools) => ToolList::new(tools.to_vec())?,
-                        None => me.own.clone(),
+                        None => me.own().clone(),
                     };
                     let held = self.store.sets();
                     let mut choice = Choice {
-                        sets: (me.choice.sets.iter())
+                        sets: (me.choice().sets.iter())
                             .filter(|name| held.get(name).is_none_or(|set| set.inherit))
                             .cloned()
                             .collect(),
-                        select: me.choice.select.clone(),
+                        select: me.choice().select.clone(),
                     };
                     if let Some(given) = select {
                         choice.select = given.clone();

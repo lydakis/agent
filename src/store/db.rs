@@ -3714,10 +3714,16 @@ pub struct Identity {
     pub workspace: Option<String>,
     pub allowed: Option<Vec<String>>,
     pub declared: Holding,
-    /// Its own list and its choice, which `declared` resolves from.
-    pub own: ToolList,
-    pub choice: Choice,
+    /// Its own list and its choice, which `declared` resolves from: none
+    /// for a bot that follows no set and selects nothing, so an identity
+    /// kept in memory grows by a pointer.
+    chosen: Option<Box<Chosen>>,
     pub settings: Settings,
+}
+#[derive(Debug)]
+struct Chosen {
+    own: ToolList,
+    choice: Choice,
 }
 impl From<Bot> for Identity {
     fn from(bot: Bot) -> Self {
@@ -3727,13 +3733,31 @@ impl From<Bot> for Identity {
             workspace: bot.workspace,
             allowed: bot.allowed,
             declared: bot.declared,
-            own: bot.own,
-            choice: bot.choice,
+            chosen: (!bot.choice.is_empty()).then(|| {
+                Box::new(Chosen {
+                    own: bot.own,
+                    choice: bot.choice,
+                })
+            }),
             settings: bot.settings,
         }
     }
 }
 impl Identity {
+    /// Its own list: all of `declared` for a bot that follows no set and
+    /// selects nothing.
+    pub fn own(&self) -> &ToolList {
+        self.chosen.as_ref().map_or(&self.declared.0, |chosen| &chosen.own)
+    }
+    /// The tool sets it follows and which of their tools and its own it
+    /// takes.
+    pub fn choice(&self) -> &Choice {
+        static NONE: Choice = Choice {
+            sets: Vec::new(),
+            select: None,
+        };
+        self.chosen.as_ref().map_or(&NONE, |chosen| &chosen.choice)
+    }
     /// Whether the bot's commands run in a sandbox.
     pub fn sandboxed(&self) -> bool {
         use crate::sandbox::Mode;
