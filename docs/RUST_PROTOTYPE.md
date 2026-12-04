@@ -4633,7 +4633,9 @@ takes: left out or `null`, every one; `{"remove": [...]}`, all but those;
 covers every client tool the bot would have, from its sets and its own
 list. Neither is refused for what it names: a name no set or tool holds is
 kept and gives nothing until one does (`invalid_choice` only for a name
-that is no name, or a set named twice). The tools a bot has are, in
+that is no name, a set named twice, or `sets` and `select` together over
+64 KiB, the bound of a declared list, which keeps a bot's record and
+events small). The tools a bot has are, in
 order, each set's tools it follows, then its own list (`declare`), a later
 tool of the same name taking an earlier one's place, then `select`; that
 is `declared` and `declared_digest` in `inspect` and in `bots`, which also

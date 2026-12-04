@@ -188,6 +188,13 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize
             .map(|bytes| {
                 bytes
                     + held
+                    // The sets it names that no set holds, again; one made
+                    // by another takes its creator's choice, at most a
+                    // declared list's bytes, and those names again.
+                    + match created_by {
+                        Some(_) => 2 * DECLARED_BYTES,
+                        None => output::encoded_len(sets).unwrap_or(DECLARED_BYTES),
+                    }
                     + match declare {
                         // A digest's list is shown whole, as is the creator's.
                         Some(Declare::Digest(_)) | None => DECLARED_BYTES + 128,
@@ -13575,6 +13582,16 @@ mod tests {
         // And following three sets, each as large as a list may be,
         // escaped in JSON, which its child takes without naming them.
         let named: Vec<String> = (0..3).map(|i| format!("{i}{}", "s".repeat(63))).collect();
+        // Then sets no one holds, as many as a choice may name, which it
+        // shows twice: as it chose them and as missing.
+        let mut chosen = named.clone();
+        for n in 0.. {
+            chosen.push(format!("m{n:063}"));
+            if serde_json::to_vec(&json!({ "sets": chosen })).unwrap().len() > DECLARED_BYTES {
+                chosen.pop();
+                break;
+            }
+        }
         let parent = store
             .call(move |db| {
                 for set in &named {
@@ -13621,7 +13638,7 @@ mod tests {
                             gate: Some(&gate),
                             settings: Default::default(),
                             declared: None,
-                            sets: (i == 0).then_some(named.as_slice()),
+                            sets: (i == 0).then_some(chosen.as_slice()),
                             select: None,
                             request_id: None,
                             starts_line: false,

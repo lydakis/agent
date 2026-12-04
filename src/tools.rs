@@ -740,8 +740,16 @@ impl Choice {
     }
     /// The names it gives are names: a set's as `declare_set` takes it and
     /// a tool's as `declare` takes it. Whether any exists is not asked: a
-    /// name is kept, and gives nothing until it does.
+    /// name is kept, and gives nothing until it does. Together they take
+    /// at most `DECLARED_BYTES`, as a declared list does, so the bot's
+    /// record and events stay small.
     pub fn validate(&self) -> Result<()> {
+        if serde_json::to_vec(self)?.len() > DECLARED_BYTES {
+            return fail_with(
+                "invalid_choice",
+                format!("a choice's sets and selection may take up to {DECLARED_BYTES} bytes"),
+            );
+        }
         for set in &self.sets {
             set_name(set)?;
         }
@@ -6011,6 +6019,21 @@ mod tests {
             assert_eq!(bad.validate().unwrap_err().code, "invalid_choice");
         }
         assert!(serde_json::from_value::<Choice>(json!({"select":{"only":["a"]}})).is_err());
+        // Its names together take at most what a declared list may.
+        let only = |names: &[String]| Choice {
+            sets: Vec::new(),
+            select: Some(Select::Only(names.to_vec())),
+        };
+        let size = |names: &[String]| serde_json::to_vec(&only(names)).unwrap().len();
+        let mut names: Vec<String> = Vec::new();
+        while size(&names) + 3 + 64 < DECLARED_BYTES {
+            names.push(format!("t{:049}", names.len()));
+        }
+        names.push("x".repeat(DECLARED_BYTES - size(&names) - 3));
+        assert_eq!(size(&names), DECLARED_BYTES);
+        assert!(only(&names).validate().is_ok());
+        names.last_mut().unwrap().push('x');
+        assert_eq!(only(&names).validate().unwrap_err().code, "invalid_choice");
     }
 
     #[test]
