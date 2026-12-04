@@ -4665,10 +4665,12 @@ store does not keep, and is `tool_list_unknown` warm and after a restart.
 
 On a bot's own socket a bot it makes takes its sets as they are: `create`
 with `sets` is `not_permitted`. It may pass `select`, which only narrows:
-what the bot it makes would have must be tools the caller may pass on, as
-for its own list, or it is `not_permitted`; without `select`, a bot made
-there takes, of what it would have, exactly the tools the caller may pass
-on. Schema 121 adds `tool_sets` and `bots.tool_choice`;
+an exact list must name only tools the caller may pass on, as for its own
+list, or it is `not_permitted`; without `select`, or with one that only
+removes, a bot made there takes, of what it would have, exactly the tools
+the caller may pass on. A bot made by another inherits its maker's gates
+for the tools it has, and for any its maker lacks too, such as one out of
+a set for now, which a set's next change brings back held. Schema 121 adds `tool_sets` and `bots.tool_choice`;
 `release/store_down.py` takes it back, each bot keeping the tools it has
 then as its own list, and not what it followed or selected.
 
