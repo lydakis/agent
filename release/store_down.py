@@ -225,8 +225,10 @@ def back_121(conn):
                         "WHERE tool_choice IS NOT NULL OR configure_pending LIKE '%\"sets\"%' "
                         "OR configure_pending LIKE '%\"select\"%' "
                         "OR configure_pending LIKE '%\"approve_sets\"%' "
-                        "OR gates LIKE '%\"sets\"%' OR declared IN (SELECT value FROM json_each(?))",
-                        (json.dumps(sorted(texts)),)).fetchall()
+                        "OR gates LIKE '%\"sets\"%' OR declared IN (SELECT value FROM json_each(?)) "
+                        "OR configure_pending LIKE '%\"description_sandboxed\"%' "
+                        "OR json_extract(configure_pending,'$.declare') IN (SELECT value FROM json_each(?))",
+                        (json.dumps(sorted(texts)), json.dumps(sorted(texts)))).fetchall()
     for bot, declared, choice, raw, gates, settings in rows:
         choice = json.loads(choice) if choice else {}
         pending = json.loads(raw) if raw else None
@@ -250,6 +252,18 @@ def back_121(conn):
                 own = json.loads(lists[pending.pop("declare")])
         settings = json.loads(settings) if settings else {}
         sandbox = ((pending or {}).get("settings") or {}).get("sandbox", settings.get("sandbox"))
+        boxed = sandbox in ("read-only", "workspace-write")
+        # A kept configure's own list, not taken in, the older daemon reads
+        # as it reads any list.
+        shown = False
+        if pending is not None and "declare" in pending:
+            given = pending["declare"]
+            if isinstance(given, str) and given in texts:
+                pending["declare"] = keep_list(conn, plain(json.loads(lists[given]), boxed))
+                shown = True
+            elif isinstance(given, list) and any("description_sandboxed" in tool for tool in given):
+                pending["declare"] = plain(given, boxed)
+                shown = True
         tools = resolved(sets, choice, own)
         has = {tool["name"] for tool in tools}
         gated = pending is not None and "approve_sets" in pending
@@ -262,7 +276,7 @@ def back_121(conn):
                 # A gate that would hold nothing is none.
                 pending.pop("approver", None)
                 pending.pop("approve_expire_ms", None)
-        if took or gated:
+        if took or gated or shown:
             pending = json.dumps(pending, separators=(",", ":"), ensure_ascii=False) if pending else None
         else:
             pending = raw
@@ -272,7 +286,7 @@ def back_121(conn):
         if choice or chose or declared in texts:
             if declared:
                 held.add(declared)
-            digest = keep_list(conn, plain(tools, sandbox in ("read-only", "workspace-write")))
+            digest = keep_list(conn, plain(tools, boxed))
         else:
             digest = declared
         conn.execute("UPDATE bots SET declared=?,configure_pending=?,gates=? WHERE id=?",

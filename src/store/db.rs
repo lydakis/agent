@@ -2162,8 +2162,10 @@ pub fn merge_gates<'a>(gates: impl IntoIterator<Item = &'a Gate>, tools: &[Strin
                         existing.tools.push(tool.clone());
                     }
                 }
+                let mut named: std::collections::HashSet<String> =
+                    existing.sets.iter().cloned().collect();
                 for set in &gate.sets {
-                    if !existing.sets.contains(set) {
+                    if named.insert(set.clone()) {
                         existing.sets.push(set.clone());
                     }
                 }
@@ -2188,13 +2190,21 @@ impl Gate {
     /// `sets`: it names the tool, or a set the bot follows that has a tool
     /// of that name. A set the bot does not follow holds nothing.
     pub fn holds(&self, tool: &str, choice: &crate::tools::Choice, sets: &Sets) -> bool {
-        self.tools.iter().any(|t| t == tool)
-            || self.sets.iter().any(|set| {
-                choice.sets.contains(set)
-                    && sets
-                        .get(set)
-                        .is_some_and(|held| held.tools.iter().any(|t| t.name == tool))
-            })
+        if self.tools.iter().any(|t| t == tool) {
+            return true;
+        }
+        if self.sets.is_empty() || choice.sets.is_empty() {
+            return false;
+        }
+        // One pass over each list: both may name thousands of sets, and
+        // this runs on the daemon's thread for each call it decides.
+        let named: std::collections::HashSet<&str> = self.sets.iter().map(String::as_str).collect();
+        choice.sets.iter().any(|set| {
+            named.contains(set.as_str())
+                && sets
+                    .get(set)
+                    .is_some_and(|held| held.tools.iter().any(|t| t.name == tool))
+        })
     }
 }
 /// An answered call's result when nobody answered it in time.

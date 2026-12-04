@@ -82,6 +82,25 @@ class BackFromSets(unittest.TestCase):
         listed = {d for (d,) in self.conn.execute("SELECT digest FROM tool_lists")}
         self.assertEqual(listed, held)
 
+    def test_a_configure_kept_for_a_turn_s_end_loses_its_sandboxed_text(self):
+        boxed = {**tool("run", "Runs."), "description_sandboxed": "Runs boxed."}
+        given = kept(self.conn, [boxed])
+        # Agents that chose no set, each with a configure kept that declares
+        # a tool with text for a sandbox: as a list, and by digest.
+        self.add("Listed", own=[tool("note")], pending={"declare": [boxed], "instructions": "Hi."})
+        self.add("ByDigest", own=[tool("note")], pending={"declare": given})
+        self.conn.execute("UPDATE bots SET settings='{\"sandbox\":\"read-only\"}' WHERE name='ByDigest'")
+        store_down.back_121(self.conn)
+        self.assertEqual(self.tools("Listed"), [("note", "A tool.")])
+        pending = dict(self.conn.execute("SELECT name,configure_pending FROM bots"))
+        self.assertEqual(json.loads(pending["Listed"]),
+                         {"declare": [tool("run", "Runs.")], "instructions": "Hi."})
+        digest = json.loads(pending["ByDigest"])["declare"]
+        (text,) = self.conn.execute("SELECT tools FROM tool_lists WHERE digest=?", (digest,)).fetchone()
+        self.assertEqual(json.loads(text), [tool("run", "Runs boxed.")])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM tool_lists WHERE tools LIKE "
+                                           "'%description_sandboxed%'").fetchone(), (0,))
+
     def test_a_gate_kept_for_a_turn_s_end_names_the_tools_of_its_sets(self):
         acts = kept(self.conn, [tool("browser"), tool("desktop")])
         self.conn.execute("INSERT INTO tool_sets(name,digest) VALUES ('acts',?)", (acts,))
