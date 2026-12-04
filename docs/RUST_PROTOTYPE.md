@@ -4617,7 +4617,9 @@ that takes them: tool sets, after Pi Durable's registry of extensions,
 whose conversations store extension names "resolved against the registry
 at each use". `{"op":"declare_set","set","tools","inherit"}` keeps `tools`
 (a list as `declare` takes it, checked the same way and held to the same
-32 tools and 64 KiB, or the digest of a list the daemon holds) under the
+32 tools and 64 KiB, or the digest of a list the daemon holds; a tool in
+it carries no `inherit` of its own, since a set passes on whole by its
+`inherit`: `invalid_declare`) under the
 name `set` (1 to 64 letters, digits, `_`, `-` or `.`), replacing the set of
 that name; `[]` removes it. It answers `{"set","digest","changed"}`: the
 same tools and `inherit` again change nothing. No bot's row is written: a

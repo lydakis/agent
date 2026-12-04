@@ -868,6 +868,21 @@ pub fn set_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A set's tools pass on as the set does, by its `inherit`: none carries
+/// a count of its own, which a set followed by every generation could not
+/// keep.
+pub fn set_tools(tools: &ToolList) -> Result<()> {
+    if let Some(tool) = tools.iter().find(|tool| !tool.inherit.is_all()) {
+        return fail_with(
+            "invalid_declare",
+            format!(
+                "{}: a set's tools pass on as the set does (its inherit), not each by its own",
+                tool.name
+            ),
+        );
+    }
+    Ok(())
+}
 /// The most tools a bot may have declared, and the most bytes they take.
 pub const MAX_DECLARED: usize = 32;
 pub const DECLARED_BYTES: usize = 64 * 1024;

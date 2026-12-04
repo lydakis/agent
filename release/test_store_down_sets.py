@@ -52,6 +52,9 @@ class BackFromSets(unittest.TestCase):
         self.add("Exact", own=[tool("private")], choice={"sets": ["base"], "select": ["memory"]})
         self.add("Plain", own=[tool("note")])
         self.add("Kept", own=[tool("note")], pending={"sets": ["later"], "instructions": "Hi."})
+        # One that follows a set, with a configure kept that only declares.
+        self.add("Declares", own=[tool("note")], choice={"sets": ["later"]},
+                 pending={"declare": [tool("private")], "instructions": "Hi."})
         store_down.back_121(self.conn)
         self.assertEqual(self.tools("Lead"), [("memory", "A tool."), ("exec", "Run it."), ("note", "A tool.")])
         self.assertEqual(self.tools("Task"), [("memory", "A tool.")])
@@ -61,6 +64,9 @@ class BackFromSets(unittest.TestCase):
         # rest of it stays for that end.
         self.assertEqual(self.tools("Kept"), [("exec", "Run it."), ("note", "A tool.")])
         (pending,) = self.conn.execute("SELECT configure_pending FROM bots WHERE name='Kept'").fetchone()
+        self.assertEqual(json.loads(pending), {"instructions": "Hi."})
+        self.assertEqual(self.tools("Declares"), [("exec", "Run it."), ("private", "A tool.")])
+        (pending,) = self.conn.execute("SELECT configure_pending FROM bots WHERE name='Declares'").fetchone()
         self.assertEqual(json.loads(pending), {"instructions": "Hi."})
         # The sets go, and lists no agent holds go with them.
         columns = [row[1] for row in self.conn.execute("PRAGMA table_info(bots)")]

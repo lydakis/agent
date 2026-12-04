@@ -68,6 +68,15 @@ class ToolSetTests(test_runtime.ModelFixture):
                                   ('base', 'f' * 64, 'tool_list_unknown')):
             self.assertEqual(client.request('declare_set', set=name, tools=tools)['error'], code)
 
+    def test_a_set_s_tools_pass_on_as_the_set_does_not_each_by_a_count(self):
+        client = self.client('echo')
+        refused = client.request('declare_set', set='base', tools=[tool('memory', inherit=1)])
+        self.assertEqual(refused['error'], 'invalid_declare', refused)
+        self.assertEqual(client.request('sets')['result']['sets'], [])
+        for inherit in (True, None):
+            fields = {} if inherit is None else {'inherit': inherit}
+            self.assertIn('result', client.request('declare_set', set='base', tools=[tool('memory', **fields)]))
+
     def test_a_bot_follows_its_sets_and_a_change_reaches_it_with_no_write_to_it(self):
         client = self.client('echo')
         client.request('declare_set', set='base', tools=[MEMORY])

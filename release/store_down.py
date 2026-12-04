@@ -169,8 +169,9 @@ def back_121(conn):
     selected gets the tools it has now as its own list, so it keeps its
     tools; what it followed and selected is not kept, so a set's later
     change no longer reaches it. A configure kept for a running turn's end
-    that chose is taken into what the agent has, as the turn's end would
-    have taken it. A list no agent holds then goes."""
+    that chose, or that declares for an agent that chose, is taken into
+    what the agent has, as the turn's end would have taken it. A list no
+    agent holds then goes."""
     lists = dict(conn.execute("SELECT digest,tools FROM tool_lists"))
     sets = {name: json.loads(lists[digest]) for name, digest in conn.execute("SELECT name,digest FROM tool_sets")}
     held = {digest for (digest,) in conn.execute("SELECT digest FROM tool_sets")}
@@ -184,7 +185,9 @@ def back_121(conn):
         if not choice and not chose:
             continue
         own = json.loads(lists[declared]) if declared else []
-        if chose:
+        # A kept configure that chose, or gives an agent that chose its own
+        # list, is taken in: its own list changes under the choice it had.
+        if pending is not None and (chose or "declare" in pending):
             for field in ("sets", "select"):
                 if field in pending:
                     value = pending.pop(field)

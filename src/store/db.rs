@@ -6118,6 +6118,7 @@ impl Database {
     /// next turn. A turn running meanwhile keeps the tools it was shown.
     pub fn declare_set(&mut self, name: &str, tools: &ToolList, inherit: bool) -> Result<Value> {
         crate::tools::set_name(name)?;
+        crate::tools::set_tools(tools)?;
         let sets = self.sets();
         let before = sets.get(name);
         let digest = tools.digest();
