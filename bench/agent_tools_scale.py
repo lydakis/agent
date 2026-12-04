@@ -144,6 +144,8 @@ class Bench(ModelFixture):
 
     def measure(self, agents):
         self.callers = 0
+        # BINARY=PATH measures another build, such as a base's.
+        self.binary = os.environ.get('BINARY', self.binary)
         client = SocketClient(self, TOOLS)
         self.addCleanup(client.close)
         started = time.perf_counter()
