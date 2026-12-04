@@ -3709,6 +3709,17 @@ impl Turn {
         // Replies in a row the model's own output cap cut short, kept on
         // the turn so a park or a restart counts on.
         let mut drops = context.drops;
+        // A restart after the commit that kept the `max_drops`th in a row,
+        // before the turn ended on it, ends it now, as it would have.
+        if drops >= self.settings().max_drops() {
+            let detail = match provider.family() {
+                agent_runtime::codec::Family::Anthropic => "max_tokens",
+                agent_runtime::codec::Family::Responses => "max_output_tokens",
+            };
+            return Err(
+                Error::with("provider_incomplete", detail).facts(json!({"limit":"max_tokens"}))
+            );
+        }
         // Whether this task has made a call, whose cache a summary beside
         // the next one reads.
         let mut sent_here = false;

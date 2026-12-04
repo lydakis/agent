@@ -3,7 +3,9 @@ output cap cuts short is kept, marked as cut, its calls answered unrun, and
 the turn goes on."""
 import json
 import os
+import sqlite3
 import unittest
+from contextlib import closing
 
 from bench.runtime_client import node_item
 from tests.test_runtime import ModelFixture
@@ -143,6 +145,28 @@ class CutReplyTests(ModelFixture):
         self.assertEqual((end['status'], end['error']), ('failed', 'provider_incomplete'))
         # Three cut, one parked.
         self.assertEqual([len(cut_results(r)) for r in self.requests()], [0, 1, 1, 2])
+
+    def test_a_turn_at_its_cuts_in_a_row_ends_on_a_restart_without_a_call(self):
+        # Cut, then parked and the daemon stopped with the turn counting
+        # three cuts in a row, as a stop between the commit that kept the
+        # third and the turn's end leaves it: the turn ends on it at the
+        # restart, with no call more.
+        self.model.cut_short = lambda request, user: True
+        paced = []
+        self.model.pace = lambda request, user: (
+            len(cut_results(request)) == 1 and not paced and not paced.append(1))
+        client = self.client()
+        turn = self.turn(client)
+        client.receive(lambda m: m.get('event') == 'turn_paced' and m.get('turn') == turn, timeout=30)
+        client.close(kill=True)
+        with closing(sqlite3.connect(self.path / 'state.sqlite')) as db, db:
+            db.execute('UPDATE turns SET drops=3 WHERE id=?', (turn,))
+        client = self.client()
+        end = client.finished(turn, timeout=30)['data']
+        self.assertEqual((end['status'], end['error'], end['detail']),
+                         ('failed', 'provider_incomplete', 'max_output_tokens'), end)
+        # The cut call, and the one the rate limit parked.
+        self.assertEqual([len(cut_results(r)) for r in self.requests()], [0, 1])
 
     def test_a_bot_sets_how_many_cuts_in_a_row_end_its_turn(self):
         self.model.cut_short = lambda request, user: True
