@@ -304,8 +304,9 @@ pub fn tool() -> Value {
         "name": TOOL,
         "description": "Put a decision in front of the person: a fork in the road, an architectural \
             choice, or a step that cannot be undone, where their pick changes what you build. Check \
-            `sonny ask list` first: an answer there may settle yours. Ask once, one decision per \
-            call, and leave it out of your reply. A step only the person can take, such as a \
+            what was asked first: nothing lists the questions your lead's agents asked this week, a \
+            line each, with where each stands; read ID shows one. An answer there may settle yours. \
+            Ask once, one decision per call, and leave it out of your reply. A step only the person can take, such as a \
             sign-in or a command in their own terminal, is an ask with no options, the exact line \
             to run in why. Any other question with nothing to choose between goes in your reply. \
             Their answer comes as their next message, starting \"You asked\"; once their words \
@@ -350,13 +351,17 @@ pub fn tool() -> Value {
                                 a hash."}
                     },
                     "required": ["action", "target"],
-                    "additionalProperties": false}
+                    "additionalProperties": false},
+                "open": {"type": "boolean",
+                    "description": "With nothing else, only the questions still open, every one of them."},
+                "read": {"type": "string"},
+                "from": crate::served::from_arg()
             },
-            "required": ["question", "why", "one_way"],
             "additionalProperties": false
         },
         "answered_by": crate::served::TAG,
-        "expire_ms": 60 * 1000
+        // A list reads a week of history of every agent of the lead's.
+        "expire_ms": crate::trigger::CALL_TIME.as_millis() as u64
     })
 }
 
@@ -419,6 +424,35 @@ fn tidy(text: Option<&str>) -> String {
         .join("\n")
         .trim()
         .to_owned()
+}
+
+/// The fields an `ask` call that asks gives; one with none of them lists
+/// what was asked ([`lists`]).
+const ASKING: [&str; 6] = [
+    "question",
+    "why",
+    "options",
+    "recommended",
+    "one_way",
+    "covers",
+];
+
+/// Whether an `ask` call with `arguments` lists what was asked rather than
+/// asking: it gives none of an ask's fields, so it puts no question and
+/// draws no card.
+pub fn lists(arguments: &Value) -> bool {
+    ASKING.iter().all(|field| arguments.get(field).is_none())
+}
+
+/// Whether a started `ask` call, as its event's `data` previews its
+/// arguments, lists what was asked: a preview cut short is a question's,
+/// as a list's arguments are a few words.
+pub fn lists_started(data: &Value) -> bool {
+    data["name"] == TOOL
+        && data["arguments_truncated"] != true
+        && (data["arguments"].as_str())
+            .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+            .is_some_and(|arguments| lists(&arguments))
 }
 
 /// The question an `ask` call with `arguments` put, as ask `id` ([`id`]).
@@ -1037,6 +1071,10 @@ pub fn served(
 ) -> Result<String, String> {
     let ask = self::call(&id(turn, call), arguments)
         .ok_or("invalid_arguments: a question to ask, in question")?;
+    // A list takes none of an ask's fields, so the schema requires none.
+    if ask.why.is_empty() {
+        return Err("invalid_arguments: what it decides, in why".into());
+    }
     let one_way =
         (arguments["one_way"].as_bool()).ok_or("invalid_arguments: one_way is true or false")?;
     // A step only the person can take waits for them, whatever was asked.
@@ -2847,12 +2885,20 @@ mod tests {
             "a served tool has no fixed result"
         );
         // The agent says one thing: whether it is a one-way door. How long
-        // the person waits is theirs to set (George, 11-21).
-        let required = tool["parameters"]["required"].as_array().unwrap();
-        assert_eq!(
-            required,
-            &[json!("question"), json!("why"), json!("one_way")]
-        );
+        // the person waits is theirs to set (George, 11-21). A call with
+        // none of an ask's fields lists what was asked, so the schema
+        // requires none, and Sonny refuses an ask without them.
+        assert!(tool["parameters"].get("required").is_none());
+        for (missing, refused) in [
+            (json!({"why": "w", "one_way": true}), "in question"),
+            (json!({"question": "Ship it?", "one_way": true}), "in why"),
+            (json!({"question": "Ship it?", "why": "w"}), "one_way"),
+        ] {
+            assert!(!lists(&missing));
+            let shell = crate::trigger::Shell::default();
+            let error = served(&missing, "shop.lead", 1, "c1", &shell).unwrap_err();
+            assert!(error.contains(refused), "{error}");
+        }
         let properties = tool["parameters"]["properties"].as_object().unwrap();
         assert_eq!(properties["one_way"]["type"], "boolean");
         for gone in ["if_unanswered", "wait_minutes", "command", "reason"] {
@@ -2865,13 +2911,57 @@ mod tests {
         }
     }
 
+    /// An ask with none of an ask's fields lists what was asked: it puts
+    /// no question, so nothing draws a card or waits on the person, as it
+    /// starts or once done.
+    #[test]
+    fn an_ask_with_no_question_lists_and_draws_no_card() {
+        for listing in [
+            json!({}),
+            json!({"open": true}),
+            json!({"read": "ask:3/c1"}),
+            json!({"from": 40}),
+        ] {
+            assert!(lists(&listing), "{listing}");
+            assert_eq!(call("ask:1/c", &listing), None);
+            let started = json!({"name": TOOL, "call_id": "c", "arguments": listing.to_string(),
+                "arguments_truncated": false});
+            assert!(lists_started(&started));
+        }
+        let question = json!({"question": "Ship it?", "why": "w", "one_way": true});
+        assert!(!lists(&question));
+        let started = |arguments: &Value, cut: bool| {
+            json!({"name": TOOL, "call_id": "c", "arguments": arguments.to_string(),
+                "arguments_truncated": cut})
+        };
+        assert!(!lists_started(&started(&question, false)));
+        // A preview cut short is a question's, whatever it holds.
+        assert!(!lists_started(&started(&json!({}), true)));
+        let mut close = started(&json!({}), false);
+        close["name"] = json!(CLOSE);
+        assert!(!lists_started(&close));
+        // Its row says what it did.
+        let row = |arguments: Value| {
+            let said = crate::calls::declared(TOOL, &arguments, false).unwrap();
+            format!("{} {}", said.verb, said.what).trim().to_owned()
+        };
+        assert_eq!(row(json!({})), "Listed the questions");
+        assert_eq!(row(json!({"open": true})), "Listed the open questions");
+        assert_eq!(
+            row(json!({"read": "ask:3/c1"})),
+            "Read the question ask:3/c1"
+        );
+        assert_eq!(row(question), "Asked you Ship it?");
+    }
+
     #[test]
     fn the_tool_says_what_it_takes_in_few_words() {
         // 338 words before George asked for a simpler tool (11-21): what
         // happens meanwhile is in the result, what a yes covers in covers.
+        // 142 once it lists what was asked (George, 12-04).
         let description = tool()["description"].as_str().unwrap().to_owned();
         assert!(
-            description.split_whitespace().count() <= 125,
+            description.split_whitespace().count() <= 142,
             "{description}"
         );
     }
@@ -2998,8 +3088,7 @@ mod tests {
     #[test]
     fn a_step_only_the_person_can_take_is_an_ask_with_no_options() {
         let tool = tool();
-        let required = tool["parameters"]["required"].as_array().unwrap();
-        assert!(!required.contains(&json!("options")));
+        assert!(tool["parameters"].get("required").is_none());
         assert!(
             tool["description"]
                 .as_str()

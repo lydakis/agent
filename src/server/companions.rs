@@ -320,16 +320,23 @@ impl Run {
     }
 
     async fn spawn(&self) -> std::result::Result<tokio::process::Child, String> {
+        use std::os::unix::fs::PermissionsExt;
         // Off the runtime thread: a slow disk, or a FIFO at the log's
         // path, holds only this companion.
         // Its folder and log are the daemon's user's alone, as the store
         // they sit beside: a companion's output carries what bots say.
+        // Set at every start, not only at creation, so a folder or log
+        // made looser before is made the daemon's user's alone again.
+        let folder = self.log.parent().expect("in its folder");
         tokio::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(self.log.parent().expect("in its folder"))
+            .create(folder)
             .await
             .map_err(|e| e.to_string())?;
+        tokio::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| format!("{}: {e}", folder.display()))?;
         // Nonblocking, so a FIFO there with no reader fails at once rather
         // than holding the companion, and its stopping, for ever.
         let log = tokio::fs::OpenOptions::new()
@@ -344,6 +351,10 @@ impl Run {
         if !regular {
             return Err(format!("{}: not a regular file", self.log.display()));
         }
+        // Through the open file, so it is the file just checked.
+        log.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|e| format!("{}: {e}", self.log.display()))?;
         let log = log.into_std().await;
         let mut command = tokio::process::Command::new(&self.spec.command);
         command
@@ -531,8 +542,22 @@ mod tests {
         companions.keep("quiet", spec("sleep", &["30"]));
         until(|| companions.shown("quiet").unwrap()["running"] == true).await;
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir.join("state.sqlite.companions")), 0o700);
-        assert_eq!(mode(&dir.join("state.sqlite.companions/quiet.log")), 0o600);
+        let folder = dir.join("state.sqlite.companions");
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(&folder.join("quiet.log")), 0o600);
+        companions.stop().await;
+        // A folder and log already there and looser are made so again at
+        // the next start.
+        let chmod = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        chmod(&folder, 0o755);
+        chmod(&folder.join("quiet.log"), 0o644);
+        let mut companions = Companions::new(&dir.join("state.sqlite"), vec![], true);
+        companions.keep("quiet", spec("sleep", &["30"]));
+        until(|| companions.shown("quiet").unwrap()["running"] == true).await;
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(&folder.join("quiet.log")), 0o600);
         companions.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

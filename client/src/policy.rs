@@ -1754,7 +1754,21 @@ pub fn instructions(
     role: Option<&Profile>,
     memory: &[PathBuf],
 ) -> Result<Instructions, Failure> {
-    compose(workspace, role, memory, Leave::Refuse)
+    compose(workspace, role, memory, Leave::Refuse, 0)
+}
+
+/// [`instructions`], with room left for `end` bytes the caller puts after
+/// them, as Sonny tells a task what every task is told: the end counts as
+/// the role does, so memory and the lists shorten to make room for it and
+/// the whole stays within [`MAX_INSTRUCTIONS`]. With room for both, the
+/// text is what [`instructions`] composes.
+pub fn instructions_before(
+    workspace: &Path,
+    role: Option<&Profile>,
+    memory: &[PathBuf],
+    end: usize,
+) -> Result<Instructions, Failure> {
+    compose(workspace, role, memory, Leave::Refuse, end)
 }
 
 /// [`instructions`], with each AGENTS.md, memory index, skill or profile
@@ -1767,7 +1781,7 @@ pub fn instructions_leaving_out(
     role: Option<&Profile>,
     memory: &[PathBuf],
 ) -> Result<Instructions, Failure> {
-    compose(workspace, role, memory, Leave::Out(Vec::new()))
+    compose(workspace, role, memory, Leave::Out(Vec::new()), 0)
 }
 
 fn compose(
@@ -1775,6 +1789,7 @@ fn compose(
     role: Option<&Profile>,
     memory: &[PathBuf],
     mut leave: Leave,
+    end: usize,
 ) -> Result<Instructions, Failure> {
     let mut text = PREAMBLE.to_owned();
     let mut sources = Vec::new();
@@ -1783,9 +1798,11 @@ fn compose(
     let role_block = role
         .filter(|r| !r.body.is_empty())
         .map(|role| format!("{ROLE_HEADING}{}\n\n{}", role.name, role.body));
+    // What the caller puts after counts as the role does.
+    let role_room = role_block.as_ref().map_or(0, String::len) + end;
     let reserve = match leave {
         Leave::Refuse => 0,
-        Leave::Out(_) => role_block.as_ref().map_or(0, String::len),
+        Leave::Out(_) => role_room,
     };
     for path in agents_files_in(workspace, home().as_deref(), &mut leave)? {
         let header = agents_header(&path);
@@ -1804,17 +1821,16 @@ fn compose(
     // is; one not written yet is none. Heads shorten to the room left
     // beside the role, whether or not a caller refuses, so memory never
     // costs a bot its role.
-    let role_room = role_block.as_ref().map_or(0, String::len);
     let indexes = append_memory(&mut after, memory, workspace, role_room, &mut leave)?;
     // The role comes last: the most specific text a bot is given.
     if let (Some(role), Some(block)) = (role, role_block) {
-        if after.len() + block.len() > MAX_INSTRUCTIONS {
+        if after.len() + block.len() + end > MAX_INSTRUCTIONS {
             return Err(Failure::TooLong {
                 path: role
                     .path
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(&role.name)),
-                total: after.len() + block.len(),
+                total: after.len() + block.len() + end,
             });
         }
         after.push_str(&block);
@@ -1823,7 +1839,7 @@ fn compose(
     let mut lists = Vec::new();
     for kind in [Kind::Skills, Kind::Profiles] {
         let entries = scan(search(workspace, kind), kind, usize::MAX, true, &mut leave)?;
-        let room = MAX_INSTRUCTIONS.saturating_sub(text.len() + tail.len());
+        let room = MAX_INSTRUCTIONS.saturating_sub(text.len() + tail.len() + end);
         let (block, kept) = fit(kind, entries, room);
         text.push_str(&block);
         lists.push(kept);
@@ -3434,6 +3450,82 @@ mod tests {
         assert!(composed.memory.is_empty());
         assert!(composed.text.len() <= MAX_INSTRUCTIONS);
         assert!(composed.text.ends_with("You lead."));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_the_caller_puts_after_counts_as_a_role_when_memory_is_fitted() {
+        let root = temp("memory-end");
+        // A memory index past the head's room, as a project's grows.
+        let index = synthetic_index("p", 400, 280);
+        assert!(index.len() > MAX_INSTRUCTIONS);
+        let project = root.join("MEMORY.md");
+        std::fs::write(&project, &index).unwrap();
+        let memory = std::slice::from_ref(&project);
+        // Rules that leave memory and the lists 14,000 bytes.
+        let fill = MAX_INSTRUCTIONS
+            - PREAMBLE.len()
+            - agents_header(&root.join("AGENTS.md")).len()
+            - "Run the tests.\n".len()
+            - 14_000;
+        let rules = format!("Run the tests.\n{}", "x".repeat(fill));
+        std::fs::write(root.join("AGENTS.md"), rules).unwrap();
+        for n in 0..40 {
+            let skill = root.join(format!(".agents/skills/s{n}/SKILL.md"));
+            std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            let about = "the subject comes up ".repeat(8);
+            std::fs::write(
+                &skill,
+                format!("---\nname: s{n}\ndescription: {about}\n---\nDo it."),
+            )
+            .unwrap();
+        }
+        // What a task is told after, 4 KiB as Sonny's task.md is, and more
+        // as a person's own may be.
+        for end in [4_087, 9_000] {
+            let alone = instructions(&root, None, memory).unwrap();
+            // Without room for it, the whole crosses the budget.
+            assert!(alone.text.len() + end > MAX_INSTRUCTIONS);
+            let composed = instructions_before(&root, None, memory, end).unwrap();
+            assert!(
+                composed.text.len() + end <= MAX_INSTRUCTIONS,
+                "{}",
+                composed.text.len()
+            );
+            // Memory shortened, every list and file still there.
+            assert!(composed.memory[0].bytes < alone.memory[0].bytes);
+            assert!(composed.text.contains("Run the tests."));
+            assert!(composed.text.contains("- p-fact-00 ("));
+            assert!(
+                composed
+                    .text
+                    .contains("more facts are in this folder's MEMORY.md")
+            );
+            // In a role, the role and the end both counted.
+            let role = Profile::parse("worker", None, &"You work. ".repeat(300));
+            let composed = instructions_before(&root, Some(&role), memory, end).unwrap();
+            assert!(composed.text.len() + end <= MAX_INSTRUCTIONS);
+            assert!(composed.text.ends_with("You work."));
+        }
+        // With room for both, the text is what composing gives without one.
+        std::fs::write(root.join("AGENTS.md"), "Run the tests.\n").unwrap();
+        let small = root.join("small.md");
+        std::fs::write(&small, synthetic_index("s", 3, 80)).unwrap();
+        let memory = std::slice::from_ref(&small);
+        assert_eq!(
+            instructions_before(&root, None, memory, 4_087)
+                .unwrap()
+                .text,
+            instructions(&root, None, memory).unwrap().text
+        );
+        // A role that fits only without the end is refused, as a role that
+        // does not fit is.
+        let role = Profile::parse("big", None, &"x".repeat(MAX_INSTRUCTIONS - 4_000));
+        assert!(instructions(&root, Some(&role), &[]).is_ok());
+        assert!(matches!(
+            instructions_before(&root, Some(&role), &[], 4_087),
+            Err(Failure::TooLong { total, .. }) if total > MAX_INSTRUCTIONS
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 
