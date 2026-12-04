@@ -1495,7 +1495,9 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   agent when it is made, `trailer`, `hold`, `[speeds]` and
   `[context_windows]`, every agent Sonny made takes within seconds of the
   file changing, or, at work, once its turn ends: no restart. `[fallbacks]`
-  is the daemon's: every agent takes it once the daemon starts again.
+  is the daemon's, read again with its providers when they come from the
+  file and it changes: every agent takes it from its next turn, no restart
+  either.
 
   `trailer` (senders, in `/config`) is what an agent's model reads in the daemon's line after
   each message: `sender, time` by default for Sonny's agents (`[Message

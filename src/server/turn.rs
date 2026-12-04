@@ -3383,7 +3383,7 @@ impl Turn {
             .op("context", move |db| db.running_context(&bot, turn))
             .await?;
         // A bot that names no fallback takes the person's for this turn's
-        // model, as the daemon was started with.
+        // model, as the daemon held them when the turn started.
         if record.fallback.is_none() {
             record.fallback = self.fallbacks.get(&context.model).map(str::to_owned);
         }

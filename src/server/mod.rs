@@ -3561,6 +3561,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                     let chore = std::time::Instant::now();
                     if let Some(bindings) = service.reloaded(built, &reloaded_sender, config.models.clone()).await? {
                         ready["providers"] = Value::Object(bindings);
+                        ready["fallbacks"] = service.fallbacks.json();
                     }
                     service.chores.count("reload", chore);
                 }
@@ -5002,8 +5003,11 @@ impl Service {
             return Ok(None);
         };
         let rebuild = reload.finished(&built);
+        let mut rebound = false;
         let applied = match built {
             Ok(Some(built)) => {
+                rebound = built.rebound();
+                self.fallbacks = built.fallbacks;
                 self.providers = Arc::new(built.providers);
                 Some(built.bindings)
             }
@@ -5012,7 +5016,9 @@ impl Service {
         if rebuild && let Some(reload) = self.reload.as_mut() {
             reload.start(self.providers.clone(), self.store.clone(), again.clone());
         }
-        if applied.is_some() {
+        // Only the fallbacks changed: no provider to try held turns on
+        // again or to list models of.
+        if rebound {
             self.retry_held(None).await?;
             if let Some(path) = models {
                 let refreshing = tokio::spawn(refresh_models(self.providers.clone(), path));
