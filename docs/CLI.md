@@ -169,7 +169,8 @@ A model's context window, which sets where its bots compact unless they set `--c
 
 - A bot's `context_windows` setting sets it instead for every model whose `PROVIDER/MODEL` path matches a pattern, with `*` and `?` wildcards: `bedrock/*` for every Bedrock model, `bedrock/*openai.*` for OpenAI's there, or one exact model. The most specific pattern wins (an exact path over any wildcard, then the most characters that are not wildcards, then the first by name), and it wins over the provider's listing, so a window can be set lower on purpose.
 - The daemon's own speed list names exact model ids (each provider's in `ready.providers.NAME.speeds`). A bot's `speeds` setting gives the tiers past standard (`fast`, `ultrafast`, or `[]` for none) for every model whose path matches, ranked as `context_windows` patterns are and over the daemon's list: for a model the list does not name, or to take a tier from one it does.
-- `agent run --new` gives a bot the person's `[context_windows]` and `[speeds]` from `~/.agent/config.toml`, and each `agent run` from outside a bot's turn sends them again when they changed, so an edit reaches a bot's next turn with no daemon restart. A bot made by another takes its creator's.
+- A bot's `long_context` setting names, by the same patterns, the input tokens past which a model's provider prices a whole request at its long-context rates (`openai/gpt-6*` past 272,000, Haiku 5.5 past 100,000): the daemon files each call past its model's under the `long` tier in `usage`, so a client prices it apart.
+- `agent run --new` gives a bot the person's `[context_windows]` and `[speeds]` from `~/.agent/config.toml`, and the `long.above` thresholds of their price sheet (`~/.agent/prices.toml`) as `long_context`, and each `agent run` from outside a bot's turn sends them again when they changed, so an edit reaches a bot's next turn with no daemon restart. A bot made by another takes its creator's.
 
 ## Inspecting, waiting, and approvals
 

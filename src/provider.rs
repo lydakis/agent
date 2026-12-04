@@ -330,6 +330,28 @@ impl Speed {
     }
 }
 
+/// Which of its provider's prices a call's input put it at: standard, or
+/// long context once its input is past its model's [`LongContext`]
+/// threshold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTier {
+    #[default]
+    Standard,
+    Long,
+}
+impl ContextTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            ContextTier::Standard => "standard",
+            ContextTier::Long => "long",
+        }
+    }
+    fn is_standard(&self) -> bool {
+        *self == ContextTier::Standard
+    }
+}
+
 /// The tiers faster than standard a model serves; every model serves
 /// standard.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -753,6 +775,11 @@ pub struct Usage {
     /// though a faster one was asked, else the one the call asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<Speed>,
+    /// The call's tier by its input, as its bot's `long_context` puts it,
+    /// for the model that served it: set where it is recorded. After a
+    /// fallback or on a summary, each of `models` has its own.
+    #[serde(skip_serializing_if = "ContextTier::is_standard")]
+    pub tier: ContextTier,
 }
 impl Usage {
     /// The output of the attempt that answered, which `model_ms` times:
@@ -777,6 +804,9 @@ pub struct ModelTokens {
     pub cache_write_tokens: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub cache_write_1h_tokens: u64,
+    /// This attempt's tier by its own input.
+    #[serde(skip_serializing_if = "ContextTier::is_standard")]
+    pub tier: ContextTier,
 }
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -2582,6 +2612,19 @@ pub type Windows = ByModel<u64>;
 /// `speeds` setting, which its client sends from the person's `[speeds]`.
 pub type Speeds = ByModel<Tiers>;
 
+/// The input tokens past which each model's provider prices a whole request
+/// at its long-context rates, by model path: GPT-5.4 and later past 272,000
+/// on OpenAI and Bedrock, Claude Haiku 5.5 past 100,000. A call whose input,
+/// cache reads and writes included, is past its model's is filed under
+/// [`ContextTier::Long`], so a client prices it apart, as Pi's model cost
+/// tiers do (`inputTokensAbove`). A bot's `long_context` setting, which its
+/// client sends from the person's price sheet.
+pub type LongContext = ByModel<Above>;
+
+/// A [`LongContext`] threshold, in input tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Above(pub u64);
+
 /// The model a request a safety classifier declined goes to, by the
 /// declined model's path, for a bot that names none of its own: a person's
 /// `[fallbacks]`, read by the daemon as it starts, so an entry reaches every
@@ -2737,6 +2780,44 @@ impl Fallbacks {
             (self.0.iter())
                 .map(|(pattern, model)| (pattern.clone(), json!(model)))
                 .collect(),
+        )
+    }
+}
+
+impl LongContext {
+    /// The tier a call on `path`, `PROVIDER/MODEL`, falls in by its
+    /// `input` tokens.
+    pub fn tier(&self, path: &str, input: u64) -> ContextTier {
+        match self.find(path) {
+            Some(Above(above)) if input > *above => ContextTier::Long,
+            _ => ContextTier::Standard,
+        }
+    }
+}
+
+/// `{PATTERN: TOKENS}`, as the setting is given and kept.
+impl Serialize for LongContext {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.0
+                .iter()
+                .map(|(pattern, Above(tokens))| (pattern, tokens)),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for LongContext {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Self::from_map(
+            deserializer,
+            "long_context",
+            "PROVIDER/MODEL patterns, * and ? wildcards, each a number of input tokens",
+            |tokens: u64| Some(Above(tokens)),
         )
     }
 }

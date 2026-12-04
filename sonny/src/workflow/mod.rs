@@ -1419,7 +1419,8 @@ impl Attempt {
             if let Some(ms) = config.hold_ms {
                 settings.insert("hold_ms".into(), json!(ms));
             }
-            for (key, table) in agent_client::config::model_tables(&config) {
+            let prices = agent_client::config::prices(&config).ok();
+            for (key, table) in agent_client::config::model_tables(&config, prices.as_deref()) {
                 if !table.is_null() {
                     settings.insert(key.into(), table);
                 }

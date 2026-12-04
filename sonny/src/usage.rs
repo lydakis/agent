@@ -141,12 +141,13 @@ impl Spent {
         self.daemon_ms += other.daemon_ms;
     }
     /// A model's `row`, priced from `prices` by its `PROVIDER/MODEL` at
-    /// the speed that served it.
+    /// the speed that served it and the tier its input put it in.
     fn priced(row: &Value, prices: &[(String, Prices)]) -> Self {
         let mut spent = Self::of(row);
         let id = row["model"].as_str().unwrap_or("");
         let speed = row["speed"].as_str().unwrap_or("standard");
-        match agent_client::config::price(prices, id, speed) {
+        let tier = row["tier"].as_str().unwrap_or("standard");
+        match agent_client::config::price(prices, id, speed, tier) {
             Some(price) => {
                 let count = |key: &str| row[key].as_u64().unwrap_or(0);
                 spent.cost = price.cost(
@@ -449,20 +450,22 @@ impl View {
         if let Some(share) = (total.cached * 100).checked_div(input) {
             head.push(Span::raw(format!(" · {share}% of input from cache")));
         }
-        // Each model priced by its own id and speed, before ids of one
-        // model share a row.
+        // Each model priced by its own id, speed and tier, before ids of
+        // one model share a row.
         let mut models: Vec<Row> = Vec::new();
         let mut spent = Spent::default();
         for row in usage["models"].as_array().into_iter().flatten() {
             let id = row["model"].as_str().unwrap_or("?");
             let provider = crate::models::provider(id).unwrap_or_default();
-            // A faster tier's spend is a row of its own, priced at its rates.
-            let name = match row["speed"].as_str() {
-                Some(speed) if speed != "standard" => {
-                    format!("{} · {speed}", crate::models::label(id))
-                }
-                _ => crate::models::label(id),
-            };
+            // A faster tier's spend is a row of its own, priced at its
+            // rates, and so is a long-context request's.
+            let mut name = crate::models::label(id);
+            if let Some(speed) = row["speed"].as_str().filter(|speed| *speed != "standard") {
+                name = format!("{name} · {speed}");
+            }
+            if row["tier"] == "long" {
+                name = format!("{name} · long context");
+            }
             let priced = Spent::priced(row, &self.prices);
             spent.add(priced);
             add(&mut models, name, provider.to_owned(), priced);
@@ -3095,6 +3098,59 @@ mod tests {
         assert!(models[1].starts_with("GPT 6.1 Sol · ultrafast"), "{card}");
         assert!(models[1].ends_with("  $18.00"), "{card}");
         assert!(card.contains("$21.00"), "{card}");
+    }
+
+    #[test]
+    fn a_long_context_request_is_a_row_of_its_own_priced_at_its_rates() {
+        let mut view = View::new(scope());
+        let (_, window) = view.query(1_800_000_000_000);
+        let row = |speed: &str, tier: &str| {
+            json!({"model": "bedrock/us.openai.gpt-6.1-sol", "speed": speed, "tier": tier,
+                "turns": 1, "input_tokens": 1_000_000, "cached_input_tokens": 0,
+                "output_tokens": 100_000})
+        };
+        let usage = json!({
+            "turns": 3, "input_tokens": 3_000_000, "cached_input_tokens": 0, "output_tokens": 300_000,
+            "bots": [{"bot": "p.lead", "turns": 3, "input_tokens": 3_000_000, "cached_input_tokens": 0, "output_tokens": 300_000}],
+            "other_bots": null,
+            "models": [row("standard", "standard"), row("standard", "long"), row("ultrafast", "long")],
+            "origins": [],
+            "series": [],
+        });
+        view.loaded(
+            window,
+            Ok(usage),
+            prices(
+                "\"bedrock/*gpt-6.1-sol\" = { input = 2, output = 10, \
+                 long = { above = 272000, input = 4, output = 15 }, \
+                 ultrafast = { input = 12, output = 60, long = { input = 24, output = 90 } } }\n",
+            ),
+        );
+        let card = text(&view.card(80));
+        let models: Vec<&str> = (card.lines())
+            .skip_while(|line| *line != "By model")
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .collect();
+        assert_eq!(models.len(), 3, "{card}");
+        // 1M in and 0.1M out on each row, at its speed's and tier's rates.
+        let at = |name: &str| {
+            *models
+                .iter()
+                .find(|line| line.starts_with(&format!("{name}  ")))
+                .unwrap_or_else(|| panic!("{name}: {card}"))
+        };
+        assert!(at("GPT 6.1 Sol").ends_with("  $3.00"), "{card}");
+        assert!(
+            at("GPT 6.1 Sol · long context").ends_with("  $5.50"),
+            "{card}"
+        );
+        // The name column holds 28 at most, so both cut the name.
+        assert!(
+            at("GPT 6.1 Sol · ultrafast · l…").ends_with("  $33.00"),
+            "{card}"
+        );
+        assert!(card.contains("$41.50"), "{card}");
     }
 
     #[test]

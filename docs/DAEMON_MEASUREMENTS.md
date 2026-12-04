@@ -15684,3 +15684,29 @@ every bot follows:
   460 ms p50 at 5,000 bots and 505 to 816 at 10,000, from the send: the
   wait is 300 turns admitted at once, each choice resolved on its first
   read, where the rows above send 30.
+
+## Long-context calls filed under a tier of their own (Dec 4 feedback, item 19)
+
+Schema 122 keys each turn's spend by model, speed and `tier`, and the store
+decides a call's tier where it records its usage: one cached read of the
+turn's model when the bot has a `long_context` table, nothing when it has
+none. 5,000 bots each take one text turn on the synthetic provider
+(`bench.footprint`'s run), main and the branch alternated, three rounds a
+side; the rig is `turn_screen.py` beside the pictures' rig in the project's
+notes. "Tier on" gives every branch bot `long_context = {"*": 1}`, so every
+call is filed `long`, the most the read and the key can cost; "tier off"
+gives none, as most bots run:
+
+| 5,000 turns | CPU ms a turn, main / branch | Store jobs a turn, main / branch | Store growth KiB a turn, main / branch |
+| :--- | ---: | ---: | ---: |
+| Tier on | 1.12 (1.09–1.18) / 1.14 (1.14–1.15) | 6.014 / 6.014 | 1.77 / 1.81 |
+| Tier off | 1.11 (1.05–1.18) / 1.11 (1.08–1.13) | 6.014 / 6.014 | 1.79 / 1.78 |
+
+- A turn does the same store work either way. With the tier on, its CPU
+  sits inside main's range and it keeps 40 bytes more: the `long` key on
+  its row and `"tier":"long"` on its usage event.
+- 122 rebuilds `turn_models` with the tier in its key, so it is the one
+  step since 120 that does not only add: the daemon copies the store once
+  before it migrates. A 58 MiB store with a million `turn_models` rows
+  opened in 1.9 to 2.1 s the first time (the copy and the rebuild) and in
+  0.21 to 0.25 s after, as main opens it.
