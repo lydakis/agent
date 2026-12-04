@@ -668,6 +668,11 @@ class AgentToolsTests(ModelFixture):
                                   settings=grouped(bot, env={'SHOP_TOKEN': 'synthetic-secret', 'MODE': 'x'}),
                                   budget_tokens=90000, instructions='Secret instructions.')
             self.assertIn('result', made, made)
+        # One that follows tool sets: the tools they resolve to, by name.
+        client.request('declare_set', set='base', tools=declare[:1])
+        made = client.request('create', bot='shop.sets', workspace=str(self.path), settings=grouped('shop.sets'),
+                              sets=['base', 'later'], declare=declare[1:], select={'remove': ['ask']})
+        self.assertIn('result', made, made)
         self.run_calls(client, 'shop.lead', 'go',
                        ('list_agents', {'record': True}),
                        ('list_agents', {'record': True, 'name': '*.lead', 'limit': 1}),
@@ -677,8 +682,11 @@ class AgentToolsTests(ModelFixture):
         self.assertNotIn('synthetic-secret', text)
         self.assertNotIn('Secret instructions', text)
         own = json.loads(text)
-        self.assertEqual([a['name'] for a in own['bots']], ['shop.fix', 'shop.lead'])
-        fix, lead = own['bots']
+        self.assertEqual([a['name'] for a in own['bots']], ['shop.fix', 'shop.lead', 'shop.sets'])
+        fix, lead, follows = own['bots']
+        self.assertEqual((follows['sets'], follows['select'], follows['missing_sets'], follows['declared']),
+                         (['base', 'later'], {'remove': ['ask']}, ['later'], ['memory']))
+        self.assertNotIn('sets', lead)
         # The listing's row, and the record beside it.
         self.assertEqual((lead['status'], lead['model'], lead['workspace']),
                          ('running', 'openai/synthetic-model', str(self.path)))

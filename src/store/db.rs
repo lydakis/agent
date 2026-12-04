@@ -7377,8 +7377,9 @@ impl Database {
                         bot["select"] = json!(select);
                     }
                     if records {
-                        let missing: Vec<&String> =
-                            (choice.sets.iter()).filter(|set| sets.get(set).is_none()).collect();
+                        let missing: Vec<&String> = (choice.sets.iter())
+                            .filter(|set| sets.get(set).is_none())
+                            .collect();
                         if !missing.is_empty() {
                             bot["missing_sets"] = json!(missing);
                         }
