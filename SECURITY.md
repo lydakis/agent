@@ -230,7 +230,9 @@ vulnerability, whether or not the code's own documentation agrees.
   Codex, `*KEY*`, `*SECRET*` and `*TOKEN*` are withheld only with
   `ignore_default_excludes = false`, and `exclude` names more. The
   daemon's companions (Sonny's reviewer, lookout and tool host) inherit
-  its environment whole, provider keys included.
+  its environment whole, provider keys included. A companion added with
+  `env_vars` (`agent companion add --env-var NAME`) gets only those and
+  Codex's defaults for an MCP server (`PATH`, `HOME` and the like).
 - A secret found while importing an MCP server goes to `~/.agent/keys/env`,
   never to `config.toml`. Sonny's home backup leaves `~/.agent/keys/env`,
   logins, the store and any `config.toml` that holds a secret off the

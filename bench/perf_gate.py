@@ -5,8 +5,8 @@ Reads `NAME-SIDE-ROUND/result.json` under one folder, where NAME is a bench
 and ROUND counts alternating runs. Store work per turn is counted, not
 timed, so it is the same on every run: more of it on the head fails. CPU,
 latency and memory move with the runner, so they only warn, and only when
-the head's median is 15% past the base's and its best run is worse than
-the base's worst. Prints a Markdown table; with
+the head's best run is worse than the base's worst and its median rises
+by more than 15% or goes from zero to positive. Prints a Markdown table; with
 GITHUB_STEP_SUMMARY set, also writes it there.
 
 Usage: python -m bench.perf_gate DIR
@@ -30,11 +30,10 @@ def measured(path):
     return [run for run in json.loads(path.read_text())['runs'] if not run.get('warmup')]
 
 
-def runs(root, name, side):
-    found = []
-    for path in sorted(root.glob(f'{name}-{side}-*/result.json')):
-        found += measured(path)
-    return found
+def rounds(root, name, side):
+    prefix = f'{name}-{side}-'
+    return {path.parent.name.removeprefix(prefix): measured(path)
+            for path in sorted(root.glob(f'{prefix}*/result.json'))}
 
 
 def counts(name, run):
@@ -112,7 +111,9 @@ def compare(root, benches=TIMINGS):
     """The table's rows, the count rises that fail, and the timing warnings."""
     rows, failed, warned = [], [], []
     for name in benches:
-        base, head = runs(root, name, 'base'), runs(root, name, 'head')
+        base_rounds, head_rounds = (rounds(root, name, side) for side in ('base', 'head'))
+        base = [run for batch in base_rounds.values() for run in batch]
+        head = [run for batch in head_rounds.values() for run in batch]
         problem_count = len(failed)
         for side, measured_runs in [('base', base), ('head', head)]:
             if not measured_runs:
@@ -121,6 +122,11 @@ def compare(root, benches=TIMINGS):
                 failures = sum(r.get('status') != 'ok' for r in measured_runs)
                 if failures:
                     failed.append(f'{name}: {failures} of {len(measured_runs)} {side} runs unsuccessful')
+        if base and head:
+            for index in sorted(base_rounds.keys() | head_rounds.keys()):
+                for side, batches in [('base', base_rounds), ('head', head_rounds)]:
+                    if not batches.get(index):
+                        failed.append(f'{name}: no measured {side} runs in round {index}')
         if len(failed) > problem_count:
             continue
         if name == 'sonny':
@@ -144,10 +150,15 @@ def compare(root, benches=TIMINGS):
                              'none' if None in now_all else statistics.median(now_all), ''))
                 continue
             was, now = statistics.median(was_all), statistics.median(now_all)
-            change = (now - was) / was if was else 0.0
-            if change > WARN and min(now_all) > max(was_all):
-                warned.append(f'{name}: {label} {was:.3g} -> {now:.3g} ({change:+.0%})')
-            rows.append((name, label, round(was, 3), round(now, 3), f'{change:+.1%}'))
+            if was == 0 and now > 0:
+                change_text = warning = 'new'
+            else:
+                change = (now - was) / was if was else 0.0
+                change_text = f'{change:+.1%}'
+                warning = f'{change:+.0%}' if change > WARN else None
+            if warning and min(now_all) > max(was_all):
+                warned.append(f'{name}: {label} {was:.3g} -> {now:.3g} ({warning})')
+            rows.append((name, label, round(was, 3), round(now, 3), change_text))
     return rows, failed, warned
 
 

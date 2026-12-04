@@ -4465,7 +4465,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 118;
+    pub const SCHEMA: i32 = 119;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -22739,7 +22739,7 @@ fn store_size(bytes: u64) -> String {
 /// takes no copy before steps that are all named here. Each step is named
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
-const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118];
+const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
 fn only_adds(from: i32) -> bool {
@@ -24390,6 +24390,9 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
              CREATE INDEX IF NOT EXISTS stepped_calls_turn ON stepped_calls(turn);",
         )?;
     }
+    // 118 -> 119: a companion's spec may name the daemon's variables it
+    // keeps (`env_vars`), which an older daemon refuses. None did, so
+    // nothing changes. release/store_down.py takes it back.
 
     Ok(())
 }

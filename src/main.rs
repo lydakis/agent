@@ -697,6 +697,14 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+#[test]
+fn daemon_uses_a_single_thread_scheduler() {
+    assert_eq!(
+        runtime().unwrap().handle().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread
+    );
+}
+
 fn configuration(args: &[String]) -> Result<server::Configuration> {
     let mut store = None;
     let mut socket = None;

@@ -196,8 +196,8 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "companion",
         about: "Keep a command running for as long as the daemon runs, stop one, or list them",
-        usage: "companion (add NAME [--cwd DIR] [--env KEY=VALUE]... -- COMMAND [ARGS]... | rm NAME | ls)",
-        flags: "--cwd --env --pretty",
+        usage: "companion (add NAME [--cwd DIR] [--env KEY=VALUE]... [--env-var NAME]... -- COMMAND [ARGS]... | rm NAME | ls)",
+        flags: "--cwd --env --env-var --pretty",
         settings: "",
         startup: true,
     },
@@ -609,6 +609,10 @@ fn print_flags(flags: &str) {
             ),
             "--cwd" => ("DIR", "The folder a companion runs in"),
             "--env" => ("KEY=VALUE", "A variable a companion gets; repeat for more"),
+            "--env-var" => (
+                "NAME",
+                "A variable of the daemon's a companion keeps; with any, it gets only those and Codex's defaults; repeat for more",
+            ),
             "--writable" => (
                 "PATH",
                 "Another folder a workspace-write bot, or a sandboxed command, may change; repeat for more",
@@ -617,6 +621,10 @@ fn print_flags(flags: &str) {
             "--held" => (
                 "",
                 "Run while stdin stays open: once it closes, the call stops, its commands with it",
+            ),
+            "--workdir" => (
+                "DIR",
+                "The folder the call runs in and reads relative paths from; default here",
             ),
             "--outputs" => (
                 "PATH",
@@ -737,7 +745,7 @@ fn print_flags(flags: &str) {
                 "DURATION",
                 "A new bot's gated calls wait this long for a verdict, and its terminal reads for output, before the turn parks; default 2s",
             ),
-            _ => unreachable!("flag missing help"),
+            _ => unreachable!("{flag} has no help"),
         };
         println!(
             "  {:<28} {description}",
@@ -870,6 +878,7 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
                     | "--unix-socket"
                     | "--domain"
                     | "--env"
+                    | "--env-var"
                     | "--shell-exclude"
                     | "--protect"
                     | "--protect-existing"
@@ -1102,6 +1111,15 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_command_prints_its_help() {
+        // A flag with no help row panics, naming it.
+        for c in COMMANDS {
+            help(Some(c.name)).unwrap();
+        }
+        help(None).unwrap();
+    }
 
     #[test]
     fn durations_name_their_unit() {

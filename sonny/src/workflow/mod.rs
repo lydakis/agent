@@ -957,11 +957,16 @@ fn compose(dir: &Path, roles: &Path, role: Option<&str>) -> Result<Told, String>
         .map(|name| crate::project::profile(roles, name))
         .transpose()?;
     let composed = agent_client::policy::hiding(&agent_client::hidden::known(), || {
-        agent_client::policy::instructions(dir, role.as_ref(), &memory)
+        agent_client::policy::instructions_before(
+            dir,
+            role.as_ref(),
+            &memory,
+            crate::project::end_room(told_text()),
+        )
     })
     .map_err(|e| format!("{}: {e}", e.code()))?;
     Ok(Told {
-        instructions: format!("{}\n\n{}", composed.text, told_text()),
+        instructions: crate::project::ended(&composed.text, told_text()),
         model: role.as_ref().and_then(|role| role.model.clone()),
         sandbox: role.as_ref().and_then(|role| role.sandbox.clone()),
         disallowed_tools: role.as_ref().and_then(|role| role.disallowed_tools.clone()),
