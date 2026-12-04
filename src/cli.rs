@@ -196,8 +196,8 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "companion",
         about: "Keep a command running for as long as the daemon runs, stop one, or list them",
-        usage: "companion (add NAME [--cwd DIR] [--env KEY=VALUE]... -- COMMAND [ARGS]... | rm NAME | ls)",
-        flags: "--cwd --env --pretty",
+        usage: "companion (add NAME [--cwd DIR] [--env KEY=VALUE]... [--env-var NAME]... -- COMMAND [ARGS]... | rm NAME | ls)",
+        flags: "--cwd --env --env-var --pretty",
         settings: "",
         startup: true,
     },
@@ -609,6 +609,10 @@ fn print_flags(flags: &str) {
             ),
             "--cwd" => ("DIR", "The folder a companion runs in"),
             "--env" => ("KEY=VALUE", "A variable a companion gets; repeat for more"),
+            "--env-var" => (
+                "NAME",
+                "A variable of the daemon's a companion keeps; with any, it gets only those and Codex's defaults; repeat for more",
+            ),
             "--writable" => (
                 "PATH",
                 "Another folder a workspace-write bot, or a sandboxed command, may change; repeat for more",
@@ -874,6 +878,7 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
                     | "--unix-socket"
                     | "--domain"
                     | "--env"
+                    | "--env-var"
                     | "--shell-exclude"
                     | "--protect"
                     | "--protect-existing"
