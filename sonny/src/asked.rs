@@ -5,8 +5,10 @@
 //! decides; nothing here matches wording.
 //!
 //! The tree is the lead the calling agent's line leads to and every agent
-//! made under it (`--all`: every agent). Each history is read no further
-//! back than a week. The tool, and `--open`, read the week once and list
+//! made under it (`--all`: every agent). Of those, only the agents the
+//! daemon's audit trail says called `ask` this week are read: no other
+//! history holds a question of the week that is theirs. Each history is
+//! read no further back than a week. The tool, and `--open`, read the week once and list
 //! every question it holds, or every one still open; `sonny ask list`
 //! alone lists the newest [`LISTED`], and as node IDs grow along every
 //! history, an agent whose newest node is older than the last question
@@ -15,6 +17,7 @@
 use crate::asks::{Ask, Asked, State};
 use agent_client::Client;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 /// How many questions one call lists.
 const LISTED: usize = 20;
@@ -250,13 +253,15 @@ async fn newest(
     before: Option<i64>,
     kept_as: Kept,
 ) -> Result<(Vec<Found>, Option<i64>), String> {
-    // Newest history first, so the reading can stop at the first agent
-    // with nothing newer than what it keeps.
-    bots.retain(|bot| bot["head"].is_i64());
-    // Only the agents the audit trail says called the tool this week: no
-    // other history holds a question of the week.
+    // Only those that asked, newest history first, so the reading can
+    // stop at the first agent with nothing newer than what it keeps.
     let askers = askers(client).await?;
-    bots.retain(|bot| bot["bot_id"].as_i64().is_some_and(|id| askers.contains(&id)));
+    bots.retain(|bot| {
+        bot["head"].is_i64()
+            && bot["bot_id"]
+                .as_i64()
+                .is_some_and(|id| askers.contains(&id))
+    });
     bots.sort_by_key(|bot| std::cmp::Reverse(bot["head"].as_i64()));
     let mut kept: Vec<Found> = Vec::new();
     let mut more = false;
@@ -284,24 +289,29 @@ async fn newest(
     Ok((kept, next))
 }
 
-/// The agents whose rows in the audit trail say they called `ask` this
-/// week, by bot ID, read newest first a page at a time.
-async fn askers(client: &Client) -> Result<std::collections::HashSet<i64>, String> {
+/// The most rows one read of the audit trail returns.
+const AUDIT_PAGE: usize = 500;
+
+/// The agents that called `ask` this week, by bot ID, as their rows in
+/// the audit trail say: every call has one, a script's steps too, and
+/// the trail outlives a prune. A call that asked nothing, a list among
+/// them, has one as well, so its agent is read and holds none.
+async fn askers(client: &Client) -> Result<HashSet<i64>, String> {
     let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
     let since = now_ms() - LATELY_MS;
-    let mut askers = std::collections::HashSet::new();
+    let mut askers = HashSet::new();
     let mut before = Value::Null;
     loop {
         let page = client
             .request(
                 "audit",
-                json!({"tool": crate::asks::TOOL, "since_ms": since, "before": before, "limit": 500}),
+                json!({"tool": crate::asks::TOOL, "since_ms": since, "before": before,
+                    "limit": AUDIT_PAGE}),
             )
             .await
             .map_err(failed)?;
-        for row in page["rows"].as_array().into_iter().flatten() {
-            askers.extend(row["bot_id"].as_i64());
-        }
+        let rows = page["rows"].as_array().into_iter().flatten();
+        askers.extend(rows.filter_map(|row| row["bot_id"].as_i64()));
         before = page["next_before"].clone();
         if before.is_null() {
             return Ok(askers);
@@ -702,6 +712,32 @@ mod tests {
                         .collect();
                     json!({"nodes": nodes, "next_from": null})
                 }
+                // The agents with a row for an `ask` call of the week: each
+                // whose history makes one, itself or in a script's step,
+                // but one whose questions were copied from its source.
+                Some("audit") => {
+                    let week = (now_ms() - LATELY_MS - request["since_ms"].as_i64().unwrap_or(0))
+                        .abs()
+                        < 60_000;
+                    let asked = |(bot, held): &(Value, Vec<Held>)| {
+                        bot["copied"] != true
+                            && (held.iter())
+                                .any(|(.., entry)| entry.to_string().contains(r#""name":"ask""#))
+                    };
+                    let rows: Vec<Value> = (histories.iter())
+                        .filter(|held| request["tool"] == crate::asks::TOOL && week && asked(held))
+                        .map(|(bot, _)| json!({"bot_id": bot["bot_id"], "tool": "ask"}))
+                        .collect();
+                    json!({"rows": rows, "next_before": null})
+                }
+                // The steps a script ran, as its entry holds them.
+                Some("step_calls") => {
+                    let at = (held.map(|(_, h)| h.as_slice()).unwrap_or_default())
+                        .iter()
+                        .find(|(node, ..)| json!(node) == request["node"]);
+                    let steps = at.map(|(.., entry)| entry["held_steps"].clone());
+                    json!({"steps": steps.unwrap_or_default(), "next_after": null})
+                }
                 Some("history_items") => {
                     let wanted = request["nodes"].as_array().cloned().unwrap_or_default();
                     let items: Vec<Value> = (held.map(|(_, h)| h.as_slice()).unwrap_or_default())
@@ -814,6 +850,48 @@ mod tests {
             ("calc.lead", "ask:1/s")
         );
         assert_eq!(last.state, State::Answered("Keep 0.x".into()));
+    }
+
+    /// Only the agents the audit trail says asked are read: an agent whose
+    /// history holds a question copied from its source, which it never
+    /// asked, lists none.
+    #[tokio::test]
+    async fn only_the_agents_the_audit_trail_names_are_read() {
+        let bots = vec![
+            json!({"name": "calc.lead", "bot_id": 1, "head": 11}),
+            json!({"name": "calc.side", "bot_id": 2, "head": 31, "copied": true}),
+        ];
+        let histories = vec![
+            (bots[0].clone(), asking(10, 10, "a")),
+            (bots[1].clone(), asking(30, 30, "c")),
+        ];
+        let client = daemon_holding(histories).await;
+        for kept in [Kept::NEWEST, Kept::EVERY, Kept::OPEN] {
+            let (found, next) = newest(&client, bots.clone(), None, kept).await.unwrap();
+            let ids: Vec<&str> = found.iter().map(|f| f.ask.id.as_str()).collect();
+            assert_eq!((ids, next), (vec!["ask:10/a"], None), "{kept:?}");
+        }
+    }
+
+    /// A question a script asked, as a step of its call, is listed: the
+    /// step has its row in the audit trail, and its history keeps it.
+    #[tokio::test]
+    async fn a_question_a_script_asked_is_listed() {
+        let step = json!({"call_id": "run/1.1", "name": crate::asks::TOOL,
+            "arguments": arguments().to_string(), "output": "{}"});
+        let script = json!({"item": {"type": "function_call", "name": "run", "call_id": "run",
+            "arguments": "{}"}, "stepped": ["run"], "held_steps": [step]});
+        let output = json!({"item": {"type": "function_call_output", "call_id": "run",
+            "output": "done"}});
+        let bot = json!({"name": "calc.fix", "bot_id": 3, "head": 21});
+        let client = daemon_holding(vec![(
+            bot.clone(),
+            vec![(21, 20, output), (20, 20, script)],
+        )])
+        .await;
+        let (found, _) = newest(&client, vec![bot], None, Kept::OPEN).await.unwrap();
+        let ids: Vec<&str> = found.iter().map(|f| f.ask.id.as_str()).collect();
+        assert_eq!(ids, ["ask:20/run/1.1"]);
     }
 
     /// The person's answer to `ask`, picking `option`, as an entry.
