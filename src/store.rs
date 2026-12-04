@@ -1302,6 +1302,19 @@ impl Store {
     pub async fn woken(&self) {
         self.shared.woken().await
     }
+    /// The tool sets as of the last commit.
+    pub fn sets(&self) -> std::sync::Arc<crate::tools::Sets> {
+        self.shared.sets()
+    }
+    /// What `choice` over `own` resolves to with the tool sets as of the
+    /// last commit.
+    pub fn resolve(
+        &self,
+        choice: &crate::tools::Choice,
+        own: &crate::tools::ToolList,
+    ) -> Result<crate::tools::ToolList> {
+        self.shared.resolve(choice, own)
+    }
     /// Bot `id`'s identity, as its own requests are held to it: kept in
     /// memory once read, until a commit changes it or deletes the bot.
     pub async fn identity(&self, id: i64) -> Result<std::sync::Arc<Identity>> {
@@ -1826,6 +1839,8 @@ mod tests {
                             gate: None,
                             settings: Default::default(),
                             declared: None,
+                            sets: None,
+                            select: None,
                             request_id: None,
                             starts_line: false,
                             profile: None,
@@ -2001,6 +2016,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -2218,6 +2235,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,

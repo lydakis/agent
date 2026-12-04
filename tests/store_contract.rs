@@ -57,6 +57,8 @@ fn binding() -> Binding<'static> {
         gate: None,
         settings: Default::default(),
         declared: None,
+        sets: None,
+        select: None,
         request_id: None,
         starts_line: false,
         profile: None,
@@ -4312,6 +4314,8 @@ fn schema_78_counts_a_call_left_unanswered_before_the_upgrade_as_taken() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -6007,6 +6011,8 @@ fn declared_tools_pass_to_created_bots_and_forks_and_a_forks_allow_narrows_them(
             Some("/synthetic"),
             Binding {
                 declared: Some(&list(&leads)),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -6114,6 +6120,8 @@ fn a_tool_declared_for_some_generations_goes_that_far_down_and_no_further() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -6181,6 +6189,8 @@ fn a_call_is_taken_once_and_a_second_take_is_refused_so_it_never_runs_twice() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -6278,6 +6288,8 @@ fn waiting_calls_page_past_held_answers_and_an_answer_out_of_time_is_refused() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -6357,6 +6369,8 @@ fn a_reader_lists_waiting_calls_past_the_answers_the_writer_held_at_its_last_com
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -6445,6 +6459,8 @@ fn a_parked_answer_s_pictures_are_stored_once_its_result_is() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -12769,6 +12785,8 @@ fn a_declared_list_is_stored_once_and_let_go_when_no_bot_holds_it() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&list),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -12830,6 +12848,8 @@ fn a_bot_made_by_another_takes_one_stored_list() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&lead),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -12898,6 +12918,8 @@ fn schema_100_declared_tools_move_to_lists_by_digest() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&list),
+                sets: None,
+                select: None,
                 request_id: Some("once"),
                 starts_line: false,
                 profile: None,
@@ -20816,6 +20838,8 @@ fn a_waiting_step_ended_in_a_group_that_fails_is_told_of_once_one_commits() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run.clone()]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             ..binding()
         },
@@ -22440,6 +22464,8 @@ fn stepping_turn_under(db: &mut Database, gated: bool, settings: Settings) -> (i
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run.clone()]).unwrap()),
+            sets: None,
+            select: None,
             gate: gated.then_some(&gate),
             settings,
             ..binding()
@@ -22670,6 +22696,8 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             tools: &tools,
             ..binding()
@@ -24150,6 +24178,8 @@ fn a_lifted_answered_call_takes_its_answer_or_is_stopped_and_outlives_a_restart(
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -24288,6 +24318,8 @@ fn a_lifted_answered_call_keeps_its_time_steps_listing_and_audit_row() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run.clone()]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             ..binding()
         },
@@ -24764,6 +24796,8 @@ fn an_answered_call_s_end_is_told_once_its_group_commits() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -25156,6 +25190,8 @@ fn a_yielded_call_waits_on_its_answer_with_no_deadline() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![exec, quick]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -25430,6 +25466,8 @@ fn schema_109_names_a_lifted_tool_yields() {
                 Some("/synthetic"),
                 Binding {
                     declared: Some(declared),
+                    sets: None,
+                    select: None,
                     request_id: Some("once"),
                     starts_line: false,
                     profile: None,
@@ -25499,6 +25537,8 @@ fn schema_109_names_a_lifted_tool_yields() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&list),
+                sets: None,
+                select: None,
                 request_id: Some("once"),
                 starts_line: false,
                 profile: None,
@@ -25973,6 +26013,8 @@ fn stepping_bot(db: &mut Database, sandboxed: bool, rules: Option<agent_runtime:
         Binding {
             tools: &STEPPING,
             declared: Some(&ToolList::new(vec![run, start]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             settings,
             ..binding()

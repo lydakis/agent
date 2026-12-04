@@ -27,8 +27,8 @@ use agent_runtime::{
         Waiting, Wake, carry,
     },
     tools::{
-        ANSWERED_ARGUMENTS, DECLARED_BYTES, Declare, MAX_DECLARED, Outcome, Prepared, Registry,
-        ToolList, is_digest,
+        ANSWERED_ARGUMENTS, Choice, DECLARED_BYTES, Declare, MAX_DECLARED, Outcome, Prepared,
+        Registry, Select, ToolList, is_digest,
     },
 };
 use handles::{Completion, Handles, Waiter, now_ms};
@@ -128,7 +128,9 @@ impl Bound {
 /// canonical workspace; a submission names its bot twice. A refusal says no
 /// more, and may name what it refused. The event names the bot, the request
 /// or creator, a workspace and a model.
-fn admission_bound(command: &Command, id: &Value, deliveries: usize) -> Bound {
+/// `held` is the bytes of every tool set held, which a bot that follows
+/// them shows with its own tools.
+fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize) -> Bound {
     let (reply, named, reply_workspace, gates) = match command {
         // A fork answers with the copy's record, which repeats its source's
         // and so is bounded only as any reply is; its event and its first
@@ -161,10 +163,13 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize) -> Bound {
             declare,
             settings,
             profile,
+            sets,
+            select,
             ..
         } => (
             // A bot that takes its creator's declared tools shows them too,
-            // up to their bound.
+            // up to their bound, and those of the sets it follows, its
+            // own or its creator's, up to every set held.
             output::encoded_len(&(
                 id,
                 bot,
@@ -177,9 +182,19 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize) -> Bound {
                 compaction_model,
                 fallback,
                 profile,
+                sets,
+                select,
             ))
             .map(|bytes| {
                 bytes
+                    + held
+                    // The sets it names that no set holds, again; one made
+                    // by another takes its creator's choice, at most a
+                    // declared list's bytes, and those names again.
+                    + match created_by {
+                        Some(_) => 2 * DECLARED_BYTES,
+                        None => output::encoded_len(sets).unwrap_or(DECLARED_BYTES),
+                    }
                     + match declare {
                         // A digest's list is shown whole, as is the creator's.
                         Some(Declare::Digest(_)) | None => DECLARED_BYTES + 128,
@@ -399,8 +414,17 @@ enum Command {
         /// Tools the client declares: shown to the model after `tools`,
         /// never run, each call recorded with the tool's fixed result.
         /// Left out, a bot takes its creator's. The digest of a list the
-        /// daemon holds (a record's `declared_digest`) declares that list.
+        /// daemon holds (a record's `own_digest`, or a set's) declares that list.
         declare: Option<Declare>,
+        /// The tool sets it follows, by name and in order (`declare_set`).
+        /// Left out, a bot takes those its creator follows, but sets whose
+        /// followers do not pass them on.
+        sets: Option<Vec<String>>,
+        /// Which of its client tools, its sets' and its own, it takes:
+        /// `{"remove": [...]}` all but those, `[...]` exactly those, `null`
+        /// every one. Left out, a bot takes its creator's selection.
+        #[serde(default, deserialize_with = "present")]
+        select: Option<Option<Select>>,
         /// An idempotency key: resending the request with it gets the bot
         /// it made, `duplicate: true`, instead of `bot_exists`.
         request_id: Option<String>,
@@ -451,6 +475,12 @@ enum Command {
         /// The tools its client declares, replacing those it has, or the
         /// digest of a list the daemon holds; `[]` removes them.
         declare: Option<Declare>,
+        /// The tool sets it follows and its selection, as `create` takes
+        /// them, each replacing the bot's; `null` removes it.
+        #[serde(default, deserialize_with = "present")]
+        sets: Option<Option<Vec<String>>>,
+        #[serde(default, deserialize_with = "present")]
+        select: Option<Option<Select>>,
         /// `create`'s settings, by its names: each one given replaces the
         /// bot's, `null` puts it back to its default, and the rest stay.
         /// `sandbox` given puts `writable`, `network`, `unix_sockets` and
@@ -468,6 +498,21 @@ enum Command {
         #[serde(default, deserialize_with = "present")]
         profile: Option<Option<String>>,
     },
+    /// Declare a tool set: `tools`, as `declare` takes them (the list, or
+    /// the digest of one the daemon holds), under the name `set`, replacing
+    /// the set of that name; `[]` removes it. Every bot that follows the set
+    /// has its tools from its next turn, with no write to any bot; a turn
+    /// running meanwhile keeps those it was shown. The same tools again
+    /// change nothing. `inherit: false` keeps the set from the bots its
+    /// followers make.
+    DeclareSet {
+        set: String,
+        tools: Declare,
+        #[serde(default = "inherits")]
+        inherit: bool,
+    },
+    /// Every tool set the daemon holds: its name, digest and tools' names.
+    Sets,
     /// Summarize a bot's context with its compaction instructions before
     /// its next model call: a running turn's next round boundary, or an
     /// idle bot's next turn. Everything older than the newest boundary is
@@ -1299,6 +1344,7 @@ impl Command {
         matches!(
             self,
             Command::Inspect { .. }
+                | Command::Sets
                 | Command::Approvals { .. }
                 | Command::Bots { .. }
                 | Command::Turns { .. }
@@ -1413,6 +1459,8 @@ impl Command {
             | Command::Hello { .. }
             | Command::ProviderModels
             | Command::Tools
+            | Command::DeclareSet { .. }
+            | Command::Sets
             | Command::Bots { .. }
             | Command::Shutdown { .. }
             | Command::Pause { .. }
@@ -1482,6 +1530,8 @@ impl Command {
             Command::Hello { .. } => "hello",
             Command::ProviderModels => "provider_models",
             Command::Tools => "tools",
+            Command::DeclareSet { .. } => "declare_set",
+            Command::Sets => "sets",
             Command::Bots { .. } => "bots",
             Command::Shutdown { .. } => "shutdown",
             Command::Pause { .. } => "pause",
@@ -2096,6 +2146,18 @@ struct Configure {
     approve_expire_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declare: Option<Declare>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sets: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    select: Option<Option<Select>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<serde_json::Map<String, Value>>,
     #[serde(
@@ -2138,6 +2200,8 @@ impl Configure {
             && self.approver.is_none()
             && self.approve_expire_ms.is_none()
             && self.declare.is_none()
+            && self.sets.is_none()
+            && self.select.is_none()
             && self.fallback.is_none()
             && self.compaction_instructions.is_none()
             && self.compaction_model.is_none()
@@ -2179,6 +2243,8 @@ impl Configure {
         newer!(
             instructions,
             declare,
+            sets,
+            select,
             fallback,
             compaction_instructions,
             compaction_model,
@@ -2188,6 +2254,10 @@ impl Configure {
     }
 }
 
+/// A set's followers pass it on unless it says otherwise.
+fn inherits() -> bool {
+    true
+}
 /// A field given as `null` deserializes to `Some(None)`, apart from one
 /// left out, which `default` makes `None`.
 fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
@@ -4381,6 +4451,8 @@ impl Service {
         };
         match command {
             Command::Configure { .. } => return refuse("configure a bot"),
+            // A set reaches every bot that follows it, whoever made it.
+            Command::DeclareSet { .. } => return refuse("declare a tool set"),
             Command::Answer { .. } => return refuse("answer an approval"),
             Command::ServeApprovals { .. } | Command::RenewApprovals { .. } => {
                 return refuse("serve approvals");
@@ -4485,6 +4557,8 @@ impl Service {
                 created_by,
                 created_by_id,
                 declare,
+                sets,
+                select,
                 starts_line,
                 ..
             } => {
@@ -4493,6 +4567,12 @@ impl Service {
                 // sandbox, or a confined bot could make a line without end.
                 if *starts_line {
                     return refuse("start a line");
+                }
+                // It follows its creator's sets as they are: naming,
+                // dropping or ordering them could bring back a tool a later
+                // set replaced, or name a set before it exists.
+                if sets.is_some() {
+                    return refuse("name the tool sets of a bot it makes");
                 }
                 self.find_declared(declare).await?;
                 if (declare.iter())
@@ -4504,8 +4584,9 @@ impl Service {
                 // Without its own list, a bot takes the tools its creator
                 // passes on, a generation fewer: none a client answers that
                 // the caller may not call.
+                let mut passed: Vec<_> = Vec::new();
                 if declare.is_none() {
-                    let passed: Vec<_> = (me.declared.iter())
+                    passed = (me.own().iter())
                         .filter(|own| own.inherit.passes())
                         .map(|own| agent_runtime::tools::Declared {
                             inherit: own.inherit.passed(),
@@ -4513,9 +4594,55 @@ impl Service {
                         })
                         .collect();
                     if passed.iter().any(|tool| !passes(tool)) {
-                        *declare = Some(Declare::Held(ToolList::new(
-                            passed.into_iter().filter(|tool| passes(tool)).collect(),
-                        )?));
+                        passed.retain(|tool| passes(tool));
+                        *declare = Some(Declare::Held(ToolList::new(passed.clone())?));
+                    }
+                }
+                // What it will have of its creator's sets and its own list
+                // must be what the caller may pass on: a selection given
+                // only narrows. Taken as the creator's, it keeps none the
+                // caller may not call, as an exact list.
+                if !me.choice().sets.is_empty() || select.is_some() {
+                    // Its own list as it will have it: its creator's passed
+                    // on, a generation fewer, without its own.
+                    let own = match declare.as_ref().map(Declare::tools) {
+                        Some(tools) => tools.to_vec(),
+                        None => passed,
+                    };
+                    let held = self.store.sets();
+                    let mut choice = Choice {
+                        sets: (me.choice().sets.iter())
+                            .filter(|name| held.get(name).is_none_or(|set| set.inherit))
+                            .cloned()
+                            .collect(),
+                        select: me.choice().select.clone(),
+                    };
+                    if let Some(given) = select {
+                        choice.select = given.clone();
+                    }
+                    // A choice not resolved before copies and hashes every
+                    // tool it takes, up to a set's bytes for each set: done
+                    // off the runtime thread, as the store does.
+                    let store = self.store.clone();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        store.resolve(&choice, &ToolList::new(own)?)
+                    })
+                    .await
+                    .map_err(|_| Error::new("storage_error"))??;
+                    if resolved.iter().any(|tool| !passes(tool)) {
+                        // An exact list, which names each tool it keeps, is
+                        // refused; a selection that only removes keeps, as
+                        // a bot made without one does, those the caller
+                        // may pass on.
+                        if matches!(select, Some(Some(Select::Only(_)))) {
+                            return refuse("select a tool a client answers that it can't pass on");
+                        }
+                        *select = Some(Some(Select::Only(
+                            (resolved.iter())
+                                .filter(|tool| passes(tool))
+                                .map(|tool| tool.name.clone())
+                                .collect(),
+                        )));
                     }
                 }
                 folders.extend(workspace.clone());
@@ -4688,7 +4815,11 @@ impl Service {
             } => self.hub.deliveries(bot, session),
             _ => 0,
         };
-        admission_bound(command, id, deliveries)
+        let held = match command {
+            Command::Create { .. } => self.store.sets().bytes(),
+            _ => 0,
+        };
+        admission_bound(command, id, deliveries, held)
     }
 
     /// Whether a request must wait for queued admissions to be answered
@@ -5909,20 +6040,20 @@ impl Service {
     }
 
     /// The list a `declare` names, found and checked once: tools are
-    /// checked and named by their digest, and a digest is the list in use
-    /// or the store's (`tool_list_unknown` for one no bot holds now).
+    /// checked and named by their digest, and a digest is a list the store
+    /// holds, a bot's own or a set's (`tool_list_unknown` for one no bot
+    /// or set holds now), the same whether or not it is in use.
     async fn find_declared(&self, declare: &mut Option<Declare>) -> Result<()> {
         let list = match declare.take() {
             None => return Ok(()),
-            Some(Declare::Digest(digest)) => match ToolList::in_use(&digest) {
-                Some(list) => list,
-                None if !is_digest(&digest) => return fail_with("tool_list_unknown", digest),
-                None => {
-                    (self.store)
-                        .read("tool_list", move |db| db.tool_list(&digest))
-                        .await?
-                }
-            },
+            Some(Declare::Digest(digest)) if !is_digest(&digest) => {
+                return fail_with("tool_list_unknown", digest);
+            }
+            Some(Declare::Digest(digest)) => {
+                (self.store)
+                    .read("tool_list", move |db| db.stored_list(&digest))
+                    .await?
+            }
             Some(other) => other.into_list()?,
         };
         *declare = Some(Declare::Held(list));
@@ -6026,12 +6157,21 @@ impl Service {
             approver,
             approve_expire_ms,
             declare,
+            sets,
+            select,
             settings,
             fallback,
             compaction_instructions,
             compaction_model,
             profile,
         } = change;
+        // Names, checked as names: a set or tool not held yet is kept, and
+        // gives the bot nothing until it is.
+        Choice {
+            sets: sets.clone().flatten().unwrap_or_default(),
+            select: select.clone().flatten(),
+        }
+        .validate()?;
         if effort.is_some() && model.is_none() {
             return fail_with("invalid_effort", "effort goes with model");
         }
@@ -6203,9 +6343,21 @@ impl Service {
                     let trial = running.is_some();
                     let write = move |db: &mut agent_runtime::store::Database| {
                         let mut changed: Vec<String> = Vec::new();
-                        // First: the changes that may be refused here.
+                        // What it follows first, so a gate given with it is
+                        // checked against the tools it will have.
+                        if (sets.is_some() || select.is_some())
+                            && db.set_choice(
+                                &bot_name,
+                                Some(id),
+                                sets.as_ref().map(Option::as_deref),
+                                select.as_ref().map(Option::as_ref),
+                            )?
+                        {
+                            changed.push("choice".into());
+                        }
+                        // Then the changes that may be refused here.
                         if let Some(gate) = gate
-                            && db.set_gate(&bot_name, Some(id), gate, declare.as_deref())?
+                            && db.set_gate(&bot_name, Some(id), gate, declare.as_ref())?
                         {
                             changed.push("gates".into());
                         }
@@ -6881,10 +7033,17 @@ impl Service {
                 approve_expire_ms,
                 mut settings,
                 declare,
+                sets,
+                select,
                 request_id,
                 starts_line,
                 profile,
             } => {
+                Choice {
+                    sets: sets.clone().unwrap_or_default(),
+                    select: select.clone().flatten(),
+                }
+                .validate()?;
                 if budget_tokens == Some(0) {
                     return fail_with("invalid_budget", "budget_tokens must be at least 1");
                 }
@@ -7014,6 +7173,8 @@ impl Service {
                                 gate: gate.as_ref(),
                                 settings: *settings,
                                 declared: declare.as_ref(),
+                                sets: sets.as_deref(),
+                                select: select.as_ref().map(Option::as_ref),
                                 request_id: request_id.as_deref(),
                                 starts_line,
                                 profile: profile.as_deref(),
@@ -7309,6 +7470,8 @@ impl Service {
                 approver,
                 approve_expire_ms,
                 declare,
+                sets,
+                select,
                 settings,
                 fallback,
                 compaction_instructions,
@@ -7323,6 +7486,8 @@ impl Service {
                     approver,
                     approve_expire_ms,
                     declare,
+                    sets,
+                    select,
                     settings,
                     fallback,
                     compaction_instructions,
@@ -7430,6 +7595,26 @@ impl Service {
                         Ok(serde_json::to_value(db.inspect_held(&bot, bot_id)?)?)
                     }))
                     .await
+                })
+            }
+            Command::DeclareSet {
+                set,
+                tools,
+                inherit,
+            } => {
+                let mut declare = Some(tools);
+                self.find_declared(&mut declare).await?;
+                let list = (declare.map(Declare::into_list).transpose()?).unwrap_or_default();
+                store
+                    .op("declare_set", move |db| {
+                        db.declare_set(&set, &list, inherit)
+                    })
+                    .await
+            }
+            Command::Sets => {
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    reader.read("sets", move |db| Ok(db.tool_sets())).await
                 })
             }
             Command::Tools => {
@@ -9957,6 +10142,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -10161,6 +10348,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -10429,6 +10618,8 @@ mod tests {
             gate: None,
             settings: Default::default(),
             declared: None,
+            sets: None,
+            select: None,
             request_id: None,
             starts_line: false,
             profile: None,
@@ -10493,6 +10684,8 @@ mod tests {
             gate: None,
             settings: Default::default(),
             declared: None,
+            sets: None,
+            select: None,
             request_id: None,
             starts_line: false,
             profile: None,
@@ -10768,6 +10961,8 @@ mod tests {
                                 gate: None,
                                 settings: Default::default(),
                                 declared: None,
+                                sets: None,
+                                select: None,
                                 request_id: None,
                                 starts_line: false,
                                 profile: None,
@@ -11375,6 +11570,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -11465,6 +11662,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -11896,6 +12095,8 @@ mod tests {
             approve_expire_ms: None,
             settings: Box::default(),
             declare: None,
+            sets: None,
+            select: None,
             request_id: None,
             starts_line: false,
             profile: None,
@@ -13392,8 +13593,42 @@ mod tests {
         // A creator carrying every gate a bot may, each at its limits, which
         // the command creating its child does not show.
         let tools = ["echo".to_owned()];
+        // And following three sets, each as large as a list may be,
+        // escaped in JSON, which its child takes without naming them.
+        let named: Vec<String> = (0..3).map(|i| format!("{i}{}", "s".repeat(63))).collect();
+        // Then sets no one holds, as many as a choice may name, which it
+        // shows twice: as it chose them and as missing.
+        let mut chosen = named.clone();
+        for n in 0.. {
+            chosen.push(format!("m{n:063}"));
+            if serde_json::to_vec(&json!({ "sets": chosen }))
+                .unwrap()
+                .len()
+                > DECLARED_BYTES
+            {
+                chosen.pop();
+                break;
+            }
+        }
         let parent = store
             .call(move |db| {
+                for set in &named {
+                    let mut tools = Vec::new();
+                    for n in 0.. {
+                        let tool: agent_runtime::tools::Declared = serde_json::from_value(
+                            json!({"name": format!("t{n}"), "description": "\u{1}".repeat(1000),
+                                "parameters": {"type": "object"}}),
+                        )
+                        .unwrap();
+                        tools.push(tool);
+                        if serde_json::to_vec(&tools).unwrap().len() > DECLARED_BYTES {
+                            tools.pop();
+                            break;
+                        }
+                    }
+                    let list = agent_runtime::tools::ToolList::new(tools).unwrap();
+                    db.declare_set(set, &list, true).unwrap();
+                }
                 let mut creator: Option<Bot> = None;
                 for i in 0..MAX_GATES {
                     let gate = Gate {
@@ -13421,6 +13656,8 @@ mod tests {
                             gate: Some(&gate),
                             settings: Default::default(),
                             declared: None,
+                            sets: (i == 0).then_some(chosen.as_slice()),
+                            select: None,
                             request_id: None,
                             starts_line: false,
                             profile: None,
@@ -13447,7 +13684,7 @@ mod tests {
             *created_by_id = Some(parent.bot_id);
         }
         for command in [create, submit("Bot", "r1"), child] {
-            let bound = admission_bound(&command, &id, 1);
+            let bound = admission_bound(&command, &id, 1, store.sets().bytes());
             let (Command::Create { bot, .. } | Command::Submit { bot, .. }) = &command else {
                 unreachable!()
             };
@@ -13710,6 +13947,8 @@ mod tests {
                         gate: Some(&gate),
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
