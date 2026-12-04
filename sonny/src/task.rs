@@ -1000,10 +1000,13 @@ fn told(
     };
     // The memory of the lead's project, wherever the task works.
     let memory = agent_client::policy::memory_indexes(lead).map_err(|e| e.to_string())?;
-    let composed = agent_client::policy::hiding(&agent_client::hidden::known(), || {
-        agent_client::policy::instructions(dir, role.as_ref().filter(|r| !told_after(r)), &memory)
-    })
-    .map_err(|e| format!("{}: {e}", e.code()))?;
+    let instructions = crate::project::composed_as_task(
+        dir,
+        roles,
+        info,
+        role.as_ref().filter(|r| !told_after(r)),
+        &memory,
+    )?;
     let mut added = Vec::new();
     if let Some(role) = &role {
         if let Some(model) = role.model.as_ref().filter(|_| !named("--model")) {
@@ -1013,10 +1016,7 @@ fn told(
             added.extend(["--tools".to_owned(), tools.join(",")]);
         }
     }
-    added.extend([
-        "--instructions".to_owned(),
-        crate::project::as_task(roles, info, &composed.text)?,
-    ]);
+    added.extend(["--instructions".to_owned(), instructions]);
     kept.extend(added);
     // What it goes without is its role's, or with none named, the task
     // profile's, which it is told and runs as.
