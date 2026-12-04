@@ -91,7 +91,7 @@ fn home() -> Option<PathBuf> {
 }
 
 /// Where the machines linked here keep their sockets and what they lend.
-fn here() -> Option<PathBuf> {
+pub(crate) fn here() -> Option<PathBuf> {
     Some(home()?.join(".agent/links"))
 }
 
@@ -236,24 +236,6 @@ fn machines_in(dir: &Path) -> Vec<Machine> {
         .collect();
     machines.sort_by(|a, b| a.name.cmp(&b.name));
     machines
-}
-
-/// What the machines linked here lend, as one stamp: it changes when one
-/// comes, goes or lends otherwise.
-pub fn stamp() -> Vec<(String, std::time::SystemTime)> {
-    let Some(dir) = here() else {
-        return Vec::new();
-    };
-    let mut stamp: Vec<(String, std::time::SystemTime)> =
-        (std::fs::read_dir(dir).into_iter().flatten().flatten())
-            .filter_map(|entry| {
-                let name = entry.file_name().to_str()?.to_owned();
-                name.ends_with(".json").then_some(())?;
-                Some((name, entry.metadata().ok()?.modified().ok()?))
-            })
-            .collect();
-    stamp.sort();
-    stamp
 }
 
 /// When `machine` last said a word here, in milliseconds.

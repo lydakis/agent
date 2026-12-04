@@ -4140,6 +4140,50 @@ mod tests {
         assert!(text.contains("more tools are in `ALL_TOOLS`."));
     }
 
+    /// A linked machine's file rewritten with what its agents' tools don't
+    /// show, as its address on each reconnect, leaves `exec` as it was, so
+    /// the tool host starts no pass over every agent for it; a tool it
+    /// lends added changes it.
+    #[test]
+    fn a_machine_rewritten_with_what_exec_does_not_show_leaves_it_alone() {
+        let lent = |tools: usize| -> BTreeMap<String, crate::link::Lent> {
+            let tool =
+                |n: usize| json!({"name": format!("note_{n}"), "inputSchema": {"type": "object"}});
+            let lent = crate::link::Lent {
+                description: Some("Notes".into()),
+                tools: (0..tools).map(tool).collect(),
+            };
+            [("notes".to_owned(), lent)].into()
+        };
+        let machine = |from: &str, build: Value, tools: usize| crate::link::Machine {
+            name: "mac".into(),
+            id: Some(from.into()),
+            from: Some(from.into()),
+            build,
+            servers: lent(tools),
+            ..Default::default()
+        };
+        let described = |machine: crate::link::Machine| {
+            description(
+                &Servers::new(),
+                &BTreeMap::new(),
+                &[machine],
+                &[],
+                false,
+                true,
+            )
+        };
+        let first = described(machine("10.0.0.1", json!({"version": "0.12.1"}), 10));
+        assert_eq!(
+            described(machine("10.0.0.2", json!({"version": "0.12.2"}), 10)),
+            first
+        );
+        assert_ne!(
+            described(machine("10.0.0.1", json!({"version": "0.12.1"}), 11)),
+            first
+        );
+    }
+
     #[test]
     fn cut_keeps_whole_characters() {
         assert_eq!(cut("short", 10), "short");
