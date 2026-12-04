@@ -171,9 +171,10 @@ struct Options {
     settings: serde_json::Map<String, Value>,
     settings_flags: Vec<String>,
     positional: Vec<String>,
-    /// A companion's folder and variables.
+    /// A companion's folder and variables, and the daemon's it keeps.
     cwd: Option<PathBuf>,
     env: Vec<String>,
+    env_vars: Vec<String>,
     /// The `--store` and `--socket` flags, shell-quoted, that reach this
     /// daemon from any shell; empty when both are the defaults.
     target: String,
@@ -255,6 +256,7 @@ fn parse(args: &[String]) -> Result<Options> {
         positional: Vec::new(),
         cwd: None,
         env: Vec::new(),
+        env_vars: Vec::new(),
         target: String::new(),
     };
     let mut iter = args.iter();
@@ -297,6 +299,7 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--socket" => socket = Some(PathBuf::from(value)),
                     "--cwd" => options.cwd = Some(std::path::absolute(&value)?),
                     "--env" => options.env.push(value),
+                    "--env-var" => options.env_vars.push(value),
                     "--provider" => {
                         options.providers.push(value);
                         options.providers_explicit = true;
@@ -3227,13 +3230,19 @@ fn companion(options: &Options) -> Result<i32> {
                         .ok_or(Error::with("usage", "--cwd needs a UTF-8 path"))
                 })
                 .transpose()?;
-            json!({"add": {"name": name, "command": command,
-                "args": options.positional[3..], "env": env, "cwd": cwd}})
+            let mut add = json!({"name": name, "command": command,
+                "args": options.positional[3..], "env": env, "cwd": cwd});
+            if !options.env_vars.is_empty() {
+                add["env_vars"] = json!(options.env_vars);
+            }
+            json!({"add": add})
         }
         _ => return usage(),
     };
-    if !request["add"].is_object() && (options.cwd.is_some() || !options.env.is_empty()) {
-        return fail_with("usage", "--cwd and --env go with companion add");
+    if !request["add"].is_object()
+        && (options.cwd.is_some() || !options.env.is_empty() || !options.env_vars.is_empty())
+    {
+        return fail_with("usage", "--cwd, --env and --env-var go with companion add");
     }
     let mut connection = ensure_daemon(options)?;
     let answer = connection.request("companions", request)?;

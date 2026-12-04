@@ -8,6 +8,8 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    119 -> 118  companions no longer name the daemon's variables they
+                keep; each gets the daemon's whole environment again
     118 -> 117  the steps scripts ran, kept with their calls, go; the
                 model's history and the audit trail stay as they are
     117 -> 116  calls sandboxed commands made of their agents' tools go,
@@ -67,7 +69,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 118
+NEWEST = 119
 OLDEST = 106
 
 
@@ -121,6 +123,14 @@ def unpacked_file():
     except ImportError:
         return None
     return lambda path: zstandard.open(path, "rb")
+
+
+def back_119(conn):
+    """Companions no longer name the daemon's variables they keep, which
+    118 refuses: each gets the daemon's whole environment, as every
+    companion did."""
+    run(conn, "UPDATE companions SET spec=json_remove(spec,'$.env_vars')"
+              " WHERE json_type(spec,'$.env_vars') IS NOT NULL")
 
 
 def back_118(conn):
@@ -267,7 +277,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):

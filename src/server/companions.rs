@@ -24,6 +24,22 @@ const HEALTHY: Duration = Duration::from_secs(60);
 /// How long a stopped companion has after SIGTERM before SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
 const NAME_BYTES: usize = 64;
+/// What a companion that names the daemon's variables it keeps gets of the
+/// daemon's environment besides those: Codex's `DEFAULT_ENV_VARS` for an
+/// MCP server it starts (codex-rs/rmcp-client/src/utils.rs).
+const DEFAULT_ENV_VARS: &[&str] = &[
+    "HOME",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "USER",
+    "__CF_USER_TEXT_ENCODING",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+];
 
 /// What a companion runs: a command and its arguments, as `exec` takes
 /// them, with variables over the daemon's own and a folder to run in.
@@ -35,6 +51,11 @@ pub struct Spec {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The only variables of the daemon's it gets, besides
+    /// [`DEFAULT_ENV_VARS`], as Codex's `env_vars` for an MCP server;
+    /// without it, all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_vars: Option<Vec<String>>,
     pub cwd: Option<String>,
 }
 
@@ -48,6 +69,8 @@ pub struct Added {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_vars: Option<Vec<String>>,
     pub cwd: Option<String>,
 }
 
@@ -57,6 +80,7 @@ impl Added {
             command: self.command,
             args: self.args,
             env: self.env,
+            env_vars: self.env_vars,
             cwd: self.cwd,
         };
         (self.name, spec)
@@ -83,9 +107,8 @@ impl Spec {
         if self.command.is_empty() {
             return refuse("command is empty".into());
         }
-        if let Some(key) = self
-            .env
-            .keys()
+        if let Some(key) = (self.env.keys())
+            .chain(self.env_vars.iter().flatten())
             .find(|key| key.is_empty() || key.contains(['=', '\0']))
         {
             return refuse(format!("{key:?} is not a variable name"));
@@ -244,7 +267,8 @@ impl Companions {
         let kept = self.kept.get(name)?;
         let status = kept.status.lock().unwrap_or_else(|e| e.into_inner());
         let mut shown = json!({"name": name, "command": kept.spec.command,
-            "args": kept.spec.args, "env": kept.spec.env, "cwd": kept.spec.cwd,
+            "args": kept.spec.args, "env": kept.spec.env, "env_vars": kept.spec.env_vars,
+            "cwd": kept.spec.cwd,
             "running": status.pid.is_some(), "pid": status.pid,
             "started_ms": status.started_ms, "restarts": status.restarts,
             "last_exit": status.last_exit});
@@ -357,8 +381,19 @@ impl Run {
             .map_err(|e| format!("{}: {e}", self.log.display()))?;
         let log = log.into_std().await;
         let mut command = tokio::process::Command::new(&self.spec.command);
+        command.args(&self.spec.args);
+        // Naming the daemon's variables it gets, it gets only those and
+        // Codex's defaults, each the daemon has; the rest go over them.
+        if let Some(names) = &self.spec.env_vars {
+            command.env_clear();
+            let names = (DEFAULT_ENV_VARS.iter().copied()).chain(names.iter().map(String::as_str));
+            for name in names {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+        }
         command
-            .args(&self.spec.args)
             .envs(self.environment.iter().map(|(k, v)| (k, v)))
             .env("AGENT_COMPANION", &self.name)
             .envs(&self.spec.env)
@@ -422,6 +457,7 @@ mod tests {
             command: command.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
             env: BTreeMap::new(),
+            env_vars: None,
             cwd: None,
         }
     }
@@ -442,6 +478,14 @@ mod tests {
         let mut bad = spec("sonny", &[]);
         bad.env.insert("A=B".into(), "1".into());
         assert!(bad.check("x").is_err());
+        for name in ["", "A=B", "A\0"] {
+            let mut bad = spec("sonny", &[]);
+            bad.env_vars = Some(vec![name.into()]);
+            assert!(bad.check("x").is_err(), "{name:?}");
+        }
+        let mut named = spec("sonny", &[]);
+        named.env_vars = Some(vec!["SSH_AUTH_SOCK".into()]);
+        assert!(named.check("x").is_ok());
     }
 
     async fn until(what: impl Fn() -> bool) {
@@ -559,6 +603,66 @@ mod tests {
         assert_eq!(mode(&folder), 0o700);
         assert_eq!(mode(&folder.join("quiet.log")), 0o600);
         companions.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_companion_that_names_the_variables_it_keeps_gets_only_those() {
+        let dir = std::env::temp_dir().join(format!("companions-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two of this process's variables, as the daemon's: one named, one not.
+        let mut others = std::env::vars().map(|(name, _)| name).filter(|name| {
+            !DEFAULT_ENV_VARS.contains(&name.as_str())
+                && !name.starts_with("AGENT_")
+                && std::env::var(name).is_ok_and(|value| !value.contains('\n'))
+        });
+        let (kept, dropped) = (others.next().unwrap(), others.next().unwrap());
+        let environment = vec![("AGENT_SOCKET".into(), "/s".into())];
+        let mut companions = Companions::new(&dir.join("state.sqlite"), environment, true);
+        // What each was started with, one variable a line, once it exits.
+        let seen = |name: &str| -> BTreeMap<String, String> {
+            let log = dir.join(format!("state.sqlite.companions/{name}.log"));
+            (std::fs::read_to_string(log).unwrap().lines())
+                .filter_map(|line| line.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        };
+        let mut named = spec("env", &[]);
+        named.env_vars = Some(vec![kept.clone(), "AGENT_NEVER_SET_ANYWHERE".into()]);
+        named.env.insert("TZ".into(), "UTC0".into());
+        companions.keep("named", named);
+        let mut whole = spec("env", &[]);
+        whole.env.insert("TZ".into(), "UTC0".into());
+        companions.keep("whole", whole);
+        for name in ["named", "whole"] {
+            until(|| !companions.shown(name).unwrap()["last_exit"].is_null()).await;
+        }
+        assert_eq!(
+            companions.shown("named").unwrap()["env_vars"],
+            json!([kept, "AGENT_NEVER_SET_ANYWHERE"])
+        );
+        assert!(companions.shown("whole").unwrap()["env_vars"].is_null());
+        companions.stop().await;
+        let named = seen("named");
+        let allowed: Vec<&str> = (DEFAULT_ENV_VARS.iter().copied())
+            .chain([kept.as_str(), "AGENT_SOCKET", "AGENT_COMPANION"])
+            .collect();
+        assert!(
+            named.keys().all(|name| allowed.contains(&name.as_str())),
+            "{named:?}"
+        );
+        assert_eq!(named.get(&kept), std::env::var(&kept).ok().as_ref());
+        assert_eq!(named.get("PATH"), std::env::var("PATH").ok().as_ref());
+        assert_eq!(named["AGENT_SOCKET"], "/s");
+        assert_eq!(named["AGENT_COMPANION"], "named");
+        // The spec's own go last.
+        assert_eq!(named["TZ"], "UTC0");
+        // Without the list, the daemon's whole environment, as before.
+        let whole = seen("whole");
+        assert_eq!(whole.get(&dropped), std::env::var(&dropped).ok().as_ref());
+        assert_eq!(whole.get(&kept), std::env::var(&kept).ok().as_ref());
+        assert_eq!(whole["TZ"], "UTC0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -216,7 +216,7 @@ The daemon a client starts on the store beside them (`~/.agent/state.sqlite`) re
 A companion is a command the daemon keeps running for as long as it runs: a client's helper that agents wait on, such as Sonny's lookout, tool host, or reviewer, so it lives as long as the daemon whoever started either. The daemon knows nothing of what one is.
 
 ```sh
-agent companion add NAME [--cwd DIR] [--env KEY=VALUE]... -- COMMAND [ARGS]...
+agent companion add NAME [--cwd DIR] [--env KEY=VALUE]... [--env-var NAME]... -- COMMAND [ARGS]...
 agent companion rm NAME
 agent companion ls
 ```
@@ -224,10 +224,10 @@ agent companion ls
 - `add` keeps the companion in the store under `NAME` (1 to 64 letters, digits, `.`, `_`, or `-`, not starting with `.`) and starts it now; every later daemon on that store starts it once it listens. The same spec again changes nothing (`changed: false`); another spec under the name replaces the old one, which is stopped first.
 - `rm` stops and forgets one (`removed: false` when there was none).
 - `ls` lists them, as `stats` does under `companions`, each with its spec, `running`, `pid`, `started_ms`, `restarts`, and `last_exit` (`code` and `signal`, or `spawn_failed` with why, and `at_ms`).
-- Each runs in its own process group with the daemon's environment, its `--env` over that, and `AGENT_STORE`, `AGENT_SOCKET`, `AGENT_BIN`, and `AGENT_COMPANION` (its name), never a bot shell's marks. Its stdin is empty and its output goes to `STORE.companions/NAME.log`.
+- Each runs in its own process group with the daemon's environment, its `--env` over that, and `AGENT_STORE`, `AGENT_SOCKET`, `AGENT_BIN`, and `AGENT_COMPANION` (its name), never a bot shell's marks. One given any `--env-var` gets only those of the daemon's variables, and the ones Codex keeps for an MCP server it starts (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `USER`, `__CF_USER_TEXT_ENCODING`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `TZ`), each the daemon has, as Codex's `env_vars`; `AGENT_*` and `--env` still go over them. Its stdin is empty and its output goes to `STORE.companions/NAME.log`.
 - One that exits starts again after 1 s, the wait doubling up to 60 s while it keeps exiting within a minute of starting. The daemon's shutdown stops each with `SIGTERM` to its group, then `SIGKILL` after 5 s.
 - A companion's own sessions keep no daemon from `--idle-exit`, and a daemon on stdio, with no socket to reach it on, runs none.
-- The protocol request is `companions` with `add` (`name`, `command`, `args`, `env`, `cwd`), `remove` (a name), or neither. A sandboxed bot's commands may not make one, since a companion runs as the daemon does.
+- The protocol request is `companions` with `add` (`name`, `command`, `args`, `env`, `env_vars`, `cwd`), `remove` (a name), or neither. A sandboxed bot's commands may not make one, since a companion runs as the daemon does.
 
 ## Connection and startup
 

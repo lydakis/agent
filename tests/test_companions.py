@@ -26,9 +26,9 @@ class CompanionTests(ModelFixture):
         self.addCleanup(lambda: subprocess.run([str(self.binary), 'shutdown', '--store', str(self.store)],
                                                env=clean_env(), capture_output=True, timeout=35))
 
-    def agent(self, *args, check=True):
-        result = subprocess.run([str(self.binary), *args], env=clean_env(), capture_output=True, text=True,
-                                timeout=30, cwd=self.path)
+    def agent(self, *args, check=True, env=None):
+        result = subprocess.run([str(self.binary), *args], env={**clean_env(), **(env or {})},
+                                capture_output=True, text=True, timeout=30, cwd=self.path)
         if check:
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         return result
@@ -105,6 +105,27 @@ class CompanionTests(ModelFixture):
                    'sh', '-c', 'python3 -c "$ASKER"; exit 1')
         self.until(lambda: self.listed()['asker']['pid'])
         self.until(lambda: not alive(daemon), timeout=20)
+
+    def test_a_companion_that_names_the_daemon_s_variables_gets_only_those(self):
+        # The daemon this starts has both; the companion keeps the one it names.
+        daemon_env = {'COMPANION_KEPT': 'kept', 'COMPANION_SECRET': 'secret'}
+        self.agent('start', *self.daemon, env=daemon_env)
+        marks = self.path / 'marks'
+        script = f'echo "${{COMPANION_SECRET-unset}} $COMPANION_KEPT $GREETING" > {marks}; exec sleep 600'
+        added = json.loads(self.agent('companion', *self.daemon, 'add', 'helper', '--env-var', 'COMPANION_KEPT',
+                                      '--env', 'GREETING=hi', '--', 'sh', '-c', script).stdout)
+        self.assertEqual(added['companion']['env_vars'], ['COMPANION_KEPT'])
+        self.until(lambda: marks.exists() and marks.read_text())
+        self.assertEqual(marks.read_text().split(), ['unset', 'kept', 'hi'])
+        # Without the list, the daemon's whole environment, as before.
+        whole = self.path / 'whole'
+        self.agent('companion', *self.daemon, 'add', 'whole', '--', 'sh', '-c',
+                   f'echo "$COMPANION_SECRET" > {whole}; exec sleep 600')
+        self.until(lambda: whole.exists() and whole.read_text())
+        self.assertEqual(whole.read_text().split(), ['secret'])
+        self.assertIsNone(self.listed()['whole']['env_vars'])
+        refused = self.agent('companion', *self.daemon, 'rm', 'helper', '--env-var', 'X', check=False)
+        self.assertNotEqual(refused.returncode, 0)
 
     def test_a_bad_companion_is_refused_by_name(self):
         refused = self.agent('companion', *self.daemon, 'add', '.x', '--', 'true', check=False)
