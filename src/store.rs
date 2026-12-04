@@ -31,8 +31,8 @@ pub use db::{
     ProcessesPage, Publication, QuoteRef, RESTART_LIMIT, RULES_JSON, Reclaim, Replaced, Resumed,
     Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable, Spend, Started, Step, StepAsk,
     StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer,
-    Translation, TurnBudget, TurnOptions, UsageQuery, Waiting, Wake, Window, Work, cache_hit, glob,
-    listed_command, share, unserved,
+    Translation, TurnBudget, TurnOptions, Unproven, UsageQuery, Waiting, Wake, Window, Work,
+    cache_hit, glob, listed_command, share, unserved,
 };
 
 type ReadJob = Box<dyn FnOnce(&Database) + Send>;

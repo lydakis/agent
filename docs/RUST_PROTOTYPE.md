@@ -2914,6 +2914,8 @@ resend. Its estimate counts the refused view as the window for this turn
 alone: a call after it that is accepted records what the provider counted,
 as any does, and a turn that ends on the 400 keeps the estimate it had, so
 a 400 that size did not cause costs one summary and changes no later turn.
+A park before then keeps that estimate in the park record (`unproven`), not
+on the bot.
 Before this, a bot whose estimate fell short of the provider's count (content
 denser than its history, or a model with a denser tokenizer) sent the same
 refused view every turn (Dec 3 feedback).

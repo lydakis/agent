@@ -1930,6 +1930,15 @@ pub const HOLD_MS: u64 = agent_client::HOLD_MS;
 /// The longest hold a bot may ask for.
 pub const HOLD_MAX_MS: u64 = 365 * 86_400_000;
 pub const HOLD_LAST_MS: u64 = 3_600_000;
+/// A view the provider refused with a 400 alone, taken for the model's
+/// whole window for the rest of its turn: the bytes and tokens the turn's
+/// estimate reads from it, and what the bot had recorded before, which it
+/// keeps if the call sent once more is refused too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Unproven {
+    pub sent: (u64, u64),
+    pub before: Option<(u64, u64)>,
+}
 /// A turn parked on handles; it holds no task or memory until they resolve.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Waiting {
@@ -2032,6 +2041,10 @@ pub struct Waiting {
     /// yet: the turn summarizes first as it resumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// That refusal was a 400 alone, whose view the turn counts as the
+    /// model's window until a call after it is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unproven: Option<Unproven>,
     /// What the command rules made of the calls still to run, as their
     /// round was announced, by call id: read from them as the park resumes.
     #[serde(skip)]
@@ -12134,6 +12147,7 @@ impl Database {
             refilled: false,
             standard: false,
             refused: None,
+            unproven: None,
             rulings: BTreeMap::new(),
         };
         let tx = self.conn.savepoint()?;
@@ -12206,6 +12220,7 @@ impl Database {
             refilled: false,
             standard: false,
             refused: None,
+            unproven: None,
             rulings: BTreeMap::new(),
         };
         let tx = self.conn.savepoint()?;
@@ -12422,6 +12437,7 @@ impl Database {
             refilled: false,
             standard: false,
             refused: None,
+            unproven: None,
             rulings: BTreeMap::new(),
         };
         let tx = self.conn.savepoint()?;
@@ -16095,6 +16111,7 @@ impl Database {
             refilled: false,
             standard: false,
             refused: None,
+            unproven: None,
             rulings: BTreeMap::new(),
         };
         let tx = self.conn.savepoint()?;
@@ -16134,7 +16151,7 @@ impl Database {
         blocked: Option<Blocked>,
         retrying: Option<String>,
         held_since_ms: Option<u64>,
-        (refilled, refused): (bool, Option<String>),
+        (refilled, refused, unproven): (bool, Option<String>, Option<Unproven>),
         standard: bool,
     ) -> Result<Value> {
         let bot = self.active(turn)?;
@@ -16177,6 +16194,7 @@ impl Database {
             refilled,
             standard,
             refused,
+            unproven,
             rulings: BTreeMap::new(),
         };
         let tx = self.conn.savepoint()?;
@@ -16215,7 +16233,7 @@ impl Database {
         stop: Halt,
         (retries, paced_ms, summary_ms): (u64, u64, u64),
         route: Option<&str>,
-        (refilled, refused): (bool, Option<String>),
+        (refilled, refused, unproven): (bool, Option<String>, Option<Unproven>),
     ) -> Result<Halted> {
         let bot = self.active(turn)?;
         match bot.status.as_str() {
@@ -16269,6 +16287,7 @@ impl Database {
             refilled,
             standard: false,
             refused,
+            unproven,
             rulings: BTreeMap::new(),
         };
         // An answer the worker holds for a call a client answered is the
@@ -16564,6 +16583,7 @@ impl Database {
             refilled: false,
             standard: false,
             refused: None,
+            unproven: None,
             answer: None,
             copied: None,
             summary_retry_ms: None,
@@ -21724,6 +21744,7 @@ fn kept_answer(
         refilled: false,
         standard: false,
         refused: None,
+        unproven: None,
         rulings: BTreeMap::new(),
     };
     let data = json!({"call_id":call_id,"answer":tag,"deadline_ms":deadline_ms});

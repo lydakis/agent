@@ -542,11 +542,12 @@ struct Accounting {
     /// takes the view as one the model cannot take, as a refusal of a
     /// full window: summarized and sent once more.
     unaccepted: bool,
-    /// What the bot knew of its bytes a token before such a 400 took the
-    /// refused view for the whole window: put back if the view sent once
+    /// The estimate such a 400 took from the refused view, as the whole
+    /// window, and what the bot knew before: put back if the view sent once
     /// more is refused too, as then its size was not the cause. A call
-    /// accepted after it records what it measured, as any.
-    unproven: Option<Option<(u64, u64)>>,
+    /// accepted after it records what it measured, as any. Kept in the
+    /// park record until then.
+    unproven: Option<agent_runtime::store::Unproven>,
     /// Set when a call parked the turn on a closed pool.
     parked_until: u64,
     /// Persist the call's phase with its existing park transaction.
@@ -589,8 +590,13 @@ impl Accounting {
     /// waiting on its summary, and whether the call already went once more.
     fn resume_refusal(&mut self, waiting: &agent_runtime::store::Waiting) {
         self.refilled = waiting.refilled;
+        self.unproven = waiting.unproven;
+        let code = match waiting.unproven {
+            Some(_) => "provider_http_400",
+            None => agent_runtime::provider::CONTEXT_FULL,
+        };
         self.full = waiting.refused.clone().map(|detail| {
-            let mut error = Error::new(agent_runtime::provider::CONTEXT_FULL);
+            let mut error = Error::new(code);
             error.detail = Some(detail).filter(|detail| !detail.is_empty());
             (error, false)
         });
@@ -838,7 +844,7 @@ impl Turn {
             let blocked = accounting.blocked.take();
             let retrying = accounting.backing_off.take();
             let held_since = accounting.held_since;
-            let refilled = accounting.refilled;
+            let (refilled, unproven) = (accounting.refilled, accounting.unproven);
             // A refusal whose summary has not yet made room.
             let refused = accounting
                 .full
@@ -863,7 +869,7 @@ impl Turn {
                         blocked,
                         retrying,
                         held_since,
-                        (refilled, refused),
+                        (refilled, refused, unproven),
                         standard,
                     )
                     .map(|_| ())
@@ -878,6 +884,7 @@ impl Turn {
                     .full
                     .as_ref()
                     .map(|(error, _)| error.detail.clone().unwrap_or_default()),
+                accounting.unproven,
             );
             let parked = self
                 .store
@@ -3484,6 +3491,10 @@ impl Turn {
                 accounting.call_fallback = waiting.fallback.clone();
                 accounting.call_standard = waiting.standard;
                 accounting.resume_refusal(waiting);
+                // A 400's view counts as the window again, as before the park.
+                if let Some(unproven) = &accounting.unproven {
+                    record.sent = Some(unproven.sent);
+                }
                 resume_window = !waiting.compaction;
                 copied = waiting.copied.clone().filter(|_| waiting.compaction);
                 // A stop or a cut-off kept the calls that had not started:
@@ -4141,8 +4152,8 @@ impl Turn {
             // not the cause, and the bot keeps what it knew before.
             let unaccepted = std::mem::take(&mut accounting.unaccepted);
             if unaccepted && accounting.refilled {
-                if let Some(sent) = accounting.unproven.take() {
-                    record.sent = sent;
+                if let Some(unproven) = accounting.unproven.take() {
+                    record.sent = unproven.before;
                     self.estimate_from(&record, tools.get().len());
                 }
             } else if let Err(error) = &called
@@ -4151,7 +4162,10 @@ impl Turn {
                 let bytes = context.usage().bytes + record.instructions.len() + tools.get().len();
                 let window = self.window.get().copied().unwrap_or(200_000);
                 if unaccepted {
-                    accounting.unproven.get_or_insert(record.sent);
+                    accounting.unproven = Some(agent_runtime::store::Unproven {
+                        sent: (bytes as u64, window),
+                        before: record.sent,
+                    });
                 }
                 record.sent = Some((bytes as u64, window));
                 self.estimate_from(&record, tools.get().len());

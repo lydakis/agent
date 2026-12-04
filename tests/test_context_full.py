@@ -199,6 +199,26 @@ class ResponsesContextFullTests(Overflow, ModelFixture):
         self.assertEqual(end['status'], 'completed', end)
         self.assertEqual([is_summary(r) for r in self.drain()], [False])
 
+    def test_a_400_whose_summary_parks_keeps_its_recovery_across_the_park(self):
+        # The summary after the 400 parks on a rate limit: as the turn
+        # resumes it summarizes, the call goes once more, and its 400 ends
+        # the turn with no second withheld resend.
+        client = self.client(settings={'compact_tokens': 0})
+        self.history(client, 'Bob', turns=16, size=500)
+        self.model.refused_prompts = {'go'}
+        self.model.compaction_refusals = 1
+        turn = client.request('submit', bot='Bob', request_id='go', prompt='go')['result']['message']
+        end = client.finished(turn, timeout=30)['data']
+        self.assertEqual((end['status'], end['error']), ('failed', 'provider_http_400'), end)
+        self.assertEqual([is_summary(r) for r in self.drain()], [False, False, True, True, False])
+        self.assertEqual(len(self.events(client, 'Bob', turn, 'turn_paced')), 1)
+        retries = self.events(client, 'Bob', turn, 'retry')
+        self.assertEqual([r['error'] for r in retries if r.get('compact')], ['provider_http_400'])
+        self.model.refused_prompts = set()
+        turn = client.request('submit', bot='Bob', request_id='next', prompt='next')['result']['message']
+        self.assertEqual(client.finished(turn, timeout=30)['data']['status'], 'completed')
+        self.assertEqual([is_summary(r) for r in self.drain()], [False])
+
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires built Rust runtime')
 class AnthropicContextFullTests(Overflow, ModelFixture):
