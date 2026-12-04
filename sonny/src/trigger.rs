@@ -3822,9 +3822,11 @@ fn sent_by(trigger: &Trigger) -> String {
 pub const SENT_PREFIX: &str = "trigger_";
 
 /// Send the fire's message: a new turn when the agent is resting; a working
-/// agent, or one with work waiting, gets it after its work, a repeating
-/// trigger's only when no fire of it waits there already. A deleted agent's
-/// trigger goes.
+/// agent reads it at its running turn's next step, as a note is read, and
+/// as a Codex heartbeat steers a thread's active turn: a turn that never
+/// ends, taking notes, never lets work queued behind it start. A repeating
+/// trigger's goes only when no fire of it waits there already. A deleted
+/// agent's trigger goes.
 async fn deliver(
     client: &Client,
     places: &Places,
@@ -3846,7 +3848,7 @@ async fn deliver(
         trigger.message,
     );
     let asking = json!({"bot": trigger.bot, "bot_id": trigger.bot_id,
-        "request_id": request_id(trigger, ask), "prompt": prompt, "delivery": "queue",
+        "request_id": request_id(trigger, ask), "prompt": prompt, "delivery": "steer",
         "origin": ORIGIN});
     if let Some(ask) = ask {
         let sent = json!({"store_id": trigger.store_id, "generation": trigger.generation,
@@ -3909,8 +3911,8 @@ async fn submit(
     asking: Value,
     ask: Option<&Asked>,
 ) -> Value {
-    // A repeating trigger's fire that finds its agent busy waits behind its
-    // work, as anacron runs a missed job once: one fire of the trigger
+    // A repeating trigger's fire that finds its agent busy waits for its
+    // next step, as anacron runs a missed job once: one fire of the trigger
     // waits at a time, so a frequent one does not pile up. A one-off and a
     // fire asked for always go.
     let repeating = trigger.at.is_none() && !ask.is_some_and(|a| a.kind.sends());
@@ -3923,7 +3925,7 @@ async fn submit(
         Ok(turn) => {
             let mut sent = json!({"outcome": "sent", "turn": turn["message"],
                 "handle": format!("{bot}/{}", turn["message"])});
-            // Behind the agent's work, or waiting for room to run.
+            // For the agent's next step, or waiting for room to run.
             if matches!(turn["status"].as_str(), Some("queued" | "ready")) {
                 sent["late"] = json!(true);
             }
