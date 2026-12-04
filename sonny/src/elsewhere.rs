@@ -16,7 +16,8 @@
 //! connection of its own: the calls held for the person ([`needs::listing`])
 //! and each idle agent's question as of its last turn, taken from what any
 //! window kept beside the store ([`crate::kept_seen`]) and read only where
-//! none did. From then on the daemon's events keep it ([`needs::Needs`]),
+//! none did, and each running agent's question as its history holds it now,
+//! read and kept for no other window, and read again once its turn ends. From then on the daemon's events keep it ([`needs::Needs`]),
 //! and nothing is read again on a timer.
 //!
 //! Every agent is followed only for the events that can start a wait on
@@ -1133,7 +1134,7 @@ struct Seeded {
     /// What the history of each agent with a question open said, kept to
     /// read again when a lead marks it done.
     seen_of: HashMap<String, Seen>,
-    /// The agents whose turn ran, read once it ends.
+    /// The agents whose turn ran, read again once it ends.
     running: Vec<String>,
     /// The agents closed that hold a call for the person, or whose turn
     /// runs: done once it ends, so a question of theirs is set aside.
@@ -1144,7 +1145,7 @@ struct Seeded {
 
 /// The calls held for the person, and each idle agent's question as of
 /// its last turn, as `/status` reads it: what a window kept, else read
-/// now. The listing of every agent goes once this is read.
+/// now; a running agent's as its history holds it now. The listing of every agent goes once this is read.
 async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     let mut needs = needs::Needs::default();
     let held = needs::listing(client, None).await.ok()?;
@@ -1186,8 +1187,16 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         if !theirs(&bot.name) || bot.head.is_none() || bot.closed {
             continue;
         }
-        // Its turn runs: what it asked, read once the turn ends.
+        // Its turn runs: what it has open now, as a running task's is
+        // read, never kept; read again once the turn ends.
         if bot.running_turn.is_some() {
+            if let Some(seen) = needs::scan(client, &bot.name, None).await {
+                let open = seen.clone().open(false, true);
+                if open.is_some() {
+                    seen_of.insert(bot.name.clone(), seen);
+                }
+                needs.asked(&bot.name, open);
+            }
             needs.read_at_end(&bot.name);
             running.push(bot.name.clone());
             continue;
@@ -2464,6 +2473,147 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(asking(&waiting.borrow()), ["site.fix", "site.fix.try"]);
+        drop(open);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A follow that starts while an agent's turn runs tells the question
+    /// it has open at once, as a window taking over from one that closed,
+    /// or opened again, had it: none goes away until that turn ends, to
+    /// come back as new. The read is never kept, and the turn's end reads
+    /// it again.
+    #[tokio::test]
+    async fn a_question_open_while_its_agent_runs_is_told_from_the_start() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("elsewhere-running-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (go, gone) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let gone = Arc::new(tokio::sync::Mutex::new(gone));
+        // The task's question, asked in the turn that still runs; the
+        // person's pick, steered into it, once `answered`.
+        let ask = json!({"type": "function_call", "name": crate::asks::TOOL, "call_id": "q1",
+            "arguments": json!({"question": "Ship 2.4.0 today?", "why": "The build is green.",
+                "options": [{"label": "Now", "explanation": "Out within the hour."},
+                    {"label": "Later", "explanation": "It waits until Monday."}],
+                "recommended": 1, "one_way": true}).to_string()});
+        let taken = json!({"type": "function_call_output", "call_id": "q1",
+            "output": json!({"id": "ask:8/q1", "if_unanswered": "wait"}).to_string()});
+        let pick = json!({"role": "user", "content": [{"type": "input_text",
+            "text": "You asked (ask:8/q1): Ship 2.4.0 today?\n\nNow"}]});
+        let answered = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (answered_there, reads_there) = (answered.clone(), reads.clone());
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let gone = gone.clone();
+                let (ask, taken, pick) = (ask.clone(), taken.clone(), pick.clone());
+                let (answered, reads) = (answered_there.clone(), reads_there.clone());
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+                    let ready = format!("{ready}\n");
+                    write.write_all(ready.as_bytes()).await.unwrap();
+                    let mut lines = BufReader::new(read).lines();
+                    let mut gone = gone.lock().await;
+                    loop {
+                        tokio::select! {
+                            line = lines.next_line() => {
+                                let Ok(Some(line)) = line else { return };
+                                let request: Value = serde_json::from_str(&line).unwrap();
+                                let picked = answered.load(Ordering::SeqCst);
+                                let result = match request["op"].as_str() {
+                                    Some("bots") if request["active"] == true => {
+                                        json!({"bots": []})
+                                    }
+                                    // The task runs turn 8; its last ended
+                                    // turn is 7.
+                                    Some("bots") => json!({"bots": [
+                                        {"name": "site.fix", "bot_id": 3, "head": 2,
+                                            "created_by": "site.lead", "running_turn": 8,
+                                            "last": {"turn": 7, "status": "completed"}},
+                                        {"name": "site.lead", "bot_id": 2}], "cursor": 1}),
+                                    Some("approvals") => json!({"approvals": []}),
+                                    Some("history_nodes") if request["bot"] == "site.fix" => {
+                                        reads.fetch_add(1, Ordering::SeqCst);
+                                        match picked {
+                                            true => json!({"nodes": [{"node": 3, "turn": 8},
+                                                {"node": 2, "turn": 8}, {"node": 1, "turn": 8}]}),
+                                            false => json!({"nodes": [{"node": 2, "turn": 8},
+                                                {"node": 1, "turn": 8}]}),
+                                        }
+                                    }
+                                    Some("history_items") => {
+                                        let mut items = vec![json!({"node": 2, "item": taken}),
+                                            json!({"node": 1, "item": ask})];
+                                        if picked {
+                                            items.insert(0, json!({"node": 3, "item": pick}));
+                                        }
+                                        let asked: Vec<i64> = (request["nodes"].as_array())
+                                            .into_iter().flatten()
+                                            .filter_map(Value::as_i64).collect();
+                                        items.retain(|item| {
+                                            asked.contains(&item["node"].as_i64().unwrap())
+                                        });
+                                        json!({"items": items})
+                                    }
+                                    _ => json!({}),
+                                };
+                                let out = json!({"id": request["id"], "result": result});
+                                write.write_all(format!("{out}\n").as_bytes()).await.unwrap();
+                                if request["op"] == "follow" {
+                                    let live = json!({"event": "follow_live",
+                                        "bot": request["bot"], "cursor": 0});
+                                    write.write_all(format!("{live}\n").as_bytes()).await.unwrap();
+                                }
+                            }
+                            Some(event) = gone.recv() => {
+                                write.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let store = dir.join("state.sqlite");
+        let open = Elsewhere::start(
+            socket,
+            store.clone(),
+            "home".into(),
+            Arc::new(Notify::new()),
+        );
+        let mut waiting = open.waiting.clone();
+        let wait = std::time::Duration::from_secs(5);
+        // Told while the turn still runs.
+        tokio::time::timeout(wait, waiting.wait_for(|shared| !shared.asks.is_empty()))
+            .await
+            .unwrap()
+            .unwrap();
+        let told = waiting
+            .borrow()
+            .asks
+            .get("site.fix")
+            .map(|ask| ask.id.clone());
+        assert_eq!(told.as_deref(), Some("ask:8/q1"));
+        // Read mid-turn, so kept for no other window.
+        assert!(!crate::kept_seen(&store, None).contains_key("site.fix"));
+        // The pick steered into the turn; its end reads it again.
+        answered.store(true, Ordering::SeqCst);
+        let before = reads.load(Ordering::SeqCst);
+        go.send(
+            json!({"cursor": 5, "bot": "site.fix", "following": "site.fix", "turn": 8,
+            "event": "turn_finished", "data": {"status": "completed"}}),
+        )
+        .unwrap();
+        tokio::time::timeout(wait, waiting.wait_for(|shared| shared.asks.is_empty()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reads.load(Ordering::SeqCst) > before);
         drop(open);
         std::fs::remove_dir_all(dir).unwrap();
     }
