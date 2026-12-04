@@ -1814,7 +1814,7 @@ pub const LIMIT_ORIGIN: &str = "limit";
 /// The error a call in a reply the model's output cap cut is answered
 /// with, never run, as Pi answers it; and its detail.
 pub const CUT_CALL: &str = "output_limit";
-pub const CUT_CALL_DETAIL: &str = "not run: the output limit cut this reply short, so its arguments may be incomplete; re-issue the call with complete arguments";
+pub const CUT_CALL_DETAIL: &str = "not run: the output limit cut this reply short, so its arguments may be incomplete";
 /// The fields of a result that say how its command ended, in the order
 /// `UNTOLD` reads them.
 const ENDED: [&str; 9] = [

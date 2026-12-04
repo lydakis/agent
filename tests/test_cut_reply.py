@@ -83,8 +83,7 @@ class CutReplyTests(ModelFixture):
                          ('function_call', 'write', '{"path":"a.txt","content":"partial', 'incomplete'))
         self.assertEqual(cut_results(last), [{
             'error': 'output_limit',
-            'detail': 'not run: the output limit cut this reply short, so its arguments may be incomplete; '
-                      're-issue the call with complete arguments'}])
+            'detail': 'not run: the output limit cut this reply short, so its arguments may be incomplete'}])
         self.assertFalse(notes(last))
         self.assertFalse((self.path / 'a.txt').exists())
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']

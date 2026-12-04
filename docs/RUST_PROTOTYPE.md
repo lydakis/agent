@@ -2862,7 +2862,7 @@ None of its calls runs: each is answered in the same commit with an error
 result, as Pi answers them, and a `tool_completed` event with `cut: true`:
 
 ```json
-{"error":"output_limit","detail":"not run: the output limit cut this reply short, so its arguments may be incomplete; re-issue the call with complete arguments"}
+{"error":"output_limit","detail":"not run: the output limit cut this reply short, so its arguments may be incomplete"}
 ```
 
 A cut reply with no calls (words or thinking) is told to the model in a strict
