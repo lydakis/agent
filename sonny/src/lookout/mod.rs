@@ -1182,20 +1182,24 @@ impl Made {
         }
         if let Some(by) = by
             && record["expire_ms"].is_null()
-            && self.by.contains_key(name)
+            && self.below(name)
         {
             self.gone.insert(name.to_owned(), by.to_owned());
         }
-        // A deleted task nothing listed is below any more is let go, and
-        // so on up.
+        // A deleted task nothing is below any more is let go, and so on up.
         let mut at = by.map(str::to_owned);
         while let Some(task) = at.take()
-            && !self.by.contains_key(&task)
-            && !self.gone.values().any(|by| *by == task)
+            && !self.below(&task)
         {
             at = self.gone.remove(&task);
         }
         self.leads.remove(name);
+    }
+
+    /// Whether anything is below `name`: a bot it made that is listed, or
+    /// a deleted one kept as above something listed.
+    fn below(&self, name: &str) -> bool {
+        self.by.contains_key(name) || self.gone.values().any(|by| by == name)
     }
 
     /// Every bot that one of `made` made, and what those made; side chats
@@ -5558,7 +5562,7 @@ mod tests {
         let parser = service.records.remove("calc.parser").unwrap();
         service.made.remove("calc.parser", &parser);
         assert_eq!(above(&service, "calc.lexer"), ["calc.parser", "calc.lead"]);
-        // Through two deleted, as far as the lead.
+        // Through two deleted, as far as the lead, whichever goes first.
         let token = json!({"name": "calc.token", "created_by": "calc.lexer"});
         service.records.insert("calc.token".into(), token.clone());
         service.made.add("calc.token", &token);
@@ -5566,6 +5570,20 @@ mod tests {
         service.made.remove("calc.lexer", &lexer);
         assert_eq!(
             above(&service, "calc.token"),
+            ["calc.lexer", "calc.parser", "calc.lead"]
+        );
+        let mut made = Made::of(&service.records);
+        let mut records = service.records.clone();
+        for (name, record) in [("calc.parser", &parser), ("calc.lexer", &lexer)] {
+            records.insert(name.into(), record.clone());
+            made.add(name, record);
+        }
+        for (name, record) in [("calc.lexer", &lexer), ("calc.parser", &parser)] {
+            records.remove(name);
+            made.remove(name, record);
+        }
+        assert_eq!(
+            tasks_above(&records, &made, "calc.token"),
             ["calc.lexer", "calc.parser", "calc.lead"]
         );
         // Listed again, as at a reconnect: the same.
