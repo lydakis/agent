@@ -1259,7 +1259,7 @@ reply, as a task is. A task that will change files still starts with
 `sonny upgrade` updates Sonny and its matching daemon cleanly with zero lost work:
 
 - **Homebrew (`sonny` / `sonny-nightly`):** Runs `brew update` and upgrades both formulas (or reinstalls nightly when `main` advances).
-- **Static Linux tarball (`install.sh`):** Downloads the latest release, verifies SHA-256 (and GitHub build attestation if `gh` is signed in), unpacks to `PREFIX/opt/sonny-VERSION-linux-ARCH`, and atomically updates `PREFIX/opt/sonny` and `PREFIX/bin/sonny`. (`--download` stages without switching.)
+- **Release tarball (`install.sh`, Linux or macOS):** Downloads the latest release, verifies SHA-256 (and GitHub build attestation if `gh` is signed in), unpacks to `PREFIX/opt/sonny-VERSION-OS-ARCH`, and atomically updates `PREFIX/opt/sonny` and `PREFIX/bin/sonny`. (`--download` stages without switching; the next window switches when auto update is on.)
 - **Source / Cargo builds:** Skips download and runs the handover steps below for the installed binary.
 
 **What happens during handover:**
@@ -1293,11 +1293,12 @@ where its program is, as Codex does:
   latest release's tarball is downloaded, checked against its published
   sha256 and, when the GitHub CLI is signed in, against the release
   workflow's build attestation, unpacked to
-  `PREFIX/opt/sonny-VERSION-linux-ARCH`, and `PREFIX/opt/sonny` and
+  `PREFIX/opt/sonny-VERSION-OS-ARCH` (`linux` or `darwin`), and `PREFIX/opt/sonny` and
   `PREFIX/bin/sonny` are linked to it, each link made beside the old one
   and moved over it. Earlier versions stay, as install.sh leaves them.
   `--download` stops once it is unpacked and checked, switching nothing;
-  the next `sonny upgrade` finds it there and links it.
+  the next `sonny upgrade` finds it there and links it, as does the next
+  window opened while auto update is on.
 - Anything else (a checkout's build, `cargo install`) is left to how it was
   built, and the rest below still runs for this build.
 
@@ -1361,6 +1362,18 @@ a newer daemon with no newer Sonny installed here still says `Sonny was
 upgraded; reopen this window` and starts nothing.
 
 </details>
+
+### Auto update
+
+A release tarball install keeps itself current the way Claude Code's native install does ([auto_update.rs](../sonny/src/auto_update.rs)): checked at a window's start and every 30 minutes, downloaded in the background, taken at the next launch.
+
+- **Check:** once per machine, whatever the windows: a window looks at `~/.agent/sonny/auto-update.checked` once a minute and, when the last check is 30 minutes old, touches it and runs `sonny upgrade --auto` in a process of its own (output in `~/.agent/sonny/auto-update.log`). It takes `sonny upgrade`'s lock without waiting, so it never runs beside an upgrade, and asks GitHub for the latest release with one `curl -I`, as `sonny upgrade` does. Nothing of it runs on the window's drawing path or in the daemon.
+- **Download:** a newer release is downloaded, checked (sha256, and the release workflow's build attestation when the GitHub CLI is signed in) and unpacked beside the running one, exactly as `sonny upgrade --download` does, and nothing is linked. Open windows' footers say `0.12.3 ready · next window opens on it`.
+- **Switch:** the next Sonny window you open (not a side chat or a task in the pane) checks that the new release runs here, links it, and opens as it, in the same terminal with the same arguments. That window replaces the daemon as `sonny upgrade` does (running turns park and continue; shell commands still running end, as with any upgrade), puts the companions on the new build, brings agent-browser and agent-desktop to its versions, and says `Updated to 0.12.3 from 0.12.2`. Every other window reopens on it as it reconnects, with its draft (`Sonny was upgraded; this window reopened on 0.12.3`). The two newest releases and the running one are kept in `PREFIX/opt`; older ones are removed.
+- **Not switched before:** the release is staged rather than linked because any newer client that meets an older daemon replaces it at once, so a newer Sonny linked early would switch the daemon at whatever moment an automation or script ran.
+- **Failure:** a download that fails its checks, or a release that does not run here, is shown in red, `Auto-update failed · sonny upgrade`, and that version is never tried again on its own; `sonny upgrade` tries it and says why. A check that cannot reach GitHub is only logged.
+- **Homebrew:** formulas build from source and cannot stage, so a Homebrew install is not updated in the background (as Claude Code leaves package managers manual); its footer says `0.12.3 is out · sonny upgrade`. Moving to the release install once (`brew uninstall sonny agent`, then `install.sh`) gives a Mac auto update. A nightly or a build from source is never checked.
+- **Off:** `[sonny] auto_update = false` (or `/config`, This machine) stops the check, the download and the switch; `sonny upgrade` works either way.
 
 ## Skills
 
@@ -1923,7 +1936,7 @@ Error codes: `not_connected` (asleep/offline), `tool_outcome_unknown` (link drop
 
 ### Upgrading linked machines
 
-Upgrade either machine and the other follows. Each end says its build as the link connects, and the one behind runs `sonny upgrade`: the linked machine runs it on the host over SSH, or on itself. A link session on the host ends once another Sonny is installed there, however it was installed (`sonny upgrade`, `brew upgrade`, install.sh), so the linked machine dials onto the new build within seconds and catches up; one asleep catches up when it next connects. `sonny link` shows both builds while they differ and how the upgrade went (its output is in `~/.agent/sonny/links/NAME.upgrade.log`). A failed upgrade is not retried for the same pair of builds; one that left them apart, such as a release Homebrew does not have yet, is retried within the hour. Builds made by hand are left alone. `upgrade = false` turns it off.
+Upgrade either machine and the other follows. Each end says its build as the link connects, and the one behind runs `sonny upgrade`: the linked machine runs it on the host over SSH, or on itself. An end with [auto update](#auto-update) on a release install runs `sonny upgrade --download` instead and switches at its next window, as it does a release it found itself. A link session on the host ends once another Sonny is installed there, however it was installed (`sonny upgrade`, `brew upgrade`, install.sh), so the linked machine dials onto the new build within seconds and catches up; one asleep catches up when it next connects. `sonny link` shows both builds while they differ and how the upgrade went (its output is in `~/.agent/sonny/links/NAME.upgrade.log`). A failed upgrade is not retried for the same pair of builds; one that left them apart, such as a release Homebrew does not have yet, is retried within the hour. Builds made by hand are left alone. `upgrade = false` turns it off.
 
 <details>
 <summary><strong>Full details: links</strong></summary>
