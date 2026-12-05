@@ -26,12 +26,12 @@ fn rows(p: usize, per: usize) -> Vec<status::Row> {
                 k => (format!("t{}", k - 1), format!("p{p}.t{}", k - 1)),
             };
             let state = match k {
-                0 => "idle",
-                k if (k - 1) % 3 == 0 => "done",
-                1..=4 => "working",
-                _ => "idle",
+                0 => status::IDLE,
+                k if (k - 1) % 3 == 0 => status::DONE,
+                1..=4 => status::WORKING,
+                _ => status::IDLE,
             };
-            let running = state == "working";
+            let running = state == status::WORKING;
             status::Row {
                 name,
                 bot,
@@ -56,7 +56,7 @@ fn rows(p: usize, per: usize) -> Vec<status::Row> {
                 } else {
                     format!("p{p}.lead")
                 },
-                group: status::group(state, running, false, state == "done"),
+                group: status::State::of(state).group,
                 ..Default::default()
             }
         })
@@ -114,7 +114,7 @@ fn draw_bench_projects() {
                     title: format!("Proj {p:03}"),
                     folder: format!("/tmp/w/p{p}"),
                     counts,
-                    state: "working".to_owned(),
+                    state: status::WORKING.to_owned(),
                     last: NOW,
                     agents: status::agents(&format!("Proj {p:03}"), &rows),
                     ..Default::default()

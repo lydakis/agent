@@ -284,6 +284,7 @@ fn large_artifacts_remain_exact_after_reopen_and_background_completion() {
                 failed: false,
                 files: Default::default(),
                 dropped: Vec::new(),
+                ends_turn: false,
             },
         )
         .unwrap();

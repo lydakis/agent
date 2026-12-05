@@ -275,6 +275,10 @@ pub struct Bot {
     /// nothing until one is declared.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_sets: Vec<String>,
+    /// The tool sets it was resolved with, which say what a gate that
+    /// names a set holds ([`Bot::holds`]).
+    #[serde(skip)]
+    pub sets: Arc<Sets>,
     /// The bot whose client created or forked this one, as that client
     /// declared it (the CLI takes it from `AGENT_BOT`). Bots are peers;
     /// this is lineage for people, not authority.
@@ -1372,6 +1376,16 @@ impl Bot {
     pub fn gated(&self, call: &ToolCall, workspace: &std::path::Path, rules: &Rules) -> bool {
         !self.settings.never_asks() && self.held(call, workspace, rules)
     }
+    /// Whether `gate` holds calls of `tool`: it names the tool, or a set
+    /// the bot follows that has a tool of that name. The one test of a
+    /// gate against a tool; a set the bot does not follow holds nothing.
+    pub fn holds(&self, gate: &Gate, tool: &str) -> bool {
+        gate.holds(tool, &self.choice, &self.sets)
+    }
+    /// Whether one of its gates holds calls of `tool`.
+    pub fn gates_hold(&self, tool: &str) -> bool {
+        self.gates.iter().any(|gate| self.holds(gate, tool))
+    }
     /// Whether this call would wait for a verdict, but the bot never asks,
     /// so it is refused: an escape from the sandbox as when no gate holds
     /// it, any other call for needing approval.
@@ -1399,7 +1413,7 @@ impl Bot {
         let confinable = self.sandboxed() && crate::sandbox::confinable(&call.name);
         // As `confines` finds it: false for a tool no sandbox holds.
         let confines = confinable && self.confines(call, workspace);
-        let held = gated(&self.gates, &call.name)
+        let held = self.gates_hold(&call.name)
             && self.may_call(&call.name)
             && !self.declared(&call.name).is_some_and(|tool| tool.steps)
             && fits()
@@ -1433,7 +1447,7 @@ impl Bot {
     /// Whether one of the bot's gates holds this call, from its model, back,
     /// asked or not: never a call of a tool kept for steps, which is refused.
     fn held(&self, call: &ToolCall, workspace: &std::path::Path, rules: &Rules) -> bool {
-        gated(&self.gates, &call.name)
+        self.gates_hold(&call.name)
             && self.may_call(&call.name)
             && !self.steps_only(&call.name)
             && !self.declared(&call.name).is_some_and(|tool| tool.steps)
@@ -1525,6 +1539,11 @@ impl Bot {
     /// The tools this bot may call: its allowed list, else its tools.
     pub fn callable(&self) -> &[String] {
         self.allowed.as_deref().unwrap_or(&self.tools)
+    }
+    /// Whether a call of `name` may answer with the end mark: `close_agent`,
+    /// closing this bot, or a declared tool whose result carries it.
+    pub fn may_end_turn(&self, name: &str) -> bool {
+        name == "close_agent" || self.declared(name).is_some_and(|tool| tool.ends_turn)
     }
     /// The declared tool `name`, when the bot may call it: a fork's allowed
     /// list narrows declared tools as it does the daemon's.
@@ -2142,16 +2161,19 @@ impl Waiting {
 pub struct Gate {
     pub tag: String,
     pub tools: Vec<String>,
+    /// Tool sets: the gate also holds every tool the bot has from a set
+    /// it names and follows ([`Bot::holds`]), a tool that joins the set
+    /// later too. Kept as given: a set it does not follow holds nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets: Vec<String>,
     /// A call still without this gate's verdict this long after it was
     /// announced is denied, and its turn ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_ms: Option<u64>,
 }
-fn gated(gates: &[Gate], tool: &str) -> bool {
-    gates.iter().any(|g| g.tools.iter().any(|t| t == tool))
-}
 /// A new bot's gates: every gate it descends from plus its own, each kept to
-/// the bot's tools. Gates with the same tag merge, keeping the shorter expiry.
+/// the bot's tools, and the sets each names. Gates with the same tag merge,
+/// keeping the shorter expiry.
 pub fn merge_gates<'a>(gates: impl IntoIterator<Item = &'a Gate>, tools: &[String]) -> Vec<Gate> {
     let mut merged: Vec<Gate> = Vec::new();
     for gate in gates {
@@ -2163,6 +2185,13 @@ pub fn merge_gates<'a>(gates: impl IntoIterator<Item = &'a Gate>, tools: &[Strin
                         existing.tools.push(tool.clone());
                     }
                 }
+                let mut named: std::collections::HashSet<String> =
+                    existing.sets.iter().cloned().collect();
+                for set in &gate.sets {
+                    if named.insert(set.clone()) {
+                        existing.sets.push(set.clone());
+                    }
+                }
                 existing.expire_ms = match (existing.expire_ms, gate.expire_ms) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -2171,12 +2200,35 @@ pub fn merge_gates<'a>(gates: impl IntoIterator<Item = &'a Gate>, tools: &[Strin
             None => merged.push(Gate {
                 tag: gate.tag.clone(),
                 tools: kept.cloned().collect(),
+                sets: gate.sets.clone(),
                 expire_ms: gate.expire_ms,
             }),
         }
     }
-    merged.retain(|g| !g.tools.is_empty());
+    merged.retain(|g| !g.tools.is_empty() || !g.sets.is_empty());
     merged
+}
+impl Gate {
+    /// Whether it holds calls of `tool` for a bot that chose `choice` of
+    /// `sets`: it names the tool, or a set the bot follows that has a tool
+    /// of that name. A set the bot does not follow holds nothing.
+    pub fn holds(&self, tool: &str, choice: &crate::tools::Choice, sets: &Sets) -> bool {
+        if self.tools.iter().any(|t| t == tool) {
+            return true;
+        }
+        if self.sets.is_empty() || choice.sets.is_empty() {
+            return false;
+        }
+        // One pass over each list: both may name thousands of sets, and
+        // this runs on the daemon's thread for each call it decides.
+        let named: std::collections::HashSet<&str> = self.sets.iter().map(String::as_str).collect();
+        choice.sets.iter().any(|set| {
+            named.contains(set.as_str())
+                && sets
+                    .get(set)
+                    .is_some_and(|held| held.tools.iter().any(|t| t.name == tool))
+        })
+    }
 }
 /// An answered call's result when nobody answered it in time.
 pub fn unserved(detail: String) -> Outcome {
@@ -2187,6 +2239,7 @@ pub fn unserved(detail: String) -> Outcome {
         parts: Vec::new(),
         failed: true,
         dropped: Vec::new(),
+        ends_turn: false,
     }
 }
 /// The tools a gate may hold back: the daemon's a bot has and those its
@@ -4096,10 +4149,22 @@ pub fn cache_hit(cached: i64, input: i64) -> f64 {
 /// delegations, so the bound keeps every bot row, event, and request small.
 pub const MAX_GATES: usize = 8;
 /// A bot's gates as stored: none is NULL, so an ungated bot reads nothing.
-/// More than `MAX_GATES` is refused before anything is written.
+/// More than `MAX_GATES` is refused before anything is written, as are
+/// gates whose sets' names together take more than a declared list may,
+/// merged down a line of bots or not.
 fn stored_gates(gates: &[Gate]) -> Result<Option<String>> {
     if gates.len() > MAX_GATES {
         return fail_with("gate_limit", MAX_GATES.to_string());
+    }
+    let named: Vec<&[String]> = gates.iter().map(|gate| gate.sets.as_slice()).collect();
+    if serde_json::to_vec(&named)?.len() > crate::tools::DECLARED_BYTES {
+        return fail_with(
+            "invalid_gate",
+            format!(
+                "a bot's gates' sets may take up to {} bytes",
+                crate::tools::DECLARED_BYTES
+            ),
+        );
     }
     Ok((!gates.is_empty())
         .then(|| serde_json::to_string(gates))
@@ -4675,7 +4740,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 122;
+    pub const SCHEMA: i32 = 123;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5028,7 +5093,7 @@ impl Database {
                 started_ms INTEGER, waiting_on TEXT, last_turn INTEGER, last_status TEXT,
                 last_started_ms INTEGER, last_finished_ms INTEGER, last_error TEXT,
                 configure_pending TEXT, refused_summary TEXT, closed_ms INTEGER, profile TEXT,
-                family_start INTEGER, packed_node INTEGER, tool_choice TEXT);
+                family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS bots_id ON bots(id);
             CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
                 text TEXT NOT NULL, events INTEGER NOT NULL DEFAULT 0);
@@ -5684,6 +5749,16 @@ impl Database {
             |r| r.get(0),
         )?)
     }
+    /// Whether the bot's open round ended its turn ([`ended_by_call`]):
+    /// `Some` with whether a steer is joining it meanwhile, which still
+    /// gets its round, as one does after a reply that called nothing.
+    pub fn round_ended(&self, name: &str) -> Result<Option<bool>> {
+        if !ended_by_call(&self.conn, name)? {
+            return Ok(None);
+        }
+        Ok(Some(self.joining_steer(name)?))
+    }
+
     /// Whether the bot's running turn takes a steer at its next boundary:
     /// one is queued for it, as `absorb` reads them, whatever folder, model
     /// or effort it names, as Codex steers any input into its running turn.
@@ -5848,6 +5923,7 @@ impl Database {
                 },
             )?,
             missing_sets: Vec::new(),
+            sets: Arc::default(),
             profile: r.get(53)?,
         })
     }
@@ -5868,6 +5944,7 @@ impl Database {
         let sets = self.sets();
         bot.missing_sets = bot.choice.missing(&sets);
         bot.declared = Holding(self.resolve(&sets, &bot.choice, &bot.own)?);
+        bot.sets = sets;
         Ok(bot)
     }
     /// The tool sets as this connection sees them: as the group in
@@ -11640,7 +11717,7 @@ impl Database {
         }
         // Steers go in only at a round boundary and hold no calls.
         tx.execute(
-            "UPDATE bots SET head=?1,closed=?1,open_calls=0 WHERE name=?2",
+            "UPDATE bots SET head=?1,closed=?1,open_calls=0,ending=NULL WHERE name=?2",
             params![head, bot.name],
         )?;
         tx.commit()?;
@@ -11814,7 +11891,7 @@ impl Database {
                 let gates: Vec<CallGate> = bot
                     .gates
                     .iter()
-                    .filter(|g| g.tools.contains(&call.name))
+                    .filter(|g| bot.holds(g, &call.name))
                     .map(|g| CallGate {
                         tag: g.tag.clone(),
                         expire_ms: g.expire_ms,
@@ -11900,7 +11977,8 @@ impl Database {
             _ => bot.head,
         };
         tx.prepare_cached(
-            "UPDATE bots SET head=?,closed=CASE WHEN ?3 THEN closed ELSE ?2 END,open_calls=?4 WHERE name=?5",
+            "UPDATE bots SET head=?,closed=CASE WHEN ?3 THEN closed ELSE ?2 END,open_calls=?4,
+             ending=NULLIF(?4,0) WHERE name=?5",
         )?
         .execute(params![
             head,
@@ -12364,10 +12442,13 @@ impl Database {
                 .execute(params![head, stub])?;
         }
         // The round's last result closes it.
+        // So does each result that carries the end mark count down the
+        // round's `ending`; one that does not leaves none to count.
         tx.execute(
             "UPDATE bots SET head=?1,open_calls=open_calls-1,
-             closed=CASE WHEN open_calls=1 THEN ?1 ELSE closed END WHERE name=?2",
-            params![head, bot.name],
+             closed=CASE WHEN open_calls=1 THEN ?1 ELSE closed END,
+             ending=CASE WHEN ?3 THEN ending-1 END WHERE name=?2",
+            params![head, bot.name, outcome.ends_turn && !outcome.failed],
         )?;
         let artifacts: Vec<&str> = (outcome.artifacts.iter().map(|(s, _)| *s))
             .chain(outcome.files.iter().map(|(s, _)| *s))
@@ -12893,6 +12974,7 @@ impl Database {
                     .unwrap_or_default(),
                 failed,
                 dropped: Vec::new(),
+                ends_turn: false,
             }),
             None if expires_ms.is_some_and(|at| now_ms >= at) => {
                 CallAnswer::Given(unserved(format!("no answer from {tag} in time")))
@@ -13362,7 +13444,7 @@ impl Database {
         let gates: Vec<CallGate> = bot
             .gates
             .iter()
-            .filter(|g| g.tools.contains(&parent))
+            .filter(|g| bot.holds(g, &parent))
             .map(|g| CallGate {
                 tag: g.tag.clone(),
                 expire_ms: g.expire_ms,
@@ -13497,9 +13579,7 @@ impl Database {
             .is_some_and(|declared| declared.gate_daemon_steps);
         let mut gates: Vec<CallGate> = Vec::new();
         for g in bot.gates.iter().filter(|g| {
-            g.tools
-                .iter()
-                .any(|t| (plan.gated && t == tool) || (gates_parent && t == parent))
+            (plan.gated && bot.holds(g, tool)) || (gates_parent && bot.holds(g, parent))
         }) {
             if !gates.iter().any(|kept| kept.tag == g.tag) {
                 gates.push(CallGate {
@@ -13940,11 +14020,7 @@ impl Database {
         };
         let mut gates: Vec<CallGate> = Vec::new();
         let mut gate = |named: &str| {
-            for g in bot
-                .gates
-                .iter()
-                .filter(|g| g.tools.iter().any(|t| t == named))
-            {
+            for g in bot.gates.iter().filter(|g| bot.holds(g, named)) {
                 if !gates.iter().any(|kept| kept.tag == g.tag) {
                     gates.push(CallGate {
                         tag: g.tag.clone(),
@@ -16106,6 +16182,7 @@ impl Database {
     fn pinned(&self, turn: i64, mut bot: Bot) -> Result<Bot> {
         if let Some(sets) = self.pins.get(&turn) {
             bot.declared = Holding(self.resolve(sets, &bot.choice, &bot.own)?);
+            bot.sets = sets.clone();
         }
         Ok(bot)
     }
@@ -16362,13 +16439,19 @@ impl Database {
         let finished = epoch_ms();
         let mut started: Option<i64> = None;
         let mut cut: i64 = 0;
+        // A turn that completed on a round whose every result carried the
+        // end mark ended on those calls: it has no final message, whatever
+        // the model wrote beside them, as Codex drops the commentary
+        // around a worker's stop.
+        let by_call = status == "completed" && ended_by_call(&tx, &bot.name)?;
         let limit: Option<String> = tx
             .prepare_cached(&format!(
-                "UPDATE turns SET status=?1,finished_ms=?2,reply_node={REPLY_NODE},
+                "UPDATE turns SET status=?1,finished_ms=?2,
+                    reply_node=CASE WHEN ?5 THEN NULL ELSE {REPLY_NODE} END,
                     limited=CASE WHEN ?1='completed' THEN limited END,error=?4
                   WHERE id=?3 RETURNING limited,started_ms,cut"
             ))?
-            .query_row(params![status, finished, turn, failure], |r| {
+            .query_row(params![status, finished, turn, failure, by_call], |r| {
                 started = r.get(1)?;
                 cut = r.get(2)?;
                 r.get(0)
@@ -16380,7 +16463,7 @@ impl Database {
         // the row as it was.
         let packed: Option<i64> = tx
             .prepare_cached(
-                "UPDATE bots SET head=?1,running_turn=NULL,closed=NULL,open_calls=NULL,
+                "UPDATE bots SET head=?1,running_turn=NULL,closed=NULL,open_calls=NULL,ending=NULL,
                 started_ms=NULL,waiting_on=NULL,expires_at=?2+expire_ms,
                 status=CASE WHEN last_turn>?4 THEN last_status ELSE ?5 END,
                 last_status=CASE WHEN last_turn>?4 THEN last_status ELSE ?5 END,
@@ -16417,6 +16500,9 @@ impl Database {
         }
         if summary_after {
             data["summary_after"] = json!(true);
+        }
+        if by_call {
+            data["ended_by_call"] = json!(true);
         }
         // The turn's last summary did not apply: why, as it was recorded.
         let failed: Option<String> = tx
@@ -17028,8 +17114,10 @@ impl Database {
             let bot = self.active(turn)?;
             // Cut off after its final reply was recorded and before its end
             // was: the turn has its answer, so it ends as it would have,
-            // with no model call asked again.
-            if self.answered(turn, bot.head)? {
+            // with no model call asked again; so does one cut off after a
+            // round that ended it, unless a steer joins it meanwhile, which
+            // the continued turn lets in, as it would have.
+            if self.answered(turn, bot.head)? || self.round_ended(&bot.name)? == Some(false) {
                 self.finish(turn, None)?;
                 self.retain(&bot.name, Some(turn))?;
                 continue;
@@ -17495,7 +17583,9 @@ impl Database {
             .optional()?
             .and_then(|data| serde_json::from_str::<Value>(&data).ok())
             .and_then(|data| data["node"].as_i64());
-        let text = match last {
+        // One that ended on calls carrying the end mark has no final text,
+        // whatever its model wrote beside them.
+        let text = match last.filter(|_| outcome["ended_by_call"] != true) {
             Some(node) => {
                 let item: Vec<u8> = self.conn.query_row(
                     concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"),
@@ -21231,6 +21321,19 @@ macro_rules! reply_node {
     };
 }
 const REPLY_NODE: &str = reply_node!(unpacked!(n));
+
+/// Whether `bot`'s open round ended its turn: it had calls, each has its
+/// result, and every one carries the end mark, counted down to none
+/// (`ending`). Anything recorded after the round, a steer joining, makes
+/// it no longer the bot's last.
+fn ended_by_call(conn: &Connection, bot: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT ending=0 AND open_calls=0 FROM bots WHERE name=?")?
+        .query_row([bot], |r| r.get::<_, Option<bool>>(0))
+        .optional()?
+        .flatten()
+        .unwrap_or(false))
+}
 /// A bot with packed items that works again: a turn running, or one
 /// ended since the cutoff (`?1`). Packing unpacks its items.
 const WOKEN: &str = "(packed_node IS NOT NULL
@@ -21611,7 +21714,7 @@ fn deny(
     let head = node(tx, bot.head, &item)?;
     // A denial answers its call like a result does, and can close the round.
     tx.execute(
-        "UPDATE bots SET head=?1,open_calls=open_calls-1,
+        "UPDATE bots SET head=?1,open_calls=open_calls-1,ending=NULL,
          closed=CASE WHEN open_calls=1 THEN ?1 ELSE closed END WHERE name=?2",
         params![head, bot.name],
     )?;
@@ -22537,7 +22640,7 @@ fn release_unanswered(
         // The round is closed once every call of it is answered; the calls
         // kept stay open.
         tx.execute(
-            "UPDATE bots SET head=?1,open_calls=COALESCE(open_calls,?3)-?3,
+            "UPDATE bots SET head=?1,open_calls=COALESCE(open_calls,?3)-?3,ending=NULL,
              closed=CASE WHEN COALESCE(open_calls,?3)=?3 THEN ?1 ELSE closed END WHERE name=?2",
             params![head, bot.name, entries.len() as i64],
         )?;
@@ -23155,7 +23258,7 @@ fn start_locked(
         .execute(params![turn, bot.name])?;
     // `finish` answers every call, so a turn starts on a closed head.
     tx.prepare_cached(
-        "UPDATE bots SET head=?1,status='running',running_turn=?2,closed=?1,open_calls=0,
+        "UPDATE bots SET head=?1,status='running',running_turn=?2,closed=?1,open_calls=0,ending=NULL,
             started_ms=?4,waiting_on=NULL,closed_ms=NULL WHERE name=?3",
     )?
     .execute(params![head, turn, bot.name, now])?;
@@ -23488,7 +23591,7 @@ fn store_size(bytes: u64) -> String {
 /// takes no copy before steps that are all named here. Each step is named
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
-const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119, 120, 121];
+const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119, 120, 121, 123];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
 fn only_adds(from: i32) -> bool {
@@ -25219,6 +25322,21 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
                  DROP TABLE turn_models;
                  ALTER TABLE turn_models_tier RENAME TO turn_models;",
             )?;
+        }
+    }
+    // 122 -> 123: a bot counts the results of its open round still to
+    // carry the end mark (`ending`), so a round whose every result carries
+    // it ends the turn, after a restart too. None is open across a step
+    // forward that ends no turn, so nothing is counted yet.
+    // release/store_down.py takes it back.
+    if from < 123 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='ending')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE bots ADD COLUMN ending INTEGER;")?;
         }
     }
 
@@ -27051,6 +27169,67 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gate_holds_the_tools_it_names_and_those_of_the_sets_it_names_and_the_bot_follows() {
+        let tool = |name: &str| -> Declared {
+            serde_json::from_value(
+                json!({"name": name, "description": "A tool.", "parameters": {"type": "object"}}),
+            )
+            .unwrap()
+        };
+        let set = |sets: &mut Sets, name: &str, tools: &[&str]| {
+            sets.0.insert(
+                name.into(),
+                ToolSet {
+                    tools: ToolList::new(tools.iter().map(|t| tool(t)).collect()).unwrap(),
+                    inherit: true,
+                },
+            );
+        };
+        let mut sets = Sets::default();
+        set(&mut sets, "acts", &["browser"]);
+        set(&mut sets, "agent", &["plan"]);
+        let gate = Gate {
+            tag: "manual".into(),
+            tools: vec!["shell".into()],
+            sets: vec!["acts".into(), "later".into()],
+            expire_ms: None,
+        };
+        let choice: Choice = serde_json::from_value(json!({"sets": ["acts", "agent"]})).unwrap();
+        assert!(gate.holds("shell", &choice, &sets));
+        assert!(gate.holds("browser", &choice, &sets));
+        assert!(!gate.holds("plan", &choice, &sets));
+        // A set it does not follow holds nothing; one joined later, all of
+        // its tools, with no change to the gate.
+        assert!(!gate.holds("browser", &Choice::default(), &sets));
+        let later: Choice = serde_json::from_value(json!({"sets": ["later"]})).unwrap();
+        assert!(!gate.holds("desktop", &later, &sets));
+        set(&mut sets, "later", &["desktop"]);
+        assert!(gate.holds("desktop", &later, &sets));
+        // Merged down a line, gates of one tag keep every set either names,
+        // and a gate that names only sets is kept.
+        let other = Gate {
+            tag: "manual".into(),
+            tools: Vec::new(),
+            sets: vec!["agent".into(), "acts".into()],
+            expire_ms: Some(5),
+        };
+        let merged = merge_gates([&gate, &other], &["echo".into()]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            (merged[0].tools.as_slice(), merged[0].sets.as_slice()),
+            (
+                &[][..],
+                &["acts".to_owned(), "later".into(), "agent".into()][..]
+            )
+        );
+        // Their names together take at most a declared list's bytes.
+        let mut many = gate.clone();
+        many.sets = (0..2000).map(|n| format!("s{n:063}")).collect();
+        assert_eq!(stored_gates(&[many]).unwrap_err().code, "invalid_gate");
+        assert!(stored_gates(&merged).unwrap().is_some());
+    }
 
     #[test]
     fn held_steps_go_back_to_what_they_were_when_what_changed_them_fails() {

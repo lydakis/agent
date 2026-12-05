@@ -395,6 +395,11 @@ class Model(http.server.BaseHTTPRequestHandler):
                               for name, arguments in calls]
                     for n, item in enumerate(output):
                         item['call_id'] = f'script-{done}' + (f'.{n}' if n else '')
+                    # `script_says`: words the model writes beside the calls.
+                    if getattr(self.server, 'script_says', None):
+                        text = self.server.script_says
+                        output.insert(0, {'type': 'message', 'role': 'assistant',
+                                          'content': [{'type': 'output_text', 'text': text}]})
                 else:
                     text = 'done'
                     output = [{'type': 'message', 'role': 'assistant',
@@ -991,6 +996,14 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
                 elif user.startswith('tool:'):
                     blocks.append({'type': 'tool_use', 'id': 'toolu_1', 'name': 'echo', 'input': {'text': user[5:]}})
                     stop = 'tool_use'
+                elif user.startswith('calls:'):
+                    # Calls given whole, as [[name, arguments], ...], in one
+                    # message, after `says` words when the server has them.
+                    if getattr(self.server, 'says', None):
+                        blocks.append({'type': 'text', 'text': self.server.says})
+                    blocks += [{'type': 'tool_use', 'id': f'toolu_{name}_{i + 1}', 'name': name, 'input': arguments}
+                               for i, (name, arguments) in enumerate(json.loads(user[6:]))]
+                    stop = 'tool_use'
                 elif user.startswith('shell:'):
                     blocks.append({'type': 'tool_use', 'id': 'toolu_1', 'name': 'shell',
                                    'input': {'command': user[6:]}})
@@ -1118,7 +1131,7 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class AnthropicRuntimeTests(unittest.TestCase):
-    def start(self, extra=(), settings=None):
+    def start(self, extra=(), settings=None, tools='echo,shell'):
         root = Path(__file__).resolve().parent.parent
         temp = tempfile.TemporaryDirectory(dir=root / '.local')
         self.addCleanup(temp.cleanup)
@@ -1131,7 +1144,7 @@ class AnthropicRuntimeTests(unittest.TestCase):
         self.addCleanup(model.shutdown)
         env = {**clean_env(), 'ANTHROPIC_TEST_KEY': 'synthetic-anthropic-key'}
         client = Client(root / '.local/target/release/agent', path / 'state.sqlite',
-                        f'http://127.0.0.1:{model.server_port}/v1', 'echo,shell', model='synthetic-claude',
+                        f'http://127.0.0.1:{model.server_port}/v1', tools, model='synthetic-claude',
                         key_env='ANTHROPIC_TEST_KEY', env=env, provider='anthropic', family='anthropic',
                         extra=extra, settings=settings)
         self.addCleanup(client.close)

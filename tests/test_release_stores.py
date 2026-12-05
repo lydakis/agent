@@ -104,6 +104,10 @@ class ReleaseStoreTests(ModelFixture):
         # over a set and its own, one with over 32 tools.
         note = {'name': 'note', 'description': 'Note.', 'parameters': {'type': 'object'}}
         many = [dict(note, name=f'tool_{n:02d}') for n in range(30)]
+        # One with a text for an agent in a sandbox, which the older daemon
+        # does not read.
+        many[25]['description_sandboxed'] = 'Note, boxed.'
+
         for name, tools in (('first', many[:20]), ('second', many[20:])):
             self.assertIn('result', client.request('declare_set', set=name, tools=tools))
         chosen = {'Helper': dict(sets=['first']), 'Helper.fork': dict(sets=['first', 'second'], declare=[
@@ -111,6 +115,9 @@ class ReleaseStoreTests(ModelFixture):
             dict(note, name='own_d')]), 'Lead.task': dict(sets=['first'], select=['tool_00', 'note'])}
         for bot, choice in chosen.items():
             self.assertIn('result', client.request('configure', bot=bot, **choice))
+        # A gate that names a set.
+        gated = client.request('configure', bot='Helper', approve_sets=['first'], approver='manual')
+        self.assertIn('result', gated, gated)
         had = {bot: [t['name'] for t in client.request('inspect', bot=bot)['result'].get('declared', [])]
                for bot in BOTS}
         self.assertEqual(len(had['Helper.fork']), 34)
@@ -132,6 +139,10 @@ class ReleaseStoreTests(ModelFixture):
             record = again.request('inspect', bot=bot)['result']
             self.assertEqual([t['name'] for t in record.get('declared', [])], had[bot], bot)
             self.assertNotIn('sets', record)
+            self.assertNotIn('description_sandboxed', json.dumps(record.get('declared', [])))
+        # The gate names the set's tools instead.
+        self.assertEqual(again.request('inspect', bot='Helper')['result']['gates'],
+                         [{'tag': 'manual', 'tools': sorted(t for t in had['Helper'] if t.startswith('tool_'))}])
         again.close()
         # The first pass's copy, named by the second, makes way for this one's.
         for copy in Path(store).parent.glob(Path(store).name + '.schema-*.backup'):

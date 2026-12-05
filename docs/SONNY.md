@@ -1259,7 +1259,7 @@ reply, as a task is. A task that will change files still starts with
 `sonny upgrade` updates Sonny and its matching daemon cleanly with zero lost work:
 
 - **Homebrew (`sonny` / `sonny-nightly`):** Runs `brew update` and upgrades both formulas (or reinstalls nightly when `main` advances).
-- **Static Linux tarball (`install.sh`):** Downloads the latest release, verifies SHA-256 (and GitHub build attestation if `gh` is signed in), unpacks to `PREFIX/opt/sonny-VERSION-linux-ARCH`, and atomically updates `PREFIX/opt/sonny` and `PREFIX/bin/sonny`. (`--download` stages without switching.)
+- **Release tarball (`install.sh`, Linux or macOS):** Downloads the latest release, verifies SHA-256 (and GitHub build attestation if `gh` is signed in), unpacks to `PREFIX/opt/sonny-VERSION-OS-ARCH`, and atomically updates `PREFIX/opt/sonny` and `PREFIX/bin/sonny`. (`--download` stages without switching; the next window switches when auto update is on.)
 - **Source / Cargo builds:** Skips download and runs the handover steps below for the installed binary.
 
 **What happens during handover:**
@@ -1293,11 +1293,12 @@ where its program is, as Codex does:
   latest release's tarball is downloaded, checked against its published
   sha256 and, when the GitHub CLI is signed in, against the release
   workflow's build attestation, unpacked to
-  `PREFIX/opt/sonny-VERSION-linux-ARCH`, and `PREFIX/opt/sonny` and
+  `PREFIX/opt/sonny-VERSION-OS-ARCH` (`linux` or `darwin`), and `PREFIX/opt/sonny` and
   `PREFIX/bin/sonny` are linked to it, each link made beside the old one
   and moved over it. Earlier versions stay, as install.sh leaves them.
   `--download` stops once it is unpacked and checked, switching nothing;
-  the next `sonny upgrade` finds it there and links it.
+  the next `sonny upgrade` finds it there and links it, as does the next
+  window opened while auto update is on.
 - Anything else (a checkout's build, `cargo install`) is left to how it was
   built, and the rest below still runs for this build.
 
@@ -1361,6 +1362,18 @@ a newer daemon with no newer Sonny installed here still says `Sonny was
 upgraded; reopen this window` and starts nothing.
 
 </details>
+
+### Auto update
+
+A release tarball install keeps itself current the way Claude Code's native install does ([auto_update.rs](../sonny/src/auto_update.rs)): checked at a window's start and every 30 minutes, downloaded in the background, taken at the next launch.
+
+- **Check:** once per machine, whatever the windows: a window looks at `~/.agent/sonny/auto-update.checked` once a minute and, when the last check is 30 minutes old, touches it and runs `sonny upgrade --auto` in a process of its own (output in `~/.agent/sonny/auto-update.log`). It takes `sonny upgrade`'s lock without waiting, so it never runs beside an upgrade, and asks GitHub for the latest release with one `curl -I`, as `sonny upgrade` does. Nothing of it runs on the window's drawing path or in the daemon.
+- **Download:** a newer release is downloaded, checked and unpacked beside the running one, exactly as `sonny upgrade --download` does, and nothing is linked. The check is the release workflow's GitHub build attestation, verified inside Sonny as `gh attestation verify` verifies it, with no GitHub CLI: Sigstore's certificate chain, transparency log entry and signature against Sigstore's public root built into Sonny, signed by `release.yml` on `main` on a GitHub-hosted runner, for a statement naming this tarball by name (so its version) and digest. The bundle is published beside each tarball (`NAME.tar.gz.sigstore.json`); for a release from before that, GitHub's attestations API (no sign-in) lists it. A release that fails the check is never taken; one that cannot be reached is tried again at the next check. Open windows' footers say `0.12.3 ready · next window opens on it`.
+- **Switch:** the next Sonny window you open (not a side chat or a task in the pane) checks that the new release runs here, links it, and opens as it, in the same terminal with the same arguments. That window replaces the daemon as `sonny upgrade` does (running turns park and continue; shell commands still running end, as with any upgrade), puts the companions on the new build, brings agent-browser and agent-desktop to its versions, and says `Updated to 0.12.3 from 0.12.2`. Every other window reopens on it as it reconnects, with its draft (`Sonny was upgraded; this window reopened on 0.12.3`). The two newest releases and the running one are kept in `PREFIX/opt`; older ones are removed.
+- **Not switched before:** the release is staged rather than linked because any newer client that meets an older daemon replaces it at once, so a newer Sonny linked early would switch the daemon at whatever moment an automation or script ran.
+- **Failure:** a download that fails its checks, or a release that does not run here, is shown in red, `Auto-update failed · sonny upgrade`, and that version is never tried again on its own; `sonny upgrade` tries it and says why. A check that cannot reach GitHub is only logged.
+- **Homebrew:** formulas build from source and cannot stage, so a Homebrew install is not updated in the background (as Claude Code leaves package managers manual); its footer says `0.12.3 is out · sonny upgrade`. Moving to the release install once (`brew uninstall sonny agent`, then `install.sh`) gives a Mac auto update. A nightly or a build from source is never checked.
+- **Off:** `[sonny] auto_update = false` (or `/config`, This machine) stops the check, the download and the switch; `sonny upgrade` works either way.
 
 ## Skills
 
@@ -1903,6 +1916,7 @@ sonny link forget laptop       # run on the host to forget a linked machine
 - **Shell and files (`tools.shell`, `read`, `write`, `edit`, `apply_patch` with `machine: "laptop"`):** In code mode, a script's call of the agent's own shell or file tool that names a machine is decided on the host as the same call would be (its rules and approvals), then runs on the laptop with `agent tool`, in the laptop's sandbox: read-only unless the link lists `writable` folders, the network off unless `network = true` with them, in the foreground, never leaving the sandbox. A call stopped on the host stops its commands on the laptop too; output past what the model sees is kept whole in a file there, named in the result for a `read` on the laptop; and commands get none of the laptop's `[shell_environment_policy] exclude` variables, `~/.agent/keys/env` keys or provider keys.
 - **Opening links & files:** On headless hosts, clicking an `http(s)` URL or large image/PDF in Sonny opens it directly on your connected laptop.
 - **Dropped files & clipboard:** Drop a file from your laptop on a Sonny window you reached over SSH and the host's Sonny fetches it over the link: a picture attaches as `[Image #n]` (HEIC and other Mac formats converted there), any other file is copied to `~/.agent/sonny/dropped` and the composer names the copy. Ctrl+V over SSH takes the picture on the laptop's clipboard. With several machines linked, the one your SSH session comes from is asked first, and alone for its clipboard; a link that is busy is asked again for up to a minute.
+- **Voice:** `/voice` in a Sonny window you reached over SSH hears you through the mic of the machine you type from, and speaks through its speaker: the host's voice helper runs `sonny link voice MACHINE` as its audio half, which carries the audio (16 kHz up, 24 kHz down, about 80 KB/s together) over the link to `sonny-voice audio` there, with its echo cancellation there too. Only the machine whose link comes from your SSH session lends it, never another; with none linked from there, `/voice` says `✗ no microphone here: run sonny link HOST on the machine you type from`. On a Mac the helper starts responsible for itself, so macOS asks for the mic in `sonny-voice`'s name, whatever started Sonny's tool host; until that prompt is answered, on the Mac's own screen, the window's footer reads `voice waiting for mic permission`. Mac grants of this kind follow the program, so a release upgrade asks again.
 
 Configuration in `~/.agent/config.toml`:
 
@@ -1919,11 +1933,11 @@ writable = ["~/code/shop"]     # folders the host's agents' shell and file tools
 network = false                # whether their commands here reach the network, with writable folders (default: false)
 ```
 
-Error codes: `not_connected` (asleep/offline), `tool_outcome_unknown` (link dropped mid-call), `link_busy` (at `calls` cap). Both ends must speak link protocol 1.
+Error codes: `not_connected` (asleep/offline), `tool_outcome_unknown` (link dropped mid-call), `link_busy` (at `calls` cap), `voice_refused` (no voice helper there). Both ends must speak link protocol 1.
 
 ### Upgrading linked machines
 
-Upgrade either machine and the other follows. Each end says its build as the link connects, and the one behind runs `sonny upgrade`: the linked machine runs it on the host over SSH, or on itself. A link session on the host ends once another Sonny is installed there, however it was installed (`sonny upgrade`, `brew upgrade`, install.sh), so the linked machine dials onto the new build within seconds and catches up; one asleep catches up when it next connects. `sonny link` shows both builds while they differ and how the upgrade went (its output is in `~/.agent/sonny/links/NAME.upgrade.log`). A failed upgrade is not retried for the same pair of builds; one that left them apart, such as a release Homebrew does not have yet, is retried within the hour. Builds made by hand are left alone. `upgrade = false` turns it off.
+Upgrade either machine and the other follows. Each end says its build as the link connects, and the one behind runs `sonny upgrade`: the linked machine runs it on the host over SSH, or on itself. An end with [auto update](#auto-update) on a release install runs `sonny upgrade --download` instead and switches at its next window, as it does a release it found itself. A link session on the host ends once another Sonny is installed there, however it was installed (`sonny upgrade`, `brew upgrade`, install.sh), so the linked machine dials onto the new build within seconds and catches up; one asleep catches up when it next connects. `sonny link` shows both builds while they differ and how the upgrade went (its output is in `~/.agent/sonny/links/NAME.upgrade.log`). A failed upgrade is not retried for the same pair of builds; one that left them apart, such as a release Homebrew does not have yet, is retried within the hour. Builds made by hand are left alone. `upgrade = false` turns it off.
 
 <details>
 <summary><strong>Full details: links</strong></summary>
@@ -2140,6 +2154,19 @@ the failure (`✗ could not read usage: why`) that can take its place.
   window the pane is drawn in, and what was typed meanwhile is dropped. A switch that takes past half a
   second says nothing yet: the new window drawn early, with a sign above
   its composer, is still to be built.
+- The new window reads only what its first frame draws before drawing it:
+  it follows the agent, then reads the agent and its newest page of
+  conversation together (the page's items and the prompts of its turns
+  together too), and draws. The rest is read beside the loop once it has
+  drawn: messages sent and still waiting, a running turn's start and the
+  calls it waits on, the last turn's end, the project's companions, the
+  window's marker, the reviewer, upgrade and folder notes. The agent's
+  events wait until those reads are in, so none is lost or drawn twice, and
+  the person is told they are back beside the new window, not before the
+  old one goes. `bench/lead_switch.py` times it from Enter in Projects to
+  the conversation drawn: 28 ms at 50 agents, 35 at 5,000 and 36 at 10,000
+  (main: 36, 38, 44), and 133 ms (main: 344) behind a daemon that answers
+  every read 25 ms late.
 - A window's start draws at once: its composer, and `reading…` where the
   conversation will be.
 - `/verbose` and a theme draw the cleared window with `reading…` on its first

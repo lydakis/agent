@@ -486,9 +486,12 @@ pub async fn create(
     if !policy["profile"].is_null() {
         params["profile"] = policy["profile"].clone();
     }
-    // The tools its client declares on the lead, from its first turn.
-    if !policy["declare"].is_null() {
-        params["declare"] = policy["declare"].clone();
+    // The tools its client declares on the lead, from its first turn, and
+    // the tool sets it follows and selects of.
+    for key in ["declare", "sets", "select"] {
+        if !policy[key].is_null() {
+            params[key] = policy[key].clone();
+        }
     }
     // The client's gate, `create`'s approval fields, for the tools the lead
     // has: the client may not know which its model is given.
@@ -508,11 +511,15 @@ pub async fn create(
         if let Some(Value::Array(approve)) = gate.get_mut("approve") {
             approve.retain(|tool| tool.as_str().is_some_and(has));
             // Nothing left to gate is no gate, which `create` takes as
-            // no fields: it refuses an empty `approve`.
+            // no fields: it refuses an empty `approve`. A gate that names
+            // sets holds their tools without naming any.
             if approve.is_empty() {
                 gate.remove("approve");
-                gate.remove("approver");
-                gate.remove("approve_expire_ms");
+                if (gate.get("approve_sets").and_then(Value::as_array)).is_none_or(Vec::is_empty) {
+                    gate.remove("approve_sets");
+                    gate.remove("approver");
+                    gate.remove("approve_expire_ms");
+                }
             }
         }
         params.extend(gate);

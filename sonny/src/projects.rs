@@ -92,7 +92,7 @@ pub fn pressing(rows: &[status::Row]) -> String {
         .filter(|row| row.run.is_none())
         .min_by_key(|row| (row.group, row.name != "lead"))
         .map(|row| row.state.clone())
-        .unwrap_or_else(|| crate::started::IDLE.to_owned())
+        .unwrap_or_else(|| crate::status::IDLE.to_owned())
 }
 
 /// A row that folds what is under it to one.
@@ -1149,11 +1149,7 @@ fn spans_width(spans: &[Span]) -> usize {
 /// `✗ 1`, `● 2`. Idle and done agents are not counted.
 pub fn counts(counts: &Counts) -> Vec<Span<'static>> {
     let mut out = Vec::new();
-    for (group, state) in [
-        (Group::NeedsYou, "needs you"),
-        (Group::Failed, "failed"),
-        (Group::Working, "working"),
-    ] {
+    for group in [Group::NeedsYou, Group::Failed, Group::Working] {
         let n = counts.of(group);
         if n == 0 {
             continue;
@@ -1161,7 +1157,7 @@ pub fn counts(counts: &Counts) -> Vec<Span<'static>> {
         if !out.is_empty() {
             out.push(Span::raw("  "));
         }
-        out.push(status::sign(state));
+        out.push(group.state().sign());
         out.push(Span::raw(format!(" {n}")).dim());
     }
     out
@@ -1178,12 +1174,7 @@ fn head(projects: &[Project], width: usize) -> Line<'static> {
         if n == 0 {
             continue;
         }
-        let word = match group {
-            Group::NeedsYou if n == 1 => "needs you",
-            Group::NeedsYou => "need you",
-            Group::Failed => "failed",
-            _ => "working",
-        };
+        let word = group.counted(n);
         let said = format!(" · {n} {word}");
         if used + said.width() > width {
             break;

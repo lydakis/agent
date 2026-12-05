@@ -1,10 +1,11 @@
 //! `/audit`: every tool call the project's agents made, or every agent's,
 //! newest first, from the daemon's audit trail: when, which agent, the
 //! tool, what kind of tool it is and where it ran, who let it run, how it
-//! ended, and the start of what it was given. Filtered by kind, place and
-//! who decided; ↑ and ↓ pick a row and Enter opens its agent. One daemon
-//! read, `audit`, each time a filter changes and every few seconds while
-//! it is open: the newest rows only, which the trail answers at once.
+//! ended, and the start of what it was given. Filtered by kind (`t`), where
+//! it ran (`w`) and who allowed it (`b`); ↑ and ↓ pick a row and Enter
+//! opens its agent. One daemon read, `audit`, each time a filter changes
+//! and every few seconds while it is open: the newest rows only, which the
+//! trail answers at once.
 use crate::background::Scope;
 use crate::reading::{self, Before};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -231,8 +232,8 @@ impl View {
             }
             KeyCode::Char('a') => self.all = !self.all,
             KeyCode::Char('t') => step(&mut self.kind, KINDS.len()),
-            KeyCode::Char('p') => step(&mut self.place, PLACES.len()),
-            KeyCode::Char('w') => step(&mut self.approved, APPROVERS.len()),
+            KeyCode::Char('w') => step(&mut self.place, PLACES.len()),
+            KeyCode::Char('b') => step(&mut self.approved, APPROVERS.len()),
             _ => return Key::Stay,
         }
         self.at = None;
@@ -382,8 +383,8 @@ impl View {
             .enter(crate::hint::Enter::Open))
         .find()
         .key("t", "kind")
-        .key("p", "place")
-        .key("w", "who")
+        .key("w", "where")
+        .key("b", "by")
         .key(key, does)
         .esc(crate::hint::Esc::Close)
         .text()
@@ -474,9 +475,9 @@ mod tests {
         let mut view = View::new(scope());
         assert_eq!(view.query(), json!({"limit": ROWS, "bot": "shop.*"}));
         press(&mut view, 't');
-        press(&mut view, 'p');
-        press(&mut view, 'p');
         press(&mut view, 'w');
+        press(&mut view, 'w');
+        press(&mut view, 'b');
         assert_eq!(
             view.query(),
             json!({"limit": ROWS, "bot": "shop.*", "kind": "shell", "place": "outside",
@@ -491,6 +492,60 @@ mod tests {
             json!({"limit": ROWS, "place": "outside", "approved": "nobody"})
         );
         assert!(view.due(), "a filter changed reads again");
+    }
+
+    #[test]
+    fn w_steps_where_it_ran_b_who_allowed_it_and_p_moves_no_filter() {
+        // `p` is pin wherever it means anything (the Rulebook's Keys and
+        // mouse, Letters): here it is a key the view does not list.
+        let mut view = View::new(scope());
+        let bare = view.query();
+        let read = view.asked;
+        assert_eq!(press(&mut view, 'p'), Key::Stay);
+        assert_eq!(view.query(), bare, "p moves no filter");
+        assert_eq!(view.asked, read, "p asks for no read");
+        // `w`: where it ran, through the trail's words and back to all.
+        let mut places = Vec::new();
+        for _ in 0..=PLACES.len() {
+            press(&mut view, 'w');
+            places.push(view.query().get("place").cloned());
+        }
+        assert_eq!(
+            places,
+            [
+                Some(json!("sandbox")),
+                Some(json!("outside")),
+                Some(json!("external")),
+                None
+            ]
+        );
+        // `b`: who allowed it, the same way.
+        let mut approvers = Vec::new();
+        for _ in 0..=APPROVERS.len() {
+            press(&mut view, 'b');
+            approvers.push(view.query().get("approved").cloned());
+        }
+        assert_eq!(
+            approvers,
+            [
+                Some(json!("nobody")),
+                Some(json!("person")),
+                Some(json!("reviewer")),
+                Some(json!("rule")),
+                None
+            ]
+        );
+        assert_eq!(view.query(), bare);
+    }
+
+    #[test]
+    fn the_keys_name_the_filters_t_kind_w_where_b_by() {
+        let keys = View::new(scope()).keys();
+        assert!(
+            keys.contains("t kind · w where · b by"),
+            "the filters' letters in their order: {keys}"
+        );
+        assert!(!keys.contains(" p "), "p is not the view's: {keys}");
     }
 
     #[test]

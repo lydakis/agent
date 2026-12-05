@@ -40,6 +40,7 @@ pub const GROUPS: &[&str] = &[
     "Tabs",
     "Commons and sky",
     "This machine",
+    "Voice",
 ];
 
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -432,6 +433,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "true",
     },
     Setting {
+        key: "sonny.auto_update",
+        group: "This machine",
+        name: "auto update",
+        label: "download new releases and open the next window on them",
+        about: "a check for a new release at a window's start and every 30 minutes; the release tarball's is downloaded and checked beside the running one and the next window opens on it, Homebrew's said in the footer for sonny upgrade. Off, sonny upgrade still updates",
+        values: SWITCH,
+        default: "true",
+    },
+    Setting {
         key: "sonny.start_at_boot",
         group: "This machine",
         name: "start at boot",
@@ -439,6 +449,27 @@ pub const SETTINGS: &[Setting] = &[
         about: "the daemon starts when this machine does (at login on a Mac), so a box's agents keep working after a restart",
         values: SWITCH,
         default: "false",
+    },
+    Setting {
+        key: "sonny.voice.voice",
+        group: "Voice",
+        name: "voice",
+        label: "the voice /voice speaks in",
+        about: "the voice `/voice` speaks in, one of Nova Sonic's; read as `/voice` starts",
+        values: &[
+            "matthew", "tiffany", "amy", "olivia", "lupe", "carlos", "ambre", "florian", "lennart",
+            "beatrice", "lorenzo", "tina", "carolina", "leo", "kiara", "arjun",
+        ],
+        default: "matthew",
+    },
+    Setting {
+        key: "sonny.voice.silence",
+        group: "Voice",
+        name: "silence",
+        label: "how long a silence ends what you say to /voice",
+        about: "how long a silence ends what you say to `/voice`: short (1.5 s), medium (1.75 s) or long (about 2 s); read as `/voice` starts",
+        values: &["short", "medium", "long"],
+        default: "medium",
     },
     Setting {
         key: "sonny.sky_haiku_daily",
@@ -511,6 +542,33 @@ pub const SETTINGS: &[Setting] = &[
         about: "events from your sources that wait for one agent while it is busy: past it, newer ones are not kept, and the agent's next note says how many, from where and when; 0 for no limit",
         values: &[],
         default: "1024",
+    },
+    Setting {
+        key: "sonny.voice.model",
+        group: "",
+        name: "voice model",
+        label: "",
+        about: "the voice model `/voice` puts in front of a window's agent, on Bedrock Runtime; read as `/voice` starts",
+        values: &[],
+        default: "amazon.nova-2-5-sonic",
+    },
+    Setting {
+        key: "sonny.voice.region",
+        group: "",
+        name: "voice region",
+        label: "",
+        about: "the AWS region `/voice`'s model runs in: us-east-1, us-west-2, eu-north-1 or ap-northeast-1 for Nova Sonic; unset, the region the AWS chain gives",
+        values: &[],
+        default: "",
+    },
+    Setting {
+        key: "sonny.voice.profile",
+        group: "",
+        name: "voice profile",
+        label: "",
+        about: "the profile the voice model is told, the folder's `.agents/voice/NAME.md`, else `~/.agents/voice/NAME.md`, else Sonny's own `voice`; read as `/voice` starts",
+        values: &[],
+        default: "voice",
     },
     Setting {
         key: "sonny.lookout_trailer",
@@ -1016,7 +1074,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 42);
+        assert_eq!(listed().len(), 45);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",
@@ -1027,6 +1085,9 @@ mod tests {
             "sonny.commons_invite_tokens",
             "sonny.tool_processes",
             "sonny.lookout_waiting",
+            "sonny.voice.model",
+            "sonny.voice.region",
+            "sonny.voice.profile",
         ] {
             let at = SETTINGS.iter().position(|s| s.key == key).unwrap();
             assert!(!listed().contains(&at), "{key}");
@@ -1095,10 +1156,7 @@ mod tests {
         // Up from the first wraps to the last.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         press(&mut view, KeyCode::Up);
-        assert_eq!(
-            view.picked().map(|at| SETTINGS[at].name),
-            Some("start at boot")
-        );
+        assert_eq!(view.picked().map(|at| SETTINGS[at].name), Some("silence"));
         // Typing narrows, best first, without group names.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         for c in "view".chars() {

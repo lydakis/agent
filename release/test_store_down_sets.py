@@ -28,7 +28,7 @@ class BackFromSets(unittest.TestCase):
             " inherit INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;"
             "CREATE TABLE turn_sets(turn INTEGER PRIMARY KEY, sets TEXT NOT NULL);"
             "CREATE TABLE bots(id INTEGER PRIMARY KEY, name TEXT, declared TEXT,"
-            " configure_pending TEXT, tool_choice TEXT);")
+            " configure_pending TEXT, tool_choice TEXT, gates TEXT, settings TEXT);")
 
     def add(self, name, own=None, choice=None, pending=None):
         digest = kept(self.conn, own) if own else None
@@ -81,6 +81,56 @@ class BackFromSets(unittest.TestCase):
         held = {d for (d,) in self.conn.execute("SELECT declared FROM bots WHERE declared IS NOT NULL")}
         listed = {d for (d,) in self.conn.execute("SELECT digest FROM tool_lists")}
         self.assertEqual(listed, held)
+
+    def test_a_configure_kept_for_a_turn_s_end_loses_its_sandboxed_text(self):
+        boxed = {**tool("run", "Runs."), "description_sandboxed": "Runs boxed."}
+        given = kept(self.conn, [boxed])
+        # Agents that chose no set, each with a configure kept that declares
+        # a tool with text for a sandbox: as a list, and by digest.
+        self.add("Listed", own=[tool("note")], pending={"declare": [boxed], "instructions": "Hi."})
+        self.add("ByDigest", own=[tool("note")], pending={"declare": given})
+        self.conn.execute("UPDATE bots SET settings='{\"sandbox\":\"read-only\"}' WHERE name='ByDigest'")
+        store_down.back_121(self.conn)
+        self.assertEqual(self.tools("Listed"), [("note", "A tool.")])
+        pending = dict(self.conn.execute("SELECT name,configure_pending FROM bots"))
+        self.assertEqual(json.loads(pending["Listed"]),
+                         {"declare": [tool("run", "Runs.")], "instructions": "Hi."})
+        digest = json.loads(pending["ByDigest"])["declare"]
+        (text,) = self.conn.execute("SELECT tools FROM tool_lists WHERE digest=?", (digest,)).fetchone()
+        self.assertEqual(json.loads(text), [tool("run", "Runs boxed.")])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM tool_lists WHERE tools LIKE "
+                                           "'%description_sandboxed%'").fetchone(), (0,))
+
+    def test_a_gate_kept_for_a_turn_s_end_names_the_tools_of_its_sets(self):
+        acts = kept(self.conn, [tool("browser"), tool("desktop")])
+        self.conn.execute("INSERT INTO tool_sets(name,digest) VALUES ('acts',?)", (acts,))
+        self.add("Lead", own=[tool("note")], choice={"sets": ["acts"]},
+                 pending={"approve": ["note"], "approve_sets": ["acts"], "approver": "manual"})
+        self.add("Other", own=[tool("note")],
+                 pending={"approve_sets": ["acts"], "approver": "manual", "approve_expire_ms": 5})
+        store_down.back_121(self.conn)
+        (pending,) = self.conn.execute("SELECT configure_pending FROM bots WHERE name='Lead'").fetchone()
+        self.assertEqual(json.loads(pending), {"approve": ["note", "browser", "desktop"], "approver": "manual"})
+        # One that follows none of them would hold nothing: no gate.
+        (pending,) = self.conn.execute("SELECT configure_pending FROM bots WHERE name='Other'").fetchone()
+        self.assertEqual(json.loads(pending), {"approve": []})
+
+class SonnysRecord(unittest.TestCase):
+    def test_the_record_of_moving_onto_sets_loses_that_line_alone(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            record = os.path.join(folder, "state.sqlite.sonny-migrated")
+            with open(record, "w") as f:
+                f.write("cleanup-moved\ntool-sets\nstart-gone\n")
+            store_down.forget(record, "tool-sets")
+            with open(record) as f:
+                self.assertEqual(f.read(), "cleanup-moved\nstart-gone\n")
+            # None to forget, or no record: nothing changes.
+            store_down.forget(record, "tool-sets")
+            store_down.forget(os.path.join(folder, "missing"), "tool-sets")
+            self.assertFalse(os.path.exists(os.path.join(folder, "missing")))
+
 
 
 if __name__ == "__main__":

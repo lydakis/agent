@@ -676,6 +676,7 @@ Settings live in `~/.agent/config.toml` (editable via `/config`) and can be over
 | Decision deadline | `[sonny] ask_wait_minutes` | — | `60` (`0` = always wait) |
 | Away, and back | `[sonny] away_minutes` | — | `20` (`0` = never): minutes without your use of any window or a message through `sonny acp` before every lead is told you are away; it raises only decisions until you are back, then gives the rest in one message. A lead hears you are back when you look at it: use its window, open it, switch to it, or write to it through `sonny acp`; the others stay away until you do. On, Sonny starts its scheduler, which tells them, with no automation; a lead the daemon did not answer for is told again each minute |
 | Start daemon at boot | `[sonny] start_at_boot` | — | `false` |
+| Auto update (release install) | `[sonny] auto_update` | — | `true` |
 | External lookout sources | `[sonny.sources.NAME]` | — | `command`, `every`, `digest`, `steer`, `watch`, `wants`, `icon` |
 | Lookout note trailer | `[sonny] lookout_trailer` | — | Default quiet-unless-urgent rule (`""` for none) |
 
@@ -714,6 +715,7 @@ at its model's own effort (`AGENT_EFFORT` when its model is
 | Task tabs a lead keeps open | `[sonny] most_task_tabs` (32 by default, 0 for no limit) | |
 | Task folders kept in `~/.agent/worktrees` | `[sonny] task_worktrees` (15 by default, as Codex's app keeps worktrees; at least 1) | |
 | The daemon started with the machine | `[sonny] start_at_boot` (true or false, the default) | |
+| New releases downloaded in the background and opened at the next window (release install), or said in the footer (Homebrew) | `[sonny] auto_update` (true, the default, or false) | |
 | News from outside for the lookout | `[sonny.sources.NAME] command`, `every` | |
 | What ends every lookout note | `[sonny] lookout_trailer` (by default when to reply: only with what is worth interrupting the person, and otherwise with an empty reply; `""` for none, typed as `none` in `/config`) | |
 
@@ -1329,7 +1331,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t`/`p`/`w` filters, `Ctrl+F` finds) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -1340,9 +1342,31 @@ Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.
 
 ![A side chat forked with every tool writes a file beside the lead](../docs/sonny/side-fork.png)
 
+### `/voice` — Talk out loud
+
+`/voice` in any window (a superlead's, a lead's, a worker's, a task's or a side chat's) puts a voice model in front of that window's agent: you talk, it passes your words to the agent, and when the agent replies it tells you the gist. The composer keeps working, so you can mix typing and talking. `/voice` again stops it (the menu reads `Stop voice` while it is on). `F9`, `/voice mute` or a click on the footer's `voice` shuts the microphone and opens it again; `F9` works whatever is typed and wherever the keys are, only while voice is on.
+
+- **Your own words reach the agent.** When you ask for something, the voice model calls `send`, which gives the agent what you said since its last call, exactly as heard, the same as typing it and pressing Enter (a steer of the running turn, or a new turn). The agent is told nothing else. A message you spoke is drawn as your own, its last row ending in a muted `spoken`.
+- **Replies, questions and approvals come back as text.** Each turn's reply goes to the voice model, which says the key point; the whole reply stays on screen, and what the voice says is not drawn. It reads out the agent's open questions with their choices and answers the one you pick, through the same path a click takes. It tells you when an approval waits; approvals are still answered on screen, and `Esc` still stops a turn.
+- **The footer** leads with `voice listening`, `voice speaking`, `voice muted` or `voice starting`; the state is in your prompt's color while the microphone is open.
+- **Voice goes where typing goes:** it stays on when the window goes to another agent and talks to whoever the composer names (`Message NAME`).
+- **One microphone per machine:** the newest `/voice` takes it, and the window that had it says `voice moved to NAME`.
+- **What the voice model is told** is the profile `voice`, `~/.agents/voice/voice.md`, which Sonny writes for you to edit and never overwrites once you have; a project's `.agents/voice/voice.md` wins over it, and `[sonny.voice] profile` names another file there. It is kept out of `.agents/agents`, so no agent is offered it as a role.
+- **Where it runs:** the `sonny-voice` helper, beside `sonny` or on `PATH`, holds the microphone, speaker, echo cancellation and the model's stream; the window trades only small messages with it. Nothing runs while voice is off.
+- **The model:** Amazon Nova Sonic on Bedrock Runtime, with the AWS credentials Bedrock uses. It runs in us-east-1, us-west-2, eu-north-1 and ap-northeast-1; another region is refused with those named.
+
+```toml
+[sonny.voice]
+voice = "matthew"                 # the default; /config's Voice group steps through Nova Sonic's voices
+silence = "medium"                # how long a silence ends what you say: short 1.5 s, medium 1.75 s, long about 2 s
+model = "amazon.nova-2-5-sonic"   # the default; file only
+region = "us-east-1"              # unset, the AWS chain's region; file only
+profile = "voice"                 # ~/.agents/voice/NAME.md; file only
+```
+
 ### `/config` — Interactive settings
 
-Lists settings in seven groups (**Models**, **Agents**, **View**, **Margin**, **Tabs**, **Commons and sky**, **This machine**), highlighting non-default values. Type to filter, `←`/`→` to cycle options, `Enter` to edit values, `Backspace`/`Delete` to reset to default.
+Lists settings in eight groups (**Models**, **Agents**, **View**, **Margin**, **Tabs**, **Commons and sky**, **This machine**, **Voice**), highlighting non-default values. Type to filter, `←`/`→` to cycle options, `Enter` to edit values, `Backspace`/`Delete` to reset to default.
 
 Changes write immediately to `~/.agent/config.toml` preserving comments. Updates to `trailer`, `hold`, `[speeds]`, and `[context_windows]` reach existing Sonny agents within seconds (once idle) without restarting the daemon.
 
@@ -1476,8 +1500,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   agents, in `/status`, or to the lookout.
 
 - `/config` is a list over the composer like any other: at most eight
-  rows, the settings a person changes under seven groups (Models, Agents,
-  View, Margin, Tabs, Commons and sky, This machine), each by a plain
+  rows, the settings a person changes under eight groups (Models, Agents,
+  View, Margin, Tabs, Commons and sky, This machine, Voice), each by a plain
   name with its value and a one-line label. A value set in the file is in
   ink and a default muted. Typing narrows it to the settings it finds, by
   name or label, best first. ↑/↓ picks one; ←/→ steps a setting with a
@@ -1727,8 +1751,11 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   parked says `paused`), **Idle** (its turn ended with nothing open,
   `idle`; ended without words, `no reply`; or you ended it,
   `interrupted`; a pull request its last reply linked shows on its row),
-  and **Done** (closed). One table gives every state its mark, for
-  the footer, `/status`, the tasks a lead started and `/switch` alike:
+  and **Done** (closed). One function gives every state its word, group
+  and mark, for the footer, `/status`, the tasks a lead started,
+  `/switch`, the sky, the window's title and `sonny status --json` alike,
+  so each says the same of an agent; a turn ended in a way it has no word
+  for reads `idle`, never the daemon's own word:
   `?` needs you or held, `✗` failed, `●` working, `◌` waiting, queued,
   rate limited, parked, paused or starting, `○` idle or no reply, `■`
   interrupted, `✓` done; all but the first three muted.
@@ -1768,8 +1795,9 @@ Renders every open agent on the daemon as a live constellation (you at the cente
  Done is closed: one tool, `close_agent`, for
   every agent. A task closes itself, naming its own name alone, once
   nothing is left for it to do now, such as when its work is handed on
-  or you dropped it; the turn that closes it runs on to its end, so its
-  reply still goes out. Its lead, or whoever made it, can close it the
+  or you dropped it; as the turn's only call, closing ends the turn there
+  with no reply, as Codex's worker stopping itself does, and beside other
+  calls the turn runs on to its end, so its reply still goes out. Its lead, or whoever made it, can close it the
   same way, and you can. The lead hears when a task closed itself, and
   the task's window closes once its turn ends. One you used since its
   newest turn began stays, says `✓ done` under its last reply, and closes
@@ -2405,7 +2433,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
 Sonny declares tools answered by `sonny-tool-host` ([docs/SONNY.md#tool-host](../docs/SONNY.md#tool-host)):
 
-- **Coordination & UI:** `start_task`, `remove_task`, `new_project` *(leads only)*, `show_agent`, `ask`, `close_ask`, `plan`, `margin`, `live`, `react`, `follows`.
+- **Coordination & UI:** `start_task`, `remove_task`, `new_project` *(leads only)*, `show_agent`, `ask`, `close_ask`, `plan`, `margin`, `live`, `react`, `follows`, `end_turn` (ends the turn with nothing more to say: the daemon answers it at once, and a round of it alone takes no further model call).
 - **Knowledge & automation:** `memory`, `automations`, `commons`, `board`.
 - **Execution & external reach:** `exec` (code-mode JS + MCP), `workflow` (multi-agent JS scripts), `browser`, `desktop`.
 
@@ -2700,8 +2728,9 @@ Task starts render a live status roster (`title`, `name`, state). Clicking an ag
 
 The tasks the lead starts show where it started them, as one roster for
 the tasks started together, each row leading with the task's title, then
-its name and what it is doing now (starting, working, needs you, done, no
-reply, failed), read
+its name and what it is doing now, in the words `/status` uses (starting,
+working, waiting on halves, rate limited, needs you, done, no reply,
+failed), read
 again every few seconds. A task whose model ended its turn with nothing to
 say did not fail, but did not reply either, so it reads `no reply`, not
 `done`, in the roster and in `/status`. A click

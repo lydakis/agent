@@ -1,7 +1,7 @@
 name: Release
 
 # Packages a version tag's source and its Homebrew formulas, and static Linux
-# builds of Sonny and its daemon, as a draft release. Main's manifests say
+# and Mac builds of Sonny and its daemon, as a draft release. Main's manifests say
 # 0.0.0, as Codex's do: each job writes the tag's version into its own build
 # tree (release/stamp_version.py) before it tests or builds, and the source
 # archive carries the stamped manifests. Publishing the draft is
@@ -131,17 +131,17 @@ jobs:
           # It is the commit's tree with the stamped manifests and nothing
           # else changed: Homebrew builds it without git, so its binaries
           # say the version their manifests carry.
-          git add Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml
+          git add Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml voice/Cargo.toml
           test -z "$(git status --porcelain --untracked-files=no -- . ':!Cargo.toml' \
-            ':!Cargo.lock' ':!client/Cargo.toml' ':!sonny/Cargo.toml')"
+            ':!Cargo.lock' ':!client/Cargo.toml' ':!sonny/Cargo.toml' ':!voice/Cargo.toml')"
           tree=$(git write-tree)
           git archive --format=tar.gz --prefix="agent-${version}/" \
             -o "dist/agent-${version}.tar.gz" "$tree"
           tar -tzf "dist/agent-${version}.tar.gz" > "$RUNNER_TEMP/source.txt"
-          for file in Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml; do
+          for file in Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml voice/Cargo.toml; do
             grep -qx "agent-${version}/$file" "$RUNNER_TEMP/source.txt"
           done
-          for file in Cargo.toml client/Cargo.toml sonny/Cargo.toml; do
+          for file in Cargo.toml client/Cargo.toml sonny/Cargo.toml voice/Cargo.toml; do
             # Read whole, so grep stopping early never fails the pipe.
             tar -xzOf "dist/agent-${version}.tar.gz" "agent-${version}/$file" |
               grep -x "version = \"${version}\"" > /dev/null
@@ -257,6 +257,23 @@ jobs:
           cargo build --release --locked --bin agent --target "$target"
           # On its own, as on the Mac, so shared features leave the daemon as built.
           cargo build --release --locked -p sonny --bin sonny --target "$target"
+      - name: Install ALSA's headers
+        # The voice helper reaches the mic and speaker through ALSA.
+        run: |
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get update && sudo apt-get install -y libasound2-dev && break
+            [ "$attempt" = 5 ] && exit 1
+            sleep $((attempt * 30))
+          done
+      - name: Build the voice helper for Linux
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # Against glibc 2.28, beside the static builds: ALSA is a shared
+          # library a static musl binary cannot load (Codex ships its voice
+          # host the same way).
+          helper=$(bash .github/scripts/voice-gnu-build.sh)
+          cp "$helper" "$RUNNER_TEMP/sonny-voice"
       - name: Package Sonny for Linux and verify it
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -272,6 +289,8 @@ jobs:
           mkdir -p "$stage/bin" "$stage/libexec" dist
           cp ".local/target/$target/release/sonny" "$stage/bin/sonny"
           cp ".local/target/$target/release/agent" "$stage/libexec/agent"
+          # Beside Sonny, where /voice looks for it.
+          cp "$RUNNER_TEMP/sonny-voice" "$stage/bin/sonny-voice"
           install -m 755 release/store_down.py release/store_lift_yields.py "$stage/libexec/"
           # Run from where it is installed, with its helper beside it.
           "$stage/libexec/store_down.py" --help | grep -F "store_down.py STORE SCHEMA" > /dev/null
@@ -282,14 +301,25 @@ jobs:
           short=$(git rev-parse --short=9 HEAD)
           test "$("$stage/bin/sonny" --version)" = "sonny ${version} (${short})"
           test "$("$stage/libexec/agent" --version)" = "agent-runtime ${version} (${short})"
+          test "$("$stage/bin/sonny-voice" --version)" = "sonny-voice ${version}"
           tar -C "$RUNNER_TEMP" -czf "dist/$name.tar.gz" "$name"
           cd dist
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           sha256sum --check "$name.tar.gz.sha256"
       - name: Attest the Linux assets
+        id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/sonny-*-linux-*.tar.gz
+      - name: Publish the attestation beside the tarball
+        # Sonny checks it before taking the release (auto update, sonny
+        # upgrade), with no GitHub CLI and no rate-limited API call.
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          for tarball in dist/sonny-*-linux-*.tar.gz; do
+            cp "$BUNDLE" "$tarball.sigstore.json"
+          done
       - name: Verify release tag before adding to the draft
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -309,4 +339,124 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
-          gh release upload "$RELEASE_TAG" dist/sonny-*-linux-*.tar.gz dist/sonny-*-linux-*.tar.gz.sha256
+          gh release upload "$RELEASE_TAG" dist/sonny-*-linux-*.tar.gz dist/sonny-*-linux-*.tar.gz.sha256 \
+            dist/sonny-*-linux-*.tar.gz.sigstore.json
+
+  mac:
+    # Mac builds of Sonny and its daemon, laid out as the Linux ones, so a
+    # Mac installed from the release (install.sh) auto updates as Linux
+    # does; Homebrew keeps building from source. Added to the draft the
+    # package job made. Nothing here is signed: the linker's ad hoc
+    # signature is what an Apple silicon Mac runs, as Homebrew's own builds.
+    needs: [resolve, package]
+    strategy:
+      matrix:
+        include:
+          - arch: aarch64
+          - arch: x86_64
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify Mac release checkout
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$RELEASE_COMMIT" ]; then
+            echo 'Release checkout does not match the approved commit' >&2
+            exit 1
+          fi
+          if [ "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")" != "$RELEASE_COMMIT" ]; then
+            echo 'Release tag changed after approval' >&2
+            exit 1
+          fi
+      - name: Stamp the tag's version
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: python3 release/stamp_version.py "${RELEASE_TAG#v}"
+      - name: Build Sonny and the daemon for the Mac
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # The runner is Apple silicon; the Intel build is made on it.
+          target="${ARCH}-apple-darwin"
+          rustup target add "$target"
+          cargo build --release --locked --bin agent --target "$target"
+          # On its own, as Homebrew builds it, so shared features leave the daemon as built.
+          cargo build --release --locked -p sonny --bin sonny --target "$target"
+      - name: Package Sonny for the Mac and verify it
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # The Linux tarball's layout: Sonny finds the daemon in libexec beside it.
+          version="${RELEASE_TAG#v}"
+          target="${ARCH}-apple-darwin"
+          name="sonny-${version}-darwin-${ARCH}"
+          stage="$RUNNER_TEMP/$name"
+          mkdir -p "$stage/bin" "$stage/libexec" dist
+          cp ".local/target/$target/release/sonny" "$stage/bin/sonny"
+          cp ".local/target/$target/release/agent" "$stage/libexec/agent"
+          install -m 755 release/store_down.py release/store_lift_yields.py "$stage/libexec/"
+          "$stage/libexec/store_down.py" --help | grep -F "store_down.py STORE SCHEMA" > /dev/null
+          machine=$([ "$ARCH" = aarch64 ] && echo arm64 || echo x86_64)
+          for binary in "$stage/bin/sonny" "$stage/libexec/agent"; do
+            test "$(lipo -archs "$binary")" = "$machine"
+          done
+          # The build for this runner runs here, and names its commit.
+          if [ "$ARCH" = aarch64 ]; then
+            short=$(git rev-parse --short=9 HEAD)
+            test "$("$stage/bin/sonny" --version)" = "sonny ${version} (${short})"
+            test "$("$stage/libexec/agent" --version)" = "agent-runtime ${version} (${short})"
+          fi
+          tar -C "$RUNNER_TEMP" -czf "dist/$name.tar.gz" "$name"
+          cd dist
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          shasum -a 256 --check "$name.tar.gz.sha256"
+      - name: Attest the Mac assets
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/sonny-*-darwin-*.tar.gz
+      - name: Publish the attestation beside the tarball
+        # Sonny checks it before taking the release (auto update, sonny
+        # upgrade), with no GitHub CLI and no rate-limited API call.
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          for tarball in dist/sonny-*-darwin-*.tar.gz; do
+            cp "$BUNDLE" "$tarball.sigstore.json"
+          done
+      - name: Verify release tag before adding to the draft
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          remote_refs=$(git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
+          remote_commit=$(printf '%s\n' "$remote_refs" | awk '
+            $2 ~ /\^\{\}$/ { peeled = $1 }
+            $2 !~ /\^\{\}$/ { direct = $1 }
+            END { print (peeled != "" ? peeled : direct) }')
+          if [ "$remote_commit" != "$RELEASE_COMMIT" ]; then
+            echo 'Release tag changed during the build' >&2
+            exit 1
+          fi
+      - name: Add the Mac assets to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          gh release upload "$RELEASE_TAG" dist/sonny-*-darwin-*.tar.gz dist/sonny-*-darwin-*.tar.gz.sha256 \
+            dist/sonny-*-darwin-*.tar.gz.sigstore.json

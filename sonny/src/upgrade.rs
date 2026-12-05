@@ -80,6 +80,13 @@ pub const MIGRATIONS: &[Migration] = &[
         id: crate::trigger::START_GONE,
         retire: "0.13.0",
     },
+    // Every agent Sonny declared its tools on follows Sonny's tool sets
+    // instead, keeping exactly the tools it has; the record is beside the
+    // store, which `release/store_down.py` clears going back.
+    Migration {
+        id: crate::declared::ONTO_SETS,
+        retire: "0.15.0",
+    },
 ];
 
 /// The migrations of Sonny's own files in this HOME, at a window's start
@@ -92,7 +99,7 @@ pub fn at_start() {
 }
 
 /// Whether `record` says `id` is done.
-fn done(record: &Path, id: &str) -> bool {
+pub(crate) fn done(record: &Path, id: &str) -> bool {
     lines(record).iter().any(|line| line == id)
 }
 
