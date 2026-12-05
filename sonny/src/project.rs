@@ -41,7 +41,7 @@ pub const BUILTINS: [(&str, &str); 3] = [("lead", LEAD), ("task", TASK), ("super
 #[cfg(test)]
 const BUDGETS: [(&str, usize); 3] = [
     ("lead", 16 * 1024 + 512),
-    ("task", 4 * 1024),
+    ("task", 4 * 1024 + 128),
     ("superlead", 3 * 1024),
 ];
 
