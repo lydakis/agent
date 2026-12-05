@@ -93,16 +93,23 @@ class Socket(socketserver.BaseRequestHandler):
                         'type': 'invalid_request_error', 'code': 'previous_response_not_found',
                         'message': f"Previous response with id '{body['previous_response_id']}' not found."}})
                     continue
+                items = []
                 if body['input'][-1].get('type') == 'function_call_output':
-                    item = {'type': 'message', 'role': 'assistant', 'id': f'msg_{number}',
-                            'content': [{'type': 'output_text', 'text': 'done'}]}
+                    items.append({'type': 'message', 'role': 'assistant', 'id': f'msg_{number}',
+                                  'content': [{'type': 'output_text', 'text': 'done'}]})
                     self.send({'type': 'response.output_text.delta', 'delta': 'done'})
                 else:
-                    item = {'type': 'function_call', 'id': f'fc_{number}', 'call_id': f'call_{number}',
-                            'name': 'echo', 'arguments': json.dumps({'text': 'hi'})}
-                self.send({'type': 'response.output_item.done', 'item': item})
+                    # `says`: words the model writes beside its call.
+                    if self.server.says:
+                        items.append({'type': 'message', 'role': 'assistant', 'id': f'msg_{number}',
+                                      'content': [{'type': 'output_text', 'text': self.server.says}]})
+                        self.send({'type': 'response.output_text.delta', 'delta': self.server.says})
+                    items.append({'type': 'function_call', 'id': f'fc_{number}', 'call_id': f'call_{number}',
+                                  'name': self.server.call, 'arguments': json.dumps({'text': 'hi'})})
+                for item in items:
+                    self.send({'type': 'response.output_item.done', 'item': item})
                 self.send({'type': 'response.completed', 'response': {
-                    'id': f'resp_{number}', 'status': 'completed', 'output': [item],
+                    'id': f'resp_{number}', 'status': 'completed', 'output': items,
                     'usage': {'input_tokens': self.server.input_tokens, 'output_tokens': 2,
                               'input_tokens_details': {'cached_tokens': self.server.cached}}}})
         except (ConnectionError, OSError):
@@ -115,6 +122,7 @@ def serve(test, forget=(), refuse=0, limited=(), forget_delay=0):
     server.lock, server.connections, server.requests = threading.Lock(), [], []
     server.arrived, server.forget_delay = [], forget_delay
     server.forget, server.refuse, server.limited = set(forget), refuse, set(limited)
+    server.call, server.says = 'echo', ''
     server.input_tokens, server.cached = 10, 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     test.addCleanup(server.server_close)

@@ -1526,6 +1526,11 @@ impl Bot {
     pub fn callable(&self) -> &[String] {
         self.allowed.as_deref().unwrap_or(&self.tools)
     }
+    /// Whether a call of `name` may answer with the end mark: `close_agent`,
+    /// closing this bot, or a declared tool whose result carries it.
+    pub fn may_end_turn(&self, name: &str) -> bool {
+        name == "close_agent" || self.declared(name).is_some_and(|tool| tool.ends_turn)
+    }
     /// The declared tool `name`, when the bot may call it: a fork's allowed
     /// list narrows declared tools as it does the daemon's.
     pub fn declared(&self, name: &str) -> Option<&Declared> {
@@ -2187,6 +2192,7 @@ pub fn unserved(detail: String) -> Outcome {
         parts: Vec::new(),
         failed: true,
         dropped: Vec::new(),
+        ends_turn: false,
     }
 }
 /// The tools a gate may hold back: the daemon's a bot has and those its
@@ -4675,7 +4681,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 122;
+    pub const SCHEMA: i32 = 123;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5028,7 +5034,7 @@ impl Database {
                 started_ms INTEGER, waiting_on TEXT, last_turn INTEGER, last_status TEXT,
                 last_started_ms INTEGER, last_finished_ms INTEGER, last_error TEXT,
                 configure_pending TEXT, refused_summary TEXT, closed_ms INTEGER, profile TEXT,
-                family_start INTEGER, packed_node INTEGER, tool_choice TEXT);
+                family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS bots_id ON bots(id);
             CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
                 text TEXT NOT NULL, events INTEGER NOT NULL DEFAULT 0);
@@ -5684,6 +5690,16 @@ impl Database {
             |r| r.get(0),
         )?)
     }
+    /// Whether the bot's open round ended its turn ([`ended_by_call`]):
+    /// `Some` with whether a steer is joining it meanwhile, which still
+    /// gets its round, as one does after a reply that called nothing.
+    pub fn round_ended(&self, name: &str) -> Result<Option<bool>> {
+        if !ended_by_call(&self.conn, name)? {
+            return Ok(None);
+        }
+        Ok(Some(self.joining_steer(name)?))
+    }
+
     /// Whether the bot's running turn takes a steer at its next boundary:
     /// one is queued for it, as `absorb` reads them, whatever folder, model
     /// or effort it names, as Codex steers any input into its running turn.
@@ -11640,7 +11656,7 @@ impl Database {
         }
         // Steers go in only at a round boundary and hold no calls.
         tx.execute(
-            "UPDATE bots SET head=?1,closed=?1,open_calls=0 WHERE name=?2",
+            "UPDATE bots SET head=?1,closed=?1,open_calls=0,ending=NULL WHERE name=?2",
             params![head, bot.name],
         )?;
         tx.commit()?;
@@ -11900,7 +11916,8 @@ impl Database {
             _ => bot.head,
         };
         tx.prepare_cached(
-            "UPDATE bots SET head=?,closed=CASE WHEN ?3 THEN closed ELSE ?2 END,open_calls=?4 WHERE name=?5",
+            "UPDATE bots SET head=?,closed=CASE WHEN ?3 THEN closed ELSE ?2 END,open_calls=?4,
+             ending=NULLIF(?4,0) WHERE name=?5",
         )?
         .execute(params![
             head,
@@ -12364,10 +12381,13 @@ impl Database {
                 .execute(params![head, stub])?;
         }
         // The round's last result closes it.
+        // So does each result that carries the end mark count down the
+        // round's `ending`; one that does not leaves none to count.
         tx.execute(
             "UPDATE bots SET head=?1,open_calls=open_calls-1,
-             closed=CASE WHEN open_calls=1 THEN ?1 ELSE closed END WHERE name=?2",
-            params![head, bot.name],
+             closed=CASE WHEN open_calls=1 THEN ?1 ELSE closed END,
+             ending=CASE WHEN ?3 THEN ending-1 END WHERE name=?2",
+            params![head, bot.name, outcome.ends_turn && !outcome.failed],
         )?;
         let artifacts: Vec<&str> = (outcome.artifacts.iter().map(|(s, _)| *s))
             .chain(outcome.files.iter().map(|(s, _)| *s))
@@ -12893,6 +12913,7 @@ impl Database {
                     .unwrap_or_default(),
                 failed,
                 dropped: Vec::new(),
+                ends_turn: false,
             }),
             None if expires_ms.is_some_and(|at| now_ms >= at) => {
                 CallAnswer::Given(unserved(format!("no answer from {tag} in time")))
@@ -16362,13 +16383,19 @@ impl Database {
         let finished = epoch_ms();
         let mut started: Option<i64> = None;
         let mut cut: i64 = 0;
+        // A turn that completed on a round whose every result carried the
+        // end mark ended on those calls: it has no final message, whatever
+        // the model wrote beside them, as Codex drops the commentary
+        // around a worker's stop.
+        let by_call = status == "completed" && ended_by_call(&tx, &bot.name)?;
         let limit: Option<String> = tx
             .prepare_cached(&format!(
-                "UPDATE turns SET status=?1,finished_ms=?2,reply_node={REPLY_NODE},
+                "UPDATE turns SET status=?1,finished_ms=?2,
+                    reply_node=CASE WHEN ?5 THEN NULL ELSE {REPLY_NODE} END,
                     limited=CASE WHEN ?1='completed' THEN limited END,error=?4
                   WHERE id=?3 RETURNING limited,started_ms,cut"
             ))?
-            .query_row(params![status, finished, turn, failure], |r| {
+            .query_row(params![status, finished, turn, failure, by_call], |r| {
                 started = r.get(1)?;
                 cut = r.get(2)?;
                 r.get(0)
@@ -16380,7 +16407,7 @@ impl Database {
         // the row as it was.
         let packed: Option<i64> = tx
             .prepare_cached(
-                "UPDATE bots SET head=?1,running_turn=NULL,closed=NULL,open_calls=NULL,
+                "UPDATE bots SET head=?1,running_turn=NULL,closed=NULL,open_calls=NULL,ending=NULL,
                 started_ms=NULL,waiting_on=NULL,expires_at=?2+expire_ms,
                 status=CASE WHEN last_turn>?4 THEN last_status ELSE ?5 END,
                 last_status=CASE WHEN last_turn>?4 THEN last_status ELSE ?5 END,
@@ -16417,6 +16444,9 @@ impl Database {
         }
         if summary_after {
             data["summary_after"] = json!(true);
+        }
+        if by_call {
+            data["ended_by_call"] = json!(true);
         }
         // The turn's last summary did not apply: why, as it was recorded.
         let failed: Option<String> = tx
@@ -17028,8 +17058,10 @@ impl Database {
             let bot = self.active(turn)?;
             // Cut off after its final reply was recorded and before its end
             // was: the turn has its answer, so it ends as it would have,
-            // with no model call asked again.
-            if self.answered(turn, bot.head)? {
+            // with no model call asked again; so does one cut off after a
+            // round that ended it, unless a steer joins it meanwhile, which
+            // the continued turn lets in, as it would have.
+            if self.answered(turn, bot.head)? || self.round_ended(&bot.name)? == Some(false) {
                 self.finish(turn, None)?;
                 self.retain(&bot.name, Some(turn))?;
                 continue;
@@ -17495,7 +17527,9 @@ impl Database {
             .optional()?
             .and_then(|data| serde_json::from_str::<Value>(&data).ok())
             .and_then(|data| data["node"].as_i64());
-        let text = match last {
+        // One that ended on calls carrying the end mark has no final text,
+        // whatever its model wrote beside them.
+        let text = match last.filter(|_| outcome["ended_by_call"] != true) {
             Some(node) => {
                 let item: Vec<u8> = self.conn.query_row(
                     concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"),
@@ -21231,6 +21265,19 @@ macro_rules! reply_node {
     };
 }
 const REPLY_NODE: &str = reply_node!(unpacked!(n));
+
+/// Whether `bot`'s open round ended its turn: it had calls, each has its
+/// result, and every one carries the end mark, counted down to none
+/// (`ending`). Anything recorded after the round, a steer joining, makes
+/// it no longer the bot's last.
+fn ended_by_call(conn: &Connection, bot: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT ending=0 AND open_calls=0 FROM bots WHERE name=?")?
+        .query_row([bot], |r| r.get::<_, Option<bool>>(0))
+        .optional()?
+        .flatten()
+        .unwrap_or(false))
+}
 /// A bot with packed items that works again: a turn running, or one
 /// ended since the cutoff (`?1`). Packing unpacks its items.
 const WOKEN: &str = "(packed_node IS NOT NULL
@@ -21611,7 +21658,7 @@ fn deny(
     let head = node(tx, bot.head, &item)?;
     // A denial answers its call like a result does, and can close the round.
     tx.execute(
-        "UPDATE bots SET head=?1,open_calls=open_calls-1,
+        "UPDATE bots SET head=?1,open_calls=open_calls-1,ending=NULL,
          closed=CASE WHEN open_calls=1 THEN ?1 ELSE closed END WHERE name=?2",
         params![head, bot.name],
     )?;
@@ -22537,7 +22584,7 @@ fn release_unanswered(
         // The round is closed once every call of it is answered; the calls
         // kept stay open.
         tx.execute(
-            "UPDATE bots SET head=?1,open_calls=COALESCE(open_calls,?3)-?3,
+            "UPDATE bots SET head=?1,open_calls=COALESCE(open_calls,?3)-?3,ending=NULL,
              closed=CASE WHEN COALESCE(open_calls,?3)=?3 THEN ?1 ELSE closed END WHERE name=?2",
             params![head, bot.name, entries.len() as i64],
         )?;
@@ -23155,7 +23202,7 @@ fn start_locked(
         .execute(params![turn, bot.name])?;
     // `finish` answers every call, so a turn starts on a closed head.
     tx.prepare_cached(
-        "UPDATE bots SET head=?1,status='running',running_turn=?2,closed=?1,open_calls=0,
+        "UPDATE bots SET head=?1,status='running',running_turn=?2,closed=?1,open_calls=0,ending=NULL,
             started_ms=?4,waiting_on=NULL,closed_ms=NULL WHERE name=?3",
     )?
     .execute(params![head, turn, bot.name, now])?;
@@ -23488,7 +23535,7 @@ fn store_size(bytes: u64) -> String {
 /// takes no copy before steps that are all named here. Each step is named
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
-const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119, 120, 121];
+const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119, 120, 121, 123];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
 fn only_adds(from: i32) -> bool {
@@ -25219,6 +25266,21 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
                  DROP TABLE turn_models;
                  ALTER TABLE turn_models_tier RENAME TO turn_models;",
             )?;
+        }
+    }
+    // 122 -> 123: a bot counts the results of its open round still to
+    // carry the end mark (`ending`), so a round whose every result carries
+    // it ends the turn, after a restart too. None is open across a step
+    // forward that ends no turn, so nothing is counted yet.
+    // release/store_down.py takes it back.
+    if from < 123 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='ending')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE bots ADD COLUMN ending INTEGER;")?;
         }
     }
 

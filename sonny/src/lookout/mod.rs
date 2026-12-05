@@ -613,10 +613,15 @@ async fn read(client: &Client, pending: &activity::Pending) -> activity::Read {
             node,
             completed,
             asked_by,
+            by_call,
             ..
         } => {
-            let text =
-                (reply_text(client, task, turn, *node, *completed).await).unwrap_or_default();
+            let text = match by_call {
+                true => String::new(),
+                false => {
+                    (reply_text(client, task, turn, *node, *completed).await).unwrap_or_default()
+                }
+            };
             let asker = match asked_by {
                 Some(_) => None,
                 None => asker(client, task, turn).await,

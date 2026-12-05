@@ -3417,6 +3417,20 @@ new. `list_agents` lists the caller's namespace's bots by default (its
 gate instead. A store from before schema 100 gives the three to every bot
 that has `wait` and `history`; the approval modes never gate them.
 
+A tool result may carry the end mark, as a result in Pi may say
+`terminate`: a round whose every result carries it ends the turn there,
+with no further model call, and a steer that joined meanwhile still gets
+its round, as one does after a reply that called nothing. A result that
+failed never carries it. `close_agent` closing the calling agent carries
+it, as Codex's worker stopping itself ends its turn; so does the fixed
+`result` of a declared tool declared `"ends_turn": true` (refused beside
+`answered_by`). The bot counts its open round's results still to carry
+the mark (`ending`, schema 123), so a turn cut off after such a round ends
+at the next start rather than calling the model again. Such a turn has no
+final message, whatever the model wrote beside the calls, as Codex drops
+the commentary around a stop: its `turn_finished` says
+`"ended_by_call": true`, and `wait` gives it no text (protocol 117).
+
 `spawn_agent` and `close_agent` make and close agents the same way, as
 Codex's `spawn_agent` and `close_agent` do, and `spawn_agent` takes what
 `run --new` and `fork` take but a tool list: as one Codex, Claude Code or

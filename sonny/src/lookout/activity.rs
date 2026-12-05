@@ -113,6 +113,10 @@ pub enum Kind {
         /// The model's output limit cut a reply of the turn short, which
         /// the turn kept and went on past: the reply read may be its end.
         cut: bool,
+        /// It ended on calls whose results carried the daemon's end mark,
+        /// such as `end_turn`: it has no reply, so none is read.
+        #[serde(default)]
+        by_call: bool,
     },
     /// A call waiting on the person, whose arguments are in the history
     /// or the approvals listing; `reason` is the reviewer's, when it
@@ -471,6 +475,7 @@ impl Activity {
                     done,
                     asked_by,
                     cut: data["cut"].as_i64().is_some_and(|cut| cut > 0),
+                    by_call: data["ended_by_call"] == true,
                 })));
             }
             _ => {}
@@ -1294,6 +1299,35 @@ mod tests {
             asker: None,
         };
         assert_eq!(built("calc.lead", &ended[0], quiet), None);
+    }
+
+    #[test]
+    fn a_turn_ended_by_a_call_is_an_ending_with_no_reply_to_read() {
+        let mut activity = Activity::new("calc.lead");
+        let ended = reads(activity.event(
+            &ev(
+                "calc.ui",
+                4,
+                "turn_finished",
+                json!({"status": "completed", "ended_by_call": true}),
+            ),
+            None,
+            1,
+        ));
+        assert!(matches!(&ended[0].kind, Kind::Reply { by_call: true, .. }));
+        let made = built(
+            "calc.lead",
+            &ended[0],
+            Read::Reply {
+                text: String::new(),
+                asker: Some((None, None)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            made.from.as_deref(),
+            Some("calc.ui ended to the person, completed")
+        );
     }
 
     #[test]
