@@ -1507,7 +1507,7 @@ fn recent_line(event: &Event) -> String {
 /// [`recent_line`] with `extra` beside the event, as the agent source
 /// keeps who made each task: written once, without copying the event
 /// first, unless it is too big to keep whole.
-pub(super) fn recent_line_with(event: &Event, extra: (&str, &Value)) -> String {
+pub(super) fn recent_line_with(event: &Event, extra: &[(&str, &Value)]) -> String {
     #[derive(serde::Serialize)]
     struct Line<'a> {
         source: &'a str,
@@ -1545,14 +1545,16 @@ pub(super) fn recent_line_with(event: &Event, extra: (&str, &Value)) -> String {
         steer_by: &event.steer_by,
         lookout: event.lookout,
         quote: (event.quote.as_ref()).map(|(bot, message)| json!({"bot": bot, "message": message})),
-        extra: [extra].into(),
+        extra: extra.iter().copied().collect(),
     })
     .unwrap_or_default();
     if line.len() <= RECENT_EVENT_BYTES {
         return line;
     }
     let mut kept = recent_kept(event);
-    kept[extra.0] = extra.1.clone();
+    for (key, value) in extra {
+        kept[*key] = (*value).clone();
+    }
     kept.to_string()
 }
 
@@ -2517,7 +2519,7 @@ mod tests {
         let makers = json!(["lead"]);
         let check = |event: &Event| {
             let mut read: Value =
-                serde_json::from_str(&recent_line_with(event, ("makers", &makers))).unwrap();
+                serde_json::from_str(&recent_line_with(event, &[("makers", &makers)])).unwrap();
             assert_eq!(read["makers"], makers);
             read.as_object_mut().unwrap().remove("makers");
             assert_eq!(read, recent_kept(event));

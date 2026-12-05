@@ -1586,13 +1586,14 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
     // have heard it: each event once, though several lookouts heard it.
     if !sub.tasks_of.is_empty() || !sub.agents.is_empty() {
         let source = super::activity::SOURCE;
-        let mut makers: Vec<Vec<String>> = Vec::new();
+        let names = |names: &Value| -> Vec<String> {
+            (names.as_array().into_iter().flatten())
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        };
+        let mut makers: Vec<(Vec<String>, Vec<String>)> = Vec::new();
         let recent = super::sources::recent_and(store, source, since, |kept| {
-            makers.push(
-                (kept["makers"].as_array().into_iter().flatten())
-                    .filter_map(|maker| maker.as_str().map(str::to_owned))
-                    .collect(),
-            );
+            makers.push((names(&kept["makers"]), names(&kept["sides"])));
         });
         if let Some((from, held)) = recent.whole_from {
             let held = crate::background::thousands(held as u64);
@@ -1604,11 +1605,11 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
             );
         }
         let mut seen = std::collections::HashSet::new();
-        for ((event, cut), makers) in recent.events.into_iter().zip(&makers) {
+        for ((event, cut), (makers, sides)) in recent.events.into_iter().zip(&makers) {
             if !seen.insert(super::activity::kept_key(&event)) {
                 continue;
             }
-            if let Some(heard) = super::activity::as_heard(sub, subscriber, &event, makers) {
+            if let Some(heard) = super::activity::as_heard(sub, subscriber, &event, makers, sides) {
                 events.push((heard, cut));
             }
         }

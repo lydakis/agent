@@ -962,12 +962,14 @@ fn as_kept(lead: &str, event: &mut Event) -> String {
 /// the agent [`as_kept`] named, nearest first. An answer is news on the
 /// nearest of them the follow watches, unless it watches the asker, where
 /// it heard the answer written; who asked for a turn is `you` to the one
-/// who did.
+/// who did. An answer rises through side chats, `sides`: none is watched,
+/// and none above one made what is below it, as tasks go.
 pub fn as_heard(
     sub: &super::subs::Sub,
     subscriber: &str,
     event: &Event,
     makers: &[String],
+    sides: &[String],
 ) -> Option<Event> {
     // As the lookout's `globs`: the tasks follow Sonny gives a lead never
     // names another lead of its folder by name, nor what that one made.
@@ -987,13 +989,23 @@ pub fn as_heard(
                 || (!theirs(bot, makers)
                     && (sub.agents.iter()).any(|glob| super::subs::matches(glob, bot))))
     };
+    // An agent's makers as tasks go: up to the first side chat among them,
+    // which is no one's task.
+    let tasks_above = |above: &[String]| -> Vec<String> {
+        let to =
+            (above.iter().position(|maker| sides.contains(maker))).map_or(above.len(), |at| at + 1);
+        above[..to].to_vec()
+    };
+    let watched = |bot: &str, above: &[String]| {
+        !sides.iter().any(|side| side == bot) && watches(bot, &tasks_above(above))
+    };
     let mut heard = event.clone();
     if event.fields["type"] == "answered" {
         let asker = event.fields["asker"].as_str().unwrap_or_default();
-        if watches(asker, makers) {
+        if watched(asker, makers) {
             return None;
         }
-        let at = (0..makers.len()).find(|&at| watches(&makers[at], &makers[at + 1..]))?;
+        let at = (0..makers.len()).find(|&at| watched(&makers[at], &makers[at + 1..]))?;
         let task = &makers[at];
         let fields = Arc::make_mut(&mut heard.fields);
         fields["bot"] = json!(task);
@@ -1038,12 +1050,14 @@ impl Kept {
     }
 
     /// Keeps what lookouts heard, each with the lead whose lookout heard
-    /// it; `makers` names the agents whose tasks an agent is among,
-    /// nearest first, as far as a follow of tasks reaches.
+    /// it. `makers` names the agents above an agent, nearest first, and
+    /// the side chats among them and it: for an answer, all the way up, as
+    /// an answer rises ([`rises`]); otherwise those whose tasks it is
+    /// among, as far as a follow of tasks reaches.
     pub(super) fn keep(
         &mut self,
         mut heard: Vec<(String, Event)>,
-        makers: impl Fn(&str) -> Vec<String>,
+        makers: impl Fn(&str, bool) -> (Vec<String>, Vec<String>),
     ) {
         // In the order they happened, though their lookouts took turns.
         heard.sort_by_key(|(_, event)| (event.at_ms, event.seq));
@@ -1051,9 +1065,17 @@ impl Kept {
             if !self.seen.first(&kept_key(&event)) {
                 continue;
             }
+            let answer = event.fields["type"] == "answered";
             let of = as_kept(&lead, &mut event);
-            let makers = json!(makers(&of));
-            let line = super::sources::recent_line_with(&event, ("makers", &makers));
+            let (makers, sides) = makers(&of, answer);
+            let makers = json!(makers);
+            let line = match sides.is_empty() {
+                true => super::sources::recent_line_with(&event, &[("makers", &makers)]),
+                false => super::sources::recent_line_with(
+                    &event,
+                    &[("makers", &makers), ("sides", &json!(sides))],
+                ),
+            };
             self.file.add(event.at_ms, line);
         }
     }
@@ -1093,7 +1115,7 @@ mod tests {
         let tasks = super::super::subs::Sub::lead("shop.lead", "shop");
         let heard = |sub: &super::super::subs::Sub, bot: &str, makers: &[&str]| {
             let makers: Vec<String> = makers.iter().map(|m| m.to_string()).collect();
-            as_heard(sub, "shop.lead", &ended(bot), &makers).is_some()
+            as_heard(sub, "shop.lead", &ended(bot), &makers, &[]).is_some()
         };
         // The project's names, as the first lead's tasks follow hears them:
         // not the other lead's, nor its task's.
