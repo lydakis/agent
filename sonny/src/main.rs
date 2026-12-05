@@ -22428,7 +22428,7 @@ impl App {
         // Each call is about what the person said since the last one.
         let said = voice.take_heard();
         let number = input["ask"].as_i64().unwrap_or(0);
-        let asked = voice.asked(number).map(str::to_owned);
+        let asked = (voice.asked(number)).map(|(bot, key)| (bot.to_owned(), key.to_owned()));
         match name {
             voice::SEND if said.is_empty() => "nothing new was heard to send".into(),
             voice::SEND => {
@@ -22444,9 +22444,14 @@ impl App {
                     Value::Number(number) => number.to_string(),
                     _ => return "answer needs a choice".into(),
                 };
-                let Some(key) = asked else {
+                let Some((bot, key)) = asked else {
                     return format!("there is no question #{number}");
                 };
+                // The same ID in a fork is another question: a number
+                // answers only where it was asked.
+                if bot != self.bot {
+                    return format!("question #{number} was {}'s", spoken(&bot));
+                }
                 let Some(ask) = (self.asks.iter().chain(&self.unpinned))
                     .find(|ask| ask.key() == key)
                     .or_else(|| {
@@ -22478,7 +22483,7 @@ impl App {
             return;
         };
         for ask in &self.asks {
-            if let Some(text) = voice.ask(ask) {
+            if let Some(text) = voice.ask(&self.bot, ask) {
                 voice.inject(text);
             }
         }
@@ -47883,8 +47888,30 @@ mod tests {
         .await;
         let mut left = app(client.clone());
         left.bot = "shop.lead".into();
+        let ask = asks::Ask {
+            id: "ask:4/c1".into(),
+            question: "Which store?".into(),
+            why: String::new(),
+            options: vec![asks::Choice {
+                label: "SQLite".into(),
+                explanation: String::new(),
+            }],
+            recommended: None,
+            unanswered: None,
+            deadline: None,
+            covers: None,
+            task: None,
+        };
+        left.asks = vec![ask.clone()];
         let (voice, mut hears, mut says) = mock_voice();
         left.voice = Some(voice);
+        left.voice_tell();
+        assert!(
+            told(&mut hears).await["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("[ask] #1 ")
+        );
         left.voice_leaves();
         assert!(left.voice.is_none());
         drop(left);
@@ -47894,10 +47921,23 @@ mod tests {
         next.voice_comes();
         assert!(next.voice.is_some());
         assert!(next.footer_line(80).to_string().starts_with("voice "));
+        // A fork keeps its source's question IDs and takes its own
+        // answers: its question is told anew, and the old number answers
+        // nothing here.
+        next.asks = vec![ask];
+        next.voice_tell();
+        assert!(
+            told(&mut hears).await["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("[ask] #2 ")
+        );
         helper_says(
             &mut next,
             &mut says,
             &[
+                json!({"type": "tool", "id": "t8", "name": "answer",
+                    "input": {"ask": 1, "choice": "1"}}),
                 json!({"type": "heard", "text": "Rename the flag."}),
                 json!({"type": "tool", "id": "t9", "name": "send", "input": {}}),
             ],
@@ -47912,6 +47952,10 @@ mod tests {
         assert_eq!(
             (sent[0]["bot"].as_str(), sent[0]["prompt"].as_str()),
             (Some("shop.fix"), Some("Rename the flag."))
+        );
+        assert_eq!(
+            told(&mut hears).await["content"],
+            "question #1 was shop lead's"
         );
         assert_eq!(told(&mut hears).await["content"], "sent");
     }

@@ -318,8 +318,11 @@ pub struct Voice {
     pub muted: bool,
     /// What the person said since the voice model last called a tool.
     heard: Vec<String>,
-    /// The questions told, by key: each is `#` its place from 1.
-    asked: Vec<String>,
+    /// The questions told, by the agent whose window told them and key:
+    /// each is `#` its place from 1. A fork keeps its source's question
+    /// IDs and takes its own answers, so a number answers only in the
+    /// agent's window that was told it.
+    asked: Vec<(String, String)>,
     /// The calls told as waiting, by bot, turn and call.
     told: HashSet<(String, i64, String)>,
     /// The running turn's latest reply, told as the turn ends.
@@ -469,21 +472,22 @@ impl Voice {
         std::mem::take(&mut self.heard).join(" ")
     }
 
-    /// The text that tells the voice model of question `ask`, numbered
-    /// for `answer`: none when it was told already.
-    pub fn ask(&mut self, ask: &crate::asks::Ask) -> Option<String> {
-        let key = ask.key();
-        if self.asked.contains(&key) {
+    /// The text that tells the voice model of question `ask` in `bot`'s
+    /// window, numbered for `answer`: none when it was told there already.
+    pub fn ask(&mut self, bot: &str, ask: &crate::asks::Ask) -> Option<String> {
+        let told = (bot.to_owned(), ask.key());
+        if self.asked.contains(&told) {
             return None;
         }
-        self.asked.push(key);
+        self.asked.push(told);
         Some(ask_text(self.asked.len(), ask))
     }
 
-    /// The question the voice model numbered `number`.
-    pub fn asked(&self, number: i64) -> Option<&str> {
+    /// The question the voice model numbered `number`: the agent whose
+    /// window told it, and its key.
+    pub fn asked(&self, number: i64) -> Option<(&str, &str)> {
         let at = usize::try_from(number).ok()?.checked_sub(1)?;
-        self.asked.get(at).map(String::as_str)
+        (self.asked.get(at)).map(|(bot, key)| (bot.as_str(), key.as_str()))
     }
 
     /// Whether the call by `key` is new to the voice model, which it now
@@ -640,15 +644,24 @@ mod tests {
         let (from, to) = (std::io::empty(), std::io::sink());
         let mut voice = Voice::over(from, to);
         assert_eq!(
-            voice.ask(&ask).as_deref(),
+            voice.ask("shop.lead", &ask).as_deref(),
             Some(
                 "[ask] #1 Which store?\nIt decides the schema.\n1. SQLite (recommended)\n2. Postgres"
             )
         );
-        assert_eq!(voice.ask(&ask), None);
-        assert_eq!(voice.asked(1), Some("ask:4/c1"));
+        assert_eq!(voice.ask("shop.lead", &ask), None);
+        assert_eq!(voice.asked(1), Some(("shop.lead", "ask:4/c1")));
         assert_eq!(voice.asked(2), None);
         assert_eq!(voice.asked(0), None);
+        // A fork keeps the ID and takes its own answer: told anew, under
+        // a number of its own.
+        assert!(
+            voice
+                .ask("shop.fork", &ask)
+                .unwrap()
+                .starts_with("[ask] #2 ")
+        );
+        assert_eq!(voice.asked(2), Some(("shop.fork", "ask:4/c1")));
     }
 
     #[test]
