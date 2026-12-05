@@ -311,9 +311,9 @@ const CONFIG_EVERY: Duration = Duration::from_secs(5);
 
 /// Keep Sonny's agents on what `config.toml` gives an agent when it is
 /// made: each model's fallback, the tiers and context windows models
-/// have, and whether senders are named, and on the
-/// command rules in `~/.agent/rules`. Read at first and whenever either
-/// changes. The daemon takes the rules alone from an agent at work, for
+/// have, the price sheet's long-context thresholds, and whether senders
+/// are named, and on the command rules in `~/.agent/rules`. Read at first
+/// and whenever any of them changes. The daemon takes the rules alone from an agent at work, for
 /// its next round; the rest it is asked again until it is idle, since
 /// `configure` otherwise waits for the turn to end.
 ///
@@ -323,10 +323,13 @@ const CONFIG_EVERY: Duration = Duration::from_secs(5);
 /// read of it: one `inspect` an agent for both. A file rewritten to say
 /// what its agents' tools don't show starts none.
 async fn follow_config(client: Arc<Client>, tools: bool) {
-    let stamp = || {
-        let found = agent_client::config::path().and_then(|path| std::fs::metadata(path).ok());
+    let stamp = |path: Option<PathBuf>| {
+        let found = path.and_then(|path| std::fs::metadata(path).ok());
         found.map(|found| (found.len(), found.modified().ok()))
     };
+    // The price sheet the config read last names, whose change is the
+    // config's too: its thresholds go to every agent.
+    let mut sheet: Option<PathBuf> = None;
     let mut seen = None;
     let mut waiting: Vec<Value> = Vec::new();
     let mut live = std::collections::HashSet::new();
@@ -348,7 +351,10 @@ async fn follow_config(client: Arc<Client>, tools: bool) {
             }
         }
         let rules = crate::rules::given();
-        let now = (stamp(), rules.clone());
+        let now = (
+            [stamp(agent_client::config::path()), stamp(sheet.clone())],
+            rules.clone(),
+        );
         let changed = seen.as_ref() != Some(&now);
         if changed {
             seen = Some(now);
@@ -368,8 +374,20 @@ async fn follow_config(client: Arc<Client>, tools: bool) {
             if let Err(error) = &config {
                 say(json!({"event": "config_unread", "error": error}));
             }
+            let prices = config.as_ref().ok().and_then(|config| {
+                sheet = agent_client::config::prices_path(config);
+                agent_client::config::prices(config)
+                    .inspect_err(|error| say(json!({"event": "prices_unread", "error": error})))
+                    .ok()
+            });
+            // The sheet as just read is the one seen, so naming it starts
+            // no pass of its own.
+            if let Some((stamps, _)) = &mut seen {
+                stamps[1] = stamp(sheet.clone());
+            }
             let given = config.as_ref().ok().map(|config| Given {
                 config,
+                prices: prices.as_deref(),
                 rules: rules.as_ref(),
                 live: &live,
             });
@@ -446,6 +464,9 @@ fn say(line: Value) {
 /// What Sonny gives an agent it makes, that the agent follows after.
 struct Given<'a> {
     config: &'a agent_client::config::Config,
+    /// The price sheet, as read with `config`; none when it could not be,
+    /// so each agent keeps the thresholds it has.
+    prices: Option<&'a [(String, agent_client::config::Prices)]>,
     rules: Option<&'a agent_client::rules::Policy>,
     /// The bots there are, by id: one whose creator is among them goes by
     /// that creator's rules.
@@ -604,10 +625,11 @@ fn configured(record: &Value, given: &Given<'_>) -> Option<serde_json::Map<Strin
     if record["settings"]["trailer"] != trailer {
         settings.insert("trailer".into(), trailer);
     }
-    // The tiers and windows the person says models have, for its next
-    // turn.
+    // The tiers and windows the person says models have, and the price
+    // sheet's long-context thresholds, for its next turn.
     settings.extend(agent_client::config::model_tables_changed(
         given.config,
+        given.prices,
         &record["settings"],
     ));
     // Code mode on or off, as the config says.
@@ -715,6 +737,7 @@ mod tests {
         fn given(config: &agent_client::config::Config) -> Given<'_> {
             Given {
                 config,
+                prices: None,
                 rules: None,
                 live: &NONE,
             }
@@ -750,6 +773,76 @@ mod tests {
         );
     }
 
+    /// The price sheet's long-context thresholds go to every agent as
+    /// they change, and come off when the sheet drops them; a sheet that
+    /// could not be read leaves each agent's as they are.
+    #[test]
+    fn an_agent_follows_the_price_sheet_s_long_context_thresholds() {
+        static NONE: LazyLock<HashSet<i64>> = LazyLock::new(HashSet::new);
+        let config = agent_client::config::Config::default();
+        let agent = |settings: Value| {
+            let mut settings = settings;
+            settings["trailer"] = json!(["sender", "time"]);
+            settings["steps_only"] = json!(["*"]);
+            json!({"provider": "bedrock", "model": "us.openai.gpt-6.1-sol", "settings": settings,
+                "declared": [{"name": "start_task", "answered_by": crate::served::TAG}]})
+        };
+        let price = agent_client::config::Price {
+            input: 1.0,
+            cached: 1.0,
+            cache_write: 1.0,
+            cache_write_1h: 1.0,
+            output: 1.0,
+        };
+        let sheet = vec![(
+            "bedrock/*gpt-6.1-sol".to_owned(),
+            agent_client::config::Prices {
+                standard: price,
+                fast: None,
+                ultrafast: None,
+                long: Some(agent_client::config::Long {
+                    above: 272_000,
+                    standard: price,
+                    fast: None,
+                    ultrafast: None,
+                }),
+            },
+        )];
+        fn given<'a>(
+            config: &'a agent_client::config::Config,
+            prices: Option<&'a [(String, agent_client::config::Prices)]>,
+        ) -> Given<'a> {
+            Given {
+                config,
+                prices,
+                rules: None,
+                live: &NONE,
+            }
+        }
+        let sent = json!({"long_context": {"bedrock/*gpt-6.1-sol": 272_000}});
+        assert_eq!(
+            configured(&agent(json!({})), &given(&config, Some(sheet.as_slice())))
+                .map(Value::Object),
+            Some(json!({"settings": sent}))
+        );
+        assert_eq!(
+            configured(
+                &agent(sent.clone()),
+                &given(&config, Some(sheet.as_slice()))
+            ),
+            None
+        );
+        // Unread, kept; dropped from the sheet, taken off.
+        assert_eq!(
+            configured(&agent(sent.clone()), &given(&config, None)),
+            None
+        );
+        assert_eq!(
+            configured(&agent(sent), &given(&config, Some(&[][..]))).map(Value::Object),
+            Some(json!({"settings": {"long_context": null}}))
+        );
+    }
+
     #[test]
     fn an_agent_follows_what_config_gives_its_model() {
         let mut config = agent_client::config::Config::default();
@@ -763,6 +856,7 @@ mod tests {
             static NONE: LazyLock<HashSet<i64>> = LazyLock::new(HashSet::new);
             Given {
                 config,
+                prices: None,
                 rules: None,
                 live: &NONE,
             }
@@ -863,11 +957,13 @@ mod tests {
         let live = HashSet::from([7]);
         let ruled = Given {
             config: &config,
+            prices: None,
             rules: Some(&policy),
             live: &live,
         };
         let unruled = Given {
             config: &config,
+            prices: None,
             rules: None,
             live: &live,
         };
