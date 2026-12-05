@@ -404,6 +404,13 @@ is built.
 - The sandbox confines commands, writes and edits, not reads: a confined
   bot can read any file the person can but those kept from agents, and
   send it to its model provider.
+- Sonny's auto update, on a release install, downloads and runs a new
+  release with no one asking. Like `sonny upgrade` and `install.sh`, it
+  checks the tarball against the sha256 published beside it, and the
+  release workflow's build attestation only when the GitHub CLI is
+  signed in; without `gh`, someone able to replace both files on a
+  published release would reach every such machine at its next window.
+  `[sonny] auto_update = false` turns it off.
 - A ```` ```html ```` fence in a reply is drawn by headless Chrome with its
   scripts and the network on, as the person, so a page an agent wrote
   can reach the network whatever the agent's own setting.
