@@ -41,6 +41,16 @@ jobs:
           persist-credentials: false
       - name: Format
         run: cargo fmt --all --check
+      - name: Install ALSA's headers
+        # The voice helper (voice/) reaches the mic and speaker through
+        # ALSA, as Codex's voice host does on Linux.
+        run: |
+          # A mirror outage is retried rather than skipping the tests.
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get update && sudo apt-get install -y libasound2-dev && break
+            [ "$attempt" = 5 ] && exit 1
+            sleep $((attempt * 30))
+          done
       - name: Lint
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Rust tests
@@ -104,6 +114,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install ALSA's headers
+        # The voice helper (voice/) reaches the mic and speaker through
+        # ALSA, as Codex's voice host does on Linux.
+        run: |
+          # A mirror outage is retried rather than skipping the tests.
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get update && sudo apt-get install -y libasound2-dev && break
+            [ "$attempt" = 5 ] && exit 1
+            sleep $((attempt * 30))
+          done
       - name: Build the daemon and Sonny
         # The suite runs the release binaries in .local/target/release.
         run: cargo build --release --locked --workspace --bins
@@ -187,3 +207,19 @@ jobs:
             # Starts, so its allocator works on this architecture.
             ".local/target/$target/release/$binary" --version
           done
+      - name: Install ALSA's headers
+        # The voice helper (voice/) reaches the mic and speaker through
+        # ALSA, as Codex's voice host does on Linux.
+        run: |
+          # A mirror outage is retried rather than skipping the tests.
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get update && sudo apt-get install -y libasound2-dev && break
+            [ "$attempt" = 5 ] && exit 1
+            sleep $((attempt * 30))
+          done
+      - name: Build the voice helper for Linux, as the release does
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          helper=$(bash .github/scripts/voice-gnu-build.sh)
+          "$helper" --version
