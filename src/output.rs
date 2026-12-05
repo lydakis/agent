@@ -27,6 +27,21 @@ pub const MAX_EVENT: usize = 1024 * 1024;
 pub const DETAIL_LIMIT: usize = 4096;
 type Packet = (Bytes, OwnedSemaphorePermit, Option<oneshot::Sender<()>>);
 
+/// A request's result: a value, or a value's JSON as its reader wrote it,
+/// which goes out as written. A page measured as it is read is written as
+/// it is measured, and encoded once.
+#[derive(Debug)]
+pub enum Reply {
+    Value(Value),
+    /// The JSON text of one value, as `serde_json` writes it.
+    Json(Vec<u8>),
+}
+impl From<Value> for Reply {
+    fn from(value: Value) -> Self {
+        Reply::Value(value)
+    }
+}
+
 /// An event encoded once as its JSON line, no longer than `MAX_EVENT`.
 /// Every session it goes to queues the same bytes, each charged their
 /// cost against its own budget, so one event reaching many followers is
@@ -261,8 +276,30 @@ impl Output {
         }
     }
 
+    /// The response line for `result`: one written already goes inside it
+    /// as it is, the same bytes its value would encode to.
+    fn response_frame(id: &Value, result: Result<Reply>) -> Result<Frame> {
+        match result {
+            Ok(Reply::Json(json)) => {
+                let mut line = Vec::with_capacity(json.len() + 32);
+                line.extend_from_slice(br#"{"id":"#);
+                serde_json::to_writer(&mut line, id)?;
+                line.extend_from_slice(br#","result":"#);
+                line.extend_from_slice(&json);
+                line.extend_from_slice(b"}\n");
+                Frame::line(line)
+            }
+            Ok(Reply::Value(value)) => Frame::encode(&Self::response(id.clone(), Ok(value))),
+            Err(error) => Frame::encode(&Self::response(id.clone(), Err(error))),
+        }
+    }
+
     pub fn try_respond(&self, id: Value, result: Result<Value>) -> Result<()> {
-        match self.try_send(Self::response(id.clone(), result)) {
+        self.try_respond_reply(id, result.map(Reply::Value))
+    }
+
+    pub fn try_respond_reply(&self, id: Value, result: Result<Reply>) -> Result<()> {
+        match Self::response_frame(&id, result).and_then(|frame| self.try_send_frame(&frame)) {
             Err(error) if error.code == "event_size_limit" => {
                 self.try_send(serde_json::json!({"id":id,"error":"response_size_limit"}))
             }
@@ -271,7 +308,15 @@ impl Output {
     }
 
     pub async fn respond(&self, id: Value, result: Result<Value>) -> Result<()> {
-        match self.send(Self::response(id.clone(), result)).await {
+        self.respond_reply(id, result.map(Reply::Value)).await
+    }
+
+    pub async fn respond_reply(&self, id: Value, result: Result<Reply>) -> Result<()> {
+        let sent = match Self::response_frame(&id, result) {
+            Ok(frame) => self.send_frame(&frame).await,
+            Err(error) => Err(error),
+        };
+        match sent {
             Err(error) if error.code == "event_size_limit" => {
                 self.send(serde_json::json!({"id":id,"error":"response_size_limit"}))
                     .await
