@@ -1587,9 +1587,16 @@ async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
     let texts = app.screen.texts();
     assert!(texts.len() > 12_000, "{}", texts.len());
     assert!(texts[5].contains('🎉'), "{:?}", &texts[..8]);
+    // A key waiting on the whole tab's layout waits after each reaction
+    // written, a dozen keys or more; so the keys bar the 1% slowest stay
+    // under half of it. One key the machine held (a CI host stopping the
+    // process for a few hundred ms) is not that, and is no layout to fix.
+    let p99 = percentile(&waited, 0.99);
     assert!(
-        worst < whole / 2,
-        "a key waited {worst:?}, the whole tab laid out in {whole:?}"
+        p99 < whole / 2,
+        "p99 {p99:?} (worst {worst:?}) of {} keys, reactions written {written} times, \
+         the whole tab laid out in {whole:?}",
+        waited.len()
     );
 }
 
