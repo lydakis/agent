@@ -2140,6 +2140,17 @@ the failure (`✗ could not read usage: why`) that can take its place.
   window the pane is drawn in, and what was typed meanwhile is dropped. A switch that takes past half a
   second says nothing yet: the new window drawn early, with a sign above
   its composer, is still to be built.
+- The new window reads only what its first frame draws before drawing it:
+  it follows the agent, then reads the agent and its newest page of
+  conversation together (the page's items and the prompts of its turns
+  together too), and draws. The rest is read beside the loop once it has
+  drawn: messages sent and still waiting, a running turn's start and the
+  calls it waits on, the last turn's end, the project's companions, the
+  window's marker, the reviewer, upgrade and folder notes. The agent's
+  events wait until those reads are in, so none is lost or drawn twice, and
+  the person is told they are back beside the new window, not before the
+  old one goes. `bench/lead_switch.py` times it from the key to the
+  conversation drawn.
 - A window's start draws at once: its composer, and `reading…` where the
   conversation will be.
 - `/verbose` and a theme draw the cleared window with `reading…` on its first
