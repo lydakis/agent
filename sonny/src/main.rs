@@ -4425,9 +4425,15 @@ async fn run() -> Result<bool, String> {
     }
     // The window auto update opened as: the daemon replaced by this
     // build's, whatever its release, as `sonny upgrade` replaces it, so
-    // its companions are put on this build.
-    let switched = (!held && ours && options.updated_from.is_some())
-        .then(|| start_daemon_replacing(&options.store, &options.socket));
+    // its companions are put on this build. A window that switched at the
+    // same moment may have replaced it already: a daemon already on this
+    // release is kept.
+    let switching = !held && ours && options.updated_from.is_some();
+    let already = switching
+        && (Client::connect(&options.socket).await)
+            .is_ok_and(|(running, _)| running.version() == Some(VERSION));
+    let switched =
+        (switching && !already).then(|| start_daemon_replacing(&options.store, &options.socket));
     let replaced = matches!(switched, Some(Ok(())));
     let (client, mut events, companions) = match Client::connect(&options.socket).await {
         Ok((client, events)) if replaced => (client, events, Companions::Replace),
