@@ -15928,3 +15928,31 @@ gate naming four of them. 100 turns, three rounds twice:
 | 50 | 0.81 (0.62–1.00) | 0.74 (0.71–0.77) |
 | 5,000 | 50.0 (49.7–50.2) | 49.7 (44.4–55.1) |
 | 10,000 | 100.0 (92.7–115.6) | 93.7 (84.9–127.1) |
+
+## Sonny on tool sets (tool ownership, part 3)
+
+Sonny declares its tools once as six sets and each agent follows its role's,
+so the tool host's start no longer builds and compares every agent's tool
+list. `bench/tool_host_start.py` makes N agents that each hold one of
+Sonny's tools (as an agent made before this build does), then times the
+tool host from spawn to its first `pass` line: the first start on the store
+(on the branch, the one that moves every agent onto the sets) and three
+more on the same store (median), as after a restart. Branch and main
+(161244e) were built into separate target folders with the same commands
+(`cargo build --release --locked --bin agent`, then `-p sonny --bin
+sonny`), the branch's Sonny checked for `sonny.tasks`, which only it
+holds, and the two compared unequal. A 4-CPU Linux container.
+
+| Agents | First start, s (main / branch) | Restart, s | Restart host CPU, s | Restart daemon CPU, s | Host RSS, MiB | Daemon RSS, MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 0.10 / 0.09 | 0.049 / 0.038 | 0.00 / 0.01 | 0.03 / 0.02 | 20.4 / 19.6 | 23.2 / 22.5 |
+| 5,000 | 10.3 / 8.6 | 5.40 / 3.97 | 1.58 / 1.18 | 3.64 / 2.73 | 66.8 / 44.9 | 29.3 / 31.4 |
+| 10,000 | 21.8 / 17.2 | 11.9 / 7.40 | 3.61 / 2.26 | 7.95 / 5.07 | 113.3 / 70.3 | 30.3 / 31.3 |
+
+- The first start's move onto the sets (`moved_onto_sets`) took 26 ms at
+  50 agents, 2.4 s at 5,000 and 4.4 s at 10,000, once a store; it is
+  inside the first start above, which is still faster than main's.
+- An earlier round against main 1b6d700 read the same way: restart at
+  10,000 agents 14.9 against 11.3 s, host RSS 113 against 71 MiB.
+- What is left of a start is the config pass, which reads every agent
+  once for settings; tools no longer add to it.

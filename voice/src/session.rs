@@ -273,6 +273,10 @@ impl Session {
         // machine with no mic never opens a session there.
         let mut opening = None;
         let mut heard_mic = false;
+        // The system asking the person for the mic: the voice waits on
+        // their answer for as long as it takes, and the mic's first word
+        // is looked for once they give it.
+        let mut asking = false;
         let first_mic = tokio::time::sleep(FIRST_MIC);
         tokio::pin!(first_mic);
         let mut current: Option<Live> = None;
@@ -366,6 +370,16 @@ impl Session {
                         Self::finish([current, next, draining]).await;
                         return Outcome::Moved(to);
                     }
+                    Some(FromAudio::Asking) if !heard_mic => {
+                        asking = true;
+                        self.tell(ToWindow::State { state: State::Asking });
+                    }
+                    Some(FromAudio::Answered) if asking => {
+                        asking = false;
+                        first_mic.as_mut().reset(tokio::time::Instant::now() + FIRST_MIC);
+                        self.tell(ToWindow::State { state: State::Connecting });
+                    }
+                    Some(FromAudio::Asking | FromAudio::Answered) => {}
                     None => return self.fail(Failure::new("device_lost", "the audio ended")),
                 },
                 down = async { current.as_mut().unwrap().conn.down.recv().await }, if current.is_some() => {
@@ -412,7 +426,7 @@ impl Session {
                         draining = None;
                     }
                 }
-                _ = &mut first_mic, if !heard_mic => {
+                _ = &mut first_mic, if !heard_mic && !asking => {
                     return self.fail(Failure::new("device_lost", "no audio came from the mic"));
                 }
                 _ = tick.tick() => {

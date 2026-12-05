@@ -86,6 +86,9 @@ impl Silence {
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Connecting,
+    /// The system is asking the person for the mic, and the voice waits
+    /// on their answer.
+    Asking,
     Listening,
     Speaking,
     Muted,

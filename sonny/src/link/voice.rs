@@ -56,8 +56,6 @@ pub(crate) fn helper() -> Option<PathBuf> {
 /// window reached over SSH, those of the machine linked here from where
 /// that SSH session comes, through `sonny link voice`. Why there are none
 /// when there are none.
-// The window's `/voice` fills `start.audio` with it; allowed until it does.
-#[allow(dead_code)]
 pub fn audio() -> Result<Value, String> {
     let Some(client) = ssh_client() else {
         return Ok(json!("local"));

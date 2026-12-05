@@ -1425,12 +1425,14 @@ impl Attempt {
                     settings.insert(key.into(), table);
                 }
             }
+            // Sonny's first three sets, but what its profile takes away,
+            // and none of its caller's own tools or selection.
+            let chosen = crate::declared::chosen(crate::served::Role::WORKER, taken);
             let create = json!({"bot": worker, "workspace": dir, "model": model,
                 "instructions": told.instructions, "effort": effort, "tools": tools,
-                "declare": crate::declared::without(
-                    crate::declared::tools(crate::served::Role::WORKER.within(&json!(settings))),
-                    taken,
-                ),
+                "sets": chosen["sets"],
+                "select": chosen.get("select"),
+                "declare": [],
                 "created_by": plan.caller, "created_by_id": plan.caller_id,
                 "compaction_instructions": agent_client::policy::DEFAULT_COMPACTION_INSTRUCTIONS,
                 "settings": settings,

@@ -144,29 +144,22 @@ impl Role {
     }
 }
 
-/// Sonny's answered tools, as it declares them on a bot in `role`: a
-/// lead's own, and those every agent has, `exec` while the person has MCP
-/// servers; a worker's, only those that do its work.
-pub fn tools(role: Role) -> Vec<Value> {
-    if role.worker {
-        let mut tools = vec![memory()];
-        tools.extend(crate::exec::tool(role.escalates));
-        tools.extend(crate::browser::tool());
-        tools.extend(crate::desktop::tool());
-        return tools;
-    }
-    let mut tools = vec![start(), remove()];
-    if role.lead {
-        tools.push(project());
-    }
-    tools.extend([follows(), show(), automations(), memory()]);
-    tools.extend(crate::workflow::tool());
+/// Sonny's answered tools that reach the person and other agents, which
+/// every agent but a workflow's worker follows: follows, showing an
+/// agent, automations, and the commons while it is on.
+pub fn agent_tools() -> Vec<Value> {
+    let mut tools = vec![follows(), show(), automations()];
     if crate::commons::on() {
         tools.push(commons());
     }
-    tools.extend(crate::exec::tool(role.escalates));
-    tools.extend(crate::browser::tool());
-    tools.extend(crate::desktop::tool());
+    tools
+}
+
+/// Sonny's tools that start agents: tasks and their removal, and
+/// workflows while they are on.
+pub fn task_tools() -> Vec<Value> {
+    let mut tools = vec![start(), remove()];
+    tools.extend(crate::workflow::tool());
     tools
 }
 
@@ -359,7 +352,7 @@ fn remove() -> Value {
     })
 }
 
-fn project() -> Value {
+pub fn project() -> Value {
     json!({
         "name": PROJECT,
         "description": "Make a new project in a folder, when the person asks for one, or for work in a \
@@ -394,8 +387,7 @@ fn project() -> Value {
             "additionalProperties": false
         },
         "answered_by": TAG,
-        "expire_ms": 2 * 60 * 1000,
-        "inherit": false
+        "expire_ms": 2 * 60 * 1000
     })
 }
 
@@ -533,7 +525,7 @@ fn automations() -> Value {
     })
 }
 
-fn memory() -> Value {
+pub fn memory() -> Value {
     let scope = json!({
         "user": {"type": "boolean", "description": "The person's memory, across projects."},
         "project": {"type": "string", "minLength": 1,
@@ -5056,19 +5048,43 @@ mod tests {
                 .filter(|name| name != EXEC && name != BROWSER && name != DESKTOP)
                 .collect()
         };
-        let every = [FOLLOWS, SHOW, AUTOMATIONS, MEMORY, WORKFLOW, COMMONS];
-        // Every agent starts and removes tasks; the daemon bounds how deep.
-        let mut task = vec![START, REMOVE];
-        task.extend(every);
-        assert_eq!(names(tools(Role::TASK)), task);
-        let mut lead = vec![START, REMOVE, PROJECT];
-        lead.extend(every);
-        assert_eq!(names(tools(Role::LEAD)), lead);
-        for tool in tools(Role::LEAD).into_iter().filter(|t| t["name"] != EXEC) {
+        // Of those served here, by Sonny's sets in order: a task's first
+        // five, a lead's all six.
+        let served = [
+            START,
+            REMOVE,
+            PROJECT,
+            FOLLOWS,
+            SHOW,
+            AUTOMATIONS,
+            MEMORY,
+            WORKFLOW,
+            COMMONS,
+        ];
+        let here = |tools: Vec<Value>| -> Vec<String> {
+            names(tools)
+                .into_iter()
+                .filter(|name| served.contains(&name.as_str()))
+                .collect()
+        };
+        let mut task = vec![
+            MEMORY,
+            FOLLOWS,
+            SHOW,
+            AUTOMATIONS,
+            COMMONS,
+            START,
+            REMOVE,
+            WORKFLOW,
+        ];
+        assert_eq!(here(crate::declared::tools(Role::TASK)), task);
+        task.push(PROJECT);
+        assert_eq!(here(crate::declared::tools(Role::LEAD)), task);
+        let ours = |tool: &Value| served.contains(&str_of(&tool["name"]).as_str());
+        for tool in crate::declared::tools(Role::LEAD).into_iter().filter(ours) {
             assert_eq!(tool["answered_by"], TAG);
-            // Making projects alone is a lead's own, never its tasks'.
-            let name = str_of(&tool["name"]);
-            assert_eq!(tool.get("inherit").is_some(), name == PROJECT);
+            // A lead keeps making projects by its set, not by its tool.
+            assert!(tool.get("inherit").is_none(), "{tool}");
         }
         assert_eq!(project_of("shop.web.lead"), "shop.web");
         assert_eq!(project_of("shop.fix"), "shop");

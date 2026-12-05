@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 /// What every agent of Sonny's leans on: the lead's and tasks' roles (and
-/// the superlead's, which a project opts into), the memory, plan, margin, zen,
+/// the superlead's, which a project opts into; and the voice's, which
+/// `/voice` tells its voice model, in `~/.agents/voice`), the memory, plan, margin, zen,
 /// coordination, commons (with boards), workflow and automation skills, the nightly cleanup's,
 /// agent-browser's and agent-desktop's own when they are installed, and `~/.agent/memory` and
 /// `~/.agent/automation`, which run this Sonny. Written at each start, so they
@@ -13,6 +14,7 @@ pub fn install_own() {
     for (name, text) in crate::project::builtins() {
         install_role(name, &text);
     }
+    crate::voice::install();
     install("memory", include_str!("../skills/memory/SKILL.md"));
     install(
         "memory-cleanup",

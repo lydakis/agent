@@ -1979,7 +1979,7 @@ pub fn machine_of(link: &agent_client::config::Link) -> String {
 }
 
 /// This machine's hostname, made a name: its first word, lowercase.
-fn this_machine() -> String {
+pub fn this_machine() -> String {
     let mut bytes = [0u8; 256];
     // SAFETY: the buffer is as long as said, and gethostname writes within it.
     let read = unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) };

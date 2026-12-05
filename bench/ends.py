@@ -24,6 +24,11 @@ is:
     python -m bench.ends --agent A --sonny S --end low --out low.json
     python -m bench.ends --agent A --sonny S --end high --windows 100 \\
         --layout spread --seed .local/ends-10k.sqlite --out high.json
+`--voice` measures the low end's window with `/voice` on, over the
+stand-in helper `bench/voice_helper.py` (no audio, no model), which says
+`speaking` and `listening` by turns every VOICE_EVERY seconds (0.5 by
+default): the window's own numbers leave the helper out, which is
+measured apart.
 `--seed` keeps the stored agents from a first run (created by the daemon
 being measured when the file is missing) and copies it for each run.
 `--shim` (bench/held/slow_sync.c, built as bench.held_reads says) measures
@@ -197,6 +202,13 @@ def usage(pids):
     return cpu, rss, wakeups
 
 
+def cmdline(pid):
+    try:
+        return Path(f'/proc/{pid}/cmdline').read_bytes()
+    except OSError:
+        return b''
+
+
 def pss(pids):
     """Proportional set size MiB, summed over `pids`: each shared page
     counted once across them all."""
@@ -343,6 +355,8 @@ def main():
     parser.add_argument('--sync-ms', type=int, default=300)
     parser.add_argument('--durability', choices=('full', 'normal'),
                         help="the daemon's --durability; its own default when not given")
+    parser.add_argument('--voice', action='store_true',
+                        help='the low end with /voice on, over bench/voice_helper.py')
     parser.add_argument('--dotted', action='store_true',
                         help="name each agent as its folder's project's, PROJECT.NAME, as Sonny names them")
     args = parser.parse_args()
@@ -356,6 +370,18 @@ def main():
     server, url = start()
     env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'TERM': 'xterm-256color',
            'LANG': 'en_US.UTF-8'}
+    if args.voice:
+        helpers = work / 'voice'
+        helpers.mkdir()
+        (helpers / 'sonny-voice').symlink_to(Path(__file__).resolve().parent / 'voice_helper.py')
+        # Sonny takes the helper beside it before one on PATH, and a build
+        # or a release has the real one there: a copy of Sonny beside the
+        # stand-in takes the stand-in. A copy, not a link: Sonny's own place
+        # is the file a link names.
+        shutil.copy2(sonny, helpers / 'sonny')
+        sonny = str(helpers / 'sonny')
+        env['PATH'] = f'{helpers}:{env["PATH"]}'
+        env['VOICE_EVERY'] = os.environ.get('VOICE_EVERY', '0.5')
     windows = Windows()
     stopping = threading.Event()
     threads = []
@@ -436,8 +462,18 @@ def main():
             window('lead', names[0][0], folders[0])
             started = windows.drawn('lead')
             time.sleep(8)  # its first reads done, the lookout started
+            helper = lambda: [pid for pid in tree(windows.pids['lead'][0])
+                              if b'sonny-voice' in cmdline(pid)]
             groups = {'daemon': lambda: [daemon.pid],
-                      'window': lambda: tree(windows.pids['lead'][0])}
+                      'window': lambda: [pid for pid in tree(windows.pids['lead'][0])
+                                         if pid not in helper()]}
+            if args.voice:
+                os.write(windows.pids['lead'][1], b'/voice\r')
+                time.sleep(2)
+                if not helper():
+                    raise RuntimeError('/voice started no helper')
+                groups['helper'] = helper
+                result['voice'] = True
             result['window_start_s'] = round(started, 3) if started else None
             result['idle'] = measured(groups, args.seconds, daemon.pid, control)
             # A key with no echo in two seconds counts as two seconds, so a

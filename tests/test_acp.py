@@ -21,6 +21,9 @@ from tests.test_runtime import ModelFixture
 # when it was sent.
 # As Sonny makes its agents.
 SONNY_MADE = {'trailer': ['sender', 'time']}
+# Sonny's sets a lead follows, and those its gate names, as Sonny makes one.
+LEAD = ['sonny', 'sonny.exec', 'sonny.acts', 'sonny.agent', 'sonny.tasks', 'sonny.lead']
+GATED = ['sonny.exec', 'sonny.acts', 'sonny.tasks', 'sonny.lead']
 SENT = r' Sent [A-Z][a-z]{2} \d{1,2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}, UTC[+-]\d{2}:\d{2}\.'
 from tests.test_served import declared
 
@@ -75,6 +78,7 @@ class Thread:
             [str(test.sonny), 'acp', '--store', str(test.store), '--socket', str(test.daemon.socket_path)],
             env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         test.addCleanup(self.close)
+        self.daemon = test.daemon
         self.messages = queue.Queue()
         # Every message read so far, in order.
         self.log = []
@@ -244,8 +248,7 @@ class AcpTests(ModelFixture):
     def test_a_thread_is_its_folders_lead_and_a_task_it_starts_opens_as_a_thread_of_its_own(self):
         repo = self.repo()
         self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',
-                            instructions='Lead.', declare=[declared('start_task', inherit=False)],
-                            approve=['start_task'], approver='manual')
+                            instructions='Lead.', sets=LEAD, approve_sets=GATED, approver='manual')
         thread, session = self.open(repo)
         self.adopt(thread, session)
         self.model.call_script = [('start_task', {'title': 'Fix the sums', 'name': 'fix', 'brief': 'Fix calc.py.'})]
@@ -341,8 +344,7 @@ class AcpTests(ModelFixture):
     def test_a_prompt_that_steers_is_answered_once_it_is_in_and_the_work_ends_once(self):
         repo = self.repo()
         self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',
-                            instructions='Lead.', declare=[declared('start_task', inherit=False)],
-                            approve=['start_task'], approver='manual')
+                            instructions='Lead.', sets=LEAD, approve_sets=GATED, approver='manual')
         thread, session = self.open(repo)
         self.adopt(thread, session)
         self.t3.delegating = False
@@ -390,8 +392,7 @@ class AcpTests(ModelFixture):
     def test_a_task_allowed_long_after_a_message_lifted_its_start_opens_its_thread(self):
         repo = self.repo()
         self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',
-                            instructions='Lead.', declare=[declared('start_task', inherit=False)],
-                            approve=['start_task'], approver='manual')
+                            instructions='Lead.', sets=LEAD, approve_sets=GATED, approver='manual')
         thread, session = self.open(repo)
         self.adopt(thread, session)
         self.model.call_script = [('start_task', {'title': 'Fix the sums', 'name': 'fix', 'brief': 'Fix calc.py.'})]
@@ -438,8 +439,7 @@ class AcpTests(ModelFixture):
     def test_a_call_a_message_lifted_is_put_to_a_thread_that_comes_back(self):
         repo = self.repo()
         self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',
-                            instructions='Lead.', declare=[declared('start_task', inherit=False)],
-                            approve=['start_task'], approver='manual')
+                            instructions='Lead.', sets=LEAD, approve_sets=GATED, approver='manual')
         thread, session = self.open(repo)
         self.adopt(thread, session)
         self.model.call_script = [('start_task', {'title': 'Fix the sums', 'name': 'fix', 'brief': 'Fix calc.py.'})]
@@ -530,11 +530,13 @@ class AcpTests(ModelFixture):
                                                'args': ['tool-host'], 'env': other})
         log = self.store.parent / f'{self.store.name}.companions' / 'sonny-tool-host.log'
         deadline = time.monotonic() + 15
-        # The host's first look gives the agent Sonny's tools: back to these.
-        while not (log.exists() and '"tools_refreshed"' in log.read_text()):
+        # The host's first start moves the agent onto Sonny's tool sets:
+        # back to these.
+        while not (log.exists() and '"moved_onto_sets"' in log.read_text()):
             self.assertLess(time.monotonic(), deadline, 'the tool host never looked')
             time.sleep(.05)
-        self.daemon.request('configure', bot='calc.task', **{k: v for k, v in made.items() if k != 'workspace'})
+        self.daemon.request('configure', bot='calc.task', sets=None, select=None,
+                            **{k: v for k, v in made.items() if k != 'workspace'})
         self.model.call_script = [('exec', 'const r = await tools.shell({command: "sleep 3; echo ran"});\n'
                                            'text(JSON.parse(r.content[0].text).stdout.trim());')]
         turn = self.daemon.request('submit', bot='calc.task', request_id='s', prompt='script')['result']['message']
@@ -768,7 +770,7 @@ class AcpTests(ModelFixture):
         and a lead's session comes back with its history replayed."""
         repo = self.repo()
         self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',
-                            instructions='Lead.', declare=[declared('start_task', inherit=False)])
+                            instructions='Lead.', sets=LEAD)
         env = {k: v for k, v in self.env.items() if not k.startswith('T3_')}
         thread = Thread(self, env, repo)
         thread.init(name='slack-bridge')
@@ -870,8 +872,7 @@ class AcpTests(ModelFixture):
         who chose Allow or Deny, which the daemon keeps."""
         repo = self.repo()
         self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',
-                            instructions='Lead.', declare=[declared('start_task', inherit=False)],
-                            approve=['start_task'], approver='manual', settings=SONNY_MADE)
+                            instructions='Lead.', sets=LEAD, approve_sets=GATED, approver='manual', settings=SONNY_MADE)
         env = {k: v for k, v in self.env.items() if not k.startswith('T3_')}
         thread = Thread(self, env, repo)
         thread.init(name='slack-bridge')
@@ -1084,8 +1085,7 @@ class AcpTests(ModelFixture):
         lead starts since; a pick answers it in that task."""
         repo = self.repo()
         made = {'workspace': str(repo), 'model': 'openai/synthetic-model'}
-        self.daemon.request('create', bot='calc.lead', instructions='Lead.',
-                            declare=[declared('start_task', inherit=False)], **made)
+        self.daemon.request('create', bot='calc.lead', instructions='Lead.', sets=LEAD, **made)
         lead_id = self.daemon.request('inspect', bot='calc.lead')['result']['bot_id']
         self.assertIn('result', self.daemon.request(
             'create', bot='calc.fix', instructions='Task.', declare=[declared('ask', inherit=False)],
