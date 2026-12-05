@@ -5376,11 +5376,24 @@ fn report_status(state: &str, bot: &str) {
 /// automations a restore set up again, told to `bot` after any turn it
 /// runs, so it asks the person whether to bring them in: what went wrong
 /// telling, said.
+/// Sonny's upgrade claimed for a window to tell its agent, given back
+/// to the pending ones if the window goes before telling it (a switch
+/// ends its runtime with the job beside it), so the next window tells it.
+struct Unsaid(Option<skills::Upgrades>);
+
+impl Drop for Unsaid {
+    fn drop(&mut self) {
+        if let Some(upgrades) = self.0.take() {
+            upgrades.back();
+        }
+    }
+}
+
 async fn tell_upgrades(
     client: &Client,
     bot: &str,
     restored: Option<trigger::Restored>,
-    upgrades: Option<skills::Upgrades>,
+    mut unsaid: Unsaid,
 ) -> Vec<String> {
     let mut notices = Vec::new();
     if let Some(restored) = restored {
@@ -5404,17 +5417,22 @@ async fn tell_upgrades(
             restored.told();
         }
     }
-    let Some(upgrades) = upgrades else {
+    let Some(upgrades) = &unsaid.0 else {
         return notices;
     };
     if upgrades.note().is_empty() {
         upgrades.told();
+        unsaid.0 = None;
         return notices;
     }
     let asked = json!({"bot": bot, "prompt": upgrades.note(),
         "request_id": upgrades.request_id(), "delivery": "queue",
         "origin": skills::UPGRADE_ORIGIN});
-    match client.request("submit", asked).await {
+    let said = client.request("submit", asked).await;
+    let Some(upgrades) = unsaid.0.take() else {
+        return notices;
+    };
+    match said {
         Ok(_) => upgrades.told(),
         // Told it already.
         Err(error) if error.code == "idempotency_conflict" => upgrades.told(),
@@ -10775,7 +10793,7 @@ impl App {
             true => std::mem::take(&mut self.warnings),
             false => Vec::new(),
         };
-        let (restored, upgrades) = (self.restored.take(), self.upgrades.take());
+        let (restored, upgrades) = (self.restored.take(), Unsaid(self.upgrades.take()));
         self.start_job = Some(tokio::spawn(async move {
             let project = match marked {
                 true => Some(project_of(&client, &bot).await),

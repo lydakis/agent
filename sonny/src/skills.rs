@@ -1280,6 +1280,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A window that goes (a switch ends its runtime) before its job
+    /// beside the loop tells the agent of an upgrade gives the claim back,
+    /// whether the job ran or was never polled, so the next window tells
+    /// it; this process's own claims are never recovered as stale.
+    #[test]
+    fn an_upgrade_claimed_by_a_window_that_goes_untold_is_given_back() {
+        use crate::setup::Step;
+        let home = std::env::temp_dir().join(format!("sonny-unsaid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let steps = [Step {
+            id: "backup",
+            what: "a git backup",
+            how: "sonny setup backup",
+            done: || false,
+        }];
+        let one = "# F\n| Feature | Status |\n|---|---|\n| Tasks | shipped |\n";
+        queue_news(&home, one, &steps, &[]);
+        queue_news(&home, one, &steps, &[]);
+        let claimed = upgraded_with(&home, one, &steps, &[]).unwrap();
+        assert!(upgraded_with(&home, one, &steps, &[]).is_none());
+        // The job beside the window, cut before it ran.
+        let unsaid = crate::Unsaid(Some(claimed));
+        let job = async move {
+            let _unsaid = unsaid;
+            std::future::pending::<()>().await;
+        };
+        drop(job);
+        let again = upgraded_with(&home, one, &steps, &[]).expect("given back");
+        assert!(again.note().contains("set up backup"), "{}", again.note());
+        // Told, nothing is given back.
+        again.told();
+        drop(crate::Unsaid(None));
+        assert!(upgraded_with(&home, one, &steps, &[]).is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn an_upgrade_tells_what_changed_and_offers_new_setup_once() {
         use crate::setup::Step;

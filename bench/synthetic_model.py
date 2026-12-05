@@ -77,11 +77,11 @@ class Model(http.server.BaseHTTPRequestHandler):
         if user.startswith('shell:') and last.get('type') != 'function_call_output':
             text, output = '', [{'type': 'function_call', 'name': 'shell', 'call_id': 'sh-1',
                                  'arguments': json.dumps({'command': user[6:], 'timeout_ms': 5000})}]
-        elif user.startswith('steps:') and sum(i.get('type') == 'function_call_output'
-                                               for i in request['input']) < int(user[6:].split()[0]):
+        elif user.startswith('steps:') and this_turn(request['input']) < int(user[6:].split()[0]):
             # `steps:N` calls the shell N times, one round each, then
-            # replies: a turn of thousands of events.
-            n = sum(i.get('type') == 'function_call_output' for i in request['input'])
+            # replies: a turn of thousands of events. Only this turn's
+            # calls count: an earlier turn's are history.
+            n = this_turn(request['input'])
             text, output = '', [{'type': 'function_call', 'name': 'shell', 'call_id': f'st-{n}',
                                  'arguments': json.dumps({'command': f'echo {n}', 'timeout_ms': 5000})}]
         elif user.startswith('call:') and last.get('type') != 'function_call_output':
@@ -144,6 +144,13 @@ class Model(http.server.BaseHTTPRequestHandler):
     def chunk(self, data):
         self.wfile.write(f'{len(data):x}\r\n'.encode() + data + b'\r\n')
         self.wfile.flush()
+
+
+def this_turn(items):
+    """The shell outputs since the newest user message: the calls this
+    turn made so far."""
+    since = max((n for n, i in enumerate(items) if i.get('role') == 'user'), default=-1)
+    return sum(i.get('type') == 'function_call_output' for i in items[since + 1:])
 
 
 def markdown(sections, last):
