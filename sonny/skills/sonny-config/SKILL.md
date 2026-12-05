@@ -91,9 +91,13 @@ each setting is; what to set is the person's call.
   with `*` wildcards, the most specific pattern winning, one row each:
   `"anthropic/claude-opus-5*" = { input = 5, cached = 0.5, cache_write = 6.25, cache_write_1h = 10, output = 25 }`.
   `input` and `output` are required; `cached` and `cache_write` are
-  `input`'s when unset, `cache_write_1h` is `cache_write`'s. Nothing is
-  bundled: take the numbers from the provider's own pricing page. Read at
-  each `/usage` refresh.
+  `input`'s when unset, `cache_write_1h` is `cache_write`'s. A model its
+  provider prices higher past an input size adds
+  `long = { above = 272000, input = 4.4, output = 16.5 }`, and a faster
+  tier may have its own `long`: a call whose input, cache reads and writes
+  included, is past `above` tokens is priced at those rates, on a `/usage`
+  row of its own. Nothing is bundled: take the numbers from the provider's
+  own pricing page. Read at each `/usage` refresh.
 - Command rules are not in the config: `~/.agent/rules/*.rules` holds
   Codex-style `prefix_rule(pattern = ["mcpx"], decision = "allow")` lines
   (`allow` runs outside the sandbox without asking, `prompt` always asks,

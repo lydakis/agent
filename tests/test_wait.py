@@ -136,6 +136,122 @@ class WaitTests(ModelFixture):
         # Shown whole, as a stream within a preview is: no file is kept.
         self.assertEqual((list(outputs.iterdir()), 'files' in result), ([], False))
 
+    def told_after_restart(self, client, bot):
+        """The words of the turn that told `bot` of commands that ended,
+        as the model read them, once that turn has finished."""
+        events = client.request('events', bot=bot, after=0, limit=256)['result']['events']
+        told = [e for e in events if e['event'] == 'accepted' and e['data'].get('origin') == 'background']
+        if not told:
+            told = [client.receive(lambda m: m.get('event') == 'accepted' and m.get('bot') == bot
+                                   and m['data'].get('origin') == 'background', 15)]
+        [told] = told
+        self.assertEqual(client.finished(told['turn'], timeout=10)['data']['status'], 'completed')
+        # Each note the turn took in, as the model read them.
+        finished = {}
+        while not self.model.requests.empty():
+            request = self.model.requests.get_nowait()
+            texts = [i['content'][0]['text'] for i in request['input'] if i.get('role') == 'user']
+            for text in texts:
+                if text.startswith('{"finished"'):
+                    finished.update(json.loads(text)['finished'])
+        return finished
+
+    def test_an_idle_agent_hears_of_background_commands_a_stop_for_an_upgrade_ended(self):
+        # An upgrade stops the older daemon with no grace: each background
+        # command still running ends `daemon_shutdown`. No wait was ever
+        # going to collect them, so the agent hears in a turn of its own
+        # once the daemon is back.
+        client = self.client('echo,shell,wait')
+        client.request('create', bot='Bob', workspace=str(self.path))
+        handles = []
+        for n in range(3):
+            turn = client.request('submit', bot='Bob', request_id=f'bg{n}', prompt='bg:sleep 30')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            handles.append(self.tool_output(client, 'Bob', 'bg-1')['handle'])
+        while not self.model.requests.empty():
+            self.model.requests.get_nowait()
+        self.assertTrue(client.request('shutdown', grace_ms=0)['result']['shutting_down'])
+        self.assertEqual(client.process.wait(timeout=10), 0)
+        again = self.client('echo,shell,wait')
+        finished = self.told_after_restart(again, 'Bob')
+        self.assertEqual(sorted(finished), sorted(handles))
+        for handle in handles:
+            self.assertEqual(finished[handle]['error'], 'daemon_shutdown', finished)
+        # Told once: nothing more comes after another restart.
+        again.close()
+        third = self.client('echo,shell,wait')
+        events = third.request('events', bot='Bob', after=0, limit=256)['result']['events']
+        self.assertEqual(sum(e['event'] == 'accepted' and e['data'].get('origin') == 'background'
+                             for e in events), 1)
+
+    def test_an_idle_agent_hears_of_background_commands_a_killed_daemon_lost(self):
+        client = self.client('echo,shell,wait')
+        client.request('create', bot='Bob', workspace=str(self.path))
+        turn = client.request('submit', bot='Bob', request_id='bg', prompt='bg:sleep 30')['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        handle = self.tool_output(client, 'Bob', 'bg-1')['handle']
+        while not self.model.requests.empty():
+            self.model.requests.get_nowait()
+        client.close(kill=True)
+        again = self.client('echo,shell,wait')
+        finished = self.told_after_restart(again, 'Bob')
+        self.assertEqual(list(finished), [handle])
+        self.assertEqual(finished[handle]['error'], 'process_lost')
+
+    def test_a_busy_agent_hears_of_background_commands_a_stop_ended_once_its_turn_goes_on_and_ends(self):
+        # The agent's turn was waiting on its model when the stop came: it
+        # parks, goes on at the next start, and the commands are told at
+        # its end, as they are when one ends during a turn.
+        client = self.client('echo,shell,wait')
+        client.request('create', bot='Bob', workspace=str(self.path))
+        turn = client.request('submit', bot='Bob', request_id='bg', prompt='bg:sleep 30')['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        handle = self.tool_output(client, 'Bob', 'bg-1')['handle']
+        while not self.model.requests.empty():
+            self.model.requests.get_nowait()
+        busy = client.request('submit', bot='Bob', request_id='busy', prompt='wait')['result']['message']
+        self.model.requests.get(timeout=3)
+        self.assertTrue(client.request('shutdown', grace_ms=0)['result']['shutting_down'])
+        parked = client.receive(lambda e: e.get('event') == 'turn_paced' and e.get('turn') == busy)
+        self.assertEqual(parked['data'], {'resume_at_ms': None, 'stopped': True})
+        self.assertEqual(client.process.wait(timeout=10), 0)
+        again = self.client('echo,shell,wait')
+        self.assertEqual(again.finished(busy, timeout=15)['data']['status'], 'completed')
+        finished = self.told_after_restart(again, 'Bob')
+        self.assertEqual(list(finished), [handle])
+        self.assertEqual(finished[handle]['error'], 'daemon_shutdown')
+
+    def test_a_foreground_command_a_stop_for_an_upgrade_cut_is_answered_when_its_turn_goes_on(self):
+        # The command the model is waiting on ends with the daemon: the next
+        # start goes on with the turn, and the model reads that the stop cut
+        # it, in the call's own result.
+        client = self.client('echo,shell,wait')
+        client.request('create', bot='Bob', workspace=str(self.path))
+        turn = client.request('submit', bot='Bob', request_id='fg',
+                              prompt='shell:echo started > fg-marker; sleep 30')['result']['message']
+        deadline = time.monotonic() + 3
+        while not (self.path / 'fg-marker').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.model.requests.get(timeout=1)
+        self.assertTrue(client.request('shutdown', grace_ms=0)['result']['shutting_down'])
+        parked = client.receive(lambda e: e.get('event') == 'turn_paced' and e.get('turn') == turn)
+        self.assertEqual(parked['data'], {'resume_at_ms': None, 'stopped': True})
+        self.assertEqual(client.process.wait(timeout=10), 0)
+        (self.path / 'fg-marker').unlink()
+        again = self.client('echo,shell,wait')
+        self.assertEqual(again.finished(turn, timeout=15)['data']['status'], 'completed')
+        # Never run again.
+        self.assertFalse((self.path / 'fg-marker').exists())
+        history = self.model.requests.get(timeout=1)['input']
+        [result] = [i for i in history if i.get('type') == 'function_call_output']
+        answered = json.loads(result['output'])
+        self.assertEqual(answered['error'], 'daemon_shutdown', answered)
+        self.assertIn('may have had effects', answered['detail'])
+        # A foreground call is answered in its turn, so nothing is told.
+        events = again.request('events', bot='Bob', after=0, limit=256)['result']['events']
+        self.assertFalse(any(e['event'] == 'accepted' and e['data'].get('origin') == 'background'
+                             for e in events))
+
     def test_a_killed_daemon_leaves_what_a_running_background_command_wrote(self):
         client = self.client('echo,shell,wait')
         outputs = self.path / 'outputs'
