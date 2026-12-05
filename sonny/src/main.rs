@@ -22679,14 +22679,9 @@ impl App {
             Ok(voice) => {
                 self.voice = Some(voice);
                 self.notice = Some("voice on · f9 mute".into());
-                // What the voice says first: the last reply, then what
-                // waits on the person.
-                if let Some(voice) = &self.voice
-                    && !self.last_reply.is_empty()
-                {
-                    voice.inject(format!("[agent] {}", self.last_reply));
-                }
-                self.voice_tell();
+                // It starts silent, as Codex's does: what is on screen
+                // already is not told, so the voice waits for the person.
+                self.voice_told(false);
             }
             Err(error) => self.notice = Some(error),
         }
@@ -22892,16 +22887,24 @@ impl App {
     /// The questions and approvals that wait on the person here, each
     /// told to the voice once.
     fn voice_tell(&mut self) {
+        self.voice_told(true);
+    }
+
+    /// The questions and approvals that wait here, each taken as told
+    /// once, and `say`, told to the voice.
+    fn voice_told(&mut self, say: bool) {
         let Some(mut voice) = self.voice.take() else {
             return;
         };
         for ask in &self.asks {
-            if let Some(text) = voice.ask(&self.bot, ask) {
+            if let Some(text) = voice.ask(&self.bot, ask)
+                && say
+            {
                 voice.inject(text);
             }
         }
         for call in self.approvals.iter().chain(&self.raised) {
-            if !voice.tell_call(self.aside_key(call)) {
+            if !voice.tell_call(self.aside_key(call)) || !say {
                 continue;
             }
             let from = (call["bot"].as_str())
@@ -48625,6 +48628,39 @@ mod tests {
         // again. A call that sends is told how it went once it went.
         assert_eq!(told(&mut hears).await["content"], "there is no question #2");
         assert_eq!(told(&mut hears).await["content"], "answered");
+    }
+
+    #[tokio::test]
+    async fn voice_starts_silent_and_is_told_only_what_comes_after() {
+        let client = daemon_answering(|_| json!({})).await;
+        let mut app = app(client);
+        app.bot = "b".into();
+        let ask = |id: &str, question: &str| asks::Ask {
+            id: id.into(),
+            question: question.into(),
+            why: String::new(),
+            options: Vec::new(),
+            recommended: None,
+            unanswered: None,
+            deadline: None,
+            covers: None,
+            task: None,
+        };
+        app.last_reply = "All 40 tests pass.".into();
+        app.asks = vec![ask("ask:1/c1", "Which store?")];
+        app.approvals = vec![
+            json!({"bot": "b", "turn": 7, "call_id": "c1", "name": "write",
+            "arguments": {"path": "src/lib.rs"}}),
+        ];
+        let (voice, mut hears, _says) = mock_voice();
+        app.voice = Some(voice);
+        // As voice starts: what is on screen is not told.
+        app.voice_told(false);
+        app.voice_tell();
+        // A question after it is: the first thing the voice hears.
+        app.asks.push(ask("ask:2/c2", "Ship it?"));
+        app.voice_tell();
+        assert_eq!(told(&mut hears).await["text"], "[ask] #2 Ship it?");
     }
 
     #[tokio::test]
