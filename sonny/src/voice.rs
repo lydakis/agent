@@ -1,0 +1,816 @@
+//! `/voice`: talking with the window's agent, as Codex's `/voice` has the
+//! person talk with its agent. A voice model (Nova Sonic) listens and
+//! talks with the person. When the person asks for something, it calls
+//! `send`, which gives the agent the person's own words, as heard, the
+//! same as typing them would. The agent's replies, questions and waiting
+//! approvals go to the voice model as text, and it says the gist.
+//!
+//! The audio, echo cancellation and the model's stream live in a helper,
+//! `sonny-voice session`, as Codex keeps its own in `codex-voice-host`.
+//! The window trades only small frames with it over its stdin and
+//! stdout: each a big-endian u32 length, then one JSON object tagged by
+//! `type` (the interface the helper and the window agreed, 2026-12-05).
+//! So the window's keys and drawing never touch audio, nothing runs
+//! while voice is off, and a helper that dies takes nothing down with it.
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::sync::mpsc;
+
+/// The helper's program, found beside Sonny's own, else on `PATH`.
+pub const HELPER: &str = "sonny-voice";
+
+/// The interface's version, which the helper checks.
+pub const PROTOCOL: u64 = 1;
+
+/// The largest frame either side sends.
+const MOST: usize = 1 << 20;
+
+/// The regions Nova Sonic runs in, which a refused region's notice names.
+pub const REGIONS: &str = "us-east-1, us-west-2, eu-north-1 or ap-northeast-1";
+
+/// What the voice model is told as Sonny ships it, the profile `voice`:
+/// written to the person's `~/.agents/voice/voice.md` to edit, and
+/// replaced by a folder's `.agents/voice/voice.md`. It is the voice
+/// model's, never an agent's, so it is kept apart from `.agents/agents`,
+/// where agents find the roles they can start others in.
+/// `[sonny.voice] profile` may name another file there.
+pub const PROFILE: &str = include_str!("../voice/voice.md");
+
+/// Where voice profiles are kept, under a folder's or the person's
+/// `.agents`.
+const FOLDER: &str = "voice";
+
+/// The profile `name`'s text for a window in `dir`: the folder's file,
+/// else the person's, else Sonny's own `voice`; its front matter left out.
+pub fn instructions(dir: &Path, name: &str) -> Result<String, String> {
+    instructions_in(dir, agent_client::config::home().as_deref(), name)
+}
+
+fn instructions_in(dir: &Path, home: Option<&Path>, name: &str) -> Result<String, String> {
+    let file = format!("{name}.md");
+    let places = std::iter::once(dir).chain(home);
+    let hidden = agent_client::hidden::known();
+    for place in places {
+        let path = place.join(".agents").join(FOLDER).join(&file);
+        match read_profile(&path, &hidden) {
+            Ok(text) => {
+                return Ok(agent_client::policy::front_matter(&text)
+                    .1
+                    .trim()
+                    .to_owned());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("✗ voice can't read {}: {error}", path.display())),
+        }
+    }
+    match name {
+        "voice" => Ok(agent_client::policy::front_matter(PROFILE)
+            .1
+            .trim()
+            .to_owned()),
+        _ => Err(format!("✗ there is no voice profile {name}")),
+    }
+}
+
+/// The most a voice profile may hold.
+const PROFILE_MOST: u64 = 64 * 1024;
+
+/// The profile at `path`, read as agents' instructions files are: a
+/// regular file, opened without waiting, judged by the file opened and
+/// not the path, so no link reaches a folder kept from agents (`hidden`,
+/// `~/.agent/keys` among them), and at most [`PROFILE_MOST`] bytes. What
+/// it says goes to the voice model, outside any sandbox.
+fn read_profile(path: &Path, hidden: &[PathBuf]) -> std::io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("it is not a regular file"));
+    }
+    if agent_client::hidden::holds(hidden, &file) {
+        return Err(std::io::Error::other("it is kept unreadable from agents"));
+    }
+    let mut text = String::new();
+    file.take(PROFILE_MOST + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > PROFILE_MOST {
+        return Err(std::io::Error::other("it is larger than 64 KiB"));
+    }
+    Ok(text)
+}
+
+/// [`PROFILE`] as `~/.agents/voice/voice.md`, written at each start when
+/// it is missing or still holds what Sonny last wrote there: never over
+/// the person's edits, and again once they delete it.
+pub fn install() {
+    if let Some(home) = agent_client::config::home() {
+        install_in(&home, PROFILE);
+    }
+}
+
+fn install_in(home: &Path, text: &str) -> Option<()> {
+    let path = home.join(".agents").join(FOLDER).join("voice.md");
+    let record = home.join(".agent/sonny").join(FOLDER);
+    let now = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => return None,
+        Ok(_) => Some(std::fs::read_to_string(&path).ok()?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    if now.as_deref() == Some(text) {
+        return Some(());
+    }
+    let ours = now.is_none_or(|now| {
+        std::fs::read_to_string(&record)
+            .is_ok_and(|key| key.trim() == crate::project::fingerprint(&now))
+    });
+    if !ours {
+        return None;
+    }
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    agent_client::files::replace_mode(&path, text.as_bytes(), 0o644).ok()?;
+    std::fs::create_dir_all(record.parent()?).ok()?;
+    let noted = format!("{}\n", crate::project::fingerprint(text));
+    agent_client::files::replace_mode(&record, noted.as_bytes(), 0o644).ok()
+}
+
+/// The voice model's three tools. There is no stop: Esc still stops a
+/// turn.
+pub fn tools() -> Value {
+    json!([
+        {
+            "name": SEND,
+            "description": "Give the agent what the person said since your last call, in their own words.",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": ANSWER,
+            "description": "Answer a question the agent is waiting on, with the person's choice.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "ask": {"type": "integer", "description": "The number after # on the [ask] line."},
+                    "choice": {"type": "string", "description": "The number of the choice the person picked, or their answer in their words."},
+                },
+                "required": ["ask", "choice"],
+            },
+        },
+        {
+            "name": SILENT,
+            "description": "Say nothing: the person isn't talking to you.",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+    ])
+}
+
+pub const SEND: &str = "send";
+pub const ANSWER: &str = "answer";
+pub const SILENT: &str = "stay_silent";
+
+/// What the helper says its voice is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Connecting,
+    Listening,
+    Speaking,
+    Muted,
+}
+
+impl State {
+    fn of(state: &str) -> Option<State> {
+        Some(match state {
+            "connecting" => State::Connecting,
+            "listening" => State::Listening,
+            "speaking" => State::Speaking,
+            "muted" => State::Muted,
+            _ => return None,
+        })
+    }
+
+    /// As the footer says it: `starting` until it is ready.
+    pub fn word(self) -> &'static str {
+        match self {
+            State::Connecting => "starting",
+            State::Listening => "listening",
+            State::Speaking => "speaking",
+            State::Muted => "muted",
+        }
+    }
+
+    /// Whether the microphone is open: the footer says so in `you`, the
+    /// one hue on it that asks nothing, as a person must not miss it.
+    pub fn open(self) -> bool {
+        matches!(self, State::Listening | State::Speaking)
+    }
+}
+
+/// A frame from the helper, read.
+#[derive(Debug, PartialEq)]
+pub enum Came {
+    State(State),
+    /// What the person said, final.
+    Heard(String),
+    /// What the voice said, final: not drawn.
+    Said,
+    Tool {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    Error {
+        code: String,
+        detail: String,
+    },
+    /// The session is over: `stopped`, `moved` (with the agent of the
+    /// window that took the microphone, when the helper knows it) or
+    /// `error`; `gone` when the helper went without saying so.
+    Ended(String, Option<String>),
+}
+
+/// `frame` read: none for a frame of a kind the window doesn't take.
+fn came(frame: &Value) -> Option<Came> {
+    let field = |key: &str| frame[key].as_str().unwrap_or_default().to_owned();
+    Some(match frame["type"].as_str()? {
+        "state" => Came::State(State::of(frame["state"].as_str()?)?),
+        "heard" => Came::Heard(field("text")),
+        "said" => Came::Said,
+        "tool" => Came::Tool {
+            id: field("id"),
+            name: field("name"),
+            input: frame["input"].clone(),
+        },
+        "error" => Came::Error {
+            code: field("code"),
+            detail: field("detail"),
+        },
+        "ended" => Came::Ended(
+            field("reason"),
+            frame["to"]
+                .as_str()
+                .filter(|to| !to.is_empty())
+                .map(str::to_owned),
+        ),
+        _ => return None,
+    })
+}
+
+/// `value` as a frame: its length, big-endian, then its JSON.
+pub fn frame(value: &Value) -> Vec<u8> {
+    let body = value.to_string().into_bytes();
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// The next frame from `from`: none at its end, or at a frame that is
+/// too big or no JSON object, after which nothing more is read.
+pub fn read_frame(from: &mut impl Read) -> Option<Value> {
+    let mut length = [0; 4];
+    from.read_exact(&mut length).ok()?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length > MOST {
+        return None;
+    }
+    let mut body = vec![0; length];
+    from.read_exact(&mut body).ok()?;
+    serde_json::from_slice::<Value>(&body)
+        .ok()
+        .filter(Value::is_object)
+}
+
+/// What `/voice` starts with, from `[sonny.voice]`: the voice model told
+/// `instructions`, in a window that shows the agent `name`, hearing and
+/// speaking through `audio` ([`crate::link::voice::audio`]).
+pub fn start_frame(
+    config: &agent_client::config::Voice,
+    instructions: &str,
+    audio: &Value,
+    name: &str,
+) -> Value {
+    json!({
+        "type": "start",
+        "protocol": PROTOCOL,
+        "model": config.model,
+        "region": config.region,
+        "voice": config.voice,
+        "silence": config.silence,
+        "name": name,
+        "instructions": instructions,
+        "tools": tools(),
+        "audio": audio,
+    })
+}
+
+/// Voice on in one window: the helper, and what the window told it.
+///
+/// Its pipes are read and written on threads of their own, and its
+/// channels belong to no runtime, so it outlives the window's: a window
+/// that goes to another agent hands it to the next ([`Voice::leave`]), as
+/// voice goes where typing goes.
+pub struct Voice {
+    /// The helper, stopped when the window lets go of it.
+    child: Option<std::process::Child>,
+    /// Frames on their way to the helper, written beside the loop.
+    out: std::sync::mpsc::Sender<Vec<u8>>,
+    /// Frames from the helper, read beside the loop.
+    pub came: mpsc::UnboundedReceiver<Came>,
+    pub state: State,
+    /// Whether the person muted the microphone.
+    pub muted: bool,
+    /// What the person said since the voice model last called a tool.
+    heard: Vec<String>,
+    /// The questions told, by the agent whose window told them and key:
+    /// each is `#` its place from 1. A fork keeps its source's question
+    /// IDs and takes its own answers, so a number answers only in the
+    /// agent's window that was told it.
+    asked: Vec<(String, String)>,
+    /// The calls told as waiting, by bot, turn and call.
+    told: HashSet<(String, i64, String)>,
+    /// The running turn's latest reply, told as the turn ends.
+    pub reply: Option<String>,
+    /// The calls that sent something not yet known to have gone.
+    waiting: Vec<String>,
+    /// The calls to send what was heard, made while the window was going
+    /// to another agent, each with what it is to send: kept, as what is
+    /// typed meanwhile is, for the agent the window lands on.
+    held: Vec<(String, String)>,
+}
+
+/// Voice on while its window went to another agent, for the window that
+/// opens in its place.
+static LEFT: std::sync::Mutex<Option<Voice>> = std::sync::Mutex::new(None);
+
+/// Let go, the helper is told to stop and given a moment to, so its
+/// microphone and lock go as it says they do; past that it is stopped.
+impl Drop for Voice {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = self.out.send(frame(&json!({"type": "stop"})));
+        std::thread::spawn(move || {
+            let since = std::time::Instant::now();
+            while since.elapsed() < STOPPING {
+                if child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    }
+}
+
+/// How long a helper told to stop has before it is stopped.
+const STOPPING: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Voice {
+    /// The helper started, told how to start: refused when it can't be
+    /// found or run.
+    pub fn start(
+        config: &agent_client::config::Voice,
+        instructions: &str,
+        audio: &Value,
+        name: &str,
+    ) -> Result<Voice, String> {
+        let program = helper().ok_or_else(|| {
+            format!("✗ voice needs {HELPER}, which isn't beside sonny or on PATH")
+        })?;
+        let mut child = std::process::Command::new(&program)
+            .arg("session")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("✗ {HELPER} didn't start: {error}"))?;
+        let (to, from) = (child.stdin.take(), child.stdout.take());
+        let (Some(to), Some(from)) = (to, from) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("✗ {HELPER} didn't start"));
+        };
+        let mut voice = Voice::over(from, to);
+        voice.child = Some(child);
+        voice.write(start_frame(config, instructions, audio, name));
+        Ok(voice)
+    }
+
+    /// Voice over the helper's ends: `from` what it says, `to` what it
+    /// is told. Nothing is written yet.
+    pub fn over(
+        mut from: impl Read + Send + 'static,
+        mut to: impl Write + Send + 'static,
+    ) -> Voice {
+        let (out, going) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            while let Ok(bytes) = going.recv() {
+                if to.write_all(&bytes).is_err() || to.flush().is_err() {
+                    break;
+                }
+            }
+        });
+        let (tell, came) = mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            while let Some(frame) = read_frame(&mut from) {
+                let Some(said) = self::came(&frame) else {
+                    continue;
+                };
+                let ended = matches!(said, Came::Ended(..));
+                if tell.send(said).is_err() || ended {
+                    return;
+                }
+            }
+            let _ = tell.send(Came::Ended("gone".into(), None));
+        });
+        Voice {
+            child: None,
+            out,
+            came,
+            state: State::Connecting,
+            muted: false,
+            heard: Vec::new(),
+            asked: Vec::new(),
+            told: HashSet::new(),
+            reply: None,
+            waiting: Vec::new(),
+            held: Vec::new(),
+        }
+    }
+
+    /// Kept on for the window that opens in this one's place. What this
+    /// window sent and has not heard back on, it never will: its calls
+    /// are told so.
+    pub fn leave(mut self) {
+        for call in std::mem::take(&mut self.waiting) {
+            self.result(&call, LEFT_UNKNOWN);
+        }
+        *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(self);
+    }
+
+    /// Voice the window before left on, if any: this window's now.
+    pub fn left() -> Option<Voice> {
+        LEFT.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn write(&self, value: Value) {
+        let _ = self.out.send(frame(&value));
+    }
+
+    /// Text for the voice model, mid-session.
+    pub fn inject(&self, text: String) {
+        self.write(json!({"type": "inject", "text": text}));
+    }
+
+    /// The answer to the voice model's call `id`.
+    pub fn result(&self, id: &str, content: &str) {
+        self.write(json!({"type": "tool_result", "id": id, "content": content}));
+    }
+
+    /// Call `id` to send what was heard, kept with what it is to send
+    /// until the window lands on an agent: the next call is about what
+    /// the person says after.
+    pub fn hold(&mut self, id: &str) {
+        let said = self.take_heard();
+        self.held.push((id.to_owned(), said));
+    }
+
+    /// Whether a call to send waits for the window to land on an agent.
+    pub fn holds(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// The calls kept by [`Voice::hold`], each with what it sends, taken.
+    pub fn take_held(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.held)
+    }
+
+    /// The calls kept by [`Voice::hold`] told they sent nothing, `why`,
+    /// and what they were to send let go: as what was typed meanwhile is
+    /// when going to another agent is stopped.
+    pub fn drop_held(&mut self, why: &str) {
+        for (call, _) in std::mem::take(&mut self.held) {
+            self.result(&call, &format!("not sent: {why}"));
+        }
+    }
+
+    /// Call `id` sent something: told how it went once that is known.
+    pub fn wait(&mut self, id: &str) {
+        self.waiting.push(id.to_owned());
+    }
+
+    /// Call `id`'s send went (or did not): it is told so, once.
+    pub fn settle(&mut self, id: &str, content: &str) {
+        if let Some(at) = self.waiting.iter().position(|call| call == id) {
+            self.waiting.remove(at);
+            self.result(id, content);
+        }
+    }
+
+    /// The microphone muted or opened again.
+    pub fn mute(&mut self, on: bool) {
+        self.muted = on;
+        self.write(json!({"type": "mute", "on": on}));
+    }
+
+    /// What the person said, kept for the voice model's next call.
+    pub fn heard(&mut self, text: String) {
+        let text = text.trim();
+        if !text.is_empty() {
+            self.heard.push(text.to_owned());
+        }
+    }
+
+    /// What the person said since the voice model's last call, each line
+    /// as heard, taken: the next call is about what they say after.
+    pub fn take_heard(&mut self) -> String {
+        std::mem::take(&mut self.heard).join(" ")
+    }
+
+    /// The text that tells the voice model of question `ask` in `bot`'s
+    /// window, numbered for `answer`: none when it was told there already.
+    pub fn ask(&mut self, bot: &str, ask: &crate::asks::Ask) -> Option<String> {
+        let told = (bot.to_owned(), ask.key());
+        if self.asked.contains(&told) {
+            return None;
+        }
+        self.asked.push(told);
+        Some(ask_text(self.asked.len(), ask))
+    }
+
+    /// The question the voice model numbered `number`: the agent whose
+    /// window told it, and its key.
+    pub fn asked(&self, number: i64) -> Option<(&str, &str)> {
+        let at = usize::try_from(number).ok()?.checked_sub(1)?;
+        (self.asked.get(at)).map(|(bot, key)| (bot.as_str(), key.as_str()))
+    }
+
+    /// Whether the call by `key` is new to the voice model, which it now
+    /// is told of.
+    pub fn tell_call(&mut self, key: (String, i64, String)) -> bool {
+        self.told.insert(key)
+    }
+}
+
+/// What a call to send held while the window was to go to another agent
+/// is told when it did not go after all.
+pub const STAYED: &str =
+    "not sent: the window did not go to another agent; the words are in the composer";
+
+/// What a call that sent something is told when the window went to
+/// another agent before the daemon said whether it went.
+pub const LEFT_UNKNOWN: &str = "not known whether it went: the window went to another agent";
+
+/// What a call that sent something is told: `done` (sent, answered), or
+/// not, and why. A message after one refused is not sent and has no
+/// reason of its own.
+pub fn outcome(done: &str, refused: Option<&String>) -> String {
+    match refused {
+        None => done.to_owned(),
+        Some(why) if why.is_empty() => format!("not {done}: a message before it was refused"),
+        Some(why) => format!("not {done}: {why}"),
+    }
+}
+
+/// `[ask] #N`, the question, and its choices by number, the one
+/// recommended said so; a task's names the task.
+pub fn ask_text(number: usize, ask: &crate::asks::Ask) -> String {
+    let mut text = format!("[ask] #{number} ");
+    if let Some(task) = &ask.task {
+        text.push_str(&format!("from {}: ", task.name));
+    }
+    text.push_str(ask.question.trim());
+    if !ask.why.trim().is_empty() {
+        text.push_str(&format!("\n{}", ask.why.trim()));
+    }
+    for (at, choice) in ask.options.iter().enumerate() {
+        text.push_str(&format!("\n{}. {}", at + 1, choice.label.trim()));
+        if ask.recommended == Some(at) {
+            text.push_str(" (recommended)");
+        }
+    }
+    text
+}
+
+/// `[approval]` and what waits, with whose it is when not the window's
+/// own agent's.
+pub fn approval_text(what: &str, from: Option<&str>) -> String {
+    match from {
+        Some(from) => format!("[approval] {what} (from {from})"),
+        None => format!("[approval] {what}"),
+    }
+}
+
+/// What the window says of an error the helper names: a failure's row,
+/// a red `✗` and plain words that say what to do, never the code or what
+/// the service wrote. `host` is this machine, for `sonny link`.
+pub fn error_notice(code: &str, detail: &str, host: &str) -> String {
+    let detail = detail.trim();
+    let why = match code {
+        "no_mic" => return format!("✗ no microphone here: run sonny link {host} on the machine you type from"),
+        "no_credentials" => "no AWS credentials here; it signs in as Bedrock does".into(),
+        "region_unsupported" => format!(
+            "Nova Sonic doesn't run in {detail}; set [sonny.voice] region to {REGIONS}"
+        ),
+        "access_denied" => "AWS refused the voice model; check Bedrock model access".into(),
+        "model_unavailable" => "the voice model isn't offered in this region".into(),
+        "throttled" => "too many voice sessions at once; try again shortly".into(),
+        "no_speaker" => "no speaker found".into(),
+        "mic_denied" if cfg!(target_os = "macos") => {
+            "the microphone isn't allowed; allow it in System Settings, Privacy & Security, Microphone".into()
+        }
+        "mic_denied" => "the microphone isn't allowed".into(),
+        "device_lost" => "the microphone or speaker went away".into(),
+        "network" => "the connection to the voice model dropped".into(),
+        "protocol" => format!("this {HELPER} doesn't match this sonny; install both from one release"),
+        "link" => "the linked machine stopped lending its microphone".into(),
+        _ => "the voice model failed".into(),
+    };
+    format!("✗ voice stopped: {why}")
+}
+
+/// The helper: beside this Sonny's own program, as the release ships it,
+/// else on `PATH`.
+fn helper() -> Option<PathBuf> {
+    let beside = (crate::named::me().ok())
+        .and_then(|me| me.parent().map(|dir| dir.join(HELPER)))
+        .filter(|path| path.is_file());
+    beside.or_else(|| on_path(HELPER))
+}
+
+fn on_path(program: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(program))
+        .find(|path: &PathBuf| Path::is_file(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sonny-voice-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_frame_is_its_length_then_its_json() {
+        let bytes = frame(&json!({"type": "stop"}));
+        assert_eq!(&bytes[..4], &15u32.to_be_bytes());
+        assert_eq!(&bytes[4..], br#"{"type":"stop"}"#);
+    }
+
+    #[test]
+    fn frames_read_back_and_a_frame_too_big_ends_the_reading() {
+        let mut bytes = frame(&json!({"type": "heard", "text": "hi"}));
+        bytes.extend_from_slice(&((MOST as u32) + 1).to_be_bytes());
+        let mut from = bytes.as_slice();
+        assert_eq!(
+            read_frame(&mut from),
+            Some(json!({"type": "heard", "text": "hi"}))
+        );
+        assert_eq!(read_frame(&mut from), None);
+    }
+
+    #[test]
+    fn the_start_frame_carries_the_config_the_profile_and_the_tools() {
+        let config = agent_client::config::Voice::default();
+        let lines = instructions_in(&temp("start"), None, &config.profile).unwrap();
+        let start = start_frame(&config, &lines, &json!("local"), "shop.lead");
+        assert_eq!(start["type"], "start");
+        assert_eq!(start["protocol"], PROTOCOL);
+        assert_eq!(start["model"], "amazon.nova-2-5-sonic");
+        assert_eq!(start["region"], Value::Null);
+        assert_eq!(start["voice"], "matthew");
+        assert_eq!(start["silence"], "medium");
+        assert_eq!(start["name"], "shop.lead");
+        assert_eq!(start["audio"], "local");
+        assert_eq!(start["instructions"].as_str().unwrap().lines().count(), 6);
+        let names: Vec<&str> = (start["tools"].as_array().unwrap().iter())
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, [SEND, ANSWER, SILENT]);
+    }
+
+    #[test]
+    fn an_ask_is_told_once_numbered_with_its_choices() {
+        let ask = crate::asks::Ask {
+            id: "ask:4/c1".into(),
+            question: "Which store?".into(),
+            why: "It decides the schema.".into(),
+            options: vec![
+                crate::asks::Choice {
+                    label: "SQLite".into(),
+                    explanation: String::new(),
+                },
+                crate::asks::Choice {
+                    label: "Postgres".into(),
+                    explanation: String::new(),
+                },
+            ],
+            recommended: Some(0),
+            unanswered: None,
+            deadline: None,
+            covers: None,
+            task: None,
+        };
+        let (from, to) = (std::io::empty(), std::io::sink());
+        let mut voice = Voice::over(from, to);
+        assert_eq!(
+            voice.ask("shop.lead", &ask).as_deref(),
+            Some(
+                "[ask] #1 Which store?\nIt decides the schema.\n1. SQLite (recommended)\n2. Postgres"
+            )
+        );
+        assert_eq!(voice.ask("shop.lead", &ask), None);
+        assert_eq!(voice.asked(1), Some(("shop.lead", "ask:4/c1")));
+        assert_eq!(voice.asked(2), None);
+        assert_eq!(voice.asked(0), None);
+        // A fork keeps the ID and takes its own answer: told anew, under
+        // a number of its own.
+        assert!(
+            voice
+                .ask("shop.fork", &ask)
+                .unwrap()
+                .starts_with("[ask] #2 ")
+        );
+        assert_eq!(voice.asked(2), Some(("shop.fork", "ask:4/c1")));
+    }
+
+    #[test]
+    fn a_failure_says_what_to_do_and_never_the_code() {
+        assert_eq!(
+            error_notice("region_unsupported", "eu-west-1", "box"),
+            "✗ voice stopped: Nova Sonic doesn't run in eu-west-1; set [sonny.voice] region to us-east-1, us-west-2, eu-north-1 or ap-northeast-1"
+        );
+        assert_eq!(
+            error_notice("no_mic", "", "box"),
+            "✗ no microphone here: run sonny link box on the machine you type from"
+        );
+        assert_eq!(
+            error_notice("odd", "HTTP 500 from upstream", "box"),
+            "✗ voice stopped: the voice model failed"
+        );
+    }
+
+    #[test]
+    fn the_voice_profile_is_the_folder_s_else_the_person_s_else_sonny_s() {
+        let home = &temp("home");
+        let folder = &temp("folder");
+        let shipped = agent_client::policy::front_matter(PROFILE)
+            .1
+            .trim()
+            .to_owned();
+        assert_eq!(shipped.lines().count(), 6);
+        assert_eq!(
+            instructions_in(folder, Some(home), "voice").unwrap(),
+            shipped
+        );
+        // Written for the person to edit, and their edit kept.
+        install_in(home, PROFILE).unwrap();
+        let theirs = home.join(".agents/voice/voice.md");
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), PROFILE);
+        std::fs::write(&theirs, "---\nname: voice\n---\nBe brief.\n").unwrap();
+        assert_eq!(install_in(home, "new text"), None);
+        assert_eq!(
+            instructions_in(folder, Some(home), "voice").unwrap(),
+            "Be brief."
+        );
+        // A folder's wins, and another name is found the same way.
+        let its = folder.join(".agents/voice");
+        std::fs::create_dir_all(&its).unwrap();
+        std::fs::write(its.join("voice.md"), "Speak French.\n").unwrap();
+        assert_eq!(
+            instructions_in(folder, Some(home), "voice").unwrap(),
+            "Speak French."
+        );
+        std::fs::write(its.join("terse.md"), "Say one word.\n").unwrap();
+        assert_eq!(
+            instructions_in(folder, Some(home), "terse").unwrap(),
+            "Say one word."
+        );
+        assert!(instructions_in(folder, Some(home), "loud").is_err());
+        // A link to a folder kept from agents is refused, not read.
+        let keys = home.join(".agent/keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("env"), "SECRET=1\n").unwrap();
+        std::os::unix::fs::symlink(keys.join("env"), its.join("leak.md")).unwrap();
+        let hidden = [std::fs::canonicalize(&keys).unwrap()];
+        let refused = read_profile(&its.join("leak.md"), &hidden).unwrap_err();
+        assert!(refused.to_string().contains("unreadable"), "{refused}");
+        std::fs::write(its.join("big.md"), "x".repeat(PROFILE_MOST as usize + 1)).unwrap();
+        assert!(read_profile(&its.join("big.md"), &hidden).is_err());
+        // Sonny's own text, not edited, follows Sonny's.
+        std::fs::remove_file(&theirs).unwrap();
+        install_in(home, PROFILE).unwrap();
+        install_in(home, "new text").unwrap();
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "new text");
+    }
+}

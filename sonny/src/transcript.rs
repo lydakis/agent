@@ -1069,6 +1069,25 @@ pub fn prompt(
     (out, folds)
 }
 
+/// A message the person said out loud (`/voice`), `width` wide: its band
+/// as ever, its last row of words ending in a muted `spoken` two spaces
+/// after them, or on a row of its own under them when that row is full.
+pub fn spoken(lines: &mut Vec<Line<'static>>, width: usize) {
+    const WORD: &str = "spoken";
+    // The band's rows: a blank one above and below the words.
+    let Some(at) = lines.len().checked_sub(2).filter(|at| *at > 0) else {
+        return;
+    };
+    let row = &mut lines[at];
+    if row.width() + 2 + WORD.len() <= width {
+        row.spans.push(Span::raw("  "));
+        row.spans.push(Span::raw(WORD).dim());
+    } else {
+        let alone = Line::from(vec![Span::raw("  "), Span::raw(WORD).dim()]).bg(crate::look::BAND);
+        lines.insert(at + 1, alone);
+    }
+}
+
 /// A message that opens with a quote and has words of its own after it,
 /// as `/reply` and `↩` write one: the quote and the words. None for one
 /// that is all quote, or quotes after words of its own.

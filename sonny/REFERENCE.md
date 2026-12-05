@@ -1331,7 +1331,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -1342,9 +1342,31 @@ Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.
 
 ![A side chat forked with every tool writes a file beside the lead](../docs/sonny/side-fork.png)
 
+### `/voice` — Talk out loud
+
+`/voice` in any window (a superlead's, a lead's, a worker's, a task's or a side chat's) puts a voice model in front of that window's agent: you talk, it passes your words to the agent, and when the agent replies it tells you the gist. The composer keeps working, so you can mix typing and talking. `/voice` again stops it (the menu reads `Stop voice` while it is on). `F9`, `/voice mute` or a click on the footer's `voice` shuts the microphone and opens it again; `F9` works whatever is typed and wherever the keys are, only while voice is on.
+
+- **Your own words reach the agent.** When you ask for something, the voice model calls `send`, which gives the agent what you said since its last call, exactly as heard, the same as typing it and pressing Enter (a steer of the running turn, or a new turn). The agent is told nothing else. A message you spoke is drawn as your own, its last row ending in a muted `spoken`.
+- **Replies, questions and approvals come back as text.** Each turn's reply goes to the voice model, which says the key point; the whole reply stays on screen, and what the voice says is not drawn. It reads out the agent's open questions with their choices and answers the one you pick, through the same path a click takes. It tells you when an approval waits; approvals are still answered on screen, and `Esc` still stops a turn.
+- **The footer** leads with `voice listening`, `voice speaking`, `voice muted` or `voice starting`; the state is in your prompt's color while the microphone is open.
+- **Voice goes where typing goes:** it stays on when the window goes to another agent and talks to whoever the composer names (`Message NAME`).
+- **One microphone per machine:** the newest `/voice` takes it, and the window that had it says `voice moved to NAME`.
+- **What the voice model is told** is the profile `voice`, `~/.agents/voice/voice.md`, which Sonny writes for you to edit and never overwrites once you have; a project's `.agents/voice/voice.md` wins over it, and `[sonny.voice] profile` names another file there. It is kept out of `.agents/agents`, so no agent is offered it as a role.
+- **Where it runs:** the `sonny-voice` helper, beside `sonny` or on `PATH`, holds the microphone, speaker, echo cancellation and the model's stream; the window trades only small messages with it. Nothing runs while voice is off.
+- **The model:** Amazon Nova Sonic on Bedrock Runtime, with the AWS credentials Bedrock uses. It runs in us-east-1, us-west-2, eu-north-1 and ap-northeast-1; another region is refused with those named.
+
+```toml
+[sonny.voice]
+voice = "matthew"                 # the default; /config's Voice group steps through Nova Sonic's voices
+silence = "medium"                # how long a silence ends what you say: short 1.5 s, medium 1.75 s, long about 2 s
+model = "amazon.nova-2-5-sonic"   # the default; file only
+region = "us-east-1"              # unset, the AWS chain's region; file only
+profile = "voice"                 # ~/.agents/voice/NAME.md; file only
+```
+
 ### `/config` — Interactive settings
 
-Lists settings in seven groups (**Models**, **Agents**, **View**, **Margin**, **Tabs**, **Commons and sky**, **This machine**), highlighting non-default values. Type to filter, `←`/`→` to cycle options, `Enter` to edit values, `Backspace`/`Delete` to reset to default.
+Lists settings in eight groups (**Models**, **Agents**, **View**, **Margin**, **Tabs**, **Commons and sky**, **This machine**, **Voice**), highlighting non-default values. Type to filter, `←`/`→` to cycle options, `Enter` to edit values, `Backspace`/`Delete` to reset to default.
 
 Changes write immediately to `~/.agent/config.toml` preserving comments. Updates to `trailer`, `hold`, `[speeds]`, and `[context_windows]` reach existing Sonny agents within seconds (once idle) without restarting the daemon.
 
@@ -1478,8 +1500,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   agents, in `/status`, or to the lookout.
 
 - `/config` is a list over the composer like any other: at most eight
-  rows, the settings a person changes under seven groups (Models, Agents,
-  View, Margin, Tabs, Commons and sky, This machine), each by a plain
+  rows, the settings a person changes under eight groups (Models, Agents,
+  View, Margin, Tabs, Commons and sky, This machine, Voice), each by a plain
   name with its value and a one-line label. A value set in the file is in
   ink and a default muted. Typing narrows it to the settings it finds, by
   name or label, best first. ↑/↓ picks one; ←/→ steps a setting with a
