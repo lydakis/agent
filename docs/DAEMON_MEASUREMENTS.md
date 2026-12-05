@@ -15685,6 +15685,104 @@ every bot follows:
   wait is 300 turns admitted at once, each choice resolved on its first
   read, where the rows above send 30.
 
+## list_agents: an agent's record and its token usage (Dec 4 feedback, theme C)
+
+2026-12-05, a 4-core x86_64 Linux cloud host, release builds of main
+`d3ca5c6` (base) and the list_agents record/usage branch rebased on it.
+Binaries by SHA-256:
+
+- Base: `f75e8bd91044025d65d39dcb839f2549c864cd875afd8e8be5c45054597c468e`.
+- Head: `a2e73c3941629c914d09bd9c0e076d78c4b37b52f2c19fa16a5939d4cad6ed93`.
+
+`bench.agent_tools_scale` as before, now with one turn run on each `p.*`
+bot first (so usage has a week of turns to sum, and listing rows carry
+their last turn), 11 rounds, base and head alternated, two runs each.
+`BINARY=` picks the build; `NEW=0` leaves out the new cases.
+
+The same cases on both sides (`NEW=0`), medians in ms, two runs each. The
+plain listing reads what it read before; nothing here moved beyond the
+host's noise (the 10,000 base runs alone differ by 9 to 50 ms):
+
+
+At 5,000 bots:
+
+| Call | main d3ca5c6 | branch | answer |
+| --- | --- | --- | --- |
+| send_message | 20.6, 18.5 | 15.3, 17.2 | 41 B |
+| agent run (shell) | 23.0, 21.4 | 16.8, 18.0 | 262 B |
+| list_agents, first 50 | 36.5, 35.1 | 26.6, 32.8 | 11660 B |
+| list_agents, 256 from the middle | 120.5, 118.1 | 99.2, 103.6 | 59627 B |
+| list_agents, last page | 44.0, 41.3 | 34.2, 38.8 | 13766 B |
+| list_agents *.lead | 18.3, 19.0 | 14.4, 17.5 | 145 B |
+| list_agents running | 18.6, 17.3 | 13.7, 17.7 | 29 B |
+| list_agents approvals | 17.2, 17.1 | 12.9, 14.6 | 34 B |
+| agent ls, first 50 (shell) | 81.4, 76.2 | 67.0, 81.0 | 36432 B |
+| agent ls *.lead (shell) | 25.0, 23.3 | 18.7, 20.1 | 677 B |
+| agent ls --active (shell) | 19.6, 20.9 | 16.1, 19.7 | 75 B |
+| agent approvals (shell) | 21.4, 20.5 | 15.8, 18.0 | 75 B |
+| pause_agents | 14.2, 14.1 | 10.6, 9.4 |  |
+| agent pause (shell) | 18.1, 17.2 | 12.6, 12.4 |  |
+
+At 10,000 bots:
+
+| Call | main d3ca5c6 | branch | answer |
+| --- | --- | --- | --- |
+| send_message | 23.0, 31.4 | 27.2, 28.5 | 42 B |
+| agent run (shell) | 25.9, 36.2 | 26.0, 30.3 | 265 B |
+| list_agents, first 50 | 32.5, 51.6 | 37.3, 44.1 | 11661 B |
+| list_agents, 256 from the middle | 83.7, 136.3 | 93.3, 120.2 | 59623 B |
+| list_agents, last page | 38.4, 57.6 | 46.0, 50.6 | 13884 B |
+| list_agents *.lead | 22.2, 34.5 | 24.3, 28.3 | 145 B |
+| list_agents running | 20.5, 33.9 | 22.3, 28.3 | 29 B |
+| list_agents approvals | 20.5, 33.2 | 22.4, 26.5 | 34 B |
+| agent ls, first 50 (shell) | 63.0, 99.3 | 75.4, 84.5 | 36433 B |
+| agent ls *.lead (shell) | 27.1, 40.2 | 32.2, 33.6 | 677 B |
+| agent ls --active (shell) | 24.2, 34.7 | 25.8, 30.8 | 75 B |
+| agent approvals (shell) | 23.9, 33.2 | 26.2, 30.0 | 75 B |
+| pause_agents | 16.4, 28.6 | 24.6, 25.9 |  |
+| agent pause (shell) | 19.7, 31.7 | 30.2, 27.6 |  |
+
+The new modes, head with every case (`NEW=1`). Compare them with the
+commands they replace in the same run: in that run every call, those this
+change does not touch included (`send_message`), took longer than on base
+by about the same margin. The matched runs above show it is not the build;
+that it is the extra cases' large answers (the synthetic model keeps every
+request it is sent, up to 254 KB each) is a guess, not measured.
+
+
+At 5,000 bots:
+
+| Call | Call (same run) | main d3ca5c6 | branch | answer |
+| --- | --- | --- | --- |
+| send_message | 15.9, 16.3 | 20.7, 23.3 | 41 B |
+| list_agents record, first 50 | — | 91.8, 101.3 | 49711 B |
+| list_agents record, 256 from the middle | — | 423.2, 421.5 | 254443 B |
+| list_agents record p.b1 | — | 22.2, 23.1 | 1020 B |
+| agent inspect p.b1 (shell) | — | 24.3, 28.2 | 1677 B |
+| list_agents usage p.*, a week | — | 44.2, 43.7 | 4909 B |
+| list_agents usage p.b1, a week | — | 18.5, 20.6 | 389 B |
+| agent usage p.*, a week (shell) | — | 64.1, 71.7 | 18131 B |
+
+At 10,000 bots:
+
+| Call | Call (same run) | main d3ca5c6 | branch | answer |
+| --- | --- | --- | --- |
+| send_message | 27.4, 27.4 | 53.7, 50.8 | 42 B |
+| list_agents record, first 50 | — | 129.3, 109.5 | 49712 B |
+| list_agents record, 256 from the middle | — | 440.3, 371.7 | 254439 B |
+| list_agents record p.b1 | — | 60.9, 44.0 | 1021 B |
+| agent inspect p.b1 (shell) | — | 62.9, 54.2 | 1678 B |
+| list_agents usage p.*, a week | — | 92.2, 95.5 | 4915 B |
+| list_agents usage p.b1, a week | — | 52.3, 42.9 | 389 B |
+| agent usage p.*, a week (shell) | — | 131.0, 116.2 | 18188 B |
+
+A record is about 1 KB where `agent inspect` prints 1.7 KB (no
+instructions, client tools by name), and the page of records is read in
+one statement of the listing's own index range, so it costs by its rows
+like the listing: most of a 256-record page's time is the next model round
+reading its 254 KB. The usage sums are the `usage` op's own; the tool's
+answer keeps tokens alone, 4.9 KB where `agent usage` prints 18 KB.
+
 ## A gate may name a set (tool ownership, part 2)
 
 A gate may name sets (`approve_sets`) as well as tools, and a declared tool

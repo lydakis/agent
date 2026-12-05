@@ -1302,6 +1302,9 @@ pub fn agents(name: &str, arguments: &Value, output: Option<&str>, failed: bool)
                 said.under.push(dim(format!("{agent} wants {tool}")));
             }
         }
+        "list_agents" if arguments["usage"] == true => {
+            said.verb = "Checked tokens spent".into();
+        }
         "list_agents" => {
             said.verb = match arguments["name"].as_str() {
                 None if arguments["running"] == true => "Listed running agents".into(),
@@ -1812,6 +1815,18 @@ Keep the rest.'"#,
             "Listed agents named *fix*"
         );
         assert_eq!(listed(json!({"running": true})), "Listed running agents");
+        let spent = json!({"bots": [{"bot": "shop.fix", "turns": 1}]}).to_string();
+        let said = agents(
+            "list_agents",
+            &json!({"usage": true, "since_ms": 1}),
+            Some(&spent),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (said.verb.as_str(), said.under.len()),
+            ("Checked tokens spent", 0)
+        );
         let rows = json!({"bots": [{"name": "shop.fix", "status": "running"}]}).to_string();
         let said = agents("list_agents", &json!({}), Some(&rows), false).unwrap();
         assert!(

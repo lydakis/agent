@@ -272,7 +272,10 @@ async fn newest(
             break;
         }
         let name = bot["name"].as_str().unwrap_or_default();
-        let (found, past) = asked(client, name, floor, before, kept_as).await?;
+        // One deleted since the list was read asks nothing now.
+        let Some((found, past)) = asked(client, name, floor, before, kept_as).await? else {
+            continue;
+        };
         more |= past;
         for mut found in found {
             found.bot_id = bot["bot_id"].as_i64().unwrap_or(i64::MAX);
@@ -359,7 +362,8 @@ fn floor(kept: &[Found], kept_as: Kept) -> Option<i64> {
 
 /// The questions `bot` put from node `floor` on and before node `before`,
 /// newest first, about the most `kept` lists and a node's whole, and
-/// whether it holds more. The floor's own node is read
+/// whether it holds more; none when the daemon no longer has `bot`
+/// (`bot_not_found`), as when it was deleted after the list was read. The floor's own node is read
 /// too: a fork read first may keep a question it shares with its source,
 /// which [`keep`] gives the source.
 async fn asked(
@@ -368,20 +372,24 @@ async fn asked(
     floor: Option<i64>,
     before: Option<i64>,
     kept: Kept,
-) -> Result<(Vec<Found>, bool), String> {
+) -> Result<Option<(Vec<Found>, bool)>, String> {
     let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
     let since = now_ms() - LATELY_MS;
     let mut reading = Asked::default();
     let mut found = Vec::new();
     let mut from = Value::Null;
     loop {
-        let page = client
+        let page = match client
             .request(
                 "history_nodes",
                 json!({"bot": bot, "from": from, "limit": PAGE, "min_node": floor}),
             )
             .await
-            .map_err(failed)?;
+        {
+            Ok(page) => page,
+            Err(error) if error.code == "bot_not_found" => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        };
         let nodes = page["nodes"].as_array().cloned().unwrap_or_default();
         // Newest first: the nodes written lately, up to the first before.
         let ids: Vec<i64> = (nodes.iter())
@@ -392,13 +400,17 @@ async fn asked(
         let mut next = 0;
         while next < ids.len() {
             let chunk = &ids[next..(next + 100).min(ids.len())];
-            let read = (client.request("history_items", json!({"bot": bot, "nodes": chunk})))
+            let read = match (client.request("history_items", json!({"bot": bot, "nodes": chunk})))
                 .await
-                .map_err(failed)?;
+            {
+                Ok(read) => read,
+                Err(error) if error.code == "bot_not_found" => return Ok(None),
+                Err(error) => return Err(failed(error)),
+            };
             // Fewer than asked when they are large; at least one.
             let items = read["items"].as_array().cloned().unwrap_or_default();
             if items.is_empty() {
-                return Ok((found, false));
+                return Ok(Some((found, false)));
             }
             next += items.len();
             // Each entry, then the steps its calls' scripts ran before it,
@@ -428,7 +440,7 @@ async fn asked(
                 if kept.most.is_some_and(|most| found.len() >= most)
                     && found.last().is_some_and(|last| last.node != node)
                 {
-                    return Ok((found, true));
+                    return Ok(Some((found, true)));
                 }
                 for (ask, state) in asks {
                     found.push(Found {
@@ -444,7 +456,7 @@ async fn asked(
         }
         from = page["next_from"].clone();
         if from.is_null() || older {
-            return Ok((found, false));
+            return Ok(Some((found, false)));
         }
     }
 }
@@ -686,6 +698,15 @@ mod tests {
     async fn daemon_holding(histories: Vec<(Value, Vec<Held>)>) -> std::sync::Arc<Client> {
         crate::tests::daemon_answering(move |request| {
             let held = (histories.iter()).find(|(bot, _)| bot["name"] == request["bot"]);
+            // An agent whose history the daemon refuses with `refuses`, as
+            // one deleted after the list was read answers.
+            let reading = matches!(
+                request["op"].as_str(),
+                Some("history_nodes" | "history_items")
+            );
+            if let Some((bot, _)) = held.filter(|(bot, _)| reading && bot["refuses"].is_string()) {
+                return json!({"error": bot["refuses"], "detail": request["bot"]});
+            }
             match request["op"].as_str() {
                 Some("inspect") => held.map(|(bot, _)| bot.clone()).unwrap_or_default(),
                 // The agents one made, when asked for those.
@@ -966,6 +987,40 @@ mod tests {
                 }
             ),
             "No open questions asked lately.\n"
+        );
+    }
+
+    /// An agent deleted after the list was read (`bot_not_found`) asks
+    /// nothing now: the list goes on without it. Any other refusal still
+    /// fails the list, which cannot say it is whole.
+    #[tokio::test]
+    async fn a_list_skips_an_agent_the_daemon_no_longer_has() {
+        let gone = |refuses: &str| {
+            json!({"name": "calc.gone", "bot_id": 3, "head": 400, "created_by": "calc.lead",
+                "created_by_id": 1, "refuses": refuses})
+        };
+        let lead = json!({"name": "calc.lead", "bot_id": 1, "head": 11});
+        let histories = |refuses| {
+            vec![
+                (lead.clone(), asking(10, 10, "o")),
+                (gone(refuses), asking(300, 300, "g")),
+            ]
+        };
+        let client = daemon_holding(histories("bot_not_found")).await;
+        let bots = every(&client).await.unwrap();
+        let (found, next) = newest(&client, bots, None, Kept::EVERY).await.unwrap();
+        let ids: Vec<&str> = found.iter().map(|f| f.ask.id.as_str()).collect();
+        assert_eq!((ids, next), (vec!["ask:10/o"], None));
+        // The tool's list of the lead's tree, too.
+        let listed = served(&client, "calc.lead", &json!({})).await.unwrap();
+        assert_eq!(listed["asks"].as_array().unwrap().len(), 1);
+        let client = daemon_holding(histories("not_permitted")).await;
+        let bots = every(&client).await.unwrap();
+        let refused = newest(&client, bots, None, Kept::EVERY).await;
+        assert!(
+            refused
+                .unwrap_err()
+                .starts_with("ask_list_unread: not_permitted")
         );
     }
 

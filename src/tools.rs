@@ -291,12 +291,16 @@ impl Tool {
                 "required":["to","message"],"additionalProperties":false}),
             ),
             Tool::ListAgents => (
-                "List bots by name: each one's status, running turn, what it waits on, workspace, model, the bot that made it (created_by), the profile it was made in (profile), and how its last turn ended. name is a pattern where * is any run of characters and ? any one, such as *.lead or shop.*; without one, the bots in this one's namespace, the group its client puts it in (shop.* for an agent in namespace shop), or every bot when it has none. running=true lists only those with a turn running. approvals=true lists instead the calls of those bots waiting on a gate, each with its bot, turn, tool, the start of its arguments, the tags it waits on, and the handle of one that waits on in the background. Pages hold up to limit (default 50, at most 256); pass next_after as after for the next. Agents closed with close_agent are left out unless closed=true, which lists them too, each with closed_ms.",
+                "List bots by name: each one's status, running turn, what it waits on, workspace, model, the bot that made it (created_by), the profile it was made in (profile), and how its last turn ended. name is a pattern where * is any run of characters and ? any one, such as *.lead or shop.*; without one, the bots in this one's namespace, the group its client puts it in (shop.* for an agent in namespace shop), or every bot when it has none. running=true lists only those with a turn running. approvals=true lists instead the calls of those bots waiting on a gate, each with its bot, turn, tool, the start of its arguments, the tags it waits on, and the handle of one that waits on in the background. Pages hold up to limit (default 50, at most 256); pass next_after as after for the next. Agents closed with close_agent are left out unless closed=true, which lists them too, each with closed_ms. record=true lists each one with its record too: its tools, those its client declared by name, its approval gates, budget and tokens spent, fallback, summarizer model and settings, with the variables of its env by name alone; not its instructions. usage=true sums instead the tokens spent by the turns of those bots that started at or after since_ms (Unix ms), and before until_ms when given: in all, by bot (the limit that spent most, the rest summed as other_bots), and by model and speed, with what each wrote to the provider's cache.",
                 json!({"type":"object","properties":{
                 "name":{"type":"string","minLength":1,"maxLength":256},
                 "running":{"type":"boolean"},
                 "closed":{"type":"boolean"},
                 "approvals":{"type":"boolean"},
+                "record":{"type":"boolean"},
+                "usage":{"type":"boolean"},
+                "since_ms":{"type":"integer","minimum":0},
+                "until_ms":{"type":"integer","minimum":0},
                 "after":{"type":["string","integer"]},
                 "limit":{"type":"integer","minimum":1,"maximum":256}},
                 "additionalProperties":false}),
@@ -1367,13 +1371,18 @@ pub enum Agents {
         schema: Option<serde_json::Value>,
         request_id: Option<String>,
     },
-    /// Agents by name, or the calls waiting on an approval.
+    /// Agents by name, their records, the tokens their turns spent, or
+    /// the calls waiting on an approval.
     List {
         name: Option<String>,
         running: bool,
         /// Closed agents too.
         closed: bool,
         approvals: bool,
+        /// Each agent's record.
+        record: bool,
+        /// The tokens spent by turns started in this window, in Unix ms.
+        usage: Option<(i64, Option<i64>)>,
         after: serde_json::Value,
         limit: usize,
     },
@@ -2613,6 +2622,12 @@ impl Registry {
                     #[serde(default)]
                     approvals: bool,
                     #[serde(default)]
+                    record: bool,
+                    #[serde(default)]
+                    usage: bool,
+                    since_ms: Option<i64>,
+                    until_ms: Option<i64>,
+                    #[serde(default)]
                     after: serde_json::Value,
                     limit: Option<usize>,
                 }
@@ -2624,17 +2639,41 @@ impl Registry {
                         .as_ref()
                         .is_some_and(|n| n.is_empty() || n.len() > 256)
                     || (args.running && args.approvals)
+                    || [args.approvals, args.record, args.usage]
+                        .iter()
+                        .filter(|mode| **mode)
+                        .count()
+                        > 1
                 {
                     return fail_with(
                         "invalid_tool_arguments",
-                        "limit is 1 to 256, name 1 to 256 bytes, and running and approvals don't mix",
+                        "limit is 1 to 256, name 1 to 256 bytes, running and approvals don't mix, and approvals, record and usage are one at a time",
                     );
                 }
+                let usage = match (args.usage, args.since_ms) {
+                    (false, None) if args.until_ms.is_none() => None,
+                    (true, Some(since))
+                        if !args.running
+                            && !args.closed
+                            && args.after.is_null()
+                            && args.until_ms.is_none_or(|until| until >= since) =>
+                    {
+                        Some((since, args.until_ms))
+                    }
+                    _ => {
+                        return fail_with(
+                            "invalid_tool_arguments",
+                            "usage takes a since_ms, and until_ms no earlier, which nothing else takes; it takes no running, closed or after",
+                        );
+                    }
+                };
                 Prepared::Agents(Agents::List {
                     name: args.name,
                     running: args.running,
                     closed: args.closed,
                     approvals: args.approvals,
+                    record: args.record,
+                    usage,
                     after: args.after,
                     limit,
                 })
