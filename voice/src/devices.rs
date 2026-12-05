@@ -19,7 +19,7 @@ use sonora::config::{EchoCanceller, GainController2, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Sonora works in 10 ms frames.
 const APM_FRAME: usize = MIC_RATE as usize / 100;
@@ -69,7 +69,6 @@ fn failed(code: &'static str) -> impl Fn(cpal::Error) -> Failed {
 }
 
 /// What the device callbacks share with the processing thread.
-#[derive(Default)]
 struct Shared {
     /// Captured mic samples, mono, at the mic's rate.
     captured: VecDeque<f32>,
@@ -77,11 +76,33 @@ struct Shared {
     playing: VecDeque<f32>,
     /// What the speaker played, mono, at its rate: the echo to cancel.
     played: VecDeque<f32>,
+    /// When the speaker last took samples, or the streams opened.
+    pulled: Instant,
 }
 
-/// The most either queue holds before the oldest is dropped: two seconds
-/// at 48 kHz, so a stalled thread never grows memory.
+impl Shared {
+    fn new() -> Shared {
+        Shared {
+            captured: VecDeque::new(),
+            playing: VecDeque::new(),
+            played: VecDeque::new(),
+            pulled: Instant::now(),
+        }
+    }
+}
+
+/// The most the mic's and the echo's queues hold before the oldest is
+/// dropped: two seconds at 48 kHz, so a stalled thread never grows memory.
+/// Speech to play has no such cap: Sonic sends it faster than it plays.
 const QUEUE_MOST: usize = 96_000;
+
+/// How long the speaker may go without taking a sample before speech sent
+/// to it is dropped instead of queued: Codex's voice host waits as long
+/// for its speaker to make room before dropping a chunk. Speech only ahead
+/// of a speaker that plays is all kept, however far ahead. The speaker's
+/// callback stamps each time it takes samples, so a slow pass here is never
+/// taken for a stuck speaker.
+const SPEAKER_STUCK: Duration = Duration::from_millis(100);
 
 /// Whether macOS has yet to ask the person whether this program may use
 /// the mic: opening it then waits, however long, on their answer to the
@@ -159,7 +180,7 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, op
         let _ = ready.send(Ok(()));
     }
     let host = cpal::default_host();
-    let shared = Arc::new(Mutex::new(Shared::default()));
+    let shared = Arc::new(Mutex::new(Shared::new()));
     let lost = end.to.clone();
     let on_error = move |e: cpal::Error| {
         let code = match e.kind() {
@@ -203,6 +224,8 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, op
     } else {
         let _ = ready.send(Ok(()));
     }
+    // Opening can wait on the person's answer to the mic prompt.
+    shared.lock().unwrap_or_else(|e| e.into_inner()).pulled = Instant::now();
     let mut processor = Processor::new(mic_rate, speaker_rate);
     let mut captured = Vec::new();
     let mut played = Vec::new();
@@ -213,8 +236,8 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, op
                 Ok(ToAudio::Speak(samples)) => {
                     let out = processor.speak(&samples);
                     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    shared.playing.extend(out);
-                    trim(&mut shared.playing);
+                    let since_pulled = shared.pulled.elapsed();
+                    queue_speech(&mut shared.playing, out, since_pulled);
                 }
                 Ok(ToAudio::Flush) => {
                     shared
@@ -242,6 +265,14 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, op
             let _ = end.to.try_send(FromAudio::Mic(frame));
         }
         captured.clear();
+    }
+}
+
+/// Queues speech behind what is still to play, all of it, unless the
+/// speaker has taken nothing for longer than SPEAKER_STUCK.
+fn queue_speech(playing: &mut VecDeque<f32>, speech: Vec<f32>, since_pulled: Duration) {
+    if since_pulled <= SPEAKER_STUCK {
+        playing.extend(speech);
     }
 }
 
@@ -307,6 +338,7 @@ fn output_stream(
                 config.config(),
                 move |data: &mut [$t], _| {
                     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    shared.pulled = Instant::now();
                     for frame in data.chunks_mut(channels) {
                         let sample = shared.playing.pop_front().unwrap_or(0.0);
                         shared.played.push_back(sample);
@@ -536,6 +568,25 @@ mod tests {
     fn energy(frames: &[Vec<i16>]) -> f64 {
         let samples: Vec<f64> = frames.iter().flatten().map(|s| *s as f64).collect();
         samples.iter().map(|s| s * s).sum::<f64>() / samples.len().max(1) as f64
+    }
+
+    #[test]
+    fn speech_sent_faster_than_it_plays_is_all_kept_unless_the_speaker_is_stuck() {
+        // Sonic sends a reply faster than it plays: ten seconds at once,
+        // then more, all queued from the first sample.
+        let mut playing = VecDeque::new();
+        let reply = tone(48_000, 440.0, 10.0, 0.5);
+        queue_speech(&mut playing, reply.clone(), Duration::from_millis(10));
+        queue_speech(&mut playing, vec![0.25; 4_800], Duration::ZERO);
+        assert_eq!(playing.len(), 480_000 + 4_800);
+        assert_eq!(playing.front(), reply.first());
+        // A speaker that has taken nothing past SPEAKER_STUCK gets no more.
+        queue_speech(
+            &mut playing,
+            vec![0.25; 4_800],
+            SPEAKER_STUCK + Duration::from_millis(1),
+        );
+        assert_eq!(playing.len(), 480_000 + 4_800);
     }
 
     #[test]
