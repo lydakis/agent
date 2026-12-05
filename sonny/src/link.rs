@@ -3723,12 +3723,19 @@ mod tests {
         let (stdout, mut speaker) = tokio::io::duplex(1 << 16);
         let dir = lab.dir.clone();
         let borrowed = tokio::spawn(async move {
-            voice::borrow_in(&dir, "m", Some("lead".into()), stdin, stdout).await;
+            voice::borrow_in(
+                &dir,
+                "m",
+                json!({"name": "lead", "microphone": "USB Mic"}),
+                stdin,
+                stdout,
+            )
+            .await;
         });
         let sent = lab.machine.recv().await.unwrap().unwrap().0;
         assert_eq!(
             sent["call"],
-            json!({"tool": "voice", "payload": {"name": "lead"}})
+            json!({"tool": "voice", "payload": {"name": "lead", "microphone": "USB Mic"}})
         );
         let id = sent["id"].as_u64().unwrap();
         let to = lab.waiting.lock().unwrap()[&id].clone();
@@ -3770,7 +3777,7 @@ mod tests {
         let (stdout, mut speaker) = tokio::io::duplex(1 << 16);
         let dir = lab.dir.clone();
         let _borrowed = tokio::spawn(async move {
-            voice::borrow_in(&dir, "m", None, stdin, stdout).await;
+            voice::borrow_in(&dir, "m", json!({}), stdin, stdout).await;
         });
         let sent = lab.machine.recv().await.unwrap().unwrap().0;
         let id = sent["id"].as_u64().unwrap();
@@ -3832,7 +3839,7 @@ mod tests {
         private(&dir).unwrap();
         let (_mic, stdin) = tokio::io::duplex(64);
         let (stdout, mut speaker) = tokio::io::duplex(1 << 12);
-        voice::borrow_in(&dir, "laptop", None, stdin, stdout).await;
+        voice::borrow_in(&dir, "laptop", json!({}), stdin, stdout).await;
         let failed = frame_from(&mut speaker).await;
         let said: Value = serde_json::from_slice(&failed[1..]).unwrap();
         assert_eq!(said["code"], "link");
@@ -3847,11 +3854,12 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD;
         let dir = std::env::temp_dir().join(format!("sl-{}", &nonce()[..8]));
         private(&dir).unwrap();
-        // A helper that says back what it hears, and keeps the name given.
+        // A helper that says back what it hears, and keeps what it was
+        // told to open with.
         let helper = dir.join("sonny-voice");
         std::fs::write(
             &helper,
-            "#!/bin/sh\nprintf %s \"$SONNY_VOICE_NAME\" > \"$0.name\"\nexec cat\n",
+            "#!/bin/sh\nprintf '%s|%s|%s' \"$SONNY_VOICE_NAME\" \"$SONNY_VOICE_MICROPHONE\" \"$SONNY_VOICE_SPEAKER\" > \"$0.name\"\nexec cat\n",
         )
         .unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3862,7 +3870,7 @@ mod tests {
         let (to, down) = mpsc::unbounded_channel();
         let program = helper.clone();
         let lent = tokio::spawn(async move {
-            let payload = json!({"name": "lead"});
+            let payload = json!({"name": "lead", "microphone": "USB Mic"});
             voice::lend_with(&program, 4, &payload, down, &out).await
         });
         to.send(json!({"id": 4, "audio": b64.encode([1, 2, 3])}))
@@ -3871,7 +3879,7 @@ mod tests {
         assert_eq!(line, json!({"id": 4, "audio": b64.encode([1, 2, 3])}));
         assert_eq!(
             std::fs::read_to_string(dir.join("sonny-voice.name")).unwrap(),
-            "lead"
+            "lead|USB Mic|"
         );
         // The call let go here ends it, the helper with it.
         drop(to);

@@ -55,6 +55,12 @@ pub struct Start {
     /// from is told it.
     #[serde(default)]
     pub name: Option<String>,
+    /// The mic and speaker to open, by the names the system gives them,
+    /// wherever the audio is; unset, the system's own.
+    #[serde(default)]
+    pub microphone: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
     pub instructions: String,
     pub tools: Vec<Tool>,
     /// Where the mic and speaker are: `"local"` on this machine.

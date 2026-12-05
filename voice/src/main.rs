@@ -97,9 +97,14 @@ async fn serve() -> i32 {
     // (`sonny-voice audio`, here or through a link to another machine).
     let command: Option<Vec<String>> =
         (start.audio.get("command")).and_then(|argv| serde_json::from_value(argv.clone()).ok());
+    let opening = audio::Opening {
+        name: start.name.clone(),
+        microphone: start.microphone.clone(),
+        speaker: start.speaker.clone(),
+    };
     let audio = match (start.audio.as_str(), command) {
-        (Some("local"), _) => devices::open(start.name.as_deref()),
-        (None, Some(argv)) => audio::AudioLink::spawn(&argv, start.name.as_deref()),
+        (Some("local"), _) => devices::open(&opening),
+        (None, Some(argv)) => audio::AudioLink::spawn(&argv, &opening),
         _ => Err((
             "protocol",
             format!("audio {} is not one this helper knows", start.audio),
@@ -151,8 +156,7 @@ async fn serve() -> i32 {
 /// and stdout until the session's side closes.
 async fn serve_audio() -> i32 {
     let mut stdout = tokio::io::stdout();
-    let name = std::env::var(audio::NAME_VAR).ok();
-    match devices::open(name.as_deref()) {
+    match devices::open(&audio::Opening::from_env()) {
         Ok(link) => {
             audio::serve(link, tokio::io::stdin(), stdout).await;
             0

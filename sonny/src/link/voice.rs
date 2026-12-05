@@ -23,9 +23,17 @@ use tokio::sync::mpsc;
 pub const NAME: &str = "voice";
 /// The helper's program.
 const HELPER: &str = "sonny-voice";
-/// How the helper's audio half is told the name of the window's agent,
-/// for the mic lock to say whose window took the mic.
-const NAME_VAR: &str = "SONNY_VOICE_NAME";
+/// How the helper's audio half is told what it opens with, each carried
+/// down the link under its key: the name of the window's agent, for the
+/// mic lock to say whose window took the mic, and the mic and speaker to
+/// open by name.
+const OPENING: [(&str, &str); 3] = [
+    ("name", "SONNY_VOICE_NAME"),
+    ("microphone", "SONNY_VOICE_MICROPHONE"),
+    ("speaker", "SONNY_VOICE_SPEAKER"),
+];
+/// The longest of those carried.
+const OPENING_BYTES: usize = 256;
 /// The longest audio frame carried, as the helper reads one.
 const MOST: usize = 1 << 20;
 /// The mic's audio queued for a link and not yet written, at most: about
@@ -159,8 +167,10 @@ pub(super) async fn lend_with(
     mut down: mpsc::UnboundedReceiver<Value>,
     out: &Out,
 ) -> Result<Value, Failed> {
-    let name = (payload["name"].as_str()).filter(|name| name.len() <= 256);
-    let changes = [(NAME_VAR, name.map(std::ffi::OsStr::new))];
+    let changes = OPENING.map(|(key, var)| {
+        let value = (payload[key].as_str()).filter(|value| value.len() <= OPENING_BYTES);
+        (var, value.map(std::ffi::OsStr::new))
+    });
     let args = ["audio".to_owned()];
     let mut running = crate::responsible::piped(program, &args, Path::new("/"), &changes)
         .map_err(|e| ("voice_refused", format!("{}: {e}", program.display())))?;
@@ -206,17 +216,30 @@ pub(super) async fn borrow(machine: &str) -> Result<(), String> {
         let _ = write_frame(&mut stdout, &link_failed("HOME is not set")).await;
         return Ok(());
     };
-    let name = std::env::var(NAME_VAR).ok();
-    borrow_in(&dir, machine, name, tokio::io::stdin(), stdout).await;
+    borrow_in(&dir, machine, opening(), tokio::io::stdin(), stdout).await;
     Ok(())
 }
 
-/// [`borrow`], with the machines linked here kept in `dir`, for the window
-/// of the agent `name`, over `stdin` and `stdout`.
+/// What the helper here told its audio half to open with, as the lending
+/// machine's is told it: only what is set.
+fn opening() -> Value {
+    let mut said = serde_json::Map::new();
+    for (key, var) in OPENING {
+        if let Ok(value) = std::env::var(var)
+            && !value.is_empty()
+        {
+            said.insert(key.to_owned(), Value::String(value));
+        }
+    }
+    Value::Object(said)
+}
+
+/// [`borrow`], with the machines linked here kept in `dir`, opening with
+/// `payload` ([`opening`]), over `stdin` and `stdout`.
 pub(super) async fn borrow_in<R, W>(
     dir: &Path,
     machine: &str,
-    name: Option<String>,
+    payload: Value,
     stdin: R,
     mut stdout: W,
 ) where
@@ -224,7 +247,6 @@ pub(super) async fn borrow_in<R, W>(
     W: AsyncWrite + Unpin,
 {
     let failed = |detail: String| link_failed(&detail);
-    let payload = json!({"name": name});
     let (read, mut write) = match connect(dir, machine, NAME, payload, None).await {
         Ok(connected) => connected,
         Err((_, detail)) => {

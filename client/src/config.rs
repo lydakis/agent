@@ -124,6 +124,8 @@
 //! voice = "matthew"             # the voice it speaks in
 //! silence = "medium"            # how long a silence ends what you say: short, medium or long (1.5, 1.75, 2 s)
 //! profile = "voice"             # the profile the voice model is told, ~/.agents/voice/NAME.md, a folder's .agents/voice/NAME.md first
+//! microphone = "USB Mic"        # the mic it hears through, by the name the system gives it; unset, the system's own
+//! speaker = "AirPods"           # the speaker it speaks through, by name; unset, the system's own
 //! [sonny.sources.slack]         # what Sonny's lookout runs for news
 //! command = "~/bin/slack-poll"  # run with sh -c; each line it prints is one event
 //! every = "1m"                  # how long after it exits it runs again
@@ -936,6 +938,11 @@ pub struct Voice {
     pub silence: String,
     /// The profile whose text the voice model is told.
     pub profile: String,
+    /// The mic it hears through, by the name the system gives it, on the
+    /// machine that opens the audio; unset, the system's own.
+    pub microphone: Option<String>,
+    /// The speaker it speaks through, as `microphone` names one.
+    pub speaker: Option<String>,
 }
 
 /// The silences `[sonny.voice] silence` takes.
@@ -949,6 +956,8 @@ impl Default for Voice {
             voice: "matthew".into(),
             silence: "medium".into(),
             profile: "voice".into(),
+            microphone: None,
+            speaker: None,
         }
     }
 }
@@ -974,6 +983,8 @@ fn voice(value: &toml::Value) -> Result<Voice, String> {
                 ));
             }
             "profile" => voice.profile = value,
+            "microphone" => voice.microphone = Some(value),
+            "speaker" => voice.speaker = Some(value),
             _ => return Err(format!("unknown key {at}.{key}")),
         }
     }
@@ -3194,6 +3205,15 @@ mod tests {
         assert!(parse("[sonny.voice]\nturn = \"medium\"\n").is_err());
         assert!(parse("[sonny.voice]\nregion = \"\"\n").is_err());
         assert!(parse("[sonny.voice]\nmute = true\n").is_err());
+        let config =
+            parse("[sonny.voice]\nmicrophone = \"USB Mic\"\nspeaker = \"Desk Speakers\"\n")
+                .unwrap();
+        let voice = &config.sonny.voice;
+        assert_eq!(
+            (voice.microphone.as_deref(), voice.speaker.as_deref()),
+            (Some("USB Mic"), Some("Desk Speakers"))
+        );
+        assert!(parse("[sonny.voice]\nmicrophone = \"\"\n").is_err());
     }
 
     #[test]

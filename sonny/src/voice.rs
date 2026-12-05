@@ -456,6 +456,8 @@ pub fn start_frame(
         "voice": config.voice,
         "silence": config.silence,
         "name": name,
+        "microphone": config.microphone,
+        "speaker": config.speaker,
         "instructions": instructions,
         "tools": tools(),
         "audio": audio,
@@ -804,6 +806,9 @@ pub fn error_notice(code: &str, detail: &str, host: &str) -> String {
         "model_unavailable" => "the voice model isn't offered in this region".into(),
         "throttled" => "too many voice sessions at once; try again shortly".into(),
         "no_speaker" => "no speaker found".into(),
+        // The helper's own words: the name asked for, and those found.
+        "no_device" if !detail.is_empty() => detail.into(),
+        "no_device" => "the microphone or speaker named isn't here".into(),
         "mic_denied" if cfg!(target_os = "macos") => {
             "the microphone isn't allowed; allow it in System Settings, Privacy & Security, Microphone".into()
         }
@@ -1039,6 +1044,21 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, [SEND, ANSWER, SILENT]);
+        // The system's own mic and speaker unless the config names them.
+        assert_eq!(
+            (&start["microphone"], &start["speaker"]),
+            (&Value::Null, &Value::Null)
+        );
+        let named = agent_client::config::Voice {
+            microphone: Some("USB Mic".into()),
+            speaker: Some("Desk Speakers".into()),
+            ..config
+        };
+        let start = start_frame(&named, &lines, &json!("local"), "shop.lead");
+        assert_eq!(
+            (&start["microphone"], &start["speaker"]),
+            (&json!("USB Mic"), &json!("Desk Speakers"))
+        );
     }
 
     #[test]
@@ -1095,6 +1115,14 @@ mod tests {
         assert_eq!(
             error_notice("no_mic", "", "box"),
             "✗ no microphone here: run sonny link box on the machine you type from"
+        );
+        assert_eq!(
+            error_notice(
+                "no_device",
+                "no microphone named \"USB Mic\" here; found \"Built-in\"",
+                "box"
+            ),
+            "✗ voice stopped: no microphone named \"USB Mic\" here; found \"Built-in\""
         );
         assert_eq!(
             error_notice("odd", "HTTP 500 from upstream", "box"),
