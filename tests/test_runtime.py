@@ -618,6 +618,12 @@ class Model(http.server.BaseHTTPRequestHandler):
                 events = [{'type': 'response.incomplete', 'response': {'status': 'incomplete',
                     'incomplete_details': {'reason': 'max_output_tokens'}, 'output': [],
                     'usage': {'input_tokens': 100, 'output_tokens': 10}}}]
+            if user.startswith('filtered:') and request['model'] == 'synthetic-model':
+                # The content filter stops the response, as OpenAI's API and
+                # Bedrock's OpenAI routes report it; any other model answers.
+                events = [{'type': 'response.incomplete', 'response': {'status': 'incomplete',
+                    'incomplete_details': {'reason': 'content_filter'}, 'output': [],
+                    'usage': {'input_tokens': 100, 'output_tokens': 0}}}]
             if (cut := getattr(self.server, 'cut_words', None)) and cut(request, user):
                 # The model's own output cap cuts its words short.
                 events = [{'type': 'response.output_item.added', 'output_index': 0,
@@ -759,7 +765,8 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
             if 'thinking' in request:
                 assert request['thinking']['block_binding'] == {'prefix_mismatch_behavior': 'drop_block'}
             assert request['model'] in ('synthetic-claude', 'synthetic-claude-2', 'synthetic-claude-3',
-                                        'claude-opus-5-5', 'claude-opus-4-8') and request['stream']
+                                        'claude-opus-5-5', 'claude-opus-4-8',
+                                        *getattr(self.server, 'more_models', ())) and request['stream']
             # The API refuses blank text wherever a message holds it.
             if any(b['type'] == 'text' and not b['text'].strip()
                    for m in request['messages'] for b in m['content']):

@@ -22,7 +22,7 @@
 //! durability = "normal"         # commits sync at checkpoints, faster on a busy disk; a machine crash can lose the last ones; "full", the default, syncs each
 //! restarts = 3                  # times in a row the daemon may stop unplanned under a turn, nothing recorded between, before it ends that turn rather than going on; 5 by default, 0 no end
 //!
-//! [fallbacks]                   # the model a declined request goes to, for every agent that names none; restart the daemon to apply
+//! [fallbacks]                   # the model a declined request goes to, for every agent that names none; each agent's next turn takes a change where the providers come from this file
 //! "anthropic/claude-opus-5-5" = "anthropic/claude-opus-4-8"  # by PROVIDER/MODEL, * and ? wildcards; the most specific pattern wins
 //!
 //! [context_windows]             # tokens a model's context holds, over its provider's listing; each agent's next turn takes a change

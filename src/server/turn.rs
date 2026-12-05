@@ -3383,7 +3383,7 @@ impl Turn {
             .op("context", move |db| db.running_context(&bot, turn))
             .await?;
         // A bot that names no fallback takes the person's for this turn's
-        // model, as the daemon was started with.
+        // model, as the daemon held them when the turn started.
         if record.fallback.is_none() {
             record.fallback = self.fallbacks.get(&context.model).map(str::to_owned);
         }
@@ -6785,6 +6785,8 @@ impl AgentCall<'_> {
                 running,
                 closed,
                 approvals: false,
+                record: false,
+                usage: None,
                 after,
                 limit,
             } => {
@@ -6793,30 +6795,100 @@ impl AgentCall<'_> {
                     "open":!closed,"limit":limit,"after":after.as_str()}))
                 .await?;
                 let bots: Vec<Value> = (page["bots"].as_array().into_iter().flatten())
+                    .map(agent_row)
+                    .collect();
+                json!({"bots":bots,"next_after":page["next_after"]})
+            }
+            Agents::List {
+                name,
+                running,
+                closed,
+                record: true,
+                after,
+                limit,
+                ..
+            } => {
+                let name = name.or_else(|| self.namespace_agents());
+                let after = after.as_str().map(str::to_owned);
+                let page = (self.store)
+                    .read("list", move |db| {
+                        db.records(after.as_deref(), limit, name.as_deref(), running, !closed)
+                    })
+                    .await?;
+                let bots: Vec<Value> = (page["bots"].as_array().into_iter().flatten())
                     .map(|bot| {
-                        let mut row = json!({"name":bot["name"],"status":bot["status"]});
+                        let mut row = agent_row(bot);
+                        // What it may do and spend, and how it runs.
                         for field in [
-                            "running_turn",
-                            "waiting_on",
-                            "last",
-                            "workspace",
-                            "created_by",
-                            "profile",
-                            "closed_ms",
+                            "effort",
+                            "tools",
+                            "allowed",
+                            "declared",
+                            "sets",
+                            "select",
+                            "missing_sets",
+                            "gates",
+                            "fallback",
+                            "compaction_model",
+                            "budget_tokens",
+                            "budget_counts",
+                            "tokens_used",
+                            "work_tokens",
+                            "expire_ms",
+                            "expires_at",
+                            "settings",
                         ] {
                             if !bot[field].is_null() {
                                 row[field] = bot[field].clone();
                             }
                         }
-                        row["model"] = json!(format!(
-                            "{}/{}",
-                            bot["provider"].as_str().unwrap_or_default(),
-                            bot["model"].as_str().unwrap_or_default()
-                        ));
                         row
                     })
                     .collect();
                 json!({"bots":bots,"next_after":page["next_after"]})
+            }
+            Agents::List {
+                name,
+                usage: Some((since, until)),
+                limit,
+                ..
+            } => {
+                let name = name.or_else(|| self.namespace_agents());
+                let spent = request(json!({"op":"usage","name":name,"since_ms":since,
+                    "until_ms":until,"limit":limit}))
+                .await?;
+                // Tokens alone: what the turns took is not what they spent.
+                let tokens = |row: &Value, keys: &[&str]| {
+                    let mut kept = serde_json::Map::new();
+                    for key in keys.iter().chain(&SPENT) {
+                        if !row[*key].is_null() {
+                            kept.insert((*key).to_owned(), row[*key].clone());
+                        }
+                    }
+                    Value::Object(kept)
+                };
+                let mut answer = tokens(&spent, &["since_ms", "until_ms"]);
+                answer["bots"] = (spent["bots"].as_array().into_iter().flatten())
+                    .map(|row| tokens(row, &["bot"]))
+                    .collect();
+                if !spent["other_bots"].is_null() {
+                    answer["other_bots"] = tokens(&spent["other_bots"], &["bots"]);
+                }
+                answer["models"] = (spent["models"].as_array().into_iter().flatten())
+                    .map(|row| {
+                        tokens(
+                            row,
+                            &[
+                                "model",
+                                "speed",
+                                "tier",
+                                "cache_write_tokens",
+                                "cache_write_1h_tokens",
+                            ],
+                        )
+                    })
+                    .collect();
+                answer
             }
             Agents::List {
                 name,
@@ -7248,6 +7320,38 @@ impl AgentCall<'_> {
         (self.settings().namespace.as_ref()).map(|namespace| format!("{namespace}.*"))
     }
 }
+
+/// A bot as `list_agents` lists it, from its row in a `bots` page.
+fn agent_row(bot: &Value) -> Value {
+    let mut row = json!({"name":bot["name"],"status":bot["status"]});
+    for field in [
+        "running_turn",
+        "waiting_on",
+        "last",
+        "workspace",
+        "created_by",
+        "profile",
+        "closed_ms",
+    ] {
+        if !bot[field].is_null() {
+            row[field] = bot[field].clone();
+        }
+    }
+    row["model"] = json!(format!(
+        "{}/{}",
+        bot["provider"].as_str().unwrap_or_default(),
+        bot["model"].as_str().unwrap_or_default()
+    ));
+    row
+}
+/// What `list_agents` keeps of each sum `usage` gives: the turns and
+/// their tokens.
+const SPENT: [&str; 4] = [
+    "turns",
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+];
 
 /// `read` on the person's file system, as [`AgentCall::on_folder`] waits
 /// on it: ended by `steered`, a turn's steer, when one is given; a step's,
