@@ -708,6 +708,7 @@ mod tests {
                 first_token_ms: 0,
                 daemon_ms: 0,
                 speed: Some(Speed::Standard),
+                tier: Default::default(),
             })
         );
         // A response that failed after billing still names what ran.

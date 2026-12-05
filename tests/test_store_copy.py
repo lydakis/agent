@@ -59,13 +59,17 @@ class StoreCopyTests(ModelFixture):
         schema, copied = self.opened(store, 'new.log')
         self.assertEqual(copied, [])
 
-        # 116 -> 117 adds two columns to `answers`: no copy, no line.
-        self.down(store, 116)
-        self.assertNotIn('parent', self.columns(store, 'answers'))
-        self.assertEqual(self.opened(store, 'from-116.log'), (schema, []))
-        self.assertEqual(self.copies(), [])
-        self.assertTrue({'parent', 'audit'} <= self.columns(store, 'answers'))
-        # And store_down.py takes it back.
+        # 121 -> 122 rebuilds `turn_models` with the tier in its key, so
+        # no store before 122 is opened without a copy: every step from 116
+        # to 121 only adds, and 122 does more.
+        self.down(store, 121)
+        self.assertNotIn('tier', self.columns(store, 'turn_models'))
+        self.assertEqual(self.opened(store, 'from-121.log'), (schema, [('121', str(schema))]))
+        self.assertEqual(self.copies(), ['state.sqlite.schema-121.backup.zst'])
+        self.assertIn('tier', self.columns(store, 'turn_models'))
+        for copy in self.path.glob('*.backup.zst'):
+            copy.unlink()
+        # And store_down.py takes the adding steps back too.
         self.down(store, 116)
         self.assertFalse({'parent', 'audit'} & self.columns(store, 'answers'))
 

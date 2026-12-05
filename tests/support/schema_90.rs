@@ -8,6 +8,19 @@ macro_rules! before_114 {
     () => {
         "DROP TABLE stop_notes;
         DROP TABLE cut_replies;
+        CREATE TABLE turn_models_speed(turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+            model TEXT NOT NULL, speed TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+            timed_rounds INTEGER NOT NULL DEFAULT 0, timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+            model_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(turn,model,speed)) WITHOUT ROWID;
+        INSERT INTO turn_models_speed SELECT turn,model,speed,SUM(input_tokens),SUM(cached_input_tokens),
+            SUM(cache_write_tokens),SUM(cache_write_1h_tokens),SUM(output_tokens),SUM(timed_rounds),
+            SUM(timed_output_tokens),SUM(model_ms),SUM(first_token_ms)
+            FROM turn_models GROUP BY turn,model,speed;
+        DROP TABLE turn_models;
+        ALTER TABLE turn_models_speed RENAME TO turn_models;
         CREATE TABLE plain_instructions(id INTEGER PRIMARY KEY REFERENCES bots(id),
             instructions TEXT NOT NULL, compaction_instructions TEXT);
         INSERT INTO plain_instructions(id,instructions,compaction_instructions)

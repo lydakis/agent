@@ -237,24 +237,47 @@ pub struct Price {
 }
 
 /// A price sheet's entry: what a million tokens cost at standard speed,
-/// and at each faster tier that has a price of its own.
+/// and at each faster tier that has a price of its own; and, where the
+/// provider prices a request whose input is past a threshold higher as a
+/// whole, what they cost then.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prices {
+    pub standard: Price,
+    pub fast: Option<Price>,
+    pub ultrafast: Option<Price>,
+    pub long: Option<Long>,
+}
+
+/// What a million tokens cost in a request whose input is past `above`
+/// tokens, at standard speed and at each faster tier that has a long price
+/// of its own, as the daemon files those calls under the `long` tier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Long {
+    pub above: u64,
     pub standard: Price,
     pub fast: Option<Price>,
     pub ultrafast: Option<Price>,
 }
 
 impl Prices {
-    /// The price at `speed`, as the daemon names it: the tier's own, else
-    /// standard's.
-    pub fn at(&self, speed: &str) -> Price {
-        match speed {
-            "fast" => self.fast,
-            "ultrafast" => self.ultrafast,
+    /// The price at `speed` and `tier`, as the daemon names them: the
+    /// speed's own, else standard's; at the `long` tier, the speed's long
+    /// price, else its own. A speed with no price of its own is priced as
+    /// standard, at its tier.
+    pub fn at(&self, speed: &str, tier: &str) -> Price {
+        let own = |fast: Option<Price>, ultrafast: Option<Price>| match speed {
+            "fast" => fast,
+            "ultrafast" => ultrafast,
             _ => None,
+        };
+        let speed_own = own(self.fast, self.ultrafast);
+        match (tier, &self.long) {
+            ("long", Some(long)) => match speed_own {
+                None => long.standard,
+                Some(price) => own(long.fast, long.ultrafast).unwrap_or(price),
+            },
+            _ => speed_own.unwrap_or(self.standard),
         }
-        .unwrap_or(self.standard)
     }
 }
 
@@ -476,16 +499,22 @@ pub fn formula(key: &str, text: &str, cpus: f64, memory: f64) -> Result<f64, Str
 /// Each `[daemon]` limit as the `agent serve` flag and value it starts a
 /// daemon with, worked out for this machine, the defaults included.
 /// `[speeds]` and `[context_windows]` as the bot settings that carry
-/// them, `speeds` and `context_windows`, each `null` when the file sets
-/// none: a client gives them to each agent it makes and sends them again
-/// as they change, and each turn reads them as it starts, so an edit needs
-/// no daemon restart.
-pub fn model_tables(config: &Config) -> [(&'static str, serde_json::Value); 2] {
+/// them, `speeds` and `context_windows`, and the price sheet's long-context
+/// thresholds ([`long_context`]) as `long_context`, each `null` when the
+/// file sets none: a client gives them to each agent it makes and sends
+/// them again as they change, and each turn reads them as it starts, so an
+/// edit needs no daemon restart. With no sheet read (`prices` none, as one
+/// that does not parse), `long_context` is left out, so an agent keeps
+/// the thresholds it has.
+pub fn model_tables(
+    config: &Config,
+    prices: Option<&[(String, Prices)]>,
+) -> Vec<(&'static str, serde_json::Value)> {
     let table = |set: serde_json::Value, empty: bool| match empty {
         true => serde_json::Value::Null,
         false => set,
     };
-    [
+    let mut tables = vec![
         (
             "speeds",
             table(
@@ -511,7 +540,15 @@ pub fn model_tables(config: &Config) -> [(&'static str, serde_json::Value); 2] {
                 config.context_windows.is_empty(),
             ),
         ),
-    ]
+    ];
+    if let Some(prices) = prices {
+        let thresholds = long_context(prices);
+        tables.push((
+            "long_context",
+            table(serde_json::json!(thresholds), thresholds.is_empty()),
+        ));
+    }
+    tables
 }
 
 /// The `configure` settings that bring a bot whose settings are `had`, as
@@ -519,6 +556,7 @@ pub fn model_tables(config: &Config) -> [(&'static str, serde_json::Value); 2] {
 /// them.
 pub fn model_tables_changed(
     config: &Config,
+    prices: Option<&[(String, Prices)]>,
     had: &serde_json::Value,
 ) -> serde_json::Map<String, serde_json::Value> {
     // `inspect` gives an unset table as `{}`.
@@ -527,7 +565,7 @@ pub fn model_tables_changed(
         Some(table) => table,
         None => &serde_json::Value::Null,
     };
-    (model_tables(config).into_iter())
+    (model_tables(config, prices).into_iter())
         .filter(|(key, value)| had(key) != value)
         .map(|(key, value)| (key.to_owned(), value))
         .collect()
@@ -2539,22 +2577,6 @@ fn sources(value: &toml::Value) -> Result<(Vec<Source>, Vec<Source>), String> {
 /// The largest price sheet the reader takes.
 pub const SHEET_LIMIT: u64 = 1024 * 1024;
 
-/// The person's price sheet: the file config's `prices` names, else
-/// `~/.agent/prices.toml`; none when there is no such file. Each key is a
-/// `PROVIDER/MODEL` pattern, `*` and `?` wildcards, and each value what a
-/// million tokens cost on the models it matches:
-///
-/// ```toml
-/// "anthropic/claude-opus-5*" = { input = 5, cached = 0.5, cache_write = 6.25, cache_write_1h = 10, output = 25, fast = { input = 10, output = 50 } }
-/// "openai/*" = { input = 1.25, cached = 0.125, output = 10 }
-/// ```
-///
-/// `input` and `output` are required; `cached` and `cache_write` are
-/// `input`'s when unset, and `cache_write_1h` is `cache_write`'s. `fast`
-/// and `ultrafast` price the tokens a faster tier served, each the same
-/// shape; a tier with none is priced at standard. The patterns come most
-/// specific first, as `price` looks them up. Nothing is priced unless the
-/// person says.
 /// The folders `[sandbox] unreadable` lists, each from `/` or with `~/` read
 /// as `$HOME`: none that names `~/` when `HOME` is unset, as `prices` does.
 pub fn unreadable(config: &Config) -> Vec<PathBuf> {
@@ -2567,19 +2589,41 @@ pub fn unreadable(config: &Config) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn prices(config: &Config) -> Result<Vec<(String, Prices)>, String> {
-    let file = match &config.prices {
+/// Where the person's price sheet is: the file config's `prices` names,
+/// else `~/.agent/prices.toml`; none when neither can be named.
+pub fn prices_path(config: &Config) -> Option<PathBuf> {
+    match &config.prices {
         Some(file) => match file.strip_prefix("~/") {
-            Some(rest) => match std::env::var_os("HOME") {
-                Some(home) => PathBuf::from(home).join(rest),
-                None => return Ok(Vec::new()),
-            },
-            None => PathBuf::from(file),
+            Some(rest) => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)),
+            None => Some(PathBuf::from(file)),
         },
-        None => match home() {
-            Some(home) => home.join("prices.toml"),
-            None => return Ok(Vec::new()),
-        },
+        None => home().map(|home| home.join("prices.toml")),
+    }
+}
+
+/// The person's price sheet: the file config's `prices` names, else
+/// `~/.agent/prices.toml`; none when there is no such file. Each key is a
+/// `PROVIDER/MODEL` pattern, `*` and `?` wildcards, and each value what a
+/// million tokens cost on the models it matches:
+///
+/// ```toml
+/// "anthropic/claude-opus-5*" = { input = 5, cached = 0.5, cache_write = 6.25, cache_write_1h = 10, output = 25, fast = { input = 10, output = 50 } }
+/// "openai/gpt-6.1-sol" = { input = 2, cached = 0.2, output = 10, long = { above = 272000, input = 4, cached = 0.4, output = 15 }, ultrafast = { input = 12, cached = 1.2, output = 60, long = { input = 24, cached = 2.4, output = 90 } } }
+/// ```
+///
+/// `input` and `output` are required; `cached` and `cache_write` are
+/// `input`'s when unset, and `cache_write_1h` is `cache_write`'s. `fast`
+/// and `ultrafast` price the tokens a faster tier served, each the same
+/// shape; a tier with none is priced at standard. `long` prices a request
+/// whose input, cache reads and writes included, is past `above` tokens,
+/// as a whole, the same shape with `above`: GPT-5.4 and later past
+/// 272,000, Claude Haiku 5.5 past 100,000. A faster tier's own `long` takes
+/// the model's `above`; a faster tier with none prices such a request at
+/// its own rates. The patterns come most specific first, as `price` looks
+/// them up. Nothing is priced unless the person says.
+pub fn prices(config: &Config) -> Result<Vec<(String, Prices)>, String> {
+    let Some(file) = prices_path(config) else {
+        return Ok(Vec::new());
     };
     let text = match std::fs::File::open(&file) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2630,25 +2674,56 @@ pub fn ranked<T>(mut set: Vec<(String, T)>) -> Vec<(String, T)> {
     set
 }
 
-/// The price for `path`, `PROVIDER/MODEL`, at `speed`, in `prices` as
-/// `prices` reads them: the first, most specific, pattern that matches it.
-pub fn price(prices: &[(String, Prices)], path: &str, speed: &str) -> Option<Price> {
+/// The price for `path`, `PROVIDER/MODEL`, at `speed` and `tier`, in
+/// `prices` as `prices` reads them: the first, most specific, pattern that
+/// matches it.
+pub fn price(prices: &[(String, Prices)], path: &str, speed: &str, tier: &str) -> Option<Price> {
     (prices.iter())
         .find(|(pattern, _)| matches(pattern, path))
-        .map(|(_, prices)| prices.at(speed))
+        .map(|(_, prices)| prices.at(speed, tier))
+}
+
+/// Each pattern's `long.above`, as the bot setting `long_context` takes
+/// them: the daemon files a call past its model's under the `long` tier.
+pub fn long_context(prices: &[(String, Prices)]) -> BTreeMap<String, u64> {
+    (prices.iter())
+        .filter_map(|(pattern, prices)| Some((pattern.clone(), prices.long?.above)))
+        .collect()
 }
 
 /// A price sheet's entry: its standard price, with any of `fast` and
-/// `ultrafast`, each a price of the same shape.
+/// `ultrafast`, each a price of the same shape, and `long` with its
+/// `above`, each faster tier with a `long` of its own.
 fn prices_of(pattern: &str, value: &toml::Value) -> Result<Prices, String> {
     let mut fields = value.as_table().cloned().unwrap_or_default();
-    let mut tier = |name: &str| {
-        fields
-            .remove(name)
-            .map(|price| price_of(&format!("{pattern}.{name}"), &price))
-            .transpose()
+    let long = (fields.remove("long"))
+        .map(|long| long_of(&format!("{pattern}.long"), &long))
+        .transpose()?;
+    let mut tier = |name: &str| -> Result<(Option<Price>, Option<Price>), String> {
+        let Some(price) = fields.remove(name) else {
+            return Ok((None, None));
+        };
+        let key = format!("{pattern}.{name}");
+        let mut price = price;
+        let own_long = match price.as_table_mut().and_then(|table| table.remove("long")) {
+            None => None,
+            Some(_) if long.is_none() => {
+                return Err(format!(
+                    "{key:?}.long needs {pattern:?}.long, which says above how many input tokens"
+                ));
+            }
+            Some(own) => match own.as_table().is_some_and(|own| own.contains_key("above")) {
+                true => {
+                    return Err(format!(
+                        "{key:?}.long takes {pattern:?}.long's above: give above there alone"
+                    ));
+                }
+                false => Some(price_of(&format!("{key}.long"), &own)?),
+            },
+        };
+        Ok((Some(price_of(&key, &price)?), own_long))
     };
-    let (fast, ultrafast) = (tier("fast")?, tier("ultrafast")?);
+    let ((fast, fast_long), (ultrafast, ultrafast_long)) = (tier("fast")?, tier("ultrafast")?);
     let standard = match value.is_table() {
         true => price_of(pattern, &toml::Value::Table(fields))?,
         false => price_of(pattern, value)?,
@@ -2657,7 +2732,28 @@ fn prices_of(pattern: &str, value: &toml::Value) -> Result<Prices, String> {
         standard,
         fast,
         ultrafast,
+        long: long.map(|(above, standard)| Long {
+            above,
+            standard,
+            fast: fast_long,
+            ultrafast: ultrafast_long,
+        }),
     })
+}
+
+/// A `long` price: `above`, a whole number of input tokens of 1 or more,
+/// and a price.
+fn long_of(key: &str, value: &toml::Value) -> Result<(u64, Price), String> {
+    let mut fields = value.as_table().cloned().unwrap_or_default();
+    let above = match fields.remove("above") {
+        Some(toml::Value::Integer(n)) if n >= 1 => n as u64,
+        _ => {
+            return Err(format!(
+                "{key:?} is {{ above = 272000, input = 4, output = 15 }}: above is the input tokens past which a request is priced so, a whole number of 1 or more"
+            ));
+        }
+    };
+    Ok((above, price_of(key, &toml::Value::Table(fields))?))
 }
 
 /// A price: input and output, and any of cached, cache_write and
@@ -2666,7 +2762,7 @@ fn prices_of(pattern: &str, value: &toml::Value) -> Result<Prices, String> {
 fn price_of(pattern: &str, value: &toml::Value) -> Result<Price, String> {
     let shape = || {
         format!(
-            "{pattern:?} is {{ input = 5, output = 25 }} with any of cached, cache_write and cache_write_1h, each per million tokens, and fast or ultrafast priced the same way"
+            "{pattern:?} is {{ input = 5, output = 25 }} with any of cached, cache_write and cache_write_1h, each per million tokens, and fast, ultrafast or long priced the same way"
         )
     };
     let fields = value.as_table().ok_or_else(shape)?;
@@ -3395,7 +3491,7 @@ mod tests {
              \"anthropic/claude-opus-5*\" = { input = 5, cached = 0.5, cache_write = 6.25, cache_write_1h = 10, output = 25 }\n",
         )
         .unwrap();
-        let opus = price(&prices, "anthropic/claude-opus-5-5", "standard").unwrap();
+        let opus = price(&prices, "anthropic/claude-opus-5-5", "standard", "standard").unwrap();
         assert_eq!((opus.input, opus.cached, opus.output), (5.0, 0.5, 25.0));
         // A million fresh, a million read, a million written of which half
         // for an hour, and a million out.
@@ -3404,13 +3500,19 @@ mod tests {
             (cost - (5.0 + 0.5 + 3.125 + 5.0 + 25.0)).abs() < 1e-9,
             "{cost}"
         );
-        let other = price(&prices, "anthropic/claude-haiku-4-5", "standard").unwrap();
+        let other = price(
+            &prices,
+            "anthropic/claude-haiku-4-5",
+            "standard",
+            "standard",
+        )
+        .unwrap();
         assert_eq!(
             (other.cached, other.cache_write, other.cache_write_1h),
             (3.0, 3.0, 3.0),
             "the cache's rates are input's when unset"
         );
-        assert_eq!(price(&prices, "openai/gpt-6", "standard"), None);
+        assert_eq!(price(&prices, "openai/gpt-6", "standard", "standard"), None);
         // A faster tier is priced at its own rates where the sheet gives
         // them, at standard's where it does not.
         let prices = sheet(
@@ -3418,14 +3520,74 @@ mod tests {
         )
         .unwrap();
         let sol = "bedrock/us.openai.gpt-6.1-sol";
-        let ultra = price(&prices, sol, "ultrafast").unwrap();
+        let ultra = price(&prices, sol, "ultrafast", "standard").unwrap();
         assert_eq!(
             (ultra.input, ultra.cached, ultra.output),
             (13.2, 0.66, 66.0)
         );
         assert_eq!(ultra.cache_write, 13.2, "a tier's own input, as standard's");
-        assert_eq!(price(&prices, sol, "fast").unwrap().input, 2.2);
-        assert_eq!(price(&prices, sol, "standard").unwrap().output, 11.0);
+        assert_eq!(price(&prices, sol, "fast", "standard").unwrap().input, 2.2);
+        assert_eq!(
+            price(&prices, sol, "standard", "standard").unwrap().output,
+            11.0
+        );
+        // Past `long.above` input tokens a request is priced at the long
+        // rates as a whole, at each speed its own: Bedrock's GPT-6.1 Sol
+        // in us-east-1 (AWS price list, 2026-12-04).
+        let prices = sheet(
+            "\"bedrock/*gpt-6.1-sol\" = { input = 2.2, cached = 0.11, cache_write = 2.75, output = 11, \
+               long = { above = 272000, input = 4.4, cached = 0.22, cache_write = 5.5, output = 16.5 }, \
+               ultrafast = { input = 13.2, cached = 0.66, cache_write = 16.5, output = 66, \
+                 long = { input = 26.4, cached = 1.32, cache_write = 33, output = 99 } } }\n\
+             \"bedrock/*claude-haiku-5-5*\" = { input = 0.11, cached = 0.011, cache_write = 0.1375, cache_write_1h = 0.22, output = 0.55, \
+               long = { above = 100000, input = 0.55, cached = 0.055, cache_write = 0.6875, cache_write_1h = 1.1, output = 2.75 } }\n\
+             \"bedrock/*\" = { input = 1, output = 1 }\n",
+        )
+        .unwrap();
+        let long = price(&prices, sol, "standard", "long").unwrap();
+        assert_eq!((long.input, long.cached, long.output), (4.4, 0.22, 16.5));
+        let ultra_long = price(&prices, sol, "ultrafast", "long").unwrap();
+        assert_eq!((ultra_long.input, ultra_long.output), (26.4, 99.0));
+        // A speed with no price of its own is standard's, at its tier.
+        assert_eq!(price(&prices, sol, "fast", "long").unwrap().input, 4.4);
+        assert_eq!(
+            price(&prices, sol, "standard", "standard").unwrap().input,
+            2.2
+        );
+        let haiku = "bedrock/global.anthropic.claude-haiku-5-5";
+        let long = price(&prices, haiku, "standard", "long").unwrap();
+        assert_eq!((long.cache_write, long.cache_write_1h), (0.6875, 1.1));
+        // A model with no long price is priced flat, at either tier.
+        let other = "bedrock/us.anthropic.claude-opus-5-5";
+        assert_eq!(
+            price(&prices, other, "standard", "long").unwrap().input,
+            1.0
+        );
+        assert_eq!(
+            long_context(&prices),
+            BTreeMap::from([
+                ("bedrock/*claude-haiku-5-5*".to_owned(), 100_000),
+                ("bedrock/*gpt-6.1-sol".to_owned(), 272_000),
+            ])
+        );
+        // A faster tier's own long price, with the standard long's, takes
+        // its above; one with none prices a long request at its own rates.
+        let prices = sheet(
+            "\"a/b\" = { input = 1, output = 1, long = { above = 10, input = 2, output = 2 }, fast = { input = 3, output = 3 } }\n",
+        )
+        .unwrap();
+        assert_eq!(price(&prices, "a/b", "fast", "long").unwrap().input, 3.0);
+        for wrong in [
+            "\"a/b\" = { input = 1, output = 1, long = { input = 2, output = 2 } }\n",
+            "\"a/b\" = { input = 1, output = 1, long = { above = 0, input = 2, output = 2 } }\n",
+            "\"a/b\" = { input = 1, output = 1, long = { above = 1.5, input = 2, output = 2 } }\n",
+            "\"a/b\" = { input = 1, output = 1, long = { above = 10, input = 2 } }\n",
+            "\"a/b\" = { input = 1, output = 1, fast = { input = 2, output = 2, long = { input = 3, output = 3 } } }\n",
+            "\"a/b\" = { input = 1, output = 1, long = { above = 10, input = 2, output = 2 }, fast = { input = 2, output = 2, long = { above = 5, input = 3, output = 3 } } }\n",
+            "\"a/b\" = { input = 1, output = 1, long = { above = 10, input = 2, output = 2, long = { input = 3, output = 3 } } }\n",
+        ] {
+            assert!(sheet(wrong).is_err(), "{wrong}");
+        }
         for wrong in [
             "\"a/b\" = { input = 1, output = 1, fast = { input = 2 } }\n",
             "\"a/b\" = { input = 1, output = 1, fast = 2 }\n",

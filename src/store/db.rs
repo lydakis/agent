@@ -482,6 +482,16 @@ pub struct Settings {
     /// the person's `[context_windows]`, as `speeds`.
     #[serde(default, skip_serializing_if = "crate::provider::Windows::is_empty")]
     pub context_windows: crate::provider::Windows,
+    /// The input tokens past which each model's provider prices a whole
+    /// request at its long-context rates, by `PROVIDER/MODEL` pattern as
+    /// `speeds` takes them: a call past its model's is filed under the
+    /// `long` tier in `usage`. Its client sends the thresholds of the
+    /// person's price sheet, as `speeds`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::provider::LongContext::is_empty"
+    )]
+    pub long_context: crate::provider::LongContext,
     /// How its shell, write and edit calls are confined, by Codex's
     /// sandbox modes; none runs them unconfined.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -722,6 +732,9 @@ impl Settings {
         if self.context_windows.is_empty() {
             self.context_windows = creator.context_windows.clone();
         }
+        if self.long_context.is_empty() {
+            self.long_context = creator.long_context.clone();
+        }
         if creator.never_asks() {
             self.approval_policy = creator.approval_policy;
         }
@@ -926,8 +939,11 @@ impl Settings {
         }
         if crate::output::encoded_len(&self.speeds).unwrap_or(usize::MAX) > ENV_JSON
             || crate::output::encoded_len(&self.context_windows).unwrap_or(usize::MAX) > ENV_JSON
+            || crate::output::encoded_len(&self.long_context).unwrap_or(usize::MAX) > ENV_JSON
         {
-            return refuse("speeds and context_windows each take at most 16 KiB as JSON");
+            return refuse(
+                "speeds, context_windows and long_context each take at most 16 KiB as JSON",
+            );
         }
         for (name, value) in &self.env {
             // A name a shell can set: a letter or `_`, then letters,
@@ -991,7 +1007,8 @@ impl Settings {
             "unix_sockets":self.unix_sockets,"domains":self.domains,
             "rules":self.rules,"env":self.env,"approval_policy":self.approval_policy,
             "steps_only":self.steps_only,"speeds":self.speeds,
-            "context_windows":self.context_windows,"namespace":self.namespace})
+            "context_windows":self.context_windows,"long_context":self.long_context,
+            "namespace":self.namespace})
     }
     fn stored(&self) -> Result<Option<String>> {
         Ok((*self != Self::default())
@@ -1012,7 +1029,7 @@ pub fn web(name: &str) -> bool {
     matches!(name, "web_fetch" | "web_search")
 }
 /// Every setting's name, as `create` and `configure` take it.
-pub const SETTINGS: [&str; 32] = [
+pub const SETTINGS: [&str; 33] = [
     "context_bytes",
     "context_items",
     "note_turns",
@@ -1044,6 +1061,7 @@ pub const SETTINGS: [&str; 32] = [
     "steps_only",
     "speeds",
     "context_windows",
+    "long_context",
     "namespace",
 ];
 /// Settings as their stored fields, those at their defaults left out.
@@ -4716,7 +4734,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 121;
+    pub const SCHEMA: i32 = 122;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5159,12 +5177,13 @@ impl Database {
             CREATE INDEX IF NOT EXISTS turns_bot_id ON turns(bot,id);
             CREATE INDEX IF NOT EXISTS turns_started_ms ON turns(started_ms);
             CREATE TABLE IF NOT EXISTS turn_models(turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
-                model TEXT NOT NULL, speed TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,
+                model TEXT NOT NULL, speed TEXT NOT NULL DEFAULT 'standard',
+                tier TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,
                 cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
                 cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
                 timed_rounds INTEGER NOT NULL DEFAULT 0, timed_output_tokens INTEGER NOT NULL DEFAULT 0,
                 model_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY(turn,model,speed)) WITHOUT ROWID;
+                PRIMARY KEY(turn,model,speed,tier)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS retained_turns(turn INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
                 bot TEXT NOT NULL REFERENCES bots(name));
             CREATE INDEX IF NOT EXISTS retained_turns_bot ON retained_turns(bot,turn);
@@ -20910,17 +20929,19 @@ impl Database {
             "SELECT m.model,COUNT(*),SUM(m.input_tokens),SUM(m.cached_input_tokens),
                     SUM(m.output_tokens),SUM(m.cache_write_tokens),SUM(m.cache_write_1h_tokens),
                     m.speed,SUM(m.timed_rounds),SUM(m.timed_output_tokens),SUM(m.model_ms),
-                    SUM(m.first_token_ms)
+                    SUM(m.first_token_ms),m.tier
              FROM turns t CROSS JOIN turn_models m ON m.turn=t.id
-             WHERE t.started_ms>=:since{glob} GROUP BY 1,8"
+             WHERE t.started_ms>=:since{glob} GROUP BY 1,8,13"
         ))?;
         let mut rows = statement.query(&*picked)?;
-        // Each model's spend at each speed, and its cache writes: 5-minute
-        // and hour. The window's turns lead, each one's rows found by its
+        // Each model's spend at each speed and tier, and its cache writes:
+        // 5-minute and hour. The window's turns lead, each one's rows found by its
         // key.
         // And what its timed calls took: rounds, their output, the time
         // from send to answer and to the start of output.
-        let mut models: Vec<(String, Spent, i64, i64, String, [i64; 4])> = Vec::new();
+        // A model, its spend, its cache writes, its speed and tier, its times.
+        type Row = (String, Spent, i64, i64, (String, String), [i64; 4]);
+        let mut models: Vec<Row> = Vec::new();
         let mut timed = [0i64; 4];
         while let Some(r) = rows.next()? {
             let spent = Spent {
@@ -20932,7 +20953,8 @@ impl Database {
             };
             let times = [r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?];
             (timed.iter_mut().zip(times)).for_each(|(sum, time)| *sum += time);
-            models.push((r.get(0)?, spent, r.get(5)?, r.get(6)?, r.get(7)?, times));
+            let key = (r.get(7)?, r.get(12)?);
+            models.push((r.get(0)?, spent, r.get(5)?, r.get(6)?, key, times));
         }
         drop(rows);
         // What the finished turns with timed calls took, by bot, from the
@@ -21007,10 +21029,11 @@ impl Database {
         };
         out["models"] = models
             .iter()
-            .map(|(model, spent, written, hourly, speed, times)| {
+            .map(|(model, spent, written, hourly, (speed, tier), times)| {
                 let mut row = spent.json();
                 row["model"] = json!(model);
                 row["speed"] = json!(speed);
+                row["tier"] = json!(tier);
                 row["cache_write_tokens"] = json!(written);
                 row["cache_write_1h_tokens"] = json!(hourly);
                 timing(&mut row, *times);
@@ -21306,6 +21329,8 @@ fn record_usage_for(
     charge: Charge,
     head: Option<i64>,
 ) -> Result<Value> {
+    let tiered = tiered(conn, bot, turn, usage)?;
+    let usage = tiered.as_ref().unwrap_or(usage);
     let (work, read) = bot.work.charged(usage, charge, head);
     let mut data = serde_json::to_value(usage)?;
     data["work_tokens"] = json!(work);
@@ -21351,26 +21376,56 @@ fn record_usage_for(
     Ok(entry(cursor, &bot.name, Some(turn), "usage", data))
 }
 
+/// `usage` with the tier its bot's `long_context` puts each of its calls
+/// in, by the input each sent and the model that served it, as
+/// [`spent_by_model`] files them: none when the bot sets no thresholds or
+/// every call stays standard. The turn's model is read only when the bot
+/// sets some.
+fn tiered(conn: &Connection, bot: &Bot, turn: i64, usage: &Usage) -> Result<Option<Usage>> {
+    let thresholds = &bot.settings.long_context;
+    if thresholds.is_empty() {
+        return Ok(None);
+    }
+    let own: String = conn
+        .prepare_cached(
+            "SELECT COALESCE(t.model,t.bot_model,b.provider||'/'||b.model)
+             FROM turns t JOIN bots b ON b.name=t.bot WHERE t.id=?1",
+        )?
+        .query_row([turn], |r| r.get(0))?;
+    let mut tiered = usage.clone();
+    if tiered.models.is_empty() {
+        tiered.tier = thresholds.tier(&own, tiered.input_tokens);
+    }
+    let binding = own.split_once('/').map_or("", |(provider, _)| provider);
+    for attempt in &mut tiered.models {
+        let provider = attempt.provider.as_deref().unwrap_or(binding);
+        let path = format!("{provider}/{}", attempt.model);
+        attempt.tier = thresholds.tier(&path, attempt.input_tokens);
+    }
+    Ok((tiered != *usage).then_some(tiered))
+}
+
 /// File a call's spend under the model that spent it, at the speed that
-/// served it: the turn's own model, unless the call names its attempts, as
-/// a summary, a refused request's fallback, or a provider-side fallback
-/// does. An attempt that names no provider binding ran on the turn's. One
+/// served it and the tier its input put it in: the turn's own model,
+/// unless the call names its attempts, as a summary, a refused request's
+/// fallback, or a provider-side fallback does, each attempt at its own
+/// tier. An attempt that names no provider binding ran on the turn's. One
 /// keyed upsert per model, in the transaction that records the call. A
 /// timed call's time goes to the model that answered it: its own, or the
 /// last of its attempts.
 fn spent_by_model(conn: &Connection, turn: i64, usage: &Usage) -> Result<()> {
     let speed = usage.speed.map_or("standard", crate::provider::Speed::name);
     let mut upsert = conn.prepare_cached(
-        "INSERT INTO turn_models(turn,model,speed,input_tokens,cached_input_tokens,
+        "INSERT INTO turn_models(turn,model,speed,tier,input_tokens,cached_input_tokens,
              cache_write_tokens,cache_write_1h_tokens,output_tokens,
              timed_rounds,timed_output_tokens,model_ms,first_token_ms)
          SELECT id,CASE WHEN ?3 IS NULL THEN model
                   ELSE COALESCE(?2,substr(model,1,instr(model,'/')-1))||'/'||?3 END,
-                ?9,?4,?5,?6,?7,?8,?10>0,CASE WHEN ?10>0 THEN ?8 ELSE 0 END,?10,?11
+                ?9,?12,?4,?5,?6,?7,?8,?10>0,CASE WHEN ?10>0 THEN ?8 ELSE 0 END,?10,?11
          FROM (SELECT t.id,COALESCE(t.model,t.bot_model,b.provider||'/'||b.model) AS model
                FROM turns t JOIN bots b ON b.name=t.bot WHERE t.id=?1)
          WHERE true
-         ON CONFLICT(turn,model,speed) DO UPDATE SET
+         ON CONFLICT(turn,model,speed,tier) DO UPDATE SET
              input_tokens=input_tokens+excluded.input_tokens,
              cached_input_tokens=cached_input_tokens+excluded.cached_input_tokens,
              cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,
@@ -21398,7 +21453,8 @@ fn spent_by_model(conn: &Connection, turn: i64, usage: &Usage) -> Result<()> {
             usage.output_tokens as i64,
             speed,
             model_ms,
-            first_token_ms
+            first_token_ms,
+            usage.tier.name()
         ])?;
     }
     let last = usage.models.len().saturating_sub(1);
@@ -21415,7 +21471,8 @@ fn spent_by_model(conn: &Connection, turn: i64, usage: &Usage) -> Result<()> {
             attempt.output_tokens as i64,
             speed,
             model_ms,
-            first_token_ms
+            first_token_ms,
+            attempt.tier.name()
         ])?;
     }
     Ok(())
@@ -23493,6 +23550,13 @@ const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119, 120, 121];
 fn only_adds(from: i32) -> bool {
     (from + 1..=Database::SCHEMA).all(|schema| ADDS_ONLY.contains(&schema))
 }
+impl Database {
+    /// Whether a store at schema `from` is brought to this one with no
+    /// copy: every step from it only adds ([`ADDS_ONLY`]).
+    pub fn only_adds(from: i32) -> bool {
+        only_adds(from)
+    }
+}
 
 /// Bring an older versioned store forward to the current schema inside the
 /// caller's transaction. Each step converts stored data once; the runtime has
@@ -25179,6 +25243,39 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
             CREATE INDEX IF NOT EXISTS tool_sets_digest ON tool_sets(digest);
             CREATE TABLE IF NOT EXISTS turn_sets(turn INTEGER PRIMARY KEY, sets TEXT NOT NULL);",
         )?;
+    }
+    // 121 -> 122: a turn's spend is kept by model, speed and the tier its
+    // calls' input put them in (`tier`, `long` past a bot's `long_context`
+    // threshold), which is part of the key. Earlier rows kept no tier, so
+    // each is filed at standard: what a call sent is not kept to file it
+    // again. release/store_down.py takes it back.
+    if from < 122 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turn_models') WHERE name='tier')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch(
+                "CREATE TABLE turn_models_tier(turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+                    model TEXT NOT NULL, speed TEXT NOT NULL DEFAULT 'standard',
+                    tier TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+                    timed_rounds INTEGER NOT NULL DEFAULT 0, timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+                    model_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(turn,model,speed,tier)) WITHOUT ROWID;
+                 INSERT INTO turn_models_tier(turn,model,speed,input_tokens,cached_input_tokens,
+                        cache_write_tokens,cache_write_1h_tokens,output_tokens,timed_rounds,
+                        timed_output_tokens,model_ms,first_token_ms)
+                   SELECT turn,model,speed,input_tokens,cached_input_tokens,cache_write_tokens,
+                          cache_write_1h_tokens,output_tokens,timed_rounds,timed_output_tokens,
+                          model_ms,first_token_ms
+                   FROM turn_models ORDER BY turn,model,speed;
+                 DROP TABLE turn_models;
+                 ALTER TABLE turn_models_tier RENAME TO turn_models;",
+            )?;
+        }
     }
 
     Ok(())
@@ -27478,6 +27575,7 @@ mod tests {
             steps_only: Some(vec!["*".into()]),
             speeds: serde_json::from_value(json!({"a/b": ["fast"]})).unwrap(),
             context_windows: serde_json::from_value(json!({"a/b": 2000})).unwrap(),
+            long_context: serde_json::from_value(json!({"a/b": 272000})).unwrap(),
             namespace: Some("shop".into()),
         };
         let mut names: Vec<String> = settings_map(&all)
