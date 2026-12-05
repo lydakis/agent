@@ -1608,6 +1608,22 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertEqual(fix['select'], {'remove': ['follows']})
         self.assertNotIn('follows', names('calc.fix'))
 
+    def test_an_agent_moved_onto_sets_goes_without_what_its_profile_takes_away(self):
+        """A tool its profile takes away stays away once it follows Sonny's
+        sets, though no other agent has that tool either."""
+        (self.path / '.agents/agents').mkdir(parents=True, exist_ok=True)
+        (self.path / '.agents/agents/reader.md').write_text('---\ndisallowedTools: memory\n---\nRead.')
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), instructions='Lead.',
+                            profile='reader', declare=[declared('follows')])
+        host = self.host()
+        while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
+            pass
+        record = self.daemon.request('inspect', bot='calc.lead')['result']
+        names = {tool['name'] for tool in record['declared']}
+        self.assertNotIn('memory', names)
+        self.assertTrue({'follows', 'start_task'} <= names, names)
+        self.assertEqual(record['select'], {'remove': ['memory']})
+
     def test_a_tool_host_s_next_start_writes_no_agent(self):
         """A second start declares the same sets, which change nothing, and
         neither moves nor configures any agent: no agent's tools are

@@ -2396,13 +2396,16 @@ fn run(options: &Options) -> Result<i32> {
         if let Value::Object(mut gate) = requested_gate(options, &gated)? {
             // The tools it takes of its creator's, and the sets, that its
             // creator's gates hold, held by its own gate too, so a gate it
-            // asks for beside its creator's reaches them as well.
-            if options.approve.is_none()
-                && gate.contains_key("approver")
+            // asks for beside its creator's reaches them as well: the sets
+            // whatever --approve names, as no list of tools names a tool a
+            // set gains later.
+            if gate.contains_key("approver")
                 && let Some((maker, _)) = &maker
             {
                 let gates = maker["gates"].as_array().into_iter().flatten();
-                if let Some(Value::Array(approve)) = gate.get_mut("approve") {
+                if options.approve.is_none()
+                    && let Some(Value::Array(approve)) = gate.get_mut("approve")
+                {
                     for name in (gates.clone())
                         .flat_map(|gate| gate["tools"].as_array().into_iter().flatten())
                         .filter(|name| taken_on.iter().any(|taken| *name == taken.as_str()))

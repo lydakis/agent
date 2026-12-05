@@ -212,15 +212,18 @@ fn sonnys(sets: &[Set]) -> std::collections::HashSet<String> {
 /// host told it (a workflow's worker by its name, a lead by the tool only
 /// a lead has, else a task), and removes each of their tools it lacks
 /// that some other agent has, as `others` counts the agents holding each
-/// name. A tool no other agent has is new in this build, or off for
-/// everyone, and is not removed. Its own list keeps what it holds that is
-/// not Sonny's; a gate Sonny set (its one gate, tagged as Sonny tags
-/// them) names the gated sets too. `None` for an
-/// agent that holds no tool Sonny answers.
+/// name. A tool it lacks that no other agent has, it took no other way
+/// before: the tool host gave it any it had none of but those its
+/// profile takes away, as `taken` reads them, and none when that can't be
+/// told; so it goes without those still. `taken` is read only for such a
+/// tool. Its own list keeps what it holds that is not Sonny's; a gate
+/// Sonny set (its one gate, tagged as Sonny tags them) names the gated
+/// sets too. `None` for an agent that holds no tool Sonny answers.
 pub fn onto_sets(
     record: &Value,
     sets: &[Set],
     others: &std::collections::HashMap<String, usize>,
+    taken: impl FnOnce() -> Result<Option<Vec<String>>, String>,
 ) -> Option<serde_json::Map<String, Value>> {
     let declared = record["declared"].as_array()?;
     if !(declared.iter()).any(|tool| tool["answered_by"] == crate::served::TAG) {
@@ -241,12 +244,22 @@ pub fn onto_sets(
     let names = sonnys(sets);
     let has = |name: &str| declared.iter().any(|tool| tool["name"] == name);
     let mut remove: Vec<&str> = Vec::new();
+    let mut taken = Some(taken);
+    let mut profile: Option<Result<Option<Vec<String>>, String>> = None;
     for tool in (sets.iter())
         .filter(|set| followed.contains(&set.name))
         .flat_map(|set| set.tools.iter())
     {
         let name = tool["name"].as_str().unwrap_or_default();
-        if !has(name) && others.get(name).is_some_and(|n| *n > 0) && !remove.contains(&name) {
+        if has(name) || remove.contains(&name) {
+            continue;
+        }
+        let goes = others.get(name).is_some_and(|n| *n > 0)
+            || match profile.get_or_insert_with(|| taken.take().map_or(Ok(None), |read| read())) {
+                Ok(taken) => !agent_client::policy::allows(taken.as_deref(), name),
+                Err(_) => true,
+            };
+        if goes {
             remove.push(name);
         }
     }
@@ -280,6 +293,35 @@ pub fn onto_sets(
         }
     }
     Some(fields)
+}
+
+/// The tools the profile of the bot `record` describes takes away, as it
+/// reads now in the folder its line's profiles come from: its lead's,
+/// which `maker` finds as [`lead_by`] does, or its own when no agent made
+/// it. Its profile is the one its record names, or for a lead that names
+/// none, its project's lead profile, which it is told. `None` when it runs
+/// as no profile or takes nothing away; an error when that can't be told:
+/// its profile is gone, or its lead.
+fn taken_away(
+    record: &Value,
+    maker: &dyn Fn(&Value) -> Option<Value>,
+) -> Result<Option<Vec<String>>, String> {
+    let named = record["profile"].as_str();
+    let lead = crate::project::is_lead_record(record);
+    if named.is_none() && !lead {
+        return Ok(None);
+    }
+    let folder = match lead_by(record, maker) {
+        Some(lead) => lead["workspace"].clone(),
+        None if !record["created_by"].is_string() => record["workspace"].clone(),
+        None => return Err("the lead whose folder its profile is read in is gone".into()),
+    };
+    let folder = std::path::Path::new(folder.as_str().ok_or("no folder")?);
+    let name = match named {
+        Some(name) => name.to_owned(),
+        None => crate::project::lead_profile(&crate::project::read(folder)?)?,
+    };
+    crate::project::disallowed_tools(folder, &name)
 }
 
 /// Move every agent Sonny declared on before onto `sets`, closed ones
@@ -339,8 +381,17 @@ pub async fn move_onto(client: &agent_client::Client, sets: &[Set]) -> bool {
         record["declared"] = declared.clone();
         records.push(record);
     }
+    // Each agent by name, to find the lead whose folder its profile is in.
+    let by_name: std::collections::HashMap<&str, &Value> = (bots.iter())
+        .filter_map(|bot| Some((bot["name"].as_str()?, bot)))
+        .collect();
     for record in &records {
-        let Some(fields) = onto_sets(record, sets, &holding) else {
+        let maker = |at: &Value| {
+            by_name
+                .get(at["created_by"].as_str()?)
+                .map(|bot| (*bot).clone())
+        };
+        let Some(fields) = onto_sets(record, sets, &holding, || taken_away(record, &maker)) else {
             continue;
         };
         if let Err(error) = client.request("configure", Value::Object(fields)).await {
@@ -523,6 +574,49 @@ mod tests {
         assert_eq!(fields["select"], json!({"remove": ["memory"]}));
         assert!(!chosen(Role::LEAD, Some(&[])).contains_key("select"));
         assert!(!chosen(Role::WORKER, None).contains_key("select"));
+    }
+
+    #[test]
+    fn moved_onto_sets_an_agent_goes_without_what_its_profile_took_away() {
+        let ours = |name: &str| json!({"name": name, "answered_by": crate::served::TAG});
+        let lead = json!({"name": "calc.lead", "bot_id": 1,
+            "declared": [ours(crate::served::FOLLOWS), ours(crate::served::PROJECT)]});
+        let others: std::collections::HashMap<String, usize> = [
+            (crate::served::FOLLOWS.to_owned(), 1),
+            (crate::served::PROJECT.to_owned(), 1),
+        ]
+        .into();
+        let removed = |fields: serde_json::Map<String, Value>| -> Vec<String> {
+            (fields
+                .get("select")
+                .map_or(&[][..], |select| select["remove"].as_array().unwrap()))
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect()
+        };
+        // No other agent has memory: new, it comes; taken away by its
+        // profile, it stays away, as it did.
+        let taken = || Ok(Some(vec![crate::served::MEMORY.to_owned()]));
+        let fields = onto_sets(&lead, &sets(), &others, taken).unwrap();
+        assert!(removed(fields).contains(&crate::served::MEMORY.to_owned()));
+        let fields = onto_sets(&lead, &sets(), &others, || Ok(None)).unwrap();
+        assert!(!removed(fields).contains(&crate::served::MEMORY.to_owned()));
+        // When its profile can't be told, it is given none it had none of.
+        let fields = onto_sets(&lead, &sets(), &others, || Err("gone".into())).unwrap();
+        let removed = removed(fields);
+        assert!(removed.contains(&crate::served::MEMORY.to_owned()));
+        assert!(!removed.contains(&crate::served::FOLLOWS.to_owned()));
+        // Its profile is read only for a tool no other agent has.
+        let every: std::collections::HashMap<String, usize> = (sets().iter())
+            .flat_map(|set| set.tools.iter())
+            .filter_map(|tool| Some((tool["name"].as_str()?.to_owned(), 1)))
+            .collect();
+        let read = std::cell::Cell::new(false);
+        onto_sets(&lead, &sets(), &every, || {
+            read.set(true);
+            Ok(None)
+        });
+        assert!(!read.get());
     }
 
     #[test]

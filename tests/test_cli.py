@@ -1359,6 +1359,15 @@ class SocketAndCliTests(ModelFixture):
         # Only a new bot goes without.
         again = self.agent('run', *self.again, '--without', 'memory', '--bot', 'p.e2', 'more', check=False)
         self.assertEqual(again.returncode, 2)
+        # A gate it asks for reaches the sets its maker's gates name, even
+        # with --approve naming tools: no list names a tool a set gains later.
+        self.assertIn('result', control.request('configure', bot='p.lead', approve_sets=['s.tasks'],
+                                                approver='auto'))
+        self.agent('run', *plain, '--tools', 'echo', '--approval', 'manual', '--approve', 'echo', '--new',
+                   '--created-by', 'p.lead', '--bot', 'p.f', '--detach', 'hi')
+        gates = inspect('p.f')['gates']
+        own = [gate for gate in gates if gate['tag'] == 'manual']
+        self.assertEqual([(gate['tools'], gate.get('sets')) for gate in own], [(['echo'], ['s.tasks'])], gates)
 
     def test_a_client_makes_a_bot_for_another_while_the_prompt_stays_its_own(self):
         # As Sonny's /new starts a task for the lead in its window: the task
