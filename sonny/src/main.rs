@@ -10211,17 +10211,8 @@ impl App {
             }
             let _ = std::fs::remove_file(&file);
         }
-        if self.options.reopened {
-            self.notice = Some(format!(
-                "Sonny was upgraded; this window reopened on {}",
-                env!("CARGO_PKG_VERSION")
-            ));
-        }
-        if let Some(from) = &self.options.updated_from {
-            self.notice = Some(format!(
-                "Updated to {} from {from}",
-                env!("CARGO_PKG_VERSION")
-            ));
+        if let Some(said) = updated_notice(&self.options) {
+            self.notice = Some(said);
         }
         // The first message `/new` was given, sent as the person wrote it:
         // a message as it is, never a command or a shell line typed anew.
@@ -16922,7 +16913,12 @@ impl App {
                 }
                 // Those a message lifted wait on past it.
                 self.approvals.retain(|call| !call["handle"].is_null());
-                self.notice = None;
+                // What the window said of the update it opened on stays
+                // past a turn's end: the turn that ends first is often
+                // the one the update itself started, telling the lead.
+                if self.notice != updated_notice(&self.options) {
+                    self.notice = None;
+                }
                 // Zen the agent set, or put in its own words, as the person
                 // asked: the turn's end is when to look.
                 self.zen_taken_up();
@@ -27427,6 +27423,20 @@ fn update_forms(shown: &auto_update::Shown) -> Vec<Vec<Span<'static>>> {
     }
 }
 
+/// What a window opened on an update says of it as it opens: one that
+/// reopened on a Sonny installed while it was open, or one auto update
+/// switched to a release at its start.
+fn updated_notice(options: &Options) -> Option<String> {
+    let version = env!("CARGO_PKG_VERSION");
+    match (&options.updated_from, options.reopened) {
+        (Some(from), _) => Some(format!("Updated to {version} from {from}")),
+        (None, true) => Some(format!(
+            "Sonny was upgraded; this window reopened on {version}"
+        )),
+        (None, false) => None,
+    }
+}
+
 /// The width a card is laid at in a pane `wide` columns: each row is
 /// drawn a column in from the line between, at the conversation's measure.
 fn card_width(wide: u16) -> usize {
@@ -29941,6 +29951,53 @@ mod tests {
         app.boost = Some("xhigh".into());
         app.boost_step();
         assert!(app.boost.is_none() && app.notice.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_update_a_window_opened_on_is_said_past_the_turn_it_started() {
+        let client = daemon_answering(|_| json!({})).await;
+        let mut app = app(client);
+        app.options.updated_from = Some("0.12.2".into());
+        let said = format!("Updated to {} from 0.12.2", env!("CARGO_PKG_VERSION"));
+        app.notice = updated_notice(&app.options);
+        assert_eq!(app.notice.as_deref(), Some(said.as_str()));
+        // The lead's turn on Sonny's word that it upgraded ends: the
+        // notice stays.
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        assert_eq!(app.notice.as_deref(), Some(said.as_str()));
+        // Any other notice still goes with the turn it came in.
+        app.notice = Some("at the round limit: this reply ends the turn".into());
+        app.daemon(turn_event("accepted", 2, json!({}))).await;
+        app.daemon(turn_event(
+            "turn_finished",
+            2,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        assert!(app.notice.is_none());
+        // A window reopened on a newer Sonny says so the same way.
+        app.options.updated_from = None;
+        app.options.reopened = true;
+        app.notice = updated_notice(&app.options);
+        app.daemon(turn_event("accepted", 3, json!({}))).await;
+        app.daemon(turn_event(
+            "turn_finished",
+            3,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Sonny was upgraded; this window reopened on")
+        );
     }
 
     #[test]
