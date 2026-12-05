@@ -1285,8 +1285,12 @@ impl Service {
             lookout.reconnected();
         }
         // A margin or ask call whose arguments were cut, being read for
-        // each lookout that hears it: one read, told to all of them.
-        let mut cut_reads: HashMap<(String, String), Vec<Owed>> = HashMap::new();
+        // each lookout that hears it: one read, told to all of them. A call
+        // id is a turn's own, so the turn is in the key.
+        let mut cut_reads: HashMap<(String, i64, String), Vec<Owed>> = HashMap::new();
+        // The notes' connection dropped under a bounce: the watch ends, and
+        // the replay of the next tells it again.
+        let (notes_lost, mut lost_notes) = tokio::sync::mpsc::channel::<()>(1);
         // Its answer is awaited beside the events too: the replay may come
         // ahead of it.
         let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
@@ -1443,13 +1447,14 @@ impl Service {
                     // never carried out goes back to it, as a bounce: to
                     // each sender whose lookout did not just hear it end.
                     for (to, to_id, bot, turn, error) in self.unheard(bounces) {
-                        let (client, told) = (notes.clone(), bounce_told.clone());
+                        let (client, told, lost) = (notes.clone(), bounce_told.clone(), notes_lost.clone());
                         let key = (bot.clone(), turn, to.clone());
                         let note = tokio::spawn(async move {
                             let sent = tell_bounced(&client, (&to, to_id), (&bot, turn), &error).await;
                             // Taken, or refused for good: a dropped
                             // connection's replay tells it again.
-                            if sent.is_err_and(|error| error.code == "daemon_disconnected") {
+                            if sent.is_err_and(|error| error.code == DROPPED) {
+                                let _ = lost.try_send(());
                                 return;
                             }
                             let _ = told.send((bot, turn, to)).await;
@@ -1498,7 +1503,7 @@ impl Service {
                     // answers too, first.
                     let also = match &pending.kind {
                         activity::Kind::Cut { call, .. } => {
-                            cut_reads.remove(&(pending.task.clone(), call.clone()))
+                            cut_reads.remove(&(pending.task.clone(), pending.turn, call.clone()))
                         }
                         _ => None,
                     };
@@ -1518,6 +1523,10 @@ impl Service {
                         lookout.read(started, &pending, read);
                     }
                     touched = Some(told);
+                }
+                Some(()) = lost_notes.recv() => {
+                    say(json!({"event": "disconnected", "cursor": self.cursor, "notes": true}));
+                    return;
                 }
                 Some((lead, id, answer)) = woke.recv() => {
                     // The notes' connection dropped: not a refusal. The
@@ -1612,7 +1621,7 @@ impl Service {
                     lookout.reading.push((started, pending.clone()));
                     // A cut call another lookout's read already reads.
                     if let activity::Kind::Cut { call, .. } = &pending.kind {
-                        let key = (pending.task.clone(), call.clone());
+                        let key = (pending.task.clone(), pending.turn, call.clone());
                         if let Some(owed) = cut_reads.get_mut(&key) {
                             owed.push((lead, id, started, pending));
                             continue;
@@ -5112,6 +5121,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A call id is a turn's own: the same id cut in two turns of a task
+    /// is read twice, never once for both.
+    #[tokio::test]
+    async fn a_cut_call_id_in_two_turns_is_read_for_each() {
+        let dir = test_dir("cut-turns");
+        let mut service = fleet(&dir);
+        let mut bots = fleet_bots();
+        bots.as_array_mut()
+            .unwrap()
+            .push(json!({"name": "slow", "bot_id": 5, "created_by": "calc.lead"}));
+        let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&service.socket, seen, gate.clone(), history("{}".into()));
+        let stream = dir.join("stream.sock");
+        let (close, closed) = tokio::sync::oneshot::channel();
+        let mut events = vec![json!({"event": "follow_live"})];
+        for turn in [1, 2] {
+            for mut event in cut_ask("slow") {
+                event["turn"] = json!(turn);
+                events.push(event);
+            }
+        }
+        streaming(&stream, bots, events, closed);
+        let (client, events) = Client::connect_paced(&stream).await.unwrap();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        let watching = async {
+            service.watch(client, events, &mut from_sources).await;
+        };
+        let read = async {
+            let mut turns_read = 0;
+            while turns_read < 2 {
+                let (_, request) = asked.recv().await.unwrap();
+                if request["bot"] == "slow" && request["op"] == "history_nodes" {
+                    turns_read += 1;
+                }
+            }
+            gate.add_permits(16);
+            let _ = close.send(());
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(watching, read)
+        })
+        .await
+        .expect("each turn's call is read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The notes' connection dropping is no refusal: the note waits again
     /// with no gap, and the lookout connects again at once, though the
     /// stream's connection still stands.
@@ -5153,6 +5209,44 @@ mod tests {
             .filter_map(|heard| heard.event.id.as_deref())
             .collect();
         assert_eq!(ids, ["calc.fix/1/ended"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bounce whose notes' connection dropped ends the watch too, though
+    /// the stream's connection still stands: the next connection's replay
+    /// tells it again, as when the bounce rode the stream's.
+    #[tokio::test]
+    async fn a_bounce_lost_with_the_notes_connection_ends_the_watch() {
+        let dir = test_dir("bounce-dropped");
+        let mut service = fleet(&dir);
+        let (seen, _asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&service.socket, seen, gate, |request| {
+            match request["op"].as_str() {
+                Some("submit") => Answer::Drop,
+                _ => Answer::Now(json!({})),
+            }
+        });
+        let stream = dir.join("stream.sock");
+        let (_close, closed) = tokio::sync::oneshot::channel();
+        let from = json!({"from": {"bot": "other", "turn": 1, "bot_id": 3}});
+        let events = vec![
+            json!({"event": "follow_live"}),
+            json!({"event": "accepted", "bot": "calc.fix", "turn": 4, "data": from}),
+            json!({"event": "turn_finished", "bot": "calc.fix", "turn": 4,
+                "data": {"status": "failed", "error": "provider_http_400"}}),
+        ];
+        streaming(&stream, fleet_bots(), events, closed);
+        let (client, events) = Client::connect_paced(&stream).await.unwrap();
+        let (_sent, mut from_sources) = tokio::sync::mpsc::channel(1);
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            service.watch(client, events, &mut from_sources),
+        )
+        .await
+        .expect("the watch ends with the notes' connection");
+        // Still under way, for the next connection's replay to tell again.
+        assert_eq!(service.bouncing.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
