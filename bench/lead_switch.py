@@ -34,7 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench.ends import need  # noqa: E402
 from bench.lookout_scale import cpu_seconds  # noqa: E402
-from bench.ui_loads import DOWN, ENTER, LEFT, UP, WORK, Fleet, bar, evict, has, lacks, quiet  # noqa: E402
+from bench.ui_loads import DOWN, ENTER, LEFT, UP, WORK, Fleet, bar, evict, has, lacks, quiet, title  # noqa: E402
 
 
 def step(window, daemon, keys, needed, limit=600, **tests):
@@ -137,7 +137,10 @@ def run(build, size, args):
             heavy = 'heavy_' if args.steps and k == leads else 'lead_'
             for lead, keys, name in ((f'p{k}.lead', DOWN * k, heavy + ('new' if lap < leads else 'again')),
                                      ('p0.lead', UP * k, 'lead_back')):
-                window.press(LEFT, page=head).wait(120)
+                # The page and the rows the pick moves over: a key before
+                # Projects has read its rows moves nothing, and Enter then
+                # stays on the lead it opened from.
+                window.press(LEFT, page=head, rows=has(title(max(k, 1)))).wait(120)
                 time.sleep(.3)
                 for _ in range(k):
                     os.write(window.fd, keys[:len(DOWN)])

@@ -5596,12 +5596,21 @@ async fn read_drawing<T>(
     keys: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
     since: Instant,
     at_once: bool,
-    window: impl FnOnce() -> App,
+    window: impl Fn() -> App,
 ) -> Result<T, String> {
     let mut reads = std::pin::pin!(reads);
-    let mut window = Some(window);
+    // The window drawn, kept while it may draw again soon; built again
+    // from `window` and what was typed when it must draw once let go.
     let mut shown: Option<App> = None;
+    let mut drawn = false;
     let mut typed: Vec<Event> = Vec::new();
+    let built = |typed: &[Event]| {
+        let mut app = window();
+        for event in typed {
+            typed_shown(&mut app.input, event);
+        }
+        app
+    };
     let mut draw_at = match at_once {
         true => Instant::now(),
         false => since + reading::SHOW_AFTER,
@@ -5610,46 +5619,42 @@ async fn read_drawing<T>(
         tokio::select! {
             biased;
             read = &mut reads => break read,
-            _ = tokio::time::sleep_until(draw_at.into()) => {
-                if shown.is_none()
-                    && let Some(window) = window.take()
-                {
-                    let mut app = window();
-                    for event in &typed {
-                        typed_shown(&mut app.input, event);
-                    }
-                    shown = Some(app);
+            // Due now, drawn now: the timer would round a window's start
+            // up to its next tick.
+            _ = async {
+                if draw_at > Instant::now() {
+                    tokio::time::sleep_until(draw_at.into()).await;
                 }
-                if let Some(app) = &mut shown {
-                    let _ = app.draw(terminal);
-                }
+            } => {
+                let app = shown.get_or_insert_with(|| built(&typed));
+                let _ = app.draw(terminal);
+                drawn = true;
                 draw_at = reading::changes_at(since);
+                // A window's start drawn before its sign shows: let go
+                // until it says more, so what it held is free for the
+                // window read in its place (most starts are read by then).
+                if Instant::now() < since + reading::SHOW_AFTER && typed.is_empty() {
+                    shown = None;
+                }
             }
             Some(event) = keys.recv() => {
-                match &event {
-                    Event::Key(_) | Event::Paste(_) => {
-                        if let Some(app) = &mut shown {
-                            typed_shown(&mut app.input, &event);
-                            let _ = app.draw(terminal);
-                        }
-                        typed.push(event);
+                if matches!(event, Event::Key(_) | Event::Paste(_)) {
+                    if drawn {
+                        let app = shown.get_or_insert_with(|| built(&typed));
+                        typed_shown(&mut app.input, &event);
+                        let _ = app.draw(terminal);
                     }
-                    Event::Resize(..) => {
-                        if let Some(app) = &mut shown {
-                            app.stale = true;
-                            let _ = app.draw(terminal);
-                        }
-                    }
-                    _ => {}
+                    typed.push(event);
+                } else if matches!(event, Event::Resize(..)) && drawn {
+                    let app = shown.get_or_insert_with(|| built(&typed));
+                    app.stale = true;
+                    let _ = app.draw(terminal);
                 }
             }
         }
     };
-    KEYS_LEFT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .append(&mut typed);
-    if let (Err(why), Some(app)) = (&read, &mut shown) {
+    if let (Err(why), true) = (&read, drawn) {
+        let app = shown.get_or_insert_with(|| built(&typed));
         app.reading = Some((since, Some(why.clone())));
         let _ = app.draw(terminal);
         while let Some(event) = keys.recv().await {
@@ -5658,6 +5663,10 @@ async fn read_drawing<T>(
             }
         }
     }
+    KEYS_LEFT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .append(&mut typed);
     read
 }
 

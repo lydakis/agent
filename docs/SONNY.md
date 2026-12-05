@@ -2214,6 +2214,8 @@ of the window it leaves, or anything that says none before its read.
 
 ![Before and after, NO_COLOR: the same](sonny/reading-switch-nocolor.png)
 
+![Enter on p1.lead with every reply held 0.3 s: the first frame holds the conversation, and what is read beside it fills in after](sonny/switch-first-frame.png)
+
 ![Before and after, dark, light and NO_COLOR: a window starting with every reply held 4 s, at 0.8 s](sonny/reading-start.png)
 
 ![Before and after, dark, light and NO_COLOR: the same start past two seconds](sonny/reading-start-3s.png)
