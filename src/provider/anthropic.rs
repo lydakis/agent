@@ -338,6 +338,7 @@ impl State {
                     cached_input_tokens: read,
                     cache_write_tokens: written,
                     cache_write_1h_tokens: hourly,
+                    tier: Default::default(),
                 }
             })
             .collect();
@@ -645,6 +646,7 @@ mod tests {
                 first_token_ms: 0,
                 daemon_ms: 0,
                 speed: Some(super::Speed::Fast),
+                tier: Default::default(),
             })
         );
     }

@@ -336,7 +336,9 @@ in tokens on a model round's event, so a client can say how full the
 conversation is; `speed`, the tier that served the call, the provider's
 word where it gives one (Claude's `usage.speed`, OpenAI's `service_tier`,
 which can be the standard tier though a faster one was asked), else the
-tier the call asked for; and on a turn's answered calls, protocol 67 and
+tier the call asked for; `tier`, `long` on a call whose input was past its
+model's `long_context` threshold (protocol 116; left out at standard, and
+given on each of `models` for its own input where those are named); and on a turn's answered calls, protocol 67 and
 schema 95, what the call took: `model_ms` from its send to the end of the
 answer, `first_token_ms` from its send to the start of the model's first
 output item (OpenAI's `response.output_item.added`, Claude's
@@ -738,6 +740,7 @@ when it sets either.
 | `speed` (`--speed`) | The tier the bot's own model's calls are served at: `standard`, `fast` or `ultrafast`, each faster one at a higher price per token. A call sends it only to a model that serves it, and runs at standard on any other, as Codex sends a service tier only where its model catalog lists it; the setting is kept as asked, so a bot moved to a model that serves it gets it back. Which model serves which tier is the bot's `speeds` (see [providers](#providers-and-models)), else what the provider's model listing says of the model where its entry names `service_tiers` (as Codex reads them from its catalog; the last listing that answered, kept apart from it, so a turn asks the provider for nothing, and a failed listing keeps the last answer), else the daemon's list of exact model ids (never read from a name); `ready` announces the list as the daemon bound it, before any listing answered; `provider_models` gives each provider whose listing answered its `speeds` with the listing's tiers over the list. The ChatGPT plan's listing at `api.openai.com/v1/models` has Codex's catalog shape; an API key's has no tier field, and the daemon never asks ChatGPT's `backend-api`, which OpenAI tells other tools not to use, so a key keeps the list. The Claude API serves `fast`, its fast mode (sent as `speed` with the `fast-mode-2026-02-01` beta) on Fable 5.2, Mythos 5.2 and Opus 5.5, and on Opus 5 in research preview (not on Opus 4.8, whose fast mode Anthropic retires on 2026-11-30): twice the price or more, its own rate limit, so its own pool, which learns `anthropic-fast-input-tokens-*` and `anthropic-fast-output-tokens-*`; Bedrock serves Claude at standard only (Claude's fast-mode guide, read 2026-11-10). Each list claims only what its endpoint, region and sign-in are documented to serve. OpenAI's API on a key serves `fast` (sent as `service_tier: priority`) on the models Codex's bundled catalog gives priority, and `ultrafast` on GPT-6.1 Sol and GPT-6 Astra; the ChatGPT sign-in serves what Codex's bundled catalog lists for it, `fast` on those models and no `ultrafast`. Bedrock serves `ultrafast` on those two and GPT-6.2 Astra alone, and no `fast`, through their `us.` and `global.` profiles on runtime in any region, and under their bare `openai.` ids on Mantle in us-east-1 only (Bedrock's model cards, read 2026-11-30). Each call's `usage` event says the tier that served it. A call the provider refuses for its tier (a 400 that names the field or the value sent) fails as `provider_speed_refused`, its detail and facts naming the provider, model, region (Bedrock's, else null) and speed; it is never retried at standard nor run there in its place. A call at a faster tier that fails for capacity (a refusal for pace or overload, or `provider_response_failed`) goes again at standard at once, as Claude Code's fast mode falls back (see [pacing and retries](#pacing-and-retries)); the setting is kept. Switching it misses the prompt cache once. Calls on another model (a `compaction_model`, a fallback) go at standard. `inspect` reports the setting, `standard` when unset. | `standard` |
 | `speeds` | The tiers faster than standard each model serves, `{"PROVIDER/MODEL": ["fast", "ultrafast"]}` with `*` and `?` wildcards in the pattern, `[]` for standard only, over the daemon's list: for a model the list does not name, or to take a tier from one it does. The most specific pattern wins (an exact path over any wildcard, then the most characters that are not wildcards, then the first by name). Clients send the person's `[speeds]` from `~/.agent/config.toml` with each bot and again as they change; each turn reads them as it starts, so a change needs no restart. A bot made by another takes its creator's unless its client sends its own. At most 16 KiB as JSON. | none |
 | `context_windows` | The context window in tokens of each model, `{"PROVIDER/MODEL": TOKENS}` patterned and ranked as `speeds`, at least 1024, over its provider's listing, so one can be set lower on purpose: the window its compaction thresholds count from. Clients send the person's `[context_windows]` as `speeds`; each turn reads them as it starts. At most 16 KiB as JSON. | none |
+| `long_context` | The input tokens past which each model's provider prices a whole request at its long-context rates, `{"PROVIDER/MODEL": TOKENS}` patterned and ranked as `speeds`: a call whose `input_tokens` (cache reads and writes included) is past its model's is filed under the `long` tier in `usage`, as Pi's model cost tiers price one past `inputTokensAbove`. OpenAI and Bedrock price GPT-5.4 and later past 272,000 (OpenAI's pricing page and Bedrock's model cards: the long rates apply to every input and output token of the request), and Anthropic and Bedrock price Claude Haiku 5.5 past 100,000 (Claude's pricing page: all input tokens, cache reads and writes included). The daemon names none: clients send the thresholds of the person's price sheet (`long.above`) as `speeds`; a call is filed by the thresholds its bot has when its usage is kept. A bot made by another takes its creator's unless its client gives its own. At most 16 KiB as JSON. | none |
 | `sandbox` (`--sandbox`) | How the bot's commands, writes and edits are confined, by Codex's names: `read-only`, `workspace-write` or `danger-full-access` (see [sandbox](#sandbox)). | none |
 | `writable` (`--writable`, repeatable) | Absolute folders a `workspace-write` bot may write besides its own; each is stored by the real path of what exists of it, the rest as named, so one not made yet is kept, as Codex keeps a writable root. At most 64, 32 KiB as JSON. | none |
 | `network` (`--network`) | A `workspace-write` bot's commands may use the network. Off, or in `read-only`, the bot is neither offered nor runs `web_fetch` or `web_search` (see [sandbox](#sandbox)). | off |
@@ -1944,7 +1947,10 @@ it. The answer has the totals (`turns`, `input_tokens`, `cached_input_tokens`,
 default 64) that spent most input plus output first and `other_bots` summing
 the rest with how many (`null` when none), and `models`, one row for each
 model at each `speed` that served it (`standard`, `fast` or `ultrafast`;
-protocol 63, schema 90),
+protocol 63, schema 90) and each `tier` its calls' input put them in
+(`standard`, or `long` past the bot's `long_context` threshold for the
+model; protocol 116, schema 122, which files calls from before at
+`standard`),
 with its cache writes: a summary's or a fallback's tokens under the model
 that spent them, kept per turn as each call is recorded. Turns from before
 schema 90 kept no speed and count as `standard`. Each total, bot, origin and
@@ -2581,7 +2587,9 @@ bots, creation records and kept `configure`s that name it follow; its way
 back changes nothing, since 0.10.2 at 108 reads `yields`. 108's way back
 removes the `namespace`, `speeds` and `context_windows` settings, which
 older releases refuse, and 107's puts each bot's instructions back in its
-row and names `yields` `lift` again, as 0.10.1 reads it. Schema 18 requires each bot's tool selection. Older stores with bots
+row and names `yields` `lift` again, as 0.10.1 reads it. 122's way back
+sums each turn's long-context rows into its model's and speed's row, as 121
+keys them, and removes the `long_context` setting, which 121 refuses. Schema 18 requires each bot's tool selection. Older stores with bots
 but no recorded selection are refused with `store_migration_tools_unknown`;
 their data and schema version remain intact. Keep those stores and use a new
 store path. Empty stores can migrate. Schema 19 rebuilds cache counters from
@@ -3417,11 +3425,11 @@ failed never carries it. `close_agent` closing the calling agent carries
 it, as Codex's worker stopping itself ends its turn; so does the fixed
 `result` of a declared tool declared `"ends_turn": true` (refused beside
 `answered_by`). The bot counts its open round's results still to carry
-the mark (`ending`, schema 122), so a turn cut off after such a round ends
+the mark (`ending`, schema 123), so a turn cut off after such a round ends
 at the next start rather than calling the model again. Such a turn has no
 final message, whatever the model wrote beside the calls, as Codex drops
 the commentary around a stop: its `turn_finished` says
-`"ended_by_call": true`, and `wait` gives it no text (protocol 116).
+`"ended_by_call": true`, and `wait` gives it no text (protocol 117).
 
 `spawn_agent` and `close_agent` make and close agents the same way, as
 Codex's `spawn_agent` and `close_agent` do, and `spawn_agent` takes what

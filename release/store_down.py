@@ -8,9 +8,12 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
-    122 -> 121  a round whose every result carries the end mark no
+    123 -> 122  a round whose every result carries the end mark no
                 longer ends its turn: a turn cut off there goes on with
                 another model call, as before
+    122 -> 121  each turn's spend by model and speed sums its tiers again:
+                the long-context calls lose their row of their own; the
+                `long_context` setting goes
     121 -> 120  tool sets go: each agent keeps the tools it has now as
                 its own list, not what it chose of them (see back_121)
     120 -> 119  replies the model's output limit cut stay in history as
@@ -79,7 +82,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 122
+NEWEST = 123
 OLDEST = 106
 
 
@@ -135,7 +138,7 @@ def unpacked_file():
     return lambda path: zstandard.open(path, "rb")
 
 
-def back_122(conn):
+def back_123(conn):
     """Bots no longer count the results of their open round still to
     carry the end mark: a turn cut off after such a round goes on with
     another model call, as every turn did."""
@@ -225,6 +228,33 @@ def back_121(conn):
         conn.execute("DELETE FROM tool_lists WHERE digest=? AND NOT EXISTS(SELECT 1 FROM bots WHERE declared=?)",
                      (digest, digest))
     run(conn, "DROP TABLE tool_sets; DROP TABLE turn_sets; ALTER TABLE bots DROP COLUMN tool_choice")
+
+
+def back_122(conn):
+    """Each turn's spend by model and speed is one row again, its
+    long-context calls summed in with the rest, as 121 keys it; the
+    `long_context` setting, which 121 refuses, goes."""
+    columns = ("input_tokens,cached_input_tokens,cache_write_tokens,cache_write_1h_tokens,"
+               "output_tokens,timed_rounds,timed_output_tokens,model_ms,first_token_ms")
+    sums = ",".join(f"SUM({column})" for column in columns.split(","))
+    run(conn,
+        "CREATE TABLE turn_models_speed(turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,"
+        " model TEXT NOT NULL, speed TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,"
+        " cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,"
+        " cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,"
+        " timed_rounds INTEGER NOT NULL DEFAULT 0, timed_output_tokens INTEGER NOT NULL DEFAULT 0,"
+        " model_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER NOT NULL DEFAULT 0,"
+        " PRIMARY KEY(turn,model,speed)) WITHOUT ROWID;"
+        f" INSERT INTO turn_models_speed(turn,model,speed,{columns})"
+        f" SELECT turn,model,speed,{sums} FROM turn_models GROUP BY turn,model,speed ORDER BY turn,model,speed;"
+        " DROP TABLE turn_models;"
+        " ALTER TABLE turn_models_speed RENAME TO turn_models;"
+        "UPDATE bots SET settings=json_remove(settings,'$.long_context')"
+        " WHERE json_type(settings,'$.long_context') IS NOT NULL;"
+        "UPDATE bots SET configure_pending=json_remove(configure_pending,'$.settings.long_context')"
+        " WHERE json_type(configure_pending,'$.settings.long_context') IS NOT NULL;"
+        "UPDATE bots SET creation=json_remove(creation,'$.request.settings.long_context')"
+        " WHERE json_type(creation,'$.request.settings.long_context') IS NOT NULL")
 
 
 def back_120(conn):
@@ -387,7 +417,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):

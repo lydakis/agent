@@ -1169,6 +1169,47 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_the_daemon_started_to_tell_of_ended_commands_reaches_the_maker_as_it_ends() {
+        // The daemon tells a task of its background commands that ended, a
+        // restart's among them, in a turn of its own: its words are no one's,
+        // and its end is news to the maker, said or quiet.
+        let mut activity = Activity::new("calc.lead");
+        let told = json!({"origin": "background", "request_id": "background-1", "node": 13});
+        for (turn, text, from) in [
+            (
+                4,
+                "proc:1 ended with the daemon; I'll start it again.",
+                "calc.ui replied to background, completed",
+            ),
+            (5, " ", "calc.ui ended to background, completed"),
+        ] {
+            let accepted = activity.event(&ev("calc.ui", turn, "accepted", told.clone()), None, 1);
+            assert!(reads(accepted).is_empty());
+            let ended = reads(activity.event(
+                &ev(
+                    "calc.ui",
+                    turn,
+                    "turn_finished",
+                    json!({"status": "completed", "checkpoint": 16}),
+                ),
+                None,
+                2,
+            ));
+            assert_eq!(ended.len(), 1);
+            let made = built(
+                "calc.lead",
+                &ended[0],
+                Read::Reply {
+                    text: text.into(),
+                    asker: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(made.from.as_deref(), Some(from));
+        }
+    }
+
+    #[test]
     fn an_automation_s_quiet_run_is_no_event_but_a_failed_one_is() {
         let mut activity = Activity::new("calc.lead");
         let run = json!({"origin": "automation"});

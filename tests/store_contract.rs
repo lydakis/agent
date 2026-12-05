@@ -4067,7 +4067,8 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
 /// A store whose every step to the current schema only adds is migrated
 /// with no copy: 116 -> 117 adds two columns to `answers`, which
 /// release/store_down.py drops again. A step that does more is copied
-/// before, as above.
+/// before, as above: 120 -> 121 rebuilds `turn_models` with its tier in the
+/// key, so a store from 116 is copied once a release has that step.
 #[test]
 fn a_store_whose_steps_only_add_is_migrated_with_no_copy() {
     let folder = std::env::temp_dir().join(format!("agent-adds-only-{}", std::process::id()));
@@ -4106,7 +4107,7 @@ fn a_store_whose_steps_only_add_is_migrated_with_no_copy() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains(".backup"))
         .collect();
-    assert_eq!(copies, Vec::<String>::new());
+    assert_eq!(copies.is_empty(), Database::only_adds(116), "{copies:?}");
     drop(conn);
     std::fs::remove_dir_all(folder).unwrap();
 }
@@ -5869,7 +5870,8 @@ fn a_bot_keeps_its_settings_and_a_fork_copies_them() {
             "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"usable_window_percent":95,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
             "cache_ttl":"1h","speed":"fast","sandbox":null,"writable":[],"network":false,"outputs":null,"trailer":["sender"],
             "quiet_background":false,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
-            "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"namespace":null})
+            "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"long_context":{},
+            "namespace":null})
     );
     // Retention follows the bot's own setting.
     for n in 1..=3 {
@@ -7917,6 +7919,7 @@ fn usage(input: u64, output: u64, model: &str) -> Usage {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     }
 }
 /// A model round whose request sent `added` input tokens new.
@@ -12414,6 +12417,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     let warm = Usage {
         input_tokens: 300,
@@ -12429,6 +12433,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     db.append(turn, vec![assistant("one")], &[], Some(&cold))
         .unwrap();
@@ -12498,6 +12503,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
                         first_token_ms: 0,
                         daemon_ms: 0,
                         speed: None,
+                        tier: Default::default(),
                     }),
                 )
                 .unwrap();
@@ -12539,6 +12545,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
                     first_token_ms: 0,
                     daemon_ms: 0,
                     speed: None,
+                    tier: Default::default(),
                 },
                 100,
                 None,
@@ -12960,6 +12967,7 @@ fn schema_47_turns_take_their_own_token_cap() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -19900,6 +19908,7 @@ fn usage_sums_turns_by_bot_model_and_bucket_from_where_each_started() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     let hour = 3_600_000;
     let now = std::time::SystemTime::now()
@@ -20134,6 +20143,7 @@ fn usage_files_each_call_under_the_model_that_spent_it_with_its_cache_writes() {
         cached_input_tokens: 0,
         cache_write_tokens: written,
         cache_write_1h_tokens: 0,
+        tier: Default::default(),
     };
     let of = |models: Vec<ModelTokens>| Usage {
         input_tokens: models.iter().map(|m| m.input_tokens).sum(),
@@ -20232,6 +20242,221 @@ fn usage_files_each_call_under_the_model_that_spent_it_with_its_cache_writes() {
 }
 
 #[test]
+fn usage_files_a_call_past_its_model_s_long_context_threshold_under_the_long_tier() {
+    let mut db = db();
+    let settings: Settings = serde_json::from_value(json!({"long_context": {
+        "openai/synthetic-*": 272_000, "bedrock/summarizer": 100_000}}))
+    .unwrap();
+    db.create(
+        "Bob",
+        Some("/synthetic"),
+        Binding {
+            settings,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "1",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let call = |input, cached, written, output| Usage {
+        input_tokens: input,
+        cached_input_tokens: cached,
+        cache_write_tokens: written,
+        output_tokens: output,
+        ..Usage::default()
+    };
+    // At the threshold, standard; past it, counting cache reads and writes,
+    // long: the whole call.
+    for usage in [
+        call(272_000, 0, 0, 10),
+        call(272_001, 200_000, 50_000, 20),
+        call(300_000, 290_000, 0, 30),
+    ] {
+        db.append(turn, vec![assistant("round")], &[], Some(&usage))
+            .unwrap();
+    }
+    // A summary on another binding, past that model's own threshold; a
+    // provider-side fallback whose attempts each fall by their own input,
+    // on the turn's binding; a model with no threshold stays standard.
+    let attempt = |provider: Option<&str>, model: &str, input| ModelTokens {
+        model: model.to_owned(),
+        provider: provider.map(str::to_owned),
+        input_tokens: input,
+        output_tokens: 1,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        cache_write_1h_tokens: 0,
+        tier: Default::default(),
+    };
+    let of = |models: Vec<ModelTokens>| Usage {
+        input_tokens: models.iter().map(|m| m.input_tokens).sum(),
+        output_tokens: models.iter().map(|m| m.output_tokens).sum(),
+        models,
+        ..Usage::default()
+    };
+    db.compaction_usage(
+        turn,
+        Some(&of(vec![attempt(Some("bedrock"), "summarizer", 150_000)])),
+    )
+    .unwrap();
+    db.append(
+        turn,
+        vec![assistant("fell back")],
+        &[],
+        Some(&of(vec![
+            attempt(None, "synthetic-model", 280_000),
+            attempt(None, "sturdier-model", 400_000),
+        ])),
+    )
+    .unwrap();
+    db.finish(turn, None).unwrap();
+    let usage = db
+        .usage(&agent_runtime::store::UsageQuery {
+            name: None,
+            names: None,
+            since_ms: 0,
+            until_ms: None,
+            bucket_ms: None,
+            limit: 64,
+        })
+        .unwrap();
+    let mut models: Vec<_> = usage["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["model"].as_str().unwrap().to_owned(),
+                m["speed"].as_str().unwrap().to_owned(),
+                m["tier"].as_str().unwrap().to_owned(),
+                m["input_tokens"].as_i64().unwrap(),
+                m["cached_input_tokens"].as_i64().unwrap(),
+                m["output_tokens"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    models.sort();
+    let row = |model: &str, tier: &str, input, cached, output| {
+        (
+            model.to_owned(),
+            "standard".to_owned(),
+            tier.to_owned(),
+            input,
+            cached,
+            output,
+        )
+    };
+    assert_eq!(
+        models,
+        [
+            row("bedrock/summarizer", "long", 150_000, 0, 1),
+            row("openai/sturdier-model", "standard", 400_000, 0, 1),
+            row("openai/synthetic-model", "long", 852_001, 490_000, 51),
+            row("openai/synthetic-model", "standard", 272_000, 0, 10),
+        ]
+    );
+    // Each call's usage event says its tier, as it says its speed.
+    let events = db.events("Bob", 0, 64).unwrap();
+    let tiers: Vec<Value> = (events["events"].as_array().unwrap().iter())
+        .filter(|event| event["event"] == "usage")
+        .map(|event| match event["data"]["models"].as_array() {
+            Some(models) => json!(models.iter().map(|m| m["tier"].clone()).collect::<Vec<_>>()),
+            None => event["data"]["tier"].clone(),
+        })
+        .collect();
+    assert_eq!(
+        tiers,
+        [
+            Value::Null,
+            json!("long"),
+            json!("long"),
+            json!(["long"]),
+            json!(["long", Value::Null]),
+        ]
+    );
+}
+
+#[test]
+fn schema_121_files_each_earlier_call_at_standard_and_keeps_its_times() {
+    let path = std::env::temp_dir().join(format!("agent-tier-121-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        let turn = db
+            .begin(
+                "Bob",
+                "1",
+                "work",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let usage = Usage {
+            input_tokens: 300_000,
+            cached_input_tokens: 100,
+            output_tokens: 50,
+            model_ms: 900,
+            first_token_ms: 40,
+            speed: Some(agent_runtime::provider::Speed::Fast),
+            ..Usage::default()
+        };
+        db.append(turn, vec![assistant("done")], &[], Some(&usage))
+            .unwrap();
+        db.finish(turn, None).unwrap();
+    }
+    // As 121 kept it: no tier.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE old(turn INTEGER NOT NULL, model TEXT NOT NULL,
+            speed TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+            timed_rounds INTEGER NOT NULL DEFAULT 0, timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+            model_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(turn,model,speed)) WITHOUT ROWID;
+         INSERT INTO old SELECT turn,model,speed,input_tokens,cached_input_tokens,cache_write_tokens,
+            cache_write_1h_tokens,output_tokens,timed_rounds,timed_output_tokens,model_ms,first_token_ms
+            FROM turn_models;
+         DROP TABLE turn_models; ALTER TABLE old RENAME TO turn_models;
+         PRAGMA user_version=121;",
+    )
+    .unwrap();
+    let db = Database::initialize(conn).unwrap();
+    let usage = db
+        .usage(&agent_runtime::store::UsageQuery {
+            name: None,
+            names: None,
+            since_ms: 0,
+            until_ms: None,
+            bucket_ms: None,
+            limit: 64,
+        })
+        .unwrap();
+    assert_eq!(
+        usage["models"],
+        json!([{"model":"openai/synthetic-model","speed":"fast","tier":"standard","turns":1,
+            "input_tokens":300_000,"cached_input_tokens":100,"output_tokens":50,
+            "cache_write_tokens":0,"cache_write_1h_tokens":0,"timed_rounds":1,
+            "timed_output_tokens":50,"model_ms":900,"first_token_ms":40}]),
+        "a call from before the tier was kept stays standard, its times with it"
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn schema_85_files_each_earlier_turn_whole_under_its_own_model() {
     let path = std::env::temp_dir().join(format!("agent-spend-85-{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -20280,7 +20505,7 @@ fn schema_85_files_each_earlier_turn_whole_under_its_own_model() {
     assert_eq!(usage["turns"], 2);
     assert_eq!(
         usage["models"],
-        json!([{"model":"openai/synthetic-model","speed":"standard","turns":1,"input_tokens":500,
+        json!([{"model":"openai/synthetic-model","speed":"standard","tier":"standard","turns":1,"input_tokens":500,
             "cached_input_tokens":100,"output_tokens":50,
             "cache_write_tokens":0,"cache_write_1h_tokens":0,"timed_rounds":0,
             "timed_output_tokens":0,"model_ms":0,"first_token_ms":0}]),
@@ -20589,6 +20814,7 @@ fn a_trimmed_row_a_fallback_and_summaries_leave_a_turns_time_as_it_ran() {
         cached_input_tokens: 0,
         cache_write_tokens: 0,
         cache_write_1h_tokens: 0,
+        tier: Default::default(),
     };
     let usage = Usage {
         input_tokens: 100,
@@ -20906,7 +21132,7 @@ fn schema_90_files_earlier_spend_at_standard() {
         .unwrap();
     assert_eq!(
         usage["models"],
-        json!([{"model":"openai/synthetic-model","speed":"standard","turns":1,"input_tokens":500,
+        json!([{"model":"openai/synthetic-model","speed":"standard","tier":"standard","turns":1,"input_tokens":500,
             "cached_input_tokens":100,"output_tokens":50,
             "cache_write_tokens":40,"cache_write_1h_tokens":0,"timed_rounds":0,
             "timed_output_tokens":0,"model_ms":0,"first_token_ms":0}])
