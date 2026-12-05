@@ -40,6 +40,7 @@ pub const GROUPS: &[&str] = &[
     "Tabs",
     "Commons and sky",
     "This machine",
+    "Voice",
 ];
 
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -441,6 +442,27 @@ pub const SETTINGS: &[Setting] = &[
         default: "false",
     },
     Setting {
+        key: "sonny.voice.voice",
+        group: "Voice",
+        name: "voice",
+        label: "the voice /voice speaks in",
+        about: "the voice `/voice` speaks in, one of Nova Sonic's; read as `/voice` starts",
+        values: &[
+            "matthew", "tiffany", "amy", "olivia", "lupe", "carlos", "ambre", "florian", "lennart",
+            "beatrice", "lorenzo", "tina", "carolina", "leo", "kiara", "arjun",
+        ],
+        default: "matthew",
+    },
+    Setting {
+        key: "sonny.voice.silence",
+        group: "Voice",
+        name: "silence",
+        label: "how long a silence ends what you say to /voice",
+        about: "how long a silence ends what you say to `/voice`: short (1.5 s), medium (1.75 s) or long (about 2 s); read as `/voice` starts",
+        values: &["short", "medium", "long"],
+        default: "medium",
+    },
+    Setting {
         key: "sonny.sky_haiku_daily",
         group: "",
         name: "sky haiku daily",
@@ -517,7 +539,7 @@ pub const SETTINGS: &[Setting] = &[
         group: "",
         name: "voice model",
         label: "",
-        about: "the voice model `/voice` puts in front of a window's agent, on Bedrock Runtime, read as `/voice` starts",
+        about: "the voice model `/voice` puts in front of a window's agent, on Bedrock Runtime; read as `/voice` starts",
         values: &[],
         default: "amazon.nova-2-5-sonic",
     },
@@ -531,22 +553,13 @@ pub const SETTINGS: &[Setting] = &[
         default: "",
     },
     Setting {
-        key: "sonny.voice.voice",
+        key: "sonny.voice.profile",
         group: "",
-        name: "voice",
+        name: "voice profile",
         label: "",
-        about: "the voice `/voice` speaks in, one of the model's voices",
+        about: "the profile the voice model is told, found as every profile is: the folder's `.agents/agents/NAME.md`, else `~/.agents/agents/NAME.md`, else Sonny's own `voice`; read as `/voice` starts",
         values: &[],
-        default: "matthew",
-    },
-    Setting {
-        key: "sonny.voice.turn",
-        group: "",
-        name: "voice turn",
-        label: "",
-        about: "how long a pause ends what you say to `/voice`: high (1.5 s), medium (1.75 s) or low (about 2 s)",
-        values: &["high", "medium", "low"],
-        default: "medium",
+        default: "voice",
     },
     Setting {
         key: "sonny.lookout_trailer",
@@ -1052,7 +1065,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 42);
+        assert_eq!(listed().len(), 44);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",
@@ -1063,6 +1076,9 @@ mod tests {
             "sonny.commons_invite_tokens",
             "sonny.tool_processes",
             "sonny.lookout_waiting",
+            "sonny.voice.model",
+            "sonny.voice.region",
+            "sonny.voice.profile",
         ] {
             let at = SETTINGS.iter().position(|s| s.key == key).unwrap();
             assert!(!listed().contains(&at), "{key}");
@@ -1131,10 +1147,7 @@ mod tests {
         // Up from the first wraps to the last.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         press(&mut view, KeyCode::Up);
-        assert_eq!(
-            view.picked().map(|at| SETTINGS[at].name),
-            Some("start at boot")
-        );
+        assert_eq!(view.picked().map(|at| SETTINGS[at].name), Some("silence"));
         // Typing narrows, best first, without group names.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         for c in "view".chars() {

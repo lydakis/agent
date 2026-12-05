@@ -122,7 +122,8 @@
 //! model = "amazon.nova-2-5-sonic" # the voice model on Bedrock Runtime
 //! region = "us-east-1"          # where it runs; unset, the AWS chain's region
 //! voice = "matthew"             # the voice it speaks in
-//! turn = "medium"               # how long a pause ends what you say: high, medium or low (1.5, 1.75, 2 s)
+//! silence = "medium"            # how long a silence ends what you say: short, medium or long (1.5, 1.75, 2 s)
+//! profile = "voice"             # the profile the voice model is told, ~/.agents/agents/voice.md to edit
 //! [sonny.sources.slack]         # what Sonny's lookout runs for news
 //! command = "~/bin/slack-poll"  # run with sh -c; each line it prints is one event
 //! every = "1m"                  # how long after it exits it runs again
@@ -886,14 +887,16 @@ pub struct Voice {
     pub region: Option<String>,
     /// The voice it speaks in.
     pub voice: String,
-    /// How long a pause ends what the person says: `high` (1.5 s),
-    /// `medium` (1.75 s) or `low` (about 2 s), as Sonic's endpointing
-    /// sensitivity names them.
-    pub turn: String,
+    /// How long a silence ends what the person says: `short` (1.5 s),
+    /// `medium` (1.75 s) or `long` (about 2 s), Sonic's endpointing
+    /// sensitivity high, medium and low.
+    pub silence: String,
+    /// The profile whose text the voice model is told.
+    pub profile: String,
 }
 
-/// The pauses `[sonny.voice] turn` takes.
-pub const VOICE_TURNS: [&str; 3] = ["high", "medium", "low"];
+/// The silences `[sonny.voice] silence` takes.
+pub const VOICE_SILENCES: [&str; 3] = ["short", "medium", "long"];
 
 impl Default for Voice {
     fn default() -> Self {
@@ -901,7 +904,8 @@ impl Default for Voice {
             model: "amazon.nova-2-5-sonic".into(),
             region: None,
             voice: "matthew".into(),
-            turn: "medium".into(),
+            silence: "medium".into(),
+            profile: "voice".into(),
         }
     }
 }
@@ -919,13 +923,14 @@ fn voice(value: &toml::Value) -> Result<Voice, String> {
             "model" => voice.model = value,
             "region" => voice.region = Some(value),
             "voice" => voice.voice = value,
-            "turn" if VOICE_TURNS.contains(&value.as_str()) => voice.turn = value,
-            "turn" => {
+            "silence" if VOICE_SILENCES.contains(&value.as_str()) => voice.silence = value,
+            "silence" => {
                 return Err(format!(
-                    "{at}.turn is {}, not {value}",
-                    VOICE_TURNS.join(", ")
+                    "{at}.silence is {}, not {value}",
+                    VOICE_SILENCES.join(", ")
                 ));
             }
+            "profile" => voice.profile = value,
             _ => return Err(format!("unknown key {at}.{key}")),
         }
     }
@@ -3065,15 +3070,24 @@ mod tests {
         assert_eq!(config.sonny.voice, Voice::default());
         assert_eq!(config.sonny.voice.region, None);
         let config = parse(
-            "[sonny.voice]\nmodel = \"amazon.nova-sonic-v1:0\"\nregion = \"eu-north-1\"\nvoice = \"tiffany\"\nturn = \"high\"\n",
+            "[sonny.voice]\nmodel = \"amazon.nova-sonic-v1:0\"\nregion = \"eu-north-1\"\nvoice = \"tiffany\"\nsilence = \"short\"\nprofile = \"terse\"\n",
         )
         .unwrap();
         let voice = &config.sonny.voice;
         assert_eq!(
-            (voice.model.as_str(), voice.region.as_deref(), voice.voice.as_str(), voice.turn.as_str()),
-            ("amazon.nova-sonic-v1:0", Some("eu-north-1"), "tiffany", "high")
+            (
+                voice.model.as_str(),
+                voice.region.as_deref(),
+                voice.voice.as_str()
+            ),
+            ("amazon.nova-sonic-v1:0", Some("eu-north-1"), "tiffany")
         );
-        assert!(parse("[sonny.voice]\nturn = \"fast\"\n").is_err());
+        assert_eq!(
+            (voice.silence.as_str(), voice.profile.as_str()),
+            ("short", "terse")
+        );
+        assert!(parse("[sonny.voice]\nsilence = \"fast\"\n").is_err());
+        assert!(parse("[sonny.voice]\nturn = \"medium\"\n").is_err());
         assert!(parse("[sonny.voice]\nregion = \"\"\n").is_err());
         assert!(parse("[sonny.voice]\nmute = true\n").is_err());
     }

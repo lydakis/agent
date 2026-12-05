@@ -5986,10 +5986,10 @@ fn unknown_command(prompt: &str) -> Option<String> {
 const COMMANDS: [(&str, &str); 29] = [
     ("/side", "Start a side chat with a copy of this agent"),
     ("/zen", "Talk about one thing and keep the rest for later"),
+    ("/voice", "Talk with this agent out loud"),
     ("/reply", "Quote one of the agent's replies to answer it"),
     ("/react", "React to one of the agent's replies"),
     ("/copy", "Copy the last reply as Markdown"),
-    ("/voice", "Talk with this agent out loud"),
     ("/status", "Show this project's agents"),
     ("/projects", "Show every project and go to one"),
     ("/switch", "Open any agent in this window"),
@@ -6037,7 +6037,7 @@ const COMMANDS: [(&str, &str); 29] = [
 const ZEN_ENDS: &str = "End zen and hear what was kept";
 
 /// `/voice`'s line while voice is on.
-const VOICE_ENDS: &str = "Stop talking out loud";
+const VOICE_ENDS: &str = "Stop voice";
 
 /// `/pin`'s line while this window's agent is pinned.
 const UNPIN: &str = "Unpin this agent";
@@ -6072,7 +6072,7 @@ const SHORTCUTS: [(&str, &str); 27] = [
     ("ctrl+t", "go to the pane's agent's own tab"),
     ("alt+t ctrl+x", "boost the next message; again for more"),
     ("ctrl+v", "paste a picture"),
-    ("ctrl+s", "mute or unmute /voice"),
+    ("f9", "mute the microphone, and again open it"),
     ("ctrl+c", "copy the selection, clear, or quit"),
     ("ctrl+l", "draw the screen again"),
 ];
@@ -8198,6 +8198,14 @@ fn seat_profile(made: Option<&str>, lead: bool, folder: &std::path::Path) -> Opt
     }
 }
 
+/// A notice as its row draws it: a failure's `✗` red, the rest as is.
+fn notice_spans(notice: &str) -> Vec<Span<'static>> {
+    match notice.strip_prefix("✗ ") {
+        Some(rest) => vec![Span::raw("✗ ").fg(Color::Red), Span::raw(rest.to_owned())],
+        None => vec![Span::raw(notice.to_owned())],
+    }
+}
+
 /// `bot` as the person says it: a lead by its project, as `shop lead`,
 /// any other agent by its own name.
 fn spoken(bot: &str) -> String {
@@ -9883,6 +9891,7 @@ impl App {
         let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
         self.typed_ahead =
             std::mem::take(&mut *KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner()));
+        self.voice_comes();
         tokio::spawn(read_keys(keys_tx));
         term::laid_out().await;
         let _ = terminal.autoresize();
@@ -10090,6 +10099,7 @@ impl App {
                 // Going to another agent, what was typed since the key and
                 // not taken yet is the next window's.
                 if self.switch_to.is_some() {
+                    self.voice_leaves();
                     let mut left = KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner());
                     while let Ok(event) = keys.try_recv() {
                         if matches!(event, Event::Key(_) | Event::Paste(_)) {
@@ -13430,11 +13440,9 @@ impl App {
                     true => lines,
                     false => transcript::with_quotes(lines, quotes, prose),
                 };
-                // Said out loud: its band's last row says so.
-                if self.spoken_nodes.contains(&node)
-                    && let Some(last) = lines.last_mut()
-                {
-                    *last = transcript::spoken_row(prose);
+                // Said out loud: its last row of words says so.
+                if self.spoken_nodes.contains(&node) {
+                    transcript::spoken(&mut lines, prose);
                 }
                 let count = lines.len();
                 self.commit(lines);
@@ -18217,7 +18225,6 @@ impl App {
         let listed: Vec<(&'static str, &'static str)> = (COMMANDS.iter())
             .filter(|(name, _)| *name != "/resume" || self.paused.is_some())
             .filter(|(name, _)| *name != "/pin" || self.options.side.is_none())
-            .filter(|(name, _)| *name != "/voice" || self.options.side.is_none())
             .map(|&(name, about)| match name {
                 "/zen" if self.zen.is_some() => (name, ZEN_ENDS),
                 "/voice" if self.voice.is_some() => (name, VOICE_ENDS),
@@ -19162,7 +19169,10 @@ impl App {
 
     /// Every key Sonny takes, beside the conversation.
     fn shortcuts(&mut self) {
-        let rows = SHORTCUTS;
+        // `f9` only while voice is on, the one time it does anything.
+        let rows: Vec<(&str, &str)> = (SHORTCUTS.into_iter())
+            .filter(|(key, _)| *key != "f9" || self.voice.is_some())
+            .collect();
         let width = rows.iter().map(|(key, _)| key.width()).max().unwrap_or(0);
         let lines = rows
             .iter()
@@ -19634,6 +19644,8 @@ impl App {
                     Wrote::NoteClosed(id, sent.err().map(|error| error.to_string()))
                 });
             }
+            // The footer's voice: what f9 does.
+            "voice" => self.voice_mute(),
             "status" if self.options.side.is_none() => self.status().await,
             "projects" if self.projects_here() => self.open_projects().await,
             "projects" => {}
@@ -20019,6 +20031,18 @@ impl App {
             return;
         }
         self.heard = true;
+        // While voice is on, f9 shuts the microphone and again opens it,
+        // whatever is typed and whoever has the keys, the pane too: a
+        // microphone must shut from anywhere. It types nothing.
+        if let Event::Key(pressed) = &event
+            && pressed.code == KeyCode::F(9)
+            && self.voice.is_some()
+        {
+            if pressed.kind == KeyEventKind::Press {
+                self.voice_mute();
+            }
+            return;
+        }
         // The person moved on: a landing still under way does not take
         // the view from them later. A key that lands sets one anew.
         if (used(&event) && !matches!(event, Event::FocusGained)) || is_wheel(&event) {
@@ -20535,9 +20559,6 @@ impl App {
                     // keeps Alt for itself: x as in xhigh.
                     KeyCode::Char('t') if alt => self.boost_step(),
                     KeyCode::Char('x') if ctrl => self.boost_step(),
-                    // The microphone cut, or opened again, while /voice
-                    // is on: s as in silence.
-                    KeyCode::Char('s') if ctrl => self.voice_mute(),
                     // With nothing typed, ? shows the keys, as it does in
                     // Codex and Claude Code.
                     KeyCode::Char('?')
@@ -20912,9 +20933,6 @@ impl App {
         {
             self.input.clear();
             match rest.trim() {
-                _ if self.options.side.is_some() => {
-                    self.notice = Some("/voice is for the agent itself, not a side chat".into())
-                }
                 "" => self.voice_toggle(),
                 "mute" => self.voice_mute(),
                 _ => self.notice = Some("/voice takes mute, or nothing".into()),
@@ -22309,10 +22327,13 @@ impl App {
                 return;
             }
         };
-        match voice::Voice::start(&config) {
+        let here = std::path::Path::new(&self.workspace);
+        let started = voice::instructions(here, &config.profile)
+            .and_then(|lines| voice::Voice::start(&config, &lines, &self.bot));
+        match started {
             Ok(voice) => {
                 self.voice = Some(voice);
-                self.notice = Some("voice on: talk to the agent; /voice again ends it".into());
+                self.notice = Some("voice on · f9 mute".into());
                 // What the voice says first: the last reply, then what
                 // waits on the person.
                 if let Some(voice) = &self.voice
@@ -22326,7 +22347,26 @@ impl App {
         }
     }
 
-    /// The microphone cut while voice is on, or opened again.
+    /// Going to another agent: voice goes where typing goes, on, to the
+    /// window that opens in this one's place.
+    fn voice_leaves(&mut self) {
+        if let Some(voice) = self.voice.take() {
+            voice.leave();
+        }
+    }
+
+    /// Voice the window before had on, this window's agent's now: what it
+    /// waits on is told as the loop goes, and the composer names who it
+    /// talks to.
+    fn voice_comes(&mut self) {
+        if let Some(mut voice) = voice::Voice::left() {
+            voice.reply = None;
+            self.voice = Some(voice);
+        }
+    }
+
+    /// The microphone shut while voice is on, or opened again: the
+    /// footer's part says which.
     fn voice_mute(&mut self) {
         let Some(voice) = &mut self.voice else {
             self.notice = Some("voice is off; /voice starts it".into());
@@ -22334,18 +22374,11 @@ impl App {
         };
         let muted = !voice.muted;
         voice.mute(muted);
-        self.notice = Some(
-            match muted {
-                true => "microphone muted; ctrl+s opens it",
-                false => "microphone on",
-            }
-            .into(),
-        );
     }
 
     /// What the voice helper said: `None` once it can say no more.
     fn voice_came(&mut self, came: Option<voice::Came>) {
-        let came = came.unwrap_or_else(|| voice::Came::Ended("gone".into()));
+        let came = came.unwrap_or_else(|| voice::Came::Ended("gone".into(), None));
         match came {
             voice::Came::State(state) => {
                 if let Some(voice) = &mut self.voice {
@@ -22365,13 +22398,19 @@ impl App {
                 }
             }
             voice::Came::Error { code, detail } => {
-                self.notice = Some(voice::error_notice(&code, &detail));
+                let host = link::this_machine();
+                self.notice = Some(voice::error_notice(&code, &detail, &host));
             }
-            voice::Came::Ended(reason) => {
+            voice::Came::Ended(reason, to) => {
                 self.voice = None;
                 match reason.as_str() {
-                    "moved" => self.notice = Some("voice moved to another window".into()),
-                    "gone" => self.notice = Some(format!("voice ended: {} quit", voice::HELPER)),
+                    "moved" => {
+                        let to = to.as_deref().map_or("another window".into(), spoken);
+                        self.notice = Some(format!("voice moved to {to}"));
+                    }
+                    "gone" => {
+                        self.notice = Some(format!("✗ voice stopped: {} quit", voice::HELPER))
+                    }
                     // An error said why as it came; a stop was asked for.
                     _ => {}
                 }
@@ -26495,7 +26534,7 @@ impl App {
             return Line::from(aside);
         }
         match &self.notice {
-            Some(notice) => Line::from(Span::raw(notice.clone())),
+            Some(notice) => Line::from(notice_spans(notice)),
             None => Line::default(),
         }
     }
@@ -26555,7 +26594,7 @@ impl App {
         // steer that failed), which its end clears.
         if let Some(notice) = notice {
             spans.push(Span::raw(" · ").dim());
-            spans.push(Span::raw(notice));
+            spans.extend(notice_spans(&notice));
         }
         Line::from(spans)
     }
@@ -26629,15 +26668,19 @@ impl App {
     fn footer(&self, width: usize) -> (Line<'static>, Vec<(std::ops::Range<u16>, &'static str)>) {
         use footer::{Item, Slot};
         let mut items = Vec::new();
-        // Voice first, while it is on: an open microphone in the text's own
-        // weight, as full access is, since nothing holds it back.
+        // Voice first, while it is on, in words with no mark: the state's
+        // word in `you` while the microphone is open, as on the person's
+        // `›`, the one hue here on what asks nothing, since an open
+        // microphone must not be missed; muted like the row otherwise. A
+        // click on it does what f9 does.
         if let Some(voice) = &self.voice {
-            let word = Span::raw(format!("voice {}", voice.state.word()));
+            let word = Span::raw(voice.state.word());
             let word = match voice.state.open() {
-                true => word,
+                true => word.fg(Color::Magenta),
                 false => word.dim(),
             };
-            items.push(Item::new(Slot::Voice, vec![vec![word]]));
+            let forms = vec![vec![Span::raw("voice ").dim(), word]];
+            items.push(Item::new(Slot::Voice, forms).opens("voice"));
         }
         // The mode it runs in, unless it is Auto:
         // full access's mark in the text's own weight, as nothing holds
@@ -33589,7 +33632,7 @@ mod tests {
                 .collect()
         };
         let all = listed(&app);
-        assert_eq!(all.len(), 27);
+        assert_eq!(all.len(), 28);
         assert_eq!(
             all[0],
             ("/side", "Start a side chat with a copy of this agent")
@@ -33600,6 +33643,14 @@ mod tests {
         assert!(listed(&app).contains(&("/resume", "Let the agents go on")));
         app.zen = Some("the rounding".into());
         assert!(listed(&app).contains(&("/zen", ZEN_ENDS)));
+        // `/voice` after `/zen`, saying it stops voice while on.
+        let at = |all: &[(&str, &str)], name: &str| all.iter().position(|(n, _)| *n == name);
+        assert_eq!(at(&all, "/voice"), at(&all, "/zen").map(|zen| zen + 1));
+        assert!(all.contains(&("/voice", "Talk with this agent out loud")));
+        let (voice, _hears, _says) = mock_voice();
+        app.voice = Some(voice);
+        assert!(listed(&app).contains(&("/voice", VOICE_ENDS)));
+        assert_eq!(VOICE_ENDS, "Stop voice");
     }
 
     #[tokio::test]
@@ -47465,16 +47516,16 @@ mod tests {
         );
     }
 
-
     /// `/voice` over a helper of the test's own: what the window reads
     /// from it, and what it writes to it.
     fn mock_voice() -> (
         voice::Voice,
-        tokio::io::DuplexStream,
-        tokio::io::DuplexStream,
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
     ) {
-        let (window_reads, helper_says) = tokio::io::duplex(1 << 16);
-        let (helper_hears, window_writes) = tokio::io::duplex(1 << 16);
+        use std::os::unix::net::UnixStream;
+        let (window_reads, helper_says) = UnixStream::pair().unwrap();
+        let (helper_hears, window_writes) = UnixStream::pair().unwrap();
         (
             voice::Voice::over(window_reads, window_writes),
             helper_hears,
@@ -47484,10 +47535,14 @@ mod tests {
 
     /// The helper says each of `frames`, and the window takes them in as
     /// its loop does.
-    async fn helper_says(app: &mut App, says: &mut tokio::io::DuplexStream, frames: &[Value]) {
-        use tokio::io::AsyncWriteExt;
+    async fn helper_says(
+        app: &mut App,
+        says: &mut std::os::unix::net::UnixStream,
+        frames: &[Value],
+    ) {
+        use std::io::Write;
         for frame in frames {
-            says.write_all(&voice::frame(frame)).await.unwrap();
+            says.write_all(&voice::frame(frame)).unwrap();
         }
         for _ in frames {
             let came = app.voice.as_mut().unwrap().came.recv().await;
@@ -47496,16 +47551,14 @@ mod tests {
     }
 
     /// What the window told the helper next.
-    async fn told(hears: &mut tokio::io::DuplexStream) -> Value {
-        tokio::time::timeout(Duration::from_secs(5), voice::read_frame(hears))
-            .await
-            .expect("the window told the helper something")
-            .expect("a frame")
+    async fn told(hears: &mut std::os::unix::net::UnixStream) -> Value {
+        hears
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        voice::read_frame(hears).expect("the window told the helper something")
     }
 
-    fn submits(
-        seen: &Arc<std::sync::Mutex<Vec<Value>>>,
-    ) -> Vec<(String, String, Value)> {
+    fn submits(seen: &Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<(String, String, Value)> {
         (seen.lock().unwrap().iter())
             .filter(|asked| asked["op"] == "submit")
             .map(|asked| {
@@ -47571,8 +47624,28 @@ mod tests {
         let at = (rows.iter())
             .position(|row| row.contains("Run the tests, then ship it."))
             .unwrap_or_else(|| panic!("{rows:?}"));
-        assert!(rows[at + 1].trim_end().ends_with("spoken"), "{rows:?}");
-        assert_eq!(app.footer_line(80).to_string().split(" · ").next(), Some("voice listening"));
+        assert!(
+            rows[at]
+                .trim_end()
+                .ends_with("Run the tests, then ship it.  spoken"),
+            "{rows:?}"
+        );
+        let mark = (app.pending[at].spans.iter())
+            .find(|span| span.content == "spoken")
+            .expect("the word");
+        assert!(mark.style.add_modifier.contains(Modifier::DIM));
+        assert!(rows[at + 1].trim().is_empty(), "{rows:?}");
+        // The footer says it first, the state's word in `you` while the
+        // microphone is open.
+        let footer = app.footer_line(80);
+        assert_eq!(
+            footer.to_string().split(" · ").next(),
+            Some("voice listening")
+        );
+        let word = (footer.spans.iter())
+            .find(|span| span.content == "listening")
+            .expect("the state");
+        assert_eq!(word.style.fg, Some(Color::Magenta));
         // A send with nothing new heard sends nothing.
         helper_says(
             &mut app,
@@ -47580,7 +47653,10 @@ mod tests {
             &[json!({"type": "tool", "id": "t2", "name": "send", "input": {}})],
         )
         .await;
-        assert_eq!(told(&mut hears).await["content"], "nothing new was heard to send");
+        assert_eq!(
+            told(&mut hears).await["content"],
+            "nothing new was heard to send"
+        );
         assert_eq!(submits(&asked).len(), 1);
     }
 
@@ -47674,15 +47750,22 @@ mod tests {
         let client = daemon_answering(|_| json!({})).await;
         let mut app = app(client);
         app.bot = "b".into();
-        app.approvals = vec![json!({"bot": "b", "turn": 7, "call_id": "c1", "name": "write",
-            "arguments": {"path": "src/lib.rs"}})];
-        app.raised = vec![json!({"bot": "shop.fix", "turn": 3, "call_id": "c2", "name": "write",
-            "arguments": "{\"path\":\"notes.md\"}"})];
+        app.approvals = vec![
+            json!({"bot": "b", "turn": 7, "call_id": "c1", "name": "write",
+            "arguments": {"path": "src/lib.rs"}}),
+        ];
+        app.raised = vec![
+            json!({"bot": "shop.fix", "turn": 3, "call_id": "c2", "name": "write",
+            "arguments": "{\"path\":\"notes.md\"}"}),
+        ];
         let (voice, mut hears, _says) = mock_voice();
         app.voice = Some(voice);
         app.voice_tell();
         app.voice_tell();
-        assert_eq!(told(&mut hears).await["text"], "[approval] Wrote src/lib.rs");
+        assert_eq!(
+            told(&mut hears).await["text"],
+            "[approval] Wrote src/lib.rs"
+        );
         assert_eq!(
             told(&mut hears).await["text"],
             format!("[approval] Wrote notes.md (from {})", spoken("shop.fix"))
@@ -47720,43 +47803,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_mutes_by_key_and_command_and_says_when_it_moved() {
+    async fn voice_mutes_by_f9_command_and_click_from_anywhere_and_says_where_it_moved() {
         let client = daemon_answering(|_| json!({})).await;
         let mut app = app(client);
         let (voice, mut hears, mut says) = mock_voice();
         app.voice = Some(voice);
-        app.key(Event::Key(KeyEvent::new(
-            KeyCode::Char('s'),
-            KeyModifiers::CONTROL,
-        )))
-        .await;
+        let f9 = || Event::Key(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
+        // Whatever is typed, and with the keys in the pane: it types nothing.
+        app.input.set("fix it");
+        app.pane = Some(pane::Pane::margin());
+        app.pane_keys = true;
+        app.key(f9()).await;
         assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": true}));
+        assert_eq!(app.input.trim(), "fix it");
+        app.pane_keys = false;
         app.input.set("/voice mute");
         app.submit().await;
         assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": false}));
+        // A click on the footer's part does what f9 does.
+        app.press("voice").await;
+        assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": true}));
         helper_says(
             &mut app,
             &mut says,
             &[json!({"type": "state", "state": "muted"})],
         )
         .await;
-        assert!(app.footer_line(80).to_string().starts_with("voice muted"));
+        let footer = app.footer_line(80);
+        assert!(footer.to_string().starts_with("voice muted"), "{footer}");
+        let word = (footer.spans.iter())
+            .find(|span| span.content == "muted")
+            .expect("the state");
+        assert!(word.style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(app.notice, None);
+        // f9 is on the keys sheet while voice is on.
+        app.shortcuts();
+        let sheet = app.pane.as_ref().unwrap().card_text().join("\n");
+        assert!(sheet.contains("f9"), "{sheet}");
         // A newer /voice took the microphone.
         helper_says(
             &mut app,
             &mut says,
-            &[json!({"type": "ended", "reason": "moved"})],
+            &[json!({"type": "ended", "reason": "moved", "to": "shop.fix"})],
         )
         .await;
         assert!(app.voice.is_none());
-        assert_eq!(app.notice.as_deref(), Some("voice moved to another window"));
+        assert_eq!(
+            app.notice.as_deref(),
+            Some(format!("voice moved to {}", spoken("shop.fix")).as_str())
+        );
         assert!(!app.footer_line(80).to_string().contains("voice"));
-        app.key(Event::Key(KeyEvent::new(
-            KeyCode::Char('s'),
-            KeyModifiers::CONTROL,
-        )))
+        app.shortcuts();
+        assert!(
+            !app.pane
+                .as_ref()
+                .unwrap()
+                .card_text()
+                .join("\n")
+                .contains("f9")
+        );
+        app.input.set("/voice mute");
+        app.submit().await;
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("voice is off; /voice starts it")
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_stays_on_across_a_switch_and_talks_to_the_next_agent() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering(move |request| {
+            seen.lock().unwrap().push(request.clone());
+            json!({"message": 7, "turn": 7, "status": "accepted"})
+        })
         .await;
-        assert_eq!(app.notice.as_deref(), Some("voice is off; /voice starts it"));
+        let mut left = app(client.clone());
+        left.bot = "shop.lead".into();
+        let (voice, mut hears, mut says) = mock_voice();
+        left.voice = Some(voice);
+        left.voice_leaves();
+        assert!(left.voice.is_none());
+        drop(left);
+        // Nothing stopped it.
+        let mut next = app(client);
+        next.bot = "shop.fix".into();
+        next.voice_comes();
+        assert!(next.voice.is_some());
+        assert!(next.footer_line(80).to_string().starts_with("voice "));
+        helper_says(
+            &mut next,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Rename the flag."}),
+                json!({"type": "tool", "id": "t9", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        next.beside_done().await;
+        let sent: Vec<Value> = (asked.lock().unwrap().iter())
+            .filter(|asked| asked["op"] == "submit")
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0]["bot"].as_str(), sent[0]["prompt"].as_str()),
+            (Some("shop.fix"), Some("Rename the flag."))
+        );
+        assert_eq!(told(&mut hears).await["content"], "sent");
     }
 
     #[tokio::test]
@@ -47775,7 +47930,12 @@ mod tests {
         )
         .await;
         assert!(app.voice.is_none());
-        assert_eq!(app.notice.as_deref(), Some("voice: no microphone found"));
+        let notice = app.notice.clone().unwrap_or_default();
+        assert!(
+            notice.starts_with("✗ no microphone here: run sonny link "),
+            "{notice}"
+        );
+        assert_eq!(notice_spans(&notice)[0], Span::raw("✗ ").fg(Color::Red));
         let (voice, _hears, says) = mock_voice();
         app.voice = Some(voice);
         drop(says);
@@ -47784,7 +47944,7 @@ mod tests {
         assert!(app.voice.is_none());
         assert_eq!(
             app.notice.as_deref(),
-            Some("voice ended: sonny-voice quit")
+            Some("✗ voice stopped: sonny-voice quit")
         );
     }
 }
