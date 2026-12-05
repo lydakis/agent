@@ -635,6 +635,12 @@ impl Voice {
         let _ = self.out.send(frame(&value));
     }
 
+    /// The window went to `name`'s agent, voice still on: the voice model
+    /// is told who it talks with now.
+    pub fn name(&self, name: &str) {
+        self.write(json!({"type": "name", "name": name}));
+    }
+
     /// Text for the voice model, mid-session.
     pub fn inject(&self, text: String) {
         self.write(json!({"type": "inject", "text": text}));
@@ -1056,7 +1062,7 @@ mod tests {
         assert_eq!(start["silence"], "medium");
         assert_eq!(start["name"], "shop.lead");
         assert_eq!(start["audio"], "local");
-        assert_eq!(start["instructions"].as_str().unwrap().lines().count(), 6);
+        assert_eq!(start["instructions"].as_str().unwrap().lines().count(), 7);
         let names: Vec<&str> = (start["tools"].as_array().unwrap().iter())
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
@@ -1088,7 +1094,7 @@ mod tests {
         assert_eq!(start["voice"], "marin");
         assert_eq!(start["tools"], json!([]));
         assert!(!lines.contains("call "), "{lines}");
-        assert_eq!(lines.lines().count(), 5);
+        assert_eq!(lines.lines().count(), 6);
     }
 
     #[test]
@@ -1183,7 +1189,7 @@ mod tests {
             .1
             .trim()
             .to_owned();
-        assert_eq!(shipped.lines().count(), 6);
+        assert_eq!(shipped.lines().count(), 7);
         assert_eq!(
             instructions_in(folder, Some(home), "voice").unwrap(),
             shipped

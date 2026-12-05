@@ -233,6 +233,16 @@ impl Session {
             .send(&events::audio_input(&live.prompt, &live.audio, &b64));
     }
 
+    /// Text from the window, as the person's: sent now on the connection
+    /// in use, else kept for the next, and remembered for a handover.
+    fn told(&mut self, current: Option<&Live>, handing_over: bool, text: String) {
+        self.remember("USER", &text);
+        match current.filter(|_| !handing_over) {
+            Some(live) => self.inject(live, &text),
+            None => self.queued.push(text),
+        }
+    }
+
     fn inject(&mut self, live: &Live, text: &str) {
         let content = self.name("text");
         for event in events::text(&live.prompt, &content, "USER", true, text) {
@@ -325,12 +335,12 @@ impl Session {
                             self.show();
                         }
                     }
-                    FromWindow::Inject { text } => {
-                        self.remember("USER", &text);
-                        match (&current, &next) {
-                            (Some(live), None) => self.inject(live, &text),
-                            _ => self.queued.push(text),
-                        }
+                    FromWindow::Inject { text } => self.told(current.as_ref(), next.is_some(), text),
+                    // The window went to another agent: the voice model is
+                    // told who it talks with now, as it is told the window's
+                    // text.
+                    FromWindow::Name { name } => {
+                        self.told(current.as_ref(), next.is_some(), crate::frames::window_line(&name))
                     }
                     FromWindow::ToolResult { id, content } => {
                         let Some(generation) = self.pending.remove(&id) else { continue };
@@ -346,11 +356,8 @@ impl Session {
                     FromWindow::Start(_) => {
                         self.tell(ToWindow::error("protocol", "start was sent twice"));
                     }
-                    // The mic lock was left this window's name when taken;
-                    // only a later taker's name is ever read, so a new one
-                    // here changes nothing. Frames this helper doesn't know
-                    // are ignored.
-                    FromWindow::Name { .. } | FromWindow::Unknown => {}
+                    // Frames this helper doesn't know are ignored.
+                    FromWindow::Unknown => {}
                 },
                 heard = self.audio.from.recv() => match heard {
                     Some(FromAudio::Mic(frame)) => {

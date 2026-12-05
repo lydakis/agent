@@ -361,7 +361,21 @@ impl Live {
                             self.tell(ToWindow::error("protocol", "start was sent twice"));
                             vec![]
                         }
-                        FromWindow::Name { .. } | FromWindow::Unknown => vec![],
+                        // The window went to another agent: what it says
+                        // from now on answers no delegation made before, and
+                        // GPT-Live is told who it talks with, as Sonny's own
+                        // word rather than the agent's.
+                        FromWindow::Name { name } => {
+                            self.delegation = None;
+                            let line = crate::frames::window_line(&name);
+                            vec![json!({
+                                "type": "session.instructions.append",
+                                "event_id": self.event_id(),
+                                "delegation_id": null,
+                                "content": line,
+                            })]
+                        }
+                        FromWindow::Unknown => vec![],
                     };
                     match (socket.as_mut(), started) {
                         (Some(ws), true) => {

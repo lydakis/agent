@@ -22698,11 +22698,12 @@ impl App {
         }
     }
 
-    /// Voice the window before had on, this window's agent's now: what it
-    /// waits on is told as the loop goes, and the composer names who it
-    /// talks to.
+    /// Voice the window before had on, this window's agent's now: the
+    /// voice model is told so, what it waits on is told as the loop goes,
+    /// and the composer names who it talks to.
     fn voice_comes(&mut self) {
         if let Some(mut voice) = voice::Voice::left() {
+            voice.name(&spoken(&self.bot));
             voice.reply = None;
             self.voice_landed = voice.take_held();
             self.voice = Some(voice);
@@ -49005,6 +49006,11 @@ mod tests {
         next.voice_comes();
         assert!(next.voice.is_some());
         assert!(next.footer_line(80).to_string().starts_with("voice "));
+        // The voice model is told who it talks with now.
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "name", "name": spoken("shop.fix")})
+        );
         // A fork keeps its source's question IDs and takes its own
         // answers: its question is told anew, and the old number answers
         // nothing here.
