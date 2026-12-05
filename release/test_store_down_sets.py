@@ -115,6 +115,23 @@ class BackFromSets(unittest.TestCase):
         (pending,) = self.conn.execute("SELECT configure_pending FROM bots WHERE name='Other'").fetchone()
         self.assertEqual(json.loads(pending), {"approve": []})
 
+class SonnysRecord(unittest.TestCase):
+    def test_the_record_of_moving_onto_sets_loses_that_line_alone(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            record = os.path.join(folder, "state.sqlite.sonny-migrated")
+            with open(record, "w") as f:
+                f.write("cleanup-moved\ntool-sets\nstart-gone\n")
+            store_down.forget(record, "tool-sets")
+            with open(record) as f:
+                self.assertEqual(f.read(), "cleanup-moved\nstart-gone\n")
+            # None to forget, or no record: nothing changes.
+            store_down.forget(record, "tool-sets")
+            store_down.forget(os.path.join(folder, "missing"), "tool-sets")
+            self.assertFalse(os.path.exists(os.path.join(folder, "missing")))
+
+
 
 if __name__ == "__main__":
     unittest.main()

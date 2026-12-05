@@ -72,6 +72,9 @@ struct Options {
     providers_explicit: bool,
     tools_explicit: bool,
     tools: String,
+    /// `--without`: of the tools a new bot's creator passes on, those it
+    /// goes without, comma-separated.
+    without: Option<String>,
     /// A fork's allowed tools, comma-separated; empty allows none.
     allow: Option<String>,
     model: Option<String>,
@@ -188,6 +191,7 @@ fn parse(args: &[String]) -> Result<Options> {
         providers_from_config: false,
         providers_explicit: false,
         tools_explicit: false,
+        without: None,
         tools: String::new(),
         allow: None,
         model: None,
@@ -308,6 +312,7 @@ fn parse(args: &[String]) -> Result<Options> {
                         options.tools = value;
                         options.tools_explicit = true;
                     }
+                    "--without" => options.without = Some(value),
                     "--model" => options.model = Some(value),
                     "--profile" => options.profile = Some(value),
                     "--profile-name" => options.profile_name = Some(value),
@@ -1624,39 +1629,28 @@ fn author() -> Result<Value> {
     }
 }
 
-/// The tools a bot record declares, and passes to the bots it makes, that
-/// one of its gates holds back.
-fn held_declared(bot: &Value) -> Vec<&str> {
-    let gated = |name: &str| {
-        (bot["gates"].as_array().into_iter().flatten())
-            .any(|gate| (gate["tools"].as_array().into_iter().flatten()).any(|tool| tool == name))
+/// The client tools `maker` passes on to the bots it makes, by name: of
+/// those it has, none it keeps from them (`inherit` `false` or spent),
+/// nor those only a set it follows with `inherit: false` gives it. `sets`
+/// is the daemon's `sets` answer.
+fn passed_names(maker: &Value, sets: &Value) -> Vec<String> {
+    let follows = |set: &&Value| {
+        (maker["sets"].as_array().into_iter().flatten()).any(|name| *name == set["set"])
     };
-    // `false`, or no generations left, is kept from the bots it makes.
-    let passed =
-        |tool: &&Value| !matches!(&tool["inherit"], Value::Bool(false)) && tool["inherit"] != 0;
-    (bot["declared"].as_array().into_iter().flatten())
-        .filter(passed)
-        .filter_map(|tool| tool["name"].as_str())
-        .filter(|name| gated(name))
-        .collect()
-}
-
-/// The tools a client answers that `maker` passes on to the bots it
-/// makes: each a generation fewer, as the daemon passes them, and none it
-/// keeps from them.
-fn passed_on(maker: &Value) -> impl Iterator<Item = Value> + Clone + '_ {
+    // The tools of the sets it follows that are inherited, or not.
+    let held_by = |inherited: bool| -> Vec<&Value> {
+        (sets["sets"].as_array().into_iter().flatten())
+            .filter(follows)
+            .filter(|set| (set["inherit"] != false) == inherited)
+            .flat_map(|set| set["tools"].as_array().into_iter().flatten())
+            .collect()
+    };
+    let (kept, given) = (held_by(false), held_by(true));
     (maker["declared"].as_array().into_iter().flatten())
         .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0)
-        .map(|tool| {
-            let mut tool = tool.clone();
-            if let Some(left) = tool["inherit"].as_u64() {
-                tool["inherit"] = match left - 1 {
-                    0 => json!(false),
-                    left => json!(left),
-                };
-            }
-            tool
-        })
+        .filter(|tool| !kept.contains(&&tool["name"]) || given.contains(&&tool["name"]))
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// A `select` that goes without `taken` too: an exact list less those
@@ -1681,45 +1675,17 @@ pub(crate) fn going_without(select: &Value, taken: &[String]) -> Value {
     }
 }
 
-/// What a bot `maker` makes in a profile whose `disallowedTools` are
-/// `taken` declares when it names none: the tools `maker` passes on and
-/// may call, less those taken. None when none it passes on is taken, so
-/// the bot takes them as any bot does.
-pub(crate) fn passed_without(maker: &Value, taken: Option<&[String]>) -> Option<Vec<Value>> {
-    let allows = |tool: &Value| {
-        agent_client::policy::allows(taken, tool["name"].as_str().unwrap_or_default())
-    };
-    if passed_on(maker).all(|tool| allows(&tool)) {
-        return None;
-    }
-    let allowed = maker["allowed"].as_array();
-    Some(
-        passed_on(maker)
-            .filter(allows)
-            .filter(|tool| allowed.is_none_or(|allowed| allowed.contains(&tool["name"])))
-            .collect(),
-    )
-}
-
-/// `named` split into the daemon's tools and the tools `maker` declared
-/// that are named, as it passes them on.
-fn named_tools(named: &[String], maker: &Value) -> (Vec<String>, Vec<Value>) {
-    let passed = passed_on(maker);
-    let (mut tools, mut declare) = (Vec::new(), Vec::new());
-    for name in named {
-        match passed.clone().find(|tool| tool["name"] == name.as_str()) {
-            Some(tool)
-                if !declare
-                    .iter()
-                    .any(|had: &Value| had["name"] == name.as_str()) =>
-            {
-                declare.push(tool);
-            }
-            Some(_) => {}
-            None => tools.push(name.clone()),
-        }
-    }
-    (tools, declare)
+/// Of the tools `passed` on, those a bot with `select` gets.
+fn selected<'a>(passed: &'a [String], select: &Value) -> Vec<&'a String> {
+    let named =
+        |list: &Value, name: &str| (list.as_array().into_iter().flatten()).any(|had| had == name);
+    (passed.iter())
+        .filter(|name| match select {
+            Value::Null => true,
+            Value::Array(_) => named(select, name.as_str()),
+            _ => !named(&select["remove"], name.as_str()),
+        })
+        .collect()
 }
 
 /// Whether a bot record has a gate the `auto` approver answers: none for
@@ -1757,7 +1723,10 @@ fn require_approver(connection: &mut Connection) -> Result<()> {
 /// gated (`UNGATED`), for a person or a program to answer; `auto`
 /// leaves `read` ungated too. `never` asks for no gate and the setting
 /// that refuses what any gate it keeps would ask about.
-fn requested_gate(options: &Options, tools: &[String]) -> Result<Value> {
+/// The gate `options` ask for over `tools`; with `sets`, sets its
+/// creator's gates name, which it holds too, it is kept though no tool it
+/// has now is gated, for the tools those sets gain later.
+fn requested_gate(options: &Options, tools: &[String], sets: bool) -> Result<Value> {
     // The tools gated: --approve, or every tool but the ungated ones.
     let approve = |ungated: &[&str]| -> Result<Vec<String>> {
         let approve: Vec<String> = match &options.approve {
@@ -1787,13 +1756,13 @@ fn requested_gate(options: &Options, tools: &[String]) -> Result<Value> {
         "full" | "never" => Ok(json!({})),
         // A bot with only ungated tools has nothing to wait for.
         "manual" => Ok(match approve(&UNGATED)? {
-            approve if approve.is_empty() => json!({}),
+            approve if approve.is_empty() && !sets => json!({}),
             approve => json!({"approve":approve,"approver":"manual"}),
         }),
         // The same tools, answered by the approver serving `auto`, which
         // has until the expiry before the call is denied and the turn ends.
         "auto" => Ok(match approve(&AUTO_UNGATED)? {
-            approve if approve.is_empty() => json!({}),
+            approve if approve.is_empty() && !sets => json!({}),
             approve => json!({"approve":approve,"approver":"auto",
                 "approve_expire_ms":AUTO_EXPIRE_MS}),
         }),
@@ -2315,22 +2284,58 @@ fn run(options: &Options) -> Result<i32> {
         // None the role's disallowedTools takes away, whoever names it.
         let taken = role.as_ref().and_then(|r| r.disallowed_tools.clone());
         tools.retain(|tool| agent_client::policy::allows(taken.as_deref(), tool));
-        // --tools names every tool it gets: the daemon's and, of those its
-        // maker declared and passes on, the ones named. Without it, it gets
-        // every one its maker passes on the role leaves it.
-        let (tools, declare) = match (&created_by, options.tools_explicit) {
-            (Some(by), true) => {
+        let without: Option<Vec<String>> = (options.without.as_deref()).map(|list| {
+            (list.split(','))
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .chain(
+                    (taken.iter().flatten())
+                        .filter(|name| agent_runtime::tools::tool_name(name))
+                        .cloned(),
+                )
+                .collect()
+        });
+        // Its creator, and the client tools it passes on by name.
+        let maker = match &created_by {
+            Some(by) => {
                 let maker =
                     connection.request("inspect", json!({"bot": by, "bot_id": created_by_id}))?;
-                let (tools, declare) = named_tools(&tools, &maker);
-                (tools, Some(declare))
+                let sets = connection.request("sets", json!({}))?;
+                let passed = passed_names(&maker, &sets);
+                Some((maker, passed))
             }
-            (Some(by), false) if taken.is_some() => {
-                let maker =
-                    connection.request("inspect", json!({"bot": by, "bot_id": created_by_id}))?;
-                (tools, passed_without(&maker, taken.as_deref()))
+            None => None,
+        };
+        // --without: all its creator passes on but those. Else --tools
+        // names every tool it gets: the daemon's and, of those its creator
+        // passes on, the ones named, exactly. Else every one its creator
+        // passes on the role leaves it.
+        let (tools, select) = match (&maker, without, options.tools_explicit) {
+            (Some((maker, _)), Some(without), _) => {
+                (tools, Some(going_without(&maker["select"], &without)))
             }
-            _ => (tools, None),
+            (None, Some(without), _) => (tools, Some(going_without(&Value::Null, &without))),
+            (None, None, true) => (tools, None),
+            (Some((_, passed)), None, true) => {
+                let (named, tools): (Vec<String>, Vec<String>) =
+                    tools.into_iter().partition(|tool| passed.contains(tool));
+                (tools, Some(json!(named)))
+            }
+            // A profile's disallowedTools, by name: an entry that is no
+            // tool's name, such as a command pattern, takes none away.
+            (maker, None, false) => {
+                let named: Vec<String> = (taken.iter().flatten())
+                    .filter(|name| agent_runtime::tools::tool_name(name))
+                    .cloned()
+                    .collect();
+                let select = maker
+                    .as_ref()
+                    .map_or(&Value::Null, |(maker, _)| &maker["select"]);
+                (
+                    tools,
+                    (!named.is_empty()).then(|| going_without(select, &named)),
+                )
+            }
         };
         let mut settings = options.settings.clone();
         if let Some(speed) = speed {
@@ -2379,34 +2384,52 @@ fn run(options: &Options) -> Result<i32> {
             // The role it is composed in, or the one its client composed
             // it in, kept on the bot.
             "profile":options.profile.as_ref().or(options.profile_name.as_ref())});
-        if let Some(declare) = &declare {
-            create["declare"] = json!(declare);
+        if let Some(select) = &select {
+            create["select"] = select.clone();
         }
-        // Its gate asks for the tools it gets, those chosen of its maker's too.
-        let gated: Vec<String> = (tools.iter().cloned())
-            .chain(
-                (declare.iter().flatten())
-                    .filter_map(|tool| tool["name"].as_str().map(str::to_owned)),
-            )
-            .collect();
-        if let Value::Object(mut gate) = requested_gate(options, &gated)? {
-            // The tools its creator declared, which it inherits, held by
-            // its own gate too where its creator's gates hold them, so a
-            // gate it asks for beside its creator's reaches them as well.
-            if options.approve.is_none()
-                && gate.contains_key("approver")
-                && let Some(by) = &created_by
+        // Its gate asks for the tools it gets, those it takes of its
+        // creator's too.
+        let taken_on: Vec<String> = (maker.as_ref())
+            .map(|(_, passed)| {
+                let select = select.as_ref().unwrap_or(&Value::Null);
+                selected(passed, select).into_iter().cloned().collect()
+            })
+            .unwrap_or_default();
+        let gated: Vec<String> = tools.iter().chain(&taken_on).cloned().collect();
+        let gated_sets = (maker.as_ref()).is_some_and(|(maker, _)| {
+            (maker["gates"].as_array().into_iter().flatten())
+                .any(|gate| gate["sets"].as_array().is_some_and(|sets| !sets.is_empty()))
+        });
+        if let Value::Object(mut gate) = requested_gate(options, &gated, gated_sets)? {
+            // The tools it takes of its creator's, and the sets, that its
+            // creator's gates hold, held by its own gate too, so a gate it
+            // asks for beside its creator's reaches them as well: the sets
+            // whatever --approve names, as no list of tools names a tool a
+            // set gains later.
+            if gate.contains_key("approver")
+                && let Some((maker, _)) = &maker
             {
-                let maker =
-                    connection.request("inspect", json!({"bot": by, "bot_id": created_by_id}))?;
-                if let Some(Value::Array(approve)) = gate.get_mut("approve") {
-                    for name in held_declared(&maker) {
-                        let has = (declare.as_ref())
-                            .is_none_or(|declare| declare.iter().any(|tool| tool["name"] == name));
-                        if has && !approve.iter().any(|have| have == name) {
-                            approve.push(json!(name));
+                let gates = maker["gates"].as_array().into_iter().flatten();
+                if options.approve.is_none()
+                    && let Some(Value::Array(approve)) = gate.get_mut("approve")
+                {
+                    for name in (gates.clone())
+                        .flat_map(|gate| gate["tools"].as_array().into_iter().flatten())
+                        .filter(|name| taken_on.iter().any(|taken| *name == taken.as_str()))
+                    {
+                        if !approve.contains(name) {
+                            approve.push(name.clone());
                         }
                     }
+                }
+                let mut sets: Vec<Value> = Vec::new();
+                for name in gates.flat_map(|gate| gate["sets"].as_array().into_iter().flatten()) {
+                    if !sets.contains(name) {
+                        sets.push(name.clone());
+                    }
+                }
+                if !sets.is_empty() {
+                    gate.insert("approve_sets".into(), json!(sets));
                 }
             }
             // An approver first, so a gate nobody serves leaves no bot behind.
@@ -4393,16 +4416,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_made_bot_s_own_gate_holds_the_tools_it_inherits_as_its_creator_s_do() {
-        let maker = json!({"gates": [{"tag": "auto", "tools": ["shell", "start_task"]}],
-            "declared": [{"name": "start_task"}, {"name": "memory"}]});
-        assert_eq!(held_declared(&maker), ["start_task"]);
-        // One it keeps from the bots it makes is none of theirs to gate.
-        let kept = json!({"gates": [{"tag": "auto", "tools": ["new_project", "start_task"]}],
-            "declared": [{"name": "new_project", "inherit": false},
-                {"name": "start_task", "inherit": 2}]});
-        assert_eq!(held_declared(&kept), ["start_task"]);
-        assert!(held_declared(&json!({"declared": [{"name": "start_task"}]})).is_empty());
+    fn a_made_bot_takes_what_its_creator_passes_on_and_goes_without_those_taken() {
+        let sets = json!({"sets": [
+            {"set": "base", "tools": ["memory"], "inherit": true},
+            {"set": "lead", "tools": ["new_project"], "inherit": false}]});
+        let maker = json!({"sets": ["base", "lead"],
+            "declared": [{"name": "memory"}, {"name": "new_project"},
+                {"name": "start_task", "inherit": 2}, {"name": "secret", "inherit": false}]});
+        // Of a set not inherited nothing, nor a tool it keeps.
+        assert_eq!(passed_names(&maker, &sets), ["memory", "start_task"]);
+        let passed = passed_names(&maker, &sets);
+        let taken = ["start_task".to_owned()];
+        assert_eq!(
+            going_without(&Value::Null, &taken),
+            json!({"remove": ["start_task"]})
+        );
+        assert_eq!(
+            going_without(&json!({"remove": ["memory"]}), &taken),
+            json!({"remove": ["memory", "start_task"]})
+        );
+        assert_eq!(
+            going_without(&json!(["memory", "start_task"]), &taken),
+            json!(["memory"])
+        );
+        assert_eq!(selected(&passed, &Value::Null), ["memory", "start_task"]);
+        assert_eq!(
+            selected(&passed, &json!({"remove": ["memory"]})),
+            ["start_task"]
+        );
+        assert_eq!(selected(&passed, &json!(["memory"])), ["memory"]);
+        assert!(selected(&passed, &json!([])).is_empty());
     }
 
     #[test]
