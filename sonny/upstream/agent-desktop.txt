@@ -1,4 +1,4 @@
-# agent-desktop 1.0.2
+# agent-desktop 1.4.0
 batch --stop-on-error
 batch --timeout-ms
 check --timeout-ms
@@ -8,6 +8,7 @@ clipboard-get --format
 clipboard-get --out
 clipboard-set --file-url
 clipboard-set --image
+clipboard-set --stdin
 close-app --force
 collapse --timeout-ms
 command batch
@@ -42,6 +43,7 @@ command list-notifications
 command list-surfaces
 command list-windows
 command maximize
+command mcp
 command minimize
 command mouse-click
 command mouse-down
@@ -56,6 +58,15 @@ command press
 command resize-window
 command restore
 command right-click
+command sandbox
+command sandbox create
+command sandbox exec
+command sandbox install
+command sandbox list
+command sandbox rm
+command sandbox start
+command sandbox status
+command sandbox stop
 command screenshot
 command scroll
 command scroll-to
@@ -203,6 +214,7 @@ scroll --direction
 scroll --timeout-ms
 scroll-to --timeout-ms
 select --timeout-ms
+set-value --stdin
 set-value --timeout-ms
 snapshot --app
 snapshot --compact
@@ -218,6 +230,8 @@ snapshot --window-id
 snapshot -i
 toggle --timeout-ms
 triple-click --timeout-ms
+type --interval-ms
+type --stdin
 type --timeout-ms
 uncheck --timeout-ms
 wait --action
@@ -229,6 +243,7 @@ wait --menu
 wait --menu-closed
 wait --notification
 wait --predicate
+wait --surface
 wait --text
 wait --timeout
 wait --value

@@ -8,9 +8,9 @@
 //! `~/.agent` read-only to every sandbox and walls off `~/.agent/run`, so
 //! no agent can swap a program that runs as the person, and none is looked
 //! for anywhere an agent writes. What a program leaves running in that
-//! temporary folder, as agent-desktop leaves the host its commands go
-//! through and agent-browser its sessions, was started by Sonny from its
-//! copy and is reached by no sandboxed command.
+//! temporary folder, as agent-desktop leaves the helper that keeps what
+//! it put on the clipboard and agent-browser its sessions, was started by
+//! Sonny from its copy and is reached by no sandboxed command.
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -69,8 +69,8 @@ pub const PINS: [Pin; 2] = [
     },
     Pin {
         name: "agent-desktop",
-        version: "1.0.2",
-        integrity: "sha512-k2Qi3f0y1U60YaJOw1dob3EO55P/DuH4HK3WKdI9sMZLjVxpGZAzuG50rIWuIqS0JIVy07g+0pp9Of2JDjTX0w==",
+        version: "1.4.0",
+        integrity: "sha512-Etg1Djy8Ii+oSebkFtuGPi4IQpgpuI/KJYffl/un4pMJVo79NqEZ+wIzYudQGHyzUjLfzkSUbl/LSnbQpmYKlg==",
         natives: Natives::Own,
     },
 ];
@@ -324,7 +324,7 @@ fn integrity(path: &Path) -> Result<String, String> {
 }
 
 /// The temporary folder the programs run with, `run`, there and private:
-/// agent-desktop starts no host in a folder others could open.
+/// no program leaves a helper in a folder others could open.
 fn private(run: &Path) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(run)?;
