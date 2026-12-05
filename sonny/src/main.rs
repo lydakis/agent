@@ -27279,8 +27279,30 @@ impl App {
         let counts = self.counts.unwrap_or_default();
         // And those whose questions this window shows that `/status` has
         // no row for: other projects' agents under the leads it follows.
-        let past = self.waiting_past_status_of().len();
-        let (working, waiting) = (counts.working, counts.needs_you + past);
+        let past = self.waiting_past_status_of();
+        let away = self.elsewhere_waiting();
+        // Every open question counts, not each agent once: an agent's past
+        // its first, as many as this window lists of its, or as the
+        // store's one follow read them.
+        let read = (self.other_projects.as_ref())
+            .map(|(open, _)| open.waiting.borrow().more.clone())
+            .unwrap_or_default();
+        let mut more: HashMap<&str, usize> = HashMap::new();
+        for ask in &self.asks {
+            let bot = (ask.task.as_ref()).map_or(self.bot.as_str(), |task| task.bot.as_str());
+            more.entry(bot).and_modify(|more| *more += 1).or_insert(0);
+        }
+        for (bot, &read) in &read {
+            if self.status_bots.contains(bot) || past.contains(bot) {
+                let more = more.entry(bot).or_insert(0);
+                *more = read.max(*more);
+            }
+        }
+        let waiting = counts.needs_you + past.len() + more.values().sum::<usize>();
+        let elsewhere: usize = (away.agents.iter())
+            .map(|(_, bot)| 1 + read.get(bot).copied().unwrap_or(0))
+            .sum();
+        let working = counts.working;
         // Something new to answer beats the count a few times, reversed,
         // then it holds still (F12).
         let mut pulse = self.needs_pulse.get();
@@ -27349,7 +27371,6 @@ impl App {
         // muted arrow, then the count drawn as this project's. It is one
         // item, drawn whatever is typed; only its `?` beats, and it gives
         // way whole.
-        let elsewhere = self.elsewhere_waiting().agents.len();
         let mut pulse = self.elsewhere_pulse.get();
         pulse.see(elsewhere, Instant::now());
         self.elsewhere_pulse.set(pulse);
@@ -43506,6 +43527,65 @@ mod tests {
         });
         let text = app.footer(100).0.to_string();
         assert!(text.contains("? 3  ○ 2"), "{text}");
+    }
+
+    /// Every open question counts, here and elsewhere, not each agent
+    /// once: those this window lists, and as many as the store's one
+    /// follow read of an agent's.
+    #[tokio::test]
+    async fn the_footer_counts_every_open_question() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "calc.lead".into();
+        app.project = Some("calc".into());
+        let ask = |id: &str, task: Option<&str>| asks::Ask {
+            id: id.into(),
+            question: "Ship 2.4.0 today?".into(),
+            why: String::new(),
+            options: Vec::new(),
+            recommended: None,
+            unanswered: None,
+            deadline: None,
+            covers: None,
+            task: task.map(|bot| asks::Asker {
+                bot: bot.into(),
+                name: bot.into(),
+            }),
+        };
+        // The lead's three, a task's one; and one more of another task's
+        // the window does not list yet, which the follow read.
+        app.asks = vec![
+            ask("ask:2/o1", None),
+            ask("ask:3/t1", None),
+            ask("ask:4/h1", None),
+            ask("ask:2/p1", Some("calc.parser")),
+        ];
+        app.status_bots = ["calc.lead", "calc.parser", "calc.web"]
+            .map(str::to_owned)
+            .into();
+        app.counts = Some(status::Counts {
+            needs_you: 3,
+            ..Default::default()
+        });
+        let (open, tell) = elsewhere::Elsewhere::told("calc");
+        app.other_projects = Some((open, Instant::now()));
+        tell.send_replace(elsewhere::Shared {
+            order: [("calc".to_owned(), 0), ("shop".to_owned(), 1)].into(),
+            agents: vec![
+                (0, "calc".into(), "calc.lead".into()),
+                (0, "calc".into(), "calc.parser".into()),
+                (0, "calc".into(), "calc.web".into()),
+                (1, "shop".into(), "shop.lead".into()),
+            ],
+            more: [
+                ("calc.lead".to_owned(), 1),
+                ("calc.web".to_owned(), 1),
+                ("shop.lead".to_owned(), 2),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let text = app.footer(100).0.to_string();
+        assert!(text.ends_with("? 6  ← ? 3"), "{text}");
     }
 
     #[tokio::test]
