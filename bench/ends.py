@@ -27,8 +27,9 @@ is:
 `--voice` measures the low end's window with `/voice` on, over the
 stand-in helper `bench/voice_helper.py` (no audio, no model), which says
 `speaking` and `listening` by turns every VOICE_EVERY seconds (0.5 by
-default): the window's own numbers leave the helper out, which is
-measured apart.
+default), or with VOICE_LEVELS=talk tells the meter's levels over a talk
+that loops (VOICE_EVERY=0 and no VOICE_LEVELS: a silent room): the
+window's own numbers leave the helper out, which is measured apart.
 `--seed` keeps the stored agents from a first run (created by the daemon
 being measured when the file is missing) and copies it for each run.
 `--shim` (bench/held/slow_sync.c, built as bench.held_reads says) measures
@@ -382,6 +383,7 @@ def main():
         sonny = str(helpers / 'sonny')
         env['PATH'] = f'{helpers}:{env["PATH"]}'
         env['VOICE_EVERY'] = os.environ.get('VOICE_EVERY', '0.5')
+        env['VOICE_LEVELS'] = os.environ.get('VOICE_LEVELS', '')
     windows = Windows()
     stopping = threading.Event()
     threads = []

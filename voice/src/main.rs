@@ -11,6 +11,7 @@ mod devices;
 mod events;
 mod eventstream;
 mod frames;
+mod levels;
 mod lock;
 mod session;
 mod sonic;
