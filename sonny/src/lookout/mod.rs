@@ -583,11 +583,11 @@ fn unread(pending: &activity::Pending) -> activity::Read {
 /// never answers holds no task's end (#388).
 const READ_DEADLINE: Duration = Duration::from_secs(60);
 
-/// `pending` read as `read` reads it on a connection of `readers` that
-/// it has to itself, or by `READ_DEADLINE` without it. A read whose
-/// deadline comes while it waits for a connection is never sent; one
-/// already sent goes on to its end before its connection takes another,
-/// so no connection carries reads nobody waits for ahead of the next.
+/// `pending` read as `read` reads it on a connection of `readers` it has
+/// room on, or by `READ_DEADLINE` without it. A read whose deadline comes
+/// while it waits for room is never sent; one already sent keeps its room
+/// till its end, so no connection carries more reads nobody waits for
+/// than its `DEPTH` allows.
 async fn read_in_time(readers: &Arc<Readers>, pending: &activity::Pending) -> activity::Read {
     read_within(readers, pending, READ_DEADLINE).await
 }
@@ -860,32 +860,55 @@ async fn serve(settings: Settings) -> Result<(), String> {
 /// notes'. The daemon takes one read at a time from a session, in order,
 /// as a database serves one connection's queries, so a lookout reading
 /// every reply of a busy fleet on one connection would read them one by
-/// one; it keeps a pool, as a database client does, one connection for
-/// each reader the daemon keeps by default, and each read checks one out
-/// for itself, as HikariCP lends a connection: a read waits here for a
-/// free one, never at the daemon behind another. They last as long as
-/// the stream's connection: when it drops, the next takes new ones.
+/// one; it keeps a pool, as a database client does, and each read checks
+/// a connection out for itself: a read waits here, never at the daemon
+/// behind reads nobody waits for. A connection carries at most `DEPTH`
+/// reads at once, as Kafka bounds a connection's requests in flight and
+/// gRPC a connection's streams: the one the daemon serves and the next,
+/// sent so the daemon's reader never waits for the lookout between them.
+/// They last as long as the stream's connection: when it drops, the next
+/// takes new ones.
 struct Readers {
-    /// The connections no read holds now.
-    free: std::sync::Mutex<Vec<Arc<Client>>>,
-    /// One for each connection of the pool, held by the read that has it.
+    clients: Vec<Arc<Client>>,
+    /// How many reads each connection carries now.
+    carrying: std::sync::Mutex<Vec<usize>>,
+    /// `DEPTH` for each connection, held by the reads they carry.
     lendable: Arc<tokio::sync::Semaphore>,
     /// Each connection's events, kept while it lasts.
     _events: Vec<agent_client::Events>,
 }
 
-/// A connection of the pool, a read's alone until it is dropped.
+/// The reads a connection carries at most. With one, the daemon's reader
+/// waited from each answer till the lookout sent again, so a busy fleet's
+/// notes fell behind (10,000 agents: a note's delay p95 4.9 s, against
+/// 3.8 s with every read sent at once); with two, a read waits at the
+/// daemon behind at most one other.
+const DEPTH: usize = 2;
+
+/// How many connections the pool keeps: one for each reader the daemon
+/// keeps by default, as before; more would take the daemon's readers from
+/// the windows' reads.
+fn pool_size() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// A read's hold on a connection of the pool, given back when dropped.
 struct Lent {
     client: Arc<Client>,
+    at: usize,
     readers: Arc<Readers>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        // Back before its permit, which goes after this.
-        let mut free = self.readers.free.lock().unwrap_or_else(|e| e.into_inner());
-        free.push(self.client.clone());
+        // Given back before its permit, which goes after this.
+        let mut carrying = self
+            .readers
+            .carrying
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        carrying[self.at] -= 1;
     }
 }
 
@@ -893,7 +916,7 @@ impl Readers {
     /// A pool on `socket`, or of `main`, the stream's connection, when no
     /// other could be had.
     async fn connect(socket: &Path, main: Arc<Client>) -> Self {
-        let count = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let count = pool_size();
         let (mut pool, mut events) = (Vec::with_capacity(count), Vec::with_capacity(count));
         for _ in 0..count {
             match Client::connect(socket).await {
@@ -912,21 +935,34 @@ impl Readers {
 
     fn of(pool: Vec<Arc<Client>>, events: Vec<agent_client::Events>) -> Self {
         Self {
-            lendable: Arc::new(tokio::sync::Semaphore::new(pool.len())),
-            free: std::sync::Mutex::new(pool),
+            lendable: Arc::new(tokio::sync::Semaphore::new(pool.len() * DEPTH)),
+            carrying: std::sync::Mutex::new(vec![0; pool.len()]),
+            clients: pool,
             _events: events,
         }
     }
 
-    /// A connection no other read holds, once one is free: first come,
-    /// first lent.
+    /// Whether every connection carries `DEPTH` reads.
+    fn full(&self) -> bool {
+        self.lendable.available_permits() == 0
+    }
+
+    /// The connection carrying fewest reads, once one carries fewer than
+    /// `DEPTH`: first come, first lent.
     async fn checkout(self: &Arc<Self>) -> Lent {
         let permit = (self.lendable.clone().acquire_owned().await)
             .expect("the pool's permits are never closed");
-        let client = (self.free.lock().unwrap_or_else(|e| e.into_inner()).pop())
-            .expect("a permit holds a free connection");
+        let at = {
+            let mut carrying = self.carrying.lock().unwrap_or_else(|e| e.into_inner());
+            let at = (0..carrying.len())
+                .min_by_key(|&at| carrying[at])
+                .expect("a pool holds a connection");
+            carrying[at] += 1;
+            at
+        };
         Lent {
-            client,
+            client: self.clients[at].clone(),
+            at,
             readers: self.clone(),
             _permit: permit,
         }
@@ -1267,6 +1303,12 @@ impl Service {
         nudge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut reread: Option<Instant> = None;
         loop {
+            // Every connection full: the loop gives way, so reads answered
+            // meanwhile make room for the next before more events come, as
+            // a replay of thousands would otherwise keep them waiting.
+            if readers.full() {
+                tokio::task::yield_now().await;
+            }
             // Readable once the kernel queued a change in the follows folder.
             let follows = self.follows.as_ref().map(watch::Folder::ready);
             // The lookouts whose news may have changed: those an event
@@ -4808,12 +4850,21 @@ mod tests {
         }
     }
 
-    /// Each read has a reader connection to itself. One whose deadline
-    /// comes while it waits for a connection is never sent, so nothing
-    /// piles up at the daemon behind the read under way; once that read
-    /// ends, the next goes at once.
+    fn spawn_read(
+        readers: &Arc<Readers>,
+        task: &str,
+        within: Duration,
+    ) -> tokio::task::JoinHandle<activity::Read> {
+        let (readers, pending) = (readers.clone(), cut_pending(task));
+        tokio::spawn(async move { read_within(&readers, &pending, within).await })
+    }
+
+    /// A connection carries `DEPTH` reads at most: the one the daemon
+    /// serves and the next. One whose deadline comes while it waits for
+    /// room is never sent, so nothing more piles up at the daemon behind
+    /// the read under way; once that read ends, the next goes at once.
     #[tokio::test]
-    async fn a_read_waits_for_a_free_connection_and_one_out_of_time_is_never_sent() {
+    async fn a_read_waits_for_room_on_a_connection_and_one_out_of_time_is_never_sent() {
         let dir = test_dir("checkout");
         let socket = dir.join("agent.sock");
         let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
@@ -4822,20 +4873,23 @@ mod tests {
         standing(&socket, seen, gate.clone(), history(whole.clone()));
         let (client, events) = Client::connect(&socket).await.unwrap();
         let readers = Arc::new(Readers::of(vec![client], vec![events]));
-        // A read the daemon is slow to answer holds the connection.
-        let slow = tokio::spawn({
-            let readers = readers.clone();
-            async move { read_within(&readers, &cut_pending("slow"), Duration::from_secs(30)).await }
-        });
+        // A read the daemon is slow to answer, and the next behind it.
+        let slow = spawn_read(&readers, "slow", Duration::from_secs(30));
         let (_, first) = asked.recv().await.unwrap();
         assert_eq!(first["bot"], "slow");
-        // Another, out of time before the connection is free: never sent.
+        let behind = spawn_read(&readers, "slow", Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(readers.lendable.available_permits(), 0);
+        // Another, out of time before there is room: never sent.
         let late = read_within(&readers, &cut_pending("fast"), Duration::from_millis(200)).await;
         assert!(matches!(late, activity::Read::Cut(None)));
-        assert!(asked.try_recv().is_err());
-        // The slow one ends, and the connection takes the next.
-        gate.add_permits(2);
-        assert!(matches!(slow.await.unwrap(), activity::Read::Cut(Some(read)) if read == whole));
+        // The slow ones end, and the connection takes the next.
+        gate.add_permits(4);
+        for read in [slow, behind] {
+            assert!(
+                matches!(read.await.unwrap(), activity::Read::Cut(Some(read)) if read == whole)
+            );
+        }
         let next = read_within(&readers, &cut_pending("fast"), Duration::from_secs(30)).await;
         assert!(matches!(next, activity::Read::Cut(Some(read)) if read == whole));
         let bots: Vec<String> = std::iter::from_fn(|| asked.try_recv().ok())
@@ -4844,6 +4898,10 @@ mod tests {
         assert_eq!(
             bots,
             [
+                // The second read, sent behind the first, is served once
+                // the first's opening request was answered.
+                r#""slow" "history_nodes""#,
+                r#""slow" "history_items""#,
                 r#""slow" "history_items""#,
                 r#""fast" "history_nodes""#,
                 r#""fast" "history_items""#
@@ -4852,31 +4910,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A read out of time mid-flight is let go by the lookout, but its
-    /// connection takes no other read till the daemon answered it.
+    /// Reads out of time mid-flight are let go by the lookout, but they
+    /// keep their room on the connection till the daemon answered them:
+    /// the next waits in the lookout, not at the daemon.
     #[tokio::test]
-    async fn a_read_out_of_time_keeps_its_connection_till_it_is_answered() {
+    async fn a_read_out_of_time_keeps_its_room_till_it_is_answered() {
         let dir = test_dir("lent");
         let socket = dir.join("agent.sock");
-        let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let (seen, _asked) = tokio::sync::mpsc::unbounded_channel();
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         standing(&socket, seen, gate.clone(), history("{}".into()));
         let (client, events) = Client::connect(&socket).await.unwrap();
         let readers = Arc::new(Readers::of(vec![client], vec![events]));
-        let late = read_within(&readers, &cut_pending("slow"), Duration::from_millis(200)).await;
-        assert!(matches!(late, activity::Read::Cut(None)));
-        // The next waits for the connection, not at the daemon.
-        let next = tokio::spawn({
-            let readers = readers.clone();
-            async move { read_within(&readers, &cut_pending("fast"), Duration::from_secs(30)).await }
-        });
+        for _ in 0..DEPTH {
+            let late =
+                read_within(&readers, &cut_pending("slow"), Duration::from_millis(200)).await;
+            assert!(matches!(late, activity::Read::Cut(None)));
+        }
+        assert_eq!(readers.lendable.available_permits(), 0);
+        let next = spawn_read(&readers, "fast", Duration::from_secs(30));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let bots: Vec<String> = std::iter::from_fn(|| asked.try_recv().ok())
-            .map(|(_, request)| request["bot"].as_str().unwrap_or("").to_owned())
-            .collect();
-        assert_eq!(bots, ["slow"]);
-        gate.add_permits(2);
+        assert!(!next.is_finished());
+        gate.add_permits(2 * DEPTH);
         assert!(matches!(next.await.unwrap(), activity::Read::Cut(Some(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A read goes on the connection carrying fewest: a second connection
+    /// takes the next read before the first takes its second.
+    #[tokio::test]
+    async fn a_read_goes_on_the_connection_carrying_fewest() {
+        let dir = test_dir("fewest");
+        let socket = dir.join("agent.sock");
+        let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&socket, seen, gate.clone(), history("{}".into()));
+        let (one, its_events) = Client::connect(&socket).await.unwrap();
+        let (two, two_events) = Client::connect(&socket).await.unwrap();
+        let readers = Arc::new(Readers::of(vec![one, two], vec![its_events, two_events]));
+        let _first = spawn_read(&readers, "slow", Duration::from_secs(30));
+        let _second = spawn_read(&readers, "slow", Duration::from_secs(30));
+        let (a, _) = asked.recv().await.unwrap();
+        let (b, _) = asked.recv().await.unwrap();
+        assert_ne!(a, b);
+        gate.add_permits(4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5027,11 +5104,10 @@ mod tests {
         questions.sort();
         assert_eq!(questions, ["calc.lead", "ops.lead"]);
         // Not on a reader's connection either: the pool's came first.
-        let readers = std::thread::available_parallelism().map_or(1, |n| n.get());
         assert!(
             notes
                 .iter()
-                .all(|(connection, _)| *connection == readers + 1)
+                .all(|(connection, _)| *connection == pool_size() + 1)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
