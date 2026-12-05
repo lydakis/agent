@@ -84,6 +84,7 @@ fn own() -> Vec<Value> {
         crate::plan::tool(),
         crate::margin::tool(),
         crate::live::tool(),
+        crate::end_turn::tool(),
     ]
 }
 

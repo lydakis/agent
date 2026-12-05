@@ -4,7 +4,7 @@
 //! seconds. The lookout watches for whoever has a file and knows no leads:
 //! Sonny writes a lead's `tasks` subscription when it opens the lead's
 //! project (`lead`, `ensure`), and it lasts while the lead is closed.
-use agent_client::config::{COMMONS_SOURCE, LINKS_SOURCE, MEMORY_SOURCE};
+use agent_client::config::COMMONS_SOURCE;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -1189,7 +1189,7 @@ pub fn change(
         }
     }
     if let Some(sub) = add {
-        if !sub.sources.is_empty() {
+        if !sub.sources.is_empty() || !sub.tasks_of.is_empty() || !sub.agents.is_empty() {
             let tried = preview(store, subscriber, &sub);
             said["test"] = tried["test"].clone();
             if !tried["examples"].is_null() {
@@ -1582,12 +1582,51 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
         }
         events.extend(recent.events);
     }
+    // What the lookout heard of agents lately, as this follow would
+    // have heard it: each event once, though several lookouts heard it.
+    if !sub.tasks_of.is_empty() || !sub.agents.is_empty() {
+        let source = super::activity::SOURCE;
+        let names = |names: &Value| -> Vec<String> {
+            (names.as_array().into_iter().flatten())
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        };
+        let mut makers: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let recent = super::sources::recent_and(store, source, since, |kept| {
+            makers.push((names(&kept["makers"]), names(&kept["sides"])));
+        });
+        if let Some((from, held)) = recent.whole_from {
+            let held = crate::background::thousands(held as u64);
+            let plural = if held == "1" { "" } else { "s" };
+            let from = super::sources::clock(from);
+            kept_from.insert(
+                source.to_owned(),
+                json!(format!("{from} ({held} event{plural})")),
+            );
+        }
+        let mut seen = std::collections::HashSet::new();
+        for ((event, cut), (makers, sides)) in recent.events.into_iter().zip(&makers) {
+            if !seen.insert(super::activity::kept_key(&event)) {
+                continue;
+            }
+            if let Some(heard) = super::activity::as_heard(sub, subscriber, &event, makers, sides) {
+                events.push((heard, cut));
+            }
+        }
+    }
     events.sort_by_key(|(event, _)| event.at_ms);
     let (mut heard, mut steers, mut cut) = (0, 0, 0);
     let mut times = Vec::new();
     let mut newest = Vec::new();
     for (event, was_cut) in &events {
-        if event.from.as_deref() == Some(subscriber) || !sub.hears(event) {
+        // An agent's event was kept only where the follow watches its
+        // agent: its filter is all that is left to hear it by.
+        let hears = match event.source == super::activity::SOURCE && !event.lookout {
+            true => (sub.filter.as_ref())
+                .is_none_or(|filter| super::pattern::matches(filter, &event.fields)),
+            false => sub.hears(event),
+        };
+        if event.from.as_deref() == Some(subscriber) || !hears {
             continue;
         }
         heard += 1;
@@ -1637,23 +1676,14 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
             "{cut} of the events it heard were kept cut, which a filter may misjudge"
         ));
     }
-    // Sonny's own sources keep no recent log, as no bot does.
-    let untested: Vec<&str> = [
-        (!sub.tasks_of.is_empty() || !sub.agents.is_empty()).then_some("its agents"),
-        named.contains(&COMMONS_SOURCE).then_some("the commons"),
-        named.contains(&MEMORY_SOURCE).then_some("memory"),
-        named
-            .contains(&LINKS_SOURCE)
-            .then_some("the linked machines"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !untested.is_empty() {
-        tried["untested"] = json!(format!(
-            "{}: only what sources printed is kept to test on",
-            untested.join(" and ")
-        ));
+    // Each field what it heard had, with an example, newest first.
+    let fields = super::sources::heard_fields(newest.iter().rev().copied());
+    if !fields.is_empty() {
+        tried["fields"] = Value::Object(fields);
+    }
+    // The commons keeps no recent log: its threads are their members'.
+    if named.contains(&COMMONS_SOURCE) {
+        tried["untested"] = json!("the commons: only what sources printed is kept to test on");
     }
     let mut said = json!({"test": tried});
     if !examples.is_empty() {
@@ -2326,7 +2356,15 @@ mod tests {
         assert_eq!(test["notes"], 3, "{said}");
         assert_eq!(test["examples"][0]["text"], "build failed");
         assert_eq!(test["examples"].as_array().unwrap().len(), 3);
-        assert!(test["untested"].as_str().unwrap().contains("its agents"));
+        // Its agents kept nothing lately: they are tested on nothing, and
+        // untested is said only of what keeps nothing.
+        assert!(test.get("untested").is_none(), "{said}");
+        // Each field it heard, with an example from the newest.
+        assert_eq!(test["fields"]["status"], "string, as \"failed\"", "{said}");
+        assert_eq!(
+            test["fields"]["text"], "string, as \"build failed\"",
+            "{said}"
+        );
         assert!(said["examples"].as_str().is_some());
         assert!(read(&store, "shop.lead").is_empty());
         // A digest gathers what does not steer.
@@ -2365,9 +2403,11 @@ mod tests {
         assert_eq!(added["test"]["heard"], 3, "{added}");
         assert!(added["examples"].as_str().is_some());
         assert!(added.get("sources").is_none(), "{added}");
+        // One of agents alone is tested on what was kept of them: nothing.
         let quiet = json!({"name": "quiet", "agents": ["ci.*"]});
         let added = change(&store, "shop.lead", None, Some(&quiet), None, &sources).unwrap();
-        assert!(added.get("test").is_none(), "{added}");
+        assert_eq!(added["test"]["heard"], 0, "{added}");
+        assert!(added.get("examples").is_none(), "{added}");
         let listed = change(&store, "shop.lead", None, None, None, &sources).unwrap();
         assert_eq!(listed["follows"].as_array().unwrap().len(), 2);
         assert_eq!(listed["sources"][0]["name"], "ci");
@@ -2375,6 +2415,154 @@ mod tests {
         assert_eq!(gone["removed"], true);
         assert!(gone.get("follows").is_none(), "{gone}");
         assert!(gone.get("sources").is_none(), "{gone}");
+        let _ = std::fs::remove_dir_all(dir(&store));
+        let _ = std::fs::remove_dir_all(&sources_dir);
+    }
+
+    #[test]
+    fn a_test_of_agents_hears_what_the_lookout_kept_of_them() {
+        let store = std::env::temp_dir().join(format!("subs-test-agents-{}", std::process::id()));
+        let sources_dir = super::super::beside(&store, ".sources");
+        let _ = std::fs::remove_dir_all(&sources_dir);
+        let _ = std::fs::remove_dir_all(dir(&store));
+        let file = super::super::sources::recent_file(&sources_dir, super::super::activity::SOURCE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let now = super::super::epoch_ms() as u64;
+        // As the lookout keeps them: the event, and who made its task (of
+        // its asker, for an answer), nearest first.
+        let kept = |at: u64, id: &str, topic: &str, fields: Value, makers: &[&str]| {
+            json!({"source": "tasks", "id": id, "topic": topic, "text": fields["text"],
+                "from": format!("{topic} replied"), "at_ms": at, "seq": 0, "fields": fields,
+                "makers": makers})
+            .to_string()
+        };
+        let ended = |bot: &str, status: &str, asked_by: &str| {
+            json!({"type": "turn.ended", "bot": bot, "maker": "shop.lead", "from": bot, "turn": 3,
+                "text": format!("{bot} {status}"), "status": status, "done": false,
+                "asked_by": asked_by})
+        };
+        let lines = [
+            // Older than the day: gone.
+            kept(
+                now - 25 * 60 * 60 * 1000,
+                "shop.fix/1/ended",
+                "shop.fix",
+                ended("shop.fix", "failed", "shop.lead"),
+                &["shop.lead"],
+            ),
+            kept(
+                now - 50_000,
+                "shop.fix/3/ended",
+                "shop.fix",
+                ended("shop.fix", "failed", "shop.lead"),
+                &["shop.lead"],
+            ),
+            // Kept twice, as a restart may: heard once.
+            kept(
+                now - 50_000,
+                "shop.fix/3/ended",
+                "shop.fix",
+                ended("shop.fix", "failed", "shop.lead"),
+                &["shop.lead"],
+            ),
+            // A task of a task of the lead's.
+            kept(
+                now - 40_000,
+                "shop.fix.probe/2/ended",
+                "shop.fix.probe",
+                ended("shop.fix.probe", "completed", "shop.fix"),
+                &["shop.fix", "shop.lead"],
+            ),
+            // Another project's agent.
+            kept(
+                now - 30_000,
+                "web.ui/1/ended",
+                "web.ui",
+                ended("web.ui", "failed", "web.lead"),
+                &["web.lead"],
+            ),
+            // An answer to the probe's question: news on the nearest
+            // agent above it that a follow watches.
+            kept(
+                now - 20_000,
+                "web.lead/answered/shop.fix.probe/4",
+                "web.lead",
+                json!({"type": "answered", "bot": "web.lead", "from": "the person",
+                    "turn": 4, "text": "yes", "asker": "shop.fix.probe"}),
+                &["shop.fix", "shop.lead"],
+            ),
+        ];
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let test = |subscriber: &str, add: Value| tried(&store, subscriber, &add, &[]).unwrap();
+        // The lead's tasks and theirs, every one once; the answer to the
+        // probe it heard as written in the probe, not again.
+        let said = test("shop.lead", json!({"name": "t", "tasks_of": ["shop.lead"]}));
+        let tried_it = &said["test"];
+        assert_eq!(
+            (&tried_it["events"], &tried_it["heard"]),
+            (&json!(2), &json!(2)),
+            "{said}"
+        );
+        assert!(tried_it.get("untested").is_none(), "{said}");
+        assert!(said["examples"].as_str().is_some());
+        assert_eq!(tried_it["examples"][0]["topic"], "shop.fix.probe", "{said}");
+        assert_eq!(
+            tried_it["fields"]["asked_by"], "string, as \"shop.fix\"",
+            "{said}"
+        );
+        assert_eq!(tried_it["fields"]["done"], "boolean, as false", "{said}");
+        let fix = test("shop.fix", json!({"name": "t", "tasks_of": ["shop.lead"]}));
+        // Its own doings are no news to it.
+        assert_eq!(fix["test"]["heard"], 1, "{fix}");
+        // By name, an agent is watched alone, not its tasks: the answer to
+        // the probe is news on its maker, the nearest it watches.
+        let named = test("shop.lead", json!({"name": "t", "agents": ["shop.fix"]}));
+        assert_eq!(named["test"]["heard"], 2, "{named}");
+        assert_eq!(named["test"]["examples"][0]["topic"], "shop.fix", "{named}");
+        assert_eq!(
+            named["test"]["fields"]["asker"], "string, as \"shop.fix.probe\"",
+            "{named}"
+        );
+        // Who asked for a turn is `you` to the one who did.
+        let mine = test(
+            "shop.lead",
+            json!({"name": "t", "agents": ["shop.fix"],
+            "filter": {"asked_by": ["you"]}}),
+        );
+        assert_eq!(mine["test"]["heard"], 1, "{mine}");
+        // Who watches the asker heard the answer as it was written.
+        let probe = test(
+            "web.lead",
+            json!({"name": "t", "agents": ["shop.fix.probe"]}),
+        );
+        assert_eq!(probe["test"]["heard"], 1, "{probe}");
+        assert_eq!(
+            probe["test"]["fields"]["type"], "string, as \"turn.ended\"",
+            "{probe}"
+        );
+        // A filter hears what it matches, of every agent it watches.
+        let failed = test(
+            "ops.lead",
+            json!({"name": "t", "agents": ["*"],
+            "filter": {"type": ["turn.ended"], "status": ["failed"]}}),
+        );
+        assert_eq!(failed["test"]["heard"], 2, "{failed}");
+        assert_eq!(failed["test"]["events"], 3, "{failed}");
+        // An agent not kept is heard in nothing.
+        let none = test("shop.lead", json!({"name": "t", "agents": ["ops.*"]}));
+        assert_eq!(none["test"]["heard"], 0, "{none}");
+        assert!(none["test"].get("fields").is_none(), "{none}");
+        // Adding a follow of agents answers with the same test.
+        let added = change(
+            &store,
+            "shop.lead",
+            None,
+            Some(&json!({"name": "t", "tasks_of": ["shop.lead"]})),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(added["test"]["heard"], 2, "{added}");
         let _ = std::fs::remove_dir_all(dir(&store));
         let _ = std::fs::remove_dir_all(&sources_dir);
     }

@@ -1,0 +1,843 @@
+//! The session against a stand-in Sonic: an HTTP/2 server that speaks the
+//! event-stream protocol, checks every event's signature in its chain, and
+//! answers as a test scripts it, with synthetic audio for the mic.
+use crate::audio::{AudioEnd, AudioLink, FromAudio, MIC_FRAME, ToAudio};
+use crate::eventstream::{self, Decoder, Value as Header};
+use crate::frames::{Ended, FromWindow, Silence, Start, State, ToWindow, Tool};
+use crate::session::{Outcome, Session, Timing};
+use crate::sonic::{self, Endpoint};
+use agent_client::aws::{Aws, Keys};
+use base64::Engine;
+use bytes::Bytes;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::sync::mpsc;
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+fn keys() -> Keys {
+    Keys::new(
+        "AKIDEXAMPLE".into(),
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
+        None,
+    )
+}
+
+/// One connection the stand-in took.
+struct Taken {
+    path: String,
+    /// The input events, in order, as JSON.
+    events: mpsc::UnboundedReceiver<Value>,
+    /// Output events to send; `None` ends the response.
+    say: mpsc::UnboundedSender<Option<Value>>,
+    /// Whether the client ended its stream with the signed empty message.
+    ended: Arc<AtomicUsize>,
+}
+
+impl Taken {
+    async fn next(&mut self) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+            .await
+            .expect("an event in time")
+            .expect("the stream still open")
+    }
+
+    /// The next event that is not mic audio.
+    async fn next_not_audio(&mut self) -> Value {
+        loop {
+            let event = self.next().await;
+            if event["event"].get("audioInput").is_none() {
+                return event;
+            }
+        }
+    }
+
+    fn say(&self, event: Value) {
+        self.say.send(Some(json!({"event": event}))).unwrap();
+    }
+}
+
+struct Mock {
+    port: u16,
+    taken: mpsc::UnboundedReceiver<Taken>,
+    bad_signatures: Arc<AtomicUsize>,
+}
+
+impl Mock {
+    async fn take(&mut self) -> Taken {
+        tokio::time::timeout(Duration::from_secs(5), self.taken.recv())
+            .await
+            .expect("a connection in time")
+            .unwrap()
+    }
+}
+
+/// A stand-in Sonic. `refuse` answers every request with that status and
+/// error type instead.
+async fn mock(refuse: Option<(u16, &'static str)>) -> Mock {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (taken_tx, taken) = mpsc::unbounded_channel();
+    let bad = Arc::new(AtomicUsize::new(0));
+    let bad_signatures = Arc::clone(&bad);
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let taken_tx = taken_tx.clone();
+            let bad = Arc::clone(&bad);
+            tokio::spawn(async move {
+                let mut h2 = h2::server::handshake(socket).await.unwrap();
+                while let Some(Ok((request, mut respond))) = h2.accept().await {
+                    if let Some((status, kind)) = refuse {
+                        let response = http::Response::builder()
+                            .status(status)
+                            .header(
+                                "x-amzn-errortype",
+                                format!("{kind}:http://internal.amazon.com/coral/"),
+                            )
+                            .body(())
+                            .unwrap();
+                        respond.send_response(response, true).unwrap();
+                        continue;
+                    }
+                    let path = request.uri().path().to_owned();
+                    let auth = request.headers()["authorization"]
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    assert_eq!(
+                        request.headers()["content-type"],
+                        "application/vnd.amazon.eventstream"
+                    );
+                    let seed = auth.rsplit("Signature=").next().unwrap().to_owned();
+                    let (events_tx, events) = mpsc::unbounded_channel();
+                    let (say, mut said) = mpsc::unbounded_channel::<Option<Value>>();
+                    let ended = Arc::new(AtomicUsize::new(0));
+                    taken_tx
+                        .send(Taken {
+                            path,
+                            events,
+                            say: say.clone(),
+                            ended: Arc::clone(&ended),
+                        })
+                        .unwrap();
+                    let mut body = request.into_body();
+                    let bad = Arc::clone(&bad);
+                    let end_response = say.clone();
+                    tokio::spawn(async move {
+                        let aws = Aws::fixed("us-east-1", "bedrock", keys());
+                        let mut prior = seed;
+                        let mut decoder = Decoder::default();
+                        while let Some(Ok(bytes)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(bytes.len());
+                            decoder.push(&bytes);
+                            while let Ok(Some(outer)) = decoder.next() {
+                                let Some(Header::Timestamp(ms)) = outer.header(":date").cloned()
+                                else {
+                                    bad.fetch_add(1, Ordering::SeqCst);
+                                    continue;
+                                };
+                                let date = eventstream::encode_headers(&[(
+                                    ":date".into(),
+                                    Header::Timestamp(ms),
+                                )]);
+                                let at = UNIX_EPOCH + Duration::from_millis(ms as u64);
+                                let want =
+                                    aws.sign_event(&keys(), at, &prior, &date, &outer.payload);
+                                let got = match outer.header(":chunk-signature") {
+                                    Some(Header::Bytes(bytes)) => {
+                                        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                                    }
+                                    _ => String::new(),
+                                };
+                                if got != want {
+                                    bad.fetch_add(1, Ordering::SeqCst);
+                                }
+                                prior = want;
+                                if outer.payload.is_empty() {
+                                    // Sonic ends its side once the client has.
+                                    ended.fetch_add(1, Ordering::SeqCst);
+                                    let _ = end_response.send(None);
+                                    continue;
+                                }
+                                let mut inner = Decoder::default();
+                                inner.push(&outer.payload);
+                                let inner = inner.next().unwrap().unwrap();
+                                let chunk: Value = serde_json::from_slice(&inner.payload).unwrap();
+                                let json = B64.decode(chunk["bytes"].as_str().unwrap()).unwrap();
+                                let _ = events_tx.send(serde_json::from_slice(&json).unwrap());
+                            }
+                        }
+                    });
+                    let response = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send = respond.send_response(response, false).unwrap();
+                    tokio::spawn(async move {
+                        while let Some(event) = said.recv().await {
+                            let Some(event) = event else {
+                                let _ = send.send_data(Bytes::new(), true);
+                                return;
+                            };
+                            let bytes = B64.encode(event.to_string());
+                            let message = eventstream::Message {
+                                headers: vec![
+                                    (":message-type".into(), Header::String("event".into())),
+                                    (":event-type".into(), Header::String("chunk".into())),
+                                    (
+                                        ":content-type".into(),
+                                        Header::String("application/json".into()),
+                                    ),
+                                ],
+                                payload: json!({"bytes": bytes}).to_string().into_bytes(),
+                            };
+                            if send
+                                .send_data(Bytes::from(message.encode()), false)
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+    Mock {
+        port,
+        taken,
+        bad_signatures,
+    }
+}
+
+fn start() -> Start {
+    Start {
+        protocol: 1,
+        model: "amazon.nova-2-5-sonic".into(),
+        region: Some("us-east-1".into()),
+        voice: "matthew".into(),
+        silence: Silence::Medium,
+        name: Some("lead".into()),
+        instructions: "You are the voice of the agent in this window.".into(),
+        tools: vec![Tool {
+            name: "send".into(),
+            description: "Gives the agent the person's own words.".into(),
+            input_schema: json!({"type": "object", "properties": {}}),
+        }],
+        audio: json!("local"),
+    }
+}
+
+struct Run {
+    window: mpsc::UnboundedSender<FromWindow>,
+    seen: mpsc::UnboundedReceiver<ToWindow>,
+    audio: AudioEnd,
+    done: tokio::task::JoinHandle<Outcome>,
+}
+
+impl Run {
+    async fn seen(&mut self) -> ToWindow {
+        tokio::time::timeout(Duration::from_secs(5), self.seen.recv())
+            .await
+            .expect("a frame in time")
+            .expect("the session still running")
+    }
+
+    async fn heard_by_audio(&mut self) -> ToAudio {
+        tokio::time::timeout(Duration::from_secs(5), self.audio.from.recv())
+            .await
+            .expect("audio in time")
+            .unwrap()
+    }
+
+    async fn mic(&self, sample: i16) {
+        self.audio
+            .to
+            .send(FromAudio::Mic(vec![sample; MIC_FRAME]))
+            .await
+            .unwrap();
+    }
+}
+
+fn run(mock: &Mock, timing: Timing) -> Run {
+    let endpoint = Endpoint {
+        base: url::Url::parse(&format!("http://127.0.0.1:{}", mock.port)).unwrap(),
+        http: sonic::client().unwrap(),
+        aws: Arc::new(Aws::fixed("us-east-1", "bedrock", keys())),
+    };
+    let (link, audio): (AudioLink, AudioEnd) = AudioLink::pair(64);
+    let (seen_tx, seen) = mpsc::unbounded_channel();
+    let (window, window_rx) = mpsc::unbounded_channel();
+    let session = Session::new(start(), Arc::new(endpoint), timing, seen_tx, link);
+    let done = tokio::spawn(session.run(window_rx));
+    Run {
+        window,
+        seen,
+        audio,
+        done,
+    }
+}
+
+fn kind(event: &Value) -> &str {
+    event["event"].as_object().unwrap().keys().next().unwrap()
+}
+
+/// Reads the setup a new connection gets, through its audio block.
+async fn setup(taken: &mut Taken) -> Vec<Value> {
+    let mut events = Vec::new();
+    loop {
+        let event = taken.next().await;
+        let audio = event["event"]["contentStart"]["type"] == "AUDIO";
+        events.push(event);
+        if audio {
+            return events;
+        }
+    }
+}
+
+fn user_final(taken: &Taken, id: &str) {
+    taken.say(
+        json!({"contentStart": {"contentId": id, "type": "TEXT", "role": "USER",
+        "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
+    );
+}
+
+#[tokio::test]
+async fn a_session_sets_up_as_sonic_documents_streams_the_mic_and_signs_every_event() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Connecting
+        }
+    );
+    // Words said while it connects are kept and go in once it has.
+    run.mic(7).await;
+    let mut taken = mock.take().await;
+    assert_eq!(
+        taken.path,
+        "/model/amazon.nova-2-5-sonic/invoke-with-bidirectional-stream"
+    );
+    let events = setup(&mut taken).await;
+    let kinds: Vec<&str> = events.iter().map(kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "sessionStart",
+            "promptStart",
+            "contentStart",
+            "textInput",
+            "contentEnd",
+            "contentStart"
+        ]
+    );
+    assert_eq!(
+        events[0]["event"]["sessionStart"]["turnDetectionConfiguration"]["endpointingSensitivity"],
+        "MEDIUM"
+    );
+    let prompt = &events[1]["event"]["promptStart"];
+    assert_eq!(prompt["audioOutputConfiguration"]["voiceId"], "matthew");
+    assert_eq!(
+        prompt["toolConfiguration"]["tools"][0]["toolSpec"]["name"],
+        "send"
+    );
+    assert_eq!(events[2]["event"]["contentStart"]["role"], "SYSTEM");
+    assert_eq!(
+        events[3]["event"]["textInput"]["content"],
+        start().instructions
+    );
+    let audio = &events[5]["event"]["contentStart"];
+    assert_eq!(audio["audioInputConfiguration"]["sampleRateHertz"], 16000);
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    let first = taken.next().await;
+    let samples = B64
+        .decode(first["event"]["audioInput"]["content"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(crate::audio::from_bytes(&samples), vec![7; MIC_FRAME]);
+    run.mic(9).await;
+    let next = taken.next().await;
+    assert_eq!(
+        next["event"]["audioInput"]["contentName"],
+        audio["contentName"]
+    );
+    run.window.send(FromWindow::Stop).unwrap();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Ended {
+            reason: Ended::Stopped,
+            to: None
+        }
+    );
+    assert_eq!(run.done.await.unwrap(), Outcome::Stopped);
+    let closing: Vec<String> = [taken.next().await, taken.next().await, taken.next().await]
+        .iter()
+        .map(|e| kind(e).to_owned())
+        .collect();
+    assert_eq!(closing, ["contentEnd", "promptEnd", "sessionEnd"]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(taken.ended.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.bad_signatures.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_tool_call_waits_for_the_words_that_led_to_it_and_its_result_goes_back() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut taken = mock.take().await;
+    setup(&mut taken).await;
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Connecting
+        }
+    );
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    // A speculative transcript, then the tool call, then the final words.
+    taken.say(
+        json!({"contentStart": {"contentId": "s", "type": "TEXT", "role": "USER",
+        "additionalModelFields": "{\"generationStage\":\"SPECULATIVE\"}"}}),
+    );
+    taken.say(json!({"textOutput": {"contentId": "s", "role": "USER", "content": "run the tes"}}));
+    taken.say(
+        json!({"contentEnd": {"contentId": "s", "type": "TEXT", "stopReason": "PARTIAL_TURN"}}),
+    );
+    taken.say(json!({"toolUse": {"toolName": "send", "toolUseId": "t1", "content": "{}"}}));
+    user_final(&taken, "u");
+    taken
+        .say(json!({"textOutput": {"contentId": "u", "role": "USER", "content": "run the tests"}}));
+    taken.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT", "stopReason": "END_TURN"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Heard {
+            text: "run the tests".into()
+        }
+    );
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Tool {
+            id: "t1".into(),
+            name: "send".into(),
+            input: json!({})
+        }
+    );
+    run.window
+        .send(FromWindow::ToolResult {
+            id: "t1".into(),
+            content: "sent".into(),
+        })
+        .unwrap();
+    let start = taken.next_not_audio().await;
+    let config = &start["event"]["contentStart"]["toolResultInputConfiguration"];
+    assert_eq!(config["toolUseId"], "t1");
+    let result = taken.next_not_audio().await;
+    assert_eq!(
+        result["event"]["toolResult"]["content"],
+        r#"{"result":"sent"}"#
+    );
+    assert_eq!(kind(&taken.next_not_audio().await), "contentEnd");
+    // A tool call with no words pending goes at once.
+    taken.say(json!({"toolUse": {"toolName": "stay_silent", "toolUseId": "t2", "content": "{\"why\":1}"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Tool {
+            id: "t2".into(),
+            name: "stay_silent".into(),
+            input: json!({"why": 1})
+        }
+    );
+    assert_eq!(mock.bad_signatures.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn speech_plays_and_the_person_speaking_over_it_flushes_it() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut taken = mock.take().await;
+    setup(&mut taken).await;
+    run.seen().await;
+    run.seen().await;
+    let speech: Vec<i16> = (0..2400).map(|n| (n % 100) as i16).collect();
+    taken.say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+    taken.say(json!({"audioOutput": {"contentId": "a",
+        "content": B64.encode(crate::audio::to_bytes(&speech))}}));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(speech));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Speaking
+        }
+    );
+    taken.say(json!({"textOutput": {"contentId": "x", "role": "ASSISTANT", "content": "{ \"interrupted\" : true }"}}));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    // What the voice said, finally, is told but not drawn.
+    taken.say(
+        json!({"contentStart": {"contentId": "f", "type": "TEXT", "role": "ASSISTANT",
+        "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
+    );
+    taken.say(json!({"textOutput": {"contentId": "f", "role": "ASSISTANT", "content": "On it."}}));
+    taken.say(json!({"contentEnd": {"contentId": "f", "type": "TEXT", "stopReason": "END_TURN"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Said {
+            text: "On it.".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn text_from_the_window_goes_in_as_the_person_s_and_mute_sends_silence() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut taken = mock.take().await;
+    setup(&mut taken).await;
+    run.seen().await;
+    run.seen().await;
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Tests pass.".into(),
+        })
+        .unwrap();
+    let start = taken.next_not_audio().await;
+    assert_eq!(start["event"]["contentStart"]["role"], "USER");
+    assert_eq!(start["event"]["contentStart"]["interactive"], true);
+    assert_eq!(
+        taken.next_not_audio().await["event"]["textInput"]["content"],
+        "[agent] Tests pass."
+    );
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(true));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Muted
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    run.mic(1234).await;
+    let mic = loop {
+        let event = taken.next().await;
+        if event["event"].get("audioInput").is_some() {
+            break event;
+        }
+    };
+    let samples = B64
+        .decode(mic["event"]["audioInput"]["content"].as_str().unwrap())
+        .unwrap();
+    assert!(crate::audio::from_bytes(&samples).iter().all(|s| *s == 0));
+}
+
+#[tokio::test]
+async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_so_far() {
+    let mut mock = mock(None).await;
+    let timing = Timing {
+        switch_after: Duration::from_millis(400),
+        switch_by: Duration::from_secs(10),
+        quiet: Duration::from_millis(50),
+    };
+    let mut run = run(&mock, timing);
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    user_final(&first, "u");
+    first.say(json!({"textOutput": {"contentId": "u", "content": "what changed"}}));
+    first.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT"}}));
+    first.say(
+        json!({"contentStart": {"contentId": "f", "type": "TEXT", "role": "ASSISTANT",
+        "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
+    );
+    first.say(json!({"textOutput": {"contentId": "f", "content": "Two files."}}));
+    first.say(json!({"contentEnd": {"contentId": "f", "type": "TEXT"}}));
+    run.seen().await;
+    run.seen().await;
+    run.mic(5).await;
+    let mut second = mock.take().await;
+    let events = setup(&mut second).await;
+    let history: Vec<(Value, Value)> = events
+        .windows(2)
+        .filter(|pair| {
+            pair[0]["event"]["contentStart"]["interactive"] == false
+                && pair[0]["event"]["contentStart"]["role"] != "SYSTEM"
+                && pair[0]["event"]["contentStart"]["type"] == "TEXT"
+        })
+        .map(|pair| {
+            (
+                pair[0]["event"]["contentStart"]["role"].clone(),
+                pair[1]["event"]["textInput"]["content"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        history,
+        [
+            (json!("USER"), json!("what changed")),
+            (json!("ASSISTANT"), json!("Two files."))
+        ]
+    );
+    // The first is closed once the second has the talk.
+    let mut closing = Vec::new();
+    while closing.len() < 3 {
+        let event = first.next_not_audio().await;
+        closing.push(kind(&event).to_owned());
+    }
+    assert_eq!(closing, ["contentEnd", "promptEnd", "sessionEnd"]);
+    // The second gets the last seconds of mic audio again, then the mic
+    // from now on.
+    let mut replayed = Vec::new();
+    while replayed.last() != Some(&vec![5; MIC_FRAME]) {
+        let event = second.next().await;
+        let samples = B64
+            .decode(event["event"]["audioInput"]["content"].as_str().unwrap())
+            .unwrap();
+        replayed.push(crate::audio::from_bytes(&samples));
+    }
+    assert_eq!(replayed, [vec![0; MIC_FRAME], vec![5; MIC_FRAME]]);
+    // Text that comes after goes to the second.
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Done.".into(),
+        })
+        .unwrap();
+    second.next_not_audio().await;
+    assert_eq!(
+        second.next_not_audio().await["event"]["textInput"]["content"],
+        "[agent] Done."
+    );
+    // Nothing of the switch is shown to the window.
+    assert!(run.seen.try_recv().is_err());
+    assert_eq!(mock.bad_signatures.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_refused_connection_ends_the_session_with_bedrock_s_error_type() {
+    for (status, kind, code) in [
+        (403, "AccessDeniedException", "access_denied"),
+        (429, "ThrottlingException", "throttled"),
+        (400, "ValidationException", "model_unavailable"),
+    ] {
+        let mock = mock(Some((status, kind))).await;
+        let mut run = run(&mock, Timing::default());
+        run.mic(0).await;
+        assert_eq!(
+            run.seen().await,
+            ToWindow::State {
+                state: State::Connecting
+            }
+        );
+        let ToWindow::Error { code: got, .. } = run.seen().await else {
+            panic!("not an error")
+        };
+        assert_eq!(got, code);
+        assert_eq!(
+            run.seen().await,
+            ToWindow::Ended {
+                reason: Ended::Error,
+                to: None
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    first.say.send(None).unwrap();
+    let mut second = mock.take().await;
+    setup(&mut second).await;
+    // A window going to another agent, and a frame this helper doesn't
+    // know, change nothing.
+    let name = FromWindow::Name {
+        name: "reviewer".into(),
+    };
+    run.window.send(name).unwrap();
+    run.window.send(FromWindow::Unknown).unwrap();
+    run.audio
+        .to
+        .send(FromAudio::Moved(Some("planner".into())))
+        .await
+        .unwrap();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Ended {
+            reason: Ended::Moved,
+            to: Some("planner".into())
+        }
+    );
+    assert_eq!(
+        run.done.await.unwrap(),
+        Outcome::Moved(Some("planner".into()))
+    );
+}
+
+#[tokio::test]
+async fn a_device_failure_ends_the_session_with_its_code() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    setup(&mut mock.take().await).await;
+    run.seen().await;
+    run.seen().await;
+    run.audio
+        .to
+        .send(FromAudio::DeviceError("mic_denied", "not allowed".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::error("mic_denied", "not allowed")
+    );
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Ended {
+            reason: Ended::Error,
+            to: None
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mic_that_never_sends_ends_the_session_before_sonic_is_asked() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Connecting
+        }
+    );
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert_eq!(
+        run.seen().await,
+        ToWindow::error("device_lost", "no audio came from the mic")
+    );
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Ended {
+            reason: Ended::Error,
+            to: None
+        }
+    );
+    assert!(mock.taken.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_connection_opened_as_the_answer_starts_takes_over_with_that_answer() {
+    let mut mock = mock(None).await;
+    let timing = Timing {
+        switch_after: Duration::from_millis(200),
+        switch_by: Duration::from_secs(10),
+        quiet: Duration::from_millis(50),
+    };
+    let mut run = run(&mock, timing);
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    user_final(&first, "u");
+    first.say(json!({"textOutput": {"contentId": "u", "content": "what changed"}}));
+    first.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Heard {
+            text: "what changed".into()
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    // The answer starts: the next connection opens now, before its words.
+    first.say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+    first.say(json!({"audioOutput": {"contentId": "a",
+        "content": B64.encode(crate::audio::to_bytes(&[1; 240]))}}));
+    let mut second = mock.take().await;
+    first.say(
+        json!({"contentStart": {"contentId": "f", "type": "TEXT", "role": "ASSISTANT",
+        "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
+    );
+    first.say(json!({"textOutput": {"contentId": "f", "content": "Two files."}}));
+    first.say(json!({"contentEnd": {"contentId": "f", "type": "TEXT"}}));
+    first.say(json!({"contentEnd": {"contentId": "a", "type": "AUDIO"}}));
+    // It takes over at the quiet after the answer, the answer in its talk.
+    let events = setup(&mut second).await;
+    let said: Vec<Value> = events
+        .windows(2)
+        .filter(|pair| pair[0]["event"]["contentStart"]["role"] == "ASSISTANT")
+        .map(|pair| pair[1]["event"]["textInput"]["content"].clone())
+        .collect();
+    assert_eq!(said, [json!("Two files.")]);
+}
+
+#[tokio::test]
+async fn a_replacement_closed_before_a_word_ends_the_session() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    first.say.send(None).unwrap();
+    let mut second = mock.take().await;
+    setup(&mut second).await;
+    second.say.send(None).unwrap();
+    let ToWindow::Error { code, .. } = run.seen().await else {
+        panic!("not an error")
+    };
+    assert_eq!(code, "network");
+    assert_eq!(run.done.await.unwrap(), Outcome::Failed("network".into()));
+}
+
+#[tokio::test]
+async fn a_tool_call_held_on_a_connection_lost_never_reaches_the_window() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    // Words still coming, so the call waits on them; then the link goes.
+    user_final(&first, "u");
+    first.say(json!({"toolUse": {"toolName": "send", "toolUseId": "t1", "content": "{}"}}));
+    first.say.send(None).unwrap();
+    let second = mock.take().await;
+    // The replacement's own turn ends: nothing of the old call comes out.
+    user_final(&second, "v");
+    second.say(json!({"textOutput": {"contentId": "v", "content": "hello"}}));
+    second.say(json!({"contentEnd": {"contentId": "v", "type": "TEXT"}}));
+    second.say(json!({"completionEnd": {}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Heard {
+            text: "hello".into()
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(run.seen.try_recv().is_err(), "the lost call stays lost");
+}

@@ -15807,3 +15807,124 @@ gives none, as most bots run:
   before it migrates. A 58 MiB store with a million `turn_models` rows
   opened in 1.9 to 2.1 s the first time (the copy and the rebuild) and in
   0.21 to 0.25 s after, as main opens it.
+
+
+## A turn ended by a call (Dec 4 feedback, theme A)
+
+2026-12-05. A round whose every result carries the end mark ends the turn
+with no further model call; the open round's count of results still to
+carry it is kept on the bot (`bots.ending`, schema 123). Objective: a turn
+an agent ends by `end_turn`, or by closing itself, costs one model
+request, not two. Guardrails: the store does the same operations per
+ordinary turn, and nothing past noise on the standard screens or the turn
+path at 5,000 agents. An ordinary turn adds one primary-key read of the
+bot in its finish; the end count is written in the round's plan and result
+writes that already run.
+
+Standard screens, this container, main d3ca5c6 against head: four rounds,
+alternating which side ran first, medians. Store operation counts were
+equal on every screen.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 29.336 | 27.198 | -7.3% |
+| admission | burst submit p99, ms | 3.676 | 3.443 | -6.3% |
+| completion | release to terminal p99, ms | 9.685 | 9.276 | -4.2% |
+| footprint | idle RSS, MiB | 18.701 | 18.682 | -0.1% |
+| footprint | per idle bot, KiB | 1.946 | 1.934 | -0.6% |
+| footprint | RSS after a turn each, MiB | 35.236 | 36.566 | +3.8% |
+| footprint | CPU per turn, ms | 0.721 | 0.622 | -13.8% |
+| footprint | written to disk per turn, KiB | 45.574 | 43.734 | -4.0% |
+| lifecycle | CPU, s | 0.45 | 0.44 | -2.2% |
+| lifecycle | p95 turn, ms | 580.736 | 577.43 | -0.6% |
+| lifecycle | peak RSS, MiB | 28.58 | 28.865 | +1.0% |
+
+The timing rows are container noise either way: an earlier run against
+main 0316bd9 had head 6 to 11% slower on the same rows, and admission
+never reaches the changed code.
+
+Turn path at 5,000 agents: `bench.fleet_screen --bots 5000 --max-active 32
+--parked 2500`, two rounds per side, alternated.
+
+| Measure | Base (2 runs) | Head (2 runs) |
+| --- | --- | --- |
+| burst of 5,000 turns, s | 79.71, 79.74 | 79.58, 79.81 |
+| turn p50 / p95 / max, ms | 506/510/515, 506/510/523 | 505/509/515, 506/510/518 |
+| park 2,500 / drain, s | 4.08/4.14, 3.98/3.88 | 4.13/4.02, 3.99/3.91 |
+| RSS after drain, MiB | 30.41, 30.88 | 30.72, 31.27 |
+| store after drain, MiB | 37.89, 37.76 | 37.85, 37.79 |
+| restart ready / settled, s | 0.013/0.371, 0.013/0.365 | 0.013/0.375, 0.017/0.376 |
+
+## A gate may name a set (tool ownership, part 2)
+
+A gate may name sets (`approve_sets`) as well as tools, and a declared tool
+may carry `description_sandboxed`. A gate that names no set is matched as
+before, by name; one that names sets checks the bot's followed sets in one
+pass, with a hash set of the gate's set names. Branch and main (d3ca5c6)
+were built into separate target folders with the same commands (`cargo
+build --release --locked --bin agent`, then `-p sonny --bin sonny`), the
+branch binary checked for `approve_sets`, which only it holds, and the two
+compared unequal before any run. A 4-CPU Linux container, branch and main
+alternated.
+
+Perf workflow screen (`bench/perf_gate.py`), two rounds:
+
+| Bench | Measure | Main | Branch | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 39.049 | 29.812 | -23.7% |
+| admission | burst submit p99, ms | 4.296 | 3.583 | -16.6% |
+| completion | release to terminal p99, ms | 10.102 | 10.46 | +3.5% |
+| lifecycle | CPU, s | 0.445 | 0.45 | +1.1% |
+| lifecycle | p95 turn, ms | 576.366 | 578.218 | +0.3% |
+| lifecycle | peak RSS, MiB | 28.711 | 29.004 | +1.0% |
+
+- Completion again, 25 measured runs a side: p99 median 10.17 ms on main
+  (7.8–16.0) and 9.45 on the branch (8.4–14.8).
+- Footprint moved in the screen (CPU per turn +4.9%, per idle bot +8.1%),
+  so it ran six more rounds against main and an identical copy of main
+  (A/A), order rotated, 12 measured runs each at 1,000 bots. CPU per turn
+  (medians): main 0.677 ms, its copy 0.755, the branch 0.713; per idle bot
+  2.02, 1.94 and 2.09 KiB; RSS after a turn each 36.6, 36.3 and 36.8 MiB.
+  The two copies of main differ by more than the branch differs from
+  either, so this is noise. Nothing on the path of a bot without gates
+  changed beyond one `Option` per declared tool.
+- Sonny is unchanged; its screen (five rounds) read even: quiet window
+  0.40 ms/s both, the lookout at 100x10 5.1 against 5.2 ms per 1k deltas.
+
+`bench.approval_overhead`, 100 turns, three rounds twice (medians, ranges):
+
+| Arm | Bots | Main p50, ms | Branch p50, ms | Main CPU/turn, ms | Branch CPU/turn, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ungated | 1 | 8.38 (5.81–10.01) | 7.40 (6.15–9.27) | 5.05 | 4.45 |
+| held | 1 | 7.74 (6.97–9.69) | 7.67 (7.06–10.63) | 4.45 | 4.55 |
+| parked | 1 | 9.64 (8.00–12.88) | 9.48 (8.06–11.17) | 5.80 | 5.90 |
+| ungated | 30 | 64.1 (61.0–78.4) | 64.9 (60.1–69.6) | 2.91 | 2.81 |
+| held | 30 | 92.4 (83.1–105.0) | 88.0 (85.5–98.9) | 4.01 | 3.95 |
+| parked | 30 | 116.0 (108.3–124.3) | 109.5 (105.6–122.6) | 4.99 | 4.92 |
+
+Store jobs per turn are the same in every arm (25.37, 27.38 and 34.4 at
+one bot).
+
+A gate that names a set against one that names the tool (new arms in
+`bench.approval_overhead`): every turn one call to a declared tool
+answered `allow` as soon as it is announced. `held_set` puts the tool in
+one of six sets the bots follow, as Sonny's leads follow six, with the
+gate naming four of them. 100 turns, three rounds twice:
+
+| Arm | Bots | p50, ms | CPU/turn, ms | Store jobs/turn |
+| --- | ---: | ---: | ---: | ---: |
+| `held_declared`, main | 1 | 6.25 (5.23–7.51) | 4.25 | 27.38 |
+| `held_declared`, branch | 1 | 6.21 (5.93–7.16) | 4.40 | 27.38 |
+| `held_set`, branch | 1 | 5.70 (5.08–6.89) | 4.10 | 27.38 |
+| `held_declared`, main | 30 | 91.0 (76.9–94.6) | 4.15 | 18.70 |
+| `held_declared`, branch | 30 | 79.1 (73.1–93.6) | 3.72 | 18.67 |
+| `held_set`, branch | 30 | 84.3 (73.8–100.0) | 3.85 | 18.65 |
+
+`bench.bot_listing`, warm `bots` listing p50 in ms, two rounds a side at
+50 and 5,000 bots and five at 10,000 (medians, ranges):
+
+| Bots | Main | Branch |
+| ---: | ---: | ---: |
+| 50 | 0.81 (0.62–1.00) | 0.74 (0.71–0.77) |
+| 5,000 | 50.0 (49.7–50.2) | 49.7 (44.4–55.1) |
+| 10,000 | 100.0 (92.7–115.6) | 93.7 (84.9–127.1) |

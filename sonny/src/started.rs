@@ -5,7 +5,6 @@ use ratatui::{
     style::{Color, Stylize},
     text::{Line, Span},
 };
-use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
 use crate::transcript::cut;
@@ -20,45 +19,14 @@ pub struct Task {
     /// What it is for, as `start_task` set it: empty for one started
     /// without.
     pub title: String,
-    /// What it is doing, as [`state`] reads it.
+    /// What it is doing, as [`crate::status::state`] says it.
     pub state: String,
 }
 
-/// What a task is doing, from its newest turn as `turns` lists it; what
-/// it waits on the person for is [`crate::needs`]'s to say.
-pub fn state(turn: &Value) -> String {
-    match turn["status"].as_str() {
-        None => "starting",
-        Some("completed") => IDLE,
-        Some("failed") if turn["error"] == "empty_completion" => QUIET,
-        Some("failed") => "failed",
-        Some("interrupted") => INTERRUPTED,
-        Some(_) => "working",
-    }
-    .to_owned()
-}
-
-/// The state of a task whose turn ended with nothing open: it rests, until
-/// it or the person picks the work up again, or it is closed, done.
-pub const IDLE: &str = "idle";
-
-/// The state of a task closed, done, by itself, its lead or the person,
-/// until new work reopens it.
-pub const DONE: &str = "done";
-
-/// The state of a task whose turn ended with the model saying nothing: no
-/// failure, and not a reply either.
-pub const QUIET: &str = "no reply";
-
-/// The state of a task whose turn the person ended.
-pub const INTERRUPTED: &str = "interrupted";
-
 /// Whether a task in `state` waits on nothing more of its own.
 pub fn settled(state: &str) -> bool {
-    matches!(
-        state,
-        IDLE | DONE | QUIET | INTERRUPTED | "failed" | "removed"
-    )
+    use crate::status::{DONE, FAILED, IDLE, INTERRUPTED, QUIET, REMOVED};
+    matches!(state, IDLE | DONE | QUIET | INTERRUPTED | FAILED | REMOVED)
 }
 
 /// A message's first line, cut short enough to keep.
@@ -197,7 +165,6 @@ pub const SENT: &str = "sent to";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn task(name: &str, title: &str, state: &str) -> Task {
         Task {
@@ -250,21 +217,6 @@ mod tests {
             hint(&set, |_| "idle".into(), 24).0.to_string(),
             "└ started ○ halves +2"
         );
-    }
-
-    #[test]
-    fn a_task_reads_its_state_from_its_newest_turn() {
-        assert_eq!(state(&Value::Null), "starting");
-        assert_eq!(state(&json!({"status": "running"})), "working");
-        // Whether a call waits on the person, not a reviewer, the
-        // approvals listing says ([`crate::needs`]).
-        let asked = json!({"status": "waiting", "waiting_on": {"approval": true}});
-        assert_eq!(state(&asked), "working");
-        assert_eq!(state(&json!({"status": "waiting"})), "working");
-        assert_eq!(state(&json!({"status": "completed"})), "idle");
-        let empty = json!({"status": "failed", "error": "empty_completion"});
-        assert_eq!(state(&empty), "no reply");
-        assert_eq!(state(&json!({"status": "failed"})), "failed");
     }
 
     #[test]

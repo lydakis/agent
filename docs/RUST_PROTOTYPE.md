@@ -3417,6 +3417,20 @@ new. `list_agents` lists the caller's namespace's bots by default (its
 gate instead. A store from before schema 100 gives the three to every bot
 that has `wait` and `history`; the approval modes never gate them.
 
+A tool result may carry the end mark, as a result in Pi may say
+`terminate`: a round whose every result carries it ends the turn there,
+with no further model call, and a steer that joined meanwhile still gets
+its round, as one does after a reply that called nothing. A result that
+failed never carries it. `close_agent` closing the calling agent carries
+it, as Codex's worker stopping itself ends its turn; so does the fixed
+`result` of a declared tool declared `"ends_turn": true` (refused beside
+`answered_by`). The bot counts its open round's results still to carry
+the mark (`ending`, schema 123), so a turn cut off after such a round ends
+at the next start rather than calling the model again. Such a turn has no
+final message, whatever the model wrote beside the calls, as Codex drops
+the commentary around a stop: its `turn_finished` says
+`"ended_by_call": true`, and `wait` gives it no text (protocol 117).
+
 `spawn_agent` and `close_agent` make and close agents the same way, as
 Codex's `spawn_agent` and `close_agent` do, and `spawn_agent` takes what
 `run --new` and `fork` take but a tool list: as one Codex, Claude Code or
@@ -4708,6 +4722,21 @@ for the tools it has, and for any its maker lacks too, such as one out of
 a set for now, which a set's next change brings back held. Schema 121 adds `tool_sets` and `bots.tool_choice`;
 `release/store_down.py` takes it back, each bot keeping the tools it has
 then as its own list, and not what it followed or selected.
+
+A gate may name sets: `create`, `configure` and `fork` take
+`approve_sets` beside `approve`, and a gate holds calls of the tools it
+names and of every tool the bot has from a set it names and follows, a
+tool that joins the set later too, with no write to any bot. A gate needs
+a tool or a set (`invalid_gate`); `approve_sets: []` alone, like
+`approve: []`, removes a root bot's gates. Set names are kept as given and
+copied to the bots it makes with the gate, whether the daemon holds the
+set or the bot follows it yet: a set the bot does not follow holds
+nothing. A bot's gates' set names together take at most 64 KiB
+(`invalid_gate`). A tool's definition may give `description_sandboxed`,
+shown to a bot whose commands run in a sandbox in place of `description`,
+as the daemon's own `shell` reads differently there. Going back,
+`store_down.py` gives a gate that names sets those sets' tools the bot
+has, and a sandboxed bot the text it was shown as its description.
 
 ### Tool approval
 

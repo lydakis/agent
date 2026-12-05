@@ -36,7 +36,7 @@ pub fn closed_by(output: &str) -> Vec<String> {
 }
 
 /// Whether an agent is done: closed, and no turn of its runs, as the turn
-/// that closed it runs on to its end.
+/// that closed it may run on to its end.
 pub fn done(closed: bool, running: bool) -> bool {
     closed && !running
 }

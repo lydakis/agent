@@ -165,6 +165,7 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize
             profile,
             sets,
             select,
+            approve_sets,
             ..
         } => (
             // A bot that takes its creator's declared tools shows them too,
@@ -227,8 +228,19 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize
                 },
             // Both the bot and its event carry its gates, most of them
             // inherited from its creator, so the command does not show
-            // them. Each gate keeps only the bot's tools, which it lists.
-            output::encoded_len(tools).map(|tools| MAX_GATES * (GATE_JSON + tools)),
+            // them. Each gate keeps only the bot's tools, which it lists,
+            // and the sets it names: its own gate's, or with its
+            // creator's, at most a declared list's bytes for all its gates
+            // together.
+            output::encoded_len(tools).map(|tools| {
+                MAX_GATES * (GATE_JSON + tools)
+                    + match created_by {
+                        Some(_) => DECLARED_BYTES,
+                        None => output::encoded_len(approve_sets)
+                            .unwrap_or(DECLARED_BYTES)
+                            .min(DECLARED_BYTES),
+                    }
+            }),
         ),
         Command::Submit {
             bot,
@@ -405,6 +417,9 @@ enum Command {
         /// A gate: tools whose calls wait for a verdict, the approver tag
         /// that answers them, and how long a call may wait for it.
         approve: Option<Vec<String>>,
+        /// Tool sets the gate holds: every tool the bot has from one it
+        /// follows, a tool that joins the set later too.
+        approve_sets: Option<Vec<String>>,
         approver: Option<String>,
         approve_expire_ms: Option<u64>,
         /// Its context, history and approval settings; each one left out
@@ -470,6 +485,7 @@ enum Command {
         /// A root bot's gate, replacing its gates, as `create` takes one;
         /// `approve: []` alone removes them.
         approve: Option<Vec<String>>,
+        approve_sets: Option<Vec<String>>,
         approver: Option<String>,
         approve_expire_ms: Option<u64>,
         /// The tools its client declares, replacing those it has, or the
@@ -536,6 +552,7 @@ enum Command {
         created_by_id: Option<i64>,
         /// A gate the fork adds to those it inherits.
         approve: Option<Vec<String>>,
+        approve_sets: Option<Vec<String>>,
         approver: Option<String>,
         approve_expire_ms: Option<u64>,
         /// The tools the fork may call, within its source's. Absent keeps
@@ -2141,6 +2158,8 @@ struct Configure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approve: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    approve_sets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     approver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approve_expire_ms: Option<u64>,
@@ -2197,6 +2216,7 @@ impl Configure {
             && self.model.is_none()
             && self.effort.is_none()
             && self.approve.is_none()
+            && self.approve_sets.is_none()
             && self.approver.is_none()
             && self.approve_expire_ms.is_none()
             && self.declare.is_none()
@@ -2218,8 +2238,13 @@ impl Configure {
             merged.model = self.model;
             merged.effort = self.effort;
         }
-        if self.approve.is_some() || self.approver.is_some() || self.approve_expire_ms.is_some() {
+        if self.approve.is_some()
+            || self.approve_sets.is_some()
+            || self.approver.is_some()
+            || self.approve_expire_ms.is_some()
+        {
             merged.approve = self.approve;
+            merged.approve_sets = self.approve_sets;
             merged.approver = self.approver;
             merged.approve_expire_ms = self.approve_expire_ms;
         }
@@ -2290,26 +2315,33 @@ where
         .map_err(D::Error::custom)
 }
 /// A client's own gate: tools whose calls wait for a verdict, the daemon's
-/// or declared ones, and the tag of the approver that answers. Both or
-/// neither; the daemon never reads the tag. A list longer than the `known`
-/// tools is refused before it is sorted, so its cost is bounded by the
-/// registry and the declared tools' cap, not the request.
+/// or declared ones, or tool sets whose tools' calls do, and the tag of the
+/// approver that answers. Both or neither; the daemon never reads the tag.
+/// A list longer than the `known` tools is refused before it is sorted, so
+/// its cost is bounded by the registry and the declared tools' cap, not the
+/// request. A set is named as `declare_set` takes it, and kept whether the
+/// daemon holds it yet or not, as a bot's choice keeps it.
 fn gate(
     approve: Option<Vec<String>>,
+    sets: Option<Vec<String>>,
     approver: Option<String>,
     expire_ms: Option<u64>,
     known: usize,
 ) -> Result<Option<Gate>> {
-    match (approve, approver) {
-        (None, None) if expire_ms.is_none() => Ok(None),
-        (Some(tools), _) if tools.len() > known => fail_with(
+    let named = sets.is_some();
+    match (approve, sets, approver) {
+        (None, None, None) if expire_ms.is_none() => Ok(None),
+        (Some(tools), _, _) if tools.len() > known => fail_with(
             "invalid_gate",
             format!(
                 "approve names {} tools; the daemon has {known}",
                 tools.len()
             ),
         ),
-        (Some(mut tools), Some(tag)) if !tools.is_empty() => {
+        (tools, sets, Some(tag))
+            if tools.as_ref().is_some_and(|tools| !tools.is_empty())
+                || sets.as_ref().is_some_and(|sets| !sets.is_empty()) =>
+        {
             name("approver", &tag).map_err(|e| Error {
                 code: "invalid_approver".into(),
                 ..e
@@ -2320,19 +2352,61 @@ fn gate(
                     "approve_expire_ms must be 1 to 86400000",
                 );
             }
+            let mut tools = tools.unwrap_or_default();
             tools.sort();
             tools.dedup();
+            let mut sets = sets.unwrap_or_default();
+            // Bounded as given, before each name is read and the list sorted
+            // on the run loop: a bot's gates' sets take at most this anyway
+            // (each name at least its bytes, two quotes and a comma).
+            if sets.iter().map(|set| set.len() + 3).sum::<usize>()
+                > agent_runtime::tools::DECLARED_BYTES
+            {
+                return fail_with(
+                    "invalid_gate",
+                    format!(
+                        "approve_sets may take up to {} bytes",
+                        agent_runtime::tools::DECLARED_BYTES
+                    ),
+                );
+            }
+            for set in &sets {
+                agent_runtime::tools::set_name(set).map_err(|e| Error {
+                    code: "invalid_gate".into(),
+                    ..e
+                })?;
+            }
+            sets.sort();
+            sets.dedup();
             Ok(Some(Gate {
                 tag,
                 tools,
+                sets,
                 expire_ms,
             }))
         }
+        _ if named => fail_with(
+            "invalid_gate",
+            "approve or approve_sets needs a nonempty list, and an approver tag",
+        ),
         _ => fail_with(
             "invalid_gate",
             "approve needs a nonempty tool list and an approver tag",
         ),
     }
+}
+/// `approve: []` (or `approve_sets: []`) alone: no gate asked for.
+fn ungated(
+    approve: &Option<Vec<String>>,
+    sets: &Option<Vec<String>>,
+    approver: &Option<String>,
+    expire_ms: Option<u64>,
+) -> bool {
+    approver.is_none()
+        && expire_ms.is_none()
+        && (approve.is_some() || sets.is_some())
+        && approve.as_ref().is_none_or(Vec::is_empty)
+        && sets.as_ref().is_none_or(Vec::is_empty)
 }
 /// A `configure` that switches a bot to the other model family, waiting
 /// while its history is translated a page at a time, each page its own
@@ -6160,6 +6234,7 @@ impl Service {
             model,
             effort,
             approve,
+            approve_sets,
             approver,
             approve_expire_ms,
             declare,
@@ -6181,15 +6256,22 @@ impl Service {
         if effort.is_some() && model.is_none() {
             return fail_with("invalid_effort", "effort goes with model");
         }
-        let gate = match (&approve, &approver, approve_expire_ms) {
-            (None, None, None) => None,
-            (Some(tools), None, None) if tools.is_empty() => Some(None),
-            _ => Some(gate(
+        let gate = if approve.is_none()
+            && approve_sets.is_none()
+            && approver.is_none()
+            && approve_expire_ms.is_none()
+        {
+            None
+        } else if ungated(&approve, &approve_sets, &approver, approve_expire_ms) {
+            Some(None)
+        } else {
+            Some(gate(
                 approve,
+                approve_sets,
                 approver,
                 approve_expire_ms,
                 self.registry.tool_count() + MAX_DECLARED,
-            )?),
+            )?)
         };
         if let Some(Some(profile)) = &profile {
             name("profile", profile)?;
@@ -7035,6 +7117,7 @@ impl Service {
                 compaction_model,
                 fallback,
                 approve,
+                approve_sets,
                 approver,
                 approve_expire_ms,
                 mut settings,
@@ -7060,13 +7143,12 @@ impl Service {
                 // `approve: []` alone asks for no gate: a root bot has none,
                 // and a bot made by another, which keeps its creator's, is
                 // refused rather than given them unasked.
-                let ungated = approver.is_none()
-                    && approve_expire_ms.is_none()
-                    && approve.as_ref().is_some_and(Vec::is_empty);
+                let ungated = ungated(&approve, &approve_sets, &approver, approve_expire_ms);
                 let gate = match ungated {
                     true => None,
                     false => gate(
                         approve,
+                        approve_sets,
                         approver,
                         approve_expire_ms,
                         self.registry.tool_count() + MAX_DECLARED,
@@ -7473,6 +7555,7 @@ impl Service {
                 model,
                 effort,
                 approve,
+                approve_sets,
                 approver,
                 approve_expire_ms,
                 declare,
@@ -7489,6 +7572,7 @@ impl Service {
                     model,
                     effort,
                     approve,
+                    approve_sets,
                     approver,
                     approve_expire_ms,
                     declare,
@@ -8092,6 +8176,7 @@ impl Service {
                             parts: Vec::new(),
                             failed: true,
                             dropped: Vec::new(),
+                            ends_turn: false,
                         }
                     }
                     _ => {
@@ -8608,6 +8693,7 @@ impl Service {
                 created_by,
                 created_by_id,
                 approve,
+                approve_sets,
                 approver,
                 approve_expire_ms,
                 allow,
@@ -8653,6 +8739,7 @@ impl Service {
                 };
                 let gate = gate(
                     approve,
+                    approve_sets,
                     approver,
                     approve_expire_ms,
                     self.registry.tool_count() + MAX_DECLARED,
@@ -12097,6 +12184,7 @@ mod tests {
             compaction_model: None,
             fallback: None,
             approve: None,
+            approve_sets: None,
             approver: None,
             approve_expire_ms: None,
             settings: Box::default(),
@@ -13637,9 +13725,12 @@ mod tests {
                 }
                 let mut creator: Option<Bot> = None;
                 for i in 0..MAX_GATES {
+                    // Sets named by its gates, as many as they may take
+                    // together, none of them held.
                     let gate = Gate {
                         tag: format!("{i}{}", "t".repeat(127)),
                         tools: tools.to_vec(),
+                        sets: (0..120).map(|n| format!("g{i}{n:062}")).collect(),
                         expire_ms: Some(86_400_000),
                     };
                     let (bot, _) = db.create(
@@ -13931,6 +14022,7 @@ mod tests {
                 let gate = agent_runtime::store::Gate {
                     tag: "manual".into(),
                     tools: tools.to_vec(),
+                    sets: Vec::new(),
                     expire_ms: None,
                 };
                 db.create(
