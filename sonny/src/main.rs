@@ -5627,24 +5627,39 @@ async fn read_drawing<T>(
                 // A window's start drawn before its sign shows: let go
                 // until it says more, so what it held is free for the
                 // window read in its place (most starts are read by then).
-                if Instant::now() < since + reading::SHOW_AFTER && typed.is_empty() {
+                if Instant::now() < since + reading::SHOW_AFTER && !typed.iter().any(is_typed) {
                     shown = None;
                 }
             }
-            Some(event) = keys.recv() => {
-                if matches!(event, Event::Key(_) | Event::Paste(_)) {
+            Some(event) = keys.recv() => match &event {
+                Event::Key(_) | Event::Paste(_) => {
                     if drawn {
                         let app = shown.get_or_insert_with(|| built(&typed));
                         typed_shown(&mut app.input, &event);
                         let _ = app.draw(terminal);
                     }
                     typed.push(event);
-                } else if matches!(event, Event::Resize(..)) && drawn {
+                }
+                // The terminal's answer is heard as it comes, as the window
+                // read hears it: its light or dark drawn at once.
+                Event::Reply(reply) => {
+                    term::heard(reply);
+                    if drawn {
+                        let app = shown.get_or_insert_with(|| built(&typed));
+                        app.stale = true;
+                        let _ = app.draw(terminal);
+                    }
+                }
+                Event::Resize(..) if drawn => {
                     let app = shown.get_or_insert_with(|| built(&typed));
                     app.stale = true;
                     let _ = app.draw(terminal);
                 }
-            }
+                // A click, the window coming to the front: the window's
+                // once read, in the order they came, as typed ahead.
+                Event::Resize(..) => {}
+                _ => typed.push(event),
+            },
         }
     };
     if let (Err(why), true) = (&read, drawn) {
@@ -5662,6 +5677,11 @@ async fn read_drawing<T>(
         .unwrap_or_else(|e| e.into_inner())
         .append(&mut typed);
     read
+}
+
+/// Whether `event` is typed: a key or a paste.
+fn is_typed(event: &Event) -> bool {
+    matches!(event, Event::Key(_) | Event::Paste(_))
 }
 
 /// What a key typed while the window waits on its read does to the
@@ -5700,6 +5720,10 @@ fn waiting_window(client: &Arc<Client>, bot: &str, options: &Options, since: Ins
     app.stale = true;
     app.reading = Some((since, None));
     app.left = left_rows::of(bot);
+    // Its margin and its Zen, as left.
+    if app.reactions_key.is_none() {
+        app.reactions_key = left_rows::key_of(bot);
+    }
     // A lead is called by its project, as once read (`shop lead`).
     if app.project.is_none() {
         app.project = project::lead_project(bot).map(str::to_owned);
@@ -25013,7 +25037,7 @@ impl App {
         let mut buffer = ratatui::buffer::Buffer::empty(area);
         self.screen.latest();
         self.screen.render(area, &mut buffer, |_| None);
-        left_rows::keep(&self.bot, &buffer);
+        left_rows::keep(&self.bot, self.reactions_key.as_deref(), &buffer);
     }
 
     /// The agent beside the conversation: one open in the pane, else the

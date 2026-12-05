@@ -20,6 +20,10 @@ pub const ROWS: u16 = 120;
 
 struct Kept {
     bot: String,
+    /// The agent's key to what this process keeps of it on disk (its
+    /// margin, its Zen), known once read: the window drawn before its
+    /// read lays out as the window read.
+    key: Option<String>,
     width: u16,
     rows: Vec<Line<'static>>,
 }
@@ -30,18 +34,20 @@ fn kept() -> std::sync::MutexGuard<'static, VecDeque<Kept>> {
     KEPT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `bot`'s rows as drawn in `buffer`, `width` columns wide: kept in place of
-/// any kept before, the oldest agent's let go past [`AGENTS`].
-pub fn keep(bot: &str, buffer: &Buffer) {
+/// `bot`'s rows as drawn in `buffer`, `width` columns wide, and its `key`:
+/// kept in place of any kept before, the oldest agent's let go past
+/// [`AGENTS`].
+pub fn keep(bot: &str, key: Option<&str>, buffer: &Buffer) {
     let rows = rows_of(buffer);
     let width = buffer.area.width;
     let mut kept = kept();
     kept.retain(|kept| kept.bot != bot);
-    if rows.is_empty() || width == 0 {
+    if (rows.is_empty() || width == 0) && key.is_none() {
         return;
     }
     kept.push_front(Kept {
         bot: bot.to_owned(),
+        key: key.map(str::to_owned),
         width,
         rows,
     });
@@ -52,8 +58,15 @@ pub fn keep(bot: &str, buffer: &Buffer) {
 /// at that width.
 pub fn of(bot: &str) -> Option<(u16, Vec<Line<'static>>)> {
     (kept().iter())
-        .find(|kept| kept.bot == bot)
+        .find(|kept| kept.bot == bot && !kept.rows.is_empty() && kept.width > 0)
         .map(|kept| (kept.width, kept.rows.clone()))
+}
+
+/// The key kept of `bot` ([`Kept::key`]).
+pub fn key_of(bot: &str) -> Option<String> {
+    (kept().iter())
+        .find(|kept| kept.bot == bot)
+        .and_then(|kept| kept.key.clone())
 }
 
 /// What the kept rows hold, in bytes: their text and their spans.
@@ -145,8 +158,9 @@ mod tests {
             Line::from(vec![Span::raw("› "), Span::raw("Count the tallies").bold()]),
             Line::from("The tallies are counted: 二十 of them".dim()),
         ];
-        keep("a", &drawn(40, shown));
+        keep("a", Some("k"), &drawn(40, shown));
         let (width, rows) = of("a").expect("kept");
+        assert_eq!(key_of("a").as_deref(), Some("k"));
         assert_eq!(width, 40);
         // The blank rows over the conversation are left out; each cell's
         // style stays, a wide character once.
@@ -169,14 +183,19 @@ mod tests {
             "The tallies are counted: 二十 of them"
         );
         // Kept again in place of the last; past eight agents the oldest goes.
-        keep("a", &drawn(40, vec![Line::from("again")]));
+        keep("a", None, &drawn(40, vec![Line::from("again")]));
+        assert_eq!(key_of("a"), None, "kept in place of the last");
         assert_eq!(of("a").unwrap().1.len(), 1);
         for n in 0..AGENTS {
-            keep(&format!("b{n}"), &drawn(40, vec![Line::from("b")]));
+            keep(&format!("b{n}"), None, &drawn(40, vec![Line::from("b")]));
         }
         assert!(of("a").is_none(), "the oldest went");
         assert!(of("b0").is_some() && of(&format!("b{}", AGENTS - 1)).is_some());
         assert!(bytes() > 0);
+        // An agent left with nothing drawn keeps its key, and no rows.
+        keep("c", Some("kc"), &drawn(40, vec![]));
+        assert!(of("c").is_none());
+        assert_eq!(key_of("c").as_deref(), Some("kc"));
         forget();
     }
 }

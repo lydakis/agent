@@ -1871,6 +1871,80 @@ async fn kept_rows_at_another_width_are_not_drawn() {
     left_rows::forget();
 }
 
+/// The window drawn before its read is laid out as the window read: the
+/// agent's key kept as it left lets it find its Zen (and its margin).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_window_waiting_on_its_read_keeps_the_agents_zen_as_left() {
+    let _serial = left_rows::TESTS.lock().await;
+    left_rows::forget();
+    KEYS_LEFT.lock().unwrap().clear();
+    const KEY: &str = "0000-11";
+    let (client, _events, _tell, _asked, socket) = held_daemon(HELD, json!([]), json!([])).await;
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames,
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    let mut left = window(client.clone(), socket);
+    left.reactions_key = Some(KEY.into());
+    left.screen.push(vec![Line::from("› Count the tallies")]);
+    left.draw(&mut terminal).unwrap();
+    left.keep_rows();
+    zen::set(Some(KEY), Some("the tallies")).unwrap();
+    let waiting = waiting_window(&client, "b", &left.options, Instant::now());
+    assert_eq!(waiting.reactions_key.as_deref(), Some(KEY));
+    assert_eq!(waiting.zen.as_deref(), Some("the tallies"));
+    // An agent never left here has none to find until read.
+    let never = waiting_window(&client, "c", &left.options, Instant::now());
+    assert_eq!(never.reactions_key, None);
+    zen::set(Some(KEY), None).unwrap();
+    left_rows::forget();
+}
+
+/// What the terminal answers while the window waits on its read (its light
+/// or dark) is heard then and drawn; the window coming to the front is the
+/// window's once read, after what was typed before it, as typed ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_terminal_answering_while_the_window_reads_is_heard_and_focus_is_left_for_it() {
+    let _serial = left_rows::TESTS.lock().await;
+    left_rows::forget();
+    KEYS_LEFT.lock().unwrap().clear();
+    let (client, _events, _tell, _asked, socket) = held_daemon(HELD, json!([]), json!([])).await;
+    let (mut terminal, frames, options, _) = left_window(&client, socket).await;
+    let since = Instant::now();
+    let (keys_tx, mut keys) = tokio::sync::mpsc::unbounded_channel();
+    let reads = async {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        Ok::<_, String>(())
+    };
+    let drawn_at = Arc::new(Mutex::new(0));
+    let drive = async {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        *drawn_at.lock().unwrap() = frames.lock().unwrap().len();
+        keys_tx.send(key(KeyCode::Char('h'))).unwrap();
+        keys_tx.send(Event::FocusGained).unwrap();
+        // Not an answer that changes the theme: what is heard here is
+        // the process's for every test.
+        keys_tx.send(Event::Reply("\x1b[?997;9n".into())).unwrap();
+    };
+    let waiting = || waiting_window(&client, "b", &options, since);
+    let (read, ()) = tokio::join!(
+        read_drawing(reads, &mut terminal, &mut keys, since, false, waiting),
+        drive
+    );
+    read.unwrap();
+    // The key drew, and the answer drew again.
+    let before = *drawn_at.lock().unwrap();
+    assert!(before > 0, "drawn past half a second");
+    assert!(frames.lock().unwrap().len() >= before + 2);
+    let left = std::mem::take(&mut *KEYS_LEFT.lock().unwrap());
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(matches!(left[0], Event::Key(_)));
+    assert!(matches!(left[1], Event::FocusGained));
+    left_rows::forget();
+}
+
 /// A read that fails says why in the sign's place, until a key; the
 /// window then ends as it did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
