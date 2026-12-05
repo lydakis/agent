@@ -457,7 +457,7 @@ def main():
             started = windows.drawn('lead')
             time.sleep(8)  # its first reads done, the lookout started
             helper = lambda: [pid for pid in tree(windows.pids['lead'][0])
-                              if b'voice_helper' in cmdline(pid)]
+                              if b'sonny-voice' in cmdline(pid)]
             groups = {'daemon': lambda: [daemon.pid],
                       'window': lambda: [pid for pid in tree(windows.pids['lead'][0])
                                          if pid not in helper()]}
