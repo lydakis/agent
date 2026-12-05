@@ -47,6 +47,20 @@ const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// What a bare `sonny` opens: `folder`, or an agent's whole name, which
 /// `/config` steps to from the agent its window shows.
 const OPENS: &str = "sonny.opens";
+/// The voice `/voice` speaks in, whose values are its model's.
+const VOICE: &str = "sonny.voice.voice";
+const VOICE_MODEL: &str = "sonny.voice.model";
+/// Nova Sonic's voices, `matthew` its own.
+const SONIC_VOICES: &[&str] = &[
+    "matthew", "tiffany", "amy", "olivia", "lupe", "carlos", "ambre", "florian", "lennart",
+    "beatrice", "lorenzo", "tina", "carolina", "leo", "kiara", "arjun",
+];
+/// GPT-Live's voices, `marin` its own.
+const LIVE_VOICES: &[&str] = &[
+    "marin", "cedar", "quartz", "ripple", "vesper", "willow", "stone", "gleam", "meridian",
+    "bossa", "tempo", "beacon", "delta", "cinder", "nuri", "juni", "flitz", "brise", "sillage",
+    "nira", "harema", "shida", "noeul",
+];
 /// A switch, written as TOML's own true or false.
 const SWITCH: &[&str] = &["true", "false"];
 /// What `trailer` lists, each written as a TOML list of its words.
@@ -451,15 +465,12 @@ pub const SETTINGS: &[Setting] = &[
         default: "false",
     },
     Setting {
-        key: "sonny.voice.voice",
+        key: VOICE,
         group: "Voice",
         name: "voice",
         label: "the voice /voice speaks in",
-        about: "the voice `/voice` speaks in, one of Nova Sonic's; read as `/voice` starts",
-        values: &[
-            "matthew", "tiffany", "amy", "olivia", "lupe", "carlos", "ambre", "florian", "lennart",
-            "beatrice", "lorenzo", "tina", "carolina", "leo", "kiara", "arjun",
-        ],
+        about: "the voice `/voice` speaks in, one of its model's: Nova Sonic's, `matthew` unset, or GPT-Live's, `marin` unset; read as `/voice` starts",
+        values: SONIC_VOICES,
         default: "matthew",
     },
     Setting {
@@ -467,7 +478,7 @@ pub const SETTINGS: &[Setting] = &[
         group: "Voice",
         name: "silence",
         label: "how long a silence ends what you say to /voice",
-        about: "how long a silence ends what you say to `/voice`: short (1.5 s), medium (1.75 s) or long (about 2 s); read as `/voice` starts",
+        about: "how long a silence ends what you say to `/voice` on Nova Sonic: short (1.5 s), medium (1.75 s) or long (about 2 s); GPT-Live hears turns itself; read as `/voice` starts",
         values: &["short", "medium", "long"],
         default: "medium",
     },
@@ -566,16 +577,16 @@ pub const SETTINGS: &[Setting] = &[
         group: "",
         name: "voice model",
         label: "",
-        about: "the voice model `/voice` puts in front of a window's agent, on Bedrock Runtime; read as `/voice` starts",
+        about: "the voice model `/voice` puts in front of a window's agent, as PROVIDER/MODEL: Nova Sonic on Bedrock Runtime with the AWS credentials Bedrock uses, or GPT-Live on OpenAI (`openai/gpt-live-1.1`) with `OPENAI_API_KEY`; read as `/voice` starts",
         values: &[],
-        default: "amazon.nova-2-5-sonic",
+        default: "bedrock/amazon.nova-2-5-sonic",
     },
     Setting {
         key: "sonny.voice.region",
         group: "",
         name: "voice region",
         label: "",
-        about: "the AWS region `/voice`'s model runs in: us-east-1, us-west-2, eu-north-1 or ap-northeast-1 for Nova Sonic; unset, the region the AWS chain gives",
+        about: "the AWS region Nova Sonic runs in for `/voice`: us-east-1, us-west-2, eu-north-1 or ap-northeast-1; unset, the region the AWS chain gives",
         values: &[],
         default: "",
     },
@@ -584,7 +595,7 @@ pub const SETTINGS: &[Setting] = &[
         group: "",
         name: "voice profile",
         label: "",
-        about: "the profile the voice model is told, the folder's `.agents/voice/NAME.md`, else `~/.agents/voice/NAME.md`, else Sonny's own `voice`; read as `/voice` starts",
+        about: "the profile the voice model is told, the folder's `.agents/voice/NAME.md`, else `~/.agents/voice/NAME.md`, else Sonny's own; unset, the model's own, `voice` for Nova Sonic and `gpt-live` for GPT-Live, as their tools differ; read as `/voice` starts",
         values: &[],
         default: "voice",
     },
@@ -607,6 +618,11 @@ pub fn skill() -> String {
         .map(|setting| {
             let values = match setting.values {
                 _ if setting.key == OPENS => "`folder`, or an agent's whole name".to_owned(),
+                _ if setting.key == VOICE => format!(
+                    "Nova Sonic's {}; GPT-Live's {}",
+                    SONIC_VOICES.join(", "),
+                    LIVE_VOICES.join(", ")
+                ),
                 [] if number(setting) => "a whole number".to_owned(),
                 [] if span(setting) => "a span, as `30s`, `15m` or `1h`".to_owned(),
                 [] => "a name".to_owned(),
@@ -771,6 +787,23 @@ impl View {
         });
     }
 
+    /// Setting `at`'s values and default: the voice's are those of the
+    /// model the file names, GPT-Live's or Nova Sonic's.
+    fn choices(&self, at: usize) -> (&'static [&'static str], &'static str) {
+        let setting = &SETTINGS[at];
+        if setting.key != VOICE {
+            return (setting.values, setting.default);
+        }
+        let model = SETTINGS.iter().position(|s| s.key == VOICE_MODEL);
+        let live = model
+            .and_then(|model| self.values[model].as_deref())
+            .is_some_and(|model| model.starts_with("openai/"));
+        match live {
+            true => (LIVE_VOICES, LIVE_VOICES[0]),
+            false => (SONIC_VOICES, SONIC_VOICES[0]),
+        }
+    }
+
     /// The next of the picked setting's values, `by` steps on, through
     /// its default and round again.
     fn step(&mut self, by: isize) {
@@ -783,12 +816,13 @@ impl View {
         }
         // The default first, then each value that is not the default
         // written out: for what sonny opens, the folder, then the agent
-        // this window shows.
+        // this window shows; for the voice, its model's.
+        let (choices, default) = self.choices(at);
         let values: Vec<&str> = match setting.key {
             OPENS => self.shown.as_deref().into_iter().collect(),
-            _ => (setting.values.iter())
+            _ => (choices.iter())
                 .copied()
-                .filter(|value| *value != setting.default)
+                .filter(|value| *value != default)
                 .collect(),
         };
         let now = match &self.values[at] {
@@ -889,7 +923,7 @@ impl View {
             .unwrap_or(0);
         let value = |at: usize| match &self.values[at] {
             Some(value) => value.clone(),
-            None => SETTINGS[at].default.to_owned(),
+            None => self.choices(at).1.to_owned(),
         };
         // Values past this many columns are cut, so the labels line up; a
         // default never is.
@@ -1057,6 +1091,7 @@ mod tests {
                 // Wide enough for a text width.
                 (true, _) => "70",
                 (_, true) => "15m",
+                _ if setting.key == VOICE_MODEL => "openai/gpt-live-1.1",
                 _ => "a/b",
             };
             let value = setting.values.last().copied().unwrap_or(named);
@@ -1374,6 +1409,38 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "[sonny]\nbogus = \"x\"\n"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_voice_steps_through_the_voices_of_the_model_the_file_names() {
+        let dir = std::env::temp_dir().join(format!("sonny-config-voice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let voice = || agent_client::config::read(&path).unwrap().sonny.voice;
+        let mut view = View::at(path.clone());
+        view.values = view.read().unwrap();
+        find(&mut view, "voice");
+        let row = |view: &View| {
+            (view.rows(120, 20).iter())
+                .map(|line| line.to_string())
+                .find(|line| line.contains("the voice /voice speaks in"))
+                .unwrap()
+        };
+        // Nova Sonic's by default: matthew, then the next of its voices.
+        assert!(row(&view).contains("matthew"), "{}", row(&view));
+        press(&mut view, KeyCode::Right);
+        assert_eq!(voice().voice(), "tiffany");
+        // GPT-Live's once the file names it: marin unset, then cedar.
+        std::fs::write(&path, "[sonny.voice]\nmodel = \"openai/gpt-live-1.1\"\n").unwrap();
+        view.values = view.read().unwrap();
+        assert!(row(&view).contains("marin"), "{}", row(&view));
+        press(&mut view, KeyCode::Right);
+        assert_eq!(voice().voice(), "cedar");
+        press(&mut view, KeyCode::Left);
+        assert_eq!(voice().voice, None);
+        assert!(skill().contains("GPT-Live's marin, cedar"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

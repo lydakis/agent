@@ -22666,7 +22666,7 @@ impl App {
         let here = std::path::Path::new(&self.workspace);
         // Over SSH, the mic and speaker of the machine typed from, lent
         // over a link; else this machine's.
-        let started = voice::instructions(here, &config.profile).and_then(|lines| {
+        let started = voice::instructions(here, config.profile()).and_then(|lines| {
             let audio = link::voice::audio()?;
             voice::Voice::start(&config, &lines, &audio, &self.bot)
         });
@@ -22752,7 +22752,8 @@ impl App {
             }
             voice::Came::Error { code, detail } => {
                 let host = link::this_machine();
-                self.notice = Some(voice::error_notice(&code, &detail, &host));
+                let live = self.voice.as_ref().is_some_and(|voice| voice.live);
+                self.notice = Some(voice::error_notice(&code, &detail, &host, live));
             }
             voice::Came::Ended(reason, to) => {
                 self.voice = None;

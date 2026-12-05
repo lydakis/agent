@@ -1,9 +1,10 @@
 //! `/voice`: talking with the window's agent, as Codex's `/voice` has the
-//! person talk with its agent. A voice model (Nova Sonic) listens and
-//! talks with the person. When the person asks for something, it calls
-//! `send`, which gives the agent the person's own words, as heard, the
-//! same as typing them would. The agent's replies, questions and waiting
-//! approvals go to the voice model as text, and it says the gist.
+//! person talk with its agent. A voice model (Nova Sonic, or OpenAI's
+//! GPT-Live) listens and talks with the person. When the person asks for
+//! something, it calls `send` (GPT-Live delegates, which the helper tells
+//! as `send`), which gives the agent the person's own words, as heard,
+//! the same as typing them would. The agent's replies, questions and
+//! waiting approvals go to the voice model as text, and it says the gist.
 //!
 //! The audio, echo cancellation and the model's stream live in a helper,
 //! `sonny-voice session`, as Codex keeps its own in `codex-voice-host`.
@@ -31,13 +32,17 @@ const MOST: usize = 1 << 20;
 /// The regions Nova Sonic runs in, which a refused region's notice names.
 pub const REGIONS: &str = "us-east-1, us-west-2, eu-north-1 or ap-northeast-1";
 
-/// What the voice model is told as Sonny ships it, the profile `voice`:
-/// written to the person's `~/.agents/voice/voice.md` to edit, and
-/// replaced by a folder's `.agents/voice/voice.md`. It is the voice
-/// model's, never an agent's, so it is kept apart from `.agents/agents`,
-/// where agents find the roles they can start others in.
-/// `[sonny.voice] profile` may name another file there.
-pub const PROFILE: &str = include_str!("../voice/voice.md");
+/// What the voice model is told as Sonny ships it, a profile for each
+/// model, as their tools differ: `voice` for Nova Sonic, `gpt-live` for
+/// GPT-Live. Each is written to the person's `~/.agents/voice/NAME.md` to
+/// edit, and replaced by a folder's `.agents/voice/NAME.md`. They are the
+/// voice model's, never an agent's, so they are kept apart from
+/// `.agents/agents`, where agents find the roles they can start others
+/// in. `[sonny.voice] profile` may name another file there.
+pub const PROFILES: [(&str, &str); 2] = [
+    ("voice", include_str!("../voice/voice.md")),
+    ("gpt-live", include_str!("../voice/gpt-live.md")),
+];
 
 /// Where voice profiles are kept, under a folder's or the person's
 /// `.agents`.
@@ -66,12 +71,9 @@ fn instructions_in(dir: &Path, home: Option<&Path>, name: &str) -> Result<String
             Err(error) => return Err(format!("✗ voice can't read {}: {error}", path.display())),
         }
     }
-    match name {
-        "voice" => Ok(agent_client::policy::front_matter(PROFILE)
-            .1
-            .trim()
-            .to_owned()),
-        _ => Err(format!("✗ there is no voice profile {name}")),
+    match PROFILES.iter().find(|(shipped, _)| *shipped == name) {
+        Some((_, text)) => Ok(agent_client::policy::front_matter(text).1.trim().to_owned()),
+        None => Err(format!("✗ there is no voice profile {name}")),
     }
 }
 
@@ -103,18 +105,20 @@ fn read_profile(path: &Path, hidden: &[PathBuf]) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// [`PROFILE`] as `~/.agents/voice/voice.md`, written at each start when
-/// it is missing or still holds what Sonny last wrote there: never over
-/// the person's edits, and again once they delete it.
+/// Each of [`PROFILES`] as `~/.agents/voice/NAME.md`, written at each
+/// start when it is missing or still holds what Sonny last wrote there:
+/// never over the person's edits, and again once they delete it.
 pub fn install() {
     if let Some(home) = agent_client::config::home() {
-        install_in(&home, PROFILE);
+        for (name, text) in PROFILES {
+            install_in(&home, name, text);
+        }
     }
 }
 
-fn install_in(home: &Path, text: &str) -> Option<()> {
-    let path = home.join(".agents").join(FOLDER).join("voice.md");
-    let record = home.join(".agent/sonny").join(FOLDER);
+fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
+    let path = home.join(".agents").join(FOLDER).join(format!("{name}.md"));
+    let record = home.join(".agent/sonny/voice-profiles").join(name);
     let now = match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => return None,
         Ok(_) => Some(std::fs::read_to_string(&path).ok()?),
@@ -138,9 +142,13 @@ fn install_in(home: &Path, text: &str) -> Option<()> {
     agent_client::files::replace_mode(&record, noted.as_bytes(), 0o644).ok()
 }
 
-/// The voice model's three tools. There is no stop: Esc still stops a
-/// turn.
-pub fn tools() -> Value {
+/// The voice model's tools: Nova Sonic's three, and none for GPT-Live,
+/// which takes no tools and delegates instead, as Codex runs it. There is
+/// no stop: Esc still stops a turn.
+pub fn tools(config: &agent_client::config::Voice) -> Value {
+    if config.live() {
+        return json!([]);
+    }
     json!([
         {
             "name": SEND,
@@ -307,13 +315,13 @@ pub fn start_frame(
         "protocol": PROTOCOL,
         "model": config.model,
         "region": config.region,
-        "voice": config.voice,
+        "voice": config.voice(),
         "silence": config.silence,
         "name": name,
         "microphone": config.microphone,
         "speaker": config.speaker,
         "instructions": instructions,
-        "tools": tools(),
+        "tools": tools(config),
         "audio": audio,
     })
 }
@@ -334,6 +342,8 @@ pub struct Voice {
     pub state: State,
     /// Whether the person muted the microphone.
     pub muted: bool,
+    /// Whether the voice model is GPT-Live, for what its failures say.
+    pub live: bool,
     /// What the person said since the voice model last called a tool.
     heard: Vec<String>,
     /// The questions told, by the agent whose window told them and key:
@@ -409,6 +419,7 @@ impl Voice {
         };
         let mut voice = Voice::over(from, to);
         voice.child = Some(child);
+        voice.live = config.live();
         voice.write(start_frame(config, instructions, audio, name));
         Ok(voice)
     }
@@ -446,6 +457,7 @@ impl Voice {
             came,
             state: State::Connecting,
             muted: false,
+            live: false,
             heard: Vec::new(),
             asked: Vec::new(),
             told: HashSet::new(),
@@ -620,11 +632,16 @@ pub fn approval_text(what: &str, from: Option<&str>) -> String {
 
 /// What the window says of an error the helper names: a failure's row,
 /// a red `✗` and plain words that say what to do, never the code or what
-/// the service wrote. `host` is this machine, for `sonny link`.
-pub fn error_notice(code: &str, detail: &str, host: &str) -> String {
+/// the service wrote. `host` is this machine, for `sonny link`; `live`,
+/// whether the voice model is GPT-Live, on OpenAI, else Nova Sonic, on
+/// Bedrock.
+pub fn error_notice(code: &str, detail: &str, host: &str, live: bool) -> String {
     let detail = detail.trim();
     let why = match code {
         "no_mic" => return format!("✗ no microphone here: run sonny link {host} on the machine you type from"),
+        "no_credentials" if live => "no OPENAI_API_KEY here; put it in ~/.agent/keys/env".into(),
+        "access_denied" if live => "OpenAI refused the key for GPT-Live".into(),
+        "model_unavailable" if live => "OpenAI doesn't offer that GPT-Live model".into(),
         "no_credentials" => "no AWS credentials here; it signs in as Bedrock does".into(),
         "region_unsupported" => format!(
             "Nova Sonic doesn't run in {detail}; set [sonny.voice] region to {REGIONS}"
@@ -707,11 +724,11 @@ mod tests {
     #[test]
     fn the_start_frame_carries_the_config_the_profile_and_the_tools() {
         let config = agent_client::config::Voice::default();
-        let lines = instructions_in(&temp("start"), None, &config.profile).unwrap();
+        let lines = instructions_in(&temp("start"), None, config.profile()).unwrap();
         let start = start_frame(&config, &lines, &json!("local"), "shop.lead");
         assert_eq!(start["type"], "start");
         assert_eq!(start["protocol"], PROTOCOL);
-        assert_eq!(start["model"], "amazon.nova-2-5-sonic");
+        assert_eq!(start["model"], "bedrock/amazon.nova-2-5-sonic");
         assert_eq!(start["region"], Value::Null);
         assert_eq!(start["voice"], "matthew");
         assert_eq!(start["silence"], "medium");
@@ -737,6 +754,19 @@ mod tests {
             (&start["microphone"], &start["speaker"]),
             (&json!("USB Mic"), &json!("Desk Speakers"))
         );
+        // GPT-Live takes no tools, speaks in its own voice and is told its
+        // own profile, which names none.
+        let live = agent_client::config::Voice {
+            model: "openai/gpt-live-1.1".into(),
+            ..agent_client::config::Voice::default()
+        };
+        let lines = instructions_in(&temp("live"), None, live.profile()).unwrap();
+        let start = start_frame(&live, &lines, &json!("local"), "shop.lead");
+        assert_eq!(start["model"], "openai/gpt-live-1.1");
+        assert_eq!(start["voice"], "marin");
+        assert_eq!(start["tools"], json!([]));
+        assert!(!lines.contains("call "), "{lines}");
+        assert_eq!(lines.lines().count(), 5);
     }
 
     #[test]
@@ -787,24 +817,38 @@ mod tests {
     #[test]
     fn a_failure_says_what_to_do_and_never_the_code() {
         assert_eq!(
-            error_notice("region_unsupported", "eu-west-1", "box"),
+            error_notice("region_unsupported", "eu-west-1", "box", false),
             "✗ voice stopped: Nova Sonic doesn't run in eu-west-1; set [sonny.voice] region to us-east-1, us-west-2, eu-north-1 or ap-northeast-1"
         );
         assert_eq!(
-            error_notice("no_mic", "", "box"),
+            error_notice("no_mic", "", "box", false),
             "✗ no microphone here: run sonny link box on the machine you type from"
         );
         assert_eq!(
             error_notice(
                 "no_device",
                 "no microphone named \"USB Mic\" here; found \"Built-in\"",
-                "box"
+                "box",
+                false
             ),
             "✗ voice stopped: no microphone named \"USB Mic\" here; found \"Built-in\""
         );
         assert_eq!(
-            error_notice("odd", "HTTP 500 from upstream", "box"),
+            error_notice("odd", "HTTP 500 from upstream", "box", false),
             "✗ voice stopped: the voice model failed"
+        );
+        // GPT-Live's say OpenAI's words for the same codes.
+        assert_eq!(
+            error_notice("no_credentials", "no OPENAI_API_KEY here", "box", true),
+            "✗ voice stopped: no OPENAI_API_KEY here; put it in ~/.agent/keys/env"
+        );
+        assert_eq!(
+            error_notice("access_denied", "HTTP 401", "box", true),
+            "✗ voice stopped: OpenAI refused the key for GPT-Live"
+        );
+        assert_eq!(
+            error_notice("access_denied", "", "box", false),
+            "✗ voice stopped: AWS refused the voice model; check Bedrock model access"
         );
     }
 
@@ -812,7 +856,8 @@ mod tests {
     fn the_voice_profile_is_the_folder_s_else_the_person_s_else_sonny_s() {
         let home = &temp("home");
         let folder = &temp("folder");
-        let shipped = agent_client::policy::front_matter(PROFILE)
+        let profile = PROFILES[0].1;
+        let shipped = agent_client::policy::front_matter(profile)
             .1
             .trim()
             .to_owned();
@@ -822,11 +867,11 @@ mod tests {
             shipped
         );
         // Written for the person to edit, and their edit kept.
-        install_in(home, PROFILE).unwrap();
+        install_in(home, "voice", profile).unwrap();
         let theirs = home.join(".agents/voice/voice.md");
-        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), PROFILE);
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), profile);
         std::fs::write(&theirs, "---\nname: voice\n---\nBe brief.\n").unwrap();
-        assert_eq!(install_in(home, "new text"), None);
+        assert_eq!(install_in(home, "voice", "new text"), None);
         assert_eq!(
             instructions_in(folder, Some(home), "voice").unwrap(),
             "Be brief."
@@ -857,8 +902,8 @@ mod tests {
         assert!(read_profile(&its.join("big.md"), &hidden).is_err());
         // Sonny's own text, not edited, follows Sonny's.
         std::fs::remove_file(&theirs).unwrap();
-        install_in(home, PROFILE).unwrap();
-        install_in(home, "new text").unwrap();
+        install_in(home, "voice", profile).unwrap();
+        install_in(home, "voice", "new text").unwrap();
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "new text");
     }
 }
