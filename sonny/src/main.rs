@@ -19993,6 +19993,19 @@ impl App {
 
     async fn key(&mut self, mut event: Event) {
         self.lettered = false;
+        // While voice is on, f9 shuts the microphone and again opens it,
+        // whatever is typed and whoever has the keys, the pane too, and
+        // while the window goes to another agent: a microphone must shut
+        // from anywhere, at once. It types nothing.
+        if let Event::Key(pressed) = &event
+            && pressed.code == KeyCode::F(9)
+            && self.voice.is_some()
+        {
+            if pressed.kind == KeyEventKind::Press {
+                self.voice_mute();
+            }
+            return;
+        }
         // Going to another agent: Esc stays here, and no other key reaches
         // the window left behind, nor counts as acted on it (a list it
         // reads for still shows). What is typed is kept for where the
@@ -20033,18 +20046,6 @@ impl App {
             return;
         }
         self.heard = true;
-        // While voice is on, f9 shuts the microphone and again opens it,
-        // whatever is typed and whoever has the keys, the pane too: a
-        // microphone must shut from anywhere. It types nothing.
-        if let Event::Key(pressed) = &event
-            && pressed.code == KeyCode::F(9)
-            && self.voice.is_some()
-        {
-            if pressed.kind == KeyEventKind::Press {
-                self.voice_mute();
-            }
-            return;
-        }
         // The person moved on: a landing still under way does not take
         // the view from them later. A key that lands sets one anew.
         if (used(&event) && !matches!(event, Event::FocusGained)) || is_wheel(&event) {
@@ -47912,6 +47913,15 @@ mod tests {
         assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": true}));
         assert_eq!(app.input.trim(), "fix it");
         app.pane_keys = false;
+        // Going to another agent, at once too: not kept for where the
+        // window goes, which Esc would throw away.
+        app.switching_to = Some(("shop.fix".into(), Instant::now()));
+        app.key(f9()).await;
+        assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": false}));
+        assert!(app.typed_ahead.is_empty());
+        app.key(f9()).await;
+        assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": true}));
+        app.switching_to = None;
         app.input.set("/voice mute");
         app.submit().await;
         assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": false}));
