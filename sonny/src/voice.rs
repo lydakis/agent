@@ -175,6 +175,8 @@ pub const SILENT: &str = "stay_silent";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Connecting,
+    /// The system asks the person for the mic, and the voice waits on them.
+    Asking,
     Listening,
     Speaking,
     Muted,
@@ -184,6 +186,7 @@ impl State {
     fn of(state: &str) -> Option<State> {
         Some(match state {
             "connecting" => State::Connecting,
+            "asking" => State::Asking,
             "listening" => State::Listening,
             "speaking" => State::Speaking,
             "muted" => State::Muted,
@@ -195,6 +198,7 @@ impl State {
     pub fn word(self) -> &'static str {
         match self {
             State::Connecting => "starting",
+            State::Asking => "waiting for mic permission",
             State::Listening => "listening",
             State::Speaking => "speaking",
             State::Muted => "muted",
@@ -205,6 +209,12 @@ impl State {
     /// one hue on it that asks nothing, as a person must not miss it.
     pub fn open(self) -> bool {
         matches!(self, State::Listening | State::Speaking)
+    }
+
+    /// Whether it waits on the person: the footer says so in yellow, as
+    /// it does whatever else needs them.
+    pub fn needs_person(self) -> bool {
+        self == State::Asking
     }
 }
 
@@ -658,6 +668,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_voice_waiting_on_the_person_for_the_mic_says_so_as_needing_them() {
+        let asking = came(&json!({"type": "state", "state": "asking"}));
+        assert_eq!(asking, Some(Came::State(State::Asking)));
+        assert_eq!(State::Asking.word(), "waiting for mic permission");
+        assert!(State::Asking.needs_person() && !State::Asking.open());
+        // A state from a newer helper this window doesn't know is passed over.
+        assert_eq!(came(&json!({"type": "state", "state": "later"})), None);
     }
 
     #[test]

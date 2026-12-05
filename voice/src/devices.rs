@@ -80,7 +80,35 @@ struct Shared {
 /// at 48 kHz, so a stalled thread never grows memory.
 const QUEUE_MOST: usize = 96_000;
 
+/// Whether macOS has yet to ask the person whether this program may use
+/// the mic: opening it then waits, however long, on their answer to the
+/// prompt it puts up.
+#[cfg(target_os = "macos")]
+fn unasked() -> bool {
+    use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+    // SAFETY: a constant AVFoundation exports, read once it is loaded.
+    let Some(audio) = (unsafe { AVMediaTypeAudio }) else {
+        return false;
+    };
+    // SAFETY: AVMediaTypeAudio is a media type this call takes.
+    let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(audio) };
+    status == AVAuthorizationStatus::NotDetermined
+}
+
+/// Elsewhere nothing asks the person.
+#[cfg(not(target_os = "macos"))]
+fn unasked() -> bool {
+    false
+}
+
 fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>) {
+    // While the person is asked, the session runs on and the window says
+    // the voice waits for them; what opening comes to follows as a frame.
+    let asking = unasked();
+    if asking {
+        let _ = end.to.try_send(FromAudio::Asking);
+        let _ = ready.send(Ok(()));
+    }
     let host = cpal::default_host();
     let shared = Arc::new(Mutex::new(Shared::default()));
     let lost = end.to.clone();
@@ -115,12 +143,21 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>) {
     })();
     let (_input, _output, mic_rate, speaker_rate) = match streams {
         Ok(streams) => streams,
+        Err((code, detail)) if asking => {
+            let _ = end.to.try_send(FromAudio::Answered);
+            let _ = end.to.try_send(FromAudio::DeviceError(code, detail));
+            return;
+        }
         Err(failed) => {
             let _ = ready.send(Err(failed));
             return;
         }
     };
-    let _ = ready.send(Ok(()));
+    if asking {
+        let _ = end.to.try_send(FromAudio::Answered);
+    } else {
+        let _ = ready.send(Ok(()));
+    }
     let mut processor = Processor::new(mic_rate, speaker_rate);
     let mut captured = Vec::new();
     let mut played = Vec::new();

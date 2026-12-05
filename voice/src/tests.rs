@@ -723,6 +723,65 @@ async fn a_device_failure_ends_the_session_with_its_code() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_voice_waits_on_the_person_asked_for_the_mic_however_long_they_take() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Connecting
+        }
+    );
+    run.audio.to.send(FromAudio::Asking).await.unwrap();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Asking
+        }
+    );
+    // Ten minutes unanswered: still waiting, nothing said, Sonic not asked.
+    tokio::time::advance(Duration::from_secs(600)).await;
+    tokio::task::yield_now().await;
+    assert!(run.seen.try_recv().is_err());
+    assert!(mock.taken.try_recv().is_err());
+    // Answered: starting again, and the mic is looked for from then.
+    run.audio.to.send(FromAudio::Answered).await.unwrap();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Connecting
+        }
+    );
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mic_answered_for_that_never_sends_ends_the_session_as_one_never_asked_for() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.seen().await;
+    run.audio.to.send(FromAudio::Asking).await.unwrap();
+    run.seen().await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    run.audio.to.send(FromAudio::Answered).await.unwrap();
+    run.seen().await;
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert_eq!(
+        run.seen().await,
+        ToWindow::error("device_lost", "no audio came from the mic")
+    );
+    assert!(mock.taken.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_mic_that_never_sends_ends_the_session_before_sonic_is_asked() {
     let mut mock = mock(None).await;
     let mut run = run(&mock, Timing::default());

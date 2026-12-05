@@ -22,6 +22,11 @@ pub enum FromAudio {
     /// A newer `/voice` on this machine took the mic: the name its window
     /// gave, if known.
     Moved(Option<String>),
+    /// The system is asking the person whether this helper may use the
+    /// mic, and opening it waits on their answer.
+    Asking,
+    /// They answered: the mic is open, or a device error follows.
+    Answered,
 }
 
 #[derive(Debug, PartialEq)]
@@ -110,6 +115,8 @@ pub mod pipe {
                 JSON,
                 json!({"type": "moved", "to": to}).to_string().as_bytes(),
             ),
+            FromAudio::Asking => frame(JSON, br#"{"type":"asking"}"#),
+            FromAudio::Answered => frame(JSON, br#"{"type":"answered"}"#),
         }
     }
 
@@ -166,6 +173,8 @@ pub mod pipe {
                     let to = value["to"].as_str().map(str::to_owned);
                     return Some(FromAudio::Moved(to));
                 }
+                Some("asking") => return Some(FromAudio::Asking),
+                Some("answered") => return Some(FromAudio::Answered),
                 Some("device_error") => {
                     let code = match value["code"].as_str() {
                         Some("no_mic") => "no_mic",
@@ -295,6 +304,8 @@ mod tests {
             FromAudio::DeviceError("mic_denied", "no".into()),
             FromAudio::Moved(Some("lead".into())),
             FromAudio::Moved(None),
+            FromAudio::Asking,
+            FromAudio::Answered,
         ] {
             bytes.extend(pipe::encode_from(&from));
         }
@@ -314,6 +325,11 @@ mod tests {
         assert_eq!(
             pipe::read_from(&mut reader).await,
             Some(FromAudio::Moved(None))
+        );
+        assert_eq!(pipe::read_from(&mut reader).await, Some(FromAudio::Asking));
+        assert_eq!(
+            pipe::read_from(&mut reader).await,
+            Some(FromAudio::Answered)
         );
     }
 
