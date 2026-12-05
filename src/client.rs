@@ -1723,7 +1723,10 @@ fn require_approver(connection: &mut Connection) -> Result<()> {
 /// gated (`UNGATED`), for a person or a program to answer; `auto`
 /// leaves `read` ungated too. `never` asks for no gate and the setting
 /// that refuses what any gate it keeps would ask about.
-fn requested_gate(options: &Options, tools: &[String]) -> Result<Value> {
+/// The gate `options` ask for over `tools`; with `sets`, sets its
+/// creator's gates name, which it holds too, it is kept though no tool it
+/// has now is gated, for the tools those sets gain later.
+fn requested_gate(options: &Options, tools: &[String], sets: bool) -> Result<Value> {
     // The tools gated: --approve, or every tool but the ungated ones.
     let approve = |ungated: &[&str]| -> Result<Vec<String>> {
         let approve: Vec<String> = match &options.approve {
@@ -1753,13 +1756,13 @@ fn requested_gate(options: &Options, tools: &[String]) -> Result<Value> {
         "full" | "never" => Ok(json!({})),
         // A bot with only ungated tools has nothing to wait for.
         "manual" => Ok(match approve(&UNGATED)? {
-            approve if approve.is_empty() => json!({}),
+            approve if approve.is_empty() && !sets => json!({}),
             approve => json!({"approve":approve,"approver":"manual"}),
         }),
         // The same tools, answered by the approver serving `auto`, which
         // has until the expiry before the call is denied and the turn ends.
         "auto" => Ok(match approve(&AUTO_UNGATED)? {
-            approve if approve.is_empty() => json!({}),
+            approve if approve.is_empty() && !sets => json!({}),
             approve => json!({"approve":approve,"approver":"auto",
                 "approve_expire_ms":AUTO_EXPIRE_MS}),
         }),
@@ -2393,7 +2396,11 @@ fn run(options: &Options) -> Result<i32> {
             })
             .unwrap_or_default();
         let gated: Vec<String> = tools.iter().chain(&taken_on).cloned().collect();
-        if let Value::Object(mut gate) = requested_gate(options, &gated)? {
+        let gated_sets = (maker.as_ref()).is_some_and(|(maker, _)| {
+            (maker["gates"].as_array().into_iter().flatten())
+                .any(|gate| gate["sets"].as_array().is_some_and(|sets| !sets.is_empty()))
+        });
+        if let Value::Object(mut gate) = requested_gate(options, &gated, gated_sets)? {
             // The tools it takes of its creator's, and the sets, that its
             // creator's gates hold, held by its own gate too, so a gate it
             // asks for beside its creator's reaches them as well: the sets

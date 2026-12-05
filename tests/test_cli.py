@@ -1368,6 +1368,16 @@ class SocketAndCliTests(ModelFixture):
         gates = inspect('p.f')['gates']
         own = [gate for gate in gates if gate['tag'] == 'manual']
         self.assertEqual([(gate['tools'], gate.get('sets')) for gate in own], [(['echo'], ['s.tasks'])], gates)
+        # So does one whose tools are none it gates now, its maker's gated
+        # set empty for now: the tools that set gains wait for it too.
+        made = control.request('create', bot='p.lead2', workspace=str(self.path), model='openai/synthetic-model',
+                               tools=['echo'], sets=['s.later'], approve_sets=['s.later'], approver='auto')
+        self.assertIn('result', made, made)
+        self.agent('run', *plain, '--tools', 'echo', '--without', '', '--approval', 'manual', '--new',
+                   '--created-by', 'p.lead2', '--bot', 'p.g', '--detach', 'hi')
+        gates = inspect('p.g')['gates']
+        own = [gate for gate in gates if gate['tag'] == 'manual']
+        self.assertEqual([(gate['tools'], gate.get('sets')) for gate in own], [([], ['s.later'])], gates)
 
     def test_a_client_makes_a_bot_for_another_while_the_prompt_stays_its_own(self):
         # As Sonny's /new starts a task for the lead in its window: the task
