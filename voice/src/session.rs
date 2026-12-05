@@ -642,7 +642,7 @@ enum Spoke {
 }
 
 /// Whether the mic is open in `state`: the meter is drawn.
-fn open(state: State) -> bool {
+pub fn open(state: State) -> bool {
     matches!(state, State::Listening | State::Speaking)
 }
 

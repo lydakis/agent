@@ -1,0 +1,478 @@
+//! The GPT-Live session against a stand-in: a WebSocket server that takes
+//! the documented client events and answers as a test scripts it, with
+//! synthetic audio for the mic.
+use crate::audio::{self, AudioEnd, AudioLink, FromAudio, MIC_FRAME, SPEAK_RATE, ToAudio};
+use crate::frames::{Ended, FromWindow, Silence, Start, State, ToWindow};
+use crate::live::{self, Endpoint, Live};
+use crate::session::Outcome;
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// One session the stand-in took.
+struct Taken {
+    authorization: String,
+    events: mpsc::UnboundedReceiver<Value>,
+    say: mpsc::UnboundedSender<Value>,
+}
+
+impl Taken {
+    async fn next(&mut self) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+            .await
+            .expect("an event in time")
+            .expect("the session still open")
+    }
+
+    /// The next event that is not mic audio.
+    async fn next_not_audio(&mut self) -> Value {
+        loop {
+            let event = self.next().await;
+            if event["type"] != "session.input_audio.append" {
+                return event;
+            }
+        }
+    }
+
+    fn say(&self, event: Value) {
+        self.say.send(event).unwrap();
+    }
+}
+
+/// A stand-in GPT-Live. `refuse` answers each upgrade with that status.
+async fn mock(refuse: Option<u16>) -> (u16, mpsc::UnboundedReceiver<Taken>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (taken_tx, taken) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let taken_tx = taken_tx.clone();
+            tokio::spawn(async move {
+                let (auth_tx, auth_rx) = std::sync::mpsc::channel();
+                #[allow(clippy::result_large_err)]
+                let check = move |request: &Request, response: Response| {
+                    let auth = request.headers()["authorization"].to_str().unwrap();
+                    auth_tx.send(auth.to_owned()).unwrap();
+                    match refuse {
+                        Some(status) => {
+                            Err(http::Response::builder().status(status).body(None).unwrap())
+                        }
+                        None => Ok(response),
+                    }
+                };
+                let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, check).await else {
+                    return;
+                };
+                let (mut up, mut down) = ws.split();
+                let (events_tx, events) = mpsc::unbounded_channel();
+                let (say, mut said) = mpsc::unbounded_channel::<Value>();
+                taken_tx
+                    .send(Taken {
+                        authorization: auth_rx.recv().unwrap(),
+                        events,
+                        say,
+                    })
+                    .unwrap();
+                tokio::spawn(async move {
+                    while let Some(event) = said.recv().await {
+                        if up.send(Message::text(event.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                while let Some(Ok(message)) = down.next().await {
+                    if let Message::Text(text) = message {
+                        let _ = events_tx.send(serde_json::from_str(text.as_str()).unwrap());
+                    }
+                }
+            });
+        }
+    });
+    (port, taken)
+}
+
+fn start() -> Start {
+    Start {
+        protocol: 1,
+        model: "openai/gpt-live-1.1".into(),
+        region: None,
+        voice: "marin".into(),
+        silence: Silence::Medium,
+        name: Some("lead".into()),
+        microphone: None,
+        speaker: None,
+        instructions: "You are the voice of the agent in this window.".into(),
+        tools: vec![],
+        audio: json!("local"),
+    }
+}
+
+struct Run {
+    window: mpsc::UnboundedSender<FromWindow>,
+    seen: mpsc::UnboundedReceiver<ToWindow>,
+    audio: AudioEnd,
+    done: tokio::task::JoinHandle<Outcome>,
+}
+
+impl Run {
+    async fn seen(&mut self) -> ToWindow {
+        tokio::time::timeout(Duration::from_secs(5), self.seen.recv())
+            .await
+            .expect("a frame in time")
+            .expect("the session still running")
+    }
+
+    async fn heard_by_audio(&mut self) -> ToAudio {
+        tokio::time::timeout(Duration::from_secs(5), self.audio.from.recv())
+            .await
+            .expect("audio in time")
+            .unwrap()
+    }
+
+    async fn mic(&self, sample: i16) {
+        self.audio
+            .to
+            .send(FromAudio::Mic(vec![sample; MIC_FRAME]))
+            .await
+            .unwrap();
+    }
+
+    async fn ended(self) -> (Vec<ToWindow>, Outcome) {
+        let outcome = tokio::time::timeout(Duration::from_secs(5), self.done)
+            .await
+            .expect("ended in time")
+            .unwrap();
+        let mut seen = self.seen;
+        let mut frames = Vec::new();
+        while let Ok(frame) = seen.try_recv() {
+            frames.push(frame);
+        }
+        (frames, outcome)
+    }
+}
+
+fn run(port: u16) -> Run {
+    let url = url::Url::parse(&format!("ws://127.0.0.1:{port}/v1/live/sessions")).unwrap();
+    let endpoint = Endpoint::at(url, "sk-test".into()).unwrap();
+    let (link, audio): (AudioLink, AudioEnd) = AudioLink::pair(64);
+    let (seen_tx, seen) = mpsc::unbounded_channel();
+    let (window, window_rx) = mpsc::unbounded_channel();
+    let live = Live::new(
+        start(),
+        "gpt-live-1.1".into(),
+        Arc::new(endpoint),
+        seen_tx,
+        link,
+    );
+    let done = tokio::spawn(live.run(window_rx));
+    Run {
+        window,
+        seen,
+        audio,
+        done,
+    }
+}
+
+/// A started session: the stand-in's side, the `session.start` it got.
+async fn started(run: &mut Run, taken: &mut mpsc::UnboundedReceiver<Taken>) -> (Taken, Value) {
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Connecting
+        }
+    );
+    run.mic(100).await;
+    let mut session = tokio::time::timeout(Duration::from_secs(5), taken.recv())
+        .await
+        .expect("a session in time")
+        .unwrap();
+    let hello = session.next().await;
+    session.say(json!({"type": "session.started", "session": {"id": "sess_1"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    (session, hello)
+}
+
+fn samples(event: &Value) -> usize {
+    B64.decode(event["audio"].as_str().unwrap()).unwrap().len() / 2
+}
+
+#[tokio::test]
+async fn a_session_starts_as_openai_documents_and_streams_the_mic_at_24_khz() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (mut session, hello) = started(&mut run, &mut taken).await;
+    assert_eq!(session.authorization, "Bearer sk-test");
+    assert_eq!(
+        hello,
+        json!({
+            "type": "session.start",
+            "event_id": "start",
+            "session": {
+                "model": "gpt-live-1.1",
+                "instructions": "You are the voice of the agent in this window.",
+                "audio": {"format": {"type": "audio/pcm", "rate": 24000}, "output": {"voice": "marin"}},
+                "delegation": {"type": "client"},
+            },
+        })
+    );
+    // The mic heard while it started goes once it has, and the mic after
+    // it: 16 kHz in, 24 kHz out, half as much again.
+    for _ in 0..40 {
+        run.mic(100).await;
+    }
+    let mut sent = 0;
+    while sent < 41 * MIC_FRAME * 3 / 2 - 2 * 480 {
+        let event = session.next().await;
+        assert_eq!(event["type"], "session.input_audio.append");
+        sent += samples(&event);
+    }
+    run.window.send(FromWindow::Stop).unwrap();
+    assert_eq!(session.next_not_audio().await["type"], "session.close");
+    session.say(json!({"type": "session.closed"}));
+    let (frames, outcome) = run.ended().await;
+    assert_eq!(outcome, Outcome::Stopped);
+    assert_eq!(
+        frames.last(),
+        Some(&ToWindow::Ended {
+            reason: Ended::Stopped,
+            to: None
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to_it() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (mut session, _) = started(&mut run, &mut taken).await;
+    for (delta, start_ms) in [("Run the ", 1000), ("tests.", 1400), (" Thanks", 2600)] {
+        session.say(
+            json!({"type": "session.input_transcript.delta", "delta": delta,
+            "start_ms": start_ms, "end_ms": start_ms + 300}),
+        );
+    }
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 2000,
+        "delegation": {"id": "del_1", "target": "client"}}),
+    );
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Heard {
+            text: "Run the tests.".into()
+        }
+    );
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Tool {
+            id: "del_1".into(),
+            name: "send".into(),
+            input: json!({}),
+        }
+    );
+    // The call's result is context, not said; the agent's reply is said,
+    // 500 bytes an append.
+    run.window
+        .send(FromWindow::ToolResult {
+            id: "del_1".into(),
+            content: "sent".into(),
+        })
+        .unwrap();
+    let thinking = session.next_not_audio().await;
+    assert_eq!(thinking["type"], "session.thinking.append");
+    assert_eq!(thinking["delegation_id"], "del_1");
+    assert_eq!(thinking["content"], "sent");
+    let reply = format!("[agent] {}", "é".repeat(300));
+    run.window
+        .send(FromWindow::Inject {
+            text: reply.clone(),
+        })
+        .unwrap();
+    let mut said = String::new();
+    while said.len() < reply.len() {
+        let event = session.next_not_audio().await;
+        assert_eq!(event["type"], "session.commentary.append");
+        assert_eq!(event["delegation_id"], "del_1");
+        let piece = event["content"].as_str().unwrap();
+        assert!(piece.len() <= live::APPEND_BYTES);
+        said.push_str(piece);
+    }
+    assert_eq!(said, reply);
+    // The words after the delegation wait for the next one.
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 3000,
+        "delegation": {"id": "del_2", "target": "client"}}),
+    );
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Heard {
+            text: "Thanks".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn speech_plays_and_the_voice_is_speaking_until_it_has_been_played() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (session, _) = started(&mut run, &mut taken).await;
+    // 0.2 s of speech.
+    let speech: Vec<u8> = std::iter::repeat_n(7i16.to_le_bytes(), 4800)
+        .flatten()
+        .collect();
+    session.say(json!({"type": "session.output_transcript.delta", "delta": "On it."}));
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Speaking
+        }
+    );
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![7; 4800]));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Said {
+            text: "On it.".into()
+        }
+    );
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+}
+
+#[tokio::test]
+async fn mute_tells_gpt_live_and_sends_no_mic_until_opened_again() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (mut session, _) = started(&mut run, &mut taken).await;
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(true));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Muted
+        }
+    );
+    assert_eq!(
+        session.next_not_audio().await["type"],
+        "session.input_audio.mute"
+    );
+    for _ in 0..10 {
+        run.mic(5).await;
+    }
+    run.window.send(FromWindow::Mute { on: false }).unwrap();
+    let unmute = session.next().await;
+    assert_eq!(unmute["type"], "session.input_audio.unmute");
+}
+
+#[tokio::test]
+async fn a_refused_key_ends_the_session_as_access_denied() {
+    let (port, _taken) = mock(Some(401)).await;
+    let run = run(port);
+    run.mic(1).await;
+    let (frames, outcome) = run.ended().await;
+    assert_eq!(outcome, Outcome::Failed("access_denied".into()));
+    assert!(frames.contains(&ToWindow::error("access_denied", "HTTP 401")));
+}
+
+#[tokio::test]
+async fn a_refused_command_goes_on_and_a_session_error_ends_it() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (session, _) = started(&mut run, &mut taken).await;
+    session.say(json!({"type": "error", "client_event_id": "e1",
+        "error": {"code": "invalid_value", "message": "no"}}));
+    session.say(json!({"type": "error",
+        "error": {"code": "rate_limit_exceeded", "message": "too many"}}));
+    let (frames, outcome) = run.ended().await;
+    assert_eq!(outcome, Outcome::Failed("throttled".into()));
+    assert!(frames.contains(&ToWindow::error(
+        "throttled",
+        "rate_limit_exceeded: too many"
+    )));
+}
+
+#[test]
+fn pieces_are_cut_at_a_character() {
+    let text = format!("{}é", "a".repeat(499));
+    assert_eq!(live::chunks(&text), vec!["a".repeat(499).as_str(), "é"]);
+    assert!(live::chunks("").is_empty());
+}
+
+#[tokio::test]
+async fn the_meter_hears_the_mic_and_the_speech_and_is_quiet_while_muted() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (session, _) = started(&mut run, &mut taken).await;
+    let loud = crate::levels::height(4000);
+    // A tenth of a second of the mic, heard loud.
+    for _ in 0..(audio::MIC_RATE as usize / 10).div_ceil(MIC_FRAME) {
+        run.mic(4000).await;
+    }
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Levels {
+            mic: loud,
+            voice: 0
+        }
+    );
+    // A tenth of a second of speech at full height, played over the
+    // next slice the mic hears.
+    let speech: Vec<u8> = std::iter::repeat_n(8192i16.to_le_bytes(), SPEAK_RATE as usize / 10)
+        .flatten()
+        .collect();
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Speaking
+        }
+    );
+    for _ in 0..(audio::MIC_RATE as usize / 10).div_ceil(MIC_FRAME) {
+        run.mic(4000).await;
+    }
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Levels {
+            mic: loud,
+            voice: crate::levels::TOP
+        }
+    );
+    // Muted, the meter is not told.
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    loop {
+        match run.seen().await {
+            ToWindow::State {
+                state: State::Muted,
+            } => break,
+            ToWindow::Levels { .. } | ToWindow::Said { .. } | ToWindow::State { .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    for _ in 0..20 {
+        run.mic(0).await;
+    }
+    // Nothing was told while muted: the next frame is the mic opening.
+    run.window.send(FromWindow::Mute { on: false }).unwrap();
+    assert!(matches!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening | State::Speaking
+        }
+    ));
+}

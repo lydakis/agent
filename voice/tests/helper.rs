@@ -58,7 +58,7 @@ fn session(sent: &[Value], env: &[(&str, &str)]) -> (Vec<Value>, i32) {
 
 fn start(protocol: u64, region: Value) -> Value {
     json!({
-        "type": "start", "protocol": protocol, "model": "amazon.nova-2-5-sonic",
+        "type": "start", "protocol": protocol, "model": "bedrock/amazon.nova-2-5-sonic",
         "region": region, "voice": "matthew", "silence": "medium", "name": "lead",
         "instructions": "x", "tools": [], "audio": "local",
     })
@@ -71,6 +71,26 @@ fn another_protocol_is_refused_with_its_code() {
     assert_eq!(said[0]["code"], "protocol");
     assert_eq!(said[1], json!({"type": "ended", "reason": "error"}));
     assert_eq!(code, 1);
+}
+
+#[test]
+fn the_model_s_provider_picks_the_voice_model_and_gpt_live_needs_an_openai_key() {
+    let with = |model: &str| {
+        let mut start = start(1, json!("us-east-1"));
+        start["model"] = json!(model);
+        start
+    };
+    let (said, code) = session(&[with("openai/gpt-live-1.1")], &[]);
+    assert_eq!(
+        said[0],
+        json!({"type": "error", "code": "no_credentials", "detail": "no OPENAI_API_KEY here"})
+    );
+    assert_eq!(said[1], json!({"type": "ended", "reason": "error"}));
+    assert_eq!(code, 1);
+    for model in ["amazon.nova-2-5-sonic", "azure/gpt-live-1"] {
+        let (said, _) = session(&[with(model)], &[]);
+        assert_eq!(said[0]["code"], "model_unavailable", "{model}");
+    }
 }
 
 #[test]

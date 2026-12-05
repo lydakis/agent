@@ -119,11 +119,11 @@
 //! max_agents = 1000             # workers one run starts in all, 1000 by default
 //! max_runs = 8                  # runs going at once, 8 by default
 //! [sonny.voice]                 # /voice: a voice model in front of the window's agent
-//! model = "amazon.nova-2-5-sonic" # the voice model on Bedrock Runtime
-//! region = "us-east-1"          # where it runs; unset, the AWS chain's region
-//! voice = "matthew"             # the voice it speaks in
-//! silence = "medium"            # how long a silence ends what you say: short, medium or long (1.5, 1.75, 2 s)
-//! profile = "voice"             # the profile the voice model is told, ~/.agents/voice/NAME.md, a folder's .agents/voice/NAME.md first
+//! model = "bedrock/amazon.nova-2-5-sonic" # PROVIDER/MODEL: Nova Sonic on Bedrock Runtime, or "openai/gpt-live-1.1"
+//! region = "us-east-1"          # where Nova Sonic runs; unset, the AWS chain's region
+//! voice = "matthew"             # the voice it speaks in; unset, the model's own (matthew, marin)
+//! silence = "medium"            # how long a silence ends what you say to Nova Sonic: short, medium or long (1.5, 1.75, 2 s)
+//! profile = "voice"             # the profile the voice model is told, ~/.agents/voice/NAME.md, a folder's .agents/voice/NAME.md first; unset, the model's own (voice, gpt-live)
 //! microphone = "USB Mic"        # the mic it hears through, by the name the system gives it; unset, the system's own
 //! speaker = "AirPods"           # the speaker it speaks through, by name; unset, the system's own
 //! [sonny.sources.slack]         # what Sonny's lookout runs for news
@@ -924,20 +924,23 @@ impl Workflows {
 }
 
 /// `[sonny.voice]`: the voice model `/voice` puts in front of a window's
-/// agent, Nova Sonic on Bedrock Runtime.
+/// agent: Nova Sonic on Bedrock Runtime, or OpenAI's GPT-Live.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Voice {
+    /// PROVIDER/MODEL, as every model in this file is named.
     pub model: String,
-    /// Where it runs; unset, the region the AWS chain gives.
+    /// Where Nova Sonic runs; unset, the region the AWS chain gives.
     pub region: Option<String>,
-    /// The voice it speaks in.
-    pub voice: String,
-    /// How long a silence ends what the person says: `short` (1.5 s),
-    /// `medium` (1.75 s) or `long` (about 2 s), Sonic's endpointing
-    /// sensitivity high, medium and low.
+    /// The voice it speaks in; unset, the model's own ([`Voice::voice`]).
+    pub voice: Option<String>,
+    /// How long a silence ends what the person says to Nova Sonic:
+    /// `short` (1.5 s), `medium` (1.75 s) or `long` (about 2 s), its
+    /// endpointing sensitivity high, medium and low. GPT-Live hears turns
+    /// itself.
     pub silence: String,
-    /// The profile whose text the voice model is told.
-    pub profile: String,
+    /// The profile whose text the voice model is told; unset, the model's
+    /// own ([`Voice::profile`]).
+    pub profile: Option<String>,
     /// The mic it hears through, by the name the system gives it, on the
     /// machine that opens the audio; unset, the system's own.
     pub microphone: Option<String>,
@@ -948,14 +951,44 @@ pub struct Voice {
 /// The silences `[sonny.voice] silence` takes.
 pub const VOICE_SILENCES: [&str; 3] = ["short", "medium", "long"];
 
+/// The voice models `[sonny.voice] model` names, by provider: Nova Sonic
+/// on Bedrock Runtime and OpenAI's GPT-Live.
+pub const VOICE_PROVIDERS: [&str; 2] = ["bedrock", "openai"];
+
+impl Voice {
+    /// Whether the model is GPT-Live, on OpenAI.
+    pub fn live(&self) -> bool {
+        self.model.starts_with("openai/")
+    }
+
+    /// The voice it speaks in: the one set, else the model's own.
+    pub fn voice(&self) -> &str {
+        match (&self.voice, self.live()) {
+            (Some(voice), _) => voice,
+            (None, true) => "marin",
+            (None, false) => "matthew",
+        }
+    }
+
+    /// The profile it is told: the one set, else the model's own, as its
+    /// tools differ.
+    pub fn profile(&self) -> &str {
+        match (&self.profile, self.live()) {
+            (Some(profile), _) => profile,
+            (None, true) => "gpt-live",
+            (None, false) => "voice",
+        }
+    }
+}
+
 impl Default for Voice {
     fn default() -> Self {
         Voice {
-            model: "amazon.nova-2-5-sonic".into(),
+            model: "bedrock/amazon.nova-2-5-sonic".into(),
             region: None,
-            voice: "matthew".into(),
+            voice: None,
             silence: "medium".into(),
-            profile: "voice".into(),
+            profile: None,
             microphone: None,
             speaker: None,
         }
@@ -972,9 +1005,21 @@ fn voice(value: &toml::Value) -> Result<Voice, String> {
     for (key, value) in table {
         let value = string(&format!("{at}.{key}"), value)?;
         match key.as_str() {
-            "model" => voice.model = value,
+            "model" => match value.split_once('/') {
+                Some((provider, model))
+                    if VOICE_PROVIDERS.contains(&provider) && !model.is_empty() =>
+                {
+                    voice.model = value
+                }
+                _ => {
+                    return Err(format!(
+                        "{at}.model is PROVIDER/MODEL, {} as the provider, not {value}",
+                        VOICE_PROVIDERS.join(" or ")
+                    ));
+                }
+            },
             "region" => voice.region = Some(value),
-            "voice" => voice.voice = value,
+            "voice" => voice.voice = Some(value),
             "silence" if VOICE_SILENCES.contains(&value.as_str()) => voice.silence = value,
             "silence" => {
                 return Err(format!(
@@ -982,7 +1027,7 @@ fn voice(value: &toml::Value) -> Result<Voice, String> {
                     VOICE_SILENCES.join(", ")
                 ));
             }
-            "profile" => voice.profile = value,
+            "profile" => voice.profile = Some(value),
             "microphone" => voice.microphone = Some(value),
             "speaker" => voice.speaker = Some(value),
             _ => return Err(format!("unknown key {at}.{key}")),
@@ -3185,22 +3230,33 @@ mod tests {
         assert_eq!(config.sonny.voice, Voice::default());
         assert_eq!(config.sonny.voice.region, None);
         let config = parse(
-            "[sonny.voice]\nmodel = \"amazon.nova-sonic-v1:0\"\nregion = \"eu-north-1\"\nvoice = \"tiffany\"\nsilence = \"short\"\nprofile = \"terse\"\n",
+            "[sonny.voice]\nmodel = \"bedrock/amazon.nova-sonic-v1:0\"\nregion = \"eu-north-1\"\nvoice = \"tiffany\"\nsilence = \"short\"\nprofile = \"terse\"\n",
         )
         .unwrap();
         let voice = &config.sonny.voice;
         assert_eq!(
+            (voice.model.as_str(), voice.region.as_deref(), voice.voice()),
             (
-                voice.model.as_str(),
-                voice.region.as_deref(),
-                voice.voice.as_str()
-            ),
-            ("amazon.nova-sonic-v1:0", Some("eu-north-1"), "tiffany")
+                "bedrock/amazon.nova-sonic-v1:0",
+                Some("eu-north-1"),
+                "tiffany"
+            )
         );
         assert_eq!(
-            (voice.silence.as_str(), voice.profile.as_str()),
+            (voice.silence.as_str(), voice.profile()),
             ("short", "terse")
         );
+        // Unset, the voice and the profile are the model's own.
+        let sonic = Voice::default();
+        assert_eq!((sonic.voice(), sonic.profile()), ("matthew", "voice"));
+        let config = parse("[sonny.voice]\nmodel = \"openai/gpt-live-1.1\"\n").unwrap();
+        let live = &config.sonny.voice;
+        assert!(live.live());
+        assert_eq!((live.voice(), live.profile()), ("marin", "gpt-live"));
+        for model in ["amazon.nova-2-5-sonic", "azure/gpt-live-1", "openai/"] {
+            let file = format!("[sonny.voice]\nmodel = \"{model}\"\n");
+            assert!(parse(&file).is_err(), "{model}");
+        }
         assert!(parse("[sonny.voice]\nsilence = \"fast\"\n").is_err());
         assert!(parse("[sonny.voice]\nturn = \"medium\"\n").is_err());
         assert!(parse("[sonny.voice]\nregion = \"\"\n").is_err());

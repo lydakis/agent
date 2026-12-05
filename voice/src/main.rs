@@ -1,7 +1,9 @@
 //! `sonny-voice`: Sonny's voice helper, in two roles. A window's `/voice`
 //! runs `sonny-voice session` and trades frames with it over stdin and
-//! stdout (frames.rs); the session holds the connection to Amazon Nova
-//! Sonic (sonic.rs, session.rs) and, on this machine, the mic and speaker
+//! stdout (frames.rs); the session holds the connection to the voice
+//! model, `start`'s PROVIDER/MODEL: Amazon Nova Sonic on Bedrock Runtime
+//! (`bedrock/`: sonic.rs, session.rs) or OpenAI's GPT-Live (`openai/`:
+//! live.rs), and, on this machine, the mic and speaker
 //! (devices.rs). `sonny-voice audio` is the audio half alone, serving the
 //! audio pipe's frames on stdin and stdout (audio.rs), for a session that
 //! reaches it through another command, such as one on a linked machine.
@@ -12,6 +14,7 @@ mod events;
 mod eventstream;
 mod frames;
 mod levels;
+mod live;
 mod lock;
 mod session;
 mod sonic;
@@ -86,8 +89,8 @@ async fn serve() -> i32 {
         failed("protocol", detail);
         return finish(out_tx, writer, 1).await;
     }
-    let endpoint = match endpoint(&start) {
-        Ok(endpoint) => endpoint,
+    let model = match Model::of(&start) {
+        Ok(model) => model,
         Err((code, detail)) => {
             failed(code, detail);
             return finish(out_tx, writer, 1).await;
@@ -138,14 +141,27 @@ async fn serve() -> i32 {
             }
         }
     });
-    let session = session::Session::new(
-        start,
-        Arc::new(endpoint),
-        session::Timing::default(),
-        out_tx.clone(),
-        audio,
-    );
-    let code = match session.run(in_rx).await {
+    let outcome = match model {
+        Model::Sonic(endpoint, name) => {
+            let start = Start {
+                model: name,
+                ..start
+            };
+            let session = session::Session::new(
+                start,
+                Arc::new(endpoint),
+                session::Timing::default(),
+                out_tx.clone(),
+                audio,
+            );
+            session.run(in_rx).await
+        }
+        Model::Live(endpoint, name) => {
+            let live = live::Live::new(start, name, Arc::new(endpoint), out_tx.clone(), audio);
+            live.run(in_rx).await
+        }
+    };
+    let code = match outcome {
         session::Outcome::Failed(_) => 1,
         _ => 0,
     };
@@ -187,6 +203,48 @@ async fn write_frames(mut rx: mpsc::UnboundedReceiver<ToWindow>) {
             return;
         }
     }
+}
+
+/// The voice model `start` names, PROVIDER/MODEL, and where it is.
+enum Model {
+    /// Nova Sonic, and the model's id on Bedrock.
+    Sonic(sonic::Endpoint, String),
+    /// GPT-Live, and the model's name there.
+    Live(live::Endpoint, String),
+}
+
+impl Model {
+    fn of(start: &Start) -> Result<Model, (&'static str, String)> {
+        match start.model.split_once('/') {
+            Some(("bedrock", model)) => {
+                endpoint(start).map(|endpoint| Model::Sonic(endpoint, model.to_owned()))
+            }
+            Some(("openai", model)) => {
+                let key = openai_key()
+                    .ok_or_else(|| ("no_credentials", "no OPENAI_API_KEY here".to_owned()))?;
+                let endpoint = live::Endpoint::openai(key).map_err(|why| ("network", why))?;
+                Ok(Model::Live(endpoint, model.to_owned()))
+            }
+            _ => Err((
+                "model_unavailable",
+                format!("{} is no voice model this helper knows", start.model),
+            )),
+        }
+    }
+}
+
+/// The OpenAI API key, as the runtime finds it: ~/.agent/keys/env over this
+/// process's own.
+fn openai_key() -> Option<String> {
+    const NAME: &str = "OPENAI_API_KEY";
+    let kept = agent_client::env_file::path()
+        .and_then(|file| agent_client::env_file::read(&file).ok())
+        .unwrap_or_default();
+    match kept.into_iter().rev().find(|(key, _)| key == NAME) {
+        Some((_, value)) => Some(value),
+        None => std::env::var(NAME).ok(),
+    }
+    .filter(|key| !key.is_empty())
 }
 
 /// Bedrock Runtime in the region `start` names, else the AWS chain's, with

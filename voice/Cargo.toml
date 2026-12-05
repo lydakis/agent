@@ -7,7 +7,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 # Sonny's voice helper: `/voice` in a window runs it. It holds the mic and
-# the speaker and talks with Amazon Nova Sonic on Bedrock Runtime, so the
+# the speaker and talks with Amazon Nova Sonic on Bedrock Runtime or
+# OpenAI's GPT-Live, so the
 # native audio stays out of `sonny`, as Codex keeps it out of its TUI in
 # codex-voice-host. The window trades only small JSON frames with it.
 
@@ -23,13 +24,18 @@ bytes = "1.11"
 # The CRC32 of each AWS event-stream message, as aws-smithy-eventstream
 # checks it.
 crc32fast = "1.5"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 libc = "0.2"
 # Bedrock Runtime's bidirectional stream is HTTP/2 both ways at once.
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "http2"] }
+# GPT-Live's WebSocket, over TLS as the runtime's providers open theirs.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+tokio-rustls = { version = "0.26", default-features = false }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "io-std", "signal", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "io-std", "signal", "fs", "net"] }
 url = "2"
 # Audio as Codex's voice host has it: cpal for CoreAudio and ALSA, Sonora
 # (pure-Rust WebRTC audio processing) for echo cancellation, noise

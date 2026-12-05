@@ -4829,10 +4829,14 @@ dependencies = [
  "objc2-av-foundation",
  "reqwest",
  "rubato",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sonora",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "url",
 ]
 

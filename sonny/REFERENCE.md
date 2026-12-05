@@ -1351,20 +1351,21 @@ Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.
 - **The footer** leads with `voice` and, while the microphone is open, a level meter: six bars, the newest on the right, one a tenth of a second, in your prompt's color for what the microphone heard and in the agents' color for the voice's speech. A flat `▁` is silence; where you talk over the voice, the bar is yours. With the microphone shut it says `voice muted`, `voice starting` or `voice waiting for mic permission`. With `NO_COLOR` the bars keep their heights and lose their colors.
 - **Voice goes where typing goes:** it stays on when the window goes to another agent and talks to whoever the composer names (`Message NAME`).
 - **One microphone per machine:** the newest `/voice` takes it, and the window that had it says `voice moved to NAME`.
-- **What the voice model is told** is the profile `voice`, `~/.agents/voice/voice.md`, which Sonny writes for you to edit and never overwrites once you have; a project's `.agents/voice/voice.md` wins over it, and `[sonny.voice] profile` names another file there. It is kept out of `.agents/agents`, so no agent is offered it as a role.
+- **What the voice model is told** is its model's profile, `voice` for Nova Sonic and `gpt-live` for GPT-Live (their tools differ), in `~/.agents/voice/NAME.md`, which Sonny writes for you to edit and never overwrites once you have; a project's `.agents/voice/NAME.md` wins over it, and `[sonny.voice] profile` names another file there. They are kept out of `.agents/agents`, so no agent is offered one as a role.
 - **Where it runs:** the `sonny-voice` helper, beside `sonny` or on `PATH`, holds the microphone, speaker, echo cancellation and the model's stream; the window trades only small messages with it. Nothing runs while voice is off.
 - **Which mic and speaker:** the system's own, unless `[sonny.voice] microphone` or `speaker` names one, as the system names it (/config's Voice group takes either typed). Over SSH they are the names on the machine you type from. A name that isn't there stops `/voice` with the names that are: `✗ voice stopped: no microphone named "USB Mic" here; found "MacBook Pro Microphone", "AirPods"`.
-- **The model:** Amazon Nova Sonic on Bedrock Runtime, with the AWS credentials Bedrock uses. It runs in us-east-1, us-west-2, eu-north-1 and ap-northeast-1; another region is refused with those named.
+- **The model:** Amazon Nova Sonic on Bedrock Runtime by default, with the AWS credentials Bedrock uses. It runs in us-east-1, us-west-2, eu-north-1 and ap-northeast-1; another region is refused with those named.
+- **Or GPT-Live** (experimental): `model = "openai/gpt-live-1.1"` puts OpenAI's GPT-Live in front instead, over OpenAI's WebSocket with `OPENAI_API_KEY` from `~/.agent/keys/env`. It is on OpenAI only, not on Bedrock. As in Codex, it takes no tools: it decides itself when to hand what you said to the agent, which is `send`. It has no `answer`, so you answer an open question in your own words, which reach the agent as a message, or on screen; and no `stay_silent`, as it only hands off what is meant for the agent. `silence` and `region` are Nova Sonic's only. OpenAI bills it by the minute while voice is on.
 
 ```toml
 [sonny.voice]
-voice = "matthew"                 # the default; /config's Voice group steps through Nova Sonic's voices
-silence = "medium"                # how long a silence ends what you say: short 1.5 s, medium 1.75 s, long about 2 s
+voice = "matthew"                 # unset, the model's own (matthew, marin); /config's Voice group steps through its model's voices
+silence = "medium"                # Nova Sonic: how long a silence ends what you say: short 1.5 s, medium 1.75 s, long about 2 s
 microphone = "USB Mic"            # the mic it hears through, by the name the system gives it; unset, the system's own
 speaker = "Desk Speakers"         # the speaker it speaks through, by name; unset, the system's own
-model = "amazon.nova-2-5-sonic"   # the default; file only
-region = "us-east-1"              # unset, the AWS chain's region; file only
-profile = "voice"                 # ~/.agents/voice/NAME.md; file only
+model = "bedrock/amazon.nova-2-5-sonic"   # the default; "openai/gpt-live-1.1" for GPT-Live; file only
+region = "us-east-1"              # Nova Sonic: unset, the AWS chain's region; file only
+profile = "voice"                 # ~/.agents/voice/NAME.md; unset, the model's own (voice, gpt-live); file only
 ```
 
 ### `/config` — Interactive settings
