@@ -135,15 +135,6 @@ fn installed() -> Option<(PathBuf, Install)> {
     Some((real, install))
 }
 
-/// Whether this Sonny was installed from a release tarball, the install
-/// auto update stages for: with auto update on ([`enabled`]), a release
-/// is downloaded first and switched to at the next window, what a linked
-/// machine has `sonny upgrade --download` do here, rather than switch at
-/// once.
-pub(crate) fn tarball() -> bool {
-    matches!(installed(), Some((_, Install::Tarball { .. })))
-}
-
 // ---- the check, apart from every window ----
 
 /// `sonny upgrade --auto`: the machine's check, run by a window when due.

@@ -1037,14 +1037,25 @@ impl Lock {
     /// The lock, or none while another update holds it: auto update's
     /// check and switch, which wait for nothing.
     pub(crate) fn try_take() -> Option<Self> {
-        Self::take().ok()
+        Self::taken(false).ok()
     }
 
+    /// The lock for `sonny upgrade`, waited for while another update holds
+    /// it: a linked machine's upgrade starts as the link connects, which
+    /// may be while auto update checks.
     fn take() -> Result<Self, String> {
+        Self::taken(true)
+    }
+
+    fn taken(wait: bool) -> Result<Self, String> {
+        let home = std::env::var_os("HOME").ok_or("no HOME")?;
+        Self::at(&PathBuf::from(home).join(".agent/sonny/update.lock"), wait)
+    }
+
+    /// The lock on the file at `path`.
+    fn at(path: &Path, wait: bool) -> Result<Self, String> {
         use std::io::{Read, Seek, Write};
         use std::os::fd::AsRawFd;
-        let home = std::env::var_os("HOME").ok_or("no HOME")?;
-        let path = PathBuf::from(home).join(".agent/sonny/update.lock");
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
@@ -1053,20 +1064,27 @@ impl Lock {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)
+            .open(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        let fd = file.as_raw_fd();
         // SAFETY: flock takes the descriptor `file` owns for as long as the
         // call runs.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if !wait {
+                return Err("Another sonny upgrade is running".into());
+            }
             let mut holder = String::new();
             let _ = file.read_to_string(&mut holder);
             let holder = match holder.trim() {
                 "" => String::new(),
                 pid => format!(" (pid {pid})"),
             };
-            return Err(format!(
-                "Another sonny upgrade{holder} is running. Please try again in a moment."
-            ));
+            println!("Waiting for another sonny upgrade{holder} to finish...");
+            // SAFETY: flock takes the descriptor `file` owns, as above.
+            if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(format!("{}: {error}", path.display()));
+            }
         }
         let _ = file.set_len(0);
         let _ = file.rewind();
@@ -1107,6 +1125,25 @@ pub fn installed_since() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upgrade_waits_for_the_one_holding_the_lock_and_auto_update_does_not() {
+        let dir = std::env::temp_dir().join(format!("sonny-update-lock-{}", std::process::id()));
+        let path = dir.join("update.lock");
+        let held = Lock::at(&path, false).unwrap();
+        // Auto update's check, switch and clean up wait for nothing.
+        assert!(Lock::at(&path, false).is_err());
+        // `sonny upgrade`, as a link starts it, has it once it is let go.
+        let let_go = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        let waiter = std::thread::spawn({
+            let path = path.clone();
+            move || Lock::at(&path, true).map(|_| std::time::Instant::now())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(held);
+        assert!(waiter.join().unwrap().unwrap() >= let_go);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn stable_upgrade_requires_a_successful_empty_listing_to_report_current() {

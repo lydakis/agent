@@ -1685,22 +1685,14 @@ fn stood(
 // ---- one release on both ends ----
 
 /// What each end of a link says of its build: its release, the commit it
-/// was built from when it knows, how it was installed
-/// ([`crate::update::installed`]), and whether it takes a release as auto
-/// update does, downloaded and switched to at its next window
-/// ([`crate::auto_update::tarball`] with auto update on).
+/// was built from when it knows, and how it was installed
+/// ([`crate::update::installed`]).
 pub(crate) fn build() -> Value {
-    // How it was installed stays; whether auto update is on is read each
-    // time, as /config may turn it on or off while the link is kept.
-    static INSTALLED: std::sync::OnceLock<(&'static str, bool)> = std::sync::OnceLock::new();
-    let (installed, tarball) =
-        INSTALLED.get_or_init(|| (crate::update::installed(), crate::auto_update::tarball()));
-    let stages = *tarball && crate::auto_update::enabled();
+    static INSTALLED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "commit": option_env!("SONNY_COMMIT"),
-        "installed": installed,
-        "stages": stages,
+        "installed": INSTALLED.get_or_init(crate::update::installed),
     })
 }
 
@@ -1812,9 +1804,6 @@ fn upgrade_behind(key: &str, link: &agent_client::config::Link, there: &Value) {
         Behind::There => "there",
         _ => "both",
     };
-    // An end that auto updates downloads the release and switches at its
-    // next window, as it does a release it found itself.
-    let stages = (here["stages"] == true, there["stages"] == true);
     let there = there.clone();
     let state = move |ended: &str, detail: Option<String>| {
         json!({"here": here, "there": there, "side": side, "at": now_ms(),
@@ -1826,7 +1815,7 @@ fn upgrade_behind(key: &str, link: &agent_client::config::Link, there: &Value) {
     // Apart from the dial: an upgrade there ends the session it was
     // started from, which must not end the upgrade.
     tokio::spawn(async move {
-        let ended = upgrading(&link, which, stages, &log).await;
+        let ended = upgrading(&link, which, &log).await;
         let state = match ended {
             Ok(()) => state("ok", None),
             Err(detail) => state("failed", Some(detail)),
@@ -1836,21 +1825,15 @@ fn upgrade_behind(key: &str, link: &agent_client::config::Link, there: &Value) {
     });
 }
 
-/// `sonny upgrade` where `which` says, there first, its output in `log`;
-/// `sonny upgrade --download` at an end that `stages` (here, there).
+/// `sonny upgrade` where `which` says, there first, its output in `log`.
 /// This machine's runs in a process group of its own, since it replaces
 /// the daemon and its tool host, which this runs in, and must outlive
 /// them.
 async fn upgrading(
     link: &agent_client::config::Link,
     which: Behind,
-    (here_stages, there_stages): (bool, bool),
     log: &Path,
 ) -> Result<(), String> {
-    let verb = |stages: bool| match stages {
-        true => "upgrade --download",
-        false => "upgrade",
-    };
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut out = std::fs::OpenOptions::new()
@@ -1864,10 +1847,9 @@ async fn upgrading(
         out.try_clone().map(Into::into).map_err(|e| e.to_string())
     };
     if matches!(which, Behind::There | Behind::Both) {
-        let verb = verb(there_stages);
-        let _ = writeln!(out, "{}: sonny {verb}", link.host);
+        let _ = writeln!(out, "{}: sonny upgrade", link.host);
         let sonny = link.command.as_deref().unwrap_or("sonny");
-        let status = (ssh(link).arg(format!("{} {verb}", quoted(sonny))))
+        let status = (ssh(link).arg(format!("{} upgrade", quoted(sonny))))
             .stdin(std::process::Stdio::null())
             .stdout(pipe(&out)?)
             .stderr(pipe(&out)?)
@@ -1879,13 +1861,12 @@ async fn upgrading(
         }
     }
     if matches!(which, Behind::Here | Behind::Both) {
-        let verb = verb(here_stages);
-        let _ = writeln!(out, "this machine: sonny {verb}");
+        let _ = writeln!(out, "this machine: sonny upgrade");
         let me = (crate::skills::sonny_path())
             .or_else(|| crate::named::me().ok())
             .ok_or("this Sonny's program is not found")?;
         let status = tokio::process::Command::new(me)
-            .args(verb.split(' '))
+            .arg("upgrade")
             .current_dir("/")
             .env_remove("AGENT_COMPANION")
             .stdin(std::process::Stdio::null())
