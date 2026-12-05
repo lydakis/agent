@@ -7815,6 +7815,9 @@ struct App {
     /// The person's messages drawn as spoken, by node: those `/voice`
     /// sent, kept as the conversation is drawn again.
     spoken_nodes: std::collections::HashSet<i64>,
+    /// The voice model's calls to send, each with its words, held while
+    /// the window before went here: sent to this window's agent.
+    voice_landed: Vec<(String, String)>,
     /// The running turn, or the newest, was started by something other
     /// than the person: another agent, a task's news, the lookout.
     elsewhere: bool,
@@ -9925,6 +9928,7 @@ impl App {
             voice: None,
             spoken: Default::default(),
             spoken_nodes: Default::default(),
+            voice_landed: Vec::new(),
             elsewhere: false,
             colors: false,
             pinned: BTreeMap::new(),
@@ -10263,9 +10267,13 @@ impl App {
                 self.key_typed_ahead().await;
                 continue;
             }
-            // What was said to send meanwhile, as what was typed.
-            if self.switching_to.is_none() {
-                self.voice_send_held();
+            // What was said to send while the window before came here,
+            // sent here; said while going nowhere after all, given back.
+            if !self.voice_landed.is_empty() {
+                self.voice_send_landed();
+            }
+            if self.switching_to.is_none() && self.voice.as_ref().is_some_and(voice::Voice::holds) {
+                self.voice_give_back_held();
             }
             if let Some(at) = reading::next_change() {
                 sign_due = Some(sign_due.map_or(at, |due| due.min(at)));
@@ -22534,6 +22542,7 @@ impl App {
     fn voice_comes(&mut self) {
         if let Some(mut voice) = voice::Voice::left() {
             voice.reply = None;
+            self.voice_landed = voice.take_held();
             self.voice = Some(voice);
         }
     }
@@ -22658,17 +22667,32 @@ impl App {
         Some(told)
     }
 
-    /// The calls to send made while the window went to another agent,
-    /// each what it heard, sent to the agent it is on now.
-    fn voice_send_held(&mut self) {
-        let Some(held) = self.voice.as_mut().map(voice::Voice::take_held) else {
-            return;
-        };
-        for (id, said) in held {
+    /// The calls to send made while the window before came here, each
+    /// what it heard, sent to this window's agent.
+    fn voice_send_landed(&mut self) {
+        for (id, said) in std::mem::take(&mut self.voice_landed) {
             if let Some(content) = self.voice_send(&id, said)
                 && let Some(voice) = &self.voice
             {
                 voice.result(&id, &content);
+            }
+        }
+    }
+
+    /// The calls to send made while the window was to go to another
+    /// agent and did not after all (it could not, or a list came to pick
+    /// from): sent to none, as the words were for another, and given back
+    /// in the composer as the person's own.
+    fn voice_give_back_held(&mut self) {
+        let Some(held) = self.voice.as_mut().map(voice::Voice::take_held) else {
+            return;
+        };
+        for (id, said) in held {
+            if !said.is_empty() {
+                self.give_back(&said, Vec::new());
+            }
+            if let Some(voice) = &self.voice {
+                voice.result(&id, voice::STAYED);
             }
         }
     }
@@ -48082,8 +48106,28 @@ mod tests {
             json!({"type": "tool_result", "id": "t3",
                 "content": "not sent: going to another agent was stopped"})
         );
-        app.voice_send_held();
-        assert_eq!(app.voice.as_mut().unwrap().take_heard(), "");
+        assert!(!app.voice.as_ref().unwrap().holds());
+        // Said while the window was to go, which then went nowhere (the
+        // read failed, or a list came to pick from): sent to no agent, the
+        // words given back in the composer.
+        app.switching_to = Some(("shop.fix".into(), Instant::now()));
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Rename the flag."}),
+                json!({"type": "tool", "id": "t4", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        app.switching_to = None;
+        app.voice_give_back_held();
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t4", "content": voice::STAYED})
+        );
+        // After the refused send's words, given back too.
+        assert_eq!(app.input.trim(), "Ship it.\nRename the flag.");
         // Gone to another agent before the daemon said: told it is not
         // known, as the answer never comes to this window.
         helper_says(
@@ -48499,7 +48543,7 @@ mod tests {
                     "input": {"ask": 1, "choice": "1"}})],
         )
         .await;
-        next.voice_send_held();
+        next.voice_send_landed();
         next.beside_done().await;
         let sent: Vec<Value> = (asked.lock().unwrap().iter())
             .filter(|asked| asked["op"] == "submit")

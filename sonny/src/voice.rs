@@ -480,6 +480,11 @@ impl Voice {
         self.held.push((id.to_owned(), said));
     }
 
+    /// Whether a call to send waits for the window to land on an agent.
+    pub fn holds(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     /// The calls kept by [`Voice::hold`], each with what it sends, taken.
     pub fn take_held(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.held)
@@ -551,6 +556,11 @@ impl Voice {
         self.told.insert(key)
     }
 }
+
+/// What a call to send held while the window was to go to another agent
+/// is told when it did not go after all.
+pub const STAYED: &str =
+    "not sent: the window did not go to another agent; the words are in the composer";
 
 /// What a call that sent something is told when the window went to
 /// another agent before the daemon said whether it went.
