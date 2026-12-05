@@ -142,6 +142,23 @@ async fn held_daemon(
     Arc<Mutex<Vec<(Instant, Value)>>>,
     PathBuf,
 ) {
+    held_daemon_for(held, items, nodes, |_| true).await
+}
+
+/// [`held_daemon`], holding back only the answers to the requests whose
+/// op `holds` says: the rest are answered at once.
+async fn held_daemon_for(
+    held: Duration,
+    items: Value,
+    nodes: Value,
+    holds: fn(&str) -> bool,
+) -> (
+    Arc<Client>,
+    Events,
+    tokio::sync::mpsc::UnboundedSender<Value>,
+    Arc<Mutex<Vec<(Instant, Value)>>>,
+    PathBuf,
+) {
     static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "sonny-held-{}-{}",
@@ -201,6 +218,10 @@ async fn held_daemon(
                     let answer = json!({"id": asked["id"], "result": result});
                     let follow = (asked["op"] == "follow").then(|| asked["bot"].clone());
                     let write = write.clone();
+                    let held = match holds(asked["op"].as_str().unwrap_or_default()) {
+                        true => held,
+                        false => Duration::ZERO,
+                    };
                     tokio::spawn(async move {
                         tokio::time::sleep(held).await;
                         let mut write = write.lock().await;
@@ -1570,4 +1591,98 @@ async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
         worst < whole / 2,
         "a key waited {worst:?}, the whole tab laid out in {whole:?}"
     );
+}
+
+/// Going to another agent, the window's first frame waits only on the
+/// agent and its newest page (the Rulebook's Reading, A chat that loads):
+/// with what waits in its line, the calls that wait on the person and
+/// its last turn held back, the conversation draws at once. The daemon's
+/// events wait until those are in, so one that came meanwhile is drawn
+/// once, after them, and is never lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_draws_its_conversation_before_what_it_reads_beside_and_an_event_meanwhile_once() {
+    const BESIDE: Duration = Duration::from_secs(2);
+    let nodes = json!([{"node": 0, "turn": 0}, {"node": 1, "turn": 1}, {"node": 2, "turn": 1}]);
+    let holds = |op: &str| matches!(op, "messages" | "approvals" | "inspect" | "turns");
+    let mut items = kept("The tallies are counted");
+    items
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"node": 3, "item": {"type": "message",
+        "role": "assistant", "content": [{"type": "output_text", "text": "One more tally"}]}}));
+    let (client, mut events, tell, asked, socket) =
+        held_daemon_for(BESIDE, items, nodes, holds).await;
+    let mut app = window(client.clone(), socket);
+    app.page = Some(read_conversation(&client, "b", 0, false).await);
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+    let began = Instant::now();
+    let drive = async {
+        // An item the agent wrote after the page was read, while what the
+        // window opened without is still being read.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tell.send(json!({"event": "message", "bot": "b", "turn": 1, "data": {"node": 3}}))
+            .unwrap();
+        tokio::time::sleep(BESIDE * 2).await;
+        for c in "/quit".chars() {
+            keys.send(key(KeyCode::Char(c))).unwrap();
+        }
+        keys.send(key(KeyCode::Enter)).unwrap();
+    };
+    let opened = async {
+        match app.page.take() {
+            Some(Some(history)) => app.draw_since(history).await,
+            _ => panic!("the page was read"),
+        }
+        app.open_beside();
+        app.run(&mut terminal, &mut events, taken).await
+    };
+    let (ran, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(opened, drive)
+    })
+    .await
+    .expect("the window quit");
+    ran.unwrap();
+    let frames = frames.lock().unwrap().clone();
+    let first = frames.first().expect("a frame");
+    assert!(
+        first.0 - began < BESIDE / 2 && first.2.contains("The tallies are counted"),
+        "the first frame, after {:?}, drew:\n{}",
+        first.0 - began,
+        first.2
+    );
+    // The event that came meanwhile waited for what was read beside: its
+    // item was read only once those were in, and only once.
+    let asked = asked.lock().unwrap().clone();
+    let beside = (asked.iter())
+        .filter(|(_, asked)| holds(asked["op"].as_str().unwrap_or_default()))
+        .map(|(at, _)| *at)
+        .max()
+        .expect("read beside");
+    let item_reads: Vec<Instant> = (asked.iter())
+        .filter(|(_, asked)| {
+            asked["op"] == "history_items"
+                && asked["nodes"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.contains(&json!(3)))
+        })
+        .map(|(at, _)| *at)
+        .collect();
+    assert_eq!(
+        item_reads.len(),
+        1,
+        "node 3 read {} times",
+        item_reads.len()
+    );
+    assert!(
+        item_reads[0] >= beside + BESIDE,
+        "the event was heard before the reads beside it were in"
+    );
+    let whole = &frames.last().unwrap().2;
+    assert_eq!(whole.matches("One more tally").count(), 1, "{whole}");
 }

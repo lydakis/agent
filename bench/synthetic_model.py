@@ -4,7 +4,8 @@ Replies to any prompt with a short message. `hold:` prompts block until the
 server's `release` event is set, which lets a screen park many bots on one
 anchor turn. `shell:` prompts return one shell tool call and then a reply; `wait:` prompts
 return one wait tool call on the given handles and then a reply; `call:NAME`
-prompts call the tool NAME with no arguments and then reply; `delay:N`
+prompts call the tool NAME with no arguments and then reply; `steps:N`
+prompts call the shell N times, a round each, and then reply; `delay:N`
 prompts reply after N milliseconds so many turns overlap (and a summary
 after the server's `summary_delay` seconds); `limited:` prompts
 are refused with 429 and a one-second Retry-After every time. A reviewer's
@@ -76,6 +77,13 @@ class Model(http.server.BaseHTTPRequestHandler):
         if user.startswith('shell:') and last.get('type') != 'function_call_output':
             text, output = '', [{'type': 'function_call', 'name': 'shell', 'call_id': 'sh-1',
                                  'arguments': json.dumps({'command': user[6:], 'timeout_ms': 5000})}]
+        elif user.startswith('steps:') and this_turn(request['input']) < int(user[6:].split()[0]):
+            # `steps:N` calls the shell N times, one round each, then
+            # replies: a turn of thousands of events. Only this turn's
+            # calls count: an earlier turn's are history.
+            n = this_turn(request['input'])
+            text, output = '', [{'type': 'function_call', 'name': 'shell', 'call_id': f'st-{n}',
+                                 'arguments': json.dumps({'command': f'echo {n}', 'timeout_ms': 5000})}]
         elif user.startswith('call:') and last.get('type') != 'function_call_output':
             # A client's declared tool, called with no arguments.
             text, output = '', [{'type': 'function_call', 'name': user[5:], 'call_id': 'c-1', 'arguments': '{}'}]
@@ -136,6 +144,13 @@ class Model(http.server.BaseHTTPRequestHandler):
     def chunk(self, data):
         self.wfile.write(f'{len(data):x}\r\n'.encode() + data + b'\r\n')
         self.wfile.flush()
+
+
+def this_turn(items):
+    """The shell outputs since the newest user message: the calls this
+    turn made so far."""
+    since = max((n for n, i in enumerate(items) if i.get('role') == 'user'), default=-1)
+    return sum(i.get('type') == 'function_call_output' for i in items[since + 1:])
 
 
 def markdown(sections, last):

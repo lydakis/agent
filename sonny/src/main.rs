@@ -364,7 +364,9 @@ fn args() -> Vec<String> {
 /// one replaced it: glibc keeps what its threads freed until asked.
 fn give_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: it only hands free pages back; nothing in use moves.
+    // SAFETY: it only hands free pages back; nothing in use moves. It
+    // takes each arena's lock as it trims it, so the next window, which it
+    // runs beside, allocates as it does.
     unsafe {
         libc::malloc_trim(0);
     }
@@ -382,6 +384,7 @@ fn let_screen_go() {
     term::restore();
     let _ = disable_raw_mode();
 }
+
 /// A window's first frame at its start, drawn as soon as its agent is
 /// known and until the window draws whole: the composer on that agent,
 /// and the sign on the conversation's first row, its time counted past two
@@ -4107,7 +4110,10 @@ fn main() -> std::process::ExitCode {
                         opened
                     });
                 match opened {
-                    Ok(true) => give_back(),
+                    // Beside the next window, which never waits on it.
+                    Ok(true) => {
+                        std::thread::spawn(give_back);
+                    }
                     Ok(false) => break Ok(()),
                     Err(error) => {
                         let_screen_go();
@@ -4485,16 +4491,27 @@ async fn run() -> Result<bool, String> {
     let opening = (ours && !held).then(|| Opening::start(&name, since));
     // The daemon's `stats` names this window's connections by its agent.
     let _ = client.label(&name).await;
+    // The person looks at it now: back, for it, if it was told they were
+    // away. Beside the window: only a lead that waits for its back note
+    // waits on the daemon, and the window never waits on it.
+    if held {
+        tokio::spawn(away::back(Some(name.clone())));
+    }
     // Everything after now arrives live; history is read from the bot's
     // items instead of replayed events, so the replay is skipped. The bot
-    // is read after that, so a turn that ended during the replay is seen
-    // as ended.
-    follow_bot(&client, &name).await?;
+    // and its newest page are read after that, together, so a turn that
+    // ended during the replay is seen as ended, and an item written after
+    // the page arrives as an event, not lost between the two. They are
+    // all the first frame waits on (the Rulebook's Reading, A chat that
+    // loads); the rest is read beside the window ([`App::open_beside`]).
+    let newest = follow_bot(&client, &name).await?;
     let caught = caught_up(&mut events).await;
-    let bot = client
-        .request("inspect", json!({"bot": name}))
-        .await
-        .map_err(|e| e.to_string())?;
+    let after = options.side.unwrap_or(0);
+    let (bot, page) = tokio::join!(
+        client.request("inspect", json!({"bot": name})),
+        read_conversation(&client, &name, after, after > 0),
+    );
+    let bot = bot.map_err(|e| e.to_string())?;
     if options.side.is_none() && !options.embedded {
         cleanup::by_default(&bot, &options.store, &options.socket);
     }
@@ -4530,7 +4547,12 @@ async fn run() -> Result<bool, String> {
     app.window = caught.window;
     app.compacted = caught.compacted.clone();
     app.paused = caught.paused(&app.client);
-    app.turn_began().await;
+    app.page = Some(page);
+    // The turn running, when it began: among the newest two turns the
+    // follow read, else read beside the window.
+    let began = running_row(&newest, app.running.as_ref().map(|r| r.turn));
+    app.unbegun = app.running.is_some() && began["turns"][0].is_null();
+    app.turn_began_at(&began);
     if options.side.is_some() {
         let source = name.rsplit_once(".side-").map_or(name.as_str(), |(s, _)| s);
         // One allowed no tool answers; one with its source's acts.
@@ -4599,12 +4621,8 @@ async fn run() -> Result<bool, String> {
                 let place = app.fleet.as_ref().map(|fleet| fleet.place.clone());
                 mux::Marker::lead(&options.socket, project, &name, place)
             }
-            None => {
-                let project = project_of(&app.client, &name).await;
-                let here = options.layout && mux::inside(options.rex_host.as_deref());
-                let given = options.window_place.as_deref().and_then(mux::Place::decode);
-                mux::Marker::agent(&options.socket, &project, &name, here, given)
-            }
+            // Its project is read beside the window ([`App::started`]).
+            None => None,
         };
         if let Some(marker) = &mut app.marker {
             marker.mark();
@@ -4628,10 +4646,6 @@ async fn run() -> Result<bool, String> {
         && let Err(error) = lookout::subscribe_lead(&app.options.store, &name, project)
     {
         app.warnings.push(format!("the lookout: {error}"));
-    }
-    // They answer the tools Sonny gives every agent, a lead or not.
-    if let Err(error) = start_companions(&app.client, companions).await {
-        app.warnings.push(error);
     }
     // The lead told what its folder tells it today (skills and memory added
     // since it was made), whatever set its instructions before; a file of
@@ -4712,11 +4726,14 @@ async fn run() -> Result<bool, String> {
     }
     if fresh {
         app.gating = Some(approvals::default());
-    } else if approvals::reviews(app.mode)
-        && let Err(error) = serve_auto(&app.client, &app.model).await
-    {
-        app.warnings.push(error);
     }
+    // Sonny's companions, which answer the tools it gives every agent, a
+    // lead or not, and the approver serving `auto`: started beside the
+    // window ([`App::start_beside`]).
+    app.start = Some(Starting {
+        companions,
+        reviews: (!fresh && approvals::reviews(app.mode)).then(|| app.model.clone()),
+    });
     // What it opened without matters more than any other notice but what
     // the next message does. A side chat's agent is not told.
     if moving.is_none()
@@ -4745,11 +4762,6 @@ async fn run() -> Result<bool, String> {
     // `/switch NAME` or `/new`: that agent's window opens in this one's
     // place, in this same process, as if Sonny were opened on it.
     if let (Ok(()), Some(other)) = (&result, app.switch_to.take()) {
-        // The person looks at it now: back, for it, if it was told they
-        // were away, told before this window's runtime goes. Only a lead
-        // that waits for its back note waits on the daemon, never long.
-        let back = away::back(Some(other.clone()));
-        let _ = tokio::time::timeout(Duration::from_secs(2), back).await;
         // This window, as its project knows it, is closed, and where it is
         // goes on to the next.
         let mut place = None;
@@ -5424,12 +5436,142 @@ fn report_status(state: &str, word: &str, bot: &str) {
     let _ = stdout.flush();
 }
 
+/// What Sonny's upgrade set beside the person's edits, and the folder's
+/// automations a restore set up again, told to `bot` after any turn it
+/// runs, so it asks the person whether to bring them in: what went wrong
+/// telling, said.
+/// Sonny's upgrade claimed for a window to tell its agent, given back
+/// to the pending ones if the window goes before telling it (a switch
+/// ends its runtime with the job beside it), so the next window tells it.
+struct Unsaid(Option<skills::Upgrades>);
+
+impl Drop for Unsaid {
+    fn drop(&mut self) {
+        if let Some(upgrades) = self.0.take() {
+            upgrades.back();
+        }
+    }
+}
+
+async fn tell_upgrades(
+    client: &Client,
+    bot: &str,
+    restored: Option<trigger::Restored>,
+    mut unsaid: Unsaid,
+) -> Vec<String> {
+    let mut notices = Vec::new();
+    if let Some(restored) = restored {
+        let mut all = true;
+        for (note, key) in restored.notes() {
+            let asked = json!({"bot": bot, "prompt": note, "request_id": key,
+                "delivery": "queue", "origin": trigger::RESTORE_ORIGIN});
+            match client.request("submit", asked).await {
+                Ok(_) => {}
+                Err(error) if error.code == "idempotency_conflict" => {}
+                Err(error) => {
+                    notices.push(format!("telling of the restored automations: {error}"));
+                    all = false;
+                    break;
+                }
+            }
+        }
+        // Told once every part went; a part that went already is one
+        // turn when it goes again.
+        if all {
+            restored.told();
+        }
+    }
+    let Some(upgrades) = &unsaid.0 else {
+        return notices;
+    };
+    if upgrades.note().is_empty() {
+        upgrades.told();
+        unsaid.0 = None;
+        return notices;
+    }
+    let asked = json!({"bot": bot, "prompt": upgrades.note(),
+        "request_id": upgrades.request_id(), "delivery": "queue",
+        "origin": skills::UPGRADE_ORIGIN});
+    let said = client.request("submit", asked).await;
+    let Some(upgrades) = unsaid.0.take() else {
+        return notices;
+    };
+    match said {
+        Ok(_) => upgrades.told(),
+        // Told it already.
+        Err(error) if error.code == "idempotency_conflict" => upgrades.told(),
+        Err(error) => {
+            upgrades.back();
+            notices.push(format!("telling of Sonny's upgrade: {error}"));
+        }
+    }
+    notices
+}
+
+/// What [`App::open_beside`] read beside a window that drew without it.
+struct Opened {
+    /// The turn running when it was asked, whose calls these are.
+    running: Option<i64>,
+    /// What waits for a turn of its own, and the person's prompts in it.
+    waiting: Option<(Vec<Value>, HashMap<i64, String>)>,
+    /// The `turns` page of the turn running, when the follow's newest two
+    /// turns did not hold it.
+    began: Option<Value>,
+    /// The calls that wait on the person.
+    approvals: Option<Value>,
+    /// With no turn running, its last, with whether it is closed.
+    last: Option<(Value, Option<i64>, bool)>,
+}
+
+/// What [`App::start_beside`] starts, as the window opens.
+struct Starting {
+    companions: Companions,
+    /// The model the approver serving `auto` reviews with, when it serves.
+    reviews: Option<String>,
+}
+
+/// What [`App::start_beside`] did.
+struct Started {
+    /// The project of an agent outside one, for its window's marker.
+    project: Option<String>,
+    /// What went wrong starting Sonny's companions or the approver.
+    errors: Vec<String>,
+    /// What went wrong telling the agent.
+    notices: Vec<String>,
+}
+
+/// The row of the `turns` page `newest` for `turn`, as a page of its own
+/// ([`App::turn_began_at`]); an empty page when it holds none.
+fn running_row(newest: &Value, turn: Option<i64>) -> Value {
+    let row = (newest["turns"].as_array().into_iter().flatten())
+        .find(|row| turn.is_some() && row["turn"].as_i64() == turn);
+    json!({"turns": row.into_iter().cloned().collect::<Vec<_>>()})
+}
+
+/// The bot's items after `after` ([`read_since`]) with the first chunk of
+/// what they hold ([`read_gap`]): what [`App::draw_since`] draws without
+/// waiting on the daemon but for the margin's catch-up.
+async fn read_conversation(
+    client: &Arc<Client>,
+    bot: &str,
+    after: i64,
+    every: bool,
+) -> Option<History> {
+    let mut history = read_since(client, bot, after, every).await?;
+    let first = (history.nodes.first()).and_then(|node| history.turns.get(node));
+    let turns: Vec<i64> = first.copied().into_iter().collect();
+    history.page = Some(read_gap(client, bot, &history.nodes, &turns).await);
+    Some(history)
+}
+
 /// Follow `bot` from the start of its turn before last: what the window
 /// needs of the replay ([`caught_up`]) is the context its last model round
 /// left, which that turn or the one after it holds, and a pause since the
 /// greeting. Its history is drawn from its items, so the events of every
-/// turn before, as many as the agent ever made, are not read again.
-async fn follow_bot(client: &Client, bot: &str) -> Result<(), String> {
+/// turn before, as many as the agent ever made, are not read again. The
+/// newest two turns it read are given back: the one running is among them,
+/// with when it began.
+async fn follow_bot(client: &Client, bot: &str) -> Result<Value, String> {
     let newest = client
         .request("turns", json!({"bot": bot, "newest": true, "limit": 2}))
         .await
@@ -5444,7 +5586,7 @@ async fn follow_bot(client: &Client, bot: &str) -> Result<(), String> {
     client
         .request("follow", follow)
         .await
-        .map(|_| ())
+        .map(|_| newest)
         .map_err(|e| e.to_string())
 }
 
@@ -7159,6 +7301,18 @@ type Preparing = tokio::task::JoinHandle<Result<Option<attach::Picture>, String>
 type Fetching = tokio::task::JoinHandle<Result<std::path::PathBuf, String>>;
 
 struct App {
+    /// The newest page, read with the agent before the window opened,
+    /// until it is drawn (or None, unread).
+    page: Option<Option<History>>,
+    /// The running turn's start, not among those the follow read.
+    unbegun: bool,
+    /// What the first frame does not wait on, being read beside the
+    /// window ([`App::open_beside`]).
+    opened: Option<tokio::task::JoinHandle<Opened>>,
+    /// What to start beside the window as it opens, and its start under
+    /// way ([`App::start_beside`]).
+    start: Option<Starting>,
+    start_job: Option<tokio::task::JoinHandle<Started>>,
     client: Arc<Client>,
     bot: String,
     /// The project whose lead this is, when opened as the folder's lead.
@@ -9981,6 +10135,11 @@ impl App {
             set_rows: BTreeMap::new(),
             set_states: HashMap::new(),
             run_rows: BTreeMap::new(),
+            page: None,
+            unbegun: false,
+            opened: None,
+            start: None,
+            start_job: None,
         }
     }
 
@@ -10020,57 +10179,20 @@ impl App {
             });
         }
         self.open_on_picked();
-        self.history().await;
-        // What was sent and still waits, wherever it was sent from.
-        self.restage().await;
-        // A turn already running: its clock, and any call it waits on.
-        if let Some(turn) = self.running.as_ref().map(|r| r.turn) {
-            if let Ok(page) = self
-                .client
-                .request(
-                    "turns",
-                    json!({"bot": self.bot, "newest": true, "limit": 1}),
-                )
-                .await
-                && let Some(started) = page["turns"][0]["started_ms"].as_u64()
-            {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                let ran = Duration::from_millis(now.saturating_sub(started));
-                if let Some(running) = &mut self.running {
-                    running.started = Instant::now().checked_sub(ran).unwrap_or(running.started);
-                }
-            }
-            self.approvals_for(Some(turn)).await;
-        } else {
-            // With no turn running, calls a message lifted out of theirs
-            // (and their steps) still wait for the person.
-            self.approvals_for(None).await;
-            // Its last turn's end, as a turn's end reports it live: a window
-            // opened again on an agent whose turn failed still says so, and
-            // keeps its place among the lead's windows.
-            // A model that said nothing is no failure, as live.
-            let (failed, ended, rests) = match self.task_turn_at(&self.bot).await {
-                Ok((last, _, closed)) => {
-                    self.own_closed = closed;
-                    (
-                        last["status"] == "failed" && last["error"] != EMPTY,
-                        (last["status"] == "completed" || last["error"] == EMPTY)
-                            .then(|| last["turn"].as_i64())
-                            .flatten(),
-                        rested_word(&last),
-                    )
-                }
-                Err(_) => (false, None, rested_word(&json!({}))),
-            };
-            self.rest = Some((if failed { "error" } else { "idle" }, rests));
-            self.rested(ended);
+        // The newest page, read with the agent before the window: drawn
+        // now, so the first frame holds the conversation.
+        match self.page.take() {
+            Some(Some(history)) => self.draw_since(history).await,
+            Some(None) => {}
+            None => self.history().await,
         }
+        // What the first frame does not wait on, read beside the window
+        // and each applied where it shows once in (the Rulebook's
+        // Reading): what was sent and still waits, the calls that wait on
+        // the person, the last turn's end; and Sonny's companions started.
+        self.open_beside();
+        self.start_beside();
         self.configure();
-        self.tell_upgrades().await;
-        self.tell_warnings().await;
         // What was typed in the window this one reopened from, after an
         // update: back in the composer, unsent.
         if let Some(file) = self.options.draft.take() {
@@ -10258,7 +10380,8 @@ impl App {
                 // the connection's own bounded queue.
                 // While the conversation is read again, what comes waits to
                 // be drawn after it.
-                event = events.recv(), if self.down.is_none() && !self.cut && self.unheard.is_none() && self.repaint_read.is_none() => {
+                // Held, too, until what the window opened without is read.
+                event = events.recv(), if self.down.is_none() && !self.cut && self.unheard.is_none() && self.repaint_read.is_none() && self.opened.is_none() => {
                     // The project's follow shares the connection: what it
                     // brings wakes the window once it has something new.
                     if let Some(event) = &event
@@ -10355,6 +10478,10 @@ impl App {
                     heard = Instant::now();
                 }
             }
+            // What was read beside the window as it opened, before any
+            // event the daemon brought since.
+            changed |= self.opened_in().await;
+            changed |= self.started_in().await;
             // What the person sent lands before the events after it.
             self.wrote();
             self.hear();
@@ -10697,63 +10824,187 @@ impl App {
         }
     }
 
-    /// What Sonny's upgrade set beside the person's edits, told to the bot
-    /// after any turn it runs, so it asks the person whether to bring it in.
-    async fn tell_upgrades(&mut self) {
-        if let Some(restored) = self.restored.take() {
-            let mut all = true;
-            for (note, key) in restored.notes() {
-                let asked = json!({"bot": self.bot, "prompt": note, "request_id": key,
-                    "delivery": "queue", "origin": trigger::RESTORE_ORIGIN});
-                match self.client.request("submit", asked).await {
-                    Ok(_) => {}
-                    Err(error) if error.code == "idempotency_conflict" => {}
-                    Err(error) => {
-                        self.notice = Some(format!("telling of the restored automations: {error}"));
-                        all = false;
-                        break;
+    /// What the first frame does not wait on, read beside the window
+    /// ([`Opened`]): applied once in ([`App::opened_in`]), the daemon's
+    /// events held until then, as they were while it was read before the
+    /// window drew, so nothing they bring is drawn before what was read
+    /// or overwritten by it.
+    fn open_beside(&mut self) {
+        let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
+        let staged: std::collections::HashSet<i64> = self.staged.iter().map(|(m, _)| *m).collect();
+        let running = self.running.as_ref().map(|r| r.turn);
+        let unbegun = self.unbegun;
+        // Each read at once: the window's events wait for all of them.
+        self.opened = Some(tokio::spawn(async move {
+            let (waiting, began, approvals, last) = tokio::join!(
+                read_waiting(&client, &bot, &staged),
+                async {
+                    match (running, unbegun) {
+                        (Some(turn), true) => read_turn(&client, &bot, turn).await,
+                        _ => None,
                     }
-                }
+                },
+                // With no turn running, calls a message lifted out of
+                // theirs (and their steps) still wait for the person.
+                read_approvals(client.clone(), bot.clone(), running),
+                async {
+                    match running {
+                        Some(_) => None,
+                        None => task_turn_at(&client, &bot).await.ok(),
+                    }
+                },
+            );
+            woken.notify_one();
+            Opened {
+                running,
+                waiting,
+                began,
+                approvals,
+                last,
             }
-            // Told once every part went; a part that went already is one
-            // turn when it goes again.
-            if all {
-                restored.told();
-            }
-        }
-        let Some(upgrades) = self.upgrades.take() else {
-            return;
-        };
-        if upgrades.note().is_empty() {
-            upgrades.told();
-            return;
-        }
-        let asked = json!({"bot": self.bot, "prompt": upgrades.note(),
-            "request_id": upgrades.request_id(), "delivery": "queue",
-            "origin": skills::UPGRADE_ORIGIN});
-        match self.client.request("submit", asked).await {
-            Ok(_) => upgrades.told(),
-            // Told it already.
-            Err(error) if error.code == "idempotency_conflict" => upgrades.told(),
-            Err(error) => {
-                upgrades.back();
-                self.notice = Some(format!("telling of Sonny's upgrade: {error}"));
-            }
-        }
+        }));
     }
 
-    /// What this window opened without, told to its agent with its next
-    /// model call; a side chat's agent is a copy, and is not.
-    async fn tell_warnings(&mut self) {
-        if self.options.side.is_some() {
-            return;
+    /// [`App::open_beside`]'s reads, applied once they are in, as each
+    /// was before the window drew: whether they came.
+    async fn opened_in(&mut self) -> bool {
+        let Some(job) = self.opened.take_if(|job| job.is_finished()) else {
+            return false;
+        };
+        let Ok(opened) = job.await else {
+            return false;
+        };
+        let Opened {
+            running,
+            waiting,
+            began,
+            approvals,
+            last,
+        } = opened;
+        // What was sent and still waits, wherever it was sent from.
+        if let Some((waiting, prompts)) = waiting {
+            self.restaged(waiting, prompts);
         }
-        let warnings = std::mem::take(&mut self.warnings);
-        if let Err(error) = project::tell_warnings(&self.client, &self.bot, &warnings).await {
-            self.notice = Some(format!(
-                "telling the agent what Sonny opened without: {error}"
-            ));
+        // A turn already running: its clock, and any call it waits on.
+        if let Some(page) = began {
+            self.turn_began_at(&page);
         }
+        self.approvals_read(running, approvals);
+        if running.is_none() {
+            // Its last turn's end, as a turn's end reports it live: a window
+            // opened again on an agent whose turn failed still says so, and
+            // keeps its place among the lead's windows.
+            // A model that said nothing is no failure, as live.
+            let (failed, ended, rests) = match last {
+                Some((last, _, closed)) => {
+                    self.own_closed = closed;
+                    (
+                        last["status"] == "failed" && last["error"] != EMPTY,
+                        (last["status"] == "completed" || last["error"] == EMPTY)
+                            .then(|| last["turn"].as_i64())
+                            .flatten(),
+                        rested_word(&last),
+                    )
+                }
+                None => (false, None, rested_word(&json!({}))),
+            };
+            self.rest = Some((if failed { "error" } else { "idle" }, rests));
+            self.rested(ended);
+        }
+        true
+    }
+
+    /// Sonny's companions started, and the approver serving `auto`; the
+    /// project of an agent outside one read for its window's marker; and
+    /// what this window opened without and Sonny's upgrade told to the
+    /// agent: beside the window, which never waits on them
+    /// ([`App::started_in`]).
+    fn start_beside(&mut self) {
+        let starting = self.start.take();
+        let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
+        let marked =
+            self.options.side.is_none() && !self.options.embedded && self.project.is_none();
+        let told = self.options.side.is_none();
+        let warnings = match told {
+            true => std::mem::take(&mut self.warnings),
+            false => Vec::new(),
+        };
+        let (restored, upgrades) = (self.restored.take(), Unsaid(self.upgrades.take()));
+        self.start_job = Some(tokio::spawn(async move {
+            let project = match marked {
+                true => Some(project_of(&client, &bot).await),
+                false => None,
+            };
+            let mut errors = Vec::new();
+            if let Some(Starting {
+                companions,
+                reviews,
+            }) = starting
+            {
+                if let Err(error) = start_companions(&client, companions).await {
+                    errors.push(error);
+                }
+                if let Some(model) = &reviews
+                    && let Err(error) = serve_auto(&client, model).await
+                {
+                    errors.push(error);
+                }
+            }
+            let mut notices = tell_upgrades(&client, &bot, restored, upgrades).await;
+            let mut warnings = warnings;
+            if told {
+                warnings.extend(errors.iter().cloned());
+                if let Err(error) = project::tell_warnings(&client, &bot, &warnings).await {
+                    notices.push(format!(
+                        "telling the agent what Sonny opened without: {error}"
+                    ));
+                }
+            }
+            woken.notify_one();
+            Started {
+                project,
+                errors,
+                notices,
+            }
+        }));
+    }
+
+    /// What [`App::start_beside`] did, once done: the window's marker on
+    /// an agent outside a project, and what went wrong, said.
+    async fn started_in(&mut self) -> bool {
+        let Some(job) = self.start_job.take_if(|job| job.is_finished()) else {
+            return false;
+        };
+        let Ok(Started {
+            project,
+            errors,
+            notices,
+        }) = job.await
+        else {
+            return false;
+        };
+        if let Some(project) = project {
+            let options = &self.options;
+            let here = options.layout && mux::inside(options.rex_host.as_deref());
+            let given = options.window_place.as_deref().and_then(mux::Place::decode);
+            self.marker = mux::Marker::agent(&options.socket, &project, &self.bot, here, given);
+            if let Some(marker) = &mut self.marker {
+                marker.mark();
+            }
+        }
+        // What it opened without matters more than any other notice but
+        // what the next message does, as when it was said before the
+        // window drew.
+        if !errors.is_empty()
+            && self.move_to.is_none()
+            && let Some(said) = project::warnings_notice(&errors, self.options.side.is_none())
+        {
+            self.notice = Some(said);
+        }
+        if let Some(notice) = notices.into_iter().last() {
+            self.notice = Some(notice);
+        }
+        true
     }
 
     /// The window shows `view`, as `[sonny] view` sets it.
@@ -11417,12 +11668,7 @@ impl App {
         let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
         let (send, receive) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let mut history = read_since(&client, &bot, after, every).await;
-            if let Some(history) = &mut history {
-                let first = (history.nodes.first()).and_then(|node| history.turns.get(node));
-                let turns: Vec<i64> = first.copied().into_iter().collect();
-                history.page = Some(read_gap(&client, &bot, &history.nodes, &turns).await);
-            }
+            let history = read_conversation(&client, &bot, after, every).await;
             let _ = send.send(history);
             woken.notify_one();
         });
@@ -11763,6 +12009,11 @@ impl App {
         self.said.clear();
         self.unseen.clear();
         self.replay = None;
+        // What was being read as the window opened is read again, and
+        // applied, as it reconnects.
+        if let Some(job) = self.opened.take() {
+            job.abort();
+        }
         // The phase says it, until it is back; a notice of before
         // happened before it.
         self.notice = None;
@@ -12785,16 +13036,6 @@ impl App {
         self.flush();
         let tag = screen::Tag::SetGoing(at as u64);
         (self.screen).replace_tagged(tag, vec![line], vec![(0, screen::Mark::Buttons(buttons))]);
-    }
-
-    /// The turn that says what `bot` does, as `/status` reads it
-    /// ([`active_turn`]), a failed one with why it failed, with the newest
-    /// node of `bot`'s history and whether it is closed, done.
-    async fn task_turn_at(
-        &self,
-        bot: &str,
-    ) -> Result<(Value, Option<i64>, bool), agent_client::Error> {
-        task_turn_at(&self.client, bot).await
     }
 
     /// An agent picked or clicked where its name is listed: opened as
@@ -15259,6 +15500,7 @@ impl App {
     /// it saw, so one opened again (Sonny restarted, `/switch` there and
     /// back) or reconnected reads the line; a staged prompt that landed
     /// meanwhile goes. Unread, the staged stay as they are.
+    #[cfg(test)]
     async fn restage(&mut self) {
         let staged: std::collections::HashSet<i64> = self.staged.iter().map(|(m, _)| *m).collect();
         if let Some((waiting, prompts)) = read_waiting(&self.client, &self.bot, &staged).await {
@@ -17807,18 +18049,7 @@ impl App {
         }
     }
 
-    /// Count the running turn's time from when the daemon started it, not
-    /// from when this window first saw it run.
-    async fn turn_began(&mut self) {
-        let Some(turn) = self.running.as_ref().map(|r| r.turn) else {
-            return;
-        };
-        if let Some(page) = read_turn(&self.client, &self.bot, turn).await {
-            self.turn_began_at(&page);
-        }
-    }
-
-    /// [`App::turn_began`] with the `turns` page of the turn running read.
+    /// The turn running began as the `turns` page `page` says.
     fn turn_began_at(&mut self, page: &Value) {
         let Some(turn) = self.running.as_ref().map(|r| r.turn) else {
             return;
@@ -17914,16 +18145,6 @@ impl App {
             }
         }
         String::new()
-    }
-
-    /// The turn's calls a person must answer: every `manual` one, and those
-    /// the judge handed over. A program answers the rest. The turn running
-    /// now is the turn whose calls these are, whichever turn's event asked:
-    /// a lifted call's step or hand-over names its own older turn.
-    async fn approvals_for(&mut self, turn: Option<i64>) {
-        let waits = self.running.as_ref().map(|running| running.turn).or(turn);
-        let page = read_approvals(self.client.clone(), self.bot.clone(), waits).await;
-        self.approvals_read(turn, page);
     }
 
     /// The calls of this bot that wait on the person, from `page` as
@@ -23080,6 +23301,10 @@ impl App {
     /// page at a time, both beside the loop as the wheel's pages are. A
     /// card is never drawn a second time.
     fn land_tick(&mut self) {
+        // What it needs is known once what the window opened without is in.
+        if self.opened.is_some() && matches!(self.landing, Some(Landing::Needs { .. })) {
+            return;
+        }
         let (key, mut searched) = match &self.landing {
             None => return,
             Some(Landing::Ask(key, searched)) => (key.clone(), searched.clone()),
@@ -27438,15 +27663,19 @@ type Chunk = (Vec<(i64, Value)>, bool);
 const DRAW_CHUNK: usize = 100;
 
 /// The items at `nodes` of `bot`, and with `prompts` the words that
-/// started each turn of `turns`.
+/// started each turn of `turns`, read together.
 async fn read_page(client: &Client, bot: &str, nodes: &[i64], turns: &[i64]) -> PageRead {
-    let (items, short) = needs::read_items(client, bot, nodes, true).await;
-    let mut prompts = HashMap::new();
-    for &turn in turns {
-        if let Ok(read) = client.request("prompts", prompts_asked(bot, turn)).await {
-            prompts.insert(turn, read);
+    let asked = async {
+        let mut prompts = HashMap::new();
+        for &turn in turns {
+            if let Ok(read) = client.request("prompts", prompts_asked(bot, turn)).await {
+                prompts.insert(turn, read);
+            }
         }
-    }
+        prompts
+    };
+    let ((items, short), prompts) =
+        tokio::join!(needs::read_items(client, bot, nodes, true), asked);
     PageRead {
         items,
         short,
@@ -27460,10 +27689,11 @@ async fn read_page(client: &Client, bot: &str, nodes: &[i64], turns: &[i64]) -> 
 /// draws them, one ahead, rather than the whole gap held at once.
 async fn read_gap(client: &Arc<Client>, bot: &str, nodes: &[i64], turns: &[i64]) -> PageRead {
     let head = &nodes[..nodes.len().min(DRAW_CHUNK)];
-    let mut page = read_page(client, bot, head, turns).await;
     let later: Vec<i64> = nodes[head.len()..].to_vec();
+    // The chunk after the first is read beside it, not after it.
+    let mut rest = None;
     if !later.is_empty() {
-        let (send, rest) = tokio::sync::mpsc::channel(1);
+        let (send, receive) = tokio::sync::mpsc::channel(1);
         let (client, bot) = (client.clone(), bot.to_owned());
         tokio::spawn(async move {
             for chunk in later.chunks(DRAW_CHUNK) {
@@ -27476,8 +27706,10 @@ async fn read_gap(client: &Arc<Client>, bot: &str, nodes: &[i64], turns: &[i64])
                 }
             }
         });
-        page.rest = Some(rest);
+        rest = Some(receive);
     }
+    let mut page = read_page(client, bot, head, turns).await;
+    page.rest = rest;
     page
 }
 
@@ -27638,12 +27870,7 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         .request("inspect", json!({"bot": asked.bot}))
         .await
         .map_err(|e| e.to_string())?;
-    let mut history = read_since(&client, &asked.bot, asked.after, asked.after > 0).await;
-    if let Some(history) = &mut history {
-        let first = (history.nodes.first()).and_then(|node| history.turns.get(node));
-        let turns: Vec<i64> = first.copied().into_iter().collect();
-        history.page = Some(read_gap(&client, &asked.bot, &history.nodes, &turns).await);
-    }
+    let history = read_conversation(&client, &asked.bot, asked.after, asked.after > 0).await;
     let waiting = read_waiting(&client, &asked.bot, &asked.staged).await;
     let now = record["running_turn"].as_i64();
     let ended = match asked.running.filter(|turn| now != Some(*turn)) {
