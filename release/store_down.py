@@ -8,6 +8,9 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    123 -> 122  a round whose every result carries the end mark no
+                longer ends its turn: a turn cut off there goes on with
+                another model call, as before
     122 -> 121  each turn's spend by model and speed sums its tiers again:
                 the long-context calls lose their row of their own; the
                 `long_context` setting goes
@@ -82,7 +85,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 122
+NEWEST = 123
 OLDEST = 106
 
 
@@ -136,6 +139,13 @@ def unpacked_file():
     except ImportError:
         return None
     return lambda path: zstandard.open(path, "rb")
+
+
+def back_123(conn):
+    """Bots no longer count the results of their open round still to
+    carry the end mark: a turn cut off after such a round goes on with
+    another model call, as every turn did."""
+    run(conn, "ALTER TABLE bots DROP COLUMN ending")
 
 
 def resolved(sets, choice, own):
@@ -487,7 +497,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):

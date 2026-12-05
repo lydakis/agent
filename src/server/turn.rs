@@ -649,6 +649,16 @@ impl Accounting {
     }
 }
 
+/// What the round that just ran does to its turn, by its results' end mark.
+enum RoundEnd {
+    /// It goes on: some result did not carry the mark.
+    On,
+    /// It ends here.
+    Ends,
+    /// It ends unless the steer that joined meanwhile goes in.
+    UnlessSteered,
+}
+
 enum Round {
     Finished,
     /// The turn is parked or was ended elsewhere; nothing to finish here.
@@ -3776,7 +3786,28 @@ impl Turn {
                             || *effort == record.effort)
                 })
         });
-        while model_rounds < self.settings().max_rounds() {
+        // Whether the round that just ran may have ended the turn: one with
+        // a call whose result can carry the end mark, or one a resumed turn
+        // finished, which the store says.
+        let mut check_end = self.resumed.is_some();
+        // The round ended the turn but for a steer that joined meanwhile:
+        // it ends still unless that steer goes in before the next call.
+        let mut ends_unless_steered = false;
+        loop {
+            // A round whose every result carried the end mark ends the turn
+            // here, as a reply that called nothing does, with no other model
+            // call, as Pi's `terminate` does; a steer that joined meanwhile
+            // still gets its round.
+            if std::mem::take(&mut check_end) {
+                match self.ended_by_calls(&record, model_rounds).await? {
+                    RoundEnd::On => {}
+                    RoundEnd::Ends => return Ok(Round::Finished),
+                    RoundEnd::UnlessSteered => ends_unless_steered = true,
+                }
+            }
+            if model_rounds >= self.settings().max_rounds() {
+                break;
+            }
             // A stopping daemon starts no call: the turn parks here, every
             // result so far committed, and the next start continues it.
             if self.stopping.load(Relaxed) {
@@ -3897,7 +3928,7 @@ impl Turn {
                 .absorb(&context.prefix, &mut capped, false, true)
                 .await?
             {
-                resume_window = resuming;
+                (resume_window, ends_unless_steered) = (resuming, false);
                 continue;
             }
             // A summary copies the view a call sent, from before this
@@ -4008,8 +4039,14 @@ impl Turn {
                     .absorb(&context.prefix, &mut capped, whole, true)
                     .await?
             {
-                (resume_window, steer_first) = (resuming, whole);
+                (resume_window, steer_first, ends_unless_steered) = (resuming, whole, false);
                 continue;
+            }
+            // A steer that stays queued gives the round that ended the turn
+            // nothing to answer: the turn ends there, as a final reply's
+            // does when its steer cannot join.
+            if ends_unless_steered {
+                return Ok(Round::Finished);
             }
             if let Some(error) = record
                 .exhausted()
@@ -4467,6 +4504,10 @@ impl Turn {
                 return Ok(Round::Finished);
             }
             let summary_retry = accounting.summary_retry();
+            check_end = response
+                .calls
+                .iter()
+                .any(|call| record.may_end_turn(&call.name));
             let ran = tokio::time::Instant::now();
             let stop = self
                 .execute_calls(
@@ -4492,6 +4533,30 @@ impl Turn {
             };
         }
         fail("tool_round_limit")
+    }
+
+    /// Whether the round that just ran ends the turn: every result in it
+    /// carried the end mark, as the store counted them, unless a steer
+    /// joins that the turn has a call left for, which is let in at the
+    /// boundary.
+    async fn ended_by_calls(
+        &self,
+        record: &agent_runtime::store::Bot,
+        model_rounds: usize,
+    ) -> Result<RoundEnd> {
+        let bot = self.bot.clone();
+        let ended = self
+            .store
+            .read("round_ended", move |db| db.round_ended(&bot))
+            .await?;
+        Ok(match ended {
+            None => RoundEnd::On,
+            Some(true) if calls_left(record, model_rounds) => {
+                self.steers.store(true, Relaxed);
+                RoundEnd::UnlessSteered
+            }
+            Some(_) => RoundEnd::Ends,
+        })
     }
 
     /// Whether a summary could take the rounds behind a steer admitted
@@ -5510,7 +5575,13 @@ impl Turn {
                     ControlFlow::Continue(None) => continue,
                     ControlFlow::Break(stop) => return Ok(Some(stop)),
                 },
-                Ok(Prepared::Declared(result)) => Outcome::text(result),
+                // Its result carries the end mark when its client declared
+                // it so, as the tool reads as the call is answered.
+                Ok(Prepared::Declared(result)) => {
+                    let mut outcome = Outcome::text(result);
+                    outcome.ends_turn = declared.is_some_and(|tool| tool.ends_turn);
+                    outcome
+                }
                 // Codex's `web.run`, answered by the provider that serves
                 // the bot; it keeps the bot's searches under its cache key.
                 Ok(Prepared::WebSearch(commands)) => {
@@ -6702,6 +6773,8 @@ impl AgentCall<'_> {
     ) -> Result<Outcome> {
         let bot_id = self.bot_id;
         let request = |request: Value| self.registry.request(bot_id, request);
+        // Whether this bot closed itself, which marks the result.
+        let mut closed_itself = false;
         let answer = match asked {
             Agents::Send {
                 to,
@@ -7098,9 +7171,10 @@ impl AgentCall<'_> {
                 limit,
             } => {
                 // The daemon closes, as this bot: the bots it made, whose
-                // turns stop, and itself, named alone, whose turn asking runs
-                // on to its end: it stays closed after, until a turn of its
-                // starts.
+                // turns stop, and itself, named alone, whose turn asking ends
+                // once its round's calls are answered, as Codex's worker
+                // stopping itself does: the result carries the end mark. It
+                // stays closed after, until a turn of its starts.
                 let mut asked = json!({"op":"close"});
                 let fields = [
                     ("bot", json!(name)),
@@ -7114,10 +7188,15 @@ impl AgentCall<'_> {
                         asked[key] = value;
                     }
                 }
-                request(asked).await?
+                let answer = request(asked).await?;
+                closed_itself = (answer["closed"].as_array().into_iter().flatten())
+                    .any(|closed| closed["bot_id"].as_i64() == Some(bot_id));
+                answer
             }
         };
-        Ok(Outcome::text(answer.to_string()))
+        let mut outcome = Outcome::text(answer.to_string());
+        outcome.ends_turn = closed_itself;
+        Ok(outcome)
     }
 
     /// The id a call's request to the daemon goes with when the bot named
@@ -9809,6 +9888,7 @@ fn failure(error: Error) -> Outcome {
         parts: Vec::new(),
         failed: true,
         dropped: Vec::new(),
+        ends_turn: false,
     }
 }
 

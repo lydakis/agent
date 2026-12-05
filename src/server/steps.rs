@@ -1218,6 +1218,7 @@ fn failure(error: Error) -> Outcome {
         parts: Vec::new(),
         failed: true,
         dropped: Vec::new(),
+        ends_turn: false,
     }
 }
 
@@ -2218,6 +2219,7 @@ mod tests {
             parts: Vec::new(),
             failed: false,
             dropped: Vec::new(),
+            ends_turn: false,
         };
         match phase {
             Phase::Asked | Phase::Lined => service.pump_steps(),

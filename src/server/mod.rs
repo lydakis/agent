@@ -8176,6 +8176,7 @@ impl Service {
                             parts: Vec::new(),
                             failed: true,
                             dropped: Vec::new(),
+                            ends_turn: false,
                         }
                     }
                     _ => {

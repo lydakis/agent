@@ -15809,6 +15809,52 @@ gives none, as most bots run:
   0.21 to 0.25 s after, as main opens it.
 
 
+## A turn ended by a call (Dec 4 feedback, theme A)
+
+2026-12-05. A round whose every result carries the end mark ends the turn
+with no further model call; the open round's count of results still to
+carry it is kept on the bot (`bots.ending`, schema 123). Objective: a turn
+an agent ends by `end_turn`, or by closing itself, costs one model
+request, not two. Guardrails: the store does the same operations per
+ordinary turn, and nothing past noise on the standard screens or the turn
+path at 5,000 agents. An ordinary turn adds one primary-key read of the
+bot in its finish; the end count is written in the round's plan and result
+writes that already run.
+
+Standard screens, this container, main d3ca5c6 against head: four rounds,
+alternating which side ran first, medians. Store operation counts were
+equal on every screen.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 29.336 | 27.198 | -7.3% |
+| admission | burst submit p99, ms | 3.676 | 3.443 | -6.3% |
+| completion | release to terminal p99, ms | 9.685 | 9.276 | -4.2% |
+| footprint | idle RSS, MiB | 18.701 | 18.682 | -0.1% |
+| footprint | per idle bot, KiB | 1.946 | 1.934 | -0.6% |
+| footprint | RSS after a turn each, MiB | 35.236 | 36.566 | +3.8% |
+| footprint | CPU per turn, ms | 0.721 | 0.622 | -13.8% |
+| footprint | written to disk per turn, KiB | 45.574 | 43.734 | -4.0% |
+| lifecycle | CPU, s | 0.45 | 0.44 | -2.2% |
+| lifecycle | p95 turn, ms | 580.736 | 577.43 | -0.6% |
+| lifecycle | peak RSS, MiB | 28.58 | 28.865 | +1.0% |
+
+The timing rows are container noise either way: an earlier run against
+main 0316bd9 had head 6 to 11% slower on the same rows, and admission
+never reaches the changed code.
+
+Turn path at 5,000 agents: `bench.fleet_screen --bots 5000 --max-active 32
+--parked 2500`, two rounds per side, alternated.
+
+| Measure | Base (2 runs) | Head (2 runs) |
+| --- | --- | --- |
+| burst of 5,000 turns, s | 79.71, 79.74 | 79.58, 79.81 |
+| turn p50 / p95 / max, ms | 506/510/515, 506/510/523 | 505/509/515, 506/510/518 |
+| park 2,500 / drain, s | 4.08/4.14, 3.98/3.88 | 4.13/4.02, 3.99/3.91 |
+| RSS after drain, MiB | 30.41, 30.88 | 30.72, 31.27 |
+| store after drain, MiB | 37.89, 37.76 | 37.85, 37.79 |
+| restart ready / settled, s | 0.013/0.371, 0.013/0.365 | 0.013/0.375, 0.017/0.376 |
+
 ## A gate may name a set (tool ownership, part 2)
 
 A gate may name sets (`approve_sets`) as well as tools, and a declared tool

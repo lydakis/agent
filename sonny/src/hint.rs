@@ -277,12 +277,12 @@ mod tests {
         let keys = Keys::new()
             .pick()
             .key("t", "kind")
-            .key("p", "place")
+            .key("w", "where")
             .enter(Enter::Open)
             .esc(Esc::Close);
-        let all = "↑↓ pick · enter open · t kind · p place · esc close";
+        let all = "↑↓ pick · enter open · t kind · w where · esc close";
         assert_eq!(keys.fit(80), all);
-        assert_eq!(keys.fit(50), "enter open · t kind · p place · esc close");
+        assert_eq!(keys.fit(50), "enter open · t kind · w where · esc close");
         assert_eq!(keys.fit(40), "enter open · t kind · esc close");
         assert_eq!(keys.fit(30), "enter open · esc close");
         assert_eq!(keys.fit(12), "esc close");
