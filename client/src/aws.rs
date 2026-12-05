@@ -551,8 +551,63 @@ impl Aws {
         now: SystemTime,
         payload: &str,
     ) -> Vec<(&'static str, String)> {
+        sign(keys, &self.region, &self.service, method, url, now, payload).0
+    }
+
+    /// [`Aws::sign`]'s headers and the signature they carry: the seed the
+    /// first event of a bidirectional event stream is signed after.
+    pub fn sign_seeded(
+        &self,
+        keys: &Keys,
+        method: &str,
+        url: &url::Url,
+        now: SystemTime,
+        payload: &str,
+    ) -> (Vec<(&'static str, String)>, String) {
         sign(keys, &self.region, &self.service, method, url, now, payload)
     }
+
+    /// The signature of one event of a bidirectional event stream, as AWS's
+    /// SDKs sign each (aws-sigv4's `event_stream`): chained to `prior`, the
+    /// request's signature for the first event and the last event's after
+    /// it, over `date`, the encoded `:date` header the event carries, and
+    /// `payload`, the encoded event (empty for the one that ends the
+    /// stream). `now` is whole seconds, as `:date` says it.
+    pub fn sign_event(
+        &self,
+        keys: &Keys,
+        now: SystemTime,
+        prior: &str,
+        date: &[u8],
+        payload: &[u8],
+    ) -> String {
+        sign_event(keys, &self.region, &self.service, now, prior, date, payload)
+    }
+}
+
+/// [`Aws::sign_event`] for `region` and `service`.
+fn sign_event(
+    keys: &Keys,
+    region: &str,
+    service: &str,
+    now: SystemTime,
+    prior: &str,
+    date: &[u8],
+    payload: &[u8],
+) -> String {
+    let stamp = amz_date(now);
+    let day = &stamp[..8];
+    let sha = |bytes: &[u8]| hex(digest::digest(&digest::SHA256, bytes).as_ref());
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256-PAYLOAD\n{stamp}\n{day}/{region}/{service}/aws4_request\n{prior}\n{}\n{}",
+        sha(date),
+        sha(payload)
+    );
+    let key = [region, service, "aws4_request"].iter().fold(
+        mac(format!("AWS4{}", keys.secret).as_bytes(), day.as_bytes()),
+        |key, part| mac(key.as_ref(), part.as_bytes()),
+    );
+    hex(mac(key.as_ref(), to_sign.as_bytes()).as_ref())
 }
 
 /// Keep whatever part of an environment key set the process inherited out
@@ -854,7 +909,7 @@ fn sign(
     url: &url::Url,
     now: SystemTime,
     payload: &str,
-) -> Vec<(&'static str, String)> {
+) -> (Vec<(&'static str, String)>, String) {
     let stamp = amz_date(now);
     let date = &stamp[..8];
     let host = match url.port() {
@@ -899,7 +954,7 @@ fn sign(
             keys.access
         ),
     ));
-    headers
+    (headers, signature)
 }
 
 #[cfg(test)]
@@ -1515,7 +1570,7 @@ echo '{{"Version":1,"AccessKeyId":"FRESH","SecretAccessKey":"S"}}'"#,
             Some("FQoGZXIvYXdzEXAMPLE+/token=".into()),
         );
         let empty = hex(digest::digest(&digest::SHA256, b"").as_ref());
-        let headers = sign(
+        let (headers, _) = sign(
             &keys,
             "us-west-2",
             "bedrock",

@@ -62,6 +62,12 @@ class FormulaTest(unittest.TestCase):
         self.assertNotIn('agent-browser', formula)
         self.assertIn('*std_cargo_args(path: "sonny")', formula)
         self.assertIn('shell_output("#{bin}/sonny --version")', formula)
+        # Its voice helper goes beside it, reaching the mic through ALSA on
+        # Linux.
+        self.assertIn('*std_cargo_args(path: "voice")', formula)
+        self.assertIn('shell_output("#{bin}/sonny-voice --version")', formula)
+        self.assertIn('  on_linux do\n    depends_on "pkgconf" => :build\n    depends_on "alsa-lib"\n  end\n',
+                      formula)
         # Sonny finds the daemon by the agent formula's opt path itself, so
         # launchd's trigger fires need no wrapper.
         self.assertNotIn("write_env_script", formula)

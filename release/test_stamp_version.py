@@ -7,7 +7,7 @@ import stamp_version
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ["Cargo.toml", "Cargo.lock", "client/Cargo.toml", "sonny/Cargo.toml"]
+FILES = ["Cargo.toml", "Cargo.lock", "client/Cargo.toml", "sonny/Cargo.toml", "voice/Cargo.toml"]
 
 
 class StampVersionTest(unittest.TestCase):
@@ -39,7 +39,7 @@ class StampVersionTest(unittest.TestCase):
             old, new = before[name].splitlines(), after[name].splitlines()
             self.assertEqual(len(old), len(new))
             changed = [(a, b) for a, b in zip(old, new) if a != b]
-            expected = 3 if name == "Cargo.lock" else 1
+            expected = len(stamp_version.PACKAGES) if name == "Cargo.lock" else 1
             self.assertEqual(changed, [('version = "0.0.0"', 'version = "1.2.3-rc.1"')] * expected,
                              name)
 
