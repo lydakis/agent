@@ -385,7 +385,11 @@ approval gate as a call that leaves the sandbox would; `memory` and
   draft afterwards publish nothing. `install.sh` checks the download's
   sha256 and, when `gh` is signed in, the attestation; it may run the
   system's package manager through `sudo` to install bubblewrap and
-  ripgrep.
+  ripgrep. `sonny upgrade` and Sonny's auto update take a release only
+  once its build attestation verifies inside Sonny, with no GitHub CLI
+  (Sigstore's verifier against its public root built in, signed by
+  `release.yml` on `main` on a GitHub-hosted runner, naming the tarball
+  and its digest); the bundle is published beside each tarball.
 - The Homebrew formulas build from source on the person's machine. The
   Linux tarballs are static builds and are not code-signed.
 - The repository has secret scanning, Dependabot alerts and Dependabot
@@ -404,6 +408,10 @@ is built.
 - The sandbox confines commands, writes and edits, not reads: a confined
   bot can read any file the person can but those kept from agents, and
   send it to its model provider.
+- `install.sh`, a shell script, checks the build attestation only when
+  the GitHub CLI is signed in; without it, a first install trusts the
+  sha256 published beside the tarball. Every upgrade after it, by hand or
+  automatic, is checked against the attestation inside Sonny.
 - A ```` ```html ```` fence in a reply is drawn by headless Chrome with its
   scripts and the network on, as the person, so a page an agent wrote
   can reach the network whatever the agent's own setting.
