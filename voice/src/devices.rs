@@ -69,7 +69,6 @@ fn failed(code: &'static str) -> impl Fn(cpal::Error) -> Failed {
 }
 
 /// What the device callbacks share with the processing thread.
-#[derive(Default)]
 struct Shared {
     /// Captured mic samples, mono, at the mic's rate.
     captured: VecDeque<f32>,
@@ -77,6 +76,19 @@ struct Shared {
     playing: VecDeque<f32>,
     /// What the speaker played, mono, at its rate: the echo to cancel.
     played: VecDeque<f32>,
+    /// When the speaker last took samples, or the streams opened.
+    pulled: Instant,
+}
+
+impl Shared {
+    fn new() -> Shared {
+        Shared {
+            captured: VecDeque::new(),
+            playing: VecDeque::new(),
+            played: VecDeque::new(),
+            pulled: Instant::now(),
+        }
+    }
 }
 
 /// The most the mic's and the echo's queues hold before the oldest is
@@ -87,7 +99,9 @@ const QUEUE_MOST: usize = 96_000;
 /// How long the speaker may go without taking a sample before speech sent
 /// to it is dropped instead of queued: Codex's voice host waits as long
 /// for its speaker to make room before dropping a chunk. Speech only ahead
-/// of a speaker that plays is all kept, however far ahead.
+/// of a speaker that plays is all kept, however far ahead. The speaker's
+/// callback stamps each time it takes samples, so a slow pass here is never
+/// taken for a stuck speaker.
 const SPEAKER_STUCK: Duration = Duration::from_millis(100);
 
 /// Whether macOS has yet to ask the person whether this program may use
@@ -166,7 +180,7 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, op
         let _ = ready.send(Ok(()));
     }
     let host = cpal::default_host();
-    let shared = Arc::new(Mutex::new(Shared::default()));
+    let shared = Arc::new(Mutex::new(Shared::new()));
     let lost = end.to.clone();
     let on_error = move |e: cpal::Error| {
         let code = match e.kind() {
@@ -210,27 +224,20 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, op
     } else {
         let _ = ready.send(Ok(()));
     }
+    // Opening can wait on the person's answer to the mic prompt.
+    shared.lock().unwrap_or_else(|e| e.into_inner()).pulled = Instant::now();
     let mut processor = Processor::new(mic_rate, speaker_rate);
     let mut captured = Vec::new();
     let mut played = Vec::new();
-    let mut pulled = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(10));
-        {
-            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-            captured.extend(shared.captured.drain(..));
-            played.extend(shared.played.drain(..));
-        }
-        // The speaker leaves what it played each time it takes samples.
-        if !played.is_empty() {
-            pulled = Instant::now();
-        }
         loop {
             match end.from.try_recv() {
                 Ok(ToAudio::Speak(samples)) => {
                     let out = processor.speak(&samples);
                     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    queue_speech(&mut shared.playing, out, pulled.elapsed());
+                    let since_pulled = shared.pulled.elapsed();
+                    queue_speech(&mut shared.playing, out, since_pulled);
                 }
                 Ok(ToAudio::Flush) => {
                     shared
@@ -244,6 +251,11 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, op
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return,
             }
+        }
+        {
+            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+            captured.extend(shared.captured.drain(..));
+            played.extend(shared.played.drain(..));
         }
         processor.played(&played);
         played.clear();
@@ -326,6 +338,7 @@ fn output_stream(
                 config.config(),
                 move |data: &mut [$t], _| {
                     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    shared.pulled = Instant::now();
                     for frame in data.chunks_mut(channels) {
                         let sample = shared.playing.pop_front().unwrap_or(0.0);
                         shared.played.push_back(sample);
