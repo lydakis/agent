@@ -242,3 +242,27 @@ fn a_newer_audio_half_takes_the_mic_and_the_older_one_says_whose_window_took_it(
     drop(newer_in);
     newer.wait().unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_microphone_named_that_isn_t_there_stops_the_audio_half_saying_so() {
+    let home = alsa_home("named", "type null");
+    let out = Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+        .arg("audio")
+        .env_clear()
+        .env("HOME", &home)
+        .env("SONNY_VOICE_MICROPHONE", "USB Mic")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    let words = audio_words(&out.stdout);
+    assert_eq!(words.len(), 1, "{words:?}");
+    assert_eq!(words[0]["type"], "device_error");
+    assert_eq!(words[0]["code"], "no_device");
+    let detail = words[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("no microphone named \"USB Mic\" here"),
+        "{detail}"
+    );
+}
