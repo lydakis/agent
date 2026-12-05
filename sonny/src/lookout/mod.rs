@@ -599,13 +599,20 @@ async fn read_within(
     within: Duration,
 ) -> activity::Read {
     let deadline = tokio::time::Instant::now() + within;
-    let Ok(lent) = tokio::time::timeout_at(deadline, readers.checkout()).await else {
+    let Ok(Some(lent)) = tokio::time::timeout_at(deadline, readers.checkout()).await else {
         return unread(pending);
     };
-    let owed = pending.clone();
-    let reading = tokio::spawn(async move { read(&lent.client, &owed).await });
+    // Sent, the read keeps its room till the daemon answers, past its
+    // deadline, but not past its watch.
+    let (owed, mut retired) = (pending.clone(), readers.retired.subscribe());
+    let reading = tokio::spawn(async move {
+        tokio::select! {
+            answer = read(&lent.client, &owed) => Some(answer),
+            _ = retired.wait_for(|retired| *retired) => None,
+        }
+    });
     match tokio::time::timeout_at(deadline, reading).await {
-        Ok(Ok(read)) => read,
+        Ok(Ok(Some(read))) => read,
         _ => unread(pending),
     }
 }
@@ -876,6 +883,18 @@ struct Readers {
     lendable: Arc<tokio::sync::Semaphore>,
     /// Each connection's events, kept while it lasts.
     _events: Vec<agent_client::Events>,
+    /// Set once the watch that took the pool ends: reads it still
+    /// carries are let go, so nothing holds the pool past its watch.
+    retired: tokio::sync::watch::Sender<bool>,
+}
+
+/// Retires its watch's pool when the watch ends, however it ends.
+struct Retire(Arc<Readers>);
+
+impl Drop for Retire {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
 }
 
 /// The reads a connection carries at most. With one, the daemon's reader
@@ -939,7 +958,14 @@ impl Readers {
             carrying: std::sync::Mutex::new(vec![0; pool.len()]),
             clients: pool,
             _events: events,
+            retired: tokio::sync::watch::channel(false).0,
         }
+    }
+
+    /// Let go of every read the pool carries and lend no more.
+    fn retire(&self) {
+        self.lendable.close();
+        self.retired.send_replace(true);
     }
 
     /// Whether every connection carries `DEPTH` reads.
@@ -948,10 +974,9 @@ impl Readers {
     }
 
     /// The connection carrying fewest reads, once one carries fewer than
-    /// `DEPTH`: first come, first lent.
-    async fn checkout(self: &Arc<Self>) -> Lent {
-        let permit = (self.lendable.clone().acquire_owned().await)
-            .expect("the pool's permits are never closed");
+    /// `DEPTH`: first come, first lent. None once the pool is retired.
+    async fn checkout(self: &Arc<Self>) -> Option<Lent> {
+        let permit = self.lendable.clone().acquire_owned().await.ok()?;
         let at = {
             let mut carrying = self.carrying.lock().unwrap_or_else(|e| e.into_inner());
             let at = (0..carrying.len())
@@ -960,12 +985,12 @@ impl Readers {
             carrying[at] += 1;
             at
         };
-        Lent {
+        Some(Lent {
             client: self.clients[at].clone(),
             at,
             readers: self.clone(),
             _permit: permit,
-        }
+        })
     }
 }
 
@@ -1171,6 +1196,7 @@ impl Service {
         from_sources: &mut tokio::sync::mpsc::Receiver<sources::Said>,
     ) {
         let readers = Arc::new(Readers::connect(&self.socket, client.clone()).await);
+        let _retire = Retire(readers.clone());
         // Notes go on a connection of their own, as a producer's beside a
         // consumer's: the stream's is paced and its answers come behind
         // the events it holds, so a note's answer never waits on them.
@@ -4942,6 +4968,37 @@ mod tests {
         assert!(!next.is_finished());
         gate.add_permits(2 * DEPTH);
         assert!(matches!(next.await.unwrap(), activity::Read::Cut(Some(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reads the daemon never answers are let go when their watch ends:
+    /// nothing holds the old pool, so its connections close, and it lends
+    /// no more.
+    #[tokio::test]
+    async fn reads_never_answered_let_go_of_the_pool_when_their_watch_ends() {
+        let dir = test_dir("retire");
+        let socket = dir.join("agent.sock");
+        let (seen, _asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&socket, seen, gate, history("{}".into()));
+        let (client, events) = Client::connect(&socket).await.unwrap();
+        let readers = Arc::new(Readers::of(vec![client], vec![events]));
+        for _ in 0..DEPTH {
+            let late =
+                read_within(&readers, &cut_pending("slow"), Duration::from_millis(100)).await;
+            assert!(matches!(late, activity::Read::Cut(None)));
+        }
+        assert_eq!(Arc::strong_count(&readers), 1 + DEPTH);
+        drop(Retire(readers.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&readers) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reads still hold the pool after their watch ended");
+        let after = read_within(&readers, &cut_pending("fast"), Duration::from_secs(30)).await;
+        assert!(matches!(after, activity::Read::Cut(None)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
