@@ -189,8 +189,11 @@ impl Session {
         rx
     }
 
-    /// Readies an opened connection: the session's setup, the history so
-    /// far, and the mic's block.
+    /// Readies an opened connection with the session's setup. The talk so
+    /// far and the mic's block go in only once it is the one in use
+    /// ([`Self::switched`]), so a connection opened ahead has the talk as it
+    /// stands when it takes over, the answer then being said included:
+    /// Sonic takes history only before audio starts.
     fn ready(&mut self, conn: Connection) -> Live {
         self.generations += 1;
         let prompt = self.name("prompt");
@@ -205,14 +208,6 @@ impl Session {
         for event in events::text(&prompt, &system, "SYSTEM", false, &self.start.instructions) {
             conn.send(&event);
         }
-        let history: Vec<(&'static str, String)> = self.history.iter().cloned().collect();
-        for (role, text) in history {
-            let content = self.name("history");
-            for event in events::text(&prompt, &content, role, false, &text) {
-                conn.send(&event);
-            }
-        }
-        conn.send(&events::audio_start(&prompt, &audio));
         Live {
             conn,
             prompt,
@@ -297,14 +292,9 @@ impl Session {
                     };
                     let live = self.ready(conn);
                     if current.is_none() {
-                        // The first connection, or one after a loss: the mic
-                        // so far goes in, then what the window sent meanwhile.
-                        for frame in &self.replay {
-                            Self::send_mic(&live, frame);
-                        }
-                        for text in std::mem::take(&mut self.queued) {
-                            self.inject(&live, &text);
-                        }
+                        // The first connection, or one after a loss, takes
+                        // over at once.
+                        self.switched(&live);
                         current = Some(live);
                         self.show();
                     } else {
@@ -364,9 +354,6 @@ impl Session {
                         if let Some(live) = &current {
                             Self::send_mic(live, &frame);
                         }
-                        if let Some(live) = &next {
-                            Self::send_mic(live, &vec![0; frame.len()]);
-                        }
                         self.replay.push_back(frame);
                         if self.replay.len() > REPLAY_FRAMES {
                             self.replay.pop_front();
@@ -393,7 +380,12 @@ impl Session {
                                 opening = Some(self.open());
                             }
                         }
+                        // Lost again before a word from its replacement:
+                        // ended, however it went.
                         Some(Down::Failed(failure)) if lost_again => return self.fail(failure),
+                        Some(Down::Closed) | None if lost_again => {
+                            return self.fail(Failure::new("network", "the connection closed again"));
+                        }
                         Some(Down::Failed(_)) | Some(Down::Closed) | None => {
                             // Lost: the next connection if one is ready, else
                             // a new one, once.
@@ -448,9 +440,20 @@ impl Session {
         }
     }
 
-    /// What follows a switch to `live`: the last seconds of mic audio and
-    /// what the window sent meanwhile go in.
+    /// What a connection taking over gets: the talk so far, the mic's
+    /// block with its last seconds of audio, and what the window sent
+    /// meanwhile. What waited on the connection before it is let go: its
+    /// tool calls are not this one's.
     fn switched(&mut self, live: &Live) {
+        let history: Vec<(&'static str, String)> = self.history.iter().cloned().collect();
+        for (role, text) in history {
+            let content = self.name("history");
+            for event in events::text(&live.prompt, &content, role, false, &text) {
+                live.conn.send(&event);
+            }
+        }
+        live.conn
+            .send(&events::audio_start(&live.prompt, &live.audio));
         for frame in &self.replay {
             Self::send_mic(live, frame);
         }

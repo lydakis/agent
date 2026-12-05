@@ -746,3 +746,98 @@ async fn a_mic_that_never_sends_ends_the_session_before_sonic_is_asked() {
     );
     assert!(mock.taken.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn a_connection_opened_as_the_answer_starts_takes_over_with_that_answer() {
+    let mut mock = mock(None).await;
+    let timing = Timing {
+        switch_after: Duration::from_millis(200),
+        switch_by: Duration::from_secs(10),
+        quiet: Duration::from_millis(50),
+    };
+    let mut run = run(&mock, timing);
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    user_final(&first, "u");
+    first.say(json!({"textOutput": {"contentId": "u", "content": "what changed"}}));
+    first.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Heard {
+            text: "what changed".into()
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    // The answer starts: the next connection opens now, before its words.
+    first.say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+    first.say(json!({"audioOutput": {"contentId": "a",
+        "content": B64.encode(crate::audio::to_bytes(&[1; 240]))}}));
+    let mut second = mock.take().await;
+    first.say(
+        json!({"contentStart": {"contentId": "f", "type": "TEXT", "role": "ASSISTANT",
+        "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
+    );
+    first.say(json!({"textOutput": {"contentId": "f", "content": "Two files."}}));
+    first.say(json!({"contentEnd": {"contentId": "f", "type": "TEXT"}}));
+    first.say(json!({"contentEnd": {"contentId": "a", "type": "AUDIO"}}));
+    // It takes over at the quiet after the answer, the answer in its talk.
+    let events = setup(&mut second).await;
+    let said: Vec<Value> = events
+        .windows(2)
+        .filter(|pair| pair[0]["event"]["contentStart"]["role"] == "ASSISTANT")
+        .map(|pair| pair[1]["event"]["textInput"]["content"].clone())
+        .collect();
+    assert_eq!(said, [json!("Two files.")]);
+}
+
+#[tokio::test]
+async fn a_replacement_closed_before_a_word_ends_the_session() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    first.say.send(None).unwrap();
+    let mut second = mock.take().await;
+    setup(&mut second).await;
+    second.say.send(None).unwrap();
+    let ToWindow::Error { code, .. } = run.seen().await else {
+        panic!("not an error")
+    };
+    assert_eq!(code, "network");
+    assert_eq!(run.done.await.unwrap(), Outcome::Failed("network".into()));
+}
+
+#[tokio::test]
+async fn a_tool_call_held_on_a_connection_lost_never_reaches_the_window() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    // Words still coming, so the call waits on them; then the link goes.
+    user_final(&first, "u");
+    first.say(json!({"toolUse": {"toolName": "send", "toolUseId": "t1", "content": "{}"}}));
+    first.say.send(None).unwrap();
+    let second = mock.take().await;
+    // The replacement's own turn ends: nothing of the old call comes out.
+    user_final(&second, "v");
+    second.say(json!({"textOutput": {"contentId": "v", "content": "hello"}}));
+    second.say(json!({"contentEnd": {"contentId": "v", "type": "TEXT"}}));
+    second.say(json!({"completionEnd": {}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Heard {
+            text: "hello".into()
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(run.seen.try_recv().is_err(), "the lost call stays lost");
+}
