@@ -89,14 +89,13 @@ class ServedFixture(ModelFixture):
         return self.companion('tool-host', 'serving', **extra)
 
     def keeps_its_tools(self, host, bot, **made):
-        """`bot` given back what it was `made` with once `host` has brought
-        it up to this build's tools, as a host's first look does to every
-        agent of Sonny's, at once or, one at work, as its turn ends: so a
-        test's agent keeps the few tools it names."""
-        while not ((line := json.loads(host.stdout.readline()))['event'] == 'tools_refreshed'
-                   and line['bot'] == bot):
+        """`bot` given back what it was `made` with once `host` has moved
+        it onto Sonny's tool sets, as a host's first start on a store does
+        to every agent of Sonny's, at once or, one at work, as its turn
+        ends: so a test's agent keeps the few tools it names."""
+        while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
             pass
-        self.daemon.request('configure', bot=bot, **made)
+        self.daemon.request('configure', bot=bot, sets=None, select=None, **made)
 
     def output(self, bot, turn):
         events, after = [], 0
@@ -172,6 +171,23 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(self.daemon.finished(turn, wait)['data']['status'], 'completed')
         return self.output(bot, turn)
 
+    def allowed(self, bot, name, arguments):
+        """`bot` calls `name` once, the call its gate holds allowed: the
+        call's output."""
+        self.script.append((name, arguments))
+        self.model.call_script = self.script
+        turn = self.daemon.request('submit', bot=bot, request_id=f'{name}-{time.monotonic()}',
+                                   prompt='script')['result']['message']
+        deadline = time.monotonic() + 20
+        while not (asked := self.daemon.request('approvals', bot=bot)['result']['approvals']):
+            self.assertLess(time.monotonic(), deadline, 'no approval was asked')
+            time.sleep(.05)
+        [call] = asked
+        self.daemon.request('answer', bot=bot, turn=turn, call_id=call['call_id'], request=call['request'],
+                            decision='allow', by='test')
+        self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
+        return self.output(bot, turn)
+
     def invited(self, thread, wait=10):
         """The agents a new thread's invites went to, once sent: they go
         out after its post has answered."""
@@ -243,13 +259,14 @@ class ServedToolTests(ServedFixture):
         (repo / 'calc.py').write_text('one\n')
         self.git(repo, 'add', '.')
         self.git(repo, 'commit', '-qm', 'one')
-        # A lead in `auto`.
+        # A lead in `auto`, whose gate holds start_task, as Sonny's does:
+        # each start is allowed here.
         made = dict(declare=[declared('start_task', inherit=False), declared('show_agent')],
-                    approve=['show_agent'], approver='auto')
+                    approve=['show_agent', 'start_task'], approver='auto')
         self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',
                             instructions='Lead.', **made)
         self.keeps_its_tools(self.host(), 'calc.lead', **made)
-        output = self.call('calc.lead', 'start_task', {'title': 'Fix the sums', 'name': 'fix', 'brief': f'Fix {repo}/calc.py.'})
+        output = self.allowed('calc.lead', 'start_task', {'title': 'Fix the sums', 'name': 'fix', 'brief': f'Fix {repo}/calc.py.'})
         self.assertTrue(output.startswith('Started calc.fix: '), output)
         worktree = self.path / '.agent/worktrees/calc.fix'
         [task] = self.daemon.request('bots', name='calc.fix')['result']['bots']
@@ -275,14 +292,14 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(prompts[0]['text'], f'Fix {worktree}/calc.py.')
         # With a task still there, another start says why it is separate
         # work, or is refused with the tasks it could go to.
-        refused = json.loads(self.call('calc.lead', 'start_task', {'title': 'Fix the sums', 'name': 'docs', 'brief': 'Docs.'}))
+        refused = json.loads(self.allowed('calc.lead', 'start_task', {'title': 'Fix the sums', 'name': 'docs', 'brief': 'Docs.'}))
         self.assertEqual(refused['error'], 'tasks_exist')
         self.assertIn('calc.fix (', refused['detail'])
         self.assertEqual(self.daemon.request('bots', name='calc.docs')['result']['bots'], [])
         # Its name is taken now, so a second start is refused, and nothing
         # is left behind.
-        refused = json.loads(self.call('calc.lead', 'start_task',
-                                       {'title': 'Fix the sums again', 'name': 'fix', 'brief': 'Again.', 'reason': 'Another fix.'}))
+        refused = json.loads(self.allowed('calc.lead', 'start_task',
+                                          {'title': 'Fix the sums again', 'name': 'fix', 'brief': 'Again.', 'reason': 'Another fix.'}))
         self.assertEqual(refused['error'], 'task_not_started')
         self.assertTrue(worktree.is_dir())
         # In `full`, with no gate to ask, a task runs unconfined, as its
@@ -1533,53 +1550,89 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertIsNone(new.poll())
         self.assertNotEqual((self.path / 'state.sqlite.lookout.sonny').read_text(), '0.0.1 1')
 
-    def test_a_tool_host_reads_each_agent_once_at_its_start(self):
-        """Its start brings every agent of Sonny's to this build's tools and
-        to the config on one read of each: at 10,000 agents, 10,000 reads
-        where it made 20,000."""
+    def ops(self, *names):
+        """How many of each op the daemon has answered."""
+        ops = self.daemon.request('stats')['result']['commands']['ops']
+        return [ops.get(op, {}).get('count', 0) for op in names]
+
+    def test_a_tool_host_declares_six_sets_and_reads_one_agent_of_each_list_to_move_them(self):
+        """Its start declares Sonny's six tool sets, six requests whatever
+        the fleet's size, and moves the agents Sonny declared on onto them,
+        once a store, reading one agent of each tool list they hold; the
+        config pass reads each agent once, as before (finding G)."""
         bots = [f'calc{n}.lead' for n in range(4)]
         for bot in bots:
             self.daemon.request('create', bot=bot, workspace=str(self.path), instructions='Lead.',
                                 declare=[declared('memory')])
-
-        def inspected():
-            ops = self.daemon.request('stats')['result']['commands']['ops']
-            return ops.get('inspect', {}).get('count', 0)
-
-        before = inspected()
+        before = self.ops('declare_set', 'inspect', 'configure')
         host = self.host()
-        refreshed = set()
-        while refreshed != set(bots):
-            line = json.loads(host.stdout.readline())
-            if line['event'] == 'tools_refreshed':
-                refreshed.add(line['bot'])
+        seen = []
+        while 'pass' not in seen:
+            seen.append(json.loads(host.stdout.readline())['event'])
+        self.assertIn('moved_onto_sets', seen)
         # Long enough for a second pass, which once came apart from the first.
         time.sleep(2)
-        self.assertEqual(inspected() - before, len(bots))
+        declared_sets, inspected, configured = (
+            after - had for after, had in zip(self.ops('declare_set', 'inspect', 'configure'), before))
+        self.assertEqual((declared_sets, inspected), (6, 1 + len(bots)))
+        self.assertGreaterEqual(configured, len(bots))
+        held = {s['set'] for s in self.daemon.request('sets')['result']['sets']}
+        self.assertTrue({'sonny', 'sonny.agent', 'sonny.tasks', 'sonny.lead'} <= held, held)
+        for bot in bots:
+            record = self.daemon.request('inspect', bot=bot)['result']
+            # A task's sets, its own list empty: memory was its one tool of
+            # Sonny's, and no other agent has any it lacks.
+            self.assertEqual(record['sets'], ['sonny', 'sonny.exec', 'sonny.acts', 'sonny.agent', 'sonny.tasks'])
+            self.assertIsNone(record.get('select'))
+            names = {tool['name'] for tool in record['declared']}
+            self.assertTrue({'memory', 'start_task', 'follows'} <= names, names)
+            self.assertNotIn('new_project', names)
 
-    def test_a_tool_host_declares_again_no_tools_an_agent_has(self):
-        """Tools read back as the daemon keeps them, with the result it gives
-        one that names none, are the tools declared: a second start
-        configures no agent."""
+    def test_a_tool_declared_on_one_agent_stays_that_agent_s_own(self):
+        """Moved onto Sonny's sets, an agent keeps a tool another client
+        declared on it as its own, and no other agent gains it (finding A);
+        what it lacked of Sonny's that another agent had stays away."""
+        notes = {'name': 'notes', 'description': 'Another client\'s.', 'parameters': {'type': 'object'},
+                 'answered_by': 'other'}
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), instructions='Lead.',
+                            declare=[declared('memory'), declared('follows'), notes])
+        self.daemon.request('create', bot='calc.fix', workspace=str(self.path), instructions='Task.',
+                            declare=[declared('memory')])
+        host = self.host()
+        while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
+            pass
+        names = lambda bot: {t['name'] for t in self.daemon.request('inspect', bot=bot)['result']['declared']}
+        self.assertIn('notes', names('calc.lead'))
+        self.assertNotIn('notes', names('calc.fix'))
+        fix = self.daemon.request('inspect', bot='calc.fix')['result']
+        self.assertEqual(fix['select'], {'remove': ['follows']})
+        self.assertNotIn('follows', names('calc.fix'))
+
+    def test_a_tool_host_s_next_start_writes_no_agent(self):
+        """A second start declares the same sets, which change nothing, and
+        neither moves nor configures any agent: no agent's tools are
+        written to ship a tool."""
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), instructions='Lead.',
                             declare=[declared('memory')])
         first = self.host()
         seen = set()
-        while seen != {'tools_refreshed', 'config_applied'}:
+        while not {'moved_onto_sets', 'pass'} <= seen:
             seen.add(json.loads(first.stdout.readline())['event'])
+        time.sleep(1)
         first.kill()
         first.wait(timeout=10)
-
-        def counts():
-            ops = self.daemon.request('stats')['result']['commands']['ops']
-            return [ops.get(op, {}).get('count', 0) for op in ('inspect', 'configure')]
-
-        inspected, configured = counts()
-        self.host()
-        while counts()[0] == inspected:
+        record = self.daemon.request('inspect', bot='calc.lead')['result']
+        inspected, configured = self.ops('inspect', 'configure')
+        second = self.host()
+        while (line := json.loads(second.stdout.readline()))['event'] != 'sets_declared':
+            pass
+        self.assertEqual(line['changed'], [], line)
+        while self.ops('inspect')[0] == inspected:
             time.sleep(.05)
         time.sleep(1)
-        self.assertEqual(counts(), [inspected + 1, configured])
+        self.assertEqual(self.ops('inspect', 'configure'), [inspected + 1, configured])
+        after = self.daemon.request('inspect', bot='calc.lead')['result']
+        self.assertEqual((after['declared_digest'], after['sets']), (record['declared_digest'], record['sets']))
 
     def test_one_tool_host_a_store_and_the_next_starts_where_it_stopped(self):
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',

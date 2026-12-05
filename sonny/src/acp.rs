@@ -16,7 +16,7 @@
 //! starts ends with an idle `state_update`; the turns a bot takes on its
 //! own, as when the lookout wakes a lead because a task finished, reach
 //! the session between the person's prompts, as work the agent started.
-use crate::{approvals, asks, declared, lookout, plan, project, reactions, t3};
+use crate::{approvals, asks, lookout, plan, project, reactions, t3};
 use agent_client::{Client, Events};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -4028,7 +4028,8 @@ async fn setup_lead(
             asked["instructions"] = json!(text);
         }
     }
-    let mut declare = declared::declare(&record, crate::served::Role::LEAD, &crate::maker_of);
+    // Binding writes nothing of the lead's tools: they are what it
+    // follows of Sonny's sets.
     let mode = approvals::mode(&record);
     let state = crate::state::of(&record, &lead.bot);
     let sandbox = |mode| approvals::sandbox(mode, Path::new(&workspace), state.as_deref());
@@ -4039,20 +4040,6 @@ async fn setup_lead(
     {
         gating = Some(mode);
     }
-    let gating = gating.or(declare.as_ref().and(mode).filter(|mode| *mode != "full"));
-    // Its `exec` shows the shell's fields for leaving a sandbox only while
-    // its row puts it in one.
-    if let Some(mode) = gating
-        && let Some(held) = declared::held(
-            declare.as_ref().unwrap_or(&record["declared"]),
-            &json!(sandbox(mode)),
-        )
-    {
-        declare = Some(held);
-    }
-    if let Some(declare) = &declare {
-        asked["declare"] = declare.clone();
-    }
     if let (Some(mode), Value::Object(fields)) = (gating, &mut asked) {
         let tools: Vec<String> = record["tools"]
             .as_array()
@@ -4061,11 +4048,7 @@ async fn setup_lead(
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        let declared = declare.as_ref().unwrap_or(&record["declared"]);
-        fields.extend(approvals::gate(
-            mode,
-            &approvals::gateable(&tools, declared),
-        ));
+        fields.extend(approvals::gate(mode, &tools));
         fields.insert("settings".into(), Value::Object(sandbox(mode)));
     }
     // Its shell names its state folder, in every row.

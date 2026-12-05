@@ -1295,6 +1295,71 @@ class SocketAndCliTests(ModelFixture):
         self.agent('run', *self.common, '--profile', 'lean', '--new', '--bot', 'p.alone', '--detach', 'hi')
         self.assertEqual(inspect('p.alone')['tools'], ['echo'])
 
+    def test_a_bot_made_by_one_that_follows_sets_takes_what_its_flags_say(self):
+        """The findings the tool sets fix, on the CLI: --tools names exactly
+        the tools a bot gets and keeps (B, C); without it a bot copies its
+        maker and follows new tools (D); --without keeps every one of its
+        maker's but those, with the daemon's tools it names (E)."""
+        self.agent('run', *self.common, '--new', '--bot', 'p.first', 'hello')
+        control = Connection(self.socket)
+        self.addCleanup(control.close)
+        tool = lambda name, text: {'name': name, 'description': text, 'parameters': {'type': 'object'},
+                                   'answered_by': 'sonny'}
+        declare_set = lambda name, tools, inherit=True: self.assertIn(
+            'result', control.request('declare_set', set=name, tools=tools, inherit=inherit))
+        declare_set('s.base', [tool('memory', 'Notes.')])
+        declare_set('s.tasks', [tool('start_task', 'Start.')])
+        declare_set('s.lead', [tool('new_project', 'New.')], inherit=False)
+        # The lead also has a tool of its own it passes on.
+        made = control.request('create', bot='p.lead', workspace=str(self.path), model='openai/synthetic-model',
+                               tools=['echo', 'shell'], sets=['s.base', 's.tasks', 's.lead'],
+                               declare=[{'name': 'notes', 'description': 'Its own.',
+                                         'parameters': {'type': 'object'}}])
+        self.assertIn('result', made, made)
+        inspect = lambda bot: control.request('inspect', bot=bot)['result']
+        names = lambda bot: sorted(tool['name'] for tool in inspect(bot).get('declared') or [])
+        plain = self.common[:6]
+        # B: exactly those named, the private one of its maker's not among them.
+        self.agent('run', *plain, '--tools', 'echo,memory', '--new', '--created-by', 'p.lead',
+                   '--bot', 'p.b', '--detach', 'hi')
+        self.assertEqual((inspect('p.b')['tools'], names('p.b')), (['echo'], ['memory']))
+        # Kept when the sets are declared again, memory's text following them.
+        declare_set('s.base', [tool('memory', 'Notes, newer.'), tool('later', 'Later.')])
+        b = inspect('p.b')
+        self.assertEqual([t['description'] for t in b['declared']], ['Notes, newer.'])
+        # C: naming none of its maker's gives none; a name that is no tool fails.
+        self.agent('run', *plain, '--tools', 'echo,shell', '--new', '--created-by', 'p.lead',
+                   '--bot', 'p.c', '--detach', 'hi')
+        self.assertEqual((inspect('p.c')['tools'], names('p.c')), (['echo', 'shell'], []))
+        typo = self.agent('run', *plain, '--tools', 'echo,shlel', '--new', '--created-by', 'p.lead',
+                          '--bot', 'p.typo', '--detach', 'hi', check=False)
+        self.assertNotEqual(typo.returncode, 0)
+        self.assertEqual(control.request('inspect', bot='p.typo')['error'], 'bot_not_found')
+        # D: no --tools copies its maker, but the set it keeps, and follows
+        # what its sets gain.
+        self.agent('run', *plain, '--new', '--created-by', 'p.lead', '--bot', 'p.d', '--detach', 'hi')
+        self.assertEqual(inspect('p.d')['sets'], ['s.base', 's.tasks'])
+        self.assertEqual(names('p.d'), ['later', 'memory', 'notes', 'start_task'])
+        declare_set('s.tasks', [tool('start_task', 'Start.'), tool('remove_task', 'Remove.')])
+        self.assertIn('remove_task', names('p.d'))
+        # E: --without, with the daemon's tools --tools names: every one of
+        # its maker's but those, and the tools named; a gain reaches it.
+        self.agent('run', *plain, '--tools', 'echo,shell', '--without', '', '--new', '--created-by', 'p.lead',
+                   '--bot', 'p.e', '--detach', 'hi')
+        self.assertEqual((inspect('p.e')['tools'], names('p.e')),
+                         (['echo', 'shell'], ['later', 'memory', 'notes', 'remove_task', 'start_task']))
+        self.agent('run', *plain, '--tools', 'echo', '--without', 'memory,notes', '--new',
+                   '--created-by', 'p.lead', '--bot', 'p.e2', '--detach', 'hi')
+        self.assertEqual(names('p.e2'), ['later', 'remove_task', 'start_task'])
+        self.assertEqual(inspect('p.e2')['select'], {'remove': ['memory', 'notes']})
+        # With --without, --tools names the daemon's tools only.
+        named = self.agent('run', *plain, '--tools', 'echo,memory', '--without', '', '--new',
+                           '--created-by', 'p.lead', '--bot', 'p.e3', '--detach', 'hi', check=False)
+        self.assertNotEqual(named.returncode, 0)
+        # Only a new bot goes without.
+        again = self.agent('run', *self.again, '--without', 'memory', '--bot', 'p.e2', 'more', check=False)
+        self.assertEqual(again.returncode, 2)
+
     def test_a_client_makes_a_bot_for_another_while_the_prompt_stays_its_own(self):
         # As Sonny's /new starts a task for the lead in its window: the task
         # is the lead's, by its id, and what it was told has no bot author.

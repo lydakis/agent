@@ -77,17 +77,16 @@ class ReleaseSmoke(ServedFixture):
         self.assertIn('# On other machines', self.tool['description'])
 
     def lead(self, row):
-        """The lead, made in `row`. The tool host's first look gives it
-        Sonny's tools and gates them as the row says, as it does every
-        agent of Sonny's: the gate checked here is Sonny's own."""
+        """The lead, made in `row`. The tool host's first start moves it
+        onto Sonny's tool sets and its gate onto the gated sets, as it does
+        every agent of Sonny's: the gate checked here is Sonny's own."""
         self.row = row
         settings = {**ROWS[row]['settings'], 'steps_only': ['*']}
         self.daemon.request('create', bot='calc.lead', workspace=str(self.work), model='openai/synthetic-model',
                             instructions='Lead.', tools=['echo', 'shell', 'read', 'write', 'edit', 'apply_patch'],
                             declare=[self.tool], **{**ROWS[row], 'settings': settings})
         host = self.host()
-        while not ((line := json.loads(host.stdout.readline()))['event'] == 'tools_refreshed'
-                   and line['bot'] == 'calc.lead'):
+        while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
             pass
         record = self.daemon.request('inspect', bot='calc.lead')['result']
         self.assertEqual(record['settings']['sandbox'], settings['sandbox'])
@@ -99,6 +98,9 @@ class ReleaseSmoke(ServedFixture):
         tools = gates[ROWS[row]['approver']]
         self.assertTrue(set(GATED) <= set(tools), tools)
         self.assertNotIn('read', tools)
+        [gate] = record['gates']
+        self.assertEqual(set(gate['sets']), {'sonny.exec', 'sonny.acts', 'sonny.tasks', 'sonny.lead'})
+        self.assertIn('sonny.exec', record['sets'])
 
     def run_script(self, code):
         """The lead runs `code` in one `exec` call: its turn."""

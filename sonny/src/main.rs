@@ -3446,6 +3446,7 @@ async fn start_companions(client: &Client, start: Companions) -> Result<(), Stri
     let listed = companions(client).await?;
     let me = named::me().map_err(|e| e.to_string())?;
     let build = json!({"SONNY_BUILD": lookout::identity(), named::PROGRAM: me});
+    let mut host = false;
     for (name, program, verb) in [
         (LOOKOUT, named::LOOKOUT, "lookout"),
         (TOOL_HOST, named::TOOL_HOST, tool_host::NAME),
@@ -3455,6 +3456,13 @@ async fn start_companions(client: &Client, start: Companions) -> Result<(), Stri
         }
         let program = named::named(&me, program);
         keep(client, name, &program, daemon_args(verb), build.clone()).await?;
+        host |= name == TOOL_HOST;
+    }
+    // A tool host just started declares Sonny's sets once it runs; they
+    // are declared here first, so a turn this window starts at once, on a
+    // new store, finds them. One refused is the host's to say.
+    if host {
+        tool_host::declare(client, &crate::declared::sets()).await;
     }
     keep_reviewer(client, &listed, None, start).await
 }
@@ -4528,21 +4536,13 @@ async fn run() -> Result<bool, String> {
             false => format!("a copy of {source} that answers without acting; {source} carries on"),
         });
     }
-    // The person's agent can react to them; a side chat has its agent's
-    // tools, or none.
+    // Opening a window writes nothing of the agent's tools: they are
+    // what it follows of Sonny's sets, chosen when it was made.
     if options.side.is_none() {
         app.role = match project {
             Some(_) => served::Role::LEAD,
             None => declared::role(&bot),
         };
-        app.declare = declared::declare(&bot, app.role, &maker_of);
-        // Opened all the same, without the tools that do not fit, and said.
-        if app.declare.is_none()
-            && let Some(why) = declared::too_many(&bot, app.role, &maker_of)
-        {
-            app.warnings
-                .push(format!("this agent keeps the tools it had: {why}"));
-        }
     }
     app.sounds = sound::Sounds::new(options.sound);
     let (settings, unread) = settings::Settings::load_said();
@@ -5006,13 +5006,6 @@ async fn create(client: &Client, options: &Options, bot: &str) -> Result<(), Str
     Ok(())
 }
 
-/// The bot that made the bot `at` describes, as the daemon lists it, read
-/// with the CLI: for [`declared::lead_by`], to find the lead whose folder
-/// a bot's profile is read from.
-pub(crate) fn maker_of(at: &Value) -> Option<Value> {
-    task::record_of_bot(at["created_by"].as_str()?)
-}
-
 /// What every agent Sonny makes starts with, whoever asks for it: the
 /// person's `--new` or a trigger's `--start`. Its tools and Sonny's, gated
 /// and sandboxed as the default row confines them, and the
@@ -5032,8 +5025,6 @@ pub(crate) fn made(
     // own.
     let mode = approvals::default();
     let mut settings = starts_with(&config, rules::given().as_ref(), mode, workspace, state);
-    let role = served::Role::TASK.within(&json!(settings));
-    let declare = json!(declared::tools(role));
     let tools = agent_client::default_tools(
         client.providers(),
         model,
@@ -5041,7 +5032,9 @@ pub(crate) fn made(
         &config.web_search_off,
     );
     asked["tools"] = json!(tools);
-    asked["declare"] = declare.clone();
+    if let Value::Object(fields) = asked {
+        fields.extend(declared::chosen(served::Role::TASK, None));
+    }
     asked["compaction_instructions"] = json!(agent_client::policy::DEFAULT_COMPACTION_INSTRUCTIONS);
     if let Some(ttl) = agent_client::policy::cache_ttl(model) {
         settings.insert("cache_ttl".into(), json!(ttl));
@@ -5052,7 +5045,6 @@ pub(crate) fn made(
     }
     asked["settings"] = Value::Object(settings);
     let tools: Vec<String> = tools.into_iter().map(String::from).collect();
-    let tools = approvals::gateable(&tools, &declare);
     if let Value::Object(fields) = asked {
         fields.extend(approvals::gate(mode, &tools));
     }
@@ -7392,12 +7384,6 @@ struct App {
     profile: std::cell::RefCell<Option<(Seat, Option<String>)>>,
     /// The profile its agent was made in, as its record keeps it.
     made_profile: Option<String>,
-    /// How its record says it was made: its name, folder, maker and
-    /// profile, which say the tools its profile takes away.
-    made: Value,
-    /// The tools to declare on the bot so it can react, sent once no turn
-    /// runs.
-    declare: Option<Value>,
     /// What its tools let it do, by where it stands in its lead's line.
     role: served::Role,
     /// The bot's reactions in the running turn so far, drawn when it ends.
@@ -7766,9 +7752,6 @@ struct App {
     pace: Option<&'static str>,
     /// The bot's tools, which its permissions row gates.
     tools: Vec<String>,
-    /// The tools its client declared, of which a mode gates Sonny's that
-    /// can drop work or run outside the sandbox.
-    declared: Value,
     /// Its permissions row, when it is one of Sonny's.
     mode: Option<&'static str>,
     /// The state folder its sandbox writes, its lead's ([`state`]).
@@ -9666,10 +9649,6 @@ impl App {
             react_to: None,
             profile: Default::default(),
             made_profile: record["profile"].as_str().map(str::to_owned),
-            made: json!({"name": bot, "bot_id": record["bot_id"],
-                "workspace": record["workspace"], "profile": record["profile"],
-                "created_by": record["created_by"], "created_by_id": record["created_by_id"]}),
-            declare: None,
             role: served::Role::TASK,
             bot_reactions: Vec::new(),
             react_calls: HashMap::new(),
@@ -9816,7 +9795,6 @@ impl App {
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect(),
-            declared: record["declared"].clone(),
             mode: approvals::mode(record),
             state: state::of(record, bot),
             env: None,
@@ -10770,7 +10748,6 @@ impl App {
         if self.instruct.is_none()
             && self.switch.is_none()
             && self.gating.is_none()
-            && self.declare.is_none()
             && self.cache.is_none()
             && self.pace.is_none()
             && self.env.is_none()
@@ -10792,20 +10769,6 @@ impl App {
             self.pace_sent = pace;
         }
         let env = self.env.take();
-        let mut declare = self.declare.take();
-        // A bot that went without the tools Sonny gates, as its gate was
-        // not Sonny's, has them with the mode the person picks.
-        if declare.is_none() && gating.is_some() && self.mode.is_none() {
-            let mut held = self.made.clone();
-            held["declared"] = self.declared.clone();
-            declare = declared::declare(&held, self.role, &maker_of);
-        }
-        // New tools are gated as the bot's mode gates the rest, so a tool
-        // Sonny gates never runs unjudged where the mode judges.
-        let gating = gating.or(declare
-            .as_ref()
-            .and(self.mode)
-            .filter(|mode| *mode != "full"));
         if gating.is_some() {
             self.gating_sent += 1;
         }
@@ -10814,20 +10777,9 @@ impl App {
         let workspace = std::path::Path::new(&self.workspace);
         let confined =
             gating.map(|mode| approvals::sandbox(mode, workspace, self.state.as_deref()));
-        // Its `exec` shows the shell's fields for leaving a sandbox only
-        // while its row puts it in one.
-        if let Some(confined) = &confined
-            && let Some(held) =
-                declared::held(declare.as_ref().unwrap_or(&self.declared), &json!(confined))
-        {
-            declare = Some(held);
-        }
         let mut asked = json!({"bot": self.bot});
         if let Some(text) = &text {
             asked["instructions"] = json!(text);
-        }
-        if let Some(declare) = &declare {
-            asked["declare"] = declare.clone();
         }
         if let Some((model, effort)) = &switch {
             asked["model"] = json!(model);
@@ -10845,11 +10797,7 @@ impl App {
             settings.insert("env".into(), env.clone());
         }
         if let (Some(mode), Value::Object(fields)) = (gating, &mut asked) {
-            let declared = declare.as_ref().unwrap_or(&self.declared);
-            fields.extend(approvals::gate(
-                mode,
-                &approvals::gateable(&self.tools, declared),
-            ));
+            fields.extend(approvals::gate(mode, &self.tools));
         }
         settings.extend(confined.into_iter().flatten());
         if !settings.is_empty() {
@@ -10873,7 +10821,6 @@ impl App {
             text,
             switch,
             gating,
-            declare,
             cache,
             pace,
             env,
@@ -10903,7 +10850,6 @@ impl App {
             text,
             switch,
             gating,
-            declare,
             cache,
             pace,
             env,
@@ -10927,9 +10873,6 @@ impl App {
         }
         match taken {
             Ok(_) => {
-                if let Some(declare) = &declare {
-                    self.declared = declare.clone();
-                }
                 if let Some((model, effort)) = switch {
                     // A lead's project file says what it runs, for the next
                     // lead made there.
@@ -10973,7 +10916,6 @@ impl App {
                 self.instruct = self.instruct.take().or(text);
                 self.switch = self.switch.take().or(switch);
                 self.gating = self.gating.take().or(gating);
-                self.declare = self.declare.take().or(declare);
                 self.cache = self.cache.take().or(cache);
                 self.pace = self.pace.take().or(pace);
                 self.env = self.env.take().or(env);
@@ -27723,7 +27665,6 @@ struct Configuring {
     text: Option<String>,
     switch: Option<(String, Option<String>)>,
     gating: Option<&'static str>,
-    declare: Option<Value>,
     cache: Option<&'static str>,
     pace: Option<&'static str>,
     env: Option<Value>,
@@ -37463,34 +37404,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_bot_is_given_react_once_no_turn_runs() {
+    async fn opening_a_window_writes_nothing_of_the_agent_s_tools() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
         let client = daemon_answering(move |request| {
             seen.lock().unwrap().push(request.clone());
-            json!({"bot": "b", "changed": ["declared"]})
+            json!({})
         })
         .await;
         let mut app = app(client);
-        app.declare = declared::declare(&json!({}), served::Role::TASK, &|_| None);
-        app.running = Some(Running {
-            turn: 1,
-            started: Instant::now(),
-            phase: "Working".into(),
-            note: false,
-            effort: None,
-            acted: false,
-        });
-        assert!(!app.configure());
-        assert!(asked.lock().unwrap().is_empty());
-        app.running = None;
+        app.role = served::Role::LEAD;
         assert!(app.configure());
         app.beside_done().await;
-        let sent = asked.lock().unwrap()[0].clone();
-        assert_eq!(sent["op"], "configure");
-        let unconfined = served::Role::TASK.within(&Value::Null);
-        assert_eq!(sent["declare"], json!(declared::tools(unconfined)));
-        assert!(app.declare.is_none());
+        assert!(asked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -38030,7 +37956,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bot_gated_as_sonny_does_not_gets_its_gated_tools_with_a_picked_mode() {
+    async fn a_bot_gated_as_sonny_does_not_gets_its_gated_sets_with_a_picked_mode() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
         let client = daemon_answering(move |request| {
@@ -38042,21 +37968,15 @@ mod tests {
         app.tools = vec!["shell".into()];
         let custom = json!({"gates": [{"tag": "ci", "tools": ["shell"]}]});
         app.mode = approvals::mode(&custom);
-        app.declared = declared::declare(&custom, served::Role::LEAD, &|_| None).unwrap();
         app.gating = Some("ask");
         assert!(app.configure());
         app.beside_done().await;
         let sent = asked.lock().unwrap()[0].clone();
-        let names: Vec<&str> = (sent["declare"].as_array().into_iter().flatten())
-            .filter_map(|tool| tool["name"].as_str())
-            .collect();
-        assert!(names.contains(&"start_task"), "{names:?}");
-        assert!(
-            sent["approve"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("start_task"))
-        );
+        // Its tools are its sets' already: only the gate changes, which
+        // holds Sonny's gated sets.
+        assert!(sent.get("declare").is_none(), "{sent}");
+        assert_eq!(sent["approve"], json!(["shell"]));
+        assert_eq!(sent["approve_sets"], json!(declared::GATED));
         assert_eq!(sent["approver"], "manual");
     }
 

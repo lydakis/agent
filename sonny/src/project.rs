@@ -1312,8 +1312,8 @@ struct Given<'a> {
 }
 
 /// A lead's policy, for `agent_client::project::create`: its role's
-/// model, tools, tools taken away and `instructions`, Sonny's tools a lead
-/// declares but those its role takes away, gated
+/// model, tools, tools taken away and `instructions`, Sonny's sets a lead
+/// follows but the tools its role takes away, gated
 /// and confined from the start as a new lead's mode makes it, whoever
 /// opens it first, and the settings every agent Sonny makes starts with
 /// ([`crate::starts_with`]), so its first turn already goes by the
@@ -1348,19 +1348,19 @@ fn lead_policy(
     // None its role takes away, the client's or Sonny's.
     let tools: Vec<String> = tools.into_iter().filter(|tool| role.allows(tool)).collect();
     let settings = crate::starts_with(given.config, given.rules.as_ref(), given.mode, dir, state);
-    let held = crate::served::Role::LEAD.within(&json!(settings));
-    let declare = json!(crate::declared::without(
-        crate::declared::tools(held),
-        role.disallowed_tools.as_deref()
-    ));
-    let gate = crate::approvals::gate(given.mode, &crate::approvals::gateable(&tools, &declare));
+    // Sonny's six sets, but the tools its profile takes away, recorded as
+    // it is made.
+    let chosen_sets =
+        crate::declared::chosen(crate::served::Role::LEAD, role.disallowed_tools.as_deref());
+    let gate = crate::approvals::gate(given.mode, &tools);
     json!({
         "instructions": instructions,
         "compaction_instructions": agent_client::policy::DEFAULT_COMPACTION_INSTRUCTIONS,
         "model": role.model,
         "tools": role.tools,
         "disallowed_tools": role.disallowed_tools,
-        "declare": declare,
+        "sets": chosen_sets["sets"],
+        "select": chosen_sets.get("select").cloned().unwrap_or(Value::Null),
         "gate": gate,
         "settings": settings,
         "profile": chosen,
@@ -1546,18 +1546,16 @@ mod tests {
         // One way in: the same settings an agent `made` starts with.
         let made = crate::starts_with(&config, Some(&rules), "auto", dir, state);
         assert_eq!(*settings, Value::Object(made));
-        // No tools taken away: Sonny's every one, and the daemon's for its
-        // model, which the client fills in.
-        let names = |policy: &Value| -> Vec<String> {
-            (policy["declare"].as_array().unwrap().iter())
-                .map(|tool| tool["name"].as_str().unwrap().to_owned())
-                .collect()
-        };
+        // No tools taken away: all six of Sonny's sets, and the daemon's
+        // tools for its model, which the client fills in.
         assert_eq!(policy["tools"], Value::Null);
         assert_eq!(policy["disallowed_tools"], Value::Null);
-        assert!(names(&policy).contains(&crate::served::MEMORY.to_owned()));
-        // A role that takes some away: gone from Sonny's and passed to the
-        // client for the daemon's, and its gate asks for none of them.
+        assert_eq!(policy["sets"], json!(crate::declared::ALL));
+        assert_eq!(policy["select"], Value::Null);
+        assert_eq!(policy["declare"], Value::Null);
+        // A role that takes some away: gone from what it takes of Sonny's
+        // sets and passed to the client for the daemon's, and its gate asks
+        // for none of them.
         let reader = agent_client::policy::Profile {
             disallowed_tools: Some(
                 ["memory", "follows", "shell", "start_task"]
@@ -1567,10 +1565,11 @@ mod tests {
             ..role.clone()
         };
         let policy = lead_policy(&given, dir, &reader, &picks, state, None, "Lead.".into());
-        for tool in ["memory", "follows", "start_task"] {
-            assert!(!names(&policy).contains(&tool.to_owned()), "{tool}");
-        }
-        assert!(names(&policy).contains(&crate::served::SHOW.to_owned()));
+        assert_eq!(policy["sets"], json!(crate::declared::ALL));
+        assert_eq!(
+            policy["select"],
+            json!({"remove": ["memory", "follows", "shell", "start_task"]})
+        );
         assert_eq!(
             policy["disallowed_tools"],
             json!(["memory", "follows", "shell", "start_task"])
@@ -1582,6 +1581,10 @@ mod tests {
                 .any(|tool| tool == "shell" || tool == "start_task")
         );
         assert!(approve.iter().any(|tool| tool == "write"));
+        assert_eq!(
+            policy["gate"]["approve_sets"],
+            json!(crate::declared::GATED)
+        );
     }
 
     #[test]

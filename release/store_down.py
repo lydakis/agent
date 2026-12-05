@@ -552,11 +552,28 @@ def down(store, to, dry=False):
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
+            # Sonny's record of moving its agents onto tool sets, beside
+            # the store, goes with the sets, so forward again moves them
+            # again.
+            if not dry and to < 121 <= at:
+                forget(f"{store}.sonny-migrated", "tool-sets")
             return at
         finally:
             conn.close()
     finally:
         lock.close()
+
+
+def forget(record, line):
+    """`record`, a file of lines, without `line`; nothing when it has none."""
+    try:
+        with open(record) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return
+    if line in lines:
+        with open(record, "w") as f:
+            f.write("".join(f"{kept}\n" for kept in lines if kept != line))
 
 
 def private(path, like):
