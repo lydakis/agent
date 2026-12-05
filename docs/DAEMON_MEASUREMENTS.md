@@ -15600,3 +15600,50 @@ here as the Perf workflow screens a pull request (`bench/perf_gate.py`), a
 - Store jobs per turn are 6.01 on both, so no turn does more store work.
 - Every move is inside run-to-run spread. Per idle bot reads 1.82 to 2.01
   KiB across both sides' runs.
+
+## A turn ended by a call (Dec 4 feedback, theme A)
+
+2026-12-05. A round whose every result carries the end mark ends the turn
+with no further model call; the open round's count of results still to
+carry it is kept on the bot (`bots.ending`). Objective: a turn an agent
+ends by `end_turn`, or by closing itself, costs one model request, not
+two. Guardrails: the store does the same operations per ordinary turn, and
+nothing past noise on the standard screens or the turn path at 5,000
+agents. An ordinary turn adds one primary-key read of the bot in its
+finish; the end count is written in the round's plan and result writes
+that already run.
+
+Standard screens, this container, main 0316bd9 against head: four rounds,
+the first two base first and the last two head first (lifecycle two
+rounds), medians. Store operation counts were equal on every screen.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 29.782 | 31.881 | +7.0% |
+| admission | burst submit p99, ms | 3.553 | 3.809 | +7.2% |
+| completion | release to terminal p99, ms | 9.491 | 10.072 | +6.1% |
+| footprint | idle RSS, MiB | 18.629 | 18.541 | -0.5% |
+| footprint | per idle bot, KiB | 1.888 | 1.978 | +4.8% |
+| footprint | RSS after a turn each, MiB | 36.754 | 34.852 | -5.2% |
+| footprint | CPU per turn, ms | 0.689 | 0.768 | +11.4% |
+| footprint | written to disk per turn, KiB | 45.43 | 43.258 | -4.8% |
+| lifecycle | CPU, s | 0.445 | 0.455 | +2.2% |
+| lifecycle | p95 turn, ms | 578.139 | 578.719 | +0.1% |
+| lifecycle | peak RSS, MiB | 28.461 | 28.688 | +0.8% |
+
+The timing rows are noise on a shared container: admission never reaches
+the changed code (submit path), and its runs spread 25 to 47 ms on both
+sides; by round, head was faster in round 3 on admission, completion and
+footprint CPU, and slower in rounds 1 and 2, when base ran first.
+
+Turn path at 5,000 agents: `bench.fleet_screen --bots 5000 --max-active 32
+--parked 2500`, two rounds per side, alternated.
+
+| Measure | Base (2 runs) | Head (2 runs) |
+| --- | --- | --- |
+| burst of 5,000 turns, s | 79.31, 79.76 | 79.44, 79.36 |
+| turn p50 / p95 / max, ms | 504/507/540, 506/510/520 | 505/508/513, 504/507/511 |
+| park 2,500 / drain, s | 4.13/4.08, 4.09/4.10 | 3.95/3.94, 3.94/3.87 |
+| RSS after drain, MiB | 30.51, 30.53 | 30.87, 30.51 |
+| store after drain, MiB | 37.82, 37.81 | 37.75, 37.78 |
+| restart ready / settled, s | 0.014/0.377, 0.014/0.370 | 0.012/0.365, 0.011/0.363 |
