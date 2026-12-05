@@ -10130,6 +10130,10 @@ impl App {
                 self.key_typed_ahead().await;
                 continue;
             }
+            // What was said to send meanwhile, as what was typed.
+            if self.switching_to.is_none() {
+                self.voice_send_held();
+            }
             if let Some(at) = reading::next_change() {
                 sign_due = Some(sign_due.map_or(at, |due| due.min(at)));
             }
@@ -20021,6 +20025,9 @@ impl App {
                     self.switching_to = None;
                     self.switch_reading = None;
                     self.typed_ahead.clear();
+                    if let Some(voice) = &mut self.voice {
+                        voice.drop_held("going to another agent was stopped");
+                    }
                 }
                 Event::Key(_) | Event::Paste(_) => self.typed_ahead.push(event),
                 _ => {}
@@ -22411,6 +22418,15 @@ impl App {
                 }
             }
             voice::Came::Said => {}
+            // Going to another agent, what was heard goes where typing
+            // goes: to the agent the window lands on.
+            voice::Came::Tool { id, name, .. }
+                if name == voice::SEND && self.switching_to.is_some() =>
+            {
+                if let Some(voice) = &mut self.voice {
+                    voice.hold(&id);
+                }
+            }
             voice::Came::Tool { id, name, input } => {
                 // A call that sends is told how it went once the daemon
                 // says ([`App::sent`]); any other is told now.
@@ -22445,8 +22461,12 @@ impl App {
     /// or none when what it sent is yet to go.
     fn voice_tool(&mut self, id: &str, name: &str, input: &Value) -> Option<String> {
         let voice = self.voice.as_mut()?;
-        // Each call is about what the person said since the last one.
-        let said = voice.take_heard();
+        // Each call is about what the person said since the last one,
+        // but what a held send is to send stays heard for it.
+        let said = match name != voice::SEND && voice.holds() {
+            true => String::new(),
+            false => voice.take_heard(),
+        };
         let number = input["ask"].as_i64().unwrap_or(0);
         let asked = (voice.asked(number)).map(|(bot, key)| (bot.to_owned(), key.to_owned()));
         let told = match name {
@@ -22503,6 +22523,21 @@ impl App {
             _ => format!("there is no tool {name}"),
         };
         Some(told)
+    }
+
+    /// The calls to send made while the window went to another agent,
+    /// sent to the agent it is on now: the first sends what was heard.
+    fn voice_send_held(&mut self) {
+        let Some(held) = self.voice.as_mut().map(voice::Voice::take_held) else {
+            return;
+        };
+        for id in held {
+            if let Some(content) = self.voice_tool(&id, voice::SEND, &Value::Null)
+                && let Some(voice) = &self.voice
+            {
+                voice.result(&id, &content);
+            }
+        }
     }
 
     /// The voice model's call `id`, kept until what it sent goes.
@@ -24458,6 +24493,9 @@ impl App {
             // The window it opens in is another program's, the one this is
             // drawn in: what was typed meanwhile reaches neither agent.
             self.typed_ahead.clear();
+            if let Some(voice) = &mut self.voice {
+                voice.drop_held("the agent opened in the window this is drawn in");
+            }
             return;
         }
         // What was typed while it went is the next window's first keys.
@@ -47647,6 +47685,27 @@ mod tests {
             .to_owned();
         assert!(content.starts_with("not sent: "), "{content}");
         assert!(content.contains("shop.lead is closing"), "{content}");
+        // Said while the window goes, then Esc: let go, as what was typed
+        // meanwhile is.
+        app.switching_to = Some(("shop.fix".into(), Instant::now()));
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t3", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        app.key(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t3",
+                "content": "not sent: going to another agent was stopped"})
+        );
+        app.voice_send_held();
+        assert_eq!(app.voice.as_mut().unwrap().take_heard(), "");
         // Gone to another agent before the daemon said: told it is not
         // known, as the answer never comes to this window.
         helper_says(
@@ -48010,6 +48069,26 @@ mod tests {
                 .unwrap()
                 .starts_with("[ask] #1 ")
         );
+        // Said while the window goes: kept, as what is typed meanwhile
+        // is, for the agent it lands on.
+        left.switching_to = Some(("shop.fix".into(), Instant::now()));
+        helper_says(
+            &mut left,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Rename the flag."}),
+                json!({"type": "tool", "id": "t9", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        left.beside_done().await;
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|asked| asked["op"] != "submit")
+        );
         left.voice_leaves();
         assert!(left.voice.is_none());
         drop(left);
@@ -48033,14 +48112,11 @@ mod tests {
         helper_says(
             &mut next,
             &mut says,
-            &[
-                json!({"type": "tool", "id": "t8", "name": "answer",
-                    "input": {"ask": 1, "choice": "1"}}),
-                json!({"type": "heard", "text": "Rename the flag."}),
-                json!({"type": "tool", "id": "t9", "name": "send", "input": {}}),
-            ],
+            &[json!({"type": "tool", "id": "t8", "name": "answer",
+                    "input": {"ask": 1, "choice": "1"}})],
         )
         .await;
+        next.voice_send_held();
         next.beside_done().await;
         let sent: Vec<Value> = (asked.lock().unwrap().iter())
             .filter(|asked| asked["op"] == "submit")
