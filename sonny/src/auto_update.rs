@@ -303,6 +303,9 @@ fn shown(state: &State, version: &str) -> Option<Shown> {
 pub struct Watch {
     /// The program the check runs as: the path that outlives a release.
     program: PathBuf,
+    /// Whether auto update is on, read at the first tick rather than at
+    /// the window's start.
+    enabled: Option<bool>,
     /// The state file's time when last read.
     read: Option<SystemTime>,
     state: State,
@@ -311,18 +314,16 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// None while auto update is off, or for a Sonny it does not update:
-    /// a nightly, or one built by hand.
+    /// None for a Sonny auto update does not update: a nightly, or one
+    /// built by hand.
     pub fn new() -> Option<Watch> {
-        if !enabled() {
-            return None;
-        }
         let (real, install) = installed()?;
         if !matches!(install, Install::Tarball { .. } | Install::Brew { .. }) {
             return None;
         }
         Some(Watch {
             program: crate::skills::opt_path(&real),
+            enabled: None,
             read: None,
             state: State::default(),
             looked: None,
@@ -333,6 +334,9 @@ impl Watch {
     /// file's time, read again when it changed, and once a minute one at
     /// the stamp's. Whether what the footer says changed.
     pub fn tick(&mut self) -> bool {
+        if !*self.enabled.get_or_insert_with(enabled) {
+            return false;
+        }
         let mut changed = false;
         let modified = state_file()
             .and_then(|file| std::fs::metadata(file).ok())
@@ -353,7 +357,9 @@ impl Watch {
     }
 
     pub fn shown(&self) -> Option<Shown> {
-        shown(&self.state, VERSION)
+        (self.enabled == Some(true))
+            .then(|| shown(&self.state, VERSION))
+            .flatten()
     }
 }
 
@@ -382,7 +388,7 @@ fn releases(opt: &Path, os: &str, arch: &str) -> Vec<((u64, u64, u64), String)> 
 /// run here is not linked, and is said to have failed.
 pub fn switch_at_open() -> Option<PathBuf> {
     // An agent's shell is no window of the person's.
-    if std::env::var_os("AGENT_BOT_ID").is_some() || !enabled() {
+    if std::env::var_os("AGENT_BOT_ID").is_some() {
         return None;
     }
     let (_, Install::Tarball { prefix, os, arch }) = installed()? else {
@@ -394,6 +400,11 @@ pub fn switch_at_open() -> Option<PathBuf> {
         .into_iter()
         .next()
         .filter(|(version, _)| *version > current)?;
+    // The config read only once there is a release to switch to: every
+    // window's start pays for the folder's listing alone.
+    if !enabled() {
+        return None;
+    }
     let version = format!("{}.{}.{}", version.0, version.1, version.2);
     let failed = |state: &State| state.failed.as_ref().is_some_and(|f| f.version == version);
     if failed(&State::read()) {
