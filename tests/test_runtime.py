@@ -236,13 +236,15 @@ class Model(http.server.BaseHTTPRequestHandler):
                      and sum(i.get('type') == 'function_call_output' for i in request['input']) >= pace_at)
                     or (pace and pace(request, user))):
                 # Once, after that many results, or when `pace` says: a 429
-                # that parks the turn.
+                # that parks the turn. A turn parks only on a pool closed
+                # for MIN_PARK (250 ms) when its next call comes up, after
+                # the retry's store writes, so the wait leaves room for them.
                 self.server.pace_at = None
                 body = b'{"error":{"message":"try later"}}'
                 self.send_response(429)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(body)))
-                self.send_header('Retry-After', '0.3')
+                self.send_header('Retry-After', '1')
                 self.end_headers()
                 self.wfile.write(body)
                 return
