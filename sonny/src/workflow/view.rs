@@ -119,7 +119,7 @@ impl Cell {
     /// `●` live, so each says its state with no colour.
     fn sign(self) -> Span<'static> {
         crate::status::sign(match self {
-            Cell::Back => crate::started::DONE,
+            Cell::Back => crate::status::DONE,
             Cell::Failed => "failed",
             Cell::Working => "working",
         })

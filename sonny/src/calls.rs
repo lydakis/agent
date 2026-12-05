@@ -527,7 +527,7 @@ fn agent(words: &[String], stdin: Option<&str>, output: &str, failed: bool) -> O
             };
             for (name, status) in rows {
                 said.under.push(Line::from(vec![
-                    crate::status::mark(&status),
+                    crate::status::protocol_mark(&status),
                     Span::raw(name),
                     Span::raw(format!(" {status}")).dim(),
                 ]));
@@ -1321,7 +1321,7 @@ pub fn agents(name: &str, arguments: &Value, output: Option<&str>, failed: bool)
             for row in rows.into_iter().flatten() {
                 let status = row["status"].as_str().unwrap_or_default().to_owned();
                 said.under.push(Line::from(vec![
-                    crate::status::mark(&status),
+                    crate::status::protocol_mark(&status),
                     Span::raw(row["name"].as_str().unwrap_or_default().to_owned()),
                     Span::raw(format!(" {status}")).dim(),
                 ]));

@@ -2897,7 +2897,7 @@ impl View {
         let mut rows: Vec<Field> = (shown.iter())
             .map(|task| {
                 let state = match task["group"] == "done" {
-                    true => crate::started::DONE,
+                    true => crate::status::DONE,
                     false => task["state"].as_str().unwrap_or_default(),
                 };
                 let named = name(task);
@@ -2918,7 +2918,7 @@ impl View {
             rows.push(Field {
                 spans: vec![
                     Span::raw("  "),
-                    crate::status::mark(crate::started::DONE),
+                    crate::status::mark(crate::status::DONE),
                     Span::raw(format!("{} done", done.len())).fg(Color::Blue),
                 ],
                 link: Some((2, Target::Done)),

@@ -491,12 +491,26 @@ enum State {
 }
 
 impl State {
-    fn mark(self) -> (&'static str, Color, &'static str) {
+    /// Its group, whose mark and word every surface draws
+    /// ([`crate::status::State`]).
+    fn group(self) -> crate::status::Group {
         match self {
-            State::NeedsYou => ("?", NEEDS, "needs you"),
-            State::Working => ("●", WORKING, "working"),
-            State::Failed => ("✗", FAILED, "failed"),
+            State::NeedsYou => crate::status::Group::NeedsYou,
+            State::Working => crate::status::Group::Working,
+            State::Failed => crate::status::Group::Failed,
         }
+    }
+
+    /// Its mark and word, as every surface draws them, in the sky's own
+    /// hue.
+    fn mark(self) -> (&'static str, Color, &'static str) {
+        let color = match self {
+            State::NeedsYou => NEEDS,
+            State::Working => WORKING,
+            State::Failed => FAILED,
+        };
+        let group = self.group();
+        (group.state().mark, color, group.own())
     }
 }
 
@@ -2605,7 +2619,7 @@ impl View {
                 // one that ended with nothing to say ended as it should.
                 agent.failed = data["status"] == "failed" && data["error"] != "empty_completion";
                 if live && agent.failed {
-                    agent.last = Some((now, "failed".into()));
+                    agent.last = Some((now, crate::status::FAILED.into()));
                     let said = format!("✗ {} failed", self.short(at));
                     self.say(now, said, Some(FAILED), &[at]);
                 }
@@ -4601,12 +4615,8 @@ impl View {
             // A state with none in it is not counted, as `/status` draws
             // no empty group.
             if n > 0 {
-                let (mark, color, word) = state.mark();
-                let word = if state == State::NeedsYou && n != 1 {
-                    "need you"
-                } else {
-                    word
-                };
+                let (mark, color, _) = state.mark();
+                let word = state.group().counted(n);
                 spans.push(Span::raw(" · ").dim());
                 spans.push(Span::raw(mark).fg(color));
                 spans.push(Span::raw(format!(" {n} {word}")).dim());
@@ -4619,7 +4629,7 @@ impl View {
             .count();
         if done > 0 {
             spans.push(Span::raw(" · ").dim());
-            spans.push(crate::status::sign(crate::started::DONE));
+            spans.push(crate::status::sign(crate::status::DONE));
             let n = crate::background::thousands(done as u64);
             spans.push(Span::raw(format!(" {n} done")).dim());
         }
@@ -6458,6 +6468,15 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_sky_says_a_state_as_every_surface_does() {
+        for state in [State::NeedsYou, State::Working, State::Failed] {
+            let (mark, _, word) = state.mark();
+            let said = crate::status::State::of(word);
+            assert_eq!((mark, said.group), (said.mark, state.group()));
+        }
+    }
 
     /// The layout as it was drawn before it took one pass: each child's
     /// weight walked again for every node above it.
