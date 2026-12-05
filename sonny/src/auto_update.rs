@@ -123,7 +123,7 @@ fn change(_lock: &Lock, change: impl FnOnce(&mut State)) {
 
 /// Whether auto update is on: `[sonny] auto_update`, on by default and
 /// while the config does not read.
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     agent_client::config::load().map_or(true, |config| config.sonny.auto_update)
 }
 
@@ -135,11 +135,13 @@ fn installed() -> Option<(PathBuf, Install)> {
     Some((real, install))
 }
 
-/// Whether this machine takes a release as auto update does, downloaded
-/// first and switched to at the next window: what a linked machine has
-/// `sonny upgrade --download` do here, rather than switch at once.
-pub(crate) fn stages() -> bool {
-    enabled() && matches!(installed(), Some((_, Install::Tarball { .. })))
+/// Whether this Sonny was installed from a release tarball, the install
+/// auto update stages for: with auto update on ([`enabled`]), a release
+/// is downloaded first and switched to at the next window, what a linked
+/// machine has `sonny upgrade --download` do here, rather than switch at
+/// once.
+pub(crate) fn tarball() -> bool {
+    matches!(installed(), Some((_, Install::Tarball { .. })))
 }
 
 // ---- the check, apart from every window ----

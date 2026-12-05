@@ -1637,11 +1637,14 @@ fn stood(
 /// was built from when it knows, how it was installed
 /// ([`crate::update::installed`]), and whether it takes a release as auto
 /// update does, downloaded and switched to at its next window
-/// ([`crate::auto_update::stages`]).
+/// ([`crate::auto_update::tarball`] with auto update on).
 pub(crate) fn build() -> Value {
+    // How it was installed stays; whether auto update is on is read each
+    // time, as /config may turn it on or off while the link is kept.
     static INSTALLED: std::sync::OnceLock<(&'static str, bool)> = std::sync::OnceLock::new();
-    let (installed, stages) =
-        INSTALLED.get_or_init(|| (crate::update::installed(), crate::auto_update::stages()));
+    let (installed, tarball) =
+        INSTALLED.get_or_init(|| (crate::update::installed(), crate::auto_update::tarball()));
+    let stages = *tarball && crate::auto_update::enabled();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "commit": option_env!("SONNY_COMMIT"),
