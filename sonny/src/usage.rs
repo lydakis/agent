@@ -806,7 +806,7 @@ impl View {
             .map(|(name, _, _)| name.width())
             .max()
             .unwrap_or(0)
-            .clamp(4, 28);
+            .clamp(4, ROW_NAME);
         let mut detail_width = (rows.iter())
             .map(|(_, detail, _)| detail.width())
             .max()
@@ -896,6 +896,11 @@ type Row = (String, String, Spent);
 /// second from send to answer, and its time to first output, on average;
 /// and the daemon's own time before each call. Nothing when no call in the
 /// window was timed.
+/// The widest a row's name is drawn when the card has room: a model with
+/// its speed and its tier whole (`Claude Haiku 5.5 · ultrafast · long
+/// context` is 43 columns). A narrower card cuts it.
+const ROW_NAME: usize = 44;
+
 fn speeds(models: &[Row], total: &Spent, width: usize) -> Vec<Line<'static>> {
     let timed: Vec<&Row> = (models.iter())
         .filter(|(_, _, spent)| spent.timed > 0 && spent.model_ms > 0)
@@ -907,7 +912,7 @@ fn speeds(models: &[Row], total: &Spent, width: usize) -> Vec<Line<'static>> {
     let name_width = (timed.iter().map(|(name, _, _)| name.width()))
         .max()
         .unwrap_or(0)
-        .clamp(6, 28)
+        .clamp(6, ROW_NAME)
         .min(width.saturating_sub(figures + 2).max(6));
     let mut out = vec![Line::default(), Line::from("Speed").bold()];
     for (name, _, spent) in timed {
@@ -3145,9 +3150,9 @@ mod tests {
             at("GPT 6.1 Sol · long context").ends_with("  $5.50"),
             "{card}"
         );
-        // The name column holds 28 at most, so both cut the name.
+        // A model, its speed and its tier, whole.
         assert!(
-            at("GPT 6.1 Sol · ultrafast · l…").ends_with("  $33.00"),
+            at("GPT 6.1 Sol · ultrafast · long context").ends_with("  $33.00"),
             "{card}"
         );
         assert!(card.contains("$41.50"), "{card}");
