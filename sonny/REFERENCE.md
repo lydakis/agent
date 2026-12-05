@@ -1353,12 +1353,15 @@ Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.
 - **One microphone per machine:** the newest `/voice` takes it, and the window that had it says `voice moved to NAME`.
 - **What the voice model is told** is the profile `voice`, `~/.agents/voice/voice.md`, which Sonny writes for you to edit and never overwrites once you have; a project's `.agents/voice/voice.md` wins over it, and `[sonny.voice] profile` names another file there. It is kept out of `.agents/agents`, so no agent is offered it as a role.
 - **Where it runs:** the `sonny-voice` helper, beside `sonny` or on `PATH`, holds the microphone, speaker, echo cancellation and the model's stream; the window trades only small messages with it. Nothing runs while voice is off.
+- **Which mic and speaker:** the system's own, unless `[sonny.voice] microphone` or `speaker` names one, as the system names it (/config's Voice group takes either typed). Over SSH they are the names on the machine you type from. A name that isn't there stops `/voice` with the names that are: `✗ voice stopped: no microphone named "USB Mic" here; found "MacBook Pro Microphone", "AirPods"`.
 - **The model:** Amazon Nova Sonic on Bedrock Runtime, with the AWS credentials Bedrock uses. It runs in us-east-1, us-west-2, eu-north-1 and ap-northeast-1; another region is refused with those named.
 
 ```toml
 [sonny.voice]
 voice = "matthew"                 # the default; /config's Voice group steps through Nova Sonic's voices
 silence = "medium"                # how long a silence ends what you say: short 1.5 s, medium 1.75 s, long about 2 s
+microphone = "USB Mic"            # the mic it hears through, by the name the system gives it; unset, the system's own
+speaker = "Desk Speakers"         # the speaker it speaks through, by name; unset, the system's own
 model = "amazon.nova-2-5-sonic"   # the default; file only
 region = "us-east-1"              # unset, the AWS chain's region; file only
 profile = "voice"                 # ~/.agents/voice/NAME.md; file only

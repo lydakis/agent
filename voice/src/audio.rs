@@ -11,13 +11,48 @@ pub const SPEAK_RATE: u32 = 24_000;
 
 /// How a spawned audio half is told the window's name.
 pub const NAME_VAR: &str = "SONNY_VOICE_NAME";
+/// How it is told the mic and speaker to open, by name.
+pub const MICROPHONE_VAR: &str = "SONNY_VOICE_MICROPHONE";
+pub const SPEAKER_VAR: &str = "SONNY_VOICE_SPEAKER";
+
+/// What an audio half opens with: the agent the window shows, for the mic
+/// lock, and the mic and speaker by the names the system gives them, the
+/// system's own when unnamed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Opening {
+    pub name: Option<String>,
+    pub microphone: Option<String>,
+    pub speaker: Option<String>,
+}
+
+impl Opening {
+    /// As a spawned audio half is told it.
+    pub fn from_env() -> Opening {
+        let var = |key| std::env::var(key).ok().filter(|value| !value.is_empty());
+        Opening {
+            name: var(NAME_VAR),
+            microphone: var(MICROPHONE_VAR),
+            speaker: var(SPEAKER_VAR),
+        }
+    }
+
+    /// The environment a spawned audio half is told it in, each variable
+    /// set or taken away.
+    pub fn vars(&self) -> [(&'static str, Option<&str>); 3] {
+        [
+            (NAME_VAR, self.name.as_deref()),
+            (MICROPHONE_VAR, self.microphone.as_deref()),
+            (SPEAKER_VAR, self.speaker.as_deref()),
+        ]
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum FromAudio {
     Mic(Vec<i16>),
-    /// The devices failed: `no_mic`, `no_speaker`, `mic_denied` or
-    /// `device_lost`, or the machine lending them (`link`), and what the
-    /// system said.
+    /// The devices failed: `no_mic`, `no_speaker`, `mic_denied`,
+    /// `no_device` (one named that isn't there) or `device_lost`, or the
+    /// machine lending them (`link`), and what the system said.
     DeviceError(&'static str, String),
     /// A newer `/voice` on this machine took the mic: the name its window
     /// gave, if known.
@@ -180,6 +215,7 @@ pub mod pipe {
                         Some("no_mic") => "no_mic",
                         Some("no_speaker") => "no_speaker",
                         Some("mic_denied") => "mic_denied",
+                        Some("no_device") => "no_device",
                         Some("link") => "link",
                         _ => "device_lost",
                     };
@@ -200,17 +236,20 @@ pub mod pipe {
 impl AudioLink {
     /// An audio half that is a process of its own, `argv`, speaking the
     /// audio pipe's frames on its stdin and stdout: `sonny-voice audio`, or
-    /// a command that reaches one on another machine. `name`, the agent
-    /// the window shows, goes to it as `SONNY_VOICE_NAME`, for the mic
-    /// lock. Its exit ends the link; what it said of why comes first.
-    pub fn spawn(argv: &[String], name: Option<&str>) -> Result<AudioLink, (&'static str, String)> {
+    /// a command that reaches one on another machine. What it opens with
+    /// goes to it in its environment ([`Opening::vars`]). Its exit ends the
+    /// link; what it said of why comes first.
+    pub fn spawn(argv: &[String], opening: &Opening) -> Result<AudioLink, (&'static str, String)> {
         let Some((program, args)) = argv.split_first() else {
             return Err(("protocol", "the audio command is empty".to_owned()));
         };
         let mut command = tokio::process::Command::new(program);
-        command.args(args).env_remove(NAME_VAR);
-        if let Some(name) = name {
-            command.env(NAME_VAR, name);
+        command.args(args);
+        for (key, value) in opening.vars() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
         }
         let mut child = command
             .stdin(std::process::Stdio::piped())

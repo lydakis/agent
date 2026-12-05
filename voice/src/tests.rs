@@ -218,6 +218,8 @@ fn start() -> Start {
         voice: "matthew".into(),
         silence: Silence::Medium,
         name: Some("lead".into()),
+        microphone: None,
+        speaker: None,
         instructions: "You are the voice of the agent in this window.".into(),
         tools: vec![Tool {
             name: "send".into(),
