@@ -2356,6 +2356,20 @@ fn gate(
             tools.sort();
             tools.dedup();
             let mut sets = sets.unwrap_or_default();
+            // Bounded as given, before each name is read and the list sorted
+            // on the run loop: a bot's gates' sets take at most this anyway
+            // (each name at least its bytes, two quotes and a comma).
+            if sets.iter().map(|set| set.len() + 3).sum::<usize>()
+                > agent_runtime::tools::DECLARED_BYTES
+            {
+                return fail_with(
+                    "invalid_gate",
+                    format!(
+                        "approve_sets may take up to {} bytes",
+                        agent_runtime::tools::DECLARED_BYTES
+                    ),
+                );
+            }
             for set in &sets {
                 agent_runtime::tools::set_name(set).map_err(|e| Error {
                     code: "invalid_gate".into(),

@@ -350,8 +350,10 @@ class ToolSetTests(test_runtime.ModelFixture):
                          [{'tag': 'manual', 'tools': ['echo'], 'sets': ['acts']}])
         self.assertEqual(client.request('configure', bot='Other', approve_sets=[])['result']['changed'], ['gates'])
         self.assertEqual(client.request('inspect', bot='Other')['result']['gates'], [])
+        # The last is bounded as given, before its repeats go.
         for fields in ({'approve_sets': ['a b'], 'approver': 'manual'}, {'approve_sets': ['acts']},
-                       {'approve_sets': [], 'approver': 'manual'}):
+                       {'approve_sets': [], 'approver': 'manual'},
+                       {'approve_sets': ['acts'] * 20_000, 'approver': 'manual'}):
             self.assertEqual(client.request('configure', bot='Other', **fields)['error'], 'invalid_gate', fields)
 
     def test_a_sandboxed_bot_is_shown_a_tool_s_sandboxed_description(self):
