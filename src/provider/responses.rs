@@ -184,21 +184,22 @@ impl State {
         // the provider's, not the request's, and is retried as Codex
         // retries it (openai/codex e8e6a92, sse/responses_error.rs):
         // `slow_down` as a rate limit, an overload holding the pool.
-        // A policy classifier declined the request, which Codex ends the
-        // turn on (openai/codex d27e7c1, `CyberPolicy`): a refusal as
-        // Anthropic's are, its category and the provider's words on why.
-        if named(|code| code == "cyber_policy") {
+        // A policy declined the request, which Codex types apart from other
+        // failures (`CyberPolicy`, `BioPolicy`, `ContentPolicyViolation`,
+        // `MisalignmentPolicyViolation`, and `ContentFilter` for a response
+        // the content filter stopped): a refusal as Anthropic's are, its
+        // category and the provider's words on why.
+        let filtered = (kind == "response.incomplete")
+            .then(|| value["response"]["incomplete_details"]["reason"].as_str())
+            .flatten();
+        let category = (errors.iter())
+            .find_map(|error| error["code"].as_str().and_then(super::policy))
+            .or_else(|| filtered.and_then(super::policy));
+        if let Some(category) = category {
             let begun = self.writing.is_some() || !self.items.is_empty() || !self.text.is_empty();
-            let mut facts = serde_json::Map::new();
-            facts.insert("category".into(), "cyber".into());
-            if let Some(why) = detail {
-                facts.insert("explanation".into(), crate::output::bounded(why).into());
-            }
+            let why = detail_of(&value).or_else(|| detail_of(&value["response"]));
             let tokens = self.usage.as_ref().map_or(0, |usage| usage.output_tokens);
-            super::refused_at(&mut facts, begun, tokens);
-            return Err(
-                Error::with("provider_refusal", "category cyber").facts(Value::Object(facts))
-            );
+            return Err(super::policy_refusal(category, why, begun, tokens));
         }
         let code = if named(super::quota) {
             "provider_quota_exhausted"
@@ -827,11 +828,7 @@ mod tests {
         );
         // The same words decide nothing: a terminal code is final whatever
         // the message, and so is a response that ended incomplete.
-        for code in [
-            "invalid_prompt",
-            "content_policy_violation",
-            "model_not_found",
-        ] {
+        for code in ["invalid_prompt", "model_not_found"] {
             let frame = format!(
                 r#"{{"type":"response.failed","response":{{"error":{{"code":"{code}","message":"The service is temporarily unavailable."}}}}}}"#
             );
@@ -839,9 +836,59 @@ mod tests {
             assert_eq!(error.code, "provider_incomplete", "{frame}");
         }
         let incomplete = State::default()
-            .frame(br#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}"#)
+            .frame(br#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"other"}}}"#)
             .unwrap_err();
         assert_eq!(incomplete.code, "provider_incomplete");
+    }
+    /// Every policy stop a Responses provider types, as Codex types each,
+    /// is a refusal with its category, whichever event carries it: one
+    /// shape on OpenAI's own API and on Bedrock's Mantle and Runtime routes,
+    /// which share this parser over HTTP and over a socket.
+    #[test]
+    fn every_policy_stop_is_a_refusal_with_its_category() {
+        for (code, category) in [
+            ("cyber_policy", "cyber"),
+            ("bio_policy", "bio"),
+            ("content_policy_violation", "content_policy"),
+            ("misalignment_policy_violation", "misalignment"),
+        ] {
+            for frame in [
+                format!(
+                    r#"{{"type":"response.failed","response":{{"status":"failed","error":{{"code":"{code}","message":"Declined."}}}}}}"#
+                ),
+                format!(r#"{{"type":"error","error":{{"code":"{code}","message":"Declined."}}}}"#),
+                format!(r#"{{"type":"error","code":"{code}","message":"Declined."}}"#),
+            ] {
+                let error = State::default().frame(frame.as_bytes()).unwrap_err();
+                assert_eq!(error.code, "provider_refusal", "{frame}");
+                let detail = format!("category {category}");
+                assert_eq!(error.detail.as_deref(), Some(detail.as_str()), "{frame}");
+                assert_eq!(
+                    serde_json::Value::Object(*error.facts.unwrap()),
+                    serde_json::json!({"category":category,"explanation":"Declined.",
+                        "mid_stream":false,"written_tokens":0}),
+                    "{frame}"
+                );
+            }
+        }
+        // The content filter stopping a response partway: what it wrote and
+        // what it was billed, with no words of the provider's to show.
+        let filtered = r#"{"type":"response.incomplete","response":{"status":"incomplete",
+            "incomplete_details":{"reason":"content_filter"},
+            "usage":{"input_tokens":10,"output_tokens":42}}}"#
+            .replace('\n', "");
+        let mut state = State::default();
+        state
+            .frame(br#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}"#)
+            .unwrap();
+        let error = state.frame(filtered.as_bytes()).unwrap_err();
+        assert_eq!(error.code, "provider_refusal");
+        assert_eq!(error.detail.as_deref(), Some("category content_filter"));
+        assert!(super::super::refused_mid_stream(&error));
+        assert_eq!(
+            serde_json::Value::Object(*error.facts.unwrap()),
+            serde_json::json!({"category":"content_filter","mid_stream":true,"written_tokens":42})
+        );
     }
     #[test]
     fn overloads_and_server_errors_inside_the_stream_are_the_providers() {
