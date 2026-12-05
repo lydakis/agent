@@ -4391,14 +4391,22 @@ async fn run() -> Result<bool, String> {
     // A newer release auto update unpacked: a window the person opens
     // opens as it, before anything else, as Claude Code's next launch
     // does. Not a side chat or a task in the pane: their window's own.
-    let beside = (args().iter()).any(|arg| arg == "--side" || arg == "--embedded");
+    // Only once the arguments read: `--help`, a mistyped option or a
+    // folder that is not there opens no window, so it switches nothing.
+    // The folder the window started in, as parsing moves into the one
+    // named, for the release opened to read its arguments from.
+    let started_in = std::env::current_dir().ok();
+    let options = parse()?;
     if !held
-        && !beside
+        && options.side.is_none()
+        && !options.embedded
         && let Some(program) = auto_update::switch_at_open()
     {
-        eprintln!("sonny: {}", open_as_updated(&program));
+        eprintln!(
+            "sonny: {}",
+            open_as_updated(&program, started_in.as_deref())
+        );
     }
-    let options = parse()?;
     SIDE.store(options.side.is_some(), std::sync::atomic::Ordering::Relaxed);
     let since = Instant::now();
     // A window's start says it is reading (the Rulebook's Reading); one
@@ -4869,9 +4877,10 @@ async fn run() -> Result<bool, String> {
 }
 
 /// This window opened as `program`, the Sonny auto update just linked,
-/// with its own arguments and the release it ran, in the same terminal:
-/// it returns only when that could not run, saying why.
-fn open_as_updated(program: &std::path::Path) -> String {
+/// with its own arguments and the release it ran, in the same terminal
+/// and from `started_in`, the folder those arguments were given in: it
+/// returns only when that could not run, saying why.
+fn open_as_updated(program: &std::path::Path, started_in: Option<&std::path::Path>) -> String {
     use std::os::unix::process::CommandExt;
     let mut args = std::env::args_os().skip(1).peekable();
     let mut given = Vec::new();
@@ -4885,6 +4894,9 @@ fn open_as_updated(program: &std::path::Path) -> String {
     command
         .args(given)
         .args(["--updated-from", env!("CARGO_PKG_VERSION")]);
+    if let Some(dir) = started_in {
+        command.current_dir(dir);
+    }
     // The same window going on keeps the terminal's resume token.
     if let Some((var, token)) = resume::token() {
         command.env(var, token);
