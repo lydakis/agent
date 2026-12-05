@@ -27109,9 +27109,10 @@ impl App {
         // click on it does what f9 does.
         if let Some(voice) = &self.voice {
             let word = Span::raw(voice.state.word());
-            let word = match voice.state.open() {
-                true => word.fg(Color::Magenta),
-                false => word.dim(),
+            let word = match voice.state {
+                state if state.open() => word.fg(Color::Magenta),
+                state if state.needs_person() => word.fg(Color::Yellow),
+                _ => word.dim(),
             };
             let forms = vec![vec![Span::raw("voice ").dim(), word]];
             items.push(Item::new(Slot::Voice, forms).opens("voice"));

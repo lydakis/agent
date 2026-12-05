@@ -38,6 +38,11 @@ cpal = "0.18"
 sonora = "0.3"
 rubato = "5.1"
 
+# Whether macOS has yet to ask the person for the mic: opening it then
+# waits on their answer, which the window shows.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat"] }
+
 [dev-dependencies]
 # A stand-in Sonic that speaks HTTP/2 and the event-stream protocol.
 h2 = "0.4"
