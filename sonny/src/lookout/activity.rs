@@ -943,7 +943,7 @@ pub fn kept_key(event: &Event) -> String {
 /// the same whoever tests: who asked for a turn is named, not `you`.
 /// The agent whose makers a test needs: the task, or for an answer the
 /// asker, from whom it rises to the nearest agent a follow watches.
-pub fn as_kept(lead: &str, event: &mut Event) -> String {
+fn as_kept(lead: &str, event: &mut Event) -> String {
     if event.fields["asked_by"] == "you" {
         Arc::make_mut(&mut event.fields)["asked_by"] = json!(lead);
     }
@@ -969,13 +969,23 @@ pub fn as_heard(
     event: &Event,
     makers: &[String],
 ) -> Option<Event> {
+    // As the lookout's `globs`: the tasks follow Sonny gives a lead never
+    // names another lead of its folder by name, nor what that one made.
+    let project = crate::project::lead_project(subscriber);
+    let sibling = |name: &str| {
+        name != subscriber && project.is_some() && crate::project::lead_project(name) == project
+    };
+    let theirs = |bot: &str, makers: &[String]| {
+        sub.name == "tasks" && (sibling(bot) || makers.iter().any(|maker| sibling(maker)))
+    };
     // As the lookout's `sub_watches`: a workflow's workers wake no one,
     // and the subscriber's own doings are no news.
     let watches = |bot: &str, makers: &[String]| {
         bot != subscriber
             && !crate::workflow::is_worker(bot)
             && ((sub.tasks_of.iter()).any(|root| makers.contains(root))
-                || (sub.agents.iter()).any(|glob| super::subs::matches(glob, bot)))
+                || (!theirs(bot, makers)
+                    && (sub.agents.iter()).any(|glob| super::subs::matches(glob, bot))))
     };
     let mut heard = event.clone();
     if event.fields["type"] == "answered" {
@@ -1006,6 +1016,54 @@ pub fn as_heard(
     Some(heard)
 }
 
+/// What the lookouts heard of agents lately, kept as a source's events
+/// are, to test a follow on: each once, the same for whoever tests
+/// ([`as_kept`]), with the makers of its task nearest first. Held in
+/// memory and written whole at most once a minute, as a shape is.
+pub(super) struct Kept {
+    file: super::sources::Kept,
+    /// What was kept lately, by [`kept_key`]: what several lookouts heard
+    /// is kept once.
+    seen: super::sources::Seen,
+}
+
+impl Kept {
+    /// What is kept beside `sources`, the folder the sources keep theirs
+    /// in, taken up again.
+    pub(super) fn read(sources: &std::path::Path) -> Self {
+        Kept {
+            file: super::sources::Kept::read(super::sources::recent_file(sources, SOURCE)),
+            seen: super::sources::Seen::default(),
+        }
+    }
+
+    /// Keeps what lookouts heard, each with the lead whose lookout heard
+    /// it; `makers` names the agents whose tasks an agent is among,
+    /// nearest first, as far as a follow of tasks reaches.
+    pub(super) fn keep(
+        &mut self,
+        mut heard: Vec<(String, Event)>,
+        makers: impl Fn(&str) -> Vec<String>,
+    ) {
+        // In the order they happened, though their lookouts took turns.
+        heard.sort_by_key(|(_, event)| (event.at_ms, event.seq));
+        for (lead, mut event) in heard {
+            if !self.seen.first(&kept_key(&event)) {
+                continue;
+            }
+            let of = as_kept(&lead, &mut event);
+            let makers = json!(makers(&of));
+            let line = super::sources::recent_line_with(&event, ("makers", &makers));
+            self.file.add(event.at_ms, line);
+        }
+    }
+
+    /// Writes what changed: at once, or when a minute has passed.
+    pub(super) fn flush(&mut self, now: bool) {
+        self.file.flush(now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,6 +1079,32 @@ mod tests {
                 Out::Now(_) => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_test_of_the_tasks_follow_leaves_out_another_leads_as_the_lookout_does() {
+        let ended = |bot: &str| {
+            super::super::sources::Event::from_json(&json!({"source": SOURCE,
+                "id": format!("{bot}/3/ended"), "topic": bot, "text": "done",
+                "at_ms": 1, "seq": 0,
+                "fields": {"type": "turn.ended", "bot": bot, "turn": 3}}))
+            .unwrap()
+        };
+        let tasks = super::super::subs::Sub::lead("shop.lead", "shop");
+        let heard = |sub: &super::super::subs::Sub, bot: &str, makers: &[&str]| {
+            let makers: Vec<String> = makers.iter().map(|m| m.to_string()).collect();
+            as_heard(sub, "shop.lead", &ended(bot), &makers).is_some()
+        };
+        // The project's names, as the first lead's tasks follow hears them:
+        // not the other lead's, nor its task's.
+        assert!(heard(&tasks, "shop.stray", &[]));
+        assert!(!heard(&tasks, "shop.lead.billing", &[]));
+        assert!(!heard(&tasks, "shop.invoices", &["shop.lead.billing"]));
+        // A follow that names them by the same glob hears them.
+        let mut asked = tasks.clone();
+        asked.name = "shop".into();
+        assert!(heard(&asked, "shop.lead.billing", &[]));
+        assert!(heard(&asked, "shop.invoices", &["shop.lead.billing"]));
     }
 
     #[test]
