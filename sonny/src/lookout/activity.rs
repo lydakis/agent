@@ -135,6 +135,10 @@ pub enum Kind {
     /// the margin notes it put and the questions it asked, told as its
     /// own calls of them are.
     Steps { call: String },
+    /// A margin note or question whose call's arguments the daemon cut,
+    /// carried out: tool `name`'s arguments, read whole from the task's
+    /// history once the call ends, as any other read beside the stream.
+    Cut { call: String, name: String },
 }
 
 /// An event to build once something is read.
@@ -193,6 +197,11 @@ pub struct Activity {
     /// Ask calls under way: what they asked.
     #[serde(with = "super::pairs")]
     ask_calls: HashMap<(String, String), crate::asks::Ask>,
+    /// Margin and ask calls under way whose arguments the daemon cut
+    /// before they say what they are: the tool, its arguments read whole
+    /// once the call ends.
+    #[serde(default, with = "super::pairs")]
+    cut_calls: HashMap<(String, String), String>,
     /// Calls told as waiting on the person, so one asked twice is one event.
     approvals: HashSet<(String, String)>,
 }
@@ -211,6 +220,7 @@ impl Activity {
             resolving: Default::default(),
             margin_calls: HashMap::new(),
             ask_calls: HashMap::new(),
+            cut_calls: HashMap::new(),
             approvals: HashSet::new(),
         }
     }
@@ -229,6 +239,7 @@ impl Activity {
         self.briefs.remove(name);
         self.margin_calls.retain(|(task, _), _| task != name);
         self.ask_calls.retain(|(task, _), _| task != name);
+        self.cut_calls.retain(|(task, _), _| task != name);
         self.approvals.retain(|(task, _)| task != name);
     }
 
@@ -363,26 +374,36 @@ impl Activity {
                 self.asked.remove(&key);
             }
             "tool_started" if data["name"] == crate::margin::TOOL => {
-                if let (Some(call), Some(called)) =
-                    (data["call_id"].as_str(), crate::margin::called(data))
-                {
-                    if self.margin_calls.len() >= CALLS {
-                        self.margin_calls.clear();
+                let Some(call) = data["call_id"].as_str() else {
+                    return out;
+                };
+                let key = (task.to_owned(), call.to_owned());
+                match crate::margin::called(data) {
+                    Some(called) => {
+                        if self.margin_calls.len() >= CALLS {
+                            self.margin_calls.clear();
+                        }
+                        self.margin_calls.insert(key, called);
                     }
-                    self.margin_calls
-                        .insert((task.to_owned(), call.to_owned()), called);
+                    None => self.cut(data, key),
                 }
             }
             "tool_started" if data["name"] == crate::asks::TOOL => {
+                let Some(call) = data["call_id"].as_str() else {
+                    return out;
+                };
+                let key = (task.to_owned(), call.to_owned());
                 let asked = (data["arguments"].as_str())
                     .and_then(|a| serde_json::from_str::<Value>(a).ok())
                     .and_then(|arguments| crate::asks::call("", &arguments));
-                if let (Some(call), Some(asked)) = (data["call_id"].as_str(), asked) {
-                    if self.ask_calls.len() >= CALLS {
-                        self.ask_calls.clear();
+                match asked {
+                    Some(asked) => {
+                        if self.ask_calls.len() >= CALLS {
+                            self.ask_calls.clear();
+                        }
+                        self.ask_calls.insert(key, asked);
                     }
-                    self.ask_calls
-                        .insert((task.to_owned(), call.to_owned()), asked);
+                    None => self.cut(data, key),
                 }
             }
             // A script that ran on past the handle that answered its call
@@ -420,6 +441,13 @@ impl Activity {
                     out.push(Out::Now(Box::new(question(
                         task, maker, turn, &call.1, &asked,
                     ))));
+                }
+                // One whose arguments were cut is read whole now, beside
+                // the stream; the task's later events wait for it.
+                if let Some(name) = self.cut_calls.remove(&call)
+                    && carried
+                {
+                    out.push(Out::Read(pending(Kind::Cut { call: call.1, name })));
                 }
             }
             "approval_requested" => {
@@ -544,6 +572,21 @@ impl Activity {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// A margin or ask call under way whose arguments the daemon cut
+    /// before they say what it is: read whole once it ends.
+    fn cut(&mut self, data: &Value, key: (String, String)) {
+        let Some(name) = data["name"].as_str() else {
+            return;
+        };
+        if data["arguments_truncated"] != true {
+            return;
+        }
+        if self.cut_calls.len() >= CALLS {
+            self.cut_calls.clear();
+        }
+        self.cut_calls.insert(key, name.to_owned());
     }
 
     /// Whether a call waiting on the person is told now: once a turn.
@@ -878,6 +921,38 @@ pub fn built(lead: &str, pending: &Pending, read: Read) -> Option<Event> {
             made.steer = true;
             Some(made)
         }
+        (Kind::Cut { call, name }, Read::Cut(arguments)) => {
+            let parsed = (arguments.as_deref()).and_then(|a| serde_json::from_str::<Value>(a).ok());
+            match name.as_str() {
+                crate::margin::TOOL => {
+                    let (id, removed) =
+                        crate::margin::called(&json!({"arguments": arguments.as_deref()?}))?;
+                    Some(margin(task, maker, *turn, call, &id, removed))
+                }
+                crate::asks::TOOL => {
+                    let asked =
+                        (parsed.as_ref()).and_then(|arguments| crate::asks::call("", arguments));
+                    if let Some(asked) = asked {
+                        return Some(question(task, maker, *turn, call, &asked));
+                    }
+                    // Not read in time, it is told without its words, as
+                    // any read that never came.
+                    let mut made = event(
+                        task,
+                        maker,
+                        *turn,
+                        "question",
+                        format!("{task}/{turn}/question/{call}"),
+                        format!("{task} asked the person"),
+                        String::new(),
+                        json!({"options": [], "recommended": null}),
+                    );
+                    made.steer = true;
+                    Some(made)
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -898,6 +973,8 @@ pub enum Read {
     Call { name: Option<String>, text: String },
     /// A script's steps, as the daemon keeps them.
     Steps(Vec<Value>),
+    /// A cut call's whole arguments, `None` when they were not read.
+    Cut(Option<String>),
 }
 
 /// What a call waiting for approval wants to run, from its arguments: the
