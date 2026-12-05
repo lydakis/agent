@@ -15996,3 +15996,25 @@ one run a side (CPU % of a core, closed / Projects open / closed again):
 
 Windows' RSS at 200: 6,571 MiB on main, 6,616 MiB on the branch, the same
 Sonny binary on both sides (run-to-run spread).
+
+Every reply now goes through `output::Reply`, so the standard screens ran
+too, as the Perf workflow runs them (`bench.perf_gate`, two alternating
+rounds a side, main 044c98f as base, the same container):
+
+| Bench | Measure | Main | Branch | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 42.222 | 43.556 | +3.2% |
+| admission | burst submit p99, ms | 6.429 | 6.655 | +3.5% |
+| completion | release to terminal p99, ms | 14.001 | 14.041 | +0.3% |
+| footprint | idle RSS, MiB | 16.826 | 16.764 | -0.4% |
+| footprint | per idle bot, KiB | 2.452 | 2.224 | -9.3% |
+| footprint | RSS after a turn each, MiB | 33.098 | 33.049 | -0.1% |
+| footprint | CPU per turn, ms | 1.075 | 1.063 | -1.1% |
+| footprint | written to disk per turn, KiB | 44.222 | 46.558 | +5.3% |
+| lifecycle | CPU, s | 0.635 | 0.65 | +2.4% |
+| lifecycle | p95 turn, ms | 589.432 | 585.505 | -0.7% |
+| lifecycle | peak RSS, MiB | 30.627 | 30.998 | +1.2% |
+
+No measure past the gate's 15%, and store work per turn the same. A reply
+that is a value is encoded as before (`Frame::encode` of the same response
+object); only the listing answers with written JSON.
