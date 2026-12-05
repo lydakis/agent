@@ -2149,8 +2149,10 @@ the failure (`✗ could not read usage: why`) that can take its place.
   window's marker, the reviewer, upgrade and folder notes. The agent's
   events wait until those reads are in, so none is lost or drawn twice, and
   the person is told they are back beside the new window, not before the
-  old one goes. `bench/lead_switch.py` times it from the key to the
-  conversation drawn.
+  old one goes. `bench/lead_switch.py` times it from Enter in Projects to
+  the conversation drawn: 28 ms at 50 agents, 35 at 5,000 and 36 at 10,000
+  (main: 36, 38, 44), and 133 ms (main: 344) behind a daemon that answers
+  every read 25 ms late.
 - A window's start draws at once: its composer, and `reading…` where the
   conversation will be.
 - `/verbose` and a theme draw the cleared window with `reading…` on its first
