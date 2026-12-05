@@ -73,15 +73,16 @@ fn lender(
     if let Some(lends) = (theirs.iter()).find(|machine| machine.voice && up(&machine.name)) {
         return Ok(lends.name.clone());
     }
+    // As the Rulebook's Voice page words a failure.
     Err(match theirs.iter().find(|machine| up(&machine.name)) {
-        Some(old) => format!(
-            "{} lends no voice: run the same Sonny on both, with its voice helper",
-            old.name
-        ),
+        Some(old) => format!("✗ voice stopped: {} has no voice helper", old.name),
         None => match theirs.first() {
-            Some(away) => format!("{} is linked here but not connected", away.name),
+            Some(away) => format!(
+                "✗ voice stopped: {} is linked here but not connected",
+                away.name
+            ),
             None => format!(
-                "over SSH, voice uses the mic of the machine you type from: run `sonny link {}` there",
+                "✗ no microphone here: run sonny link {} on the machine you type from",
                 this_machine()
             ),
         },
@@ -283,15 +284,25 @@ mod tests {
         );
         // Another machine's mic is never the person's.
         let none = lender(machines.clone(), "10.0.0.7", |_| true).unwrap_err();
-        assert!(none.contains("sonny link "), "{none}");
+        assert!(
+            none.starts_with("✗ no microphone here: run sonny link "),
+            "{none}"
+        );
+        assert!(none.ends_with(" on the machine you type from"), "{none}");
         let away = lender(machines, "10.0.0.5", |name| name != "laptop").unwrap_err();
-        assert_eq!(away, "laptop is linked here but not connected");
+        assert_eq!(
+            away,
+            "✗ voice stopped: laptop is linked here but not connected"
+        );
         let old = lender(
             vec![machine("laptop", "10.0.0.5", false)],
             "10.0.0.5",
             |_| true,
         );
-        assert!(old.unwrap_err().starts_with("laptop lends no voice"));
+        assert_eq!(
+            old.unwrap_err(),
+            "✗ voice stopped: laptop has no voice helper"
+        );
     }
 
     #[tokio::test]
