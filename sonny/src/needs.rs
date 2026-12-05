@@ -92,6 +92,9 @@ pub async fn listing(client: &Client, bot: Option<&str>) -> agent_client::Result
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Seen {
     pub ask: Option<crate::asks::Ask>,
+    /// How many more it has open, newer than `ask`.
+    #[serde(default)]
+    pub more: usize,
     pub itself: bool,
     pub turn: Option<i64>,
     /// The newest node read, from which a later read goes on
@@ -195,8 +198,10 @@ pub async fn scan(client: &Client, bot: &str, last: Option<i64>) -> Option<Seen>
         }
         items.extend(fresh);
     }
+    let mut open = crate::asks::opens(&items);
     Some(Seen {
-        ask: crate::asks::open(&items),
+        ask: open.pop(),
+        more: open.len(),
         itself: resolved_itself(&turn, bot),
         turn: last,
         through: nodes.iter().copied().max(),
@@ -255,6 +260,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
     }
     Some(Seen {
         ask: was.ask.clone(),
+        more: was.more,
         itself: match in_last.is_empty() {
             true => was.itself,
             false => resolved_itself(&turn, bot),
@@ -521,6 +527,8 @@ pub struct Needs {
 struct Open {
     call: Option<String>,
     ask: Option<crate::asks::Ask>,
+    /// How many more it has open, newer than `ask` ([`Seen::more`]).
+    more: usize,
 }
 
 impl Needs {
@@ -585,6 +593,14 @@ impl Needs {
         (self.asks.iter()).filter_map(|(bot, open)| Some((bot.as_str(), open.ask.as_ref()?)))
     }
 
+    /// Each agent with more than one question open, and how many more
+    /// than the one [`Needs::asks`] gives.
+    pub fn more(&self) -> impl Iterator<Item = (&str, usize)> {
+        (self.asks.iter())
+            .filter(|(_, open)| open.more > 0)
+            .map(|(bot, open)| (bot.as_str(), open.more))
+    }
+
     /// What [`Needs::asks`] says changes whenever this does.
     pub fn version(&self) -> u64 {
         self.version
@@ -602,6 +618,18 @@ impl Needs {
             }
         }
         self.unsure.remove(bot);
+    }
+
+    /// `bot`'s questions open as `seen` read them, none for one `closed`
+    /// ([`Seen::open`]): whether it has one.
+    pub fn read(&mut self, bot: &str, seen: &Seen, closed: bool, running: bool) -> bool {
+        let open = seen.clone().open(closed, running);
+        let asking = open.is_some();
+        self.asked(bot, open);
+        if let Some(open) = self.asks.get_mut(bot) {
+            open.more = seen.more;
+        }
+        asking
     }
 
     /// What `other` read, newer, in place of what this kept: the calls of
@@ -1445,6 +1473,26 @@ mod tests {
         let open: Vec<_> = needs.asks().map(|(_, a)| a.question.as_str()).collect();
         assert_eq!(open, ["Ship it?"]);
         assert!(needs.asks["p.fix"].call.is_none());
+    }
+
+    #[test]
+    fn a_read_keeps_how_many_more_questions_are_open() {
+        let mut needs = Needs::default();
+        let seen = |more| Seen {
+            ask: Some(whole("Ship it?")),
+            more,
+            ..Default::default()
+        };
+        assert!(needs.read("p.fix", &seen(2), false, false));
+        assert_eq!(needs.more().collect::<Vec<_>>(), [("p.fix", 2)]);
+        // A new question keeps them while it is read; the read says anew.
+        needs.event(&event("p.fix", 3, "tool_started", ask("q4", "Tag it?")));
+        assert_eq!(needs.more().collect::<Vec<_>>(), [("p.fix", 2)]);
+        needs.read("p.fix", &seen(0), false, false);
+        assert_eq!(needs.more().count(), 0);
+        // Closed, none is open.
+        assert!(!needs.read("p.fix", &seen(1), true, false));
+        assert!(!needs.waits("p.fix"));
     }
 
     #[test]

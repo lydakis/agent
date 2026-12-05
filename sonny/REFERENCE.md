@@ -274,8 +274,8 @@ goes too and takes them along, as `alt+n` does. With none before it says
 there`, and the window stays. Zen, a side chat and an agent shown beside
 keep you where you are: there it does nothing.
 
-The footer says `← ? N` for the agents that need you in every other
-project: a call held for your approval, or a question still open. The
+The footer says `← ? N` for what waits on you in every other project:
+an agent's call held for your approval, or each question still open. The
 muted `←` is the key that shows them, and tells this `?` from the
 project's own; it is drawn whatever is typed. It is not there at none, it
 gives way whole, and a click on it opens **Projects**. `alt+n`, typed or
@@ -2404,7 +2404,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
   ![Typing an answer: the composer's band names the question over the words, as the sent answer will show it](../docs/sonny/ask-answering.png)
 
-  ![Two decisions still open after a message of the person's own about CI: both cards keep their yellow ? and Waits for your pick, the footer counts ? 1, and the composer stays theirs](../docs/sonny/cards-stay-open.png)
+  ![Two decisions still open after a message of the person's own about CI: both cards keep their yellow ? and Waits for your pick, and the composer stays theirs](../docs/sonny/cards-stay-open.png)
 
   ![A task's question: the lead's lookout note says shop.wire asks you, and wire, opened from the margin's ↗, shows the decision in the pane](../docs/sonny/ask-from-task.png)
 - `/copy` puts the last reply on the clipboard; `/verbose`
@@ -3086,7 +3086,8 @@ markdown = """
 The pane's place, when nothing else is open there, is the margin, titled
 `margin` as every view there is titled by name. The footer keeps every
 count whatever the pane shows, so nothing moves as the pane changes. Under
-the composer, the footer counts the agents that need you
+the composer, the footer counts the agents that need you, each open
+question of theirs once (an agent with three open is `? 3`),
 and the other agents at work by their marks and numbers alone (`? 1  ● 2`),
 marked as the roster and `/status` mark them, each mark its own shape so
 the counts read without color, and a click on the count

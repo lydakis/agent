@@ -10451,9 +10451,8 @@ mod tests {
                 &crate::asks::id(2, "q1"),
                 &json!({"question": "q1", "options": [{"label": "a"}]}),
             ),
-            itself: false,
             turn: Some(turn),
-            through: None,
+            ..Default::default()
         };
         // Its lead closed the cart past the turn that asked; the login
         // still asks, as does the cart once a later turn opens it again.

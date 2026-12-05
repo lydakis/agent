@@ -185,6 +185,10 @@ pub struct Shared {
     /// Each agent of `agents` with a question open, and the question
     /// whole, as the window that answers it shows it.
     pub asks: BTreeMap<String, crate::asks::Ask>,
+    /// Each agent of `asks` with more questions open than that one, and
+    /// how many more.
+    #[serde(default)]
+    pub more: BTreeMap<String, usize>,
     /// The calls held for the person: each agent's, its turn and the call.
     pub calls: BTreeSet<(String, i64, String)>,
 }
@@ -935,12 +939,10 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             if let Some(seen) = needs::scan(&client, &bot, None).await
                 && needs.stirred(&bot) == stirred
             {
-                let open = seen.clone().open(closed.contains(&bot), false);
-                forked = open.is_some();
+                forked = needs.read(&bot, &seen, closed.contains(&bot), false);
                 if forked {
                     seen_of.insert(bot.clone(), seen);
                 }
-                needs.asked(&bot, open);
                 read = forked;
             }
         }
@@ -981,12 +983,10 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             if let Some(seen) = needs::scan(&client, &due, turn).await
                 && needs.stirred(&due) == stirred
             {
-                let open = seen.clone().open(closed.contains(&due), false);
-                match open.is_some() {
+                match needs.read(&due, &seen, closed.contains(&due), false) {
                     true => seen_of.insert(due.clone(), seen),
                     false => seen_of.remove(&due),
                 };
-                needs.asked(&due, open);
                 read = true;
             }
         }
@@ -1196,12 +1196,10 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
                 Some((_, was)) => needs::scan_since(client, &bot.name, None, was).await,
                 None => needs::scan(client, &bot.name, None).await,
             };
-            if let Some(seen) = seen {
-                let open = seen.clone().open(false, true);
-                if open.is_some() {
-                    seen_of.insert(bot.name.clone(), seen);
-                }
-                needs.asked(&bot.name, open);
+            if let Some(seen) = seen
+                && needs.read(&bot.name, &seen, false, true)
+            {
+                seen_of.insert(bot.name.clone(), seen);
             }
             needs.read_at_end(&bot.name);
             running.push(bot.name.clone());
@@ -1213,11 +1211,9 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
             let Some(seen) = needs::scan(client, &bot.name, None).await else {
                 continue;
             };
-            let open = seen.clone().open(false, false);
-            if open.is_some() {
+            if needs.read(&bot.name, &seen, false, false) {
                 seen_of.insert(bot.name.clone(), seen);
             }
-            needs.asked(&bot.name, open);
             continue;
         };
         let was = kept.get(&bot.name);
@@ -1235,11 +1231,9 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
                 seen
             }
         };
-        let open = seen.clone().open(false, false);
-        if open.is_some() {
+        if needs.read(&bot.name, &seen, false, false) {
             seen_of.insert(bot.name.clone(), seen);
         }
-        needs.asked(&bot.name, open);
     }
     if !read.is_empty() {
         crate::keep_seen(store, ".elsewhere", identity.as_deref(), &read);
@@ -1370,6 +1364,9 @@ fn tell_waiting(
     let asks = (needs.asks())
         .map(|(bot, ask)| (bot.to_owned(), ask.clone()))
         .collect();
+    let more = (needs.more())
+        .map(|(bot, more)| (bot.to_owned(), more))
+        .collect();
     let calls = (needs.calls())
         .map(|(bot, turn, call)| (bot.to_owned(), turn, call.to_owned()))
         .collect();
@@ -1378,6 +1375,7 @@ fn tell_waiting(
         agents,
         above,
         asks,
+        more,
         calls,
     };
     if *tell.borrow() == shared {
