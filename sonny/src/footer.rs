@@ -437,10 +437,11 @@ mod tests {
     #[test]
     fn a_click_lands_on_voice_first_on_the_left() {
         let mut items = busy();
-        items.push(Item::new(Slot::Voice, vec![vec![Span::raw("voice listening")]]).opens("voice"));
+        let meter = vec![Span::raw("voice "), Span::raw("▁▁▁▁▂▅")];
+        items.push(Item::new(Slot::Voice, vec![meter]).opens("voice"));
         let (line, opens) = lay(items, 160);
-        assert!(text(&line.spans).starts_with("voice listening · "));
-        assert_eq!(opens[0], (0..15, "voice"));
+        assert!(text(&line.spans).starts_with("voice ▁▁▁▁▂▅ · "));
+        assert_eq!(opens[0], (0..12, "voice"));
         assert_eq!(opens.len(), 5);
     }
 

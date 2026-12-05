@@ -12,6 +12,10 @@
 //! `type` (the interface the helper and the window agreed, 2026-12-05).
 //! So the window's keys and drawing never touch audio, nothing runs
 //! while voice is off, and a helper that dies takes nothing down with it.
+//! Past final words and states, the helper tells the window two levels
+//! for the footer's meter, only as they change (Rulebook, Voice, 5 Dec).
+use ratatui::style::{Color, Stylize};
+use ratatui::text::Span;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -194,19 +198,18 @@ impl State {
         })
     }
 
-    /// As the footer says it: `starting` until it is ready.
-    pub fn word(self) -> &'static str {
+    /// As the footer says it while the microphone is shut: `starting`
+    /// until it is ready. Open, the meter says it, and no word.
+    pub fn word(self) -> Option<&'static str> {
         match self {
-            State::Connecting => "starting",
-            State::Asking => "waiting for mic permission",
-            State::Listening => "listening",
-            State::Speaking => "speaking",
-            State::Muted => "muted",
+            State::Connecting => Some("starting"),
+            State::Asking => Some("waiting for mic permission"),
+            State::Muted => Some("muted"),
+            State::Listening | State::Speaking => None,
         }
     }
 
-    /// Whether the microphone is open: the footer says so in `you`, the
-    /// one hue on it that asks nothing, as a person must not miss it.
+    /// Whether the microphone is open: the footer draws the meter.
     pub fn open(self) -> bool {
         matches!(self, State::Listening | State::Speaking)
     }
@@ -218,10 +221,146 @@ impl State {
     }
 }
 
+/// How many cells the meter has, and how long each is: Codex's width
+/// and rate.
+pub const CELLS: usize = 6;
+pub const SLICE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The bars, by height.
+const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+/// What the helper last said of one slice: what the microphone heard
+/// and the voice's speech as played, each a height from 0 to 7.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Levels {
+    pub mic: u8,
+    pub voice: u8,
+}
+
+/// One cell of the meter: a bar, and whose sound it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub height: u8,
+    /// The microphone's (`you`), else the voice's (`agents`).
+    pub yours: bool,
+}
+
+impl Cell {
+    /// No sound: a flat bar in `you`, so an open microphone always has
+    /// its hue.
+    pub const SILENT: Cell = Cell {
+        height: 0,
+        yours: true,
+    };
+
+    /// A slice's cell: the microphone's where it heard anything, even
+    /// with the voice sounding too, as the moment the person talks over
+    /// the voice is the one they must see it hears them.
+    pub fn of(levels: Levels) -> Cell {
+        match levels {
+            Levels { mic: 0, voice: 0 } => Cell::SILENT,
+            Levels { mic: 0, voice } => Cell {
+                height: voice.min(7),
+                yours: false,
+            },
+            Levels { mic, .. } => Cell {
+                height: mic.min(7),
+                yours: true,
+            },
+        }
+    }
+
+    pub fn span(self) -> Span<'static> {
+        let bar = Span::raw(BARS[usize::from(self.height.min(7))]);
+        match self.yours {
+            true => bar.fg(Color::Magenta),
+            false => bar.fg(Color::Blue),
+        }
+    }
+}
+
+/// The footer's meter: six cells, the newest on the right, one a tenth
+/// of a second. The helper tells each slice's levels as they change, so
+/// each told is a cell, drawn as it comes; a slice not told is the last
+/// levels again, drawn by the window's own clock. That clock waits half a
+/// slice more after each told, so a told a little late is never drawn
+/// twice. It moves only with sound: once every cell is what the last
+/// levels draw, it waits for the next.
+#[derive(Debug)]
+pub struct Meter {
+    pub cells: [Cell; CELLS],
+    /// The levels last told.
+    latest: Levels,
+    /// When the next cell is due; none while the meter waits.
+    due: Option<std::time::Instant>,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Meter {
+            cells: [Cell::SILENT; CELLS],
+            latest: Levels::default(),
+            due: None,
+        }
+    }
+}
+
+impl Meter {
+    /// The helper told a slice's levels at `now`: its cell, drawn.
+    pub fn told(&mut self, levels: Levels, now: std::time::Instant) {
+        self.latest = levels;
+        self.push();
+        self.due = (!self.still()).then(|| now + SLICE * 3 / 2);
+    }
+
+    /// Whether every cell is what the last levels draw: nothing moves.
+    fn still(&self) -> bool {
+        self.cells.iter().all(|cell| *cell == Cell::of(self.latest))
+    }
+
+    /// When the next cell is due, if the meter moves.
+    pub fn due(&self) -> Option<std::time::Instant> {
+        self.due
+    }
+
+    /// The cells due by `now`, drawn: whether any was.
+    pub fn advance(&mut self, now: std::time::Instant) -> bool {
+        let mut moved = false;
+        for _ in 0..CELLS {
+            match self.due {
+                Some(at) if at <= now => {
+                    self.push();
+                    moved = true;
+                    self.due = (!self.still()).then_some(at + SLICE);
+                }
+                _ => break,
+            }
+        }
+        // Far behind (the window was busy): on from now.
+        if let Some(at) = self.due
+            && at <= now
+        {
+            self.due = Some(now + SLICE);
+        }
+        moved
+    }
+
+    fn push(&mut self) {
+        self.cells.rotate_left(1);
+        self.cells[CELLS - 1] = Cell::of(self.latest);
+    }
+
+    pub fn spans(&self) -> impl Iterator<Item = Span<'static>> + '_ {
+        self.cells.iter().map(|cell| cell.span())
+    }
+}
+
 /// A frame from the helper, read.
 #[derive(Debug, PartialEq)]
 pub enum Came {
     State(State),
+    /// The meter's levels.
+    Levels(Levels),
     /// What the person said, final.
     Heard(String),
     /// What the voice said, final: not drawn.
@@ -248,6 +387,13 @@ fn came(frame: &Value) -> Option<Came> {
         "state" => Came::State(State::of(frame["state"].as_str()?)?),
         "heard" => Came::Heard(field("text")),
         "said" => Came::Said,
+        "levels" => {
+            let level = |key: &str| frame[key].as_u64().map_or(0, |n| n.min(7) as u8);
+            Came::Levels(Levels {
+                mic: level("mic"),
+                voice: level("voice"),
+            })
+        }
         "tool" => Came::Tool {
             id: field("id"),
             name: field("name"),
@@ -330,6 +476,8 @@ pub struct Voice {
     /// Frames from the helper, read beside the loop.
     pub came: mpsc::UnboundedReceiver<Came>,
     pub state: State,
+    /// The footer's meter, while the microphone is open.
+    pub meter: Meter,
     /// Whether the person muted the microphone.
     pub muted: bool,
     /// What the person said since the voice model last called a tool.
@@ -443,6 +591,7 @@ impl Voice {
             out,
             came,
             state: State::Connecting,
+            meter: Meter::default(),
             muted: false,
             heard: Vec::new(),
             asked: Vec::new(),
@@ -520,6 +669,30 @@ impl Voice {
             self.waiting.remove(at);
             self.result(id, content);
         }
+    }
+
+    /// The helper says its state: the microphone opening, the meter
+    /// starts from silence, as the helper's levels do.
+    pub fn state(&mut self, state: State) {
+        if state.open() && !self.state.open() {
+            self.meter = Meter::default();
+        }
+        self.state = state;
+    }
+
+    /// The footer's part, first on the left: `voice` muted, then the
+    /// meter while the microphone is open, else the state's word, in
+    /// yellow while it waits on the person.
+    pub fn footer(&self) -> Vec<Span<'static>> {
+        let mut spans = vec![Span::raw("voice").dim(), Span::raw(" ")];
+        match self.state.word() {
+            None => spans.extend(self.meter.spans()),
+            Some(word) if self.state.needs_person() => {
+                spans.push(Span::raw(word).fg(Color::Yellow))
+            }
+            Some(word) => spans.push(Span::raw(word).dim()),
+        }
+        spans
     }
 
     /// The microphone muted or opened again.
@@ -674,10 +847,159 @@ mod tests {
     fn the_voice_waiting_on_the_person_for_the_mic_says_so_as_needing_them() {
         let asking = came(&json!({"type": "state", "state": "asking"}));
         assert_eq!(asking, Some(Came::State(State::Asking)));
-        assert_eq!(State::Asking.word(), "waiting for mic permission");
+        assert_eq!(State::Asking.word(), Some("waiting for mic permission"));
         assert!(State::Asking.needs_person() && !State::Asking.open());
         // A state from a newer helper this window doesn't know is passed over.
         assert_eq!(came(&json!({"type": "state", "state": "later"})), None);
+    }
+
+    fn text(spans: &[Span]) -> String {
+        spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    fn levels(mic: u8, voice: u8) -> Levels {
+        Levels { mic, voice }
+    }
+
+    #[test]
+    fn a_cell_is_magenta_for_the_microphone_and_blue_for_the_voice() {
+        let mic = Cell::of(levels(3, 0));
+        assert_eq!((mic.height, mic.yours), (3, true));
+        assert_eq!(mic.span().content, "▄");
+        assert_eq!(mic.span().style.fg, Some(Color::Magenta));
+        let spoken = Cell::of(levels(0, 6));
+        assert_eq!((spoken.height, spoken.yours), (6, false));
+        assert_eq!(spoken.span().content, "▇");
+        assert_eq!(spoken.span().style.fg, Some(Color::Blue));
+        assert_eq!(Cell::of(levels(9, 0)).span().content, "█");
+    }
+
+    #[test]
+    fn a_slice_both_sounded_in_is_the_person_s() {
+        let both = Cell::of(levels(2, 7));
+        assert_eq!(both, Cell::of(levels(2, 0)));
+        assert_eq!(both.span().content, "▃");
+        assert_eq!(both.span().style.fg, Some(Color::Magenta));
+        // The person talking over the voice: their cells come in from the
+        // right among its cells.
+        let now = std::time::Instant::now();
+        let mut meter = Meter::default();
+        for (at, told) in [(0, 5), (0, 7), (0, 6), (0, 4), (3, 6), (6, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            meter.told(levels(told.0, told.1), now + SLICE * at as u32);
+        }
+        let hues: Vec<bool> = meter.cells.iter().map(|cell| cell.yours).collect();
+        assert_eq!(hues, [false, false, false, false, true, true]);
+        let bars: String = meter.spans().map(|span| span.content).collect();
+        assert_eq!(bars, "▆█▇▅▄▇");
+    }
+
+    #[test]
+    fn silence_is_a_flat_row_in_magenta_that_waits() {
+        let silent = Cell::of(Levels::default());
+        assert_eq!(silent, Cell::SILENT);
+        assert_eq!(silent.span().content, "▁");
+        assert_eq!(silent.span().style.fg, Some(Color::Magenta));
+        let mut meter = Meter::default();
+        assert_eq!(meter.due(), None);
+        let now = std::time::Instant::now();
+        // A sound comes in on the right at once, and moves left a cell a
+        // tenth of a second until the row is silent again.
+        meter.told(levels(5, 0), now);
+        let bars = |meter: &Meter| text(&meter.spans().collect::<Vec<_>>());
+        assert_eq!(bars(&meter), "▁▁▁▁▁▆");
+        // Told the next slice a little late, it is drawn once.
+        assert!(!meter.advance(now + SLICE * 6 / 5));
+        meter.told(levels(0, 0), now + SLICE * 6 / 5);
+        assert_eq!(bars(&meter), "▁▁▁▁▆▁");
+        assert!(!meter.advance(now + SLICE * 2));
+        let mut at = now;
+        while let Some(due) = meter.due() {
+            at = due;
+            assert!(meter.advance(at));
+        }
+        assert_eq!(bars(&meter), "▁▁▁▁▁▁");
+        assert_eq!(at, now + SLICE * 6 / 5 + SLICE * 3 / 2 + SLICE * 4);
+        // Waiting, it moves for nothing.
+        assert!(!meter.advance(at + 10 * SLICE));
+        // A window busy for a while catches up, at most a row.
+        meter.told(levels(4, 0), at + 20 * SLICE);
+        assert!(meter.advance(at + 90 * SLICE));
+        assert_eq!(bars(&meter), "▅▅▅▅▅▅");
+        assert_eq!(meter.due(), None);
+    }
+
+    #[test]
+    fn shut_the_footer_says_a_word_and_draws_no_meter() {
+        let (from, to) = (std::io::empty(), std::io::sink());
+        let mut voice = Voice::over(from, to);
+        for (state, said) in [
+            (State::Connecting, "voice starting"),
+            (State::Asking, "voice waiting for mic permission"),
+            (State::Muted, "voice muted"),
+        ] {
+            voice.state(state);
+            let footer = voice.footer();
+            assert_eq!(text(&footer), said);
+            assert!(
+                footer[0]
+                    .style
+                    .add_modifier
+                    .contains(ratatui::style::Modifier::DIM)
+            );
+            let word = footer.last().unwrap();
+            match state {
+                State::Asking => assert_eq!(word.style.fg, Some(Color::Yellow)),
+                _ => assert!(
+                    word.style
+                        .add_modifier
+                        .contains(ratatui::style::Modifier::DIM)
+                ),
+            }
+        }
+        // `listening` and `speaking` are no longer drawn: the meter is.
+        for state in [State::Listening, State::Speaking] {
+            voice.state(state);
+            assert_eq!(text(&voice.footer()), "voice ▁▁▁▁▁▁");
+        }
+        // Muted and open again, it starts from silence.
+        voice.meter.told(levels(7, 0), std::time::Instant::now());
+        voice.state(State::Muted);
+        voice.state(State::Listening);
+        assert_eq!(text(&voice.footer()), "voice ▁▁▁▁▁▁");
+        assert_eq!(voice.meter.due(), None);
+    }
+
+    #[test]
+    fn with_no_color_the_bars_keep_their_heights_and_lose_their_hue() {
+        let (from, to) = (std::io::empty(), std::io::sink());
+        let mut voice = Voice::over(from, to);
+        voice.state(State::Listening);
+        let now = std::time::Instant::now();
+        voice.meter.told(levels(0, 6), now);
+        voice.meter.told(levels(3, 6), now + SLICE);
+        let line = ratatui::text::Line::from(voice.footer());
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 12, 1));
+        buffer.set_line(0, 0, &line, 12);
+        crate::look::Look::Plain.finish(&mut buffer);
+        let cells: Vec<_> = buffer.content.iter().collect();
+        let row: String = cells.iter().map(|cell| cell.symbol()).collect();
+        assert_eq!(row, "voice ▁▁▁▁▇▄");
+        assert!(cells.iter().all(|cell| cell.fg == Color::Reset));
+    }
+
+    #[test]
+    fn levels_are_read_and_held_to_the_scale() {
+        assert_eq!(
+            came(&json!({"type": "levels", "mic": 4, "voice": 0})),
+            Some(Came::Levels(levels(4, 0)))
+        );
+        assert_eq!(
+            came(&json!({"type": "levels", "mic": 300, "voice": 2})),
+            Some(Came::Levels(levels(7, 2)))
+        );
     }
 
     #[test]

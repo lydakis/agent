@@ -10369,6 +10369,7 @@ impl App {
             if let Some(at) = reading::next_change() {
                 sign_due = Some(sign_due.map_or(at, |due| due.min(at)));
             }
+            let meter_due = (self.voice.as_ref()).and_then(|voice| voice.meter.due());
             tokio::select! {
                 // Keys first: whatever else is ready waits for them.
                 biased;
@@ -10481,6 +10482,10 @@ impl App {
                 } => {
                     changed = true;
                     self.voice_came(came);
+                }
+                // The meter's next cell, while it moves.
+                _ = tokio::time::sleep_until(meter_due.unwrap_or(next_tick).into()), if meter_due.is_some() => {
+                    changed |= (self.voice.as_mut()).is_some_and(|voice| voice.meter.advance(Instant::now()));
                 }
                 _ = tokio::time::sleep_until(next_tick.into()) => {
                     ticked = Instant::now();
@@ -22723,7 +22728,12 @@ impl App {
         match came {
             voice::Came::State(state) => {
                 if let Some(voice) = &mut self.voice {
-                    voice.state = state;
+                    voice.state(state);
+                }
+            }
+            voice::Came::Levels(levels) => {
+                if let Some(voice) = &mut self.voice {
+                    voice.meter.told(levels, Instant::now());
                 }
             }
             voice::Came::Heard(text) => {
@@ -27102,20 +27112,11 @@ impl App {
     fn footer(&self, width: usize) -> (Line<'static>, Vec<(std::ops::Range<u16>, &'static str)>) {
         use footer::{Item, Slot};
         let mut items = Vec::new();
-        // Voice first, while it is on, in words with no mark: the state's
-        // word in `you` while the microphone is open, as on the person's
-        // `›`, the one hue here on what asks nothing, since an open
-        // microphone must not be missed; muted like the row otherwise. A
-        // click on it does what f9 does.
+        // Voice first, while it is on: its meter while the microphone is
+        // open, a word while it is shut ([`voice::Voice::footer`]). It
+        // never gives way, and a click on it does what f9 does.
         if let Some(voice) = &self.voice {
-            let word = Span::raw(voice.state.word());
-            let word = match voice.state {
-                state if state.open() => word.fg(Color::Magenta),
-                state if state.needs_person() => word.fg(Color::Yellow),
-                _ => word.dim(),
-            };
-            let forms = vec![vec![Span::raw("voice ").dim(), word]];
-            items.push(Item::new(Slot::Voice, forms).opens("voice"));
+            items.push(Item::new(Slot::Voice, vec![voice.footer()]).opens("voice"));
         }
         // The mode it runs in, unless it is Auto:
         // full access's mark in the text's own weight, as nothing holds
@@ -48416,17 +48417,30 @@ mod tests {
             .expect("the word");
         assert!(mark.style.add_modifier.contains(Modifier::DIM));
         assert!(rows[at + 1].trim().is_empty(), "{rows:?}");
-        // The footer says it first, the state's word in `you` while the
-        // microphone is open.
+        // The footer says it first: `voice` and the meter while the
+        // microphone is open, silent flat bars in `you` until it hears.
         let footer = app.footer_line(80);
-        assert_eq!(
-            footer.to_string().split(" · ").next(),
-            Some("voice listening")
+        assert_eq!(footer.to_string().split(" · ").next(), Some("voice ▁▁▁▁▁▁"));
+        let bar = (footer.spans.iter())
+            .find(|span| span.content == "▁")
+            .expect("the meter");
+        assert_eq!(bar.style.fg, Some(Color::Magenta));
+        // Told a level, it draws the newest on the right at once.
+        helper_says(
+            &mut app,
+            &mut says,
+            &[json!({"type": "levels", "mic": 0, "voice": 5})],
+        )
+        .await;
+        let footer = app.footer_line(80);
+        assert!(
+            footer.to_string().starts_with("voice ▁▁▁▁▁▆ · "),
+            "{footer}"
         );
-        let word = (footer.spans.iter())
-            .find(|span| span.content == "listening")
-            .expect("the state");
-        assert_eq!(word.style.fg, Some(Color::Magenta));
+        let last = (footer.spans.iter())
+            .find(|span| span.content == "▆")
+            .unwrap();
+        assert_eq!(last.style.fg, Some(Color::Blue));
         // A send with nothing new heard sends nothing.
         helper_says(
             &mut app,

@@ -900,3 +900,95 @@ async fn a_tool_call_held_on_a_connection_lost_never_reaches_the_window() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(run.seen.try_recv().is_err(), "the lost call stays lost");
 }
+
+#[tokio::test]
+async fn the_meter_is_told_two_levels_as_they_change_only_while_the_mic_is_open() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut taken = mock.take().await;
+    setup(&mut taken).await;
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Connecting
+        }
+    );
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    // The person talks. A slice is 100 ms, 1,600 samples: 25 frames of
+    // 512 are 8 whole slices, the first frame (silent) among them.
+    for _ in 0..24 {
+        run.mic(6000).await;
+    }
+    assert_eq!(run.seen().await, ToWindow::Levels { mic: 6, voice: 0 });
+    // The voice answers, three seconds of speech sent at once, and is played a
+    // slice at a time as the mic's frames keep the time.
+    taken.say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+    taken.say(json!({"audioOutput": {"contentId": "a",
+        "content": B64.encode(crate::audio::to_bytes(&[8192i16; 72_000]))}}));
+    assert!(matches!(run.heard_by_audio().await, ToAudio::Speak(_)));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Speaking
+        }
+    );
+    for _ in 0..25 {
+        run.mic(0).await;
+    }
+    assert_eq!(run.seen().await, ToWindow::Levels { mic: 0, voice: 7 });
+    // Talked over: both sound in one slice, then the speech is gone.
+    for _ in 0..25 {
+        run.mic(6000).await;
+    }
+    assert_eq!(run.seen().await, ToWindow::Levels { mic: 6, voice: 7 });
+    taken.say(json!({"textOutput": {"contentId": "x", "role": "ASSISTANT", "content": "{ \"interrupted\" : true }"}}));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    for _ in 0..25 {
+        run.mic(6000).await;
+    }
+    assert_eq!(run.seen().await, ToWindow::Levels { mic: 6, voice: 0 });
+    // Muted: nothing told, however the mic sounds.
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Muted
+        }
+    );
+    for _ in 0..25 {
+        run.mic(6000).await;
+    }
+    // Open again, once those are heard: told from silence, so the first
+    // slice that sounds is.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    run.window.send(FromWindow::Mute { on: false }).unwrap();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    for _ in 0..25 {
+        run.mic(3000).await;
+    }
+    assert_eq!(run.seen().await, ToWindow::Levels { mic: 3, voice: 0 });
+    // Silence after is told once, and then nothing more.
+    for _ in 0..25 {
+        run.mic(0).await;
+    }
+    assert_eq!(run.seen().await, ToWindow::Levels { mic: 0, voice: 0 });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(run.seen.try_recv().is_err());
+}
