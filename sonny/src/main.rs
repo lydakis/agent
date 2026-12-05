@@ -13060,7 +13060,7 @@ impl App {
             // comes, as sending does.
             self.screen.latest();
             match &ask.task {
-                Some(_) => self.answer_task(&ask, &answer, &[], None),
+                Some(_) => self.answer_task(&ask, &answer, &[], None, None),
                 None => self.send(answer, None, (false, false), &[], Then::Closes(ask)),
             }
         }
@@ -21242,7 +21242,7 @@ impl App {
             let quotes = std::mem::take(&mut self.quotes);
             let prompt = noted(prompt, &quotes);
             let back = (typed, std::mem::take(&mut self.pictures), quotes);
-            self.answer_task(&ask, &prompt, &pictures, Some(back));
+            self.answer_task(&ask, &prompt, &pictures, Some(back), None);
             self.input.clear();
             self.notice = None;
             return;
@@ -21382,6 +21382,7 @@ impl App {
             submitted,
             then,
             pick,
+            voice: None,
         }
     }
 
@@ -21444,10 +21445,20 @@ impl App {
             sending,
             then,
             pick,
+            voice,
             ..
         } = message;
         self.sending = self.sending.saturating_sub(1);
         let at = (self.staged.iter()).position(|(staged, _)| *staged == sending);
+        // The voice model is told what came of its call, as the person
+        // would see it: sent, or not and why.
+        if let (Some(call), Some(talking)) = (voice, &mut self.voice) {
+            let done = match pick.is_some() {
+                true => "answered",
+                false => "sent",
+            };
+            talking.settle(&call, &voice::outcome(done, reply.as_ref().err()));
+        }
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
@@ -21639,6 +21650,7 @@ impl App {
         prompt: &str,
         pictures: &[attach::Picture],
         back: Option<(String, Vec<Option<attach::Picture>>, Vec<Quote>)>,
+        voice: Option<String>,
     ) {
         let Some(task) = ask.task.clone() else {
             self.notice = Some("that question is not a task's".into());
@@ -21678,6 +21690,7 @@ impl App {
                 back,
                 answered,
                 sent_as,
+                voice,
             };
             Wrote::TaskAnswered(Box::new(answering), reply)
         });
@@ -21692,7 +21705,11 @@ impl App {
             back,
             answered,
             sent_as,
+            voice,
         } = answering;
+        if let (Some(call), Some(talking)) = (voice, &mut self.voice) {
+            talking.settle(&call, &voice::outcome("answered", reply.as_ref().err()));
+        }
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
@@ -22394,8 +22411,11 @@ impl App {
             }
             voice::Came::Said => {}
             voice::Came::Tool { id, name, input } => {
-                let content = self.voice_tool(&name, &input);
-                if let Some(voice) = &self.voice {
+                // A call that sends is told how it went once the daemon
+                // says ([`App::sent`]); any other is told now.
+                if let Some(content) = self.voice_tool(&id, &name, &input)
+                    && let Some(voice) = &self.voice
+                {
                     voice.result(&id, &content);
                 }
             }
@@ -22420,37 +22440,38 @@ impl App {
         }
     }
 
-    /// The voice model's call `name`, done: what it is told back.
-    fn voice_tool(&mut self, name: &str, input: &Value) -> String {
-        let Some(voice) = &mut self.voice else {
-            return String::new();
-        };
+    /// The voice model's call `id` to `name`, done: what it is told back,
+    /// or none when what it sent is yet to go.
+    fn voice_tool(&mut self, id: &str, name: &str, input: &Value) -> Option<String> {
+        let voice = self.voice.as_mut()?;
         // Each call is about what the person said since the last one.
         let said = voice.take_heard();
         let number = input["ask"].as_i64().unwrap_or(0);
         let asked = (voice.asked(number)).map(|(bot, key)| (bot.to_owned(), key.to_owned()));
-        match name {
+        let told = match name {
             voice::SEND if said.is_empty() => "nothing new was heard to send".into(),
             voice::SEND => {
                 // Their own words, as Enter sends what is typed: a steer
                 // of the running turn, or a turn of its own.
                 self.screen.latest();
-                self.send(said, None, (false, false), &[], Then::Spoken);
-                "sent".into()
+                let mut sent = self.message(said, None, (false, false), &[], Then::Spoken);
+                sent.voice = Some(self.voice_waits(id));
+                self.send_all(vec![sent]);
+                return None;
             }
             voice::ANSWER => {
                 let choice = match &input["choice"] {
                     Value::String(choice) => choice.clone(),
                     Value::Number(number) => number.to_string(),
-                    _ => return "answer needs a choice".into(),
+                    _ => return Some("answer needs a choice".into()),
                 };
                 let Some((bot, key)) = asked else {
-                    return format!("there is no question #{number}");
+                    return Some(format!("there is no question #{number}"));
                 };
                 // The same ID in a fork is another question: a number
                 // answers only where it was asked.
                 if bot != self.bot {
-                    return format!("question #{number} was {}'s", spoken(&bot));
+                    return Some(format!("question #{number} was {}'s", spoken(&bot)));
                 }
                 let Some(ask) = (self.asks.iter().chain(&self.unpinned))
                     .find(|ask| ask.key() == key)
@@ -22461,19 +22482,34 @@ impl App {
                     })
                     .cloned()
                 else {
-                    return format!("question #{number} was answered already");
+                    return Some(format!("question #{number} was answered already"));
                 };
                 let answer = asks::answer(&ask, choice.trim());
                 self.screen.latest();
+                let call = Some(self.voice_waits(id));
                 match &ask.task {
-                    Some(_) => self.answer_task(&ask, &answer, &[], None),
-                    None => self.send(answer, None, (false, false), &[], Then::Closes(ask)),
+                    Some(_) => self.answer_task(&ask, &answer, &[], None, call),
+                    None => {
+                        let mut sent =
+                            self.message(answer, None, (false, false), &[], Then::Closes(ask));
+                        sent.voice = call;
+                        self.send_all(vec![sent]);
+                    }
                 }
-                "answered".into()
+                return None;
             }
             voice::SILENT => "ok".into(),
             _ => format!("there is no tool {name}"),
+        };
+        Some(told)
+    }
+
+    /// The voice model's call `id`, kept until what it sent goes.
+    fn voice_waits(&mut self, id: &str) -> String {
+        if let Some(voice) = &mut self.voice {
+            voice.wait(id);
         }
+        id.to_owned()
     }
 
     /// The questions and approvals that wait on the person here, each
@@ -27798,6 +27834,8 @@ struct Sent {
     then: Then,
     /// The question it answers, checked as it goes ([`repick`]).
     pick: Option<Pick>,
+    /// The voice model's call that sent it, told how it went once known.
+    voice: Option<String>,
 }
 
 /// A message answering a question, as it goes: the ask its card names,
@@ -28010,6 +28048,8 @@ struct TaskAnswering {
     /// The ask named whole, as the answer went, when its card named it by
     /// its call alone.
     sent_as: Option<asks::Ask>,
+    /// The voice model's call that answered, told how it went once known.
+    voice: Option<String>,
 }
 
 /// The picks a `configure` sent ([`App::configure`]): the bot's once the
@@ -47579,6 +47619,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_voice_call_that_sends_is_told_whether_it_went_once_it_did() {
+        let client = daemon_answering(|request| match request["op"].as_str() {
+            Some("submit") => {
+                json!({"error": "bot_not_found", "detail": "shop.lead is closing"})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        let (voice, mut hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        let content = told(&mut hears).await["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(content.starts_with("not sent: "), "{content}");
+        assert!(content.contains("shop.lead is closing"), "{content}");
+        // Gone to another agent before the daemon said: told it is not
+        // known, as the answer never comes to this window.
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t2", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        app.voice_leaves();
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t2", "content": voice::LEFT_UNKNOWN})
+        );
+        drop(voice::Voice::left());
+    }
+
+    #[tokio::test]
     async fn voice_sends_the_persons_words_as_heard_as_their_own_steer_and_draws_them_spoken() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
@@ -47747,9 +47834,10 @@ mod tests {
             submits(&asked)[0].0,
             "You asked (ask:4/c1): Which store?\n\nPostgres"
         );
-        // Told once: the next frame is the answer, not the question again.
-        assert_eq!(told(&mut hears).await["content"], "answered");
+        // Told once: the next frame is about the calls, not the question
+        // again. A call that sends is told how it went once it went.
         assert_eq!(told(&mut hears).await["content"], "there is no question #2");
+        assert_eq!(told(&mut hears).await["content"], "answered");
     }
 
     #[tokio::test]

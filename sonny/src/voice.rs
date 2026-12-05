@@ -327,6 +327,8 @@ pub struct Voice {
     told: HashSet<(String, i64, String)>,
     /// The running turn's latest reply, told as the turn ends.
     pub reply: Option<String>,
+    /// The calls that sent something not yet known to have gone.
+    waiting: Vec<String>,
 }
 
 /// Voice on while its window went to another agent, for the window that
@@ -425,11 +427,17 @@ impl Voice {
             asked: Vec::new(),
             told: HashSet::new(),
             reply: None,
+            waiting: Vec::new(),
         }
     }
 
-    /// Kept on for the window that opens in this one's place.
-    pub fn leave(self) {
+    /// Kept on for the window that opens in this one's place. What this
+    /// window sent and has not heard back on, it never will: its calls
+    /// are told so.
+    pub fn leave(mut self) {
+        for call in std::mem::take(&mut self.waiting) {
+            self.result(&call, LEFT_UNKNOWN);
+        }
         *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(self);
     }
 
@@ -450,6 +458,19 @@ impl Voice {
     /// The answer to the voice model's call `id`.
     pub fn result(&self, id: &str, content: &str) {
         self.write(json!({"type": "tool_result", "id": id, "content": content}));
+    }
+
+    /// Call `id` sent something: told how it went once that is known.
+    pub fn wait(&mut self, id: &str) {
+        self.waiting.push(id.to_owned());
+    }
+
+    /// Call `id`'s send went (or did not): it is told so, once.
+    pub fn settle(&mut self, id: &str, content: &str) {
+        if let Some(at) = self.waiting.iter().position(|call| call == id) {
+            self.waiting.remove(at);
+            self.result(id, content);
+        }
     }
 
     /// The microphone muted or opened again.
@@ -494,6 +515,21 @@ impl Voice {
     /// is told of.
     pub fn tell_call(&mut self, key: (String, i64, String)) -> bool {
         self.told.insert(key)
+    }
+}
+
+/// What a call that sent something is told when the window went to
+/// another agent before the daemon said whether it went.
+pub const LEFT_UNKNOWN: &str = "not known whether it went: the window went to another agent";
+
+/// What a call that sent something is told: `done` (sent, answered), or
+/// not, and why. A message after one refused is not sent and has no
+/// reason of its own.
+pub fn outcome(done: &str, refused: Option<&String>) -> String {
+    match refused {
+        None => done.to_owned(),
+        Some(why) if why.is_empty() => format!("not {done}: a message before it was refused"),
+        Some(why) => format!("not {done}: {why}"),
     }
 }
 
