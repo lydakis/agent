@@ -516,10 +516,10 @@ pub fn settled(mut ask: Ask, output: &str) -> Ask {
 /// Asks are told apart by turn and call, never by wording: two asking the
 /// same question are two decisions.
 pub fn open(items: &[Value]) -> Option<Ask> {
-    opens(items).pop()
+    opens(items).into_iter().next()
 }
 
-/// Every question [`open`] would find open among `items`, newest first.
+/// Every question [`open`] would find open among `items`, oldest first.
 pub fn opens(items: &[Value]) -> Vec<Ask> {
     let (mut answers, mut refused, mut open) = (Vec::new(), Vec::new(), Vec::new());
     // Each call's result, by turn and call, as provider IDs repeat across
@@ -572,6 +572,7 @@ pub fn opens(items: &[Value]) -> Vec<Ask> {
             }
         }
     }
+    open.reverse();
     open
 }
 
@@ -2503,11 +2504,11 @@ mod tests {
             open(&[answered("a1", 3, "Keep it?"), later.clone(), asked.clone()]),
             Some("Tag it?".into())
         );
-        // Both open, both are, newest first; the oldest is [`open`]'s.
+        // Both open, oldest first; the first is [`open`]'s.
         let both: Vec<String> = (super::opens(&[later, asked.clone()]).into_iter())
             .map(|ask| ask.question)
             .collect();
-        assert_eq!(both, ["Tag it?", "Keep it?"]);
+        assert_eq!(both, ["Keep it?", "Tag it?"]);
         // The ID names no agent: a fork reads its source's turns as they
         // were, so an answer its source got before the fork closes the
         // same ask in the fork's history.

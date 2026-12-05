@@ -195,10 +195,8 @@ pub async fn scan(client: &Client, bot: &str, last: Option<i64>) -> Option<Seen>
         }
         items.extend(fresh);
     }
-    let mut asks = crate::asks::opens(&items);
-    asks.reverse();
     Some(Seen {
-        asks,
+        asks: crate::asks::opens(&items),
         itself: resolved_itself(&turn, bot),
         turn: last,
         through: nodes.iter().copied().max(),

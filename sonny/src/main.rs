@@ -43001,9 +43001,11 @@ mod tests {
         let mut app = app(client);
         app.bot = "calc.lead".into();
         app.width = 80;
-        let ask = asks::call(&asks::id(2, "q1"), &json!({"question": "Ship it?"}));
+        let ask = |turn, question: &str| {
+            asks::call(&asks::id(turn, "q1"), &json!({"question": question})).unwrap()
+        };
         app.task_needs
-            .asked("calc.ask", Vec::from_iter(ask.clone()));
+            .asked("calc.ask", vec![ask(2, "Ship it?"), ask(3, "Tag it?")]);
         // Not a task this window tracks: nothing pinned.
         app.pin_task_asks();
         assert!(app.asks.is_empty());
@@ -43011,7 +43013,14 @@ mod tests {
         app.commit_call("c", Some(1), served::START, &arguments, "calc.ask/1", false);
         drawn(&mut app);
         app.pin_task_asks();
-        assert_eq!(app.asks.len(), 1);
+        assert_eq!(app.asks.len(), 2);
+        // Each counts, as in zen, where no follow of the store's says more.
+        app.counts = Some(status::Counts {
+            needs_you: 1,
+            ..Default::default()
+        });
+        let footer = app.footer(100).0.to_string();
+        assert!(footer.contains("? 2"), "{footer}");
         // Removed, it asks nothing.
         gone.store(true, std::sync::atomic::Ordering::SeqCst);
         app.read_tasks_through().await;
