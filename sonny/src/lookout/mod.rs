@@ -1137,6 +1137,25 @@ impl Made {
         made
     }
 
+    /// As listed again, with the tasks deleted before that are still
+    /// above something listed, however far up.
+    fn again(records: &HashMap<String, Value>, gone: HashMap<String, String>) -> Self {
+        let mut made = Made::of(records);
+        let mut next: Vec<&String> = (gone.keys())
+            .filter(|name| !records.contains_key(*name) && made.by.contains_key(*name))
+            .collect();
+        while let Some(name) = next.pop() {
+            if made.gone.contains_key(name) || records.contains_key(name) {
+                continue;
+            }
+            if let Some(by) = gone.get(name) {
+                made.gone.insert(name.clone(), by.clone());
+                next.push(by);
+            }
+        }
+        made
+    }
+
     fn add(&mut self, name: &str, record: &Value) {
         self.gone.remove(name);
         if let Some(by) = record["created_by"].as_str() {
@@ -1280,13 +1299,8 @@ impl Service {
         self.records = (bots.iter())
             .filter_map(|b| Some((b["name"].as_str()?.to_owned(), b.clone())))
             .collect();
-        // A task deleted before is still among the makers of what it made
-        // and is listed now.
         let gone = std::mem::take(&mut self.made.gone);
-        self.made = Made::of(&self.records);
-        self.made.gone = (gone.into_iter())
-            .filter(|(name, _)| !self.records.contains_key(name) && self.made.by.contains_key(name))
-            .collect();
+        self.made = Made::again(&self.records, gone);
         let revisions = subs::revisions(&self.store);
         self.subscribers = subs::all(&self.store).into_iter().collect();
         // Bots deleted while it was away: their subscriptions end now, as
@@ -5552,6 +5566,12 @@ mod tests {
         service.made.remove("calc.lexer", &lexer);
         assert_eq!(
             above(&service, "calc.token"),
+            ["calc.lexer", "calc.parser", "calc.lead"]
+        );
+        // Listed again, as at a reconnect: the same.
+        let made = Made::again(&service.records, service.made.gone.clone());
+        assert_eq!(
+            tasks_above(&service.records, &made, "calc.token"),
             ["calc.lexer", "calc.parser", "calc.lead"]
         );
         service.records.remove("calc.token");
