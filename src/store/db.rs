@@ -27,6 +27,7 @@ use crate::{
     Error, Result,
     codec::Family,
     fail, fail_with,
+    output::Reply,
     provider::{ToolCall, Usage},
     tools::{Choice, Declared, Outcome, Select, Sets, ToolList, ToolSet},
 };
@@ -7292,7 +7293,30 @@ impl Database {
         open: bool,
         names: Option<&[String]>,
     ) -> Result<Value> {
-        self.page(after, limit, name, active, created_by, open, names, false)
+        match self.page(
+            after, limit, name, active, created_by, open, names, false, false,
+        )? {
+            Reply::Value(page) => Ok(page),
+            Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
+        }
+    }
+    /// The page [`Database::list`] reads, as the JSON a client is sent:
+    /// each bot written once, as it is measured against the page's room,
+    /// and not encoded again to go out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_json(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        name: Option<&str>,
+        active: bool,
+        created_by: Option<i64>,
+        open: bool,
+        names: Option<&[String]>,
+    ) -> Result<Reply> {
+        self.page(
+            after, limit, name, active, created_by, open, names, false, true,
+        )
     }
     /// A page as [`Database::list`] reads it, each bot with its record:
     /// its settings as they apply, the variables of its `env` by name
@@ -7307,7 +7331,12 @@ impl Database {
         active: bool,
         open: bool,
     ) -> Result<Value> {
-        self.snapshot(|| self.page(after, limit, name, active, None, open, None, true))
+        self.snapshot(|| {
+            match self.page(after, limit, name, active, None, open, None, true, false)? {
+                Reply::Value(page) => Ok(page),
+                Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
+            }
+        })
     }
     #[allow(clippy::too_many_arguments)]
     fn page(
@@ -7320,7 +7349,8 @@ impl Database {
         open: bool,
         names: Option<&[String]>,
         records: bool,
-    ) -> Result<Value> {
+        written: bool,
+    ) -> Result<Reply> {
         if names.is_some_and(|names| {
             !(1..=256).contains(&names.len()) || names.iter().any(|n| n.is_empty() || n.len() > 128)
         }) {
@@ -7409,7 +7439,11 @@ impl Database {
         ))?;
         let mut rows = statement.query(values.as_slice())?;
         let sets = self.sets();
+        // The page's bots, as values or as their JSON, written once: what
+        // each takes of the page's room is what it is sent as.
         let mut bots = Vec::new();
+        let mut json = Vec::new();
+        let (mut taken, mut last) = (0, Value::Null);
         let mut bytes = 0;
         let mut more = false;
         // Each list's names, read once a page: agents made alike share one.
@@ -7518,19 +7552,55 @@ impl Database {
                     bot["declared"] = names;
                 }
             }
-            let size = crate::output::encoded_len(&bot)? + 1;
-            if bots.len() == limit || bytes + size > crate::output::MAX_EVENT / 2 {
-                if bots.is_empty() {
+            if taken == limit {
+                more = true;
+                break;
+            }
+            // Its bytes and a separator, as each was measured before.
+            let mark = json.len();
+            let size = if written {
+                if taken > 0 {
+                    json.push(b',');
+                }
+                serde_json::to_writer(&mut json, &bot)?;
+                json.len() - mark + usize::from(taken == 0)
+            } else {
+                crate::output::encoded_len(&bot)? + 1
+            };
+            if bytes + size > crate::output::MAX_EVENT / 2 {
+                if taken == 0 {
                     return fail("bot_page_item_limit");
                 }
+                json.truncate(mark);
                 more = true;
                 break;
             }
             bytes += size;
-            bots.push(bot);
+            taken += 1;
+            if written {
+                last = bot["name"].take();
+            } else {
+                bots.push(bot);
+            }
         }
-        let next = more.then(|| bots.last().unwrap()["name"].clone());
-        Ok(json!({"bots":bots,"next_after":next,"cursor":cursor}))
+        if !written {
+            let next = more.then(|| bots.last().unwrap()["name"].clone());
+            return Ok(Reply::Value(
+                json!({"bots":bots,"next_after":next,"cursor":cursor}),
+            ));
+        }
+        let next = if more { last } else { Value::Null };
+        // The page around its bots, its fields in the order a value of it
+        // encodes them in (by name).
+        let mut page = Vec::with_capacity(json.len() + 64);
+        page.extend_from_slice(br#"{"bots":["#);
+        page.extend_from_slice(&json);
+        page.extend_from_slice(br#"],"cursor":"#);
+        serde_json::to_writer(&mut page, &cursor)?;
+        page.extend_from_slice(br#","next_after":"#);
+        serde_json::to_writer(&mut page, &next)?;
+        page.push(b'}');
+        Ok(Reply::Json(page))
     }
     /// Close bot `name` at `at`, done with: it says when until a turn of
     /// its starts, and a `closed` event in its log tells followers, as

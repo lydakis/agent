@@ -8,7 +8,10 @@
 //! own read before its next request is taken (the run loop parks it), so
 //! each session's requests keep their order, every session has at most one
 //! read here, and sessions waiting for a seat are served in turn.
-use agent_runtime::{Error, Result, output::Output};
+use agent_runtime::{
+    Error, Result,
+    output::{Output, Reply},
+};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -24,7 +27,7 @@ pub struct Asker {
 /// Sends a read's answer to its asker, saying whether it was sent. It runs
 /// in the read's own task: a page of history can be megabytes to write out,
 /// which the service loop does not wait for either.
-pub type Deliver = fn(u64, Output, Value, Result<Value>) -> BoxFuture<'static, bool>;
+pub type Deliver = fn(u64, Output, Value, Result<Reply>) -> BoxFuture<'static, bool>;
 
 pub struct Lane {
     /// Reader seats, shared with follows' replay pages: a read holds one
@@ -32,7 +35,7 @@ pub struct Lane {
     seats: std::sync::Arc<tokio::sync::Semaphore>,
     running: JoinSet<bool>,
     askers: HashMap<Id, Asker>,
-    waiting: VecDeque<(Asker, BoxFuture<'static, Result<Value>>)>,
+    waiting: VecDeque<(Asker, BoxFuture<'static, Result<Reply>>)>,
     /// Sessions given a read since the run loop last looked: it parks them.
     parked: Vec<u64>,
     limit: usize,
@@ -59,12 +62,13 @@ impl Lane {
 
     /// Run `read` for `asker` once a seat is free, and answer it; its
     /// session is parked until `next` says it was answered.
-    pub fn observe(
+    pub fn observe<T: Into<Reply>>(
         &mut self,
         asker: Asker,
-        read: impl Future<Output = Result<Value>> + Send + 'static,
+        read: impl Future<Output = Result<T>> + Send + 'static,
     ) {
         self.parked.push(asker.session);
+        let read = async move { read.await.map(Into::into) };
         self.waiting.push_back((asker, Box::pin(read)));
         self.seat();
     }
@@ -91,7 +95,10 @@ impl Lane {
         // A task that failed answered nothing: a small refusal says so.
         let sent = sent.unwrap_or_else(|| {
             let failed = Err(Error::new("observation_failed"));
-            asker.output.try_respond(asker.id.clone(), failed).is_ok()
+            asker
+                .output
+                .try_respond_reply(asker.id.clone(), failed)
+                .is_ok()
         });
         self.seat();
         Some((asker, sent))
@@ -137,7 +144,11 @@ mod tests {
     /// What each test's reads answered, by session.
     static ANSWERED: Mutex<Vec<(u64, std::result::Result<Value, String>)>> = Mutex::new(Vec::new());
 
-    fn noted(session: u64, _: Output, _: Value, result: Result<Value>) -> BoxFuture<'static, bool> {
+    fn noted(session: u64, _: Output, _: Value, result: Result<Reply>) -> BoxFuture<'static, bool> {
+        let result = result.map(|reply| match reply {
+            Reply::Value(value) => value,
+            Reply::Json(json) => serde_json::from_slice(&json).unwrap(),
+        });
         ANSWERED
             .lock()
             .unwrap()
@@ -210,7 +221,7 @@ mod tests {
             output: Output::writer(daemon),
             id: Value::from(70),
         };
-        lane.observe(asked, async { panic!("a broken read") });
+        lane.observe::<Value>(asked, async { panic!("a broken read") });
         let (asker, sent) = lane.next().await.unwrap();
         assert_eq!((asker.session, sent), (7, true));
         let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(client));

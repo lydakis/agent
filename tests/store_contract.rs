@@ -7581,6 +7581,47 @@ fn bot_pages_obey_byte_budget_without_loading_instructions() {
 }
 
 #[test]
+fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
+    let mut db = db();
+    let workspace = format!("/{}", "x".repeat(4000));
+    for n in 0..140 {
+        db.create(&format!("bot-{n:03}"), Some(&workspace), binding())
+            .unwrap();
+    }
+    db.close("bot-001", 7).unwrap();
+    let written = |after: Option<&str>, limit, name: Option<&str>| match db
+        .list_json(after, limit, name, false, None, false, None)
+        .unwrap()
+    {
+        agent_runtime::output::Reply::Json(json) => json,
+        agent_runtime::output::Reply::Value(_) => panic!("a listing page is written"),
+    };
+    // Cut by the byte budget, by the limit, the last page, and none.
+    let mut pages = 0;
+    for (limit, name) in [
+        (256, None),
+        (3, None),
+        (256, Some("bot-13*")),
+        (5, Some("none*")),
+    ] {
+        let mut after: Option<String> = None;
+        loop {
+            let value = db
+                .list(after.as_deref(), limit, name, false, None, false, None)
+                .unwrap();
+            let json = written(after.as_deref(), limit, name);
+            assert_eq!(String::from_utf8(json).unwrap(), value.to_string());
+            pages += 1;
+            match value["next_after"].as_str() {
+                Some(next) if pages < 60 => after = Some(next.to_owned()),
+                _ => break,
+            }
+        }
+    }
+    assert!(pages > 4);
+}
+
+#[test]
 fn bot_pages_filter_by_name_pattern_and_activity() {
     let mut db = db();
     for name in [
