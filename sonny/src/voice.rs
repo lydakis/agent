@@ -237,15 +237,6 @@ pub struct Levels {
     pub voice: u8,
 }
 
-impl Levels {
-    fn max(self, other: Levels) -> Levels {
-        Levels {
-            mic: self.mic.max(other.mic),
-            voice: self.voice.max(other.voice),
-        }
-    }
-}
-
 /// One cell of the meter: a bar, and whose sound it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
@@ -289,17 +280,17 @@ impl Cell {
 }
 
 /// The footer's meter: six cells, the newest on the right, one a tenth
-/// of a second, from the last levels the helper told. It moves only
-/// with sound: once every cell is what the last levels draw, it waits
-/// for the next.
+/// of a second. The helper tells each slice's levels as they change, so
+/// each told is a cell, drawn as it comes; a slice not told is the last
+/// levels again, drawn by the window's own clock. That clock waits half a
+/// slice more after each told, so a told a little late is never drawn
+/// twice. It moves only with sound: once every cell is what the last
+/// levels draw, it waits for the next.
 #[derive(Debug)]
 pub struct Meter {
     pub cells: [Cell; CELLS],
     /// The levels last told.
     latest: Levels,
-    /// The loudest told since the last cell was drawn, so a level told
-    /// between two cells still makes one.
-    loudest: Option<Levels>,
     /// When the next cell is due; none while the meter waits.
     due: Option<std::time::Instant>,
 }
@@ -309,22 +300,22 @@ impl Default for Meter {
         Meter {
             cells: [Cell::SILENT; CELLS],
             latest: Levels::default(),
-            loudest: None,
             due: None,
         }
     }
 }
 
 impl Meter {
-    /// The helper told new levels at `now`: drawn at once if the meter
-    /// waited, else in the cell due next.
+    /// The helper told a slice's levels at `now`: its cell, drawn.
     pub fn told(&mut self, levels: Levels, now: std::time::Instant) {
         self.latest = levels;
-        self.loudest = Some(self.loudest.map_or(levels, |loudest| loudest.max(levels)));
-        if self.due.is_none() {
-            self.push();
-            self.due = Some(now + SLICE);
-        }
+        self.push();
+        self.due = (!self.still()).then(|| now + SLICE * 3 / 2);
+    }
+
+    /// Whether every cell is what the last levels draw: nothing moves.
+    fn still(&self) -> bool {
+        self.cells.iter().all(|cell| *cell == Cell::of(self.latest))
     }
 
     /// When the next cell is due, if the meter moves.
@@ -340,9 +331,7 @@ impl Meter {
                 Some(at) if at <= now => {
                     self.push();
                     moved = true;
-                    let still = self.loudest.is_none()
-                        && self.cells.iter().all(|cell| *cell == Cell::of(self.latest));
-                    self.due = (!still).then_some(at + SLICE);
+                    self.due = (!self.still()).then_some(at + SLICE);
                 }
                 _ => break,
             }
@@ -357,9 +346,8 @@ impl Meter {
     }
 
     fn push(&mut self) {
-        let levels = self.loudest.take().unwrap_or(self.latest);
         self.cells.rotate_left(1);
-        self.cells[CELLS - 1] = Cell::of(levels);
+        self.cells[CELLS - 1] = Cell::of(self.latest);
     }
 
     pub fn spans(&self) -> impl Iterator<Item = Span<'static>> + '_ {
@@ -892,16 +880,20 @@ mod tests {
         assert_eq!(both, Cell::of(levels(2, 0)));
         assert_eq!(both.span().content, "▃");
         assert_eq!(both.span().style.fg, Some(Color::Magenta));
-        // Told between two cells, the voice then the person: still theirs.
+        // The person talking over the voice: their cells come in from the
+        // right among its cells.
         let now = std::time::Instant::now();
         let mut meter = Meter::default();
-        meter.told(levels(0, 4), now);
-        meter.told(levels(0, 6), now + SLICE / 4);
-        meter.told(levels(1, 6), now + SLICE / 2);
-        assert!(meter.advance(now + SLICE));
-        assert_eq!(meter.cells[CELLS - 2], Cell::of(levels(0, 4)));
-        assert_eq!(meter.cells[CELLS - 1], Cell::of(levels(1, 6)));
-        assert!(meter.cells[CELLS - 1].yours);
+        for (at, told) in [(0, 5), (0, 7), (0, 6), (0, 4), (3, 6), (6, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            meter.told(levels(told.0, told.1), now + SLICE * at as u32);
+        }
+        let hues: Vec<bool> = meter.cells.iter().map(|cell| cell.yours).collect();
+        assert_eq!(hues, [false, false, false, false, true, true]);
+        let bars: String = meter.spans().map(|span| span.content).collect();
+        assert_eq!(bars, "▆█▇▅▄▇");
     }
 
     #[test]
@@ -918,17 +910,18 @@ mod tests {
         meter.told(levels(5, 0), now);
         let bars = |meter: &Meter| text(&meter.spans().collect::<Vec<_>>());
         assert_eq!(bars(&meter), "▁▁▁▁▁▆");
-        meter.told(levels(0, 0), now + SLICE / 2);
-        assert!(!meter.advance(now + SLICE / 2));
-        assert!(meter.advance(now + SLICE));
+        // Told the next slice a little late, it is drawn once.
+        assert!(!meter.advance(now + SLICE * 6 / 5));
+        meter.told(levels(0, 0), now + SLICE * 6 / 5);
         assert_eq!(bars(&meter), "▁▁▁▁▆▁");
-        let mut at = now + SLICE;
+        assert!(!meter.advance(now + SLICE * 2));
+        let mut at = now;
         while let Some(due) = meter.due() {
             at = due;
-            meter.advance(at);
+            assert!(meter.advance(at));
         }
         assert_eq!(bars(&meter), "▁▁▁▁▁▁");
-        assert_eq!(at, now + 6 * SLICE);
+        assert_eq!(at, now + SLICE * 6 / 5 + SLICE * 3 / 2 + SLICE * 4);
         // Waiting, it moves for nothing.
         assert!(!meter.advance(at + 10 * SLICE));
         // A window busy for a while catches up, at most a row.
@@ -986,8 +979,7 @@ mod tests {
         voice.state(State::Listening);
         let now = std::time::Instant::now();
         voice.meter.told(levels(0, 6), now);
-        voice.meter.told(levels(3, 6), now + SLICE / 2);
-        voice.meter.advance(now + SLICE);
+        voice.meter.told(levels(3, 6), now + SLICE);
         let line = ratatui::text::Line::from(voice.footer());
         let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 12, 1));
         buffer.set_line(0, 0, &line, 12);
