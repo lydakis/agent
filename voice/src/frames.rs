@@ -121,6 +121,14 @@ pub enum ToWindow {
     Said {
         text: String,
     },
+    /// The meter's two levels, each a height from 0 (no sound) to 7: what
+    /// the mic heard and the voice's speech as played, in the last tenth
+    /// of a second. Sent only while the mic is open, and only when they
+    /// change.
+    Levels {
+        mic: u8,
+        voice: u8,
+    },
     Tool {
         id: String,
         name: String,
@@ -258,6 +266,14 @@ mod tests {
         assert_eq!(wave, FromWindow::Unknown);
         let mute: FromWindow = read(&mut reader).await.unwrap();
         assert_eq!(mute, FromWindow::Mute { on: false });
+    }
+
+    #[test]
+    fn levels_are_one_small_frame() {
+        assert_eq!(
+            serde_json::to_value(ToWindow::Levels { mic: 3, voice: 0 }).unwrap(),
+            json!({"type": "levels", "mic": 3, "voice": 0})
+        );
     }
 
     #[test]

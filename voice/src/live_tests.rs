@@ -1,7 +1,7 @@
 //! The GPT-Live session against a stand-in: a WebSocket server that takes
 //! the documented client events and answers as a test scripts it, with
 //! synthetic audio for the mic.
-use crate::audio::{AudioEnd, AudioLink, FromAudio, MIC_FRAME, ToAudio};
+use crate::audio::{self, AudioEnd, AudioLink, FromAudio, MIC_FRAME, SPEAK_RATE, ToAudio};
 use crate::frames::{Ended, FromWindow, Silence, Start, State, ToWindow};
 use crate::live::{self, Endpoint, Live};
 use crate::session::Outcome;
@@ -412,4 +412,67 @@ fn pieces_are_cut_at_a_character() {
     let text = format!("{}é", "a".repeat(499));
     assert_eq!(live::chunks(&text), vec!["a".repeat(499).as_str(), "é"]);
     assert!(live::chunks("").is_empty());
+}
+
+#[tokio::test]
+async fn the_meter_hears_the_mic_and_the_speech_and_is_quiet_while_muted() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (session, _) = started(&mut run, &mut taken).await;
+    let loud = crate::levels::height(4000);
+    // A tenth of a second of the mic, heard loud.
+    for _ in 0..(audio::MIC_RATE as usize / 10).div_ceil(MIC_FRAME) {
+        run.mic(4000).await;
+    }
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Levels {
+            mic: loud,
+            voice: 0
+        }
+    );
+    // A tenth of a second of speech at full height, played over the
+    // next slice the mic hears.
+    let speech: Vec<u8> = std::iter::repeat_n(8192i16.to_le_bytes(), SPEAK_RATE as usize / 10)
+        .flatten()
+        .collect();
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Speaking
+        }
+    );
+    for _ in 0..(audio::MIC_RATE as usize / 10).div_ceil(MIC_FRAME) {
+        run.mic(4000).await;
+    }
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Levels {
+            mic: loud,
+            voice: crate::levels::TOP
+        }
+    );
+    // Muted, the meter is not told.
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    loop {
+        match run.seen().await {
+            ToWindow::State {
+                state: State::Muted,
+            } => break,
+            ToWindow::Levels { .. } | ToWindow::Said { .. } | ToWindow::State { .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    for _ in 0..20 {
+        run.mic(0).await;
+    }
+    // Nothing was told while muted: the next frame is the mic opening.
+    run.window.send(FromWindow::Mute { on: false }).unwrap();
+    assert!(matches!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening | State::Speaking
+        }
+    ));
 }

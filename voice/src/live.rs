@@ -17,7 +17,8 @@
 use crate::audio::{self, AudioLink, FromAudio, SPEAK_RATE, ToAudio};
 use crate::devices::Rate;
 use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
-use crate::session::Outcome;
+use crate::levels::Meter;
+use crate::session::{Outcome, open};
 use crate::sonic::Failure;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -201,6 +202,8 @@ pub struct Live {
     /// to track: GPT-Live marks no end of what it says.
     played_by: Instant,
     shown: Option<State>,
+    /// The window's meter: what the mic heard and the speech as played.
+    meter: Meter,
 }
 
 impl Live {
@@ -228,6 +231,7 @@ impl Live {
             speaking: false,
             played_by: Instant::now(),
             shown: None,
+            meter: Meter::default(),
         }
     }
 
@@ -242,6 +246,10 @@ impl Live {
             (false, false) => State::Listening,
         };
         if self.shown != Some(state) {
+            // The mic opening: the window's meter starts from silence.
+            if open(state) && !self.shown.is_some_and(open) {
+                self.meter.quiet();
+            }
             self.shown = Some(state);
             self.tell(ToWindow::State { state });
         }
@@ -379,6 +387,13 @@ impl Live {
                                     .unwrap_or_else(|_| Err(Failure::new("network", "connecting timed out")))
                             }));
                         }
+                        // The meter's levels, told only while the mic is
+                        // open and only as they change.
+                        if let Some(levels) = self.meter.heard(&frame)
+                            && self.shown.is_some_and(open)
+                        {
+                            self.tell(ToWindow::Levels { mic: levels.mic, voice: levels.voice });
+                        }
                         if self.muted {
                             continue;
                         }
@@ -489,6 +504,7 @@ impl Live {
                 let samples = audio::from_bytes(&bytes);
                 let length = Duration::from_secs_f64(samples.len() as f64 / SPEAK_RATE as f64);
                 self.played_by = self.played_by.max(Instant::now()) + length;
+                self.meter.speak(&samples);
                 let _ = self.audio.to.send(ToAudio::Speak(samples));
                 if !self.speaking {
                     self.speaking = true;

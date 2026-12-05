@@ -13,6 +13,7 @@
 use crate::audio::{self, AudioLink, FromAudio, MIC_FRAME, ToAudio};
 use crate::events;
 use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
+use crate::levels::Meter;
 use crate::sonic::{Connection, Down, Endpoint, Failure};
 use base64::Engine;
 use serde_json::Value;
@@ -98,6 +99,8 @@ pub struct Session {
     speaking: bool,
     shown: Option<State>,
     last_said: Instant,
+    /// The window's meter: what the mic heard and the speech as played.
+    meter: Meter,
 }
 
 /// How a session ended.
@@ -136,6 +139,7 @@ impl Session {
             speaking: false,
             shown: None,
             last_said: Instant::now(),
+            meter: Meter::default(),
         }
     }
 
@@ -155,6 +159,10 @@ impl Session {
             (false, false) => State::Listening,
         };
         if self.shown != Some(state) {
+            // The mic opening: the window's meter starts from silence.
+            if open(state) && !self.shown.is_some_and(open) {
+                self.meter.quiet();
+            }
             self.shown = Some(state);
             self.tell(ToWindow::State { state });
         }
@@ -355,6 +363,13 @@ impl Session {
                             true => vec![0; frame.len()],
                             false => frame,
                         };
+                        // The meter's levels, told only while the mic is
+                        // open and only as they change.
+                        if let Some(levels) = self.meter.heard(&frame)
+                            && self.shown.is_some_and(open)
+                        {
+                            self.tell(ToWindow::Levels { mic: levels.mic, voice: levels.voice });
+                        }
                         if let Some(live) = &current {
                             Self::send_mic(live, &frame);
                         }
@@ -535,10 +550,9 @@ impl Session {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(content) {
-                    let _ = self
-                        .audio
-                        .to
-                        .send(ToAudio::Speak(audio::from_bytes(&bytes)));
+                    let samples = audio::from_bytes(&bytes);
+                    self.meter.speak(&samples);
+                    let _ = self.audio.to.send(ToAudio::Speak(samples));
                 }
                 if !self.speaking {
                     self.speaking = true;
@@ -613,6 +627,7 @@ impl Session {
 
     fn barge_in(&mut self) {
         let _ = self.audio.to.send(ToAudio::Flush);
+        self.meter.flush();
         if self.speaking {
             self.speaking = false;
             self.show();
@@ -624,6 +639,11 @@ impl Session {
 enum Spoke {
     No,
     Started,
+}
+
+/// Whether the mic is open in `state`: the meter is drawn.
+pub fn open(state: State) -> bool {
+    matches!(state, State::Listening | State::Speaking)
 }
 
 fn str_of(body: &Value, key: &str) -> String {

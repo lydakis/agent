@@ -13,6 +13,7 @@ mod devices;
 mod events;
 mod eventstream;
 mod frames;
+mod levels;
 mod live;
 mod lock;
 mod session;
