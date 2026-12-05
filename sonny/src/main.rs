@@ -2090,7 +2090,7 @@ async fn read_status_of(
                 _ => Seen::default(),
             },
             _ => Seen {
-                ask,
+                asks: Vec::from_iter(ask),
                 ..Default::default()
             },
         };
@@ -2098,7 +2098,7 @@ async fn read_status_of(
         // its runs; or its last turn closed it, read before the listing.
         let itself = seen.itself && ran_status == Some("completed");
         let resolved = itself || resolved::done(bot.closed, running);
-        let open = seen.ask.clone();
+        let open = seen.asks.first().cloned();
         // Whether the store's follow of every project has it waiting on
         // the person (a call held or a question open), where it is asked:
         // it says so in place of its history and the calls listed.
@@ -2117,7 +2117,7 @@ async fn read_status_of(
             let calls = (view.approvals.iter()).filter_map(|call| needs::Held::listed(name, call));
             needs.held(calls.collect(), |bot| bot == name);
         }
-        needs.asked(name, ask.clone().filter(|_| !resolved));
+        needs.asked(name, Vec::from_iter(ask.clone().filter(|_| !resolved)));
         read.push(name.to_owned());
         // One not read yet says nothing of its question.
         if !running && !(stale && view.fill) {
@@ -9178,10 +9178,10 @@ impl Fleet {
             .collect()
     }
 
-    /// The question `bot`'s history has open, unless the task is done:
+    /// The questions `bot`'s history has open, unless the task is done:
     /// closed by itself in that turn, or closed since, with no turn of its
     /// opening it again, as `/status` files it.
-    fn open_ask(&self, bot: &str, seen: needs::Seen) -> Option<asks::Ask> {
+    fn open_asks(&self, bot: &str, seen: needs::Seen) -> Vec<asks::Ask> {
         let running = self.activity.get(bot) == Some(&status::WORKING);
         seen.open(self.closed.contains(bot), running)
     }
@@ -9266,8 +9266,8 @@ impl Fleet {
             if self.needs.stirred(&bot) != stirred {
                 continue;
             }
-            let ask = self.open_ask(&bot, seen);
-            self.needs.asked(&bot, ask);
+            let asks = self.open_asks(&bot, seen);
+            self.needs.asked(&bot, asks);
             self.scanned.remove(&bot);
             let waits = self.needs.waits(&bot);
             self.settle(&bot, waits);
@@ -9277,8 +9277,8 @@ impl Fleet {
             && self.below(&bot)
             && !self.needs.unsure(&bot)
         {
-            let ask = self.open_ask(&bot, seen);
-            self.needs.asked(&bot, ask);
+            let asks = self.open_asks(&bot, seen);
+            self.needs.asked(&bot, asks);
             self.scanned.insert(bot.clone(), head);
             self.settle(&bot, false);
         }
@@ -9679,7 +9679,7 @@ impl Fleet {
                     self.closed.insert(bot.to_owned());
                     // At rest, it is done: what it asked waits on nobody.
                     if self.activity.get(bot) != Some(&status::WORKING) {
-                        self.needs.asked(bot, None);
+                        self.needs.asked(bot, Vec::new());
                         let waits = self.needs.waits(bot);
                         self.settle(bot, waits);
                     }
@@ -23719,7 +23719,9 @@ impl App {
             return Some(ask.key());
         }
         let ask = match &self.other_projects {
-            Some((open, _)) => open.waiting.borrow().asks.get(&self.bot).cloned(),
+            Some((open, _)) => {
+                (open.waiting.borrow().asks.get(&self.bot)).and_then(|asks| asks.first().cloned())
+            }
             None => None,
         }
         .or_else(|| {
@@ -24744,7 +24746,7 @@ impl App {
             match had.into_iter().flatten().find(|(at, _)| *at == turn) {
                 Some((_, seen)) => {
                     read.insert(name.to_owned(), (turn, seen.clone()));
-                    if seen.clone().open(false, false).is_some() {
+                    if !seen.clone().open(false, false).is_empty() {
                         open.push((name.to_owned(), turn));
                     }
                 }
@@ -24804,7 +24806,7 @@ impl App {
             match told.try_recv() {
                 Ok((name, turn, Some(seen))) => {
                     if let Some(picker) = &mut self.agents
-                        && seen.open(false, false).is_some()
+                        && !seen.open(false, false).is_empty()
                     {
                         picker.asks(&name, turn);
                     }
@@ -27286,8 +27288,12 @@ impl App {
         // Every open question counts, not each agent once: an agent's past
         // its first, as many as this window lists of its, or as the
         // store's one follow read them.
-        let read = (self.other_projects.as_ref())
-            .map(|(open, _)| open.waiting.borrow().more.clone())
+        let read: HashMap<String, usize> = (self.other_projects.as_ref())
+            .map(|(open, _)| {
+                (open.waiting.borrow().asks.iter())
+                    .map(|(bot, asks)| (bot.clone(), asks.len() - 1))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut more: HashMap<&str, usize> = HashMap::new();
         for ask in &self.asks {
@@ -30516,11 +30522,11 @@ mod tests {
         let call = json!({"type": "function_call", "name": "ask", "call_id": "c2",
             "turn": 2, "arguments": arguments.to_string()});
         let question = needs::Seen {
-            ask: asks::open(&[call]),
+            asks: asks::opens(&[call]),
             turn: Some(2),
             ..Default::default()
         };
-        assert!(question.ask.is_some());
+        assert!(!question.asks.is_empty());
         app.asks_seen.insert("notes".into(), (2, question));
         app.input.set("/switch");
         app.submit().await;
@@ -30548,7 +30554,7 @@ mod tests {
         // And kept, so the next list reads none of them again.
         let kept = kept_seen(&app.store(), app.client.identity());
         assert_eq!(kept["blog.lead"].0, 4);
-        assert!(kept["blog.lead"].1.ask.is_some());
+        assert!(!kept["blog.lead"].1.asks.is_empty());
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -42025,7 +42031,7 @@ mod tests {
                 ("shop.fix".to_owned(), vec!["shop.lead".to_owned()]),
             ]
             .into();
-            shared.asks = [("calc.changelog".to_owned(), ask)].into();
+            shared.asks = [("calc.changelog".to_owned(), vec![ask])].into();
         });
         app.elsewhere_tick();
         assert!(app.other_projects.is_some());
@@ -42066,8 +42072,8 @@ mod tests {
             ]
             .into();
             shared.asks = [
-                ("calc.changelog".to_owned(), ask("q1", "Tag 3.0.0?")),
-                ("shop.fix".to_owned(), ask("q2", "Ship it?")),
+                ("calc.changelog".to_owned(), vec![ask("q1", "Tag 3.0.0?")]),
+                ("shop.fix".to_owned(), vec![ask("q2", "Ship it?")]),
             ]
             .into();
         });
@@ -42128,6 +42134,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 
+    /// A lead followed with several questions open shows every one, each
+    /// card drawn once: a new one comes in beside them, and one answered
+    /// elsewhere goes alone. The footer counts them as this window's.
+    #[tokio::test]
+    async fn every_open_question_of_a_followed_lead_pins_each_drawn_once() {
+        let store = std::env::temp_dir()
+            .join(format!("sonny-hoist-every-{}", std::process::id()))
+            .join("store.sqlite");
+        let subs = crate::lookout::subs::dir(&store);
+        std::fs::create_dir_all(&subs).unwrap();
+        std::fs::write(
+            subs.join("top.lead.json"),
+            json!({"subscriptions": [{"name": "shop", "agents": ["shop.lead"]}]}).to_string(),
+        )
+        .unwrap();
+        let (client, _events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut app = app(client);
+        app.options.store = store.clone();
+        app.bot = "top.lead".into();
+        app.project = Some("top".into());
+        let (open, tell) = elsewhere::Elsewhere::told("top");
+        app.other_projects = Some((open, Instant::now()));
+        let ask = |turn: i64, question: &str| {
+            asks::call(&asks::id(turn, "q"), &json!({"question": question})).unwrap()
+        };
+        let tell_asks = |asks: Vec<asks::Ask>| {
+            tell.send_modify(|shared| {
+                shared.order = [("top".to_owned(), 0), ("shop".to_owned(), 1)].into();
+                shared.agents = vec![(1, "shop".into(), "shop.lead".into())];
+                shared.asks = [("shop.lead".to_owned(), asks)].into();
+            })
+        };
+        let pinned = |app: &App| -> Vec<String> {
+            (app.asks.iter()).map(|ask| ask.question.clone()).collect()
+        };
+        tell_asks(vec![ask(2, "Ship it?"), ask(3, "Tag it?")]);
+        app.pin_task_asks();
+        assert_eq!(pinned(&app), ["Ship it?", "Tag it?"]);
+        assert_eq!(app.card_count, 2);
+        let text = app.footer(100).0.to_string();
+        assert!(text.ends_with("? 2") && !text.contains('←'), "{text}");
+        tell_asks(vec![
+            ask(2, "Ship it?"),
+            ask(3, "Tag it?"),
+            ask(4, "Pin it?"),
+        ]);
+        app.pin_task_asks();
+        assert_eq!(pinned(&app), ["Ship it?", "Tag it?", "Pin it?"]);
+        assert_eq!(app.card_count, 3);
+        tell_asks(vec![ask(3, "Tag it?"), ask(4, "Pin it?")]);
+        app.pin_task_asks();
+        assert_eq!(pinned(&app), ["Tag it?", "Pin it?"]);
+        assert_eq!(app.card_count, 3);
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
     /// With no multiplexer and nothing tracked, a call a task's helper
     /// holds for the person is raised in the lead's window from the store's
     /// one follow, and let go once it no longer waits.
@@ -42173,12 +42235,12 @@ mod tests {
         let ask = asks::call("q1", &json!({"question": "Ship it?", "why": "w",
             "options": [{"label": "Yes", "explanation": "e"}, {"label": "No", "explanation": "e"}]}))
             .unwrap();
-        fleet.needs.asked("shop.ask", Some(ask));
+        fleet.needs.asked("shop.ask", vec![ask]);
         // Another project's, not followed, stays its own.
         let other = asks::call("q2", &json!({"question": "Other?", "why": "w",
             "options": [{"label": "Yes", "explanation": "e"}, {"label": "No", "explanation": "e"}]}))
             .unwrap();
-        fleet.needs.asked("calc.ask", Some(other));
+        fleet.needs.asked("calc.ask", vec![other]);
         let mut app = app(client);
         app.bot = "home.lead".into();
         app.fleet = Some(fleet);
@@ -42307,7 +42369,7 @@ mod tests {
         app.pin_task_asks();
         assert!(app.asks.is_empty());
         let fleet = app.fleet.as_mut().unwrap();
-        fleet.needs.asked("calc.ask", None);
+        fleet.needs.asked("calc.ask", Vec::new());
         app.pin_task_asks();
         assert!(app.asks.is_empty());
         assert_eq!(app.task_answers.len(), 1);
@@ -42317,7 +42379,7 @@ mod tests {
         let own = asks::call(&asks::id(5, "c9"), &json!({"question": "Tag it?"})).unwrap();
         app.asks = vec![own];
         let fleet = app.fleet.as_mut().unwrap();
-        fleet.needs.asked("calc.ask", Some(ask.clone()));
+        fleet.needs.asked("calc.ask", vec![ask.clone()]);
         app.pin_task_asks();
         let order: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(order, ["ask:2/q1", "ask:5/c9"]);
@@ -42329,7 +42391,7 @@ mod tests {
         let fleet = app.fleet.as_mut().unwrap();
         fleet.lineage.insert("calc.fork".into());
         let older = asks::call(&asks::id(1, "q0"), &json!({"question": "Older?"}));
-        fleet.needs.asked("calc.fork", older);
+        fleet.needs.asked("calc.fork", Vec::from_iter(older));
         app.pin_task_asks();
         let order: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(order, ["ask:1/q0", "ask:2/q1"]);
@@ -42338,7 +42400,7 @@ mod tests {
         // A fork asks under its source's id: each is pinned, and each
         // answered alone, by the id its own window answers.
         let fleet = app.fleet.as_mut().unwrap();
-        fleet.needs.asked("calc.fork", Some(ask));
+        fleet.needs.asked("calc.fork", vec![ask]);
         app.pin_task_asks();
         let pinned: Vec<String> = app.asks.iter().map(asks::Ask::key).collect();
         assert_eq!(pinned, ["@calc.ask/ask:2/q1", "@calc.fork/ask:2/q1"]);
@@ -42412,7 +42474,7 @@ mod tests {
         assert_eq!(app.answered.unsettled(), unsettled);
         // The task took it: the fleet reads it closed.
         let fleet = app.fleet.as_mut().unwrap();
-        fleet.needs.asked("calc.ask", None);
+        fleet.needs.asked("calc.ask", Vec::new());
         app.pin_task_asks();
         assert!(app.asks.is_empty());
         // Its question closed, its answer is still read until the task
@@ -42940,7 +43002,8 @@ mod tests {
         app.bot = "calc.lead".into();
         app.width = 80;
         let ask = asks::call(&asks::id(2, "q1"), &json!({"question": "Ship it?"}));
-        app.task_needs.asked("calc.ask", ask.clone());
+        app.task_needs
+            .asked("calc.ask", Vec::from_iter(ask.clone()));
         // Not a task this window tracks: nothing pinned.
         app.pin_task_asks();
         assert!(app.asks.is_empty());
@@ -43578,10 +43641,10 @@ mod tests {
                 (0, "calc".into(), "calc.web".into()),
                 (1, "shop".into(), "shop.lead".into()),
             ],
-            more: [
-                ("calc.lead".to_owned(), 1),
-                ("calc.web".to_owned(), 1),
-                ("shop.lead".to_owned(), 2),
+            asks: [
+                ("calc.lead".to_owned(), vec![ask("ask:2/o1", None); 2]),
+                ("calc.web".to_owned(), vec![ask("ask:2/w1", None); 2]),
+                ("shop.lead".to_owned(), vec![ask("ask:2/s1", None); 3]),
             ]
             .into(),
             ..Default::default()
@@ -45127,7 +45190,7 @@ mod tests {
         tell.send_modify(|shared| {
             shared.order = [("shop".to_owned(), 0)].into();
             shared.agents = vec![(0, "shop".to_owned(), "shop.lead".to_owned())];
-            shared.asks = [("shop.lead".to_owned(), ask)].into();
+            shared.asks = [("shop.lead".to_owned(), vec![ask])].into();
         });
         let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
         app.draw(&mut terminal).unwrap();

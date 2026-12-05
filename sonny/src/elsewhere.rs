@@ -182,13 +182,10 @@ pub struct Shared {
     pub agents: Vec<(usize, String, String)>,
     /// Each agent of `agents`, with the agents above it ([`above`]).
     pub above: BTreeMap<String, Vec<String>>,
-    /// Each agent of `agents` with a question open, and the question
-    /// whole, as the window that answers it shows it.
-    pub asks: BTreeMap<String, crate::asks::Ask>,
-    /// Each agent of `asks` with more questions open than that one, and
-    /// how many more.
-    #[serde(default)]
-    pub more: BTreeMap<String, usize>,
+    /// Each agent of `agents` with a question open, and every question
+    /// it has open, oldest first, whole, as the window that answers it
+    /// shows it.
+    pub asks: BTreeMap<String, Vec<crate::asks::Ask>>,
     /// The calls held for the person: each agent's, its turn and the call.
     pub calls: BTreeSet<(String, i64, String)>,
 }
@@ -230,7 +227,7 @@ impl Shared {
     ) -> impl Iterator<Item = (&'a str, &'a crate::asks::Ask)> {
         (self.asks.iter())
             .filter(move |(bot, _)| self.is_below(bot, window, follows))
-            .map(|(bot, ask)| (bot.as_str(), ask))
+            .flat_map(|(bot, asks)| asks.iter().map(move |ask| (bot.as_str(), ask)))
     }
 
     /// Whether `bot`, one of `agents`, is below `window`: `window` is
@@ -374,9 +371,9 @@ fn beside(store: &Path) -> (PathBuf, PathBuf) {
         path.push(end);
         PathBuf::from(path)
     };
-    let lock = at(".asks.lock");
-    let told =
-        agent_client::socket::default_socket(&at(".asks")).unwrap_or_else(|_| at(".asks.sock"));
+    let lock = at(".open-asks.lock");
+    let told = agent_client::socket::default_socket(&at(".open-asks"))
+        .unwrap_or_else(|_| at(".open-asks.sock"));
     (lock, told)
 }
 
@@ -1361,12 +1358,10 @@ fn tell_waiting(
     let above = (agents.iter())
         .map(|(_, _, bot)| (bot.clone(), above(bot, made_by, order)))
         .collect();
-    let asks = (needs.asks())
-        .map(|(bot, ask)| (bot.to_owned(), ask.clone()))
-        .collect();
-    let more = (needs.more())
-        .map(|(bot, more)| (bot.to_owned(), more))
-        .collect();
+    let mut asks: BTreeMap<String, Vec<crate::asks::Ask>> = BTreeMap::new();
+    for (bot, ask) in needs.asks() {
+        asks.entry(bot.to_owned()).or_default().push(ask.clone());
+    }
     let calls = (needs.calls())
         .map(|(bot, turn, call)| (bot.to_owned(), turn, call.to_owned()))
         .collect();
@@ -1375,7 +1370,6 @@ fn tell_waiting(
         agents,
         above,
         asks,
-        more,
         calls,
     };
     if *tell.borrow() == shared {
@@ -1633,11 +1627,14 @@ mod tests {
             ]
             .into(),
             asks: [
-                ("shop.fix.tests".to_owned(), ask("Which suite?")),
-                ("shop.fix".to_owned(), ask("Which fix?")),
-                ("calc.add".to_owned(), ask("Round?")),
-                ("calc.lead".to_owned(), ask("Which release?")),
-                ("top.lead".to_owned(), ask("Own?")),
+                ("shop.fix.tests".to_owned(), vec![ask("Which suite?")]),
+                ("shop.fix".to_owned(), vec![ask("Which fix?")]),
+                ("calc.add".to_owned(), vec![ask("Round?")]),
+                (
+                    "calc.lead".to_owned(),
+                    vec![ask("Which release?"), ask("Tag it?")],
+                ),
+                ("top.lead".to_owned(), vec![ask("Own?")]),
             ]
             .into(),
             ..Default::default()
@@ -1651,14 +1648,33 @@ mod tests {
         assert_eq!(below("shop.lead", &[]), ["shop.fix", "shop.fix.tests"]);
         assert_eq!(below("shop.fix", &[]), ["shop.fix.tests"]);
         assert!(below("shop.fix.tests", &[]).is_empty());
-        // A lead followed: its own question too, and its tasks'.
+        // A lead followed: its own questions too, every one, and its
+        // tasks'.
+        let calc = ["calc.lead".to_owned()];
+        let questions: Vec<&str> = (shared.below("top.lead", &calc))
+            .map(|(_, ask)| ask.question.as_str())
+            .collect();
         assert_eq!(
-            below("top.lead", &["calc.lead".to_owned()]),
-            ["calc.add", "calc.lead", "shop.fix", "shop.fix.tests"]
+            questions,
+            [
+                "Round?",
+                "Which release?",
+                "Tag it?",
+                "Which fix?",
+                "Which suite?"
+            ]
         );
         assert_eq!(below("calc.lead", &[]), ["calc.add"]);
         assert!(shared.is_below("calc.add", "top.lead", &["calc.lead".to_owned()]));
         assert!(!shared.is_below("top.lead", "top.lead", &[]));
+        // The follow tells every question an agent has open, oldest first.
+        let mut needs = needs::Needs::default();
+        needs.asked("calc.lead", vec![ask("Which release?"), ask("Tag it?")]);
+        let (tell, told) = watch::channel(Shared::default());
+        tell_waiting(&needs, &HashMap::new(), &Makers::default(), &tell);
+        let told = told.borrow();
+        assert_eq!(told.asks.len(), 1);
+        assert_eq!(told.asks["calc.lead"], shared.asks["calc.lead"]);
     }
 
     /// The socket the others hear on fits a Unix socket's address, however
@@ -1667,13 +1683,22 @@ mod tests {
     fn the_shared_socket_fits_beside_a_long_store() {
         let short = std::env::temp_dir().join("s/state.sqlite");
         let (lock, told) = beside(&short);
-        assert!(lock.to_string_lossy().ends_with("state.sqlite.asks.lock"));
-        assert!(told.to_string_lossy().ends_with("state.sqlite.asks.sock"));
+        assert!(
+            lock.to_string_lossy()
+                .ends_with("state.sqlite.open-asks.lock")
+        );
+        assert!(
+            told.to_string_lossy()
+                .ends_with("state.sqlite.open-asks.sock")
+        );
         let long = std::env::temp_dir()
             .join("a".repeat(120))
             .join("state.sqlite");
         let (lock, told) = beside(&long);
-        assert!(lock.to_string_lossy().ends_with("state.sqlite.asks.lock"));
+        assert!(
+            lock.to_string_lossy()
+                .ends_with("state.sqlite.open-asks.lock")
+        );
         assert!(
             std::os::unix::net::SocketAddr::from_pathname(&told).is_ok(),
             "{told:?}"
@@ -2604,7 +2629,7 @@ mod tests {
             .borrow()
             .asks
             .get("site.fix")
-            .map(|ask| ask.id.clone());
+            .map(|asks| asks[0].id.clone());
         assert_eq!(told.as_deref(), Some("ask:8/q1"));
         // Read mid-turn, so kept for no other window.
         assert!(!crate::kept_seen(&store, None).contains_key("site.fix"));
@@ -2677,7 +2702,7 @@ mod tests {
         assert!(needs.waits("site.fix"));
         assert!(!done_with(&narrow, &needs));
         assert_eq!(needs.due().len(), 1);
-        needs.asked("site.fix", None);
+        needs.asked("site.fix", Vec::new());
         assert!(done_with(&narrow, &needs));
     }
 
