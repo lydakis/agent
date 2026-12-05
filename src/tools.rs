@@ -666,6 +666,228 @@ pub fn is_digest(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// A tool set: a list of tool definitions a client declares once under a
+/// name (`declare_set`), which every bot that names it follows. Stored by
+/// the list's digest, as a bot's own list is, and whether a bot made by
+/// one that follows it follows it too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSet {
+    pub tools: ToolList,
+    pub inherit: bool,
+}
+/// Every tool set the daemon holds, by name.
+#[derive(Debug, Clone, Default)]
+pub struct Sets(pub HashMap<Box<str>, ToolSet>);
+impl Sets {
+    pub fn get(&self, name: &str) -> Option<&ToolSet> {
+        self.0.get(name)
+    }
+    /// The bytes of every set's tools and name, as a record shows them:
+    /// at most what a bot that follows them all shows of them.
+    pub fn bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|(name, set)| name.len() + 3 + set.tools.json().map_or(0, str::len))
+            .sum()
+    }
+}
+/// Which of the client tools it could have a bot takes: every one, as
+/// when it names none; all but those named (`{"remove": [...]}`); or
+/// exactly those named (`[...]`), so tools added later do not reach it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Select {
+    Only(Vec<String>),
+    Remove(Removed),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Removed {
+    pub remove: Vec<String>,
+}
+impl Select {
+    /// Whether it lets the bot have the tool named `name`.
+    pub fn takes(&self, name: &str) -> bool {
+        match self {
+            Select::Only(names) => names.iter().any(|n| n == name),
+            Select::Remove(Removed { remove }) => !remove.iter().any(|n| n == name),
+        }
+    }
+}
+/// What a bot's client chose of the client tools: the sets it follows, by
+/// name and in order, and which of what those and its own list give it
+/// it takes. Kept on the bot by name, resolved against the sets each time
+/// the bot is read, so a set's change reaches it with no write to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select: Option<Select>,
+}
+impl Choice {
+    /// It names no set and selects nothing: the bot has its own list.
+    pub fn is_empty(&self) -> bool {
+        self.sets.is_empty() && self.select.is_none()
+    }
+    /// As the store keeps it: nothing for none.
+    pub fn stored(&self) -> Result<Option<String>> {
+        Ok((!self.is_empty())
+            .then(|| serde_json::to_string(self))
+            .transpose()?)
+    }
+    pub fn from_stored(stored: Option<&str>) -> Result<Self> {
+        match stored {
+            None => Ok(Self::default()),
+            Some(text) => serde_json::from_str(text).map_err(|_| Error::new("store_corrupt")),
+        }
+    }
+    /// The names it gives are names: a set's as `declare_set` takes it and
+    /// a tool's as `declare` takes it. Whether any exists is not asked: a
+    /// name is kept, and gives nothing until it does. Together they take
+    /// at most `DECLARED_BYTES`, as a declared list does, so the bot's
+    /// record and events stay small.
+    pub fn validate(&self) -> Result<()> {
+        if serde_json::to_vec(self)?.len() > DECLARED_BYTES {
+            return fail_with(
+                "invalid_choice",
+                format!("a choice's sets and selection may take up to {DECLARED_BYTES} bytes"),
+            );
+        }
+        for set in &self.sets {
+            set_name(set)?;
+        }
+        if self
+            .sets
+            .iter()
+            .enumerate()
+            .any(|(i, set)| self.sets[..i].contains(set))
+        {
+            return fail_with("invalid_choice", "a set is named twice");
+        }
+        let names = match &self.select {
+            None => return Ok(()),
+            Some(Select::Only(names)) => names,
+            Some(Select::Remove(Removed { remove })) => remove,
+        };
+        for name in names {
+            if !tool_name(name) {
+                return fail_with(
+                    "invalid_choice",
+                    format!("{name:?}: a name is 1 to 64 letters, digits, _ or -"),
+                );
+            }
+        }
+        Ok(())
+    }
+    /// The digests its resolution depends on, with its own list's and its
+    /// selection: equal keys resolve to the same tools, whenever read.
+    fn key(&self, sets: &Sets, own: &ToolList) -> String {
+        let mut key = String::new();
+        for name in &self.sets {
+            key.push_str(
+                sets.get(name)
+                    .and_then(|set| set.tools.digest())
+                    .unwrap_or("-"),
+            );
+            key.push(',');
+        }
+        key.push_str(own.digest().unwrap_or("-"));
+        if let Some(select) = &self.select {
+            key.push_str(&serde_json::to_string(select).unwrap_or_default());
+        }
+        key
+    }
+    /// The sets it names that the daemon holds none of now.
+    pub fn missing(&self, sets: &Sets) -> Vec<String> {
+        (self.sets.iter())
+            .filter(|name| sets.get(name).is_none())
+            .cloned()
+            .collect()
+    }
+    /// The client tools a bot with this choice and `own`, its own list,
+    /// has: each named set's tools in order, then its own, a later tool
+    /// of the same name replacing an earlier one where it stood, then its
+    /// selection. A set it names that is not held gives nothing. `memo`
+    /// keeps what each key resolved to.
+    pub fn resolve(
+        &self,
+        sets: &Sets,
+        own: &ToolList,
+        memo: &std::sync::Mutex<HashMap<Box<str>, ToolList>>,
+    ) -> Result<ToolList> {
+        if self.is_empty() {
+            return Ok(own.clone());
+        }
+        let key = self.key(sets, own);
+        if let Some(found) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&*key) {
+            return Ok(found.clone());
+        }
+        let mut tools: Vec<Declared> = Vec::new();
+        let named = (self.sets.iter())
+            .filter_map(|name| sets.get(name))
+            .flat_map(|set| set.tools.iter());
+        for tool in named.chain(own.iter()) {
+            match tools.iter_mut().find(|held| held.name == tool.name) {
+                Some(held) => *held = tool.clone(),
+                None => tools.push(tool.clone()),
+            }
+        }
+        if let Some(select) = &self.select {
+            tools.retain(|tool| select.takes(&tool.name));
+        }
+        let list = ToolList::new(tools)?;
+        let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if memo.len() >= RESOLVED {
+            memo.clear();
+        }
+        memo.insert(key.into(), list.clone());
+        Ok(list)
+    }
+}
+/// The most resolved lists kept: each is a pointer to a list in use, so a
+/// fleet of a few choices resolves each once.
+const RESOLVED: usize = 4096;
+/// Whether `name` is a tool's name: 1 to 64 letters, digits, `_` or `-`.
+pub fn tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+/// A set's name: 1 to 64 letters, digits, `_`, `-` or `.`.
+pub fn set_name(name: &str) -> Result<()> {
+    let named = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if !named {
+        return fail_with(
+            "invalid_choice",
+            format!("{name:?}: a set's name is 1 to 64 letters, digits, _, - or ."),
+        );
+    }
+    Ok(())
+}
+
+/// A set's tools pass on as the set does, by its `inherit`: none carries
+/// a count of its own, which a set followed by every generation could not
+/// keep.
+pub fn set_tools(tools: &ToolList) -> Result<()> {
+    if let Some(tool) = tools.iter().find(|tool| !tool.inherit.is_all()) {
+        return fail_with(
+            "invalid_declare",
+            format!(
+                "{}: a set's tools pass on as the set does (its inherit), not each by its own",
+                tool.name
+            ),
+        );
+    }
+    Ok(())
+}
 /// The most tools a bot may have declared, and the most bytes they take.
 pub const MAX_DECLARED: usize = 32;
 pub const DECLARED_BYTES: usize = 64 * 1024;
@@ -5751,6 +5973,101 @@ async fn shell(
 
 #[cfg(test)]
 mod tests {
+    fn defined(name: &str, description: &str) -> Declared {
+        serde_json::from_value(json!({"name":name,"description":description,
+            "parameters":{"type":"object"}}))
+        .unwrap()
+    }
+    fn held(tools: &[(&str, &str)]) -> ToolList {
+        ToolList::new(tools.iter().map(|(n, d)| defined(n, d)).collect()).unwrap()
+    }
+    fn names(list: &ToolList) -> Vec<(&str, &str)> {
+        list.iter()
+            .map(|tool| (tool.name.as_str(), tool.description.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_choice_resolves_its_sets_in_order_then_its_own_then_its_selection() {
+        let memo = std::sync::Mutex::new(HashMap::new());
+        let mut sets = Sets::default();
+        for (name, tools) in [
+            ("a", &[("x", "a"), ("y", "a")][..]),
+            ("b", &[("x", "b"), ("z", "b")]),
+        ] {
+            sets.0.insert(
+                name.into(),
+                ToolSet {
+                    tools: held(tools),
+                    inherit: true,
+                },
+            );
+        }
+        let own = held(&[("y", "own"), ("w", "own")]);
+        // None chosen: its own list, the same list.
+        let none = Choice::default();
+        assert_eq!(none.resolve(&sets, &own, &memo).unwrap(), own);
+        let choice: Choice = serde_json::from_value(json!({"sets":["a","b","gone"]})).unwrap();
+        let all = choice.resolve(&sets, &own, &memo).unwrap();
+        assert_eq!(
+            names(&all),
+            [("x", "b"), ("y", "own"), ("z", "b"), ("w", "own")]
+        );
+        assert_eq!(choice.missing(&sets), ["gone"]);
+        // Kept once per key: the same pointer again.
+        assert!(std::ptr::eq(
+            &*choice.resolve(&sets, &own, &memo).unwrap(),
+            &*all
+        ));
+        let removed: Choice =
+            serde_json::from_value(json!({"sets":["a"],"select":{"remove":["y"]}})).unwrap();
+        assert_eq!(
+            names(&removed.resolve(&sets, &own, &memo).unwrap()),
+            [("x", "a"), ("w", "own")]
+        );
+        let exact: Choice =
+            serde_json::from_value(json!({"sets":["b"],"select":["w","nothing"]})).unwrap();
+        assert_eq!(
+            names(&exact.resolve(&sets, &own, &memo).unwrap()),
+            [("w", "own")]
+        );
+        // A set's change is a new key, never the old answer.
+        sets.0.get_mut("b").unwrap().tools = held(&[("z", "b2")]);
+        assert_eq!(
+            names(&exact.resolve(&sets, &own, &memo).unwrap()),
+            [("w", "own")]
+        );
+        assert_eq!(
+            names(&choice.resolve(&sets, &own, &memo).unwrap()),
+            [("x", "a"), ("y", "own"), ("z", "b2"), ("w", "own")]
+        );
+        // Names are names; whether one is held is not asked.
+        for bad in [
+            json!({"sets":["a b"]}),
+            json!({"sets":["a","a"]}),
+            json!({"select":["a b"]}),
+        ] {
+            let bad: Choice = serde_json::from_value(bad).unwrap();
+            assert_eq!(bad.validate().unwrap_err().code, "invalid_choice");
+        }
+        assert!(serde_json::from_value::<Choice>(json!({"select":{"only":["a"]}})).is_err());
+        // Its names together take at most what a declared list may.
+        let only = |names: &[String]| Choice {
+            sets: Vec::new(),
+            select: Some(Select::Only(names.to_vec())),
+        };
+        let size = |names: &[String]| serde_json::to_vec(&only(names)).unwrap().len();
+        let mut names: Vec<String> = Vec::new();
+        while size(&names) + 3 + 64 < DECLARED_BYTES {
+            names.push(format!("t{:049}", names.len()));
+        }
+        names.push("x".repeat(DECLARED_BYTES - size(&names) - 3));
+        assert_eq!(size(&names), DECLARED_BYTES);
+        assert!(only(&names).validate().is_ok());
+        names.last_mut().unwrap().push('x');
+        assert_eq!(only(&names).validate().unwrap_err().code, "invalid_choice");
+    }
+
     #[test]
     fn every_tool_is_a_step_unless_kept_direct_for_its_class() {
         // Every tool the daemon has: a tool new to it is a step or kept

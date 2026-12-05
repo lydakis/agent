@@ -44,6 +44,8 @@ fn binding(family: Family) -> Binding<'static> {
         gate: None,
         settings: Default::default(),
         declared: None,
+        sets: None,
+        select: None,
         request_id: None,
         starts_line: false,
         profile: None,

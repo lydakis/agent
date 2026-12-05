@@ -108,6 +108,18 @@ class ResponsesEndTurnTests(test_runtime.ModelFixture):
         created = client.request('create', bot='Lead', workspace=str(self.path), declare=[DONE])['result']
         self.assertTrue(created['declared'][0]['ends_turn'])
 
+    def test_a_marked_tool_a_set_gives_ends_the_turn_as_its_own_would(self):
+        client = self.client('echo')
+        refused = client.request('declare_set', set='bad', tools=[{k: v for k, v in DONE.items() if k != 'result'} | {'answered_by': 'sonny'}])
+        self.assertEqual(refused['error'], 'invalid_declare', refused)
+        client.request('declare_set', set='agent', tools=[DONE])
+        client.request('create', bot='Lead', workspace=str(self.path), sets=['agent'])
+        self.model.call_script = [('done_here', {})]
+        turn = client.request('submit', bot='Lead', request_id='1', prompt='script')['result']['message']
+        end, answer = ended(client, 'Lead', turn)
+        self.assertEqual((end['status'], end.get('ended_by_call')), ('completed', True), end)
+        self.assertEqual((answer['text'], len(requests(self.model))), ('', 1))
+
     def test_closing_itself_ends_the_turn_and_closing_another_does_not(self):
         client = self.client('echo,close_agent')
         lead = client.request('create', bot='shop.lead', workspace=str(self.path),

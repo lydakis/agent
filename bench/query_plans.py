@@ -8,7 +8,10 @@ are bounded by a window or one turn, or by one bot's descendants (`kin`,
 each step found by the `bots_maker` index), the `held` turns (each half
 found by the `turns_ready` or `turns_paced` index), and per-turn sorts over a turn's tool
 rows, plus schema metadata (`sqlite_sequence` holds one row per
-autoincrement table). Statements inside
+autoincrement table), the tool sets, read whole once at open: a row for
+each set a client declares, which no turn or bot adds to, and the sets kept
+for turns a set changed under (`turn_sets`): a row for each such turn
+still running, read at open and when a list is let go. Statements inside
 the one-time migration function are skipped. Exit
 status 1 when any runtime statement scans a table by an unindexed column.
 
@@ -41,7 +44,7 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{text_node}': ('',)}
 
 STRUCTURAL_SCANS = {'SCAN CONSTANT ROW', 'SCAN c', 'SCAN chain', 'SCAN held', 'SCAN kin', 'SCAN sqlite_master',
-                    'SCAN sqlite_sequence'}
+                    'SCAN sqlite_sequence', 'SCAN tool_sets', 'SCAN turn_sets'}
 
 
 def unpacked(name=''):
