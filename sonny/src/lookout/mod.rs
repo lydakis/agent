@@ -922,6 +922,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
         watchers: HashMap::new(),
         rewriting: HashSet::new(),
         early: Vec::new(),
+        agents_kept: Some(activity::Kept::read(&beside(&settings.store, ".sources"))),
     };
     let from = service.take_up();
     say(json!({"event": "watching", "pid": std::process::id(), "checkpoint": from}));
@@ -948,6 +949,9 @@ async fn serve(settings: Settings) -> Result<(), String> {
         // A daemon restarting is back within moments; one shut down is not,
         // and the client that starts the next daemon starts its lookout.
         if gone.get_or_insert_with(Instant::now).elapsed() >= GONE_AFTER {
+            if let Some(kept) = &mut service.agents_kept {
+                kept.flush(true);
+            }
             say(json!({"event": "daemon_gone"}));
             return Ok(());
         }
@@ -1107,6 +1111,9 @@ struct Service {
     /// stream is live, when they are the subscribers there are now, not
     /// ones the replay shows deleted and made again. At most `waiting`.
     early: Vec<sources::Said>,
+    /// What the lookouts heard of agents lately, kept by the agent source
+    /// to test a follow on; none keeps nothing.
+    agents_kept: Option<activity::Kept>,
 }
 
 /// Who made whom among the bots the daemon lists, kept as the listing
@@ -1120,6 +1127,10 @@ struct Made {
     by: HashMap<String, Vec<(String, bool)>>,
     /// The leads listed.
     leads: HashSet<String>,
+    /// Who made a task deleted while what it made is still listed: a
+    /// lineage keeps what that task made ([`Lookout::lineage_change`]),
+    /// so what is kept of those to test on names its maker too.
+    gone: HashMap<String, String>,
 }
 
 impl Made {
@@ -1131,7 +1142,27 @@ impl Made {
         made
     }
 
+    /// As listed again, with the tasks deleted before that are still
+    /// above something listed, however far up.
+    fn again(records: &HashMap<String, Value>, gone: HashMap<String, String>) -> Self {
+        let mut made = Made::of(records);
+        let mut next: Vec<&String> = (gone.keys())
+            .filter(|name| !records.contains_key(*name) && made.by.contains_key(*name))
+            .collect();
+        while let Some(name) = next.pop() {
+            if made.gone.contains_key(name) || records.contains_key(name) {
+                continue;
+            }
+            if let Some(by) = gone.get(name) {
+                made.gone.insert(name.clone(), by.clone());
+                next.push(by);
+            }
+        }
+        made
+    }
+
     fn add(&mut self, name: &str, record: &Value) {
+        self.gone.remove(name);
         if let Some(by) = record["created_by"].as_str() {
             let side = !record["expire_ms"].is_null();
             self.by
@@ -1145,7 +1176,8 @@ impl Made {
     }
 
     fn remove(&mut self, name: &str, record: &Value) {
-        if let Some(by) = record["created_by"].as_str()
+        let by = record["created_by"].as_str();
+        if let Some(by) = by
             && let Some(made) = self.by.get_mut(by)
         {
             made.retain(|(made, _)| made != name);
@@ -1153,7 +1185,26 @@ impl Made {
                 self.by.remove(by);
             }
         }
+        if let Some(by) = by
+            && record["expire_ms"].is_null()
+            && self.below(name)
+        {
+            self.gone.insert(name.to_owned(), by.to_owned());
+        }
+        // A deleted task nothing is below any more is let go, and so on up.
+        let mut at = by.map(str::to_owned);
+        while let Some(task) = at.take()
+            && !self.below(&task)
+        {
+            at = self.gone.remove(&task);
+        }
         self.leads.remove(name);
+    }
+
+    /// Whether anything is below `name`: a bot it made that is listed, or
+    /// a deleted one kept as above something listed.
+    fn below(&self, name: &str) -> bool {
+        self.by.contains_key(name) || self.gone.values().any(|by| by == name)
     }
 
     /// Every bot that one of `made` made, and what those made; side chats
@@ -1168,6 +1219,52 @@ impl Made {
             }
         }
     }
+}
+
+/// The agents whose tasks `bot` is among, nearest first: who made it, who
+/// made that, and on up, as a lineage grows ([`Made::grow`]): a side chat
+/// is no one's task, but what it made is its own. A task deleted while
+/// what it made runs on is among them still, as a lineage keeps it
+/// ([`Made::gone`]).
+fn tasks_above<'a>(
+    records: &'a HashMap<String, Value>,
+    made: &'a Made,
+    bot: &'a str,
+) -> Vec<String> {
+    let mut above: Vec<String> = Vec::new();
+    let mut at = bot;
+    loop {
+        let by = match records.get(at) {
+            Some(record) if record["expire_ms"].is_null() => record["created_by"].as_str(),
+            Some(_) => None,
+            None => made.gone.get(at).map(String::as_str),
+        };
+        let Some(by) = by else {
+            break;
+        };
+        if by == bot || above.iter().any(|seen| seen == by) {
+            break;
+        }
+        above.push(by.to_owned());
+        at = by;
+    }
+    above
+}
+
+/// The agents above `bot`, nearest first: who made it, who made that, and
+/// on up, as the daemon lists them, side chats too: as an answer rises
+/// ([`activity::rises`]).
+fn listed_makers(records: &HashMap<String, Value>, bot: &str) -> Vec<String> {
+    let mut above: Vec<String> = Vec::new();
+    let mut at = bot.to_owned();
+    while let Some(by) = (records.get(&at)).and_then(|record| record["created_by"].as_str()) {
+        if by == bot || above.iter().any(|seen| seen == by) {
+            break;
+        }
+        above.push(by.to_owned());
+        at = by.to_owned();
+    }
+    above
 }
 
 /// Where a lookout's answers from the daemon go: its subscriber, its own
@@ -1211,7 +1308,8 @@ impl Service {
         self.records = (bots.iter())
             .filter_map(|b| Some((b["name"].as_str()?.to_owned(), b.clone())))
             .collect();
-        self.made = Made::of(&self.records);
+        let gone = std::mem::take(&mut self.made.gone);
+        self.made = Made::again(&self.records, gone);
         let revisions = subs::revisions(&self.store);
         self.subscribers = subs::all(&self.store).into_iter().collect();
         // Bots deleted while it was away: their subscriptions end now, as
@@ -1579,13 +1677,20 @@ impl Service {
                         lookout.quiet_check(now);
                         lookout.flush();
                     }
+                    if let Some(kept) = &mut self.agents_kept {
+                        kept.flush(false);
+                    }
                 }
             }
             let names = touched.unwrap_or_else(|| self.lookouts.keys().cloned().collect());
+            let mut sampled = Vec::new();
             for name in names {
                 let Some(lookout) = self.lookouts.get_mut(&name) else {
                     continue;
                 };
+                for event in lookout.sampled.drain(..) {
+                    sampled.push((lookout.lead.clone(), event));
+                }
                 // Reads a dropped connection cut short start again, before
                 // any since, once it is live.
                 if lookout.live && !lookout.cut_short.is_empty() {
@@ -1611,6 +1716,7 @@ impl Service {
                     overdue.push((name, over));
                 }
             }
+            self.keep_agents(sampled);
             // Subscriptions whose `until` came between rereads end before
             // any note tells what they heard.
             if !overdue.is_empty() {
@@ -2339,22 +2445,38 @@ impl Service {
         }
     }
 
+    /// Hands what the lookouts heard of agents to the agent source to
+    /// keep, with who made whom as listed ([`tasks_above`]).
+    fn keep_agents(&mut self, heard: Vec<(String, sources::Event)>) {
+        let (records, made) = (&self.records, &self.made);
+        let sides = |bot: &str, above: &[String]| -> Vec<String> {
+            (std::iter::once(bot).chain(above.iter().map(String::as_str)))
+                .filter(|name| {
+                    (records.get(*name)).is_some_and(|record| !record["expire_ms"].is_null())
+                })
+                .map(str::to_owned)
+                .collect()
+        };
+        if let Some(kept) = &mut self.agents_kept {
+            kept.keep(heard, |bot, answer| {
+                let above = match answer {
+                    true => listed_makers(records, bot),
+                    false => tasks_above(records, made, bot),
+                };
+                let sides = match answer {
+                    true => sides(bot, &above),
+                    false => Vec::new(),
+                };
+                (above, sides)
+            });
+        }
+    }
+
     /// The agents above `bot`, nearest first: who made it, who made that,
     /// and on up, as the daemon lists them. Asked only for an event the
     /// agent source says rises ([`activity::rises`]).
     fn makers(&self, bot: &str) -> Vec<String> {
-        let mut above: Vec<String> = Vec::new();
-        let mut at = bot.to_owned();
-        while let Some(by) =
-            (self.records.get(&at)).and_then(|record| record["created_by"].as_str())
-        {
-            if by == bot || above.iter().any(|seen| seen == by) {
-                break;
-            }
-            above.push(by.to_owned());
-            at = by.to_owned();
-        }
-        above
+        listed_makers(&self.records, bot)
     }
 
     /// Each subscriber's own mark, from what its lookout holds now or what
@@ -2836,6 +2958,9 @@ struct Lookout {
     /// kept as told: reads cut short there are owed still, and a restart
     /// reads their events again.
     read_to: Option<i64>,
+    /// What it heard of the agent source since the service last took it,
+    /// before any filter, for the service to keep to test follows on.
+    sampled: Vec<sources::Event>,
     /// What the subscriber is to hear, oldest first.
     heard: Vec<sources::Heard>,
     /// How many of those wait at most (`sonny.lookout_waiting`), 0 for no
@@ -2920,6 +3045,7 @@ impl Lookout {
             from: None,
             told_to: None,
             read_to: None,
+            sampled: Vec::new(),
             heard: Vec::new(),
             waiting: WAITING,
             unkept: Unkept::default(),
@@ -3457,6 +3583,9 @@ impl Lookout {
     /// `order` in the stream for the agent source's: after what its task
     /// said before.
     fn hear(&mut self, mut event: sources::Event, order: i64) {
+        if event.source == activity::SOURCE && !event.lookout {
+            self.sampled.push(event.clone());
+        }
         self.not_quiet(&event);
         let subs = self.hearing(&event);
         if subs.is_empty() || self.holds(&event) {
@@ -5293,6 +5422,192 @@ mod tests {
     }
 
     #[test]
+    fn what_lookouts_hear_of_agents_is_kept_once_to_test_follows_on() {
+        let store =
+            std::env::temp_dir().join(format!("lookout-kept-agents-{}", std::process::id()));
+        let sources_dir = beside(&store, ".sources");
+        let _ = std::fs::remove_dir_all(&sources_dir);
+        let records = [
+            json!({"name": "home.lead"}),
+            json!({"name": "calc.lead"}),
+            json!({"name": "calc.parser", "created_by": "calc.lead"}),
+            json!({"name": "calc.side", "created_by": "calc.lead", "expire_ms": 60_000}),
+        ];
+        let mut service = service(store.clone(), &records);
+        let file = sources::recent_file(&sources_dir, activity::SOURCE);
+        service.agents_kept = Some(activity::Kept::read(&sources_dir));
+        // Two lookouts watch the parser: the lead its task, the superlead
+        // by name.
+        let mut superlead = Lookout::new("home.lead");
+        superlead.subs = vec![sub("calcs", &[], &["calc.*"])];
+        let mut lead = Lookout::new("calc.lead");
+        lead.subs = vec![subs::Sub::lead("calc.lead", "calc")];
+        for (name, mut lookout) in [("home.lead", superlead), ("calc.lead", lead)] {
+            lookout.roots(&service.records, &service.made);
+            lookout.live = true;
+            lookout.replay_over = true;
+            service.lookouts.insert(name.into(), lookout);
+        }
+        service.index();
+        let feed = |service: &mut Service, event: Value, cursor: i64| {
+            let event = at(event, cursor);
+            let hearing = service.hearing(&event);
+            service.hand(&event, &hearing, Some(cursor), true);
+            for lookout in service.lookouts.values_mut() {
+                read_due(lookout, says("parsed"));
+            }
+        };
+        // The lead briefs the parser, which replies: the superlead hears
+        // the lead's words and the reply, the lead the reply alone.
+        let brief = json!({"from": {"bot": "calc.lead"}, "node": 3});
+        feed(&mut service, ev("calc.parser", 6, "accepted", brief), 40);
+        let done = json!({"status": "completed", "checkpoint": 9});
+        feed(
+            &mut service,
+            ev("calc.parser", 6, "turn_finished", done),
+            41,
+        );
+        let heard: usize = (service.lookouts.values()).map(|l| l.sampled.len()).sum();
+        assert_eq!(heard, 3);
+        // What the service takes of each, kept once.
+        let mut sampled = Vec::new();
+        for lookout in service.lookouts.values_mut() {
+            for event in lookout.sampled.drain(..) {
+                sampled.push((lookout.lead.clone(), event));
+            }
+        }
+        service.keep_agents(sampled);
+        // Written whole, as a shape is.
+        service.agents_kept.as_mut().unwrap().flush(true);
+        sources::kept_written();
+        let kept: Vec<Value> = (std::fs::read_to_string(&file).unwrap().lines())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let kinds: Vec<&str> = (kept.iter())
+            .map(|k| k["fields"]["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["wrote", "turn.ended"], "{kept:?}");
+        for kept in &kept {
+            assert_eq!(kept["topic"], "calc.parser");
+            assert_eq!(kept["makers"], json!(["calc.lead"]));
+        }
+        // Who asked for the turn is named for whoever tests, not `you`.
+        assert_eq!(kept[1]["fields"]["asked_by"], "calc.lead", "{:?}", kept[1]);
+        // A follow's test hears them, as the lookout would.
+        let test = |subscriber: &str, add: Value| {
+            subs::tried(&store, subscriber, &add, &[]).unwrap()["test"].clone()
+        };
+        // The lead's own words to its task are no news to it.
+        let tasks = json!({"name": "t", "tasks_of": ["calc.lead"]});
+        assert_eq!(test("calc.lead", tasks.clone())["heard"], 1);
+        assert_eq!(test("home.lead", tasks)["heard"], 2);
+        let asked =
+            json!({"name": "t", "tasks_of": ["calc.lead"], "filter": {"asked_by": ["you"]}});
+        assert_eq!(test("calc.lead", asked.clone())["heard"], 1);
+        assert_eq!(test("home.lead", asked)["heard"], 0);
+        // What it heard is kept once, whoever hears it again.
+        let again = service.lookouts["home.lead"].heard[0].event.clone();
+        service.keep_agents(vec![("home.lead".into(), again)]);
+        service.agents_kept.as_mut().unwrap().flush(true);
+        sources::kept_written();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 2);
+        // A lookout started again takes up what was kept.
+        let mut again = sources::Kept::read(file.clone());
+        let event = &service.lookouts["calc.lead"].heard[0].event;
+        again.add(event.at_ms, sources::recent_kept(event).to_string());
+        again.flush(true);
+        sources::kept_written();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 3);
+        // A side chat is no one's task: what it made is its own.
+        let above =
+            |service: &Service, bot: &str| tasks_above(&service.records, &service.made, bot);
+        assert_eq!(above(&service, "calc.side"), Vec::<String>::new());
+        assert_eq!(above(&service, "calc.parser"), ["calc.lead"]);
+        // An answer in a side chat the parser opened rises to the parser,
+        // as the lookout carries it up: kept with its makers all the way
+        // up, and which of them are side chats.
+        let chat = json!({"name": "calc.chat", "created_by": "calc.parser", "expire_ms": 60_000});
+        service.records.insert("calc.chat".into(), chat.clone());
+        service.made.add("calc.chat", &chat);
+        let answer = sources::Event::from_json(&json!({"source": activity::SOURCE,
+            "id": "calc.parser/answered/calc.chat/2", "topic": "calc.parser", "text": "yes",
+            "at_ms": epoch_ms(), "seq": 0,
+            "fields": {"type": "answered", "bot": "calc.parser", "maker": "calc.lead",
+                "asker": "calc.chat", "turn": 2, "text": "yes"}}))
+        .unwrap();
+        service.keep_agents(vec![("calc.lead".into(), answer)]);
+        service.agents_kept.as_mut().unwrap().flush(true);
+        sources::kept_written();
+        let last: Value = serde_json::from_str(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            last["makers"],
+            json!(["calc.parser", "calc.lead"]),
+            "{last}"
+        );
+        assert_eq!(last["sides"], json!(["calc.chat"]), "{last}");
+        let tasks = json!({"name": "t", "tasks_of": ["calc.lead"]});
+        let said = subs::tried(&store, "home.lead", &tasks, &[]).unwrap();
+        assert_eq!(said["test"]["heard"], 3, "{said}");
+        assert_eq!(
+            said["test"]["examples"][0]["topic"], "calc.parser",
+            "{said}"
+        );
+        // A task deleted while what it made runs on is among that one's
+        // makers still, as the lead's lineage keeps it, until that is gone.
+        let lexer = json!({"name": "calc.lexer", "created_by": "calc.parser"});
+        service.records.insert("calc.lexer".into(), lexer.clone());
+        service.made.add("calc.lexer", &lexer);
+        let parser = service.records.remove("calc.parser").unwrap();
+        service.made.remove("calc.parser", &parser);
+        assert_eq!(above(&service, "calc.lexer"), ["calc.parser", "calc.lead"]);
+        // Through two deleted, as far as the lead, whichever goes first.
+        let token = json!({"name": "calc.token", "created_by": "calc.lexer"});
+        service.records.insert("calc.token".into(), token.clone());
+        service.made.add("calc.token", &token);
+        service.records.remove("calc.lexer");
+        service.made.remove("calc.lexer", &lexer);
+        assert_eq!(
+            above(&service, "calc.token"),
+            ["calc.lexer", "calc.parser", "calc.lead"]
+        );
+        let mut made = Made::of(&service.records);
+        let mut records = service.records.clone();
+        for (name, record) in [("calc.parser", &parser), ("calc.lexer", &lexer)] {
+            records.insert(name.into(), record.clone());
+            made.add(name, record);
+        }
+        for (name, record) in [("calc.lexer", &lexer), ("calc.parser", &parser)] {
+            records.remove(name);
+            made.remove(name, record);
+        }
+        assert_eq!(
+            tasks_above(&records, &made, "calc.token"),
+            ["calc.lexer", "calc.parser", "calc.lead"]
+        );
+        // Listed again, as at a reconnect: the same.
+        let made = Made::again(&service.records, service.made.gone.clone());
+        assert_eq!(
+            tasks_above(&service.records, &made, "calc.token"),
+            ["calc.lexer", "calc.parser", "calc.lead"]
+        );
+        service.records.remove("calc.token");
+        service.made.remove("calc.token", &token);
+        // The side chat it opened is listed still.
+        assert_eq!(service.made.gone.len(), 1, "{:?}", service.made.gone);
+        let chat = service.records.remove("calc.chat").unwrap();
+        service.made.remove("calc.chat", &chat);
+        assert!(service.made.gone.is_empty(), "{:?}", service.made.gone);
+        let _ = std::fs::remove_dir_all(&sources_dir);
+    }
+
+    #[test]
     fn an_answer_below_a_lead_reaches_who_follows_the_lead_by_name_once() {
         let records = [
             json!({"name": "home.lead"}),
@@ -5700,6 +6015,7 @@ mod tests {
             watchers: HashMap::new(),
             rewriting: HashSet::new(),
             early: Vec::new(),
+            agents_kept: None,
             senders: HashMap::new(),
             askers: HashMap::new(),
         }
