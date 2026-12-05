@@ -222,50 +222,83 @@ fn touch_stamp() {
     if let Some(dir) = stamp.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = (std::fs::File::options()
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&stamp);
+    if let Ok(file) = file {
+        stamped(&file, SystemTime::now());
+    }
+}
+
+/// Whether the machine's check is due, its stamp touched when it is. The
+/// window that finds it due holds a lock on the stamp while it looks and
+/// touches it, so of the windows that look at once (a hundred reopening
+/// together) one starts the check. A stamp counts once it holds a byte,
+/// so one only just made by opening it is no check.
+fn due(now: SystemTime) -> bool {
+    stamp_file().is_some_and(|stamp| due_at(&stamp, now))
+}
+
+/// [`due`], of the stamp at `stamp`.
+fn due_at(stamp: &Path, now: SystemTime) -> bool {
+    use std::os::fd::AsRawFd;
+    let stale = |file: std::io::Result<std::fs::Metadata>| {
+        let checked = file
+            .ok()
+            .filter(|m| m.len() > 0)
+            .and_then(|m| m.modified().ok());
+        checked.is_none_or(|at| now.duration_since(at).unwrap_or_default() >= EVERY)
+    };
+    if !stale(std::fs::metadata(stamp)) {
+        return false;
+    }
+    if let Some(dir) = stamp.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(file) = (std::fs::File::options()
         .create(true)
         .truncate(false)
         .write(true))
-    .open(&stamp)
-    .and_then(|file| file.set_modified(SystemTime::now()));
-}
-
-/// Whether the machine's check is due, its stamp touched when it is, so
-/// the other windows looking meanwhile leave it.
-fn due(now: SystemTime) -> bool {
-    let Some(stamp) = stamp_file() else {
+    .open(stamp) else {
         return false;
     };
-    let checked = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok();
-    let due = checked.is_none_or(|at| now.duration_since(at).unwrap_or_default() >= EVERY);
-    if due {
-        touch_stamp();
+    // SAFETY: flock takes the descriptor `file` owns for as long as the
+    // call runs; the lock goes with `file`.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return false;
     }
-    due
+    // Looked at again under the lock: another window may have touched it.
+    if !stale(file.metadata()) {
+        return false;
+    }
+    stamped(&file, now)
+}
+
+/// `file`, the stamp, saying a check started `now`.
+fn stamped(file: &std::fs::File, now: SystemTime) -> bool {
+    use std::io::Write;
+    let mut file = file;
+    file.write_all(b"1").is_ok() && file.set_modified(now).is_ok()
 }
 
 /// The check started apart from the window, in a process group of its
-/// own so the terminal's signals and the window's end leave it, waited on
-/// by a thread of its own.
-fn start(program: PathBuf) {
-    std::thread::spawn(move || {
-        use std::os::unix::process::CommandExt;
-        let Some(log) = log_file().and_then(|log| std::fs::File::create(log).ok()) else {
-            return;
-        };
-        let Ok(err) = log.try_clone() else { return };
-        let child = std::process::Command::new(program)
-            .args(["upgrade", update::AUTO])
-            .current_dir("/")
-            .stdin(std::process::Stdio::null())
-            .stdout(log)
-            .stderr(err)
-            .process_group(0)
-            .spawn();
-        if let Ok(mut child) = child {
-            let _ = child.wait();
-        }
-    });
+/// own so the terminal's signals and the window's end leave it: the
+/// child, which the window reaps as it ticks.
+fn start(program: &Path) -> Option<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    let log = std::fs::File::create(log_file()?).ok()?;
+    let err = log.try_clone().ok()?;
+    std::process::Command::new(program)
+        .args(["upgrade", update::AUTO])
+        .current_dir("/")
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(err)
+        .process_group(0)
+        .spawn()
+        .ok()
 }
 
 // ---- what a window shows ----
@@ -311,6 +344,8 @@ pub struct Watch {
     state: State,
     /// When the window last looked whether the check is due.
     looked: Option<Instant>,
+    /// The check this window started, until it ends.
+    check: Option<std::process::Child>,
 }
 
 impl Watch {
@@ -327,6 +362,7 @@ impl Watch {
             read: None,
             state: State::default(),
             looked: None,
+            check: None,
         })
     }
 
@@ -347,10 +383,15 @@ impl Watch {
             self.state = State::read();
             changed = shown(&self.state, VERSION) != before;
         }
+        if let Some(check) = &mut self.check
+            && !matches!(check.try_wait(), Ok(None))
+        {
+            self.check = None;
+        }
         if self.looked.is_none_or(|at| at.elapsed() >= LOOK) {
             self.looked = Some(Instant::now());
-            if due(SystemTime::now()) {
-                start(self.program.clone());
+            if self.check.is_none() && due(SystemTime::now()) {
+                self.check = start(&self.program);
             }
         }
         changed
@@ -533,6 +574,33 @@ mod tests {
             serde_json::from_str::<State>("{}").unwrap(),
             State::default()
         );
+    }
+
+    #[test]
+    fn of_windows_looking_at_once_one_starts_the_check_then_none_for_30_minutes() {
+        let dir = std::env::temp_dir().join(format!("sonny-due-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stamp = dir.join("sonny/auto-update.checked");
+        let now = SystemTime::now();
+        let started = |at: SystemTime| {
+            std::thread::scope(|scope| {
+                let looking: Vec<_> = (0..16)
+                    .map(|_| scope.spawn(|| due_at(&stamp, at)))
+                    .collect();
+                looking
+                    .into_iter()
+                    .map(|w| w.join().unwrap())
+                    .filter(|&up| up)
+                    .count()
+            })
+        };
+        // A stamp only just made by opening it, empty, is no check.
+        std::fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+        std::fs::write(&stamp, "").unwrap();
+        assert_eq!(started(now), 1);
+        assert_eq!(started(now + EVERY - Duration::from_secs(1)), 0);
+        assert_eq!(started(now + EVERY), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn release(opt: &Path, name: &str) {
