@@ -1142,10 +1142,19 @@ recommended model and a credit. Every refusal says how far the answer got:
 response keeps the provider's id for the request as `provider_request_id`
 (Anthropic's `request-id`, OpenAI's `x-request-id`, Bedrock's
 `x-amzn-requestid` header; not `request_id`, the client's key), as Codex
-keeps `upstream_request_id`: the id a support case asks for. OpenAI's
-`cyber_policy` failure, which Codex ends the turn on (`CyberPolicy`), is a
-`provider_refusal` too, detail `category cyber`, its message the
-`explanation`; a model's own `refusal` content is one with its words. The fallback's thinking blocks
+keeps `upstream_request_id`: the id a support case asks for. Every policy
+stop a Responses provider types, as Codex types each apart, is a
+`provider_refusal` too, on OpenAI's own API and on Bedrock's Mantle and
+Runtime routes, over HTTP or a socket: a failed stream or `error` event
+coded `cyber_policy`, `bio_policy`, `content_policy_violation` or
+`misalignment_policy_violation` (category `cyber`, `bio`, `content_policy`,
+`misalignment`, the code without its policy suffix, as Anthropic names its
+categories), the same code in a 400's body, and a response the content
+filter stopped (`incomplete_details.reason` `content_filter`, category
+`content_filter`). Its detail is `category NAME` and its message the
+`explanation`; a model's own `refusal` content is one with its words.
+`invalid_prompt` names no policy and stays `provider_incomplete`, as Codex
+reads it as an invalid request. The fallback's thinking blocks
 are dropped by the API when the bot's model reads them back
 (`input_transformations` reason `model_binding_mismatch`), which is not
 counted as a binding drop; only `prefix_binding_mismatch` is. A live refusal
@@ -4629,6 +4638,68 @@ session starts or stops serving after the park leaves it as it was: a
 reviewer that comes back decides the call or asks, and either moves the
 turn on. Schema 104 writes both for turns parked on a verdict when the
 store opens, where no session serves yet.
+
+Protocol version 115 lets a client declare its tools once for every bot
+that takes them: tool sets, after Pi Durable's registry of extensions,
+whose conversations store extension names "resolved against the registry
+at each use". `{"op":"declare_set","set","tools","inherit"}` keeps `tools`
+(a list as `declare` takes it, checked the same way and held to the same
+32 tools and 64 KiB, or the digest of a list the daemon holds; a tool in
+it carries no `inherit` of its own, since a set passes on whole by its
+`inherit`: `invalid_declare`) under the
+name `set` (1 to 64 letters, digits, `_`, `-` or `.`), replacing the set of
+that name; `[]` removes it. It answers `{"set","digest","changed"}`: the
+same tools and `inherit` again change nothing. No bot's row is written: a
+set is stored once, in `tool_sets`, its list in `tool_lists` as any list,
+so turns run right with no client attached. `{"op":"sets"}` lists every
+set, `{"set","digest","tools","inherit"}`, the tools by name. A bot's own
+socket may not declare a set (`not_permitted`).
+
+A bot keeps what it chose by name: `create` and `configure` take `sets`,
+the sets it follows in order, and `select`, which of its client tools it
+takes: left out or `null`, every one; `{"remove": [...]}`, all but those;
+`[...]`, exactly those, so a tool added later does not reach it. `select`
+covers every client tool the bot would have, from its sets and its own
+list. Neither is refused for what it names: a name no set or tool holds is
+kept and gives nothing until one does (`invalid_choice` only for a name
+that is no name, a set named twice, or `sets` and `select` together over
+64 KiB, the bound of a declared list, which keeps a bot's record and
+events small). The tools a bot has are, in
+order, each set's tools it follows, then its own list (`declare`), a later
+tool of the same name taking an earlier one's place, then `select`; that
+is `declared` and `declared_digest` in `inspect` and in `bots`, which also
+show `sets` and `select`, and `inspect` shows `own_digest` (its own list)
+and `missing_sets`, the sets it names that are not held. A bot may so have
+more than 32 tools; each set and its own list keep the limits. `create`
+without `sets` takes those its creator follows, but sets declared with
+`inherit: false`, and without `select` its creator's selection; a fork
+keeps its source's. `configure` of either (`null` clears it) answers
+`changed: ["choice"]` and lets go of a shared cache, as a `declare` does.
+A set's change reaches each bot that follows it at its next turn; a turn
+that is running keeps the tools it was shown for every read of its bot,
+its own and the store's (a call, a gated call's verdict, a script's step),
+until it ends, as Pi Durable fixes a request's tools when it is
+prepared. Only a change keeps them: the sets that turn was shown are
+stored with the change (`turn_sets`, with the lists only they hold) and
+let go as it ends, so a turn resumed after a restart, a call waiting on a
+person among them, is checked as it was shown; a turn no set changed
+under writes nothing.
+
+A digest `declare` names is a list the store holds, a bot's own
+(`own_digest`) or a set's, the same whether or not it is in use:
+`declared_digest` of a bot that follows sets or selects names a list the
+store does not keep, and is `tool_list_unknown` warm and after a restart.
+
+On a bot's own socket a bot it makes takes its sets as they are: `create`
+with `sets` is `not_permitted`. It may pass `select`, which only narrows:
+an exact list must name only tools the caller may pass on, as for its own
+list, or it is `not_permitted`; without `select`, or with one that only
+removes, a bot made there takes, of what it would have, exactly the tools
+the caller may pass on. A bot made by another inherits its maker's gates
+for the tools it has, and for any its maker lacks too, such as one out of
+a set for now, which a set's next change brings back held. Schema 121 adds `tool_sets` and `bots.tool_choice`;
+`release/store_down.py` takes it back, each bot keeping the tools it has
+then as its own list, and not what it followed or selected.
 
 ### Tool approval
 

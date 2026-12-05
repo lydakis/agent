@@ -618,6 +618,12 @@ class Model(http.server.BaseHTTPRequestHandler):
                 events = [{'type': 'response.incomplete', 'response': {'status': 'incomplete',
                     'incomplete_details': {'reason': 'max_output_tokens'}, 'output': [],
                     'usage': {'input_tokens': 100, 'output_tokens': 10}}}]
+            if user.startswith('filtered:') and request['model'] == 'synthetic-model':
+                # The content filter stops the response, as OpenAI's API and
+                # Bedrock's OpenAI routes report it; any other model answers.
+                events = [{'type': 'response.incomplete', 'response': {'status': 'incomplete',
+                    'incomplete_details': {'reason': 'content_filter'}, 'output': [],
+                    'usage': {'input_tokens': 100, 'output_tokens': 0}}}]
             if (cut := getattr(self.server, 'cut_words', None)) and cut(request, user):
                 # The model's own output cap cuts its words short.
                 events = [{'type': 'response.output_item.added', 'output_index': 0,

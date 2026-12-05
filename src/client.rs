@@ -1659,6 +1659,28 @@ fn passed_on(maker: &Value) -> impl Iterator<Item = Value> + Clone + '_ {
         })
 }
 
+/// A `select` that goes without `taken` too: an exact list less those
+/// taken, else all but those it removes and those taken.
+pub(crate) fn going_without(select: &Value, taken: &[String]) -> Value {
+    let taken_away = |name: &&Value| taken.iter().any(|taken| **name == taken.as_str());
+    match select {
+        Value::Array(only) => json!(
+            only.iter()
+                .filter(|name| !taken_away(name))
+                .collect::<Vec<&Value>>()
+        ),
+        _ => {
+            let mut remove = select["remove"].as_array().cloned().unwrap_or_default();
+            for name in taken {
+                if !remove.iter().any(|had| had == name.as_str()) {
+                    remove.push(json!(name));
+                }
+            }
+            json!({ "remove": remove })
+        }
+    }
+}
+
 /// What a bot `maker` makes in a profile whose `disallowedTools` are
 /// `taken` declares when it names none: the tools `maker` passes on and
 /// may call, less those taken. None when none it passes on is taken, so

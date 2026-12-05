@@ -3383,7 +3383,7 @@ impl Turn {
             .op("context", move |db| db.running_context(&bot, turn))
             .await?;
         // A bot that names no fallback takes the person's for this turn's
-        // model, as the daemon was started with.
+        // model, as the daemon held them when the turn started.
         if record.fallback.is_none() {
             record.fallback = self.fallbacks.get(&context.model).map(str::to_owned);
         }
@@ -7171,7 +7171,15 @@ impl AgentCall<'_> {
         // None the profile's disallowedTools takes away: of the daemon's,
         // nor of those a client answers that this one passes on.
         let taken = role.as_ref().and_then(|role| role.disallowed_tools.clone());
-        let declare = crate::client::passed_without(me, taken.as_deref());
+        // Of those a client answers, it copies its creator's and goes
+        // without the ones taken, by name: an entry that is no tool's
+        // name, such as a command pattern, takes none away.
+        let named: Vec<String> = (taken.iter().flatten())
+            .filter(|name| agent_runtime::tools::tool_name(name))
+            .cloned()
+            .collect();
+        let select =
+            (!named.is_empty()).then(|| crate::client::going_without(&me["select"], &named));
         let mut tools: Vec<String> = match role.and_then(|role| role.tools) {
             Some(tools) => tools,
             None => {
@@ -7208,8 +7216,8 @@ impl AgentCall<'_> {
             "instructions":instructions,"tools":tools,"settings":settings,
             "compaction_instructions":me["compaction_instructions"],
             "compaction_model":compaction_model,"profile":profile});
-        if let Some(declare) = declare {
-            create["declare"] = json!(declare);
+        if let Some(select) = select {
+            create["select"] = select;
         }
         Ok((create, looser))
     }
@@ -10085,6 +10093,8 @@ mod tests {
                             gate: None,
                             settings: Default::default(),
                             declared: None,
+                            sets: None,
+                            select: None,
                             request_id: None,
                             starts_line: false,
                             profile: None,
@@ -10315,6 +10325,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
@@ -10480,6 +10492,8 @@ mod tests {
                             gate: None,
                             settings: Default::default(),
                             declared: None,
+                            sets: None,
+                            select: None,
                             request_id: None,
                             starts_line: false,
                             profile: None,
@@ -10626,6 +10640,8 @@ mod tests {
                         gate: None,
                         settings: Default::default(),
                         declared: None,
+                        sets: None,
+                        select: None,
                         request_id: None,
                         starts_line: false,
                         profile: None,
