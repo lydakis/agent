@@ -2098,26 +2098,29 @@ async fn read_status_of(
         // its runs; or its last turn closed it, read before the listing.
         let itself = seen.itself && ran_status == Some("completed");
         let resolved = itself || resolved::done(bot.closed, running);
-        let open = seen.asks.first().cloned();
         // Whether the store's follow of every project has it waiting on
         // the person (a call held or a question open), where it is asked:
         // it says so in place of its history and the calls listed.
         let asking = (view.waiting).map(|waiting| waiting.contains(name));
-        // This window's own agent waits on what it shows open here too,
-        // its transcript read only so far back.
-        let ask = match name == view.bot {
-            true => (view.asks.iter())
-                .find(|ask| ask.task.is_none())
-                .cloned()
-                .or(open),
-            false => open.filter(|_| asking != Some(false)),
+        // Every question it has open; this window's own agent waits on
+        // what it shows open here too, its transcript read only so far
+        // back. Its row says the oldest.
+        let mine: Vec<asks::Ask> = (view.asks.iter())
+            .filter(|ask| ask.task.is_none() && name == view.bot)
+            .cloned()
+            .collect();
+        let open = match (mine.is_empty(), asking) {
+            (false, _) => mine,
+            (true, Some(false)) if name != view.bot => Vec::new(),
+            (true, _) => seen.asks,
         };
+        let ask = open.first().cloned();
         // Unlisted, this window's own calls still say what they wait on.
         if name == view.bot && held.is_err() {
             let calls = (view.approvals.iter()).filter_map(|call| needs::Held::listed(name, call));
             needs.held(calls.collect(), |bot| bot == name);
         }
-        needs.asked(name, Vec::from_iter(ask.clone().filter(|_| !resolved)));
+        needs.asked(name, if resolved { Vec::new() } else { open });
         read.push(name.to_owned());
         // One not read yet says nothing of its question.
         if !running && !(stale && view.fill) {
@@ -30758,6 +30761,70 @@ mod tests {
             read["said"],
             json!([answer, older, last, entry(3, "Review the cart change.")])
         );
+    }
+
+    /// An agent with several questions open is read with every one, so
+    /// a window that takes what `/status` read keeps them all; its row
+    /// says the oldest.
+    #[tokio::test]
+    async fn status_reads_every_open_question_of_an_agent() {
+        let dir = std::env::temp_dir().join(format!("status-every-ask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = daemon_answering(|ask| match ask["op"].as_str().unwrap_or_default() {
+            "bots" => json!({"bots": [{"name": "shop.fix", "bot_id": 2, "head": 9,
+                "last": {"turn": 4, "status": "completed"}}], "next_after": null}),
+            "approvals" => json!({"approvals": []}),
+            _ => json!({}),
+        })
+        .await;
+        let scope = background::Scope {
+            glob: "shop.*".into(),
+            project: "shop".into(),
+            lead: "shop.lead".into(),
+        };
+        let view = StatusView {
+            bot: "",
+            asks: &[],
+            approvals: &[],
+            turn_model: None,
+            places: Default::default(),
+            aside: &|_| false,
+            details: true,
+            fill: false,
+            readers: None,
+            held: None,
+            waiting: None,
+        };
+        let ask = |turn, question: &str| {
+            asks::call(&asks::id(turn, "q1"), &json!({"question": question})).unwrap()
+        };
+        let seen = Seen {
+            asks: vec![ask(3, "Ship it?"), ask(4, "Tag it?")],
+            turn: Some(4),
+            ..Default::default()
+        };
+        let mut latest =
+            HashMap::from([("shop.fix".to_owned(), (json!([2, 9]), Latest::default()))]);
+        let mut asks = HashMap::from([("shop.fix".to_owned(), (4, seen))]);
+        let read = read_status(
+            &client,
+            &dir.join("state.sqlite"),
+            scope,
+            &HashMap::new(),
+            &mut latest,
+            &mut asks,
+            view,
+        )
+        .await
+        .unwrap();
+        let open: Vec<&str> = (read.needs.asks())
+            .map(|(_, ask)| ask.question.as_str())
+            .collect();
+        assert_eq!(open, ["Ship it?", "Tag it?"]);
+        let row = read.rows.iter().find(|row| row.bot == "shop.fix").unwrap();
+        assert_eq!(row.latest, "asks: Ship it?");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
