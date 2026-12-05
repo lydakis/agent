@@ -14150,6 +14150,44 @@ fn a_turn_cut_off_after_a_round_that_ended_it_ends_with_no_final_text() {
 }
 
 #[test]
+fn a_turn_cut_off_after_a_round_that_ended_it_is_continued_for_a_steer_that_joins() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let (first, one) = call("first");
+    db.append(turn, vec![first], std::slice::from_ref(&one), None)
+        .unwrap();
+    db.tool_start(turn, &one, false, false).unwrap();
+    let marked = Outcome {
+        ends_turn: true,
+        ..result("ended")
+    };
+    db.tool_finish(turn, "first", &marked).unwrap();
+    let steer = TurnOptions {
+        delivery: Delivery::Steer,
+        ..TurnOptions::default()
+    };
+    db.begin("Bob", "r2", "also this", true, &steer, allow_provider)
+        .unwrap();
+    assert_eq!(db.round_ended("Bob").unwrap(), Some(true));
+    // The turn goes on, as it would have, so the steer gets its round.
+    db.continue_cut_off(Some(5), |_| 300).unwrap();
+    let view = db.turn_view("Bob", turn).unwrap();
+    assert_ne!(view["status"], "completed", "{view}");
+    assert_eq!(db.round_ended("Bob").unwrap(), Some(true));
+}
+
+#[test]
 fn a_round_with_an_unmarked_or_failed_result_ends_no_turn() {
     for second in [
         result("ok"),

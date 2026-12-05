@@ -649,6 +649,16 @@ impl Accounting {
     }
 }
 
+/// What the round that just ran does to its turn, by its results' end mark.
+enum RoundEnd {
+    /// It goes on: some result did not carry the mark.
+    On,
+    /// It ends here.
+    Ends,
+    /// It ends unless the steer that joined meanwhile goes in.
+    UnlessSteered,
+}
+
 enum Round {
     Finished,
     /// The turn is parked or was ended elsewhere; nothing to finish here.
@@ -3780,13 +3790,20 @@ impl Turn {
         // a call whose result can carry the end mark, or one a resumed turn
         // finished, which the store says.
         let mut check_end = self.resumed.is_some();
+        // The round ended the turn but for a steer that joined meanwhile:
+        // it ends still unless that steer goes in before the next call.
+        let mut ends_unless_steered = false;
         loop {
             // A round whose every result carried the end mark ends the turn
             // here, as a reply that called nothing does, with no other model
             // call, as Pi's `terminate` does; a steer that joined meanwhile
             // still gets its round.
-            if std::mem::take(&mut check_end) && self.ended_by_calls(&record, model_rounds).await? {
-                return Ok(Round::Finished);
+            if std::mem::take(&mut check_end) {
+                match self.ended_by_calls(&record, model_rounds).await? {
+                    RoundEnd::On => {}
+                    RoundEnd::Ends => return Ok(Round::Finished),
+                    RoundEnd::UnlessSteered => ends_unless_steered = true,
+                }
             }
             if model_rounds >= self.settings().max_rounds() {
                 break;
@@ -3911,7 +3928,7 @@ impl Turn {
                 .absorb(&context.prefix, &mut capped, false, true)
                 .await?
             {
-                resume_window = resuming;
+                (resume_window, ends_unless_steered) = (resuming, false);
                 continue;
             }
             // A summary copies the view a call sent, from before this
@@ -4022,8 +4039,14 @@ impl Turn {
                     .absorb(&context.prefix, &mut capped, whole, true)
                     .await?
             {
-                (resume_window, steer_first) = (resuming, whole);
+                (resume_window, steer_first, ends_unless_steered) = (resuming, whole, false);
                 continue;
+            }
+            // A steer that stays queued gives the round that ended the turn
+            // nothing to answer: the turn ends there, as a final reply's
+            // does when its steer cannot join.
+            if ends_unless_steered {
+                return Ok(Round::Finished);
             }
             if let Some(error) = record
                 .exhausted()
@@ -4513,26 +4536,27 @@ impl Turn {
     }
 
     /// Whether the round that just ran ends the turn: every result in it
-    /// carried the end mark, as the store counted them, and no steer joins
-    /// that the turn has a call left for, which is let in at the boundary.
+    /// carried the end mark, as the store counted them, unless a steer
+    /// joins that the turn has a call left for, which is let in at the
+    /// boundary.
     async fn ended_by_calls(
         &self,
         record: &agent_runtime::store::Bot,
         model_rounds: usize,
-    ) -> Result<bool> {
+    ) -> Result<RoundEnd> {
         let bot = self.bot.clone();
         let ended = self
             .store
             .read("round_ended", move |db| db.round_ended(&bot))
             .await?;
-        match ended {
-            None => Ok(false),
+        Ok(match ended {
+            None => RoundEnd::On,
             Some(true) if calls_left(record, model_rounds) => {
                 self.steers.store(true, Relaxed);
-                Ok(false)
+                RoundEnd::UnlessSteered
             }
-            Some(_) => Ok(true),
-        }
+            Some(_) => RoundEnd::Ends,
+        })
     }
 
     /// Whether a summary could take the rounds behind a steer admitted

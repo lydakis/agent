@@ -5671,10 +5671,6 @@ impl Database {
             |r| r.get(0),
         )?)
     }
-    /// Whether the bot's running turn takes a steer at its next boundary:
-    /// one is queued for it, as `absorb` reads them, whatever folder, model
-    /// or effort it names, as Codex steers any input into its running turn.
-    /// Delivery steer only.
     /// Whether the bot's open round ended its turn ([`ended_by_call`]):
     /// `Some` with whether a steer is joining it meanwhile, which still
     /// gets its round, as one does after a reply that called nothing.
@@ -5685,6 +5681,10 @@ impl Database {
         Ok(Some(self.joining_steer(name)?))
     }
 
+    /// Whether the bot's running turn takes a steer at its next boundary:
+    /// one is queued for it, as `absorb` reads them, whatever folder, model
+    /// or effort it names, as Codex steers any input into its running turn.
+    /// Delivery steer only.
     pub fn joining_steer(&self, name: &str) -> Result<bool> {
         Ok(self
             .conn
@@ -16967,8 +16967,10 @@ impl Database {
             let bot = self.active(turn)?;
             // Cut off after its final reply was recorded and before its end
             // was: the turn has its answer, so it ends as it would have,
-            // with no model call asked again.
-            if self.answered(turn, bot.head)? || self.round_ended(&bot.name)?.is_some() {
+            // with no model call asked again; so does one cut off after a
+            // round that ended it, unless a steer joins it meanwhile, which
+            // the continued turn lets in, as it would have.
+            if self.answered(turn, bot.head)? || self.round_ended(&bot.name)? == Some(false) {
                 self.finish(turn, None)?;
                 self.retain(&bot.name, Some(turn))?;
                 continue;

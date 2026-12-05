@@ -100,6 +100,26 @@ class ResponsesEndTurnTests(test_runtime.ModelFixture):
         self.assertEqual(answer['text'], 'done')
         self.assertEqual(len(requests(self.model)), 2)
 
+    def test_a_steer_with_no_room_to_join_leaves_the_round_s_ending_as_it_was(self):
+        # 4 KiB of context keeps 3 KiB for the running turn: a 3.5 KiB steer
+        # cannot join it, so the round that ended the turn still ends it.
+        client = self.client('echo', settings={'context_bytes': 4096})
+        client.request('create', bot='Lead', workspace=str(self.path), declare=[DONE])
+        self.model.call_script = [('done_here', {})]
+        self.model.hold_script_at = 0
+        self.model.script_held, self.model.script_release = threading.Event(), threading.Event()
+        turn = client.request('submit', bot='Lead', request_id='1', prompt='script')['result']['message']
+        self.assertTrue(self.model.script_held.wait(timeout=10))
+        steer = client.request('submit', bot='Lead', request_id='s', prompt='x' * 3500,
+                               delivery='steer')['result']['message']
+        self.model.script_release.set()
+        end, answer = ended(client, 'Lead', turn)
+        self.assertEqual((end['status'], end.get('ended_by_call')), ('completed', True), end)
+        self.assertEqual(answer['text'], '')
+        # The steer runs as its own turn after.
+        self.assertEqual(client.finished(steer)['data']['status'], 'completed')
+        self.assertEqual(len(requests(self.model)), 2)
+
     def test_ends_turn_marks_a_fixed_result_never_an_answer(self):
         client = self.client('echo')
         refused = client.request('create', bot='Bad', workspace=str(self.path),
