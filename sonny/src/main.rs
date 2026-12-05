@@ -5601,11 +5601,12 @@ async fn read_drawing<T>(
     let mut reads = std::pin::pin!(reads);
     // The window drawn, kept while it may draw again soon; built again
     // from `window` and what was typed when it must draw once let go.
-    let mut shown: Option<App> = None;
+    // Boxed: the window is large, and this future lives on the stack.
+    let mut shown: Option<Box<App>> = None;
     let mut drawn = false;
     let mut typed: Vec<Event> = Vec::new();
     let built = |typed: &[Event]| {
-        let mut app = window();
+        let mut app = Box::new(window());
         for event in typed {
             typed_shown(&mut app.input, event);
         }
