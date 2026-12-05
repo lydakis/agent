@@ -752,6 +752,11 @@ pub struct Sonny {
     /// Whether the daemon starts when the machine does, for a box whose
     /// agents keep working after a restart. Sonny keeps the job.
     pub start_at_boot: bool,
+    /// Whether Sonny checks for a new release at a window's start and
+    /// every 30 minutes, downloads it beside the running one and opens the
+    /// next window on it, as Claude Code updates itself; on by default.
+    /// Off, `sonny upgrade` still updates.
+    pub auto_update: bool,
     /// Whether agents have the commons: its tool, skill and the roles'
     /// lines about it.
     pub commons: bool,
@@ -1191,6 +1196,7 @@ impl Default for Sonny {
             view: View::default(),
             text_width: TEXT_WIDTH,
             start_at_boot: false,
+            auto_update: true,
             margin_opens: MarginOpens::default(),
             margin_notes: MARGIN_NOTES,
             margin_note_lines: MARGIN_NOTE_LINES,
@@ -2094,6 +2100,7 @@ fn parse(text: &str) -> Result<Config, String> {
                 "suggest",
                 "suggest_ideas",
                 "start_at_boot",
+                "auto_update",
                 "commons",
                 "code_mode",
                 "boards",
@@ -2210,6 +2217,7 @@ fn parse(text: &str) -> Result<Config, String> {
                 "code_mode" => Some(&mut config.sonny.code_mode),
                 "commons_pointer" => Some(&mut config.sonny.commons_pointer),
                 "start_at_boot" => Some(&mut config.sonny.start_at_boot),
+                "auto_update" => Some(&mut config.sonny.auto_update),
                 "sky_haikus" => Some(&mut config.sonny.sky_haikus),
                 "project_colors" => Some(&mut config.sonny.project_colors),
                 _ => None,

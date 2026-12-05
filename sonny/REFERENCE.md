@@ -676,6 +676,7 @@ Settings live in `~/.agent/config.toml` (editable via `/config`) and can be over
 | Decision deadline | `[sonny] ask_wait_minutes` | — | `60` (`0` = always wait) |
 | Away, and back | `[sonny] away_minutes` | — | `20` (`0` = never): minutes without your use of any window or a message through `sonny acp` before every lead is told you are away; it raises only decisions until you are back, then gives the rest in one message. A lead hears you are back when you look at it: use its window, open it, switch to it, or write to it through `sonny acp`; the others stay away until you do. On, Sonny starts its scheduler, which tells them, with no automation; a lead the daemon did not answer for is told again each minute |
 | Start daemon at boot | `[sonny] start_at_boot` | — | `false` |
+| Auto update (release install) | `[sonny] auto_update` | — | `true` |
 | External lookout sources | `[sonny.sources.NAME]` | — | `command`, `every`, `digest`, `steer`, `watch`, `wants`, `icon` |
 | Lookout note trailer | `[sonny] lookout_trailer` | — | Default quiet-unless-urgent rule (`""` for none) |
 
@@ -714,6 +715,7 @@ at its model's own effort (`AGENT_EFFORT` when its model is
 | Task tabs a lead keeps open | `[sonny] most_task_tabs` (32 by default, 0 for no limit) | |
 | Task folders kept in `~/.agent/worktrees` | `[sonny] task_worktrees` (15 by default, as Codex's app keeps worktrees; at least 1) | |
 | The daemon started with the machine | `[sonny] start_at_boot` (true or false, the default) | |
+| New releases downloaded in the background and opened at the next window (release install), or said in the footer (Homebrew) | `[sonny] auto_update` (true, the default, or false) | |
 | News from outside for the lookout | `[sonny.sources.NAME] command`, `every` | |
 | What ends every lookout note | `[sonny] lookout_trailer` (by default when to reply: only with what is worth interrupting the person, and otherwise with an empty reply; `""` for none, typed as `none` in `/config`) | |
 

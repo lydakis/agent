@@ -27,9 +27,9 @@ brew install lydakis/agent/sonny
 
 Builds Sonny from source and installs the matching `agent` daemon and `ripgrep`. (If Homebrew flags the tap as untrusted, run `brew trust lydakis/agent` first.) Running `sonny setup` installs Sonny's pinned `agent-browser` and `agent-desktop` binaries automatically.
 
-### Static installer (Linux x86_64 / aarch64)
+### Release installer (Linux and macOS, x86_64 / aarch64)
 
-Downloads the latest static release, verifies its SHA-256 checksum (and GitHub build attestation if `gh` is signed in), links `sonny` into `~/.local/bin`, and installs missing `bubblewrap` and `ripgrep` packages:
+Downloads the latest release build, verifies its SHA-256 checksum (and GitHub build attestation if `gh` is signed in), links `sonny` into `~/.local/bin`, and on Linux installs missing `bubblewrap` and `ripgrep` packages. This install updates itself (see below):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/lydakis/agent/main/install.sh | sh
@@ -44,6 +44,8 @@ sonny upgrade
 ```
 
 Updates Homebrew, static, or nightly installs, seamlessly swaps the running daemon (running turns park and continue), updates companions, and reopens open Sonny windows in place with your unsent draft intact. See [upgrading](../docs/SONNY.md#upgrading).
+
+A release installer install also updates itself, as Claude Code does: a new release is downloaded in the background and the next window you open runs it (the footer says `0.12.3 ready · next window opens on it` meanwhile). A Homebrew install says `0.12.3 is out · sonny upgrade` instead. `[sonny] auto_update = false` turns it off. See [auto update](../docs/SONNY.md#auto-update).
 
 ### Nightly builds
 

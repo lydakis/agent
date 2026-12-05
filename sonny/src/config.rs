@@ -433,6 +433,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "true",
     },
     Setting {
+        key: "sonny.auto_update",
+        group: "This machine",
+        name: "auto update",
+        label: "download new releases and open the next window on them",
+        about: "a check for a new release at a window's start and every 30 minutes; the release tarball's is downloaded and checked beside the running one and the next window opens on it, Homebrew's said in the footer for sonny upgrade. Off, sonny upgrade still updates",
+        values: SWITCH,
+        default: "true",
+    },
+    Setting {
         key: "sonny.start_at_boot",
         group: "This machine",
         name: "start at boot",
@@ -1065,7 +1074,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 44);
+        assert_eq!(listed().len(), 45);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",
