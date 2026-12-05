@@ -153,6 +153,22 @@ pub struct Pending {
     pub kind: Kind,
 }
 
+/// The read pendings share when one read answers them all.
+pub type Shared = (String, i64, String);
+
+impl Pending {
+    /// The read this shares with any other subscriber's pending of the
+    /// same key, read once and told to each: a cut call's arguments, which
+    /// are the same whoever hears the call. A call id is its turn's own,
+    /// so the turn is in the key.
+    pub fn shared(&self) -> Option<Shared> {
+        match &self.kind {
+            Kind::Cut { call, .. } => Some((self.task.clone(), self.turn, call.clone())),
+            _ => None,
+        }
+    }
+}
+
 /// What one of the daemon's events makes.
 #[derive(Debug)]
 pub enum Out {

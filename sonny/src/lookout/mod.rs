@@ -1310,10 +1310,9 @@ impl Service {
             // channel: what they carried is news again.
             lookout.reconnected();
         }
-        // A margin or ask call whose arguments were cut, being read for
-        // each lookout that hears it: one read, told to all of them. A call
-        // id is a turn's own, so the turn is in the key.
-        let mut cut_reads: HashMap<(String, i64, String), Vec<Owed>> = HashMap::new();
+        // A read the source says pendings share, under way for one
+        // lookout: told to the others that wait on it too.
+        let mut shared: HashMap<activity::Shared, Vec<Owed>> = HashMap::new();
         // The notes' connection dropped under a bounce: the watch ends, and
         // the replay of the next tells it again.
         let (notes_lost, mut lost_notes) = tokio::sync::mpsc::channel::<()>(1);
@@ -1525,14 +1524,8 @@ impl Service {
                 }
                 Some((lead, id, started, pending, read)) = results.recv() => {
                     self.changed = true;
-                    // Those another lookout's read of the same cut call
-                    // answers too, first.
-                    let also = match &pending.kind {
-                        activity::Kind::Cut { call, .. } => {
-                            cut_reads.remove(&(pending.task.clone(), pending.turn, call.clone()))
-                        }
-                        _ => None,
-                    };
+                    // Those that share the read, first.
+                    let also = pending.shared().and_then(|key| shared.remove(&key));
                     let mut told = vec![lead.clone()];
                     for (lead, id, started, pending) in also.into_iter().flatten() {
                         if let Some(lookout) = self.lookouts.get_mut(&lead)
@@ -1645,14 +1638,13 @@ impl Service {
                     let (lead, id) = (lookout.lead.clone(), lookout.id);
                     let started = Instant::now();
                     lookout.reading.push((started, pending.clone()));
-                    // A cut call another lookout's read already reads.
-                    if let activity::Kind::Cut { call, .. } = &pending.kind {
-                        let key = (pending.task.clone(), pending.turn, call.clone());
-                        if let Some(owed) = cut_reads.get_mut(&key) {
+                    // A read another lookout's read already reads.
+                    if let Some(key) = pending.shared() {
+                        if let Some(owed) = shared.get_mut(&key) {
                             owed.push((lead, id, started, pending));
                             continue;
                         }
-                        cut_reads.insert(key, Vec::new());
+                        shared.insert(key, Vec::new());
                     }
                     tokio::spawn(async move {
                         let read = read_in_time(&readers, &pending).await;
