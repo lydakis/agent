@@ -131,17 +131,17 @@ jobs:
           # It is the commit's tree with the stamped manifests and nothing
           # else changed: Homebrew builds it without git, so its binaries
           # say the version their manifests carry.
-          git add Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml
+          git add Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml voice/Cargo.toml
           test -z "$(git status --porcelain --untracked-files=no -- . ':!Cargo.toml' \
-            ':!Cargo.lock' ':!client/Cargo.toml' ':!sonny/Cargo.toml')"
+            ':!Cargo.lock' ':!client/Cargo.toml' ':!sonny/Cargo.toml' ':!voice/Cargo.toml')"
           tree=$(git write-tree)
           git archive --format=tar.gz --prefix="agent-${version}/" \
             -o "dist/agent-${version}.tar.gz" "$tree"
           tar -tzf "dist/agent-${version}.tar.gz" > "$RUNNER_TEMP/source.txt"
-          for file in Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml; do
+          for file in Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml voice/Cargo.toml; do
             grep -qx "agent-${version}/$file" "$RUNNER_TEMP/source.txt"
           done
-          for file in Cargo.toml client/Cargo.toml sonny/Cargo.toml; do
+          for file in Cargo.toml client/Cargo.toml sonny/Cargo.toml voice/Cargo.toml; do
             # Read whole, so grep stopping early never fails the pipe.
             tar -xzOf "dist/agent-${version}.tar.gz" "agent-${version}/$file" |
               grep -x "version = \"${version}\"" > /dev/null
@@ -257,6 +257,23 @@ jobs:
           cargo build --release --locked --bin agent --target "$target"
           # On its own, as on the Mac, so shared features leave the daemon as built.
           cargo build --release --locked -p sonny --bin sonny --target "$target"
+      - name: Install ALSA's headers
+        # The voice helper reaches the mic and speaker through ALSA.
+        run: |
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get update && sudo apt-get install -y libasound2-dev && break
+            [ "$attempt" = 5 ] && exit 1
+            sleep $((attempt * 30))
+          done
+      - name: Build the voice helper for Linux
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # Against glibc 2.28, beside the static builds: ALSA is a shared
+          # library a static musl binary cannot load (Codex ships its voice
+          # host the same way).
+          helper=$(bash .github/scripts/voice-gnu-build.sh)
+          cp "$helper" "$RUNNER_TEMP/sonny-voice"
       - name: Package Sonny for Linux and verify it
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -272,6 +289,8 @@ jobs:
           mkdir -p "$stage/bin" "$stage/libexec" dist
           cp ".local/target/$target/release/sonny" "$stage/bin/sonny"
           cp ".local/target/$target/release/agent" "$stage/libexec/agent"
+          # Beside Sonny, where /voice looks for it.
+          cp "$RUNNER_TEMP/sonny-voice" "$stage/bin/sonny-voice"
           install -m 755 release/store_down.py release/store_lift_yields.py "$stage/libexec/"
           # Run from where it is installed, with its helper beside it.
           "$stage/libexec/store_down.py" --help | grep -F "store_down.py STORE SCHEMA" > /dev/null
@@ -282,6 +301,7 @@ jobs:
           short=$(git rev-parse --short=9 HEAD)
           test "$("$stage/bin/sonny" --version)" = "sonny ${version} (${short})"
           test "$("$stage/libexec/agent" --version)" = "agent-runtime ${version} (${short})"
+          test "$("$stage/bin/sonny-voice" --version)" = "sonny-voice ${version}"
           tar -C "$RUNNER_TEMP" -czf "dist/$name.tar.gz" "$name"
           cd dist
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

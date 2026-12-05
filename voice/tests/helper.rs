@@ -1,0 +1,244 @@
+//! The helper as the window runs it: `sonny-voice session` over its stdin
+//! and stdout, for what it refuses before it touches a device or AWS.
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+
+fn frame(value: &Value) -> Vec<u8> {
+    let body = value.to_string().into_bytes();
+    let mut out = (body.len() as u32).to_be_bytes().to_vec();
+    out.extend(body);
+    out
+}
+
+fn frames(mut bytes: &[u8]) -> Vec<Value> {
+    let mut out = Vec::new();
+    while bytes.len() >= 4 {
+        let len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        out.push(serde_json::from_slice(&bytes[4..4 + len]).unwrap());
+        bytes = &bytes[4 + len..];
+    }
+    out
+}
+
+/// What the helper says to `sent`, and how it exits.
+fn session(sent: &[Value], env: &[(&str, &str)]) -> (Vec<Value>, i32) {
+    let home = std::env::temp_dir().join(format!("sonny-voice-helper-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sonny-voice"));
+    command
+        .arg("session")
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for value in sent {
+        stdin.write_all(&frame(value)).unwrap();
+    }
+    drop(stdin);
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    let mut err = Vec::new();
+    child.stderr.take().unwrap().read_to_end(&mut err).unwrap();
+    assert!(
+        err.is_empty(),
+        "the helper wrote to stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let status = child.wait().unwrap();
+    (frames(&out), status.code().unwrap_or(-1))
+}
+
+fn start(protocol: u64, region: Value) -> Value {
+    json!({
+        "type": "start", "protocol": protocol, "model": "amazon.nova-2-5-sonic",
+        "region": region, "voice": "matthew", "silence": "medium", "name": "lead",
+        "instructions": "x", "tools": [], "audio": "local",
+    })
+}
+
+#[test]
+fn another_protocol_is_refused_with_its_code() {
+    let (said, code) = session(&[start(99, json!("us-east-1"))], &[]);
+    assert_eq!(said[0]["type"], "error");
+    assert_eq!(said[0]["code"], "protocol");
+    assert_eq!(said[1], json!({"type": "ended", "reason": "error"}));
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn a_region_sonic_is_not_in_is_refused_by_name_whether_named_or_the_chain_s() {
+    let (said, _) = session(&[start(1, json!("eu-west-1"))], &[]);
+    assert_eq!(
+        said[0],
+        json!({"type": "error", "code": "region_unsupported", "detail": "eu-west-1"})
+    );
+    let (said, _) = session(&[start(1, Value::Null)], &[("AWS_REGION", "ap-south-1")]);
+    assert_eq!(
+        said[0],
+        json!({"type": "error", "code": "region_unsupported", "detail": "ap-south-1"})
+    );
+}
+
+#[test]
+fn a_first_frame_that_is_not_start_is_refused_and_a_window_gone_ends_it_quietly() {
+    let (said, _) = session(&[json!({"type": "stop"})], &[]);
+    assert_eq!(said[0]["code"], "protocol");
+    let (said, code) = session(&[], &[]);
+    assert!(said.is_empty());
+    assert_eq!(code, 0);
+}
+
+/// A home whose ALSA default is `pcm`: devices that work with no sound
+/// card (`type null`), or one that is not there.
+#[cfg(target_os = "linux")]
+fn alsa_home(name: &str, pcm: &str) -> std::path::PathBuf {
+    let home = std::env::temp_dir().join(format!("sonny-voice-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join(".asoundrc"),
+        format!("pcm.!default {{ {pcm} }}\n"),
+    )
+    .unwrap();
+    home
+}
+
+#[cfg(target_os = "linux")]
+fn audio_start(home: &std::path::Path) -> Value {
+    let mut start = start(1, json!("us-east-1"));
+    start["audio"] = json!({"command": [env!("CARGO_BIN_EXE_sonny-voice"), "audio"]});
+    let _ = home;
+    start
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_audio_half_run_as_a_command_serves_the_session_and_says_why_it_cannot() {
+    use std::time::Duration;
+    // Devices that open: the session goes on to Sonic, and this machine
+    // gives it no keys.
+    let home = alsa_home("null", "type null");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+        .arg("session")
+        .env_clear()
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&frame(&audio_start(&home))).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(stdin);
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    child.wait().unwrap();
+    let said = frames(&out);
+    assert_eq!(said[0], json!({"type": "state", "state": "connecting"}));
+    assert_eq!(said[1]["code"], "no_credentials", "{said:?}");
+    // The mic lock is the audio half's, in its home.
+    assert!(home.join(".agent/sonny/voice.lock").exists());
+    // A device that is not there: the audio half says so, and the session
+    // passes on its code.
+    let home = alsa_home("none", "type hw card 9");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+        .arg("session")
+        .env_clear()
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&frame(&audio_start(&home))).unwrap();
+    let mut out = Vec::new();
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        stdout.read_to_end(&mut out).unwrap();
+        out
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(stdin);
+    let said = frames(&reader.join().unwrap());
+    child.wait().unwrap();
+    assert!(
+        said.iter()
+            .any(|frame| frame["code"] == "no_mic" || frame["code"] == "no_speaker"),
+        "{said:?}"
+    );
+}
+
+/// The JSON frames an audio half wrote, its mic's PCM left out: the
+/// length counts the kind byte, 0 for JSON.
+#[cfg(target_os = "linux")]
+fn audio_words(mut bytes: &[u8]) -> Vec<Value> {
+    let mut out = Vec::new();
+    while bytes.len() >= 5 {
+        let len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        if bytes.len() < 4 + len {
+            break;
+        }
+        if bytes[4] == 0 {
+            out.push(serde_json::from_slice(&bytes[5..4 + len]).unwrap());
+        }
+        bytes = &bytes[4 + len..];
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_newer_audio_half_takes_the_mic_and_the_older_one_says_whose_window_took_it() {
+    use std::time::Duration;
+    let home = alsa_home("moved", "type null");
+    let audio = |name: &str| {
+        Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+            .arg("audio")
+            .env_clear()
+            .env("HOME", &home)
+            .env("SONNY_VOICE_NAME", name)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut older = audio("lead");
+    let older_in = older.stdin.take().unwrap();
+    let mut older_out = older.stdout.take().unwrap();
+    let heard = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        older_out.read_to_end(&mut out).unwrap();
+        out
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let mut newer = audio("planner");
+    let newer_in = newer.stdin.take().unwrap();
+    // The older one lets go and ends by itself, its pipe still open.
+    let status = older.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    let words = audio_words(&heard.join().unwrap());
+    assert_eq!(words, vec![json!({"type": "moved", "to": "planner"})]);
+    // The newer one writes its pid once it holds the lock.
+    let lock = home.join(".agent/sonny/voice.lock");
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while std::fs::read_to_string(&lock).unwrap() != newer.id().to_string() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the newer half holds the lock"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(older_in);
+    drop(newer_in);
+    newer.wait().unwrap();
+}

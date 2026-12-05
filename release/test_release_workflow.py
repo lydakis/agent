@@ -147,6 +147,19 @@ class StoreDownShipsTest(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in libexec.iterdir()), sorted(self.SCRIPTS))
 
 
+class VoiceHelperShipsTest(unittest.TestCase):
+    def test_the_linux_tarball_carries_a_glibc_helper_beside_sonny(self):
+        build = workflow_step("Build the voice helper for Linux")
+        self.assertIn("bash .github/scripts/voice-gnu-build.sh", build)
+        step = workflow_step("Package Sonny for Linux and verify it")
+        self.assertIn('cp "$RUNNER_TEMP/sonny-voice" "$stage/bin/sonny-voice"\n', step)
+        self.assertIn('test "$("$stage/bin/sonny-voice" --version)" = "sonny-voice ${version}"\n', step)
+        self.assertLess(step.index('sonny-voice" --version'), step.index('tar -C "$RUNNER_TEMP"'))
+        # Pull requests build it the same way.
+        tests = (WORKFLOWS / "test.yml").read_text()
+        self.assertIn("bash .github/scripts/voice-gnu-build.sh", tests)
+
+
 class StampTest(unittest.TestCase):
     def test_each_job_stamps_the_tags_version_before_it_tests_or_builds(self):
         workflow = (WORKFLOWS / "release.yml").read_text()

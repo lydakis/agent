@@ -1,0 +1,48 @@
+[package]
+name = "sonny-voice"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Sonny's voice helper: `/voice` in a window runs it. It holds the mic and
+# the speaker and talks with Amazon Nova Sonic on Bedrock Runtime, so the
+# native audio stays out of `sonny`, as Codex keeps it out of its TUI in
+# codex-voice-host. The window trades only small JSON frames with it.
+
+[[bin]]
+name = "sonny-voice"
+path = "src/main.rs"
+
+[dependencies]
+# The AWS credential chain and SigV4 the runtime and Sonny sign with.
+agent-client = { path = "../client" }
+base64 = "0.23"
+bytes = "1.11"
+# The CRC32 of each AWS event-stream message, as aws-smithy-eventstream
+# checks it.
+crc32fast = "1.5"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+libc = "0.2"
+# Bedrock Runtime's bidirectional stream is HTTP/2 both ways at once.
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "io-std", "signal", "fs"] }
+url = "2"
+# Audio as Codex's voice host has it: cpal for CoreAudio and ALSA, Sonora
+# (pure-Rust WebRTC audio processing) for echo cancellation, noise
+# suppression and gain, and Rubato to resample.
+cpal = "0.18"
+sonora = "0.3"
+rubato = "5.1"
+
+[dev-dependencies]
+# A stand-in Sonic that speaks HTTP/2 and the event-stream protocol.
+h2 = "0.4"
+http = "1"
+tokio = { version = "1", features = ["net", "test-util"] }
+
+[lints]
+workspace = true

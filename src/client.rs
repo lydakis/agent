@@ -1659,6 +1659,28 @@ fn passed_on(maker: &Value) -> impl Iterator<Item = Value> + Clone + '_ {
         })
 }
 
+/// A `select` that goes without `taken` too: an exact list less those
+/// taken, else all but those it removes and those taken.
+pub(crate) fn going_without(select: &Value, taken: &[String]) -> Value {
+    let taken_away = |name: &&Value| taken.iter().any(|taken| **name == taken.as_str());
+    match select {
+        Value::Array(only) => json!(
+            only.iter()
+                .filter(|name| !taken_away(name))
+                .collect::<Vec<&Value>>()
+        ),
+        _ => {
+            let mut remove = select["remove"].as_array().cloned().unwrap_or_default();
+            for name in taken {
+                if !remove.iter().any(|had| had == name.as_str()) {
+                    remove.push(json!(name));
+                }
+            }
+            json!({ "remove": remove })
+        }
+    }
+}
+
 /// What a bot `maker` makes in a profile whose `disallowedTools` are
 /// `taken` declares when it names none: the tools `maker` passes on and
 /// may call, less those taken. None when none it passes on is taken, so
@@ -2331,9 +2353,12 @@ fn run(options: &Options) -> Result<i32> {
         if let Some(ms) = config()?.hold_ms {
             settings.entry("hold_ms").or_insert(json!(ms));
         }
-        // The tiers and windows the person says models have, as Sonny gives
-        // its agents; each `run` sends them again as they change.
-        for (key, table) in agent_client::config::model_tables(&config()?) {
+        // The tiers and windows the person says models have, and the
+        // long-context thresholds of their price sheet, as Sonny gives its
+        // agents; each `run` sends them again as they change.
+        let config = config()?;
+        let prices = agent_client::config::prices(&config).ok();
+        for (key, table) in agent_client::config::model_tables(&config, prices.as_deref()) {
             if !table.is_null() {
                 settings.entry(key).or_insert(table);
             }
@@ -2398,8 +2423,9 @@ fn run(options: &Options) -> Result<i32> {
         if answered_by_auto(&record) {
             require_approver(&mut connection)?;
         }
-        // The person's `[speeds]` and `[context_windows]` as they are now,
-        // for the bot's next turn, as Sonny keeps its agents on them. Not
+        // The person's `[speeds]`, `[context_windows]` and price sheet's
+        // long-context thresholds as they are now, for the bot's next turn,
+        // as Sonny keeps its agents on them. Not
         // from inside a bot's turn, whose socket configures no bot.
         if std::env::var_os("AGENT_BOT_ID").is_none() {
             // Against what it will have once the daemon takes a change kept
@@ -2410,7 +2436,10 @@ fn run(options: &Options) -> Result<i32> {
                     settings[name] = value.clone();
                 }
             }
-            let changed = agent_client::config::model_tables_changed(&config()?, &settings);
+            let config = config()?;
+            let prices = agent_client::config::prices(&config).ok();
+            let changed =
+                agent_client::config::model_tables_changed(&config, prices.as_deref(), &settings);
             if !changed.is_empty() {
                 connection.request(
                     "configure",

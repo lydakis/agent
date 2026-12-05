@@ -83,6 +83,43 @@ pub(crate) fn refused_at(
     facts.insert("written_tokens".into(), json!(written_tokens));
 }
 
+/// The category of a policy stop that a Responses provider (OpenAI's own,
+/// Bedrock's Mantle and Runtime) names by its error code, as Codex types
+/// each one apart (openai/codex 396cf6b, `parse_terminal_provider_error` in
+/// codex-api/src/error.rs): the code without its policy suffix, as Anthropic
+/// names a refusal's `stop_details.category` (`cyber`, `bio`). A response
+/// stopped by the content filter (`incomplete_details.reason`) is
+/// `content_filter` (Codex's `ApiError::ContentFilter`). `invalid_prompt`
+/// names no policy, and Codex reads it as an invalid request.
+pub(crate) fn policy(code: &str) -> Option<&'static str> {
+    match code {
+        "cyber_policy" => Some("cyber"),
+        "bio_policy" => Some("bio"),
+        "content_policy_violation" => Some("content_policy"),
+        "misalignment_policy_violation" => Some("misalignment"),
+        "content_filter" => Some("content_filter"),
+        _ => None,
+    }
+}
+
+/// A request a provider declined on a policy it names: a refusal as
+/// Anthropic's are, with its category, the provider's words on why, and
+/// how far the answer had got.
+pub(crate) fn policy_refusal(
+    category: &str,
+    why: Option<String>,
+    begun: bool,
+    written_tokens: u64,
+) -> Error {
+    let mut facts = serde_json::Map::new();
+    facts.insert("category".into(), category.into());
+    if let Some(why) = why {
+        facts.insert("explanation".into(), crate::output::bounded(why).into());
+    }
+    refused_at(&mut facts, begun, written_tokens);
+    Error::with("provider_refusal", format!("category {category}")).facts(Value::Object(facts))
+}
+
 /// Whether a declined request's answer had begun.
 pub fn refused_mid_stream(error: &Error) -> bool {
     error.code == "provider_refusal"
@@ -327,6 +364,28 @@ impl Speed {
             Speed::Fast => 1,
             Speed::Ultrafast => 2,
         }
+    }
+}
+
+/// Which of its provider's prices a call's input put it at: standard, or
+/// long context once its input is past its model's [`LongContext`]
+/// threshold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTier {
+    #[default]
+    Standard,
+    Long,
+}
+impl ContextTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            ContextTier::Standard => "standard",
+            ContextTier::Long => "long",
+        }
+    }
+    fn is_standard(&self) -> bool {
+        *self == ContextTier::Standard
     }
 }
 
@@ -753,6 +812,11 @@ pub struct Usage {
     /// though a faster one was asked, else the one the call asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<Speed>,
+    /// The call's tier by its input, as its bot's `long_context` puts it,
+    /// for the model that served it: set where it is recorded. After a
+    /// fallback or on a summary, each of `models` has its own.
+    #[serde(skip_serializing_if = "ContextTier::is_standard")]
+    pub tier: ContextTier,
 }
 impl Usage {
     /// The output of the attempt that answered, which `model_ms` times:
@@ -777,6 +841,9 @@ pub struct ModelTokens {
     pub cache_write_tokens: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub cache_write_1h_tokens: u64,
+    /// This attempt's tier by its own input.
+    #[serde(skip_serializing_if = "ContextTier::is_standard")]
+    pub tier: ContextTier,
 }
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -2047,6 +2114,15 @@ impl Provider {
                 refused(&pace, status != 429, retry_after(&headers));
             }
             reservation.settle(0);
+            // A policy that declined the request before any output is a
+            // refusal over HTTP as inside a stream (Codex reads
+            // `content_policy_violation` from a 400 as from a stream).
+            if status == 400
+                && let Some(category) = body.policy
+            {
+                let refusal = policy_refusal(category, body.detail, false, 0);
+                return Err(with_request(waits(refusal, &headers), request_id.as_ref()));
+            }
             let code = if quota {
                 "provider_quota_exhausted".to_owned()
             } else if status == 413 || (status == 400 && body.context_full) {
@@ -2582,10 +2658,24 @@ pub type Windows = ByModel<u64>;
 /// `speeds` setting, which its client sends from the person's `[speeds]`.
 pub type Speeds = ByModel<Tiers>;
 
+/// The input tokens past which each model's provider prices a whole request
+/// at its long-context rates, by model path: GPT-5.4 and later past 272,000
+/// on OpenAI and Bedrock, Claude Haiku 5.5 past 100,000. A call whose input,
+/// cache reads and writes included, is past its model's is filed under
+/// [`ContextTier::Long`], so a client prices it apart, as Pi's model cost
+/// tiers do (`inputTokensAbove`). A bot's `long_context` setting, which its
+/// client sends from the person's price sheet.
+pub type LongContext = ByModel<Above>;
+
+/// A [`LongContext`] threshold, in input tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Above(pub u64);
+
 /// The model a request a safety classifier declined goes to, by the
 /// declined model's path, for a bot that names none of its own: a person's
-/// `[fallbacks]`, read by the daemon as it starts, so an entry reaches every
-/// bot, also one made before it.
+/// `[fallbacks]`, read by the daemon as it starts and again with its
+/// providers when their config file changes, so an entry reaches every bot,
+/// also one made before it, from its next turn.
 pub type Fallbacks = ByModel<String>;
 
 /// The least window a pattern may set: the least compaction threshold.
@@ -2737,6 +2827,44 @@ impl Fallbacks {
             (self.0.iter())
                 .map(|(pattern, model)| (pattern.clone(), json!(model)))
                 .collect(),
+        )
+    }
+}
+
+impl LongContext {
+    /// The tier a call on `path`, `PROVIDER/MODEL`, falls in by its
+    /// `input` tokens.
+    pub fn tier(&self, path: &str, input: u64) -> ContextTier {
+        match self.find(path) {
+            Some(Above(above)) if input > *above => ContextTier::Long,
+            _ => ContextTier::Standard,
+        }
+    }
+}
+
+/// `{PATTERN: TOKENS}`, as the setting is given and kept.
+impl Serialize for LongContext {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.0
+                .iter()
+                .map(|(pattern, Above(tokens))| (pattern, tokens)),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for LongContext {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Self::from_map(
+            deserializer,
+            "long_context",
+            "PROVIDER/MODEL patterns, * and ? wildcards, each a number of input tokens",
+            |tokens: u64| Some(Above(tokens)),
         )
     }
 }
@@ -2915,6 +3043,8 @@ struct ErrorBody {
     ramp: bool,
     /// A request past the model's context window, by its code.
     context_full: bool,
+    /// The category of a policy that declined the request, by its code.
+    policy: Option<&'static str>,
 }
 
 async fn error_body(response: reqwest::Response) -> Option<ErrorBody> {
@@ -2982,15 +3112,12 @@ pub(crate) fn terminal(code: &str) -> bool {
         "credit_balance_exhausted"
             | "usage_not_included"
             | "invalid_prompt"
-            | "misalignment_policy_violation"
             | "api_key_spend_limit_exceeded"
             | "project_spend_limit_exceeded"
             | "organization_spend_limit_exceeded"
             | "inference_hook_denied"
             | "invalid_access_program"
             | "unsupported_access_program"
-            | "content_policy_violation"
-            | "bio_policy"
             | "access_program_not_enabled"
             | "budget_reached"
             | "audio_too_large"
@@ -3040,6 +3167,7 @@ fn parse_error_body(body: &[u8], expects_json: bool) -> Option<ErrorBody> {
             .iter()
             .any(|field| field.as_str() == Some("ramp_limit_exceeded")),
             context_full: value["error"]["code"].as_str().is_some_and(context_full),
+            policy: value["error"]["code"].as_str().and_then(policy),
             detail: value
                 .as_str()
                 .or_else(|| value["error"]["message"].as_str())
@@ -4594,6 +4722,98 @@ mod tests {
             Some(&reqwest::header::HeaderValue::from_static("req_015")),
         );
         assert!(was_cut_short(&capped));
+    }
+
+    /// A Responses provider's policy stop is a refusal with its category
+    /// whichever way it arrives over HTTP: a 400 before any output, a
+    /// failed stream, or a stream the content filter stopped.
+    #[tokio::test]
+    async fn a_policy_stop_over_http_is_a_refusal_with_its_category() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let declined = r#"{"error":{"message":"Declined.","type":"invalid_request_error","code":"content_policy_violation"}}"#;
+            let stream = |event: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {event}\n\n"
+                )
+            };
+            let replies = [
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{declined}",
+                    declined.len()
+                ),
+                stream(
+                    r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"bio_policy","message":"Flagged."}}}"#,
+                ),
+                stream(
+                    r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}"#,
+                ),
+            ];
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buffer).await.unwrap();
+                    request.extend_from_slice(&buffer[..n]);
+                }
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let provider = Provider::new(
+            Transport::new(0, 1).unwrap(),
+            Family::Responses,
+            &url,
+            Some("k".into()),
+        )
+        .unwrap();
+        let tools = none();
+        let mut errors = Vec::new();
+        for _ in 0..3 {
+            let request = Request {
+                model: "m",
+                instructions: "",
+                reasoning: None,
+                tools: &tools,
+                allow_tool_calls: true,
+                output_schema: None,
+                web_search: false,
+                fallback_credit: None,
+                effort_marks: false,
+                asker: Asker::Waits,
+                cache_key: None,
+                items: Items::empty(),
+                chain: None,
+                route: None,
+                sent: None,
+            };
+            let error = provider
+                .complete(request, |_| async { Ok(()) })
+                .await
+                .unwrap_err();
+            errors.push(error);
+        }
+        let facts = |error: &Error| Value::Object(*error.facts.clone().unwrap());
+        assert_eq!(errors[0].code, "provider_refusal");
+        assert_eq!(errors[0].detail.as_deref(), Some("category content_policy"));
+        assert_eq!(
+            facts(&errors[0]),
+            json!({"category":"content_policy","explanation":"Declined.","mid_stream":false,
+                "written_tokens":0})
+        );
+        assert_eq!(errors[1].code, "provider_refusal");
+        assert_eq!(
+            facts(&errors[1]),
+            json!({"category":"bio","explanation":"Flagged.","mid_stream":false,
+                "written_tokens":0})
+        );
+        assert_eq!(errors[2].code, "provider_refusal");
+        assert_eq!(
+            facts(&errors[2]),
+            json!({"category":"content_filter","mid_stream":false,"written_tokens":0})
+        );
     }
 
     #[test]

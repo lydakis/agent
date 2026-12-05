@@ -41,6 +41,7 @@ mod draw_bench;
 mod drawing;
 mod elsewhere;
 mod embed;
+mod end_turn;
 mod exec;
 mod find;
 mod footer;
@@ -5152,9 +5153,11 @@ pub(crate) fn starts_with(
     if let Some(rules) = rules {
         settings.insert("rules".into(), json!(rules));
     }
-    // The tiers and windows the person says models have; the tool host
-    // sends them again as they change ([`tool_host`]).
-    for (key, table) in agent_client::config::model_tables(config) {
+    // The tiers and windows the person says models have, and their price
+    // sheet's long-context thresholds; the tool host sends them again as
+    // they change ([`tool_host`]).
+    let prices = agent_client::config::prices(config).ok();
+    for (key, table) in agent_client::config::model_tables(config, prices.as_deref()) {
         if !table.is_null() {
             settings.insert(key.into(), table);
         }

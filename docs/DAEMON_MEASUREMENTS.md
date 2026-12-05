@@ -15600,3 +15600,257 @@ here as the Perf workflow screens a pull request (`bench/perf_gate.py`), a
 - Store jobs per turn are 6.01 on both, so no turn does more store work.
 - Every move is inside run-to-run spread. Per idle bot reads 1.82 to 2.01
   KiB across both sides' runs.
+
+## Tool sets a client declares once (tool ownership, part 1)
+
+A client declares its tools once as named sets and each bot keeps its
+choice of them (`bots.tool_choice`); a bot's tools are resolved where its
+row becomes a record, memoized by content. A bot that follows no set reads
+as before: one more column, `NULL`, and no resolution. Branch and main were
+built into separate target folders with the same commands (`cargo build
+--release --locked --bin agent`, then `-p sonny --bin sonny`), the branch
+binary checked for a string only it holds, and the two compared unequal
+before any run. A 4-CPU Linux container, branch and main alternated.
+
+Perf workflow screen (`bench/perf_gate.py`), two rounds:
+
+| Bench | Measure | Main | Branch | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 44.889 | 42.285 | -5.8% |
+| admission | burst submit p99, ms | 6.02 | 5.822 | -3.3% |
+| completion | release to terminal p99, ms | 12.675 | 12.596 | -0.6% |
+| footprint | CPU per turn, ms | 0.933 | 0.954 | +2.3% |
+| footprint | written to disk per turn, KiB | 44.08 | 43.808 | -0.6% |
+| lifecycle | CPU, s | 0.68 | 0.71 | +4.4% |
+| lifecycle | p95 turn, ms | 592.652 | 597.496 | +0.8% |
+| lifecycle | peak RSS, MiB | 29.646 | 30.674 | +3.5% |
+
+Footprint again on the final branch, four measured runs a side at 1,000
+bots and two at 5,000 (medians):
+
+| Measure | Main | Branch |
+| --- | ---: | ---: |
+| idle RSS, MiB | 18.50 | 18.60 |
+| per idle bot, KiB (1,000 / 5,000) | 1.96 / 0.58 | 2.20 / 0.64 |
+| RSS after a turn each, MiB (1,000 / 5,000) | 35.69 / 55.73 | 34.46 / 61.72 |
+| CPU per turn, ms (1,000 / 5,000) | 0.939 / 1.055 | 0.941 / 1.068 |
+| anonymous memory idle, MiB | 2.50 | 2.52 |
+| anonymous memory with 1,000 bots, MiB | 3.54 | 3.57 |
+| anonymous memory after 5,000 turns, MiB (6 runs) | 35.5 (29.4–47.7) | 35.8 (33.6–38.5) |
+
+- RSS moves are the executable's own mapped pages, not the heap. The first
+  screen read idle RSS 20.04 MiB on main and 21.85 on the branch; in
+  `/proc/<pid>/smaps` the anonymous memory was 2.56 against 2.58 MiB and
+  the binary's resident code 13.97 against 15.48 MiB. A one-struct change
+  to the branch then read 1.5 MiB *under* main's resident code, so these
+  pages follow code layout, which moves either way (as in "Sandbox (#265)" above,
+  0.4 MiB there). Anonymous memory per bot is about 30 bytes
+  more, inside the run spread; a kept identity grows by one pointer.
+- The store is the same size: 29.4 to 29.6 MB after 5,000 turns on both.
+
+`bench.bot_listing`, warm `bots` listing p50 in ms, five rounds a side
+(medians, ranges):
+
+| Bots | Main | Branch |
+| ---: | ---: | ---: |
+| 50 | 1.21 (1.01–1.51) | 1.07 (1.06–1.24) |
+| 5,000 | 69.2 (64.4–73.0) | 69.2 (63.0–71.8) |
+| 10,000 | 136.1 (129.3–140.1) | 139.3 (134.5–142.0) |
+
+`bench.tool_sets`, 30 active bots, five rounds (medians; ten at 10,000
+bots with own lists). Each turn is timed from the moment its batch of 30
+is sent to the moment its end is read, so admission and a choice's first
+resolution count. `own` gives every bot sixteen tools of about 3 KB as its
+own list, which main runs too; `sets` gives the same tools as three sets
+every bot follows:
+
+| Bots | Turn p50 ms, own: main / branch | Turn p95 ms, own: main / branch | Turn p50 / p95 ms, sets | Open ms, own: main / branch | Store MiB, own / sets |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 60.7 / 59.4 | 66.4 / 65.3 | 57.6 / 62.6 | 11.4 / 10.8 | 0.7 / 1.0 |
+| 5,000 | 57.6 / 57.0 | 72.6 / 74.6 | 57.8 / 69.6 | 13.3 / 13.1 | 4.3 / 4.7 |
+| 10,000 | 46.4 / 50.1 | 78.7 / 84.8 | 43.7 / 72.6 | 21.7 / 19.9 | 8.0 / 7.9 |
+
+- At 10,000 bots with own lists the branch reads 50.1 against 46.4 ms p50
+  and 84.8 against 78.7 p95, inside the spread of ten rounds a side (p50
+  28 to 60 ms on main, 38 to 60 on the branch; Mann-Whitney z 0.3 for
+  p50, 1.0 for p95). Store jobs per turn are 6.4 to 7.4 on every row and
+  store time 0.5 to 1.0 ms a turn, so a turn does no more store work with
+  sets.
+- A selection costs nothing measured: `remove` and exact lists turn in
+  27 to 64 ms p50, as plain sets do.
+- `declare_set` unchanged answers in 0.2 to 1.7 ms and changed in 0.6 to
+  2.2 ms at every size, with no write to any bot.
+- 300 bots with 300 distinct exact selections, sent together, take 292 to
+  460 ms p50 at 5,000 bots and 505 to 816 at 10,000, from the send: the
+  wait is 300 turns admitted at once, each choice resolved on its first
+  read, where the rows above send 30.
+
+## list_agents: an agent's record and its token usage (Dec 4 feedback, theme C)
+
+2026-12-05, a 4-core x86_64 Linux cloud host, release builds of main
+`d3ca5c6` (base) and the list_agents record/usage branch rebased on it.
+Binaries by SHA-256:
+
+- Base: `f75e8bd91044025d65d39dcb839f2549c864cd875afd8e8be5c45054597c468e`.
+- Head: `a2e73c3941629c914d09bd9c0e076d78c4b37b52f2c19fa16a5939d4cad6ed93`.
+
+`bench.agent_tools_scale` as before, now with one turn run on each `p.*`
+bot first (so usage has a week of turns to sum, and listing rows carry
+their last turn), 11 rounds, base and head alternated, two runs each.
+`BINARY=` picks the build; `NEW=0` leaves out the new cases.
+
+The same cases on both sides (`NEW=0`), medians in ms, two runs each. The
+plain listing reads what it read before; nothing here moved beyond the
+host's noise (the 10,000 base runs alone differ by 9 to 50 ms):
+
+
+At 5,000 bots:
+
+| Call | main d3ca5c6 | branch | answer |
+| --- | --- | --- | --- |
+| send_message | 20.6, 18.5 | 15.3, 17.2 | 41 B |
+| agent run (shell) | 23.0, 21.4 | 16.8, 18.0 | 262 B |
+| list_agents, first 50 | 36.5, 35.1 | 26.6, 32.8 | 11660 B |
+| list_agents, 256 from the middle | 120.5, 118.1 | 99.2, 103.6 | 59627 B |
+| list_agents, last page | 44.0, 41.3 | 34.2, 38.8 | 13766 B |
+| list_agents *.lead | 18.3, 19.0 | 14.4, 17.5 | 145 B |
+| list_agents running | 18.6, 17.3 | 13.7, 17.7 | 29 B |
+| list_agents approvals | 17.2, 17.1 | 12.9, 14.6 | 34 B |
+| agent ls, first 50 (shell) | 81.4, 76.2 | 67.0, 81.0 | 36432 B |
+| agent ls *.lead (shell) | 25.0, 23.3 | 18.7, 20.1 | 677 B |
+| agent ls --active (shell) | 19.6, 20.9 | 16.1, 19.7 | 75 B |
+| agent approvals (shell) | 21.4, 20.5 | 15.8, 18.0 | 75 B |
+| pause_agents | 14.2, 14.1 | 10.6, 9.4 |  |
+| agent pause (shell) | 18.1, 17.2 | 12.6, 12.4 |  |
+
+At 10,000 bots:
+
+| Call | main d3ca5c6 | branch | answer |
+| --- | --- | --- | --- |
+| send_message | 23.0, 31.4 | 27.2, 28.5 | 42 B |
+| agent run (shell) | 25.9, 36.2 | 26.0, 30.3 | 265 B |
+| list_agents, first 50 | 32.5, 51.6 | 37.3, 44.1 | 11661 B |
+| list_agents, 256 from the middle | 83.7, 136.3 | 93.3, 120.2 | 59623 B |
+| list_agents, last page | 38.4, 57.6 | 46.0, 50.6 | 13884 B |
+| list_agents *.lead | 22.2, 34.5 | 24.3, 28.3 | 145 B |
+| list_agents running | 20.5, 33.9 | 22.3, 28.3 | 29 B |
+| list_agents approvals | 20.5, 33.2 | 22.4, 26.5 | 34 B |
+| agent ls, first 50 (shell) | 63.0, 99.3 | 75.4, 84.5 | 36433 B |
+| agent ls *.lead (shell) | 27.1, 40.2 | 32.2, 33.6 | 677 B |
+| agent ls --active (shell) | 24.2, 34.7 | 25.8, 30.8 | 75 B |
+| agent approvals (shell) | 23.9, 33.2 | 26.2, 30.0 | 75 B |
+| pause_agents | 16.4, 28.6 | 24.6, 25.9 |  |
+| agent pause (shell) | 19.7, 31.7 | 30.2, 27.6 |  |
+
+The new modes, head with every case (`NEW=1`). Compare them with the
+commands they replace in the same run: in that run every call, those this
+change does not touch included (`send_message`), took longer than on base
+by about the same margin. The matched runs above show it is not the build;
+that it is the extra cases' large answers (the synthetic model keeps every
+request it is sent, up to 254 KB each) is a guess, not measured.
+
+
+At 5,000 bots:
+
+| Call | Call (same run) | main d3ca5c6 | branch | answer |
+| --- | --- | --- | --- |
+| send_message | 15.9, 16.3 | 20.7, 23.3 | 41 B |
+| list_agents record, first 50 | — | 91.8, 101.3 | 49711 B |
+| list_agents record, 256 from the middle | — | 423.2, 421.5 | 254443 B |
+| list_agents record p.b1 | — | 22.2, 23.1 | 1020 B |
+| agent inspect p.b1 (shell) | — | 24.3, 28.2 | 1677 B |
+| list_agents usage p.*, a week | — | 44.2, 43.7 | 4909 B |
+| list_agents usage p.b1, a week | — | 18.5, 20.6 | 389 B |
+| agent usage p.*, a week (shell) | — | 64.1, 71.7 | 18131 B |
+
+At 10,000 bots:
+
+| Call | Call (same run) | main d3ca5c6 | branch | answer |
+| --- | --- | --- | --- |
+| send_message | 27.4, 27.4 | 53.7, 50.8 | 42 B |
+| list_agents record, first 50 | — | 129.3, 109.5 | 49712 B |
+| list_agents record, 256 from the middle | — | 440.3, 371.7 | 254439 B |
+| list_agents record p.b1 | — | 60.9, 44.0 | 1021 B |
+| agent inspect p.b1 (shell) | — | 62.9, 54.2 | 1678 B |
+| list_agents usage p.*, a week | — | 92.2, 95.5 | 4915 B |
+| list_agents usage p.b1, a week | — | 52.3, 42.9 | 389 B |
+| agent usage p.*, a week (shell) | — | 131.0, 116.2 | 18188 B |
+
+A record is about 1 KB where `agent inspect` prints 1.7 KB (no
+instructions, client tools by name), and the page of records is read in
+one statement of the listing's own index range, so it costs by its rows
+like the listing: most of a 256-record page's time is the next model round
+reading its 254 KB. The usage sums are the `usage` op's own; the tool's
+answer keeps tokens alone, 4.9 KB where `agent usage` prints 18 KB.
+## Long-context calls filed under a tier of their own (Dec 4 feedback, item 19)
+
+Schema 122 keys each turn's spend by model, speed and `tier`, and the store
+decides a call's tier where it records its usage: one cached read of the
+turn's model when the bot has a `long_context` table, nothing when it has
+none. 5,000 bots each take one text turn on the synthetic provider
+(`bench.footprint`'s run), main and the branch alternated, three rounds a
+side; the rig is `turn_screen.py` beside the pictures' rig in the project's
+notes. "Tier on" gives every branch bot `long_context = {"*": 1}`, so every
+call is filed `long`, the most the read and the key can cost; "tier off"
+gives none, as most bots run:
+
+| 5,000 turns | CPU ms a turn, main / branch | Store jobs a turn, main / branch | Store growth KiB a turn, main / branch |
+| :--- | ---: | ---: | ---: |
+| Tier on | 1.12 (1.09–1.18) / 1.14 (1.14–1.15) | 6.014 / 6.014 | 1.77 / 1.81 |
+| Tier off | 1.11 (1.05–1.18) / 1.11 (1.08–1.13) | 6.014 / 6.014 | 1.79 / 1.78 |
+
+- A turn does the same store work either way. With the tier on, its CPU
+  sits inside main's range and it keeps 40 bytes more: the `long` key on
+  its row and `"tier":"long"` on its usage event.
+- 122 rebuilds `turn_models` with the tier in its key, so it is the one
+  step since 120 that does not only add: the daemon copies the store once
+  before it migrates. A 58 MiB store with a million `turn_models` rows
+  opened in 1.9 to 2.1 s the first time (the copy and the rebuild) and in
+  0.21 to 0.25 s after, as main opens it.
+
+
+## A turn ended by a call (Dec 4 feedback, theme A)
+
+2026-12-05. A round whose every result carries the end mark ends the turn
+with no further model call; the open round's count of results still to
+carry it is kept on the bot (`bots.ending`, schema 123). Objective: a turn
+an agent ends by `end_turn`, or by closing itself, costs one model
+request, not two. Guardrails: the store does the same operations per
+ordinary turn, and nothing past noise on the standard screens or the turn
+path at 5,000 agents. An ordinary turn adds one primary-key read of the
+bot in its finish; the end count is written in the round's plan and result
+writes that already run.
+
+Standard screens, this container, main d3ca5c6 against head: four rounds,
+alternating which side ran first, medians. Store operation counts were
+equal on every screen.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 29.336 | 27.198 | -7.3% |
+| admission | burst submit p99, ms | 3.676 | 3.443 | -6.3% |
+| completion | release to terminal p99, ms | 9.685 | 9.276 | -4.2% |
+| footprint | idle RSS, MiB | 18.701 | 18.682 | -0.1% |
+| footprint | per idle bot, KiB | 1.946 | 1.934 | -0.6% |
+| footprint | RSS after a turn each, MiB | 35.236 | 36.566 | +3.8% |
+| footprint | CPU per turn, ms | 0.721 | 0.622 | -13.8% |
+| footprint | written to disk per turn, KiB | 45.574 | 43.734 | -4.0% |
+| lifecycle | CPU, s | 0.45 | 0.44 | -2.2% |
+| lifecycle | p95 turn, ms | 580.736 | 577.43 | -0.6% |
+| lifecycle | peak RSS, MiB | 28.58 | 28.865 | +1.0% |
+
+The timing rows are container noise either way: an earlier run against
+main 0316bd9 had head 6 to 11% slower on the same rows, and admission
+never reaches the changed code.
+
+Turn path at 5,000 agents: `bench.fleet_screen --bots 5000 --max-active 32
+--parked 2500`, two rounds per side, alternated.
+
+| Measure | Base (2 runs) | Head (2 runs) |
+| --- | --- | --- |
+| burst of 5,000 turns, s | 79.71, 79.74 | 79.58, 79.81 |
+| turn p50 / p95 / max, ms | 506/510/515, 506/510/523 | 505/509/515, 506/510/518 |
+| park 2,500 / drain, s | 4.08/4.14, 3.98/3.88 | 4.13/4.02, 3.99/3.91 |
+| RSS after drain, MiB | 30.41, 30.88 | 30.72, 31.27 |
+| store after drain, MiB | 37.89, 37.76 | 37.85, 37.79 |
+| restart ready / settled, s | 0.013/0.371, 0.013/0.365 | 0.013/0.375, 0.017/0.376 |

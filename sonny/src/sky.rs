@@ -9815,7 +9815,7 @@ mod tests {
         send.send(Feed::Scans(scans)).unwrap();
         send.send(Feed::Roll(vec![
             json!({"name": "done", "closed_ms": 1, "last": {"turn": 5}}),
-            // Closing itself, its turn runs on to its end.
+            // Closing itself beside other calls, its turn runs on to its end.
             json!({"name": "busy", "closed_ms": 1, "running_turn": 6, "last": {"turn": 5}}),
             json!({"name": "open", "last": {"turn": 5}}),
         ]))

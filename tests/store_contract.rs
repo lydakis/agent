@@ -57,6 +57,8 @@ fn binding() -> Binding<'static> {
         gate: None,
         settings: Default::default(),
         declared: None,
+        sets: None,
+        select: None,
         request_id: None,
         starts_line: false,
         profile: None,
@@ -97,6 +99,7 @@ fn result(output: &str) -> Outcome {
         failed: false,
         files: Default::default(),
         dropped: Vec::new(),
+        ends_turn: false,
     }
 }
 
@@ -4064,7 +4067,8 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
 /// A store whose every step to the current schema only adds is migrated
 /// with no copy: 116 -> 117 adds two columns to `answers`, which
 /// release/store_down.py drops again. A step that does more is copied
-/// before, as above.
+/// before, as above: 120 -> 121 rebuilds `turn_models` with its tier in the
+/// key, so a store from 116 is copied once a release has that step.
 #[test]
 fn a_store_whose_steps_only_add_is_migrated_with_no_copy() {
     let folder = std::env::temp_dir().join(format!("agent-adds-only-{}", std::process::id()));
@@ -4103,7 +4107,7 @@ fn a_store_whose_steps_only_add_is_migrated_with_no_copy() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains(".backup"))
         .collect();
-    assert_eq!(copies, Vec::<String>::new());
+    assert_eq!(copies.is_empty(), Database::only_adds(116), "{copies:?}");
     drop(conn);
     std::fs::remove_dir_all(folder).unwrap();
 }
@@ -4306,12 +4310,15 @@ fn schema_78_counts_a_call_left_unanswered_before_the_upgrade_as_taken() {
             yields: false,
             inherit: Inherit::All,
             kind: None,
+            ends_turn: false,
         };
         db.create(
             "Lead",
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -5863,7 +5870,8 @@ fn a_bot_keeps_its_settings_and_a_fork_copies_them() {
             "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"usable_window_percent":95,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
             "cache_ttl":"1h","speed":"fast","sandbox":null,"writable":[],"network":false,"outputs":null,"trailer":["sender"],
             "quiet_background":false,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
-            "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"namespace":null})
+            "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"long_context":{},
+            "namespace":null})
     );
     // Retention follows the bot's own setting.
     for n in 1..=3 {
@@ -5982,6 +5990,7 @@ fn declared_tools_pass_to_created_bots_and_forks_and_a_forks_allow_narrows_them(
         gate_daemon_steps: false,
         yields: false,
         kind: None,
+        ends_turn: false,
     };
     // The lead's own tool, which a bot it creates does not take.
     let resolve = Declared {
@@ -5997,6 +6006,7 @@ fn declared_tools_pass_to_created_bots_and_forks_and_a_forks_allow_narrows_them(
         gate_daemon_steps: false,
         yields: false,
         kind: None,
+        ends_turn: false,
     };
     let declared = [react.clone()];
     let leads = [react.clone(), resolve];
@@ -6007,6 +6017,8 @@ fn declared_tools_pass_to_created_bots_and_forks_and_a_forks_allow_narrows_them(
             Some("/synthetic"),
             Binding {
                 declared: Some(&list(&leads)),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -6107,6 +6119,7 @@ fn a_tool_declared_for_some_generations_goes_that_far_down_and_no_further() {
         gate_daemon_steps: false,
         yields: false,
         kind: None,
+        ends_turn: false,
     };
     let (lead, _) = db
         .create(
@@ -6114,6 +6127,8 @@ fn a_tool_declared_for_some_generations_goes_that_far_down_and_no_further() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -6175,12 +6190,15 @@ fn a_call_is_taken_once_and_a_second_take_is_refused_so_it_never_runs_twice() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        ends_turn: false,
     };
     db.create(
         "Lead",
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -6272,12 +6290,15 @@ fn waiting_calls_page_past_held_answers_and_an_answer_out_of_time_is_refused() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        ends_turn: false,
     };
     db.create(
         "Lead",
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -6350,6 +6371,7 @@ fn a_reader_lists_waiting_calls_past_the_answers_the_writer_held_at_its_last_com
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        ends_turn: false,
     };
     writer
         .create(
@@ -6357,6 +6379,8 @@ fn a_reader_lists_waiting_calls_past_the_answers_the_writer_held_at_its_last_com
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -6439,12 +6463,15 @@ fn a_parked_answer_s_pictures_are_stored_once_its_result_is() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        ends_turn: false,
     };
     db.create(
         "Lead",
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -6660,6 +6687,7 @@ fn artifacts_are_scoped_to_the_owning_bot_and_lineage_checks_use_depth() {
         failed: false,
         files: Default::default(),
         dropped: Vec::new(),
+        ends_turn: false,
     };
     let (_, entry) = db.tool_finish(turn, "c1", &outcome).unwrap();
     assert_eq!(entry["data"]["artifacts"][0], "stdout");
@@ -7891,6 +7919,7 @@ fn usage(input: u64, output: u64, model: &str) -> Usage {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     }
 }
 /// A model round whose request sent `added` input tokens new.
@@ -12388,6 +12417,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     let warm = Usage {
         input_tokens: 300,
@@ -12403,6 +12433,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     db.append(turn, vec![assistant("one")], &[], Some(&cold))
         .unwrap();
@@ -12472,6 +12503,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
                         first_token_ms: 0,
                         daemon_ms: 0,
                         speed: None,
+                        tier: Default::default(),
                     }),
                 )
                 .unwrap();
@@ -12513,6 +12545,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
                     first_token_ms: 0,
                     daemon_ms: 0,
                     speed: None,
+                    tier: Default::default(),
                 },
                 100,
                 None,
@@ -12769,6 +12802,8 @@ fn a_declared_list_is_stored_once_and_let_go_when_no_bot_holds_it() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&list),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -12830,6 +12865,8 @@ fn a_bot_made_by_another_takes_one_stored_list() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&lead),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -12898,6 +12935,8 @@ fn schema_100_declared_tools_move_to_lists_by_digest() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&list),
+                sets: None,
+                select: None,
                 request_id: Some("once"),
                 starts_line: false,
                 profile: None,
@@ -12928,6 +12967,7 @@ fn schema_47_turns_take_their_own_token_cap() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -14066,6 +14106,132 @@ fn a_turn_cut_off_after_its_final_reply_ends_with_it_and_asks_nothing_again() {
             .iter()
             .any(|e| e["event"] == "retry" || e["event"] == "turn_paced")
     );
+}
+
+#[test]
+fn a_turn_cut_off_after_a_round_that_ended_it_ends_with_no_final_text() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    // Words and two calls, each answered with the end mark, recorded
+    // before the process ended and the turn's end was not.
+    let (first, one) = call("first");
+    let (second, two) = call("second");
+    db.append(
+        turn,
+        vec![assistant("nothing to add"), first, second],
+        &[one.clone(), two.clone()],
+        None,
+    )
+    .unwrap();
+    let marked = Outcome {
+        ends_turn: true,
+        ..result("ended")
+    };
+    db.tool_start(turn, &one, false, false).unwrap();
+    db.tool_finish(turn, "first", &marked).unwrap();
+    // One of the round's results still to come ends nothing.
+    assert_eq!(db.round_ended("Bob").unwrap(), None);
+    db.tool_start(turn, &two, false, false).unwrap();
+    db.tool_finish(turn, "second", &marked).unwrap();
+    assert_eq!(db.round_ended("Bob").unwrap(), Some(false));
+    db.continue_cut_off(Some(5), |_| 300).unwrap();
+    let view = db.turn_view("Bob", turn).unwrap();
+    assert_eq!(view["status"], "completed", "{view}");
+    let outcome = db.turn_outcome("Bob", turn).unwrap().unwrap();
+    assert_eq!(
+        (&outcome["ended_by_call"], &outcome["text"]),
+        (&json!(true), &json!(""))
+    );
+    // The next turn starts with nothing counted.
+    assert_eq!(db.round_ended("Bob").unwrap(), None);
+}
+
+#[test]
+fn a_turn_cut_off_after_a_round_that_ended_it_is_continued_for_a_steer_that_joins() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let (first, one) = call("first");
+    db.append(turn, vec![first], std::slice::from_ref(&one), None)
+        .unwrap();
+    db.tool_start(turn, &one, false, false).unwrap();
+    let marked = Outcome {
+        ends_turn: true,
+        ..result("ended")
+    };
+    db.tool_finish(turn, "first", &marked).unwrap();
+    let steer = TurnOptions {
+        delivery: Delivery::Steer,
+        ..TurnOptions::default()
+    };
+    db.begin("Bob", "r2", "also this", true, &steer, allow_provider)
+        .unwrap();
+    assert_eq!(db.round_ended("Bob").unwrap(), Some(true));
+    // The turn goes on, as it would have, so the steer gets its round.
+    db.continue_cut_off(Some(5), |_| 300).unwrap();
+    let view = db.turn_view("Bob", turn).unwrap();
+    assert_ne!(view["status"], "completed", "{view}");
+    assert_eq!(db.round_ended("Bob").unwrap(), Some(true));
+}
+
+#[test]
+fn a_round_with_an_unmarked_or_failed_result_ends_no_turn() {
+    for second in [
+        result("ok"),
+        Outcome {
+            ends_turn: true,
+            failed: true,
+            ..result("failed")
+        },
+    ] {
+        let mut db = db();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        let turn = db
+            .begin(
+                "Bob",
+                "r",
+                "work",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let (first, one) = call("first");
+        let (other, two) = call("second");
+        db.append(turn, vec![first, other], &[one.clone(), two.clone()], None)
+            .unwrap();
+        db.tool_start(turn, &one, false, false).unwrap();
+        let marked = Outcome {
+            ends_turn: true,
+            ..result("ended")
+        };
+        db.tool_finish(turn, "first", &marked).unwrap();
+        db.tool_start(turn, &two, false, false).unwrap();
+        db.tool_finish(turn, "second", &second).unwrap();
+        assert_eq!(db.round_ended("Bob").unwrap(), None);
+    }
 }
 
 #[test]
@@ -19742,6 +19908,7 @@ fn usage_sums_turns_by_bot_model_and_bucket_from_where_each_started() {
         first_token_ms: 0,
         daemon_ms: 0,
         speed: None,
+        tier: Default::default(),
     };
     let hour = 3_600_000;
     let now = std::time::SystemTime::now()
@@ -19976,6 +20143,7 @@ fn usage_files_each_call_under_the_model_that_spent_it_with_its_cache_writes() {
         cached_input_tokens: 0,
         cache_write_tokens: written,
         cache_write_1h_tokens: 0,
+        tier: Default::default(),
     };
     let of = |models: Vec<ModelTokens>| Usage {
         input_tokens: models.iter().map(|m| m.input_tokens).sum(),
@@ -20074,6 +20242,221 @@ fn usage_files_each_call_under_the_model_that_spent_it_with_its_cache_writes() {
 }
 
 #[test]
+fn usage_files_a_call_past_its_model_s_long_context_threshold_under_the_long_tier() {
+    let mut db = db();
+    let settings: Settings = serde_json::from_value(json!({"long_context": {
+        "openai/synthetic-*": 272_000, "bedrock/summarizer": 100_000}}))
+    .unwrap();
+    db.create(
+        "Bob",
+        Some("/synthetic"),
+        Binding {
+            settings,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "1",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let call = |input, cached, written, output| Usage {
+        input_tokens: input,
+        cached_input_tokens: cached,
+        cache_write_tokens: written,
+        output_tokens: output,
+        ..Usage::default()
+    };
+    // At the threshold, standard; past it, counting cache reads and writes,
+    // long: the whole call.
+    for usage in [
+        call(272_000, 0, 0, 10),
+        call(272_001, 200_000, 50_000, 20),
+        call(300_000, 290_000, 0, 30),
+    ] {
+        db.append(turn, vec![assistant("round")], &[], Some(&usage))
+            .unwrap();
+    }
+    // A summary on another binding, past that model's own threshold; a
+    // provider-side fallback whose attempts each fall by their own input,
+    // on the turn's binding; a model with no threshold stays standard.
+    let attempt = |provider: Option<&str>, model: &str, input| ModelTokens {
+        model: model.to_owned(),
+        provider: provider.map(str::to_owned),
+        input_tokens: input,
+        output_tokens: 1,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        cache_write_1h_tokens: 0,
+        tier: Default::default(),
+    };
+    let of = |models: Vec<ModelTokens>| Usage {
+        input_tokens: models.iter().map(|m| m.input_tokens).sum(),
+        output_tokens: models.iter().map(|m| m.output_tokens).sum(),
+        models,
+        ..Usage::default()
+    };
+    db.compaction_usage(
+        turn,
+        Some(&of(vec![attempt(Some("bedrock"), "summarizer", 150_000)])),
+    )
+    .unwrap();
+    db.append(
+        turn,
+        vec![assistant("fell back")],
+        &[],
+        Some(&of(vec![
+            attempt(None, "synthetic-model", 280_000),
+            attempt(None, "sturdier-model", 400_000),
+        ])),
+    )
+    .unwrap();
+    db.finish(turn, None).unwrap();
+    let usage = db
+        .usage(&agent_runtime::store::UsageQuery {
+            name: None,
+            names: None,
+            since_ms: 0,
+            until_ms: None,
+            bucket_ms: None,
+            limit: 64,
+        })
+        .unwrap();
+    let mut models: Vec<_> = usage["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["model"].as_str().unwrap().to_owned(),
+                m["speed"].as_str().unwrap().to_owned(),
+                m["tier"].as_str().unwrap().to_owned(),
+                m["input_tokens"].as_i64().unwrap(),
+                m["cached_input_tokens"].as_i64().unwrap(),
+                m["output_tokens"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    models.sort();
+    let row = |model: &str, tier: &str, input, cached, output| {
+        (
+            model.to_owned(),
+            "standard".to_owned(),
+            tier.to_owned(),
+            input,
+            cached,
+            output,
+        )
+    };
+    assert_eq!(
+        models,
+        [
+            row("bedrock/summarizer", "long", 150_000, 0, 1),
+            row("openai/sturdier-model", "standard", 400_000, 0, 1),
+            row("openai/synthetic-model", "long", 852_001, 490_000, 51),
+            row("openai/synthetic-model", "standard", 272_000, 0, 10),
+        ]
+    );
+    // Each call's usage event says its tier, as it says its speed.
+    let events = db.events("Bob", 0, 64).unwrap();
+    let tiers: Vec<Value> = (events["events"].as_array().unwrap().iter())
+        .filter(|event| event["event"] == "usage")
+        .map(|event| match event["data"]["models"].as_array() {
+            Some(models) => json!(models.iter().map(|m| m["tier"].clone()).collect::<Vec<_>>()),
+            None => event["data"]["tier"].clone(),
+        })
+        .collect();
+    assert_eq!(
+        tiers,
+        [
+            Value::Null,
+            json!("long"),
+            json!("long"),
+            json!(["long"]),
+            json!(["long", Value::Null]),
+        ]
+    );
+}
+
+#[test]
+fn schema_121_files_each_earlier_call_at_standard_and_keeps_its_times() {
+    let path = std::env::temp_dir().join(format!("agent-tier-121-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        let turn = db
+            .begin(
+                "Bob",
+                "1",
+                "work",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let usage = Usage {
+            input_tokens: 300_000,
+            cached_input_tokens: 100,
+            output_tokens: 50,
+            model_ms: 900,
+            first_token_ms: 40,
+            speed: Some(agent_runtime::provider::Speed::Fast),
+            ..Usage::default()
+        };
+        db.append(turn, vec![assistant("done")], &[], Some(&usage))
+            .unwrap();
+        db.finish(turn, None).unwrap();
+    }
+    // As 121 kept it: no tier.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE old(turn INTEGER NOT NULL, model TEXT NOT NULL,
+            speed TEXT NOT NULL DEFAULT 'standard', input_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+            timed_rounds INTEGER NOT NULL DEFAULT 0, timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+            model_ms INTEGER NOT NULL DEFAULT 0, first_token_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(turn,model,speed)) WITHOUT ROWID;
+         INSERT INTO old SELECT turn,model,speed,input_tokens,cached_input_tokens,cache_write_tokens,
+            cache_write_1h_tokens,output_tokens,timed_rounds,timed_output_tokens,model_ms,first_token_ms
+            FROM turn_models;
+         DROP TABLE turn_models; ALTER TABLE old RENAME TO turn_models;
+         PRAGMA user_version=121;",
+    )
+    .unwrap();
+    let db = Database::initialize(conn).unwrap();
+    let usage = db
+        .usage(&agent_runtime::store::UsageQuery {
+            name: None,
+            names: None,
+            since_ms: 0,
+            until_ms: None,
+            bucket_ms: None,
+            limit: 64,
+        })
+        .unwrap();
+    assert_eq!(
+        usage["models"],
+        json!([{"model":"openai/synthetic-model","speed":"fast","tier":"standard","turns":1,
+            "input_tokens":300_000,"cached_input_tokens":100,"output_tokens":50,
+            "cache_write_tokens":0,"cache_write_1h_tokens":0,"timed_rounds":1,
+            "timed_output_tokens":50,"model_ms":900,"first_token_ms":40}]),
+        "a call from before the tier was kept stays standard, its times with it"
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn schema_85_files_each_earlier_turn_whole_under_its_own_model() {
     let path = std::env::temp_dir().join(format!("agent-spend-85-{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -20122,7 +20505,7 @@ fn schema_85_files_each_earlier_turn_whole_under_its_own_model() {
     assert_eq!(usage["turns"], 2);
     assert_eq!(
         usage["models"],
-        json!([{"model":"openai/synthetic-model","speed":"standard","turns":1,"input_tokens":500,
+        json!([{"model":"openai/synthetic-model","speed":"standard","tier":"standard","turns":1,"input_tokens":500,
             "cached_input_tokens":100,"output_tokens":50,
             "cache_write_tokens":0,"cache_write_1h_tokens":0,"timed_rounds":0,
             "timed_output_tokens":0,"model_ms":0,"first_token_ms":0}]),
@@ -20431,6 +20814,7 @@ fn a_trimmed_row_a_fallback_and_summaries_leave_a_turns_time_as_it_ran() {
         cached_input_tokens: 0,
         cache_write_tokens: 0,
         cache_write_1h_tokens: 0,
+        tier: Default::default(),
     };
     let usage = Usage {
         input_tokens: 100,
@@ -20748,7 +21132,7 @@ fn schema_90_files_earlier_spend_at_standard() {
         .unwrap();
     assert_eq!(
         usage["models"],
-        json!([{"model":"openai/synthetic-model","speed":"standard","turns":1,"input_tokens":500,
+        json!([{"model":"openai/synthetic-model","speed":"standard","tier":"standard","turns":1,"input_tokens":500,
             "cached_input_tokens":100,"output_tokens":50,
             "cache_write_tokens":40,"cache_write_1h_tokens":0,"timed_rounds":0,
             "timed_output_tokens":0,"model_ms":0,"first_token_ms":0}])
@@ -20805,6 +21189,7 @@ fn a_waiting_step_ended_in_a_group_that_fails_is_told_of_once_one_commits() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        ends_turn: false,
     };
     let gate = Gate {
         tag: "manual".into(),
@@ -20816,6 +21201,8 @@ fn a_waiting_step_ended_in_a_group_that_fails_is_told_of_once_one_commits() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run.clone()]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             ..binding()
         },
@@ -22429,6 +22816,7 @@ fn stepping_turn_under(db: &mut Database, gated: bool, settings: Settings) -> (i
         yields: false,
         inherit: Inherit::All,
         kind: Some("mcp".into()),
+        ends_turn: false,
     };
     let gate = Gate {
         tag: "manual".into(),
@@ -22440,6 +22828,8 @@ fn stepping_turn_under(db: &mut Database, gated: bool, settings: Settings) -> (i
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run.clone()]).unwrap()),
+            sets: None,
+            select: None,
             gate: gated.then_some(&gate),
             settings,
             ..binding()
@@ -22655,6 +23045,7 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
         yields: false,
         inherit: Inherit::All,
         kind: Some("mcp".into()),
+        ends_turn: false,
     };
     // Writes are gated, edits and patches are not.
     let gate = Gate {
@@ -22670,6 +23061,8 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             tools: &tools,
             ..binding()
@@ -24142,6 +24535,7 @@ fn a_lifted_answered_call_takes_its_answer_or_is_stopped_and_outlives_a_restart(
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        ends_turn: false,
     };
     let (turn, p1, p2, p3) = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -24150,6 +24544,8 @@ fn a_lifted_answered_call_takes_its_answer_or_is_stopped_and_outlives_a_restart(
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -24277,6 +24673,7 @@ fn a_lifted_answered_call_keeps_its_time_steps_listing_and_audit_row() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        ends_turn: false,
     };
     let gate = Gate {
         tag: "manual".into(),
@@ -24288,6 +24685,8 @@ fn a_lifted_answered_call_keeps_its_time_steps_listing_and_audit_row() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![run.clone()]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             ..binding()
         },
@@ -24757,6 +25156,7 @@ fn an_answered_call_s_end_is_told_once_its_group_commits() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        ends_turn: false,
     };
     for bot in ["Lead", "Halted"] {
         db.create(
@@ -24764,6 +25164,8 @@ fn an_answered_call_s_end_is_told_once_its_group_commits() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&ToolList::new(vec![start.clone()]).unwrap()),
+                sets: None,
+                select: None,
                 ..binding()
             },
         )
@@ -25144,6 +25546,7 @@ fn a_yielded_call_waits_on_its_answer_with_no_deadline() {
         yields: true,
         inherit: Inherit::All,
         kind: None,
+        ends_turn: false,
     };
     let quick = Declared {
         name: "note".into(),
@@ -25156,6 +25559,8 @@ fn a_yielded_call_waits_on_its_answer_with_no_deadline() {
         Some("/synthetic"),
         Binding {
             declared: Some(&ToolList::new(vec![exec, quick]).unwrap()),
+            sets: None,
+            select: None,
             ..binding()
         },
     )
@@ -25430,6 +25835,8 @@ fn schema_109_names_a_lifted_tool_yields() {
                 Some("/synthetic"),
                 Binding {
                     declared: Some(declared),
+                    sets: None,
+                    select: None,
                     request_id: Some("once"),
                     starts_line: false,
                     profile: None,
@@ -25499,6 +25906,8 @@ fn schema_109_names_a_lifted_tool_yields() {
             Some("/synthetic"),
             Binding {
                 declared: Some(&list),
+                sets: None,
+                select: None,
                 request_id: Some("once"),
                 starts_line: false,
                 profile: None,
@@ -25949,6 +26358,7 @@ fn stepping_bot(db: &mut Database, sandboxed: bool, rules: Option<agent_runtime:
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        ends_turn: false,
     };
     let start = Declared {
         name: "start_task".into(),
@@ -25973,6 +26383,8 @@ fn stepping_bot(db: &mut Database, sandboxed: bool, rules: Option<agent_runtime:
         Binding {
             tools: &STEPPING,
             declared: Some(&ToolList::new(vec![run, start]).unwrap()),
+            sets: None,
+            select: None,
             gate: Some(&gate),
             settings,
             ..binding()

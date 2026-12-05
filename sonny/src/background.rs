@@ -2731,7 +2731,7 @@ impl View {
 
     /// An automation's fields on its page: when it runs and when next,
     /// its check and what that last said, its last run and the agent it
-    /// ran in, what is left of it, and its budget.
+    /// ran in, and what is left of it.
     fn automation_fields(&self, item: &Item) -> Vec<(&'static str, Vec<Field>)> {
         let row = &item.row;
         let now = (now_ms() / 1000) as i64;
@@ -2819,15 +2819,7 @@ impl View {
                 .unwrap_or(&item.bot)
                 .to_owned()
         });
-        let ended = match (last["outcome"].as_str(), last["turn_status"].as_str()) {
-            (Some("sent"), None) => Some("working".to_owned()),
-            (Some("sent"), Some("completed")) => None,
-            (Some("sent"), Some("failed")) => Some("its turn failed".into()),
-            (Some("sent"), Some(status)) => Some(status.to_owned()),
-            (Some("failed"), _) => Some("it could not send".into()),
-            (Some(outcome), _) => Some(outcome.to_owned()),
-            (None, _) => None,
-        };
+        let ended = ending(last["outcome"].as_str(), last["turn_status"].as_str());
         let when = ago(now_ms().saturating_sub(fired) / 1000);
         let mut spans = match &bot {
             Some(bot) => vec![
@@ -3250,6 +3242,29 @@ fn when_words(when: &str, next: Option<i64>, now: i64) -> String {
         ),
         (None, Some(next)) => format!("{when} · next {}", coming(next, now)),
         (None, None) => when.to_owned(),
+    }
+}
+
+/// How an automation's last fire ended, in the page's words, only when not
+/// well: never the word the daemon or the scheduler wrote. A turn that
+/// completed, or that a running turn took in, ended well and says nothing;
+/// one stopped, running or still in line, is `interrupted`. A fire that
+/// sent no turn says why in words.
+fn ending(outcome: Option<&str>, status: Option<&str>) -> Option<&'static str> {
+    match (outcome?, status) {
+        ("sent", None) => Some("working"),
+        ("sent", Some("completed" | "taken")) => None,
+        ("sent", Some("failed")) => Some("its turn failed"),
+        ("sent", Some("interrupted" | "withdrawn")) => Some("interrupted"),
+        // A status the daemon adds later has no word here yet.
+        ("sent", Some(_)) => None,
+        ("failed", _) => Some("it could not send"),
+        ("skipped", _) => Some("not sent, its agent was busy"),
+        ("gone", _) => Some("not sent, its agent is gone"),
+        ("missed", _) => Some("missed its time"),
+        ("ended", _) => Some("not sent, it had ended"),
+        ("declined", _) => Some("its check said nothing new"),
+        (_, _) => Some("not sent"),
     }
 }
 
@@ -4346,6 +4361,92 @@ pub(crate) mod tests {
         let at = narrower.iter().position(|l| l.starts_with("left")).unwrap();
         assert_eq!(narrower[at], "left  3 of 5 runs");
         assert_eq!(narrower[at + 1], format!("      until {until}"));
+    }
+
+    #[test]
+    fn an_automations_last_run_ends_in_the_pages_words_never_the_daemons() {
+        let fired = now_ms() - 9_000;
+        // Each way a last fire can end, and what `last` says after when and
+        // where it ran: nothing when it ended well.
+        let cases: [(Value, &str); 12] = [
+            (json!({"outcome": "sent"}), "9s ago in lead · working"),
+            (
+                json!({"outcome": "sent", "turn_status": "completed"}),
+                "9s ago in lead",
+            ),
+            (
+                json!({"outcome": "sent", "turn_status": "taken"}),
+                "9s ago in lead",
+            ),
+            (
+                json!({"outcome": "sent", "turn_status": "failed"}),
+                "9s ago in lead · its turn failed",
+            ),
+            (
+                json!({"outcome": "sent", "turn_status": "interrupted"}),
+                "9s ago in lead · interrupted",
+            ),
+            (
+                json!({"outcome": "sent", "turn_status": "withdrawn"}),
+                "9s ago in lead · interrupted",
+            ),
+            (json!({"outcome": "failed"}), "9s ago · it could not send"),
+            (
+                json!({"outcome": "skipped"}),
+                "9s ago · not sent, its agent was busy",
+            ),
+            (
+                json!({"outcome": "gone"}),
+                "9s ago · not sent, its agent is gone",
+            ),
+            (json!({"outcome": "missed"}), "9s ago · missed its time"),
+            (
+                json!({"outcome": "ended"}),
+                "9s ago · not sent, it had ended",
+            ),
+            (
+                json!({"outcome": "declined"}),
+                "9s ago · its check said nothing new",
+            ),
+        ];
+        // The words the daemon and the scheduler write for an ending, but
+        // `interrupted`, which is the rule's own word too.
+        let raw = [
+            "completed",
+            "taken",
+            "failed",
+            "withdrawn",
+            "skipped",
+            "gone",
+            "missed",
+            "ended",
+            "declined",
+            "sent",
+        ];
+        for (ending, says) in cases {
+            let mut last = ending.clone();
+            last["fired_ms"] = json!(fired);
+            if last["outcome"] == "sent" {
+                last["handle"] = json!("calc.lead/4");
+            }
+            let row = json!({"name": "nightly", "when": "every 1d", "bot": "calc.lead",
+                "bot_id": 1, "sent": 1, "message": "Look.", "last": last});
+            let item = Item {
+                row,
+                message: "Look.".into(),
+                ..item(Kind::Trigger, "nightly", &["calc.lead"], false)
+            };
+            let mut view = view_of(std::env::temp_dir(), vec![item]);
+            view.key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                0..usize::MAX,
+            );
+            let page = page_text(&mut view, 80);
+            let at = page.iter().position(|l| l.starts_with("last")).unwrap();
+            assert_eq!(page[at], format!("last  {says}"), "{ending}");
+            let after = page[at].split(" · ").nth(1).unwrap_or_default();
+            assert!(!raw.contains(&after), "{ending}: {after}");
+        }
     }
 
     #[test]

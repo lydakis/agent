@@ -1331,7 +1331,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t`/`p`/`w` filters, `Ctrl+F` finds) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -1497,7 +1497,9 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   agent when it is made, `trailer`, `hold`, `[speeds]` and
   `[context_windows]`, every agent Sonny made takes within seconds of the
   file changing, or, at work, once its turn ends: no restart. `[fallbacks]`
-  is the daemon's: every agent takes it once the daemon starts again.
+  is the daemon's, read again with its providers when they come from the
+  file and it changes: every agent takes it from its next turn, no restart
+  either.
 
   `trailer` (senders, in `/config`) is what an agent's model reads in the daemon's line after
   each message: `sender, time` by default for Sonny's agents (`[Message
@@ -1768,8 +1770,9 @@ Renders every open agent on the daemon as a live constellation (you at the cente
  Done is closed: one tool, `close_agent`, for
   every agent. A task closes itself, naming its own name alone, once
   nothing is left for it to do now, such as when its work is handed on
-  or you dropped it; the turn that closes it runs on to its end, so its
-  reply still goes out. Its lead, or whoever made it, can close it the
+  or you dropped it; as the turn's only call, closing ends the turn there
+  with no reply, as Codex's worker stopping itself does, and beside other
+  calls the turn runs on to its end, so its reply still goes out. Its lead, or whoever made it, can close it the
   same way, and you can. The lead hears when a task closed itself, and
   the task's window closes once its turn ends. One you used since its
   newest turn began stays, says `✓ done` under its last reply, and closes
@@ -2405,7 +2408,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
 Sonny declares tools answered by `sonny-tool-host` ([docs/SONNY.md#tool-host](../docs/SONNY.md#tool-host)):
 
-- **Coordination & UI:** `start_task`, `remove_task`, `new_project` *(leads only)*, `show_agent`, `ask`, `close_ask`, `plan`, `margin`, `live`, `react`, `follows`.
+- **Coordination & UI:** `start_task`, `remove_task`, `new_project` *(leads only)*, `show_agent`, `ask`, `close_ask`, `plan`, `margin`, `live`, `react`, `follows`, `end_turn` (ends the turn with nothing more to say: the daemon answers it at once, and a round of it alone takes no further model call).
 - **Knowledge & automation:** `memory`, `automations`, `commons`, `board`.
 - **Execution & external reach:** `exec` (code-mode JS + MCP), `workflow` (multi-agent JS scripts), `browser`, `desktop`.
 

@@ -113,6 +113,10 @@ pub enum Kind {
         /// The model's output limit cut a reply of the turn short, which
         /// the turn kept and went on past: the reply read may be its end.
         cut: bool,
+        /// It ended on calls whose results carried the daemon's end mark,
+        /// such as `end_turn`: it has no reply, so none is read.
+        #[serde(default)]
+        by_call: bool,
     },
     /// A call waiting on the person, whose arguments are in the history
     /// or the approvals listing; `reason` is the reviewer's, when it
@@ -471,6 +475,7 @@ impl Activity {
                     done,
                     asked_by,
                     cut: data["cut"].as_i64().is_some_and(|cut| cut > 0),
+                    by_call: data["ended_by_call"] == true,
                 })));
             }
             _ => {}
@@ -925,6 +930,167 @@ pub fn call_text(name: Option<&str>, arguments: Option<&str>) -> String {
     }
 }
 
+/// Which event one kept to test follows on is, though several
+/// subscribers heard it: its ID, but for an answer, which each heard on
+/// the agent it watches above the asker: the asker and its turn.
+pub fn kept_key(event: &Event) -> String {
+    match event.fields["type"] == "answered" {
+        true => format!(
+            "answered/{}/{}",
+            event.fields["asker"].as_str().unwrap_or_default(),
+            event.fields["turn"]
+        ),
+        false => event.id.clone().unwrap_or_default(),
+    }
+}
+
+/// An event `lead`'s lookout heard, as it is kept to test follows on,
+/// the same whoever tests: who asked for a turn is named, not `you`.
+/// The agent whose makers a test needs: the task, or for an answer the
+/// asker, from whom it rises to the nearest agent a follow watches.
+fn as_kept(lead: &str, event: &mut Event) -> String {
+    if event.fields["asked_by"] == "you" {
+        Arc::make_mut(&mut event.fields)["asked_by"] = json!(lead);
+    }
+    match event.fields["type"] == "answered" {
+        true => event.fields["asker"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        false => event.topic.clone().unwrap_or_default(),
+    }
+}
+
+/// An event kept to test on, as `sub`, a follow of `subscriber`'s, would
+/// have heard it, before its filter: none when it watches no agent the
+/// event is news on, as the lookout watches them. `makers` are those of
+/// the agent [`as_kept`] named, nearest first. An answer is news on the
+/// nearest of them the follow watches, unless it watches the asker, where
+/// it heard the answer written; who asked for a turn is `you` to the one
+/// who did. An answer rises through side chats, `sides`: none is watched,
+/// and none above one made what is below it, as tasks go.
+pub fn as_heard(
+    sub: &super::subs::Sub,
+    subscriber: &str,
+    event: &Event,
+    makers: &[String],
+    sides: &[String],
+) -> Option<Event> {
+    // As the lookout's `globs`: the tasks follow Sonny gives a lead never
+    // names another lead of its folder by name, nor what that one made.
+    let project = crate::project::lead_project(subscriber);
+    let sibling = |name: &str| {
+        name != subscriber && project.is_some() && crate::project::lead_project(name) == project
+    };
+    let theirs = |bot: &str, makers: &[String]| {
+        sub.name == "tasks" && (sibling(bot) || makers.iter().any(|maker| sibling(maker)))
+    };
+    // As the lookout's `sub_watches`: a workflow's workers wake no one,
+    // and the subscriber's own doings are no news.
+    let watches = |bot: &str, makers: &[String]| {
+        bot != subscriber
+            && !crate::workflow::is_worker(bot)
+            && ((sub.tasks_of.iter()).any(|root| makers.contains(root))
+                || (!theirs(bot, makers)
+                    && (sub.agents.iter()).any(|glob| super::subs::matches(glob, bot))))
+    };
+    // An agent's makers as tasks go: up to the first side chat among them,
+    // which is no one's task.
+    let tasks_above = |above: &[String]| -> Vec<String> {
+        let to =
+            (above.iter().position(|maker| sides.contains(maker))).map_or(above.len(), |at| at + 1);
+        above[..to].to_vec()
+    };
+    let watched = |bot: &str, above: &[String]| {
+        !sides.iter().any(|side| side == bot) && watches(bot, &tasks_above(above))
+    };
+    let mut heard = event.clone();
+    if event.fields["type"] == "answered" {
+        let asker = event.fields["asker"].as_str().unwrap_or_default();
+        if watched(asker, makers) {
+            return None;
+        }
+        let at = (0..makers.len()).find(|&at| watched(&makers[at], &makers[at + 1..]))?;
+        let task = &makers[at];
+        let fields = Arc::make_mut(&mut heard.fields);
+        fields["bot"] = json!(task);
+        match makers.get(at + 1) {
+            Some(maker) => fields["maker"] = json!(maker),
+            None => {
+                if let Some(fields) = fields.as_object_mut() {
+                    fields.remove("maker");
+                }
+            }
+        }
+        heard.id = Some(format!("{task}/answered/{asker}/{}", event.fields["turn"]));
+        heard.topic = Some(task.clone());
+    } else if !watches(event.topic.as_deref().unwrap_or_default(), makers) {
+        return None;
+    }
+    if heard.fields["asked_by"] == subscriber {
+        Arc::make_mut(&mut heard.fields)["asked_by"] = json!("you");
+    }
+    Some(heard)
+}
+
+/// What the lookouts heard of agents lately, kept as a source's events
+/// are, to test a follow on: each once, the same for whoever tests
+/// ([`as_kept`]), with the makers of its task nearest first. Held in
+/// memory and written whole at most once a minute, as a shape is.
+pub(super) struct Kept {
+    file: super::sources::Kept,
+    /// What was kept lately, by [`kept_key`]: what several lookouts heard
+    /// is kept once.
+    seen: super::sources::Seen,
+}
+
+impl Kept {
+    /// What is kept beside `sources`, the folder the sources keep theirs
+    /// in, taken up again.
+    pub(super) fn read(sources: &std::path::Path) -> Self {
+        Kept {
+            file: super::sources::Kept::read(super::sources::recent_file(sources, SOURCE)),
+            seen: super::sources::Seen::default(),
+        }
+    }
+
+    /// Keeps what lookouts heard, each with the lead whose lookout heard
+    /// it. `makers` names the agents above an agent, nearest first, and
+    /// the side chats among them and it: for an answer, all the way up, as
+    /// an answer rises ([`rises`]); otherwise those whose tasks it is
+    /// among, as far as a follow of tasks reaches.
+    pub(super) fn keep(
+        &mut self,
+        mut heard: Vec<(String, Event)>,
+        makers: impl Fn(&str, bool) -> (Vec<String>, Vec<String>),
+    ) {
+        // In the order they happened, though their lookouts took turns.
+        heard.sort_by_key(|(_, event)| (event.at_ms, event.seq));
+        for (lead, mut event) in heard {
+            if !self.seen.first(&kept_key(&event)) {
+                continue;
+            }
+            let answer = event.fields["type"] == "answered";
+            let of = as_kept(&lead, &mut event);
+            let (makers, sides) = makers(&of, answer);
+            let makers = json!(makers);
+            let line = match sides.is_empty() {
+                true => super::sources::recent_line_with(&event, &[("makers", &makers)]),
+                false => super::sources::recent_line_with(
+                    &event,
+                    &[("makers", &makers), ("sides", &json!(sides))],
+                ),
+            };
+            self.file.add(event.at_ms, line);
+        }
+    }
+
+    /// Writes what changed: at once, or when a minute has passed.
+    pub(super) fn flush(&mut self, now: bool) {
+        self.file.flush(now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,6 +1106,32 @@ mod tests {
                 Out::Now(_) => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_test_of_the_tasks_follow_leaves_out_another_leads_as_the_lookout_does() {
+        let ended = |bot: &str| {
+            super::super::sources::Event::from_json(&json!({"source": SOURCE,
+                "id": format!("{bot}/3/ended"), "topic": bot, "text": "done",
+                "at_ms": 1, "seq": 0,
+                "fields": {"type": "turn.ended", "bot": bot, "turn": 3}}))
+            .unwrap()
+        };
+        let tasks = super::super::subs::Sub::lead("shop.lead", "shop");
+        let heard = |sub: &super::super::subs::Sub, bot: &str, makers: &[&str]| {
+            let makers: Vec<String> = makers.iter().map(|m| m.to_string()).collect();
+            as_heard(sub, "shop.lead", &ended(bot), &makers, &[]).is_some()
+        };
+        // The project's names, as the first lead's tasks follow hears them:
+        // not the other lead's, nor its task's.
+        assert!(heard(&tasks, "shop.stray", &[]));
+        assert!(!heard(&tasks, "shop.lead.billing", &[]));
+        assert!(!heard(&tasks, "shop.invoices", &["shop.lead.billing"]));
+        // A follow that names them by the same glob hears them.
+        let mut asked = tasks.clone();
+        asked.name = "shop".into();
+        assert!(heard(&asked, "shop.lead.billing", &[]));
+        assert!(heard(&asked, "shop.invoices", &["shop.lead.billing"]));
     }
 
     #[test]
@@ -1164,6 +1356,47 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_the_daemon_started_to_tell_of_ended_commands_reaches_the_maker_as_it_ends() {
+        // The daemon tells a task of its background commands that ended, a
+        // restart's among them, in a turn of its own: its words are no one's,
+        // and its end is news to the maker, said or quiet.
+        let mut activity = Activity::new("calc.lead");
+        let told = json!({"origin": "background", "request_id": "background-1", "node": 13});
+        for (turn, text, from) in [
+            (
+                4,
+                "proc:1 ended with the daemon; I'll start it again.",
+                "calc.ui replied to background, completed",
+            ),
+            (5, " ", "calc.ui ended to background, completed"),
+        ] {
+            let accepted = activity.event(&ev("calc.ui", turn, "accepted", told.clone()), None, 1);
+            assert!(reads(accepted).is_empty());
+            let ended = reads(activity.event(
+                &ev(
+                    "calc.ui",
+                    turn,
+                    "turn_finished",
+                    json!({"status": "completed", "checkpoint": 16}),
+                ),
+                None,
+                2,
+            ));
+            assert_eq!(ended.len(), 1);
+            let made = built(
+                "calc.lead",
+                &ended[0],
+                Read::Reply {
+                    text: text.into(),
+                    asker: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(made.from.as_deref(), Some(from));
+        }
+    }
+
+    #[test]
     fn an_automation_s_quiet_run_is_no_event_but_a_failed_one_is() {
         let mut activity = Activity::new("calc.lead");
         let run = json!({"origin": "automation"});
@@ -1253,6 +1486,35 @@ mod tests {
             asker: None,
         };
         assert_eq!(built("calc.lead", &ended[0], quiet), None);
+    }
+
+    #[test]
+    fn a_turn_ended_by_a_call_is_an_ending_with_no_reply_to_read() {
+        let mut activity = Activity::new("calc.lead");
+        let ended = reads(activity.event(
+            &ev(
+                "calc.ui",
+                4,
+                "turn_finished",
+                json!({"status": "completed", "ended_by_call": true}),
+            ),
+            None,
+            1,
+        ));
+        assert!(matches!(&ended[0].kind, Kind::Reply { by_call: true, .. }));
+        let made = built(
+            "calc.lead",
+            &ended[0],
+            Read::Reply {
+                text: String::new(),
+                asker: Some((None, None)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            made.from.as_deref(),
+            Some("calc.ui ended to the person, completed")
+        );
     }
 
     #[test]

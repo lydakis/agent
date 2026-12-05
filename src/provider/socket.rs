@@ -474,10 +474,14 @@ impl Failure {
                     .collect(),
             )
         });
-        // A rate limit keeps the parser's classification; any other refusal
-        // with a status is that HTTP status, as on the HTTP path.
+        // A rate limit keeps the parser's classification, and so does a
+        // policy's refusal, as on the HTTP path; any other refusal with a
+        // status is that HTTP status, as on the HTTP path.
         if let Some(status) = failure.status.filter(|status| !(200..300).contains(status))
-            && failure.error.code != "provider_rate_limited"
+            && !matches!(
+                failure.error.code.as_str(),
+                "provider_rate_limited" | "provider_refusal"
+            )
         {
             failure.error.code = format!("provider_http_{status}");
         }
@@ -604,6 +608,20 @@ mod tests {
         let headers = limited.headers.unwrap();
         assert_eq!(headers["retry-after"], "2");
         assert_eq!(headers["x-ratelimit-limit-requests"], "10");
+    }
+
+    /// A policy's refusal wrapped in an error event with a status stays a
+    /// refusal, as on HTTP and inside a stream.
+    #[test]
+    fn a_policy_refusal_keeps_its_type_over_the_status_that_wraps_it() {
+        let text = r#"{"type":"error","status":400,"error":{"code":"content_policy_violation","message":"Declined."}}"#;
+        let error = super::super::responses::State::default()
+            .frame(text.as_bytes())
+            .unwrap_err();
+        let failure = Failure::event(error, text);
+        assert_eq!(failure.error.code, "provider_refusal");
+        assert_eq!(failure.error.facts.unwrap()["category"], "content_policy");
+        assert!((failure.refused, failure.dead) == (true, false));
     }
 
     #[test]
