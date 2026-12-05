@@ -336,9 +336,9 @@ pub struct Voice {
     /// The calls that sent something not yet known to have gone.
     waiting: Vec<String>,
     /// The calls to send what was heard, made while the window was going
-    /// to another agent: kept, as what is typed meanwhile is, for the
-    /// agent the window lands on.
-    held: Vec<String>,
+    /// to another agent, each with what it is to send: kept, as what is
+    /// typed meanwhile is, for the agent the window lands on.
+    held: Vec<(String, String)>,
 }
 
 /// Voice on while its window went to another agent, for the window that
@@ -472,31 +472,24 @@ impl Voice {
         self.write(json!({"type": "tool_result", "id": id, "content": content}));
     }
 
-    /// Call `id` to send what was heard, kept until the window lands on
-    /// an agent: what was heard stays heard meanwhile.
+    /// Call `id` to send what was heard, kept with what it is to send
+    /// until the window lands on an agent: the next call is about what
+    /// the person says after.
     pub fn hold(&mut self, id: &str) {
-        self.held.push(id.to_owned());
+        let said = self.take_heard();
+        self.held.push((id.to_owned(), said));
     }
 
-    /// Whether a call to send waits for the window to land on an agent.
-    pub fn holds(&self) -> bool {
-        !self.held.is_empty()
-    }
-
-    /// The calls kept by [`Voice::hold`], taken.
-    pub fn take_held(&mut self) -> Vec<String> {
+    /// The calls kept by [`Voice::hold`], each with what it sends, taken.
+    pub fn take_held(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.held)
     }
 
     /// The calls kept by [`Voice::hold`] told they sent nothing, `why`,
-    /// and what was heard for them let go: as what was typed meanwhile is
+    /// and what they were to send let go: as what was typed meanwhile is
     /// when going to another agent is stopped.
     pub fn drop_held(&mut self, why: &str) {
-        if self.held.is_empty() {
-            return;
-        }
-        self.heard.clear();
-        for call in std::mem::take(&mut self.held) {
+        for (call, _) in std::mem::take(&mut self.held) {
             self.result(&call, &format!("not sent: {why}"));
         }
     }

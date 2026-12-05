@@ -22512,25 +22512,12 @@ impl App {
     /// or none when what it sent is yet to go.
     fn voice_tool(&mut self, id: &str, name: &str, input: &Value) -> Option<String> {
         let voice = self.voice.as_mut()?;
-        // Each call is about what the person said since the last one,
-        // but what a held send is to send stays heard for it.
-        let said = match name != voice::SEND && voice.holds() {
-            true => String::new(),
-            false => voice.take_heard(),
-        };
+        // Each call is about what the person said since the last one.
+        let said = voice.take_heard();
         let number = input["ask"].as_i64().unwrap_or(0);
         let asked = (voice.asked(number)).map(|(bot, key)| (bot.to_owned(), key.to_owned()));
         let told = match name {
-            voice::SEND if said.is_empty() => "nothing new was heard to send".into(),
-            voice::SEND => {
-                // Their own words, as Enter sends what is typed: a steer
-                // of the running turn, or a turn of its own.
-                self.screen.latest();
-                let mut sent = self.message(said, None, (false, false), &[], Then::Spoken);
-                sent.voice = Some(self.voice_waits(id));
-                self.send_all(vec![sent]);
-                return None;
-            }
+            voice::SEND => return self.voice_send(id, said),
             voice::ANSWER => {
                 let choice = match &input["choice"] {
                     Value::String(choice) => choice.clone(),
@@ -22577,18 +22564,32 @@ impl App {
     }
 
     /// The calls to send made while the window went to another agent,
-    /// sent to the agent it is on now: the first sends what was heard.
+    /// each what it heard, sent to the agent it is on now.
     fn voice_send_held(&mut self) {
         let Some(held) = self.voice.as_mut().map(voice::Voice::take_held) else {
             return;
         };
-        for id in held {
-            if let Some(content) = self.voice_tool(&id, voice::SEND, &Value::Null)
+        for (id, said) in held {
+            if let Some(content) = self.voice_send(&id, said)
                 && let Some(voice) = &self.voice
             {
                 voice.result(&id, &content);
             }
         }
+    }
+
+    /// The voice model's call `id` to send `said`, the person's own
+    /// words, as Enter sends what is typed: a steer of the running turn,
+    /// or a turn of its own. Told how it went once it went.
+    fn voice_send(&mut self, id: &str, said: String) -> Option<String> {
+        if said.is_empty() {
+            return Some("nothing new was heard to send".into());
+        }
+        self.screen.latest();
+        let mut sent = self.message(said, None, (false, false), &[], Then::Spoken);
+        sent.voice = Some(self.voice_waits(id));
+        self.send_all(vec![sent]);
+        None
     }
 
     /// The voice model's call `id`, kept until what it sent goes.
@@ -48327,9 +48328,14 @@ mod tests {
             &[
                 json!({"type": "heard", "text": "Rename the flag."}),
                 json!({"type": "tool", "id": "t9", "name": "send", "input": {}}),
+                // Not for the agent: it goes with no send, the held one's
+                // words kept apart from it.
+                json!({"type": "heard", "text": "Hold on, the door."}),
+                json!({"type": "tool", "id": "t10", "name": "stay_silent", "input": {}}),
             ],
         )
         .await;
+        assert_eq!(told(&mut hears).await["content"], "ok");
         left.beside_done().await;
         assert!(
             asked

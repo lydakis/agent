@@ -374,6 +374,12 @@ def main():
         helpers = work / 'voice'
         helpers.mkdir()
         (helpers / 'sonny-voice').symlink_to(Path(__file__).resolve().parent / 'voice_helper.py')
+        # Sonny takes the helper beside it before one on PATH, and a build
+        # or a release has the real one there: a copy of Sonny beside the
+        # stand-in takes the stand-in. A copy, not a link: Sonny's own place
+        # is the file a link names.
+        shutil.copy2(sonny, helpers / 'sonny')
+        sonny = str(helpers / 'sonny')
         env['PATH'] = f'{helpers}:{env["PATH"]}'
         env['VOICE_EVERY'] = os.environ.get('VOICE_EVERY', '0.5')
     windows = Windows()
