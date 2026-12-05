@@ -236,6 +236,11 @@ class AcpTests(ModelFixture):
         self.assertEqual([u['content']['text'] for u in updates if u['sessionUpdate'] == 'agent_message_chunk'],
                          [f'This thread is {bot}.'])
 
+    def lead_turns(self):
+        """calc.lead's turns but those its lookout's notes started."""
+        return [t for t in self.daemon.request('turns', bot='calc.lead')['result']['turns']
+                if not t['request_id'].startswith('lookout-')]
+
     @staticmethod
     def wrapped(text):
         """A prompt as T3 Code sends it: in its own instructions, then its
@@ -293,8 +298,9 @@ class AcpTests(ModelFixture):
         self.assertTrue(''.join(u['content']['text'] for u in updates
                                 if u['sessionUpdate'] == 'agent_message_chunk'))
         # The thread was the lead it asked for, which T3 Code's words never
-        # reached: Sonny took the person's out of them.
-        [turn] = self.daemon.request('turns', bot='calc.lead')['result']['turns']
+        # reached: Sonny took the person's out of them. The lookout's note
+        # of the task's end starts a turn of its own if this one ended first.
+        [turn] = self.lead_turns()
         # The client knows the call by its turn too, from start to end: a
         # later turn may use the same call id.
         self.assertRegex(started['toolCallId'], rf"^{turn['turn']}/.+")
@@ -339,7 +345,7 @@ class AcpTests(ModelFixture):
             'Delegated task node-1 reached a terminal state. Use task_status with taskId node-1 to read the result.')}),
             session)
         self.assertEqual(end['stopReason'], 'end_turn', answered)
-        self.assertEqual(len(self.daemon.request('turns', bot='calc.lead')['result']['turns']), 1)
+        self.assertEqual(len(self.lead_turns()), 1)
 
     def test_a_prompt_that_steers_is_answered_once_it_is_in_and_the_work_ends_once(self):
         repo = self.repo()
@@ -839,6 +845,18 @@ class AcpTests(ModelFixture):
         self.assertEqual(self.resume(repo, child)['error']['code'], -32602)
         lead = listed['result']['sessions'][0]['sessionId']
         thread.close()
+        # The lookout tells the lead its task ended, in its turn or in one
+        # of its own; the lead is at rest once it has heard.
+        def heard():
+            sent = self.daemon.request('messages', bot='calc.lead')['result']['messages']
+            turns = self.daemon.request('turns', bot='calc.lead')['result']['turns']
+            return (any(m.get('origin') == 'lookout' for m in sent)
+                    and all(m['status'] in ('completed', 'taken') for m in sent)
+                    and all(t['status'] == 'completed' for t in turns))
+        deadline = time.monotonic() + 30
+        while not heard():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
         # The lead's session comes back with its history, as it ended, then
         # where it stands now, before it is answered.
         back = Thread(self, env, repo)

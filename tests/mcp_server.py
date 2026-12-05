@@ -97,10 +97,12 @@ for line in sys.stdin:
         elif method == 'events/list':
             send({'jsonrpc': '2.0', 'id': request, 'result': {'events': OFFERED}})
         elif method == 'events/poll':
+            # Read before the poll is logged: a test that sees it logged
+            # then writes an event knows the event comes after the poll.
+            lines = open(EVENTS).read().splitlines() if os.path.exists(EVENTS) else []
             if os.environ.get('MCP_POLLS'):
                 with open(os.environ['MCP_POLLS'], 'a') as f:
                     f.write(json.dumps({k: v for k, v in params.items() if k != '_meta'}) + '\n')
-            lines = open(EVENTS).read().splitlines() if os.path.exists(EVENTS) else []
             # No cursor starts from now: nothing of the past.
             start = len(lines) if params.get('cursor') is None else int(params['cursor'])
             events = [{'name': params['name'], 'timestamp': '2026-11-23T03:00:00Z', **json.loads(line)}

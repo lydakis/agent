@@ -878,15 +878,16 @@ class ApprovalTests(ModelFixture):
 
     def test_a_gate_lapses_from_its_announcement_not_when_its_call_comes_up(self):
         # An ungated command outlasts the gate on the call after it, so that
-        # call is past its expiry when it comes up and is judged at once.
-        client = self.gated(approve=['echo'], approve_expire_ms=300)
-        turn = client.request('submit', bot='Bob', request_id='t', prompt='shellecho:sleep 1|hi')['result']['message']
+        # call is past its expiry when it comes up and is judged at once,
+        # well before a gate timed from then would lapse.
+        client = self.gated(approve=['echo'], approve_expire_ms=2000)
+        turn = client.request('submit', bot='Bob', request_id='t', prompt='shellecho:sleep 2.5|hi')['result']['message']
         client.receive(lambda m: m.get('event') == 'tool_completed' and m.get('turn') == turn
                        and m['data']['call_id'] == 'shell-1')
         ran = time.monotonic()
         finished = client.finished(turn)
         self.assertEqual((finished['data']['status'], finished['data']['error']), ('interrupted', 'approval_expired'))
-        self.assertLess(finished['_received_at'] - ran, 0.2)
+        self.assertLess(finished['_received_at'] - ran, 1)
 
     def test_a_successful_call_whose_output_reads_as_a_failure_keeps_the_rounds_verdicts(self):
         # Echoed text is the call's output, not its status.

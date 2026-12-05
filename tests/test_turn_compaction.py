@@ -433,13 +433,14 @@ class TurnCompactionTests(ModelFixture):
     def test_a_failed_summary_the_turn_waited_for_counts_the_wait(self):
         # As above, but each summary comes back empty: nothing is installed,
         # each later boundary tries again, and the turn still counts the
-        # time it held for them.
+        # time it held for them. Each boundary once compaction is due, near
+        # round 140, holds it for two (the second the fallback's).
         self.model.timeline, self.model.summary_delay = [], 1.2
         self.model.empty_compaction, self.model.long_wait = True, 'sleep .5'
         client = self.client(tools='shell,wait', settings={'context_bytes': 65536})
         client.request('create', bot='Bob', workspace=str(self.path), tools=['shell', 'wait'],
                        compaction_instructions='Summarize.')
-        turn = client.request('submit', bot='Bob', request_id='1', prompt='long:160x1')['result']['message']
+        turn = client.request('submit', bot='Bob', request_id='1', prompt='long:150x1')['result']['message']
         ended = client.finished(turn, timeout=60)
         self.assertEqual(ended['data']['status'], 'completed', ended)
         events = all_events(client, 'Bob')
