@@ -128,7 +128,7 @@ mod tests {
     fn needs_hold_a_question_open_only_whole_and_sure() {
         let mut needs = needs::Needs::default();
         assert!(!held_open(&needs, "shop.lead", "ask:4/c1"), "never read");
-        needs.asked("shop.lead", Some(ask("ask:4/c1")));
+        needs.asked("shop.lead", vec![ask("ask:4/c1")]);
         assert!(held_open(&needs, "shop.lead", "ask:4/c1"));
         assert!(!held_open(&needs, "shop.lead", "c1"), "its call alone");
         assert!(
@@ -141,7 +141,7 @@ mod tests {
         );
         needs.read_at_end("shop.lead");
         assert!(!held_open(&needs, "shop.lead", "ask:4/c1"), "unsure since");
-        needs.asked("shop.lead", None);
+        needs.asked("shop.lead", Vec::new());
         assert!(!held_open(&needs, "shop.lead", "ask:4/c1"), "answered");
     }
 

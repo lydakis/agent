@@ -2385,7 +2385,7 @@ impl View {
                     self.sets(at, was, now);
                     // At rest, it is done: no question of its is open.
                     if self.agents[at].running.is_none() {
-                        self.agents[at].waits.asked(name, None);
+                        self.agents[at].waits.asked(name, Vec::new());
                     }
                 }
                 return;
@@ -9138,7 +9138,7 @@ mod tests {
         .unwrap();
         view.drain();
         assert!(asking(&view), "a copy's prompt answers nothing");
-        view.agents[lead].waits.asked("shop.lead", None);
+        view.agents[lead].waits.asked("shop.lead", Vec::new());
         send.send(Feed::Live(
             json!({"event": "tool_started", "bot": "shop.lead.side",
             "turn": 1, "data": {"name": crate::asks::TOOL, "call_id": "c2"}}),
@@ -10133,7 +10133,7 @@ mod tests {
             &json!({"question": "Ship it?", "options": [{"label": "Yes"}]}),
         );
         let read = |turn, through, ask: &Option<crate::asks::Ask>| crate::needs::Seen {
-            ask: ask.clone(),
+            asks: Vec::from_iter(ask.clone()),
             turn: Some(turn),
             through: Some(through),
             ..Default::default()
@@ -10169,7 +10169,7 @@ mod tests {
         view.drain();
         assert_ne!(state(&view, "shop.lead"), Some(State::NeedsYou));
         assert_eq!(view.kept["shop.lead"].0, 4);
-        assert!(view.kept["shop.lead"].1.ask.is_none());
+        assert!(view.kept["shop.lead"].1.asks.is_empty());
         // The cafe lead's read lands while its turn runs: shown, kept for
         // none, and read on once the turn ends.
         send.send(Feed::Asked(
@@ -10199,7 +10199,7 @@ mod tests {
         let kept = crate::kept_seen(&store, None);
         assert_eq!(kept["shop.lead"].1.through, Some(12));
         assert_eq!(kept["cafe.lead"].1.through, Some(22));
-        assert!(kept.values().all(|(_, seen)| seen.ask.is_none()));
+        assert!(kept.values().all(|(_, seen)| seen.asks.is_empty()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10433,7 +10433,7 @@ mod tests {
         assert_eq!(state(&view, "shop.cart"), Some(State::Working));
         assert_eq!(state(&view, "shop.lead"), Some(State::NeedsYou));
         let lead = view.index["shop.lead"];
-        view.agents[lead].waits.asked("shop.lead", None);
+        view.agents[lead].waits.asked("shop.lead", Vec::new());
         assert_eq!(state(&view, "shop.lead"), None);
     }
 
@@ -10447,10 +10447,10 @@ mod tests {
         ]))
         .unwrap();
         let seen = |turn: i64| crate::needs::Seen {
-            ask: crate::asks::call(
+            asks: Vec::from_iter(crate::asks::call(
                 &crate::asks::id(2, "q1"),
                 &json!({"question": "q1", "options": [{"label": "a"}]}),
-            ),
+            )),
             turn: Some(turn),
             ..Default::default()
         };
@@ -10597,7 +10597,7 @@ mod tests {
         view.drain();
         assert_eq!(state(&view, "shop.login"), Some(State::NeedsYou));
         let login = view.index["shop.login"];
-        view.agents[login].waits.asked("shop.login", None);
+        view.agents[login].waits.asked("shop.login", Vec::new());
         assert_eq!(state(&view, "shop.login"), Some(State::Working));
     }
 
