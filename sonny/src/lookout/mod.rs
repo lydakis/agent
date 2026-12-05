@@ -917,11 +917,11 @@ async fn serve(settings: Settings) -> Result<(), String> {
         watchers: HashMap::new(),
         rewriting: HashSet::new(),
         early: Vec::new(),
-        agents_file: Some(sources::recent_file(
+        agents_kept: Some(sources::Kept::read(sources::recent_file(
             &beside(&settings.store, ".sources"),
             activity::SOURCE,
-        )),
-        agents_kept: sources::Seen::default(),
+        ))),
+        agents_seen: sources::Seen::default(),
     };
     let from = service.take_up();
     say(json!({"event": "watching", "pid": std::process::id(), "checkpoint": from}));
@@ -948,6 +948,9 @@ async fn serve(settings: Settings) -> Result<(), String> {
         // A daemon restarting is back within moments; one shut down is not,
         // and the client that starts the next daemon starts its lookout.
         if gone.get_or_insert_with(Instant::now).elapsed() >= GONE_AFTER {
+            if let Some(kept) = &mut service.agents_kept {
+                kept.flush(true);
+            }
             say(json!({"event": "daemon_gone"}));
             return Ok(());
         }
@@ -1107,12 +1110,12 @@ struct Service {
     /// stream is live, when they are the subscribers there are now, not
     /// ones the replay shows deleted and made again. At most `waiting`.
     early: Vec<sources::Said>,
-    /// Where what the lookouts heard of agents lately is kept, as a
-    /// source's events are, to test a follow on; none keeps nothing.
-    agents_file: Option<PathBuf>,
+    /// What the lookouts heard of agents lately, kept as a source's events
+    /// are, to test a follow on; none keeps nothing.
+    agents_kept: Option<sources::Kept>,
     /// What was kept there lately, by [`activity::kept_key`]: what several
     /// lookouts heard is kept once.
-    agents_kept: sources::Seen,
+    agents_seen: sources::Seen,
 }
 
 /// Who made whom among the bots the daemon lists, kept as the listing
@@ -1584,6 +1587,9 @@ impl Service {
                     for lookout in self.lookouts.values_mut() {
                         lookout.quiet_check(now);
                         lookout.flush();
+                    }
+                    if let Some(kept) = &mut self.agents_kept {
+                        kept.flush(false);
                     }
                 }
             }
@@ -2355,19 +2361,21 @@ impl Service {
     /// ([`activity::as_kept`]), with the makers of its task nearest first
     /// as far as a follow of tasks reaches ([`Service::tasks_above`]).
     fn keep_agents(&mut self, mut heard: Vec<(String, sources::Event)>) {
-        let Some(file) = &self.agents_file else {
+        if self.agents_kept.is_none() {
             return;
-        };
+        }
         // In the order they happened, though their lookouts took turns.
         heard.sort_by_key(|(_, event)| (event.at_ms, event.seq));
         for (lead, mut event) in heard {
-            if !self.agents_kept.first(&activity::kept_key(&event)) {
+            if !self.agents_seen.first(&activity::kept_key(&event)) {
                 continue;
             }
             let of = activity::as_kept(&lead, &mut event);
-            let mut kept = sources::recent_kept(&event);
-            kept["makers"] = json!(self.tasks_above(&of));
-            sources::keep_line(file.clone(), kept.to_string());
+            let makers = json!(self.tasks_above(&of));
+            let line = sources::recent_line_with(&event, ("makers", &makers));
+            if let Some(kept) = &mut self.agents_kept {
+                kept.add(event.at_ms, line);
+            }
         }
     }
 
@@ -5364,7 +5372,7 @@ mod tests {
         ];
         let mut service = service(store.clone(), &records);
         let file = sources::recent_file(&sources_dir, activity::SOURCE);
-        service.agents_file = Some(file.clone());
+        service.agents_kept = Some(sources::Kept::read(file.clone()));
         // Two lookouts watch the parser: the lead its task, the superlead
         // by name.
         let mut superlead = Lookout::new("home.lead");
@@ -5406,6 +5414,8 @@ mod tests {
             }
         }
         service.keep_agents(sampled);
+        // Written whole, as a shape is.
+        service.agents_kept.as_mut().unwrap().flush(true);
         sources::kept_written();
         let kept: Vec<Value> = (std::fs::read_to_string(&file).unwrap().lines())
             .map(|line| serde_json::from_str(line).unwrap())
@@ -5435,8 +5445,16 @@ mod tests {
         // What it heard is kept once, whoever hears it again.
         let again = service.lookouts["home.lead"].heard[0].event.clone();
         service.keep_agents(vec![("home.lead".into(), again)]);
+        service.agents_kept.as_mut().unwrap().flush(true);
         sources::kept_written();
         assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 2);
+        // A lookout started again takes up what was kept.
+        let mut again = sources::Kept::read(file.clone());
+        let event = &service.lookouts["calc.lead"].heard[0].event;
+        again.add(event.at_ms, sources::recent_kept(event).to_string());
+        again.flush(true);
+        sources::kept_written();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 3);
         // A side chat is no one's task: what it made is its own.
         assert_eq!(service.tasks_above("calc.side"), Vec::<String>::new());
         assert_eq!(service.tasks_above("calc.parser"), ["calc.lead"]);
@@ -5851,8 +5869,8 @@ mod tests {
             watchers: HashMap::new(),
             rewriting: HashSet::new(),
             early: Vec::new(),
-            agents_file: None,
-            agents_kept: sources::Seen::default(),
+            agents_kept: None,
+            agents_seen: sources::Seen::default(),
             senders: HashMap::new(),
             askers: HashMap::new(),
         }

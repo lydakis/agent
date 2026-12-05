@@ -1504,8 +1504,59 @@ fn recent_line(event: &Event) -> String {
     recent_kept(event).to_string()
 }
 
-/// What [`recent_line`] writes, before it is written: the agent source
-/// adds to it what a test needs of who made each task.
+/// [`recent_line`] with `extra` beside the event, as the agent source
+/// keeps who made each task: written once, without copying the event
+/// first, unless it is too big to keep whole.
+pub(super) fn recent_line_with(event: &Event, extra: (&str, &Value)) -> String {
+    #[derive(serde::Serialize)]
+    struct Line<'a> {
+        source: &'a str,
+        id: &'a Option<String>,
+        topic: &'a Option<String>,
+        text: &'a str,
+        from: &'a Option<String>,
+        details: &'a Option<String>,
+        steer: bool,
+        digest: Option<u64>,
+        at_ms: u64,
+        seq: u64,
+        fields: &'a Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        steer_by: &'a Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        lookout: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quote: Option<Value>,
+        #[serde(flatten)]
+        extra: std::collections::BTreeMap<&'a str, &'a Value>,
+    }
+    let line = serde_json::to_string(&Line {
+        source: &event.source,
+        id: &event.id,
+        topic: &event.topic,
+        text: &event.text,
+        from: &event.from,
+        details: &event.details,
+        steer: event.steer,
+        digest: event.digest.map(|d| d.as_secs()),
+        at_ms: event.at_ms as u64,
+        seq: event.seq,
+        fields: &event.fields,
+        steer_by: &event.steer_by,
+        lookout: event.lookout,
+        quote: (event.quote.as_ref()).map(|(bot, message)| json!({"bot": bot, "message": message})),
+        extra: [extra].into(),
+    })
+    .unwrap_or_default();
+    if line.len() <= RECENT_EVENT_BYTES {
+        return line;
+    }
+    let mut kept = recent_kept(event);
+    kept[extra.0] = extra.1.clone();
+    kept.to_string()
+}
+
+/// What [`recent_line`] writes, before it is written.
 pub(super) fn recent_kept(event: &Event) -> Value {
     let mut kept = event.to_json();
     if kept.to_string().len() > RECENT_EVENT_BYTES {
@@ -1519,10 +1570,96 @@ pub(super) fn recent_kept(event: &Event) -> Value {
     kept
 }
 
-/// A line added to a file of what a source printed lately, as a source's
-/// own are, by the one thread that writes them.
-pub(super) fn keep_line(file: PathBuf, line: String) {
-    shapes::append(file, line);
+/// What the lookout itself hears lately, kept as a source's printed
+/// events are, in the same file and bounds (`trim`), but held in memory
+/// and written whole as a shape is, at most every `SHAPE_EVERY` once it
+/// changed: the agent source tells far more than a source prints, most of
+/// it gone from the file again within its bounds, so every event added to
+/// the file and the file cut again on every few would cost more than
+/// telling them. Past the day, nothing is kept: no read needs a topic's
+/// last word here.
+pub(super) struct Kept {
+    file: PathBuf,
+    /// When each was heard, in epoch ms, and its line, oldest first.
+    lines: VecDeque<(u128, String)>,
+    bytes: u64,
+    /// Its bounds left out an event of the day: the oldest kept says so.
+    dropped: bool,
+    changed: bool,
+    written: Option<std::time::Instant>,
+}
+
+impl Kept {
+    /// What the file holds, taken up again.
+    pub(super) fn read(file: PathBuf) -> Kept {
+        let mut kept = Kept {
+            file,
+            lines: VecDeque::new(),
+            bytes: 0,
+            dropped: false,
+            changed: false,
+            written: None,
+        };
+        let text = std::fs::read_to_string(&kept.file).unwrap_or_default();
+        for line in text.lines() {
+            let Ok(read) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(at) = read["at_ms"].as_u64() else {
+                continue;
+            };
+            kept.dropped |= read[DROPPED_BEFORE] == true;
+            kept.add(u128::from(at), line.to_owned());
+        }
+        kept.changed = false;
+        kept
+    }
+
+    /// An event as kept ([`recent_kept`]), heard at `at_ms`.
+    pub(super) fn add(&mut self, at_ms: u128, line: String) {
+        self.bytes += line.len() as u64 + 1;
+        self.lines.push_back((at_ms, line));
+        while self.lines.len() > RECENT_EVENTS || self.bytes > RECENT_BYTES * 3 / 4 {
+            let Some((_, gone)) = self.lines.pop_front() else {
+                break;
+            };
+            self.bytes -= gone.len() as u64 + 1;
+            self.dropped = true;
+        }
+        self.changed = true;
+    }
+
+    /// Written whole, by the one thread that writes shapes, once it
+    /// changed and `SHAPE_EVERY` passed since it was last, or at once
+    /// (`now`); what is older than the day goes first.
+    pub(super) fn flush(&mut self, now: bool) {
+        let due = (self.written).is_none_or(|at| at.elapsed() >= SHAPE_EVERY);
+        if !self.changed || !(now || due) {
+            return;
+        }
+        let since = super::epoch_ms().saturating_sub(RECENT_SPAN.as_millis());
+        while let Some((at, gone)) = self.lines.front()
+            && *at < since
+        {
+            self.bytes -= gone.len() as u64 + 1;
+            self.lines.pop_front();
+        }
+        let mut body = String::with_capacity(self.bytes as usize);
+        for (n, (_, line)) in self.lines.iter().enumerate() {
+            match (n, self.dropped) {
+                (0, true) => {
+                    let mut marked: Value = serde_json::from_str(line).unwrap_or_default();
+                    marked[DROPPED_BEFORE] = json!(true);
+                    body.push_str(&marked.to_string());
+                }
+                _ => body.push_str(line),
+            }
+            body.push('\n');
+        }
+        shapes::write(self.file.clone(), body);
+        self.changed = false;
+        self.written = Some(std::time::Instant::now());
+    }
 }
 
 /// Waits for every line and shape handed over before it to be written.
@@ -2364,6 +2501,76 @@ mod tests {
             ("commons", Some("sqlite-stalls"))
         );
         assert_eq!(named("slack"), ("slack", None));
+    }
+
+    #[test]
+    fn a_line_kept_with_more_beside_it_reads_as_the_event_kept() {
+        let mut event = Event::parse(
+            "tasks",
+            r#"{"text": "hi", "topic": "t", "id": "t/1/wrote"}"#,
+            5,
+        )
+        .unwrap();
+        event.quote = Some(("t".into(), 1));
+        event.steer = true;
+        event.steer_by = Some("mine".into());
+        let makers = json!(["lead"]);
+        let check = |event: &Event| {
+            let mut read: Value =
+                serde_json::from_str(&recent_line_with(event, ("makers", &makers))).unwrap();
+            assert_eq!(read["makers"], makers);
+            read.as_object_mut().unwrap().remove("makers");
+            assert_eq!(read, recent_kept(event));
+        };
+        check(&event);
+        // Too big to keep whole: cut as any kept event is.
+        event.text = "x".repeat(RECENT_EVENT_BYTES);
+        Arc::make_mut(&mut event.fields)["text"] = json!(event.text);
+        check(&event);
+        assert!(recent_kept(&event)["cut"] == true);
+    }
+
+    #[test]
+    fn what_the_lookout_keeps_of_its_own_is_bounded_as_a_sources_file() {
+        let dir = std::env::temp_dir().join(format!("kept-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = recent_file(&dir, "tasks");
+        let now = super::super::epoch_ms();
+        let line = |n: usize, at: u128| {
+            json!({"source": "tasks", "topic": "t", "text": format!("event {n}"), "at_ms": at as u64,
+                "seq": n})
+            .to_string()
+        };
+        let mut kept = Kept::read(file.clone());
+        // Older than the day: gone at the write.
+        kept.add(
+            now - RECENT_SPAN.as_millis() - 1,
+            line(0, now - RECENT_SPAN.as_millis() - 1),
+        );
+        for n in 1..=RECENT_EVENTS + 5 {
+            kept.add(now - 1000, line(n, now - 1000));
+        }
+        kept.flush(true);
+        shapes::written();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // The newest 2,000, the oldest saying events of the day before it
+        // were left out, as a test reads it.
+        assert_eq!(lines.len(), RECENT_EVENTS);
+        assert_eq!(lines[0]["text"], "event 6");
+        assert_eq!(lines[0][DROPPED_BEFORE], true);
+        assert!(lines[1].get(DROPPED_BEFORE).is_none());
+        // Taken up again as it was, and not written again unchanged.
+        let mut again = Kept::read(file.clone());
+        assert_eq!(again.lines.len(), RECENT_EVENTS);
+        assert!(again.dropped);
+        assert!(!again.changed);
+        again.flush(true);
+        assert!(again.written.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
