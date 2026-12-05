@@ -558,8 +558,12 @@ struct Out {
     held: Held,
 }
 
-/// A short line queued, and the gate it waits at, if a call's.
-type Short = (Vec<u8>, Option<Gate>);
+/// A short line queued, the gate it waits at, if a call's, and the count
+/// of a stream's bytes not yet written, if a stream's, which it leaves once
+/// it is written.
+type Short = (Vec<u8>, Option<Gate>, Option<Queued>);
+/// A stream's bytes queued and not yet written.
+type Queued = Arc<std::sync::atomic::AtomicUsize>;
 /// A long line queued: the call it is, if one, the room it holds, and the
 /// gate it waits at.
 type Long = (
@@ -635,7 +639,7 @@ impl Out {
         match Frame::prepare(value)? {
             Frame::Small(line) => {
                 self.small
-                    .send((line, gate))
+                    .send((line, gate, None))
                     .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
             }
             Frame::Large {
@@ -681,7 +685,24 @@ impl Out {
 
     /// A fixed-size control message goes ahead of queued payloads.
     fn tell(&self, value: &Value) {
-        let _ = self.small.send((encode_line(value, 0), None));
+        let _ = self.small.send((encode_line(value, 0), None, None));
+    }
+
+    /// Send a line of a live stream, such as a mic's audio, ahead of
+    /// payloads as a small line goes, unless the stream already has `most`
+    /// bytes queued and not yet written: then it is dropped, as live audio
+    /// that falls behind is, and `false` said.
+    fn stream(&self, value: &Value, queued: &Queued, most: usize) -> std::io::Result<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let line = encode_line(value, 0);
+        if queued.load(Relaxed) + line.len() > most {
+            return Ok(false);
+        }
+        queued.fetch_add(line.len(), Relaxed);
+        (self.small)
+            .send((line, None, Some(queued.clone())))
+            .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        Ok(true)
     }
 
     /// Keep the advertised catalog for comparison without copying its schemas.
@@ -713,15 +734,15 @@ async fn write_out<W: AsyncWrite + Unpin>(
 ) {
     loop {
         // The room a long line holds is given back once it is written.
-        let (text, _room, written) = tokio::select! {
+        let (text, _room, written, queued) = tokio::select! {
             biased;
-            Some((text, written)) = smalls.recv() => (text, None, written),
+            Some((text, written, queued)) = smalls.recv() => (text, None, written, queued),
             Some((call, text, room, written)) = larges.recv() => {
                 let let_go = call.is_some_and(|id| held.lock().unwrap().remove(&id) == Some(true));
                 if let_go {
                     continue;
                 }
-                (text, Some(room), written)
+                (text, Some(room), written, None)
             }
             else => return,
         };
@@ -739,6 +760,9 @@ async fn write_out<W: AsyncWrite + Unpin>(
         };
         if write_line(&mut writer, &text).await.is_err() {
             return;
+        }
+        if let Some(queued) = queued {
+            queued.fetch_sub(text.len(), std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(written) = gate {
             let _ = written.send(());
@@ -3716,6 +3740,71 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_frame_half_read_when_the_machine_speaks_goes_up_whole() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut lab = Lab::new(true);
+        let (mut mic, stdin) = tokio::io::duplex(1 << 16);
+        let (stdout, mut speaker) = tokio::io::duplex(1 << 16);
+        let dir = lab.dir.clone();
+        let _borrowed = tokio::spawn(async move {
+            voice::borrow_in(&dir, "m", None, stdin, stdout).await;
+        });
+        let sent = lab.machine.recv().await.unwrap().unwrap().0;
+        let id = sent["id"].as_u64().unwrap();
+        let to = lab.waiting.lock().unwrap()[&id].clone();
+        to.send((json!({"ack": true}), None)).unwrap();
+        // The mic's frame comes in two writes, the machine speaking between.
+        let whole = frame_of(&[1, 2, 3, 4, 5, 6]);
+        mic.write_all(&whole[..6]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        to.send((json!({"audio": b64.encode([1, 9])}), None))
+            .unwrap();
+        assert_eq!(frame_from(&mut speaker).await, [1, 9]);
+        mic.write_all(&whole[6..]).await.unwrap();
+        let up = lab.machine.recv().await.unwrap().unwrap().0;
+        assert_eq!(
+            b64.decode(up["audio"].as_str().unwrap()).unwrap(),
+            [1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_on_a_slow_link_drops_past_its_bytes_and_goes_on_once_written() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncReadExt;
+        let (writer, mut far) = tokio::io::duplex(64);
+        let (out, _writing) = Out::to(writer);
+        let queued: Queued = Arc::default();
+        let line = json!({"id": 1, "audio": "x".repeat(200)});
+        let most = 4096;
+        let mut sent = 0;
+        while out.stream(&line, &queued, most).unwrap() {
+            sent += 1;
+            assert!(
+                sent < 1000,
+                "a stream nobody reads never stops taking lines"
+            );
+        }
+        assert!(queued.load(Relaxed) <= most);
+        // Control lines still go, ahead of nothing they wait on.
+        out.tell(&json!({"id": 2, "cancel": true}));
+        // Once the link catches up, the stream sends again.
+        let mut taken = Vec::new();
+        let mut buf = [0u8; 1 << 12];
+        while queued.load(Relaxed) > 0 {
+            let n = far.read(&mut buf).await.unwrap();
+            taken.extend_from_slice(&buf[..n]);
+        }
+        assert!(out.stream(&line, &queued, most).unwrap());
+        let lines = taken
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .count();
+        assert!(lines >= sent, "{lines} lines written of {sent} sent");
     }
 
     #[tokio::test]

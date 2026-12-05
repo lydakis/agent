@@ -28,6 +28,13 @@ const HELPER: &str = "sonny-voice";
 const NAME_VAR: &str = "SONNY_VOICE_NAME";
 /// The longest audio frame carried, as the helper reads one.
 const MOST: usize = 1 << 20;
+/// The mic's audio queued for a link and not yet written, at most: about
+/// a second and a half of it. Past that a frame is dropped, as the helper
+/// drops one its session falls behind on, so a slow link costs words but
+/// never memory or lag, and the link's other lines wait behind no more.
+const LIVE_BYTES: usize = 64 << 10;
+/// The kind byte of a frame of sound; any other frame says something.
+const SOUND: u8 = 1;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -103,6 +110,13 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
     Some(frame)
 }
 
+/// [`read_frame`], owning `reader` and giving it back, so a read in
+/// progress lives across a `select!`.
+async fn next_frame<R: AsyncRead + Unpin>(mut reader: R) -> (R, Option<Vec<u8>>) {
+    let frame = read_frame(&mut reader).await;
+    (reader, frame)
+}
+
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) -> std::io::Result<()> {
     let mut out = Vec::with_capacity(4 + frame.len());
     out.extend_from_slice(&(frame.len() as u32).to_be_bytes());
@@ -154,10 +168,16 @@ pub(super) async fn lend_with(
         .map_err(|e| ("voice_refused", format!("{}: {e}", program.display())))?;
     let (stdin, stdout) = (&mut running.stdin, &mut running.stdout);
     let heard = async {
+        let queued = std::sync::Arc::default();
         while let Some(frame) = read_frame(stdout).await {
             let mut line = json!({"id": id});
             line["audio"] = Value::String(B64.encode(&frame));
-            if out.send(line).await.is_err() {
+            let sent = if frame[0] == SOUND {
+                out.stream(&line, &queued, LIVE_BYTES).map(drop)
+            } else {
+                out.send(line).await
+            };
+            if sent.is_err() {
                 return;
             }
         }
@@ -199,7 +219,7 @@ pub(super) async fn borrow_in<R, W>(
     dir: &Path,
     machine: &str,
     name: Option<String>,
-    mut stdin: R,
+    stdin: R,
     mut stdout: W,
 ) where
     R: AsyncRead + Unpin,
@@ -215,6 +235,10 @@ pub(super) async fn borrow_in<R, W>(
         }
     };
     let mut said = lines(read, LINE_BYTES, None);
+    // A frame half read when a line comes in is kept, not dropped: its
+    // read goes on where it was.
+    let reading = next_frame(stdin);
+    tokio::pin!(reading);
     // The machine's session answers at once, queued or refused.
     let mut answered = false;
     let ack = tokio::time::sleep(ACK);
@@ -239,10 +263,11 @@ pub(super) async fn borrow_in<R, W>(
                     return;
                 }
             }
-            frame = read_frame(&mut stdin) => {
+            (stdin, frame) = &mut reading => {
                 // The helper gone: closing the connection takes the call
                 // back, which stops the audio half there.
                 let Some(frame) = frame else { return };
+                reading.set(next_frame(stdin));
                 let line = encode_line(&json!({"audio": B64.encode(&frame)}), 0);
                 if write_line(&mut write, &line).await.is_err() {
                     let detail = format!("{machine}'s link closed");
