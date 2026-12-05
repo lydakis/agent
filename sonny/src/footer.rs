@@ -184,10 +184,23 @@ pub fn lay(mut items: Vec<Item>, width: usize) -> (Line<'static>, Vec<(Range<u16
             true => 0,
             false => 2,
         });
+    // Where each linked item lands: one on the left ends where the left
+    // laid up to it ends.
+    let mut opens = Vec::new();
+    for (i, item) in items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.slot.left())
+    {
+        let shown = &item.forms[at[i]];
+        if let Some(link) = item.opens.filter(|_| !shown.is_empty()) {
+            let end = self::width(&sides(&items[..=i], &at[..=i]).0);
+            opens.push(((end - self::width(shown)) as u16..end as u16, link));
+        }
+    }
     let mut spans = left;
     spans.push(Span::raw(" ".repeat(fill)));
-    // Where each linked item lands, counted as the spans are laid.
-    let mut opens = Vec::new();
+    // Each on the right, counted as the spans are laid.
     let mut column = self::width(&spans);
     let mut first = true;
     for (item, form) in items.iter().zip(&at).filter(|(item, _)| !item.slot.left()) {
@@ -415,6 +428,16 @@ mod tests {
                 ("○ 4".into(), "status"),
             ]
         );
+    }
+
+    #[test]
+    fn a_click_lands_on_voice_first_on_the_left() {
+        let mut items = busy();
+        items.push(Item::new(Slot::Voice, vec![vec![Span::raw("voice listening")]]).opens("voice"));
+        let (line, opens) = lay(items, 160);
+        assert!(text(&line.spans).starts_with("voice listening · "));
+        assert_eq!(opens[0], (0..15, "voice"));
+        assert_eq!(opens.len(), 5);
     }
 
     #[test]
