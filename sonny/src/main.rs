@@ -43586,6 +43586,11 @@ mod tests {
         });
         let text = app.footer(100).0.to_string();
         assert!(text.ends_with("? 6  ← ? 3"), "{text}");
+        // A lead this window follows asks here, as a superlead's do: its
+        // three count in `?`, and no `←` counts them again.
+        app.follows.leads = vec!["shop.lead".into()];
+        let text = app.footer(100).0.to_string();
+        assert!(text.ends_with("? 9"), "{text}");
     }
 
     #[tokio::test]
