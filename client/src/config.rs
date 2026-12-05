@@ -118,6 +118,11 @@
 //! concurrency = 8               # workers one run has going at once; 0, the default, the CPUs less two, at most 16
 //! max_agents = 1000             # workers one run starts in all, 1000 by default
 //! max_runs = 8                  # runs going at once, 8 by default
+//! [sonny.voice]                 # /voice: a voice model in front of the window's agent
+//! model = "amazon.nova-2-5-sonic" # the voice model on Bedrock Runtime
+//! region = "us-east-1"          # where it runs; unset, the AWS chain's region
+//! voice = "matthew"             # the voice it speaks in
+//! turn = "medium"               # how long a pause ends what you say: high, medium or low (1.5, 1.75, 2 s)
 //! [sonny.sources.slack]         # what Sonny's lookout runs for news
 //! command = "~/bin/slack-poll"  # run with sh -c; each line it prints is one event
 //! every = "1m"                  # how long after it exits it runs again
@@ -793,6 +798,8 @@ pub struct Sonny {
     pub links: BTreeMap<String, Link>,
     /// The `workflow` tool, `[sonny.workflows]`.
     pub workflows: Workflows,
+    /// `/voice`, `[sonny.voice]`.
+    pub voice: Voice,
     /// Experimental: whether a window that follows other leads opens with
     /// project colors, its replies about one followed project barred in
     /// that project's color; `/colors` toggles it there.
@@ -868,6 +875,61 @@ impl Workflows {
             n => n as usize,
         }
     }
+}
+
+/// `[sonny.voice]`: the voice model `/voice` puts in front of a window's
+/// agent, Nova Sonic on Bedrock Runtime.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Voice {
+    pub model: String,
+    /// Where it runs; unset, the region the AWS chain gives.
+    pub region: Option<String>,
+    /// The voice it speaks in.
+    pub voice: String,
+    /// How long a pause ends what the person says: `high` (1.5 s),
+    /// `medium` (1.75 s) or `low` (about 2 s), as Sonic's endpointing
+    /// sensitivity names them.
+    pub turn: String,
+}
+
+/// The pauses `[sonny.voice] turn` takes.
+pub const VOICE_TURNS: [&str; 3] = ["high", "medium", "low"];
+
+impl Default for Voice {
+    fn default() -> Self {
+        Voice {
+            model: "amazon.nova-2-5-sonic".into(),
+            region: None,
+            voice: "matthew".into(),
+            turn: "medium".into(),
+        }
+    }
+}
+
+/// `/voice`'s settings `[sonny.voice]` gives.
+fn voice(value: &toml::Value) -> Result<Voice, String> {
+    let at = "sonny.voice";
+    let table = value
+        .as_table()
+        .ok_or_else(|| format!("{at} must be a table"))?;
+    let mut voice = Voice::default();
+    for (key, value) in table {
+        let value = string(&format!("{at}.{key}"), value)?;
+        match key.as_str() {
+            "model" => voice.model = value,
+            "region" => voice.region = Some(value),
+            "voice" => voice.voice = value,
+            "turn" if VOICE_TURNS.contains(&value.as_str()) => voice.turn = value,
+            "turn" => {
+                return Err(format!(
+                    "{at}.turn is {}, not {value}",
+                    VOICE_TURNS.join(", ")
+                ));
+            }
+            _ => return Err(format!("unknown key {at}.{key}")),
+        }
+    }
+    Ok(voice)
 }
 
 /// The `workflow` tool's settings `[sonny.workflows]` gives.
@@ -1096,6 +1158,7 @@ impl Default for Sonny {
             browser_confirm: BROWSER_CONFIRM.map(str::to_owned).to_vec(),
             links: BTreeMap::new(),
             workflows: Workflows::default(),
+            voice: Voice::default(),
             project_colors: false,
             project_color: BTreeMap::new(),
         }
@@ -2047,6 +2110,10 @@ fn parse(text: &str) -> Result<Config, String> {
                 config.sonny.workflows = workflows(value)?;
                 continue;
             }
+            if (name.as_str(), key.as_str()) == ("sonny", "voice") {
+                config.sonny.voice = voice(value)?;
+                continue;
+            }
             if (name.as_str(), key.as_str()) == ("sonny", "notes") {
                 config.sonny.notes = notes(value)?;
                 continue;
@@ -2990,6 +3057,25 @@ mod tests {
         assert_eq!(config.sonny.project_color["shop"], "rose");
         assert!(parse("[sonny.projects.shop]\ncolor = \"red\"\n").is_err());
         assert!(parse("[sonny.projects.shop]\ncolour = \"rose\"\n").is_err());
+    }
+
+    #[test]
+    fn voice_is_nova_sonic_in_matthew_s_voice_unless_the_config_says() {
+        let config = parse("").unwrap();
+        assert_eq!(config.sonny.voice, Voice::default());
+        assert_eq!(config.sonny.voice.region, None);
+        let config = parse(
+            "[sonny.voice]\nmodel = \"amazon.nova-sonic-v1:0\"\nregion = \"eu-north-1\"\nvoice = \"tiffany\"\nturn = \"high\"\n",
+        )
+        .unwrap();
+        let voice = &config.sonny.voice;
+        assert_eq!(
+            (voice.model.as_str(), voice.region.as_deref(), voice.voice.as_str(), voice.turn.as_str()),
+            ("amazon.nova-sonic-v1:0", Some("eu-north-1"), "tiffany", "high")
+        );
+        assert!(parse("[sonny.voice]\nturn = \"fast\"\n").is_err());
+        assert!(parse("[sonny.voice]\nregion = \"\"\n").is_err());
+        assert!(parse("[sonny.voice]\nmute = true\n").is_err());
     }
 
     #[test]

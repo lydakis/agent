@@ -1329,7 +1329,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t`/`p`/`w` filters, `Ctrl+F` finds) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t`/`p`/`w` filters, `Ctrl+F` finds) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -1339,6 +1339,25 @@ Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.
 - `Ctrl+\` switches focus between main composer and side chat; `Esc` closes. Side forks auto-delete after 15 idle minutes and never appear in `/status` or lookout.
 
 ![A side chat forked with every tool writes a file beside the lead](../docs/sonny/side-fork.png)
+
+### `/voice` — Talk out loud
+
+`/voice` in any window (a superlead's, a lead's, a worker's or a task's) puts a voice model in front of that window's agent: you talk, it passes your words to the agent, and when the agent replies it tells you the gist. The composer keeps working, so you can mix typing and talking. `/voice` again ends it; `/voice mute` or `Ctrl+S` cuts the microphone and opens it again.
+
+- **Your own words reach the agent.** When you ask for something, the voice model calls `send`, which gives the agent what you said since its last call, exactly as heard, the same as typing it and pressing Enter (a steer of the running turn, or a new turn). The agent is told nothing else. Your spoken messages are drawn as your own, their band ending in a muted `spoken`.
+- **Replies, questions and approvals come back as text.** Each turn's reply goes to the voice model, which says the key point; the whole reply stays on screen. It reads out the agent's open questions with their choices and answers the one you pick, through the same path a click takes. It tells you when an approval waits; approvals are still answered on screen.
+- **The footer** leads with `voice listening`, `voice speaking`, `voice connecting` or `voice muted`.
+- **One microphone per machine:** the newest `/voice` takes it, and the window that had it says `voice moved to another window`. Going to another agent in the window ends voice.
+- **Where it runs:** the `sonny-voice` helper, beside `sonny` or on `PATH`, holds the microphone, speaker, echo cancellation and the model's stream; the window trades only small messages with it. Nothing runs while voice is off.
+- **The model:** Amazon Nova Sonic on Bedrock Runtime, with the AWS credentials Bedrock uses. It runs in us-east-1, us-west-2, eu-north-1 and ap-northeast-1; another region is refused with those named.
+
+```toml
+[sonny.voice]
+model = "amazon.nova-2-5-sonic"   # the default
+region = "us-east-1"              # unset, the AWS chain's region
+voice = "matthew"                 # the default
+turn = "medium"                   # how long a pause ends what you say: high 1.5 s, medium 1.75 s, low about 2 s
+```
 
 ### `/config` — Interactive settings
 

@@ -12,6 +12,9 @@ use unicode_width::UnicodeWidthStr;
 /// Where an item sits, in its side's order; the left side first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Slot {
+    /// `/voice`'s state while it is on: never goes, as an open
+    /// microphone is always said.
+    Voice,
     /// The permissions mode, when not Auto.
     Access,
     /// The model with its effort, boost and speed.

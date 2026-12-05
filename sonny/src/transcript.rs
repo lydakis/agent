@@ -1069,6 +1069,14 @@ pub fn prompt(
     (out, folds)
 }
 
+/// The last row of a message's band when the person said it out loud
+/// (`/voice`): the band as ever, `spoken` muted at its end.
+pub fn spoken_row(width: usize) -> Line<'static> {
+    let word = "spoken";
+    let gap = " ".repeat(width.saturating_sub(word.len()));
+    Line::from(vec![Span::raw(gap), Span::raw(word).dim()]).bg(crate::look::BAND)
+}
+
 /// A message that opens with a quote and has words of its own after it,
 /// as `/reply` and `↩` write one: the quote and the words. None for one
 /// that is all quote, or quotes after words of its own.
