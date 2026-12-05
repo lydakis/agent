@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 # Clauses a listing formats in by name, each planned with every value it
-# takes: keep in step with `list`, `usage`, `turns` and `messages` in
+# takes: keep in step with `page`, `usage`, `turns` and `messages` in
 # src/store/db.rs.
 OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.bot < :prefix || CAST(x'ff' AS TEXT)",
                        " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.bot < :prefix || CAST(x'ff' AS TEXT)"
@@ -34,6 +34,7 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{maker}': ('', ' AND created_by_id = ?4'),
             '{running}': ('', ' AND running_turn IS NOT NULL'),
             '{open}': ('', ' AND closed_ms IS NULL'),
+            '{record}': ('', ',settings,fallback,compaction_model'),
             '{order}': ('ASC', 'DESC'),
             '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE bot=?1 AND status='queued' "
                            "UNION ALL SELECT id FROM messages WHERE bot=?1 AND status='ready')"),

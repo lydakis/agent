@@ -7212,6 +7212,35 @@ impl Database {
         open: bool,
         names: Option<&[String]>,
     ) -> Result<Value> {
+        self.page(after, limit, name, active, created_by, open, names, false)
+    }
+    /// A page as [`Database::list`] reads it, each bot with its record:
+    /// its settings as they apply, the variables of its `env` by name
+    /// alone, its declared tools by name, its fallback and its summarizer.
+    /// Its instructions stay out. One snapshot, so a list the page names
+    /// is still kept when it is read.
+    pub fn records(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        name: Option<&str>,
+        active: bool,
+        open: bool,
+    ) -> Result<Value> {
+        self.snapshot(|| self.page(after, limit, name, active, None, open, None, true))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        name: Option<&str>,
+        active: bool,
+        created_by: Option<i64>,
+        open: bool,
+        names: Option<&[String]>,
+        records: bool,
+    ) -> Result<Value> {
         if names.is_some_and(|names| {
             !(1..=256).contains(&names.len()) || names.iter().any(|n| n.is_empty() || n.len() > 128)
         }) {
@@ -7294,14 +7323,17 @@ impl Database {
                     input_tokens,cached_input_tokens,id,created_by,created_by_id,gates,allowed,expire_ms,expires_at,
                     work,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,
                     last_started_ms,last_finished_ms,last_error,declared,closed_ms,profile,
-                    tool_choice
-             FROM bots WHERE {from}{maker}{running}{open} ORDER BY name LIMIT ?2"
+                    tool_choice{record}
+             FROM bots WHERE {from}{maker}{running}{open} ORDER BY name LIMIT ?2",
+            record = if records { ",settings,fallback,compaction_model" } else { "" }
         ))?;
         let mut rows = statement.query(values.as_slice())?;
         let sets = self.sets();
         let mut bots = Vec::new();
         let mut bytes = 0;
         let mut more = false;
+        // Each list's names, read once a page: agents made alike share one.
+        let mut lists: HashMap<String, Value> = HashMap::new();
         while let Some(r) = rows.next()? {
             let bot = json!({"name":r.get::<_, String>(0)?,"bot_id":r.get::<_, i64>(14)?,
                 "head":r.get::<_, Option<i64>>(1)?,
@@ -7336,6 +7368,8 @@ impl Database {
             // that follows sets or selects, what that resolves to, and
             // what it chose.
             let own = r.get::<_, Option<String>>(31)?;
+            // What it holds, when its choice was resolved here.
+            let mut holds = None;
             match r.get::<_, Option<String>>(34)? {
                 None => {
                     if let Some(digest) = own {
@@ -7358,6 +7392,15 @@ impl Database {
                     if let Some(select) = &choice.select {
                         bot["select"] = json!(select);
                     }
+                    if records {
+                        let missing: Vec<&String> = (choice.sets.iter())
+                            .filter(|set| sets.get(set).is_none())
+                            .collect();
+                        if !missing.is_empty() {
+                            bot["missing_sets"] = json!(missing);
+                        }
+                    }
+                    holds = Some(resolved);
                 }
             }
             if let Some(closed_ms) = r.get::<_, Option<i64>>(32)? {
@@ -7365,6 +7408,35 @@ impl Database {
             }
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
+            }
+            if records {
+                let settings: Settings = match r.get::<_, Option<String>>(35)? {
+                    None => Settings::default(),
+                    Some(text) => serde_json::from_str(&text)?,
+                };
+                // Its variables by name: their values stay with its shells.
+                let env: Vec<&str> = settings.env.keys().map(String::as_str).collect();
+                let mut resolved = settings.resolved();
+                resolved["env"] = json!(env);
+                bot["settings"] = resolved;
+                bot["fallback"] = json!(r.get::<_, Option<String>>(36)?);
+                bot["compaction_model"] = json!(r.get::<_, Option<String>>(37)?);
+                // What its choice resolved to, or its own list.
+                if let Some(digest) = bot["declared_digest"].as_str() {
+                    let names = match lists.get(digest) {
+                        Some(names) => names.clone(),
+                        None => {
+                            let list = match holds {
+                                Some(list) => list,
+                                None => self.tool_list(digest)?,
+                            };
+                            let names = json!(list.iter().map(|t| &t.name).collect::<Vec<_>>());
+                            lists.insert(digest.to_owned(), names.clone());
+                            names
+                        }
+                    };
+                    bot["declared"] = names;
+                }
             }
             let size = crate::output::encoded_len(&bot)? + 1;
             if bots.len() == limit || bytes + size > crate::output::MAX_EVENT / 2 {

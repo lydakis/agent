@@ -1142,10 +1142,19 @@ recommended model and a credit. Every refusal says how far the answer got:
 response keeps the provider's id for the request as `provider_request_id`
 (Anthropic's `request-id`, OpenAI's `x-request-id`, Bedrock's
 `x-amzn-requestid` header; not `request_id`, the client's key), as Codex
-keeps `upstream_request_id`: the id a support case asks for. OpenAI's
-`cyber_policy` failure, which Codex ends the turn on (`CyberPolicy`), is a
-`provider_refusal` too, detail `category cyber`, its message the
-`explanation`; a model's own `refusal` content is one with its words. The fallback's thinking blocks
+keeps `upstream_request_id`: the id a support case asks for. Every policy
+stop a Responses provider types, as Codex types each apart, is a
+`provider_refusal` too, on OpenAI's own API and on Bedrock's Mantle and
+Runtime routes, over HTTP or a socket: a failed stream or `error` event
+coded `cyber_policy`, `bio_policy`, `content_policy_violation` or
+`misalignment_policy_violation` (category `cyber`, `bio`, `content_policy`,
+`misalignment`, the code without its policy suffix, as Anthropic names its
+categories), the same code in a 400's body, and a response the content
+filter stopped (`incomplete_details.reason` `content_filter`, category
+`content_filter`). Its detail is `category NAME` and its message the
+`explanation`; a model's own `refusal` content is one with its words.
+`invalid_prompt` names no policy and stays `provider_incomplete`, as Codex
+reads it as an invalid request. The fallback's thinking blocks
 are dropped by the API when the bot's model reads them back
 (`input_transformations` reason `model_binding_mismatch`), which is not
 counted as a binding drop; only `prefix_binding_mismatch` is. A live refusal

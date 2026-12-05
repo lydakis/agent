@@ -2818,6 +2818,65 @@ class ModelListTests(ModelFixture):
         self.assertEqual(refused['provider_reload']['facts'],
                          {'providers': ['second'], 'fallbacks': {'openai/*': 'second/synthetic-model'}})
         self.assertEqual(sorted(refused['providers']), ['openai', 'second'])
+        # The same edit with the fallbacks moved off second applies whole.
+        moved = '[fallbacks]\n"openai/*" = "openai/synthetic-backup"\n'
+        config.write_text(f'provider = "openai=responses,{self.url}"\n{moved}')
+        while (stats()['provider_reload'] or {}).get('status') != 'applied':
+            self.assertLess(time.monotonic(), deadline + 20)
+            time.sleep(0.05)
+        applied = stats()
+        self.assertEqual(applied['provider_reload']['removed'], ['second'])
+        self.assertEqual(applied['provider_reload']['fallbacks'], {'openai/*': 'openai/synthetic-backup'})
+        self.assertEqual(sorted(applied['providers']), ['openai'])
+
+    def test_an_edit_to_the_config_s_fallbacks_applies_without_a_restart(self):
+        self.model.models = ('synthetic-model', 'synthetic-backup')
+        config = self.home / '.agent' / 'config.toml'
+        config.parent.mkdir(exist_ok=True)
+        provider = f'provider = "openai=responses,{self.url}"\n'
+        config.write_text(provider)
+
+        def stats():
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(str(self.state) + '.sock')
+                lines = s.makefile('rw')
+                lines.readline()
+                lines.write(json.dumps({'id': 1, 'op': 'stats'}) + '\n')
+                lines.flush()
+                return next(m for m in map(json.loads, lines) if m.get('id') == 1)['result']
+
+        # The content filter stops Bob's model, and no fallback is set: the
+        # turn ends on a refusal with the filter's category.
+        run = ('run', *self.store, '--model', 'openai/synthetic-model', '--new', '--bot', 'Bob', 'filtered: hello')
+        declined = self.agent(*run, check=False)
+        self.assertNotEqual(declined.returncode, 0)
+        self.assertIn('provider_refusal', declined.stdout + declined.stderr)
+        self.assertIn('content_filter', declined.stdout + declined.stderr)
+        self.assertIsNone(stats()['provider_reload'])
+
+        # Only [fallbacks] change: applied live, no provider bound again,
+        # and the next turn's declined request goes to the fallback.
+        config.write_text(provider + '[fallbacks]\n"openai/synthetic-model" = "openai/synthetic-backup"\n')
+        deadline = time.monotonic() + 20
+        while (stats()['provider_reload'] or {}).get('status') != 'applied':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        reload = stats()['provider_reload']
+        self.assertEqual((reload['added'], reload['removed'], reload['changed']), ([], [], []))
+        self.assertEqual(reload['fallbacks'], {'openai/synthetic-model': 'openai/synthetic-backup'})
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(str(self.state) + '.sock')
+            ready = json.loads(s.makefile('r').readline())
+        self.assertEqual(ready['fallbacks'], {'openai/synthetic-model': 'openai/synthetic-backup'})
+        answered = self.agent('run', *self.store, '--model', 'openai/synthetic-model', '--new', '--bot', 'Ann',
+                              'filtered: hello')
+        events = [json.loads(line) for line in answered.stdout.splitlines()]
+        retry = next(e['data'] for e in events if e['event'] == 'retry')
+        self.assertEqual((retry['error'], retry['detail'], retry['fallback']),
+                         ('provider_refusal', 'category content_filter', 'openai/synthetic-backup'))
+        self.assertIn({'event': 'model_fallback', 'from': 'synthetic-model', 'to': 'synthetic-backup'},
+                      [{k: e.get(k) for k in ('event', 'from', 'to')} for e in events])
+        self.assertEqual(events[-1]['data']['status'], 'completed')
 
     def test_providers_given_on_the_command_line_are_not_reloaded(self):
         config = self.home / '.agent' / 'config.toml'
