@@ -1042,12 +1042,14 @@ async fn a_key_while_going_to_another_agent_is_not_an_act_on_this_window() {
 /// meanwhile is kept").
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keys_typed_while_going_to_another_agent_go_with_the_window() {
+    let _serial = left_rows::TESTS.lock().await;
     let (client, _events, _tell, _asked, socket) =
         held_daemon(HELD, kept("A reply"), json!([])).await;
     let mut app = window(client, socket);
     let (tell, told) = tokio::sync::mpsc::unbounded_channel();
     app.switch_reading = Some((app.acted, false, told));
-    app.switching_to = Some(("calc.fix".into(), Instant::now()));
+    let pressed = Instant::now() - Duration::from_secs(1);
+    app.switching_to = Some(("calc.fix".into(), pressed));
     for c in "ⓚⓔⓟⓣ".chars() {
         app.key(key(KeyCode::Char(c))).await;
     }
@@ -1055,6 +1057,9 @@ async fn keys_typed_while_going_to_another_agent_go_with_the_window() {
     app.switch_came();
     assert_eq!(app.switch_to.as_deref(), Some("calc.fix"));
     assert!(app.quit && app.typed_ahead.is_empty());
+    // The next window reads from the key that asked which agent, not
+    // from the answer (the Rulebook: counted from the key).
+    assert_eq!(SWITCH_KEY.lock().unwrap().take(), Some(pressed));
     // Other tests share the hand-over: only these keys are taken.
     let mut left = KEYS_LEFT.lock().unwrap();
     let ours: String = (left.iter())
@@ -1301,6 +1306,7 @@ fn kept_whole(was: &ratatui::buffer::Buffer, now: &ratatui::buffer::Buffer) -> b
 /// this test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
+    let _serial = left_rows::TESTS.lock().await;
     let mut keys: Vec<(String, Vec<Event>)> = (COMMANDS.iter())
         .map(|(name, _)| {
             let mut typed: Vec<Event> = name.chars().map(|c| key(KeyCode::Char(c))).collect();
@@ -1460,6 +1466,37 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
             }
         } else if !went && after == before {
             wrong.push("drew nothing new".to_owned());
+        }
+        // Past half a second from the key, the agent it went to draws its
+        // own window, saying it reads, until its read lands.
+        if goes
+            && went
+            && let Some(to) = app.switch_to.clone()
+        {
+            app.keep_rows();
+            let key_at = (SWITCH_KEY.lock().unwrap().take()).unwrap_or(at);
+            let drawn_from = frames.lock().unwrap().len();
+            let (_keys_tx, mut keys) = tokio::sync::mpsc::unbounded_channel();
+            let reads = async {
+                tokio::time::sleep_until((key_at + Duration::from_millis(900)).into()).await;
+                Ok::<_, String>(())
+            };
+            let (client, options) = (app.client.clone(), app.options.clone());
+            let waiting = || waiting_window(&client, &to, &options, key_at);
+            read_drawing(reads, &mut terminal, &mut keys, key_at, false, waiting)
+                .await
+                .unwrap();
+            let window = (frames.lock().unwrap()[drawn_from..].last())
+                .map(|(_, _, whole)| whole.clone())
+                .unwrap_or_default();
+            if !window.contains(reading::WORD)
+                || !window.contains(&format!("Message {}", spoken(&to)))
+            {
+                wrong.push(format!(
+                    "drew no window of {to} past half a second:\n{window}"
+                ));
+            }
+            KEYS_LEFT.lock().unwrap().clear();
         }
         if reading::empties() != empties && !READ_HERE.contains(&name.as_str()) {
             wrong.push("said none before its read".to_owned());
@@ -1685,4 +1722,262 @@ async fn a_window_draws_its_conversation_before_what_it_reads_beside_and_an_even
     );
     let whole = &frames.last().unwrap().2;
     assert_eq!(whole.matches("One more tally").count(), 1, "{whole}");
+}
+
+/// Agent `b`'s window as it was left on a 100-by-30 screen, its
+/// conversation kept ([`left_rows`]); and the screen, its frames cleared.
+async fn left_window(
+    client: &Arc<Client>,
+    socket: PathBuf,
+) -> (
+    Terminal<Probe>,
+    Arc<Mutex<Vec<(Instant, String, String)>>>,
+    Options,
+    Vec<String>,
+) {
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    let mut left = window(client.clone(), socket);
+    left.screen.push(vec![
+        Line::from("› Count the tallies"),
+        Line::from(""),
+        Line::from("The tallies are counted: 二十 of them"),
+    ]);
+    left.draw(&mut terminal).unwrap();
+    left.keep_rows();
+    let drawn = std::mem::take(&mut *frames.lock().unwrap());
+    let rows = (drawn.last().unwrap().2.lines())
+        .filter(|row| row.contains("tallies"))
+        .map(str::to_owned)
+        .collect();
+    (terminal, frames, left.options.clone(), rows)
+}
+
+/// A window whose agent is still read half a second after the key draws
+/// itself: before then nothing over the window left; past it the agent's
+/// own window, its kept rows as they were and `reading…` on its status
+/// row; past two seconds the sign's time; what is typed meanwhile in its
+/// composer, and the window's own first keys once read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_read_slowly_draws_itself_past_half_a_second_with_its_kept_rows_and_the_sign() {
+    let _serial = left_rows::TESTS.lock().await;
+    left_rows::forget();
+    KEYS_LEFT.lock().unwrap().clear();
+    let (client, _events, _tell, _asked, socket) = held_daemon(HELD, json!([]), json!([])).await;
+    let (mut terminal, frames, options, was) = left_window(&client, socket).await;
+    assert_eq!(was.len(), 2);
+    let since = Instant::now();
+    let (keys_tx, mut keys) = tokio::sync::mpsc::unbounded_channel();
+    let reads = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        Ok::<_, String>(())
+    };
+    let drive = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for c in "hi".chars() {
+            keys_tx.send(key(KeyCode::Char(c))).unwrap();
+        }
+    };
+    let waiting = || waiting_window(&client, "b", &options, since);
+    let (read, ()) = tokio::join!(
+        read_drawing(reads, &mut terminal, &mut keys, since, false, waiting),
+        drive
+    );
+    read.unwrap();
+    let frames = frames.lock().unwrap().clone();
+    assert!(
+        frames
+            .iter()
+            .all(|(at, ..)| *at - since >= reading::SHOW_AFTER),
+        "a frame before half a second"
+    );
+    let by = |out: Duration| {
+        (frames.iter())
+            .rfind(|(at, ..)| *at - since <= out)
+            .map(|(_, _, whole)| whole.clone())
+            .unwrap_or_else(|| panic!("nothing drawn by {out:?}"))
+    };
+    let rows = |whole: &str| whole.lines().map(str::to_owned).collect::<Vec<_>>();
+    let at = |rows: &[String], what: &str| {
+        (rows.iter())
+            .position(|row| row.contains(what))
+            .unwrap_or_else(|| panic!("no {what} in:\n{}", rows.join("\n")))
+    };
+    // At 0.8 s: the kept rows as they were, the sign under them, the
+    // composer under it; nothing of what was not read yet.
+    let shown = rows(&by(Duration::from_millis(800)));
+    let first = at(&shown, "Count the tallies");
+    let kept = at(&shown, "The tallies are counted");
+    assert_eq!([shown[first].clone(), shown[kept].clone()].to_vec(), was);
+    let sign = at(&shown, "reading…");
+    assert!(first < kept && kept < sign);
+    assert!(!shown.join("\n").contains("access"), "{}", shown.join("\n"));
+    assert!(shown[sign].trim() == "reading…", "{}", shown[sign]);
+    assert!(
+        at(&shown, "› Message b") > sign,
+        "the composer under the sign"
+    );
+    // At 2.5 s, its time.
+    let shown = rows(&by(Duration::from_millis(2500)));
+    assert!(
+        shown.iter().any(|row| row.trim() == "reading… 2s"),
+        "{}",
+        shown.join("\n")
+    );
+    // What was typed at 1 s shows in the composer, and is the window's.
+    let last = rows(&frames.last().unwrap().2);
+    assert!(
+        last.iter().any(|row| row.contains("› hi")),
+        "{}",
+        last.join("\n")
+    );
+    let left = std::mem::take(&mut *KEYS_LEFT.lock().unwrap());
+    assert_eq!(left.len(), 2);
+    left_rows::forget();
+}
+
+/// The kept rows are drawn only at the width they were kept at: at another
+/// the window waits with an empty conversation, as a first visit does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_rows_at_another_width_are_not_drawn() {
+    let _serial = left_rows::TESTS.lock().await;
+    left_rows::forget();
+    KEYS_LEFT.lock().unwrap().clear();
+    let (client, _events, _tell, _asked, socket) = held_daemon(HELD, json!([]), json!([])).await;
+    let (_, _, options, _) = left_window(&client, socket).await;
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(70, 30),
+        frames: frames.clone(),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    let since = Instant::now();
+    let (_keys_tx, mut keys) = tokio::sync::mpsc::unbounded_channel();
+    let reads = async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        Ok::<_, String>(())
+    };
+    let waiting = || waiting_window(&client, "b", &options, since);
+    read_drawing(reads, &mut terminal, &mut keys, since, false, waiting)
+        .await
+        .unwrap();
+    let whole = frames.lock().unwrap().last().expect("drawn").2.clone();
+    assert!(whole.contains("reading…"), "{whole}");
+    assert!(!whole.contains("tallies"), "{whole}");
+    left_rows::forget();
+}
+
+/// A read that fails says why in the sign's place, until a key; the
+/// window then ends as it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_fails_says_why_where_the_sign_was() {
+    let _serial = left_rows::TESTS.lock().await;
+    left_rows::forget();
+    KEYS_LEFT.lock().unwrap().clear();
+    let (client, _events, _tell, _asked, socket) = held_daemon(HELD, json!([]), json!([])).await;
+    let (mut terminal, frames, options, _) = left_window(&client, socket).await;
+    let since = Instant::now();
+    let (keys_tx, mut keys) = tokio::sync::mpsc::unbounded_channel();
+    let reads = async {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        Err::<(), _>("the daemon went".to_owned())
+    };
+    let drive = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        keys_tx.send(key(KeyCode::Esc)).unwrap();
+    };
+    let waiting = || waiting_window(&client, "b", &options, since);
+    let (read, ()) = tokio::join!(
+        read_drawing(reads, &mut terminal, &mut keys, since, false, waiting),
+        drive
+    );
+    assert_eq!(read, Err("the daemon went".to_owned()));
+    let whole = frames.lock().unwrap().last().expect("drawn").2.clone();
+    assert!(
+        whole.contains("✗ could not read b: the daemon went"),
+        "{whole}"
+    );
+    assert!(!whole.contains("reading…"), "{whole}");
+    left_rows::forget();
+}
+
+/// An item the agent writes while its window waits on its read, kept rows
+/// drawn, arrives once the window is read: drawn once, read once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_while_kept_rows_stand_is_drawn_once_after_the_read() {
+    let _serial = left_rows::TESTS.lock().await;
+    left_rows::forget();
+    KEYS_LEFT.lock().unwrap().clear();
+    const READ: Duration = Duration::from_millis(1500);
+    let nodes = json!([{"node": 0, "turn": 0}, {"node": 1, "turn": 1}, {"node": 2, "turn": 1}]);
+    let holds = |op: &str| matches!(op, "inspect" | "history_nodes");
+    let mut items = kept("The tallies are counted: 二十 of them");
+    items
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"node": 3, "item": {"type": "message",
+        "role": "assistant", "content": [{"type": "output_text", "text": "One more tally"}]}}));
+    let (client, mut events, tell, asked, socket) =
+        held_daemon_for(READ, items, nodes, holds).await;
+    let (mut terminal, frames, options, _) = left_window(&client, socket.clone()).await;
+    let since = Instant::now();
+    let (keys_tx, mut keys) = tokio::sync::mpsc::unbounded_channel();
+    let drive = async {
+        // Written while the agent and its page are being read.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        tell.send(json!({"event": "message", "bot": "b", "turn": 1, "data": {"node": 3}}))
+            .unwrap();
+        tokio::time::sleep(READ * 2).await;
+        for c in "/quit".chars() {
+            keys_tx.send(key(KeyCode::Char(c))).unwrap();
+        }
+        keys_tx.send(key(KeyCode::Enter)).unwrap();
+    };
+    let opened = async {
+        let waiting = || waiting_window(&client, "b", &options, since);
+        let reads = first_read(&client, &mut events, "b", 0);
+        let read = read_drawing(reads, &mut terminal, &mut keys, since, false, waiting)
+            .await
+            .unwrap();
+        let mut app = window(client.clone(), socket.clone());
+        app.stale = true;
+        app.page = Some(read.page);
+        // The window takes on the keys read since before its read.
+        match app.page.take() {
+            Some(Some(history)) => app.draw_since(history).await,
+            _ => panic!("the page was read"),
+        }
+        app.open_beside();
+        app.run(&mut terminal, &mut events, keys).await
+    };
+    let (ran, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(opened, drive)
+    })
+    .await
+    .expect("the window quit");
+    ran.unwrap();
+    let frames = frames.lock().unwrap().clone();
+    // The kept rows stood while it was read.
+    let waited = (frames.iter())
+        .find(|(at, ..)| *at - since < READ)
+        .expect("drawn while read");
+    assert!(waited.2.contains("The tallies are counted") && waited.2.contains("reading…"));
+    let asked = asked.lock().unwrap().clone();
+    let reads = (asked.iter())
+        .filter(|(_, asked)| {
+            asked["op"] == "history_items"
+                && asked["nodes"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.contains(&json!(3)))
+        })
+        .count();
+    assert_eq!(reads, 1, "node 3 read {reads} times");
+    let whole = &frames.last().unwrap().2;
+    assert_eq!(whole.matches("One more tally").count(), 1, "{whole}");
+    assert!(!whole.contains("reading…"), "{whole}");
+    left_rows::forget();
 }

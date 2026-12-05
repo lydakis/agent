@@ -59,6 +59,7 @@ mod js;
 mod kept;
 #[cfg(test)]
 mod key_loop_test;
+mod left_rows;
 mod link;
 mod links;
 mod list;
@@ -349,6 +350,17 @@ static PROJECTS_LEFT: std::sync::Mutex<Option<Box<ProjectsKept>>> = std::sync::M
 /// The keys typed while the window went to another agent, for the window
 /// opened in its place: they are its first keys, as if typed there.
 static KEYS_LEFT: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
+/// When the key that went to another agent was pressed: the window opened
+/// in its place counts its reading from it.
+static SWITCH_KEY: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// `/switch NAME` went: the next window reads from the key that asked
+/// which agent NAME is, not from the answer.
+fn switched_since(key: Option<Instant>) {
+    if let Some(key) = key {
+        *SWITCH_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
+    }
+}
 
 /// [`ARGS`]: the process's own until a window opened in another's place.
 fn args() -> Vec<String> {
@@ -383,79 +395,6 @@ fn let_screen_go() {
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     term::restore();
     let _ = disable_raw_mode();
-}
-
-/// A window's first frame at its start, drawn as soon as its agent is
-/// known and until the window draws whole: the composer on that agent,
-/// and the sign on the conversation's first row, its time counted past two
-/// seconds (the Rulebook's Reading). A window opened in another's place
-/// draws none: the window left stays whole until this one's first frame
-/// replaces it (the Rulebook's Reading, A chat that loads).
-struct Opening {
-    /// Cleared once the window draws: nothing draws the opening after.
-    live: Arc<std::sync::Mutex<bool>>,
-}
-
-impl Opening {
-    /// The opening on agent `name`, read since `since`: drawn now, and
-    /// again whenever its sign changes.
-    fn start(name: &str, since: Instant) -> Self {
-        let live = Arc::new(std::sync::Mutex::new(true));
-        draw_opening(name, since);
-        let (still, name) = (live.clone(), name.to_owned());
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep_until(reading::changes_at(since).into()).await;
-                let still = still.lock().unwrap_or_else(|e| e.into_inner());
-                if !*still {
-                    return;
-                }
-                draw_opening(&name, since);
-            }
-        });
-        Self { live }
-    }
-
-    /// The window draws from now: the opening is not drawn again.
-    fn end(&self) {
-        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    }
-}
-
-impl Drop for Opening {
-    fn drop(&mut self) {
-        self.end();
-    }
-}
-
-/// The opening's one frame (see [`Opening`]).
-fn draw_opening(name: &str, since: Instant) {
-    let Ok(mut terminal) = Terminal::new(frames::Backend::screen()) else {
-        return;
-    };
-    let _ = frames::frame(|| {
-        wipe(&mut terminal)?;
-        terminal.draw(|frame| opening(frame, name, since))?;
-        Ok(())
-    });
-}
-
-/// The opening drawn on `frame`: the sign where the conversation's first
-/// row goes, over the composer on agent `name`.
-fn opening(frame: &mut ratatui::Frame, name: &str, since: Instant) {
-    let area = frame.area();
-    if area.height < 6 || area.width < 20 {
-        return;
-    }
-    let row = |y: u16| Rect::new(0, y, area.width, 1);
-    let sign = Line::from(vec![Span::raw("  "), reading::sign(since)]);
-    frame.render_widget(Paragraph::new(sign), row(area.height - 5));
-    let composer = Line::from(vec![
-        Span::raw("  "),
-        Span::raw("› ").bold(),
-        Span::raw(format!("Message {}", spoken(name))).dim(),
-    ]);
-    frame.render_widget(Paragraph::new(composer), row(area.height - 3));
 }
 
 /// Into the alternate screen with the mouse, which Sonny owns while it
@@ -4488,7 +4427,6 @@ async fn run() -> Result<bool, String> {
         keys_apart(true);
         own_screen(true);
     }
-    let opening = (ours && !held).then(|| Opening::start(&name, since));
     // The daemon's `stats` names this window's connections by its agent.
     let _ = client.label(&name).await;
     // The person looks at it now: back, for it, if it was told they were
@@ -4497,31 +4435,44 @@ async fn run() -> Result<bool, String> {
     if held {
         tokio::spawn(away::back(Some(name.clone())));
     }
-    // Everything after now arrives live; history is read from the bot's
-    // items instead of replayed events, so the replay is skipped. The bot
-    // and its newest page are read after that, together, so a turn that
-    // ended during the replay is seen as ended, and an item written after
-    // the page arrives as an event, not lost between the two. They are
-    // all the first frame waits on (the Rulebook's Reading, A chat that
-    // loads); the rest is read beside the window ([`App::open_beside`]).
-    let newest = follow_bot(&client, &name).await?;
-    let caught = caught_up(&mut events).await;
+    let mut terminal = Terminal::new(frames::Backend::screen()).map_err(|e| e.to_string())?;
+    // What the agent's window waits on, read while it says so: a window's
+    // start draws at once, one opened in another's place only once half a
+    // second is out from the key, the window left whole until then; the
+    // keys read from now on, what is typed meanwhile shown in its composer.
     let after = options.side.unwrap_or(0);
-    let (bot, page) = tokio::join!(
-        client.request("inspect", json!({"bot": name})),
-        read_conversation(&client, &name, after, after > 0),
-    );
-    let bot = bot.map_err(|e| e.to_string())?;
+    let reads = first_read(&client, &mut events, &name, after);
+    let (read, keys) = match ours {
+        true => {
+            let since = match held {
+                true => {
+                    (SWITCH_KEY.lock().unwrap_or_else(|e| e.into_inner()).take()).unwrap_or(since)
+                }
+                false => since,
+            };
+            let (keys_tx, mut keys) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(read_keys(keys_tx));
+            let waiting = || waiting_window(&client, &name, &options, since);
+            let read = read_drawing(reads, &mut terminal, &mut keys, since, !held, waiting).await;
+            (read, Some(keys))
+        }
+        false => (reads.await, None),
+    };
+    let WindowRead {
+        newest,
+        caught,
+        bot,
+        page,
+    } = read?;
     if options.side.is_none() && !options.embedded {
         cleanup::by_default(&bot, &options.store, &options.socket);
     }
-
-    let mut terminal = Terminal::new(frames::Backend::screen()).map_err(|e| e.to_string())?;
     // A side chat opens on its window's alternate screen, still drawn on.
     if !held && !ours {
         let _ = wipe(&mut terminal);
     }
     let mut app = App::new(client, &name, &bot, options.clone());
+    app.keys_early = keys;
     if ours {
         app.auto_update = auto_update::Watch::new();
     }
@@ -4532,11 +4483,11 @@ async fn run() -> Result<bool, String> {
         app.warnings
             .push(format!("the daemon was not replaced: {failed}"));
     }
-    // The opening, or the window this one opened in place of, stays on the
-    // screen until this one's first frame clears it and draws whole, in
-    // one update; **Projects** open on what the window before read.
+    // The window this one opened in place of, or the one drawn while the
+    // agent was read, stays on the screen until this one's first frame
+    // clears it and draws whole, in one update; **Projects** open on what
+    // the window before read.
     app.stale = true;
-    app.opening = opening;
     if held {
         app.projects_kept = PROJECTS_LEFT
             .lock()
@@ -4742,6 +4693,11 @@ async fn run() -> Result<bool, String> {
         app.notice = Some(said);
     }
     let result = app.main(&mut terminal, &mut events).await;
+    // Gone to another agent: what it showed of this one's conversation is
+    // kept for when the window comes back.
+    if app.switch_to.is_some() {
+        app.keep_rows();
+    }
     // A draft carried on to the next Sonny takes the pictures still being
     // made ready, as it takes those that are.
     if app.switch_to.is_some() || app.reopen_on.is_some() {
@@ -5588,6 +5544,176 @@ async fn follow_bot(client: &Client, bot: &str) -> Result<Value, String> {
         .await
         .map(|_| newest)
         .map_err(|e| e.to_string())
+}
+
+/// What an agent's window waits on to draw: the agent followed (its
+/// newest two turns, and what the replay said), then the agent and its
+/// newest page.
+struct WindowRead {
+    newest: Value,
+    caught: Caught,
+    bot: Value,
+    page: Option<History>,
+}
+
+/// [`WindowRead`]: everything after the follow arrives live; history is
+/// read from the bot's items instead of replayed events, so the replay is
+/// skipped. The bot and its newest page are read after that, together, so
+/// a turn that ended during the replay is seen as ended, and an item
+/// written after the page arrives as an event, not lost between the two.
+/// They are all the first frame waits on (the Rulebook's Reading, A chat
+/// that loads); the rest is read beside the window ([`App::open_beside`]).
+async fn first_read(
+    client: &Arc<Client>,
+    events: &mut Events,
+    bot: &str,
+    after: i64,
+) -> Result<WindowRead, String> {
+    let newest = follow_bot(client, bot).await?;
+    let caught = caught_up(events).await;
+    let (record, page) = tokio::join!(
+        client.request("inspect", json!({"bot": bot})),
+        read_conversation(client, bot, after, after > 0),
+    );
+    Ok(WindowRead {
+        newest,
+        caught,
+        bot: record.map_err(|e| e.to_string())?,
+        page,
+    })
+}
+
+/// `reads` awaited while the agent's window says it reads them, from
+/// `since`: drawn at once (`at_once`, a window's start) or, in another's
+/// place, only once [`reading::SHOW_AFTER`] is out, as `window` builds it,
+/// and again as its sign changes. What is typed meanwhile is the window's
+/// first keys, shown in its composer while it waits; a read that fails
+/// says why where the sign was until a key, and ends the window as
+/// before.
+async fn read_drawing<T>(
+    reads: impl std::future::Future<Output = Result<T, String>>,
+    terminal: &mut Terminal<impl Drawn>,
+    keys: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    since: Instant,
+    at_once: bool,
+    window: impl FnOnce() -> App,
+) -> Result<T, String> {
+    let mut reads = std::pin::pin!(reads);
+    let mut window = Some(window);
+    let mut shown: Option<App> = None;
+    let mut typed: Vec<Event> = Vec::new();
+    let mut draw_at = match at_once {
+        true => Instant::now(),
+        false => since + reading::SHOW_AFTER,
+    };
+    let read = loop {
+        tokio::select! {
+            biased;
+            read = &mut reads => break read,
+            _ = tokio::time::sleep_until(draw_at.into()) => {
+                if shown.is_none()
+                    && let Some(window) = window.take()
+                {
+                    let mut app = window();
+                    for event in &typed {
+                        typed_shown(&mut app.input, event);
+                    }
+                    shown = Some(app);
+                }
+                if let Some(app) = &mut shown {
+                    let _ = app.draw(terminal);
+                }
+                draw_at = reading::changes_at(since);
+            }
+            Some(event) = keys.recv() => {
+                match &event {
+                    Event::Key(_) | Event::Paste(_) => {
+                        if let Some(app) = &mut shown {
+                            typed_shown(&mut app.input, &event);
+                            let _ = app.draw(terminal);
+                        }
+                        typed.push(event);
+                    }
+                    Event::Resize(..) => {
+                        if let Some(app) = &mut shown {
+                            app.stale = true;
+                            let _ = app.draw(terminal);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    KEYS_LEFT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .append(&mut typed);
+    if let (Err(why), Some(app)) = (&read, &mut shown) {
+        app.reading = Some((since, Some(why.clone())));
+        let _ = app.draw(terminal);
+        while let Some(event) = keys.recv().await {
+            if matches!(event, Event::Key(_) | Event::Paste(_)) {
+                break;
+            }
+        }
+    }
+    read
+}
+
+/// What a key typed while the window waits on its read does to the
+/// composer it shows: the letters and the moves of the cursor along them.
+/// Every key is the window's again once read, as typed ahead.
+fn typed_shown(input: &mut prompt::Prompt, event: &Event) {
+    match event {
+        Event::Paste(text) => input.insert(text),
+        Event::Key(key) if key.kind != event::KeyEventKind::Release => match key.code {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                input.insert(c.encode_utf8(&mut [0; 4]))
+            }
+            KeyCode::Backspace => input.backspace(),
+            KeyCode::Delete => input.delete(),
+            KeyCode::Left => input.left(),
+            KeyCode::Right => input.right(),
+            KeyCode::Home => input.home(),
+            KeyCode::End => input.end(),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Agent `bot`'s window drawn before it is read: by the window's own code,
+/// with what is known without the daemon (the settings, the margin, the
+/// rows kept from the last time this window was on it, what was typed),
+/// and `reading…` on its status row from `since`.
+fn waiting_window(client: &Arc<Client>, bot: &str, options: &Options, since: Instant) -> App {
+    let mut app = App::new(client.clone(), bot, &json!({"name": bot}), options.clone());
+    app.unread = true;
+    app.stale = true;
+    app.reading = Some((since, None));
+    app.left = left_rows::of(bot);
+    // A lead is called by its project, as once read (`shop lead`).
+    if app.project.is_none() {
+        app.project = project::lead_project(bot).map(str::to_owned);
+    }
+    let settings = settings::Settings::load();
+    app.set_view(settings.view);
+    app.colors = settings.project_colors;
+    app.pinned = settings.project_color.clone();
+    set_measure(settings.text_width);
+    app.set_template_settings(&settings);
+    app.zen = zen::focus(app.reactions_key.as_deref());
+    app.margin_opens = settings.margin_opens;
+    app.margin = margin::Margin::load(app.reactions_key.as_deref());
+    for event in KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        typed_shown(&mut app.input, event);
+    }
+    app
 }
 
 /// Read past a follow's replay as it arrives, so a long one cannot fill
@@ -7716,8 +7842,18 @@ struct App {
     /// What the terminal shows may not be the frame last drawn, so the
     /// next draw writes every cell again.
     stale: bool,
-    /// The window's opening, drawn until this window's first frame.
-    opening: Option<Opening>,
+    /// Drawn before its agent was read: its chat still read, what the
+    /// window shows of it left out until it is ([`read_drawing`]).
+    unread: bool,
+    /// Since when the window's agent is read, past the key that went to it,
+    /// or why the read failed: said on the status row while it is out.
+    reading: Option<(Instant, Option<String>)>,
+    /// The rows this window kept of its agent's conversation when it left
+    /// it ([`left_rows`]), drawn in its place until the chat is read.
+    left: Option<(u16, Vec<Line<'static>>)>,
+    /// The terminal's keys, read since before the agent was: the window
+    /// takes them on rather than reading the terminal again.
+    keys_early: Option<tokio::sync::mpsc::UnboundedReceiver<Event>>,
     /// `/switch NAME` reading which agent it names, since the key: the
     /// window stays as it is meanwhile (the Rulebook's Reading, A chat
     /// that loads), and a list it opens instead reads from the key.
@@ -9966,7 +10102,10 @@ impl App {
             compact_next: record["compaction_requested"] == true,
             repaint: false,
             stale: false,
-            opening: None,
+            unread: false,
+            reading: None,
+            left: None,
+            keys_early: None,
             switching_to: None,
             typed_ahead: Vec::new(),
             keyed_ahead: false,
@@ -10151,10 +10290,18 @@ impl App {
         // Keys are read from the start: what is typed before the first
         // frame is typed ahead ([`App::typed_ahead`]), as is what was
         // typed while the window before went to this agent, first.
-        let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
+        // Read since before the agent was, where the window drew while it
+        // was read ([`read_drawing`]).
+        let keys = match self.keys_early.take() {
+            Some(keys) => keys,
+            None => {
+                let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
+                tokio::spawn(read_keys(keys_tx));
+                keys
+            }
+        };
         self.typed_ahead =
             std::mem::take(&mut *KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner()));
-        tokio::spawn(read_keys(keys_tx));
         term::laid_out().await;
         let _ = terminal.autoresize();
         self.width = terminal.size().map(|s| s.width as usize).unwrap_or(80);
@@ -24011,6 +24158,7 @@ impl App {
             Ok(bot) => {
                 self.input.clear();
                 self.quotes.clear();
+                *SWITCH_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 self.switch_to = Some(bot);
                 self.quit = true;
             }
@@ -24304,12 +24452,14 @@ impl App {
                 Switching::To(bot) => {
                     self.switch_reading = None;
                     self.switch_window(bot);
+                    switched_since(named);
                     return;
                 }
                 Switching::Back(bot) => {
                     self.switch_reading = None;
                     self.carry_draft = true;
                     self.switch_window(bot);
+                    switched_since(named);
                     return;
                 }
                 Switching::Failed(said) => {
@@ -24502,7 +24652,7 @@ impl App {
     /// in to show `bot` there instead, leaving the main window as it is.
     fn switch_window(&mut self, bot: String) {
         // The person looks at it now: back, for it, if it was told they
-        // were away. A main window tells it as it goes, waiting for it.
+        // were away. A main window's next one tells it, beside its loop.
         if self.options.embedded {
             crate::away::here(Some(&bot));
             embed::open_here(&bot, std::mem::take(&mut self.land_after));
@@ -24516,8 +24666,23 @@ impl App {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .append(&mut self.typed_ahead);
+        *SWITCH_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         self.switch_to = Some(bot);
         self.quit = true;
+    }
+
+    /// The newest rows of the conversation, as drawn last, kept for when
+    /// the window comes back to this agent ([`left_rows`]).
+    fn keep_rows(&mut self) {
+        let area = self.screen.area();
+        if self.unread || area.width == 0 || area.height == 0 {
+            return;
+        }
+        let area = Rect::new(0, 0, area.width, area.height.min(left_rows::ROWS));
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        self.screen.latest();
+        self.screen.render(area, &mut buffer, |_| None);
+        left_rows::keep(&self.bot, &buffer);
     }
 
     /// The agent beside the conversation: one open in the pane, else the
@@ -25131,10 +25296,6 @@ impl App {
     /// (cleared first); every frame shown whole, or not written at all
     /// when it changes nothing ([`frames`]).
     fn draw(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
-        // From the first frame, the window draws itself.
-        if let Some(opening) = self.opening.take() {
-            opening.end();
-        }
         // Gone to another agent: the screen stays as the key found it
         // until that agent's window replaces it in one update (the
         // Rulebook's Reading, A chat that loads).
@@ -25650,7 +25811,15 @@ impl App {
             }
             let room = area.height.saturating_sub(below);
             let column = area.width.min(measure() as u16);
-            let rows = self.screen.height(column as usize).min(room as usize);
+            // Drawn before its agent is read, the rows this window kept of
+            // its conversation, as they were, at the width they were kept.
+            let left = (self.left.as_ref())
+                .filter(|(width, _)| self.unread && *width == column)
+                .map(|(_, rows)| rows);
+            let rows = match left {
+                Some(left) => left.len().min(room as usize),
+                None => self.screen.height(column as usize).min(room as usize),
+            };
             // `/config` lists every setting over the rows above.
             let rows = match &self.config {
                 Some(_) => (rows + config::height()).min(room as usize),
@@ -25699,7 +25868,13 @@ impl App {
                 // window.
                 self.screen
                     .spare_row(open_rows.first().is_none_or(|row| row.width() == 0));
-                self.screen.render(history, frame.buffer_mut(), file);
+                match left {
+                    Some(left) => {
+                        let shown = left[left.len() - history.height as usize..].to_vec();
+                        frame.render_widget(Paragraph::new(shown), history);
+                    }
+                    None => self.screen.render(history, frame.buffer_mut(), file),
+                }
                 // The conversation read again, or read back to its first
                 // row while older rows are read: the sign, muted, on the
                 // row above the first if there is room, else on the first
@@ -26514,6 +26689,14 @@ impl App {
     /// The status row as [`App::status_row`] says, its parts given way
     /// to `width` but not yet cut to it.
     fn status_parts(&self, width: usize) -> Line<'static> {
+        // The window drawn before its agent is read says so, from the key
+        // that went to it; a read that failed says why in its place.
+        if let Some((since, failed)) = &self.reading {
+            return match failed {
+                Some(why) => reading::failed(&self.bot, why),
+                None => reading::line(*since),
+            };
+        }
         // Upgraded under it, the window reconnects no more: reopening it
         // is all there is to do, and the row says so alone.
         if self.upgraded {
@@ -26786,6 +26969,8 @@ impl App {
         // it back; no hue, as yellow is for what needs the person.
         let mode = match self.gating {
             Some(_) => None,
+            // Not read yet: left out, never drawn as another.
+            None if self.unread => None,
             None => self.mode,
         };
         if let Some(mode) = mode
@@ -26822,7 +27007,10 @@ impl App {
         if let Some(speed) = self.speed_shown() {
             long.push(Span::raw(format!(" {speed}")).dim());
         }
-        items.push(Item::new(Slot::Model, vec![long, vec![model]]));
+        // Not read yet: left out, never drawn as none.
+        if !self.unread {
+            items.push(Item::new(Slot::Model, vec![long, vec![model]]));
+        }
         // What waits for the turn to end, so a pick is not taken as lost.
         let mut waits = Vec::new();
         if let Some((model, effort)) = &self.switch {
@@ -26906,7 +27094,9 @@ impl App {
         .map(|folder| vec![Span::raw(format!("{folder}{branch}")).dim()])
         .chain([Vec::new()])
         .collect();
-        items.push(Item::new(Slot::Place, place));
+        if !self.unread {
+            items.push(Item::new(Slot::Place, place));
+        }
         if self.options.side.is_some() {
             let with = (self.bot.rsplit_once(".side-")).map_or(self.bot.as_str(), |(s, _)| s);
             items.push(Item::new(

@@ -1241,6 +1241,11 @@ impl Screen {
         self.top.min(end)..end
     }
 
+    /// Where the rows were drawn last.
+    pub fn area(&self) -> Rect {
+        self.area
+    }
+
     /// Back to the newest rows.
     pub fn latest(&mut self) {
         self.back = 0;

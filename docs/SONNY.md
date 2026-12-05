@@ -2151,9 +2151,26 @@ the failure (`✗ could not read usage: why`) that can take its place.
   stays on this one. What is typed meanwhile is typed in the
   new window, in order; after Esc it is dropped, and where `/switch NAME`
   finds no such agent it is typed here. In a pane the agent opens in the
-  window the pane is drawn in, and what was typed meanwhile is dropped. A switch that takes past half a
-  second says nothing yet: the new window drawn early, with a sign above
-  its composer, is still to be built.
+  window the pane is drawn in, and what was typed meanwhile is dropped.
+- A switch still read half a second after the key draws the new agent's
+  own window, by the window's own code: its composer, footer and pane,
+  with what is known before the daemon answers (the model, the mode and
+  the folder are left out until read, never drawn as none), the rows the
+  window kept of that agent's conversation the last time it was on it, as
+  they were, and a muted `reading…` on the status row above the composer,
+  `reading… 3s` past two seconds, counted from the key (for `/switch
+  NAME`, the Enter that asked which agent NAME is). A first visit
+  draws an empty conversation. What is typed meanwhile shows in its
+  composer and is the window's first keys once read, so Enter sends only
+  then: what it does (answer a question, steer a running turn) depends on
+  what is read. The read conversation replaces the window in one update.
+  A read that fails says `✗ could not read NAME: why` in the sign's place
+  until a key, and the window ends as before.
+- The rows kept are the newest the conversation drew, for the last 8
+  agents a window left, 120 rows each, in this process only, never on
+  disk; rows kept at another width than the window draws at are not
+  drawn. Eight agents of 120 full rows 100 columns wide hold about 290
+  KiB.
 - The new window reads only what its first frame draws before drawing it:
   it follows the agent, then reads the agent and its newest page of
   conversation together (the page's items and the prompts of its turns
@@ -2167,8 +2184,8 @@ the failure (`✗ could not read usage: why`) that can take its place.
   the conversation drawn: 28 ms at 50 agents, 35 at 5,000 and 36 at 10,000
   (main: 36, 38, 44), and 133 ms (main: 344) behind a daemon that answers
   every read 25 ms late.
-- A window's start draws at once: its composer, and `reading…` where the
-  conversation will be.
+- A window's start draws its own window at once in the same way, and
+  `reading…` on its status row once half a second is out.
 - `/verbose` and a theme draw the cleared window with `reading…` on its first
   row, and read the conversation beside the loop.
 - Read back to the first row while older rows are read, a blank row above
@@ -2191,13 +2208,15 @@ to another agent with the daemon's every reply held, and fails on a command
 that draws nothing new, a key that goes to another agent and changes a cell
 of the window it leaves, or anything that says none before its read.
 
-![Before and after, dark: /switch p1.lead with every reply held 1.5 s, at 0.3 s, at 0.8 s and once p1.lead draws](sonny/reading-switch.png)
+![Before and after, dark: Enter on p1.lead in Projects with every reply held 1 s, at 0.3 s, 0.8 s, 2.5 s and once read, "thanks" typed at 0.5 s; then p2.lead, never drawn in this window](sonny/reading-switch.png)
 
 ![Before and after, light: the same](sonny/reading-switch-light.png)
 
 ![Before and after, NO_COLOR: the same](sonny/reading-switch-nocolor.png)
 
-![Before and after, dark, light and NO_COLOR: a window starting with every reply held 4 s, past two seconds](sonny/reading-start-3s.png)
+![Before and after, dark, light and NO_COLOR: a window starting with every reply held 4 s, at 0.8 s](sonny/reading-start.png)
+
+![Before and after, dark, light and NO_COLOR: the same start past two seconds](sonny/reading-start-3s.png)
 
 ![Before and after: Page Up to the first row read while the older page is out](sonny/reading-scroll.png)
 
