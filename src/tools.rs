@@ -377,6 +377,10 @@ impl Tool {
 pub struct Declared {
     pub name: String,
     pub description: String,
+    /// Shown in place of `description` to a bot whose commands run in a
+    /// sandbox, as the daemon's own `shell` reads differently there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_sandboxed: Option<String>,
     /// A JSON Schema object for the call's arguments.
     pub parameters: serde_json::Value,
     /// A Lark grammar the call's input follows, for a tool whose input is
@@ -1857,7 +1861,10 @@ impl Registry {
                     .filter(|tool| !hidden.contains(&tool.name))
                     .map(|tool| ToolSchema {
                         name: tool.name.clone().into(),
-                        description: tool.description.clone().into(),
+                        description: match &tool.description_sandboxed {
+                            Some(text) if sandboxed => text.clone().into(),
+                            _ => tool.description.clone().into(),
+                        },
                         parameters: tool.parameters.clone(),
                         grammar: tool.grammar.clone().map(Into::into),
                     }),

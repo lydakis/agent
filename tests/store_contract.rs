@@ -685,6 +685,7 @@ fn gated_turn(db: &mut Database, expire_ms: Option<u64>) -> i64 {
         tag: "manual".into(),
         tools: vec!["shell".into()],
         expire_ms,
+        sets: Vec::new(),
     };
     let binding = Binding {
         tools: &tools,
@@ -785,6 +786,7 @@ fn gated_bot(
         tag: tag.into(),
         tools: vec!["shell".into()],
         expire_ms,
+        sets: Vec::new(),
     };
     let binding = Binding {
         tools: &tools,
@@ -993,6 +995,7 @@ fn a_sandboxed_bot_waits_for_a_verdict_only_on_an_escape() {
         tag: "manual".into(),
         tools: tools.to_vec(),
         expire_ms: None,
+        sets: Vec::new(),
     };
     let binding = Binding {
         tools: &tools,
@@ -1087,6 +1090,7 @@ fn a_bot_asked_for_with_no_gate_under_a_gated_creator_is_refused_once_made_never
         tag: "auto".into(),
         tools: tools.to_vec(),
         expire_ms: None,
+        sets: Vec::new(),
     };
     let (ann, _) = db
         .create(
@@ -1135,6 +1139,7 @@ fn a_bot_that_never_asks_announces_nothing_its_gates_hold() {
         tag: "auto".into(),
         tools: tools.to_vec(),
         expire_ms: None,
+        sets: Vec::new(),
     };
     let never = |sandbox| Settings {
         sandbox,
@@ -1312,6 +1317,7 @@ fn lapsing_round(db: &mut Database, calls: &[(&str, &str)]) -> (i64, Vec<ToolCal
         tag: tag.into(),
         tools: vec![tool.into()],
         expire_ms,
+        sets: Vec::new(),
     };
     let (slow, quick) = (
         gate("slow", "shell", None),
@@ -1608,6 +1614,7 @@ fn a_tag_listing_reads_no_call_that_tag_answered() {
         tag: tag.into(),
         tools: vec!["shell".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     let (a, b) = (gate("a"), gate("b"));
     let ann = db
@@ -2240,6 +2247,7 @@ fn a_verdict_that_leaves_a_call_waiting_says_who_holds_it_now() {
         tag: tag.into(),
         tools: vec!["shell".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     let (first, second) = (gate("first"), gate("second"));
     let ann = db
@@ -2456,6 +2464,7 @@ fn each_gate_keeps_its_own_handoff_to_a_person() {
         tag: tag.into(),
         tools: vec!["shell".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     let (a, b) = (gate("a"), gate("b"));
     let first = Binding {
@@ -4310,6 +4319,7 @@ fn schema_78_counts_a_call_left_unanswered_before_the_upgrade_as_taken() {
             yields: false,
             inherit: Inherit::All,
             kind: None,
+            description_sandboxed: None,
             ends_turn: false,
         };
         db.create(
@@ -5990,6 +6000,7 @@ fn declared_tools_pass_to_created_bots_and_forks_and_a_forks_allow_narrows_them(
         gate_daemon_steps: false,
         yields: false,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     // The lead's own tool, which a bot it creates does not take.
@@ -6006,6 +6017,7 @@ fn declared_tools_pass_to_created_bots_and_forks_and_a_forks_allow_narrows_them(
         gate_daemon_steps: false,
         yields: false,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     let declared = [react.clone()];
@@ -6119,6 +6131,7 @@ fn a_tool_declared_for_some_generations_goes_that_far_down_and_no_further() {
         gate_daemon_steps: false,
         yields: false,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     let (lead, _) = db
@@ -6190,6 +6203,7 @@ fn a_call_is_taken_once_and_a_second_take_is_refused_so_it_never_runs_twice() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     db.create(
@@ -6290,6 +6304,7 @@ fn waiting_calls_page_past_held_answers_and_an_answer_out_of_time_is_refused() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     db.create(
@@ -6371,6 +6386,7 @@ fn a_reader_lists_waiting_calls_past_the_answers_the_writer_held_at_its_last_com
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     writer
@@ -6463,6 +6479,7 @@ fn a_parked_answer_s_pictures_are_stored_once_its_result_is() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     db.create(
@@ -18343,6 +18360,7 @@ fn schema_33_adds_approvals_with_no_gates_on_existing_bots() {
         tag: "manual".into(),
         tools: tools.to_vec(),
         expire_ms: None,
+        sets: Vec::new(),
     };
     db.create(
         "Ann",
@@ -18703,6 +18721,7 @@ fn a_fork_narrows_what_it_may_call_and_never_widens() {
         tag: "manual".into(),
         tools: vec!["shell".into(), "read".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     db.create(
         "Bob",
@@ -19319,6 +19338,7 @@ fn a_bot_changes_its_gate_even_one_another_bot_made() {
         tag: "auto".into(),
         tools: vec![tool.into()],
         expire_ms: Some(45_000),
+        sets: Vec::new(),
     };
     assert!(db.set_gate("Ann", None, Some(gate("read")), None).unwrap());
     assert_eq!(db.inspect("Ann").unwrap().gates, [gate("read")]);
@@ -21189,12 +21209,14 @@ fn a_waiting_step_ended_in_a_group_that_fails_is_told_of_once_one_commits() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     let gate = Gate {
         tag: "manual".into(),
         tools: vec!["run".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     db.create(
         "Lead",
@@ -22816,12 +22838,14 @@ fn stepping_turn_under(db: &mut Database, gated: bool, settings: Settings) -> (i
         yields: false,
         inherit: Inherit::All,
         kind: Some("mcp".into()),
+        description_sandboxed: None,
         ends_turn: false,
     };
     let gate = Gate {
         tag: "manual".into(),
         tools: vec!["run".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     db.create(
         "Lead",
@@ -23045,6 +23069,7 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
         yields: false,
         inherit: Inherit::All,
         kind: Some("mcp".into()),
+        description_sandboxed: None,
         ends_turn: false,
     };
     // Writes are gated, edits and patches are not.
@@ -23052,6 +23077,7 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
         tag: "manual".into(),
         tools: vec!["write".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     let tools: Vec<String> = ["read", "write", "edit", "apply_patch"]
         .map(str::to_owned)
@@ -24535,6 +24561,7 @@ fn a_lifted_answered_call_takes_its_answer_or_is_stopped_and_outlives_a_restart(
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     let (turn, p1, p2, p3) = {
@@ -24673,12 +24700,14 @@ fn a_lifted_answered_call_keeps_its_time_steps_listing_and_audit_row() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     let gate = Gate {
         tag: "manual".into(),
         tools: vec!["run".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     db.create(
         "Lead",
@@ -25156,6 +25185,7 @@ fn an_answered_call_s_end_is_told_once_its_group_commits() {
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     for bot in ["Lead", "Halted"] {
@@ -25546,6 +25576,7 @@ fn a_yielded_call_waits_on_its_answer_with_no_deadline() {
         yields: true,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     let quick = Declared {
@@ -26358,6 +26389,7 @@ fn stepping_bot(db: &mut Database, sandboxed: bool, rules: Option<agent_runtime:
         yields: false,
         inherit: Inherit::All,
         kind: None,
+        description_sandboxed: None,
         ends_turn: false,
     };
     let start = Declared {
@@ -26369,6 +26401,7 @@ fn stepping_bot(db: &mut Database, sandboxed: bool, rules: Option<agent_runtime:
         tag: "auto".into(),
         tools: vec!["run".into(), "shell".into(), "start_task".into()],
         expire_ms: None,
+        sets: Vec::new(),
     };
     let mut settings = Settings {
         rules,
