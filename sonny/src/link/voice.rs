@@ -1,0 +1,319 @@
+//! Voice over a link. A window reached over SSH hears the person through
+//! the mic of the machine they type from, and speaks through its speaker,
+//! when that machine is linked here: Sonny's voice helper on that machine
+//! runs its audio half (`sonny-voice audio`), and the helper on this one
+//! runs `sonny link voice MACHINE` as that half, which carries the audio
+//! pipe's frames down the link and back, each as one line,
+//! `{"audio": BASE64}`, of the call it makes.
+//!
+//! On the lending machine the audio half starts responsible for itself, as
+//! agent-desktop does, so on a Mac the mic is granted to the helper, which
+//! carries its own reason for it, whatever started Sonny's tool host.
+use super::{
+    ACK, Failed, LINE_BYTES, Machine, Out, connect, encode_line, ended, here, lines, machines,
+    ssh_client, this_machine, up, write_line,
+};
+use base64::Engine;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+/// The name of the call that lends a machine's mic and speaker.
+pub const NAME: &str = "voice";
+/// The helper's program.
+const HELPER: &str = "sonny-voice";
+/// How the helper's audio half is told the name of the window's agent,
+/// for the mic lock to say whose window took the mic.
+const NAME_VAR: &str = "SONNY_VOICE_NAME";
+/// The longest audio frame carried, as the helper reads one.
+const MOST: usize = 1 << 20;
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// Sonny's voice helper here: the one beside this program, as a release
+/// ships it, else one on `PATH`.
+pub(crate) fn helper() -> Option<PathBuf> {
+    let beside = (std::env::current_exe().ok())
+        .and_then(|me| Some(me.parent()?.join(HELPER)))
+        .filter(|path| path.is_file());
+    beside.or_else(|| {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(HELPER))
+            .find(|path| path.is_file())
+    })
+}
+
+/// Where `/voice` in a window here hears and speaks, as the helper's
+/// `start` names it: this machine's mic and speaker (`"local"`); or, for a
+/// window reached over SSH, those of the machine linked here from where
+/// that SSH session comes, through `sonny link voice`. Why there are none
+/// when there are none.
+// The window's `/voice` fills `start.audio` with it; allowed until it does.
+#[allow(dead_code)]
+pub fn audio() -> Result<Value, String> {
+    let Some(client) = ssh_client() else {
+        return Ok(json!("local"));
+    };
+    let sonny = std::env::current_exe().map_err(|e| e.to_string())?;
+    lender(machines(), &client, up)
+        .map(|machine| json!({"command": [sonny.to_string_lossy(), "link", NAME, machine]}))
+}
+
+/// The machine of `machines` that lends its voice to a window whose SSH
+/// session comes from `client`, or why none does.
+fn lender(
+    machines: Vec<Machine>,
+    client: &str,
+    up: impl Fn(&str) -> bool,
+) -> Result<String, String> {
+    let theirs: Vec<Machine> = (machines.into_iter())
+        .filter(|machine| machine.from.as_deref() == Some(client))
+        .collect();
+    if let Some(lends) = (theirs.iter()).find(|machine| machine.voice && up(&machine.name)) {
+        return Ok(lends.name.clone());
+    }
+    Err(match theirs.iter().find(|machine| up(&machine.name)) {
+        Some(old) => format!(
+            "{} lends no voice: run the same Sonny on both, with its voice helper",
+            old.name
+        ),
+        None => match theirs.first() {
+            Some(away) => format!("{} is linked here but not connected", away.name),
+            None => format!(
+                "over SSH, voice uses the mic of the machine you type from: run `sonny link {}` there",
+                this_machine()
+            ),
+        },
+    })
+}
+
+/// The next frame of the audio pipe from `reader`, its kind byte first,
+/// as the helper writes one; none at its end or past [`MOST`].
+async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
+    let mut len = [0u8; 4];
+    reader.read_exact(&mut len).await.ok()?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > MOST {
+        return None;
+    }
+    let mut frame = vec![0u8; len];
+    reader.read_exact(&mut frame).await.ok()?;
+    Some(frame)
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(4 + frame.len());
+    out.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+    out.extend_from_slice(frame);
+    writer.write_all(&out).await?;
+    writer.flush().await
+}
+
+/// The frame of the audio pipe that says the link failed it: `detail`.
+fn link_failed(detail: &str) -> Vec<u8> {
+    let mut frame = vec![0u8];
+    let said = json!({"type": "device_error", "code": "link", "detail": detail});
+    frame.extend_from_slice(said.to_string().as_bytes());
+    frame
+}
+
+/// A frame carried as a line's `audio`, if it is one.
+fn carried(said: &Value) -> Option<Vec<u8>> {
+    let frame = B64.decode(said["audio"].as_str()?).ok()?;
+    (!frame.is_empty() && frame.len() <= MOST).then_some(frame)
+}
+
+/// Lend this machine's mic and speaker to call `id`: the helper's audio
+/// half run here, what it says sent up the link and what comes `down`
+/// written to it, until it ends. The call taken back stops it, as the task
+/// running this is aborted and the helper killed with it.
+pub(super) async fn lend(
+    id: u64,
+    payload: &Value,
+    down: mpsc::UnboundedReceiver<Value>,
+    out: &Out,
+) -> Result<Value, Failed> {
+    let program = helper().ok_or(("voice_refused", format!("{HELPER} is not installed here")))?;
+    lend_with(&program, id, payload, down, out).await
+}
+
+/// [`lend`], with the helper `program`.
+pub(super) async fn lend_with(
+    program: &Path,
+    id: u64,
+    payload: &Value,
+    mut down: mpsc::UnboundedReceiver<Value>,
+    out: &Out,
+) -> Result<Value, Failed> {
+    let name = (payload["name"].as_str()).filter(|name| name.len() <= 256);
+    let changes = [(NAME_VAR, name.map(std::ffi::OsStr::new))];
+    let args = ["audio".to_owned()];
+    let mut running = crate::responsible::piped(program, &args, Path::new("/"), &changes)
+        .map_err(|e| ("voice_refused", format!("{}: {e}", program.display())))?;
+    let (stdin, stdout) = (&mut running.stdin, &mut running.stdout);
+    let heard = async {
+        while let Some(frame) = read_frame(stdout).await {
+            let mut line = json!({"id": id});
+            line["audio"] = Value::String(B64.encode(&frame));
+            if out.send(line).await.is_err() {
+                return;
+            }
+        }
+    };
+    let spoken = async {
+        while let Some(said) = down.recv().await {
+            if let Some(frame) = carried(&said)
+                && write_frame(stdin, &frame).await.is_err()
+            {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = heard => {}
+        () = spoken => {}
+    }
+    Ok(json!({"ended": true}))
+}
+
+/// `sonny link voice MACHINE`: the audio half of the helper here, as the
+/// helper runs it, carried to `machine`'s mic and speaker. Its stdin and
+/// stdout are the audio pipe; what fails is said on it, as the `link`
+/// device error, for the helper to tell the window.
+pub(super) async fn borrow(machine: &str) -> Result<(), String> {
+    let mut stdout = tokio::io::stdout();
+    let Some(dir) = here() else {
+        let _ = write_frame(&mut stdout, &link_failed("HOME is not set")).await;
+        return Ok(());
+    };
+    let name = std::env::var(NAME_VAR).ok();
+    borrow_in(&dir, machine, name, tokio::io::stdin(), stdout).await;
+    Ok(())
+}
+
+/// [`borrow`], with the machines linked here kept in `dir`, for the window
+/// of the agent `name`, over `stdin` and `stdout`.
+pub(super) async fn borrow_in<R, W>(
+    dir: &Path,
+    machine: &str,
+    name: Option<String>,
+    mut stdin: R,
+    mut stdout: W,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let failed = |detail: String| link_failed(&detail);
+    let payload = json!({"name": name});
+    let (read, mut write) = match connect(dir, machine, NAME, payload, None).await {
+        Ok(connected) => connected,
+        Err((_, detail)) => {
+            let _ = write_frame(&mut stdout, &failed(detail)).await;
+            return;
+        }
+    };
+    let mut said = lines(read, LINE_BYTES, None);
+    // The machine's session answers at once, queued or refused.
+    let mut answered = false;
+    let ack = tokio::time::sleep(ACK);
+    tokio::pin!(ack);
+    loop {
+        tokio::select! {
+            line = said.recv() => {
+                let Some(Ok((mut line, _slot))) = line else {
+                    let detail = format!("{machine}'s link closed");
+                    let _ = write_frame(&mut stdout, &failed(detail)).await;
+                    return;
+                };
+                answered = true;
+                if let Some(frame) = carried(&line) {
+                    if write_frame(&mut stdout, &frame).await.is_err() {
+                        return;
+                    }
+                } else if let Some(done) = line.get_mut("done") {
+                    if let Err((_, detail)) = ended(done) {
+                        let _ = write_frame(&mut stdout, &failed(detail)).await;
+                    }
+                    return;
+                }
+            }
+            frame = read_frame(&mut stdin) => {
+                // The helper gone: closing the connection takes the call
+                // back, which stops the audio half there.
+                let Some(frame) = frame else { return };
+                let line = encode_line(&json!({"audio": B64.encode(&frame)}), 0);
+                if write_line(&mut write, &line).await.is_err() {
+                    let detail = format!("{machine}'s link closed");
+                    let _ = write_frame(&mut stdout, &failed(detail)).await;
+                    return;
+                }
+            }
+            () = &mut ack, if !answered => {
+                let detail = format!("{machine} is not connected");
+                let _ = write_frame(&mut stdout, &failed(detail)).await;
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine(name: &str, from: &str, voice: bool) -> Machine {
+        Machine {
+            name: name.into(),
+            from: Some(from.into()),
+            voice,
+            ..Machine::default()
+        }
+    }
+
+    #[test]
+    fn the_machine_typed_from_lends_its_voice_and_none_else_does() {
+        let machines = vec![
+            machine("desk", "10.0.0.9", true),
+            machine("laptop", "10.0.0.5", true),
+        ];
+        assert_eq!(
+            lender(machines.clone(), "10.0.0.5", |_| true),
+            Ok("laptop".into())
+        );
+        // Another machine's mic is never the person's.
+        let none = lender(machines.clone(), "10.0.0.7", |_| true).unwrap_err();
+        assert!(none.contains("sonny link "), "{none}");
+        let away = lender(machines, "10.0.0.5", |name| name != "laptop").unwrap_err();
+        assert_eq!(away, "laptop is linked here but not connected");
+        let old = lender(
+            vec![machine("laptop", "10.0.0.5", false)],
+            "10.0.0.5",
+            |_| true,
+        );
+        assert!(old.unwrap_err().starts_with("laptop lends no voice"));
+    }
+
+    #[tokio::test]
+    async fn frames_go_as_lines_and_come_back_whole() {
+        let frame = [1u8, 7, 0, 250];
+        let mut piped = Vec::new();
+        write_frame(&mut piped, &frame).await.unwrap();
+        assert_eq!(&piped[..4], &4u32.to_be_bytes());
+        let back = read_frame(&mut piped.as_slice()).await.unwrap();
+        let line = json!({"audio": B64.encode(&back)});
+        assert_eq!(carried(&line).as_deref(), Some(&frame[..]));
+        assert_eq!(carried(&json!({"audio": ""})), None);
+        assert_eq!(carried(&json!({"done": {}})), None);
+        let mut too_long = ((MOST + 1) as u32).to_be_bytes().to_vec();
+        too_long.push(0);
+        assert_eq!(read_frame(&mut too_long.as_slice()).await, None);
+        let failed = link_failed("gone");
+        assert_eq!(failed[0], 0);
+        let said: Value = serde_json::from_slice(&failed[1..]).unwrap();
+        assert_eq!(
+            said,
+            json!({"type": "device_error", "code": "link", "detail": "gone"})
+        );
+    }
+}

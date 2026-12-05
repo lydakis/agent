@@ -17,6 +17,7 @@
 //! Each side speaks JSON, one object a line. Down the SSH session, each
 //! call carries the number the server gave it.
 mod codec;
+pub mod voice;
 
 use crate::exec::Steps;
 use codec::Frame;
@@ -67,8 +68,9 @@ const VIEWED: [&str; 14] = [
 ];
 
 /// The codes a call's error may carry back, as typed here.
-const CODES: [&str; 14] = [
+const CODES: [&str; 15] = [
     "tool_refused",
+    "voice_refused",
     "browser_refused",
     "desktop_refused",
     "exec_refused",
@@ -143,6 +145,9 @@ pub struct Machine {
     /// Whether it hands over a file dropped from it and its clipboard's
     /// picture, for the person at it whose window is here.
     pub files: bool,
+    /// Whether it lends its mic and speaker to `/voice` in a window here
+    /// of the person at it: Sonny's voice helper is there.
+    pub voice: bool,
     /// The address its link's SSH session comes from, as this machine sees
     /// it.
     pub from: Option<String>,
@@ -196,6 +201,7 @@ impl Machine {
             desktop: said["desktop"] == true,
             open: said["open"] == true,
             files: said["files"] == true,
+            voice: said["voice"] == true,
             from: said["from"].as_str().map(str::to_owned),
             servers,
             build: said["build"].clone(),
@@ -896,54 +902,8 @@ async fn call_in(
     steps: Option<&Steps>,
     slot: Option<BulkSlot>,
 ) -> Result<Received, Failed> {
-    if !agent_client::config::named(machine) || !dir.join(format!("{machine}.json")).exists() {
-        let linked: Vec<String> = machines_in(dir).into_iter().map(|m| m.name).collect();
-        return Err((
-            "no_machine",
-            match linked.is_empty() {
-                true => format!("no machine {machine} is linked here"),
-                false => format!(
-                    "no machine {machine} is linked here, only {}",
-                    linked.join(", ")
-                ),
-            },
-        ));
-    }
-    // Do not start the local proof/read deadlines while waiting for a worker
-    // or an output slot. Once connected, this caller has its full frame.
-    let mut called = json!({"call": {"tool": tool}});
-    called["call"]["payload"] = payload;
-    let frame = socket_frame(called, slot)
-        .await
-        .map_err(|e| ("link_refused", e.to_string()))?;
-    let socket = dir.join(format!("{machine}.sock"));
-    let stream =
-        (tokio::net::UnixStream::connect(&socket).await).map_err(|_| not_connected(machine))?;
-    let (read, mut write) = stream.into_split();
-    let mut read = BufReader::new(read);
+    let (mut read, mut write) = connect(dir, machine, tool, payload, slot).await?;
     let gone = |_| not_connected(machine);
-    // Proved: a file only the person's programs write.
-    let challenge = tokio::time::timeout(ACK, line(&mut read, 1024, None)).await;
-    let challenge = challenge
-        .map_err(|_| not_connected(machine))?
-        .map_err(gone)?;
-    let challenge = challenge.as_ref().and_then(|c| c["challenge"].as_str());
-    let challenge = challenge
-        .filter(|c| c.len() == 32 && c.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| not_connected(machine))?
-        .to_owned();
-    let proofs = dir.join(".proof");
-    private(&proofs).map_err(|e| ("link_refused", e.to_string()))?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(proofs.join(&challenge))
-        .map_err(|e| ("link_refused", format!("{}: {e}", proofs.display())))?;
-    write_line(&mut write, &encode_line(&json!({"proof": challenge}), 0))
-        .await
-        .map_err(gone)?;
-    write_line(&mut write, &frame.0).await.map_err(gone)?;
-    drop(frame);
     // Queued at once while the machine is there, however long the call
     // then takes to carry, and behind whatever else is on its way.
     let first = tokio::time::timeout(ACK, receive(&mut read, LINE_BYTES, None)).await;
@@ -1013,6 +973,73 @@ async fn call_in(
             steps.ran(step.to_owned(), ran["failed"] == true).await;
         }
     }
+}
+
+/// A connection to the session serving `machine`, proved, with the call
+/// of `tool` with `payload` written down it: what comes back is read from
+/// the first half, and what else goes with the call written to the second.
+async fn connect(
+    dir: &Path,
+    machine: &str,
+    tool: &str,
+    payload: Value,
+    slot: Option<BulkSlot>,
+) -> Result<
+    (
+        BufReader<tokio::net::unix::OwnedReadHalf>,
+        tokio::net::unix::OwnedWriteHalf,
+    ),
+    Failed,
+> {
+    if !agent_client::config::named(machine) || !dir.join(format!("{machine}.json")).exists() {
+        let linked: Vec<String> = machines_in(dir).into_iter().map(|m| m.name).collect();
+        return Err((
+            "no_machine",
+            match linked.is_empty() {
+                true => format!("no machine {machine} is linked here"),
+                false => format!(
+                    "no machine {machine} is linked here, only {}",
+                    linked.join(", ")
+                ),
+            },
+        ));
+    }
+    // Do not start the local proof/read deadlines while waiting for a worker
+    // or an output slot. Once connected, this caller has its full frame.
+    let mut called = json!({"call": {"tool": tool}});
+    called["call"]["payload"] = payload;
+    let frame = socket_frame(called, slot)
+        .await
+        .map_err(|e| ("link_refused", e.to_string()))?;
+    let socket = dir.join(format!("{machine}.sock"));
+    let stream =
+        (tokio::net::UnixStream::connect(&socket).await).map_err(|_| not_connected(machine))?;
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    let gone = |_| not_connected(machine);
+    // Proved: a file only the person's programs write.
+    let challenge = tokio::time::timeout(ACK, line(&mut read, 1024, None)).await;
+    let challenge = challenge
+        .map_err(|_| not_connected(machine))?
+        .map_err(gone)?;
+    let challenge = challenge.as_ref().and_then(|c| c["challenge"].as_str());
+    let challenge = challenge
+        .filter(|c| c.len() == 32 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| not_connected(machine))?
+        .to_owned();
+    let proofs = dir.join(".proof");
+    private(&proofs).map_err(|e| ("link_refused", e.to_string()))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(proofs.join(&challenge))
+        .map_err(|e| ("link_refused", format!("{}: {e}", proofs.display())))?;
+    write_line(&mut write, &encode_line(&json!({"proof": challenge}), 0))
+        .await
+        .map_err(gone)?;
+    write_line(&mut write, &frame.0).await.map_err(gone)?;
+    drop(frame);
+    Ok((read, write))
 }
 
 /// Open `target`, a web address or a file here, on a machine linked here
@@ -1993,6 +2020,9 @@ async fn dial(
     // with it, they are aborted too.
     let mut running = tokio::task::JoinSet::new();
     let mut calls: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
+    // What else comes down with a call that runs while it streams, as the
+    // voice call does, by its number.
+    let mut streams: HashMap<u64, mpsc::UnboundedSender<Value>> = HashMap::new();
     let mut stdout = lines(BufReader::new(stdout), LINE_BYTES, None);
     let mut ping = tokio::time::interval(PING);
     let mut refused = None;
@@ -2041,6 +2071,7 @@ async fn dial(
                 if let Some(called) = said.get_mut("call") {
                     while running.try_join_next().is_some() {}
                     calls.retain(|_, job| !job.is_finished());
+                    streams.retain(|_, stream| !stream.is_closed());
                     // Those let go count no more, though their tasks may
                     // not have ended yet.
                     if calls.len() >= most {
@@ -2061,9 +2092,19 @@ async fn dial(
                     // Taken, not copied: it may carry a file's whole bytes.
                     let (called, link, hub, out, key) =
                         (called.take(), link.clone(), hub.clone(), out.clone(), key.to_owned());
+                    let stream = (called["tool"] == voice::NAME).then(|| {
+                        let (to, from) = mpsc::unbounded_channel();
+                        streams.insert(id, to);
+                        from
+                    });
                     let job = running.spawn(async move {
                         out.tell(&json!({"id": id, "ack": true}));
-                        let answer = lend(&key, &link, &hub, called, asker, slot).await;
+                        let answer = match stream {
+                            Some(down) => voice::lend(id, &called["payload"], down, &out)
+                                .await
+                                .map(|value| (value, None)),
+                            None => lend(&key, &link, &hub, called, asker, slot).await,
+                        };
                         let (answer, slot) = match answer {
                             Ok((value, slot)) => (Ok(value), slot),
                             Err(error) => (Err(error), None),
@@ -2078,8 +2119,13 @@ async fn dial(
                     });
                     calls.insert(id, job);
                 } else if said.get("cancel").is_some() {
+                    streams.remove(&id);
                     if let Some(job) = calls.remove(&id) {
                         job.abort();
+                    }
+                } else if said.get("audio").is_some() {
+                    if let Some(stream) = streams.get(&id) {
+                        let _ = stream.send(said);
                     }
                 } else if let Some(seq) = said["seq"].as_u64()
                     && let Some(verdict) = said.get_mut("verdict")
@@ -2166,6 +2212,7 @@ async fn lends(link: &agent_client::config::Link, hub: &crate::mcp::Hub, calls: 
         "desktop": crate::desktop::here(),
         "open": true,
         "files": true,
+        "voice": voice::helper().is_some(),
         "servers": servers,
         "build": build(),
         "upgrade": link.upgrade,
@@ -2626,6 +2673,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         [serve, machine] if serve == "serve" => runtime()?.block_on(serve_machine(machine.clone())),
+        // Run by the voice helper as its audio half, not by the person.
+        [lent, machine] if lent == voice::NAME => runtime()?.block_on(voice::borrow(machine)),
         [forget, machine] if forget == "forget" => forget_machine(machine),
         [off, name] if off == "off" => off_link(name),
         [browser, rest @ ..] if browser == "browser" && rest.len() <= 2 => {
@@ -3605,6 +3654,122 @@ mod tests {
             .unwrap();
         let answer = call.await.unwrap().unwrap();
         assert_eq!(answer["files"][0]["data"], data.as_str());
+    }
+
+    fn frame_of(bytes: &[u8]) -> Vec<u8> {
+        let mut frame = (bytes.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(bytes);
+        frame
+    }
+
+    async fn frame_from<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut len = [0u8; 4];
+        reader.read_exact(&mut len).await.unwrap();
+        let mut frame = vec![0u8; u32::from_be_bytes(len) as usize];
+        reader.read_exact(&mut frame).await.unwrap();
+        frame
+    }
+
+    #[tokio::test]
+    async fn voice_goes_down_the_link_as_lines_and_comes_back_as_frames() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut lab = Lab::new(true);
+        let (mut mic, stdin) = tokio::io::duplex(1 << 16);
+        let (stdout, mut speaker) = tokio::io::duplex(1 << 16);
+        let dir = lab.dir.clone();
+        let borrowed = tokio::spawn(async move {
+            voice::borrow_in(&dir, "m", Some("lead".into()), stdin, stdout).await;
+        });
+        let sent = lab.machine.recv().await.unwrap().unwrap().0;
+        assert_eq!(
+            sent["call"],
+            json!({"tool": "voice", "payload": {"name": "lead"}})
+        );
+        let id = sent["id"].as_u64().unwrap();
+        let to = lab.waiting.lock().unwrap()[&id].clone();
+        to.send((json!({"ack": true}), None)).unwrap();
+        // The mic's frames go up the link, kind byte and all.
+        mic.write_all(&frame_of(&[1, 5, 0])).await.unwrap();
+        let up = lab.machine.recv().await.unwrap().unwrap().0;
+        assert_eq!(up["id"], id);
+        assert_eq!(
+            b64.decode(up["audio"].as_str().unwrap()).unwrap(),
+            [1, 5, 0]
+        );
+        // What the machine says comes back as frames.
+        to.send((json!({"audio": b64.encode([1, 9, 9])}), None))
+            .unwrap();
+        assert_eq!(frame_from(&mut speaker).await, [1, 9, 9]);
+        // The machine refusing ends it, said to the helper as the link's.
+        let refused = done(Err(("voice_refused", "no helper there".into())));
+        to.send((refused, None)).unwrap();
+        let failed = frame_from(&mut speaker).await;
+        assert_eq!(failed[0], 0);
+        let said: Value = serde_json::from_slice(&failed[1..]).unwrap();
+        assert_eq!(
+            said,
+            json!({"type": "device_error", "code": "link", "detail": "no helper there"})
+        );
+        tokio::time::timeout(Duration::from_secs(5), borrowed)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn voice_from_a_machine_not_linked_says_so_as_the_link_s_failure() {
+        let dir = std::env::temp_dir().join(format!("sl-{}", &nonce()[..8]));
+        private(&dir).unwrap();
+        let (_mic, stdin) = tokio::io::duplex(64);
+        let (stdout, mut speaker) = tokio::io::duplex(1 << 12);
+        voice::borrow_in(&dir, "laptop", None, stdin, stdout).await;
+        let failed = frame_from(&mut speaker).await;
+        let said: Value = serde_json::from_slice(&failed[1..]).unwrap();
+        assert_eq!(said["code"], "link");
+        assert_eq!(said["detail"], "no machine laptop is linked here");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_lent_voice_runs_the_helper_and_carries_its_frames_both_ways() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let dir = std::env::temp_dir().join(format!("sl-{}", &nonce()[..8]));
+        private(&dir).unwrap();
+        // A helper that says back what it hears, and keeps the name given.
+        let helper = dir.join("sonny-voice");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nprintf %s \"$SONNY_VOICE_NAME\" > \"$0.name\"\nexec cat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (write, read) = tokio::io::duplex(1 << 16);
+        let (out, writing) = Out::to(write);
+        let _writing = AbortOnDrop(writing);
+        let mut up = lines(BufReader::new(read), LINE_BYTES, None);
+        let (to, down) = mpsc::unbounded_channel();
+        let program = helper.clone();
+        let lent = tokio::spawn(async move {
+            let payload = json!({"name": "lead"});
+            voice::lend_with(&program, 4, &payload, down, &out).await
+        });
+        to.send(json!({"id": 4, "audio": b64.encode([1, 2, 3])}))
+            .unwrap();
+        let line = up.recv().await.unwrap().unwrap().0;
+        assert_eq!(line, json!({"id": 4, "audio": b64.encode([1, 2, 3])}));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sonny-voice.name")).unwrap(),
+            "lead"
+        );
+        // The call let go here ends it, the helper with it.
+        drop(to);
+        let ended = tokio::time::timeout(Duration::from_secs(5), lent).await;
+        assert_eq!(ended.unwrap().unwrap(), Ok(json!({"ended": true})));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
