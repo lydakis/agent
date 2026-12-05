@@ -472,6 +472,24 @@ pub const SETTINGS: &[Setting] = &[
         default: "medium",
     },
     Setting {
+        key: "sonny.voice.microphone",
+        group: "Voice",
+        name: "microphone",
+        label: "the mic /voice hears through, by name; unset, the system's",
+        about: "the microphone `/voice` hears through, by the name the system gives it, on the machine whose mic it is (the Mac you type from, over SSH); unset, the system's own; a name not there stops `/voice` with the names that are; read as `/voice` starts",
+        values: &[],
+        default: "",
+    },
+    Setting {
+        key: "sonny.voice.speaker",
+        group: "Voice",
+        name: "speaker",
+        label: "the speaker /voice speaks through, by name; unset, the system's",
+        about: "the speaker `/voice` speaks through, by the name the system gives it, as the microphone is named; unset, the system's own; read as `/voice` starts",
+        values: &[],
+        default: "",
+    },
+    Setting {
         key: "sonny.sky_haiku_daily",
         group: "",
         name: "sky haiku daily",
@@ -1074,7 +1092,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 45);
+        assert_eq!(listed().len(), 47);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",
@@ -1156,7 +1174,7 @@ mod tests {
         // Up from the first wraps to the last.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         press(&mut view, KeyCode::Up);
-        assert_eq!(view.picked().map(|at| SETTINGS[at].name), Some("silence"));
+        assert_eq!(view.picked().map(|at| SETTINGS[at].name), Some("speaker"));
         // Typing narrows, best first, without group names.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         for c in "view".chars() {

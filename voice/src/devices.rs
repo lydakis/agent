@@ -8,7 +8,9 @@
 //!
 //! The devices' callbacks only copy samples; one thread of its own does
 //! the processing, so nothing here runs on the session's runtime.
-use crate::audio::{AudioEnd, AudioLink, FromAudio, MIC_FRAME, MIC_RATE, SPEAK_RATE, ToAudio};
+use crate::audio::{
+    AudioEnd, AudioLink, FromAudio, MIC_FRAME, MIC_RATE, Opening, SPEAK_RATE, ToAudio,
+};
 use crate::lock;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
@@ -22,17 +24,18 @@ use std::time::Duration;
 /// Sonora works in 10 ms frames.
 const APM_FRAME: usize = MIC_RATE as usize / 100;
 
-/// Opens the default mic and speaker and starts the audio half, holding the
-/// machine's mic lock, which `name` (the agent the window shows) is left
-/// with for a helper it takes the mic from. Fails with a code the window
-/// knows.
-pub fn open(name: Option<&str>) -> Result<AudioLink, (&'static str, String)> {
+/// Opens the mic and speaker `opening` names, else the system's own, and
+/// starts the audio half, holding the machine's mic lock, which its `name`
+/// (the agent the window shows) is left with for a helper it takes the mic
+/// from. Fails with a code the window knows.
+pub fn open(opening: &Opening) -> Result<AudioLink, (&'static str, String)> {
     let (link, end) = AudioLink::pair(256);
     let moved = lock::moved().map_err(|e| ("device_lost", e.to_string()))?;
     let path = std::env::var_os("HOME")
         .map(|home| std::path::PathBuf::from(home).join(".agent/sonny/voice.lock"))
         .ok_or(("device_lost", "HOME is not set".to_owned()))?;
-    let held = lock::take(&path, name).map_err(|why| ("device_lost", why))?;
+    let held = lock::take(&path, opening.name.as_deref()).map_err(|why| ("device_lost", why))?;
+    let opening = opening.clone();
     let to_session = end.to.clone();
     tokio::spawn(async move {
         moved.await;
@@ -43,7 +46,7 @@ pub fn open(name: Option<&str>) -> Result<AudioLink, (&'static str, String)> {
         .name("sonny-voice-audio".into())
         .spawn(move || {
             let _held = held;
-            run(end, ready_tx)
+            run(end, ready_tx, &opening)
         })
         .map_err(|e| ("device_lost", e.to_string()))?;
     match ready_rx.recv() {
@@ -101,7 +104,53 @@ fn unasked() -> bool {
     false
 }
 
-fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>) {
+/// The mic (`input`) or speaker named, else the system's own. A name not
+/// there fails, saying the names that are.
+fn device(host: &cpal::Host, input: bool, named: Option<&str>) -> Result<cpal::Device, Failed> {
+    let (what, none) = match input {
+        true => ("microphone", "no_mic"),
+        false => ("speaker", "no_speaker"),
+    };
+    let Some(named) = named else {
+        let device = match input {
+            true => host.default_input_device(),
+            false => host.default_output_device(),
+        };
+        return device.ok_or((none, format!("this machine has no {what}")));
+    };
+    let found: Vec<cpal::Device> = match input {
+        true => host.input_devices().map(Iterator::collect),
+        false => host.output_devices().map(Iterator::collect),
+    }
+    .map_err(failed(none))?;
+    let names: Vec<String> = (found.iter())
+        .map(|device| {
+            (device.description()).map_or_else(|_| String::new(), |d| d.name().to_owned())
+        })
+        .collect();
+    match names.iter().position(|name| name == named) {
+        Some(at) => Ok(found.into_iter().nth(at).expect("a device of those found")),
+        None => Err(("no_device", missing(what, named, &names))),
+    }
+}
+
+/// Why a `what` named `named` can't be opened, with the names of those
+/// found, as the window says it after `voice stopped:`.
+fn missing(what: &str, named: &str, found: &[String]) -> String {
+    let found: Vec<String> = (found.iter())
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("\"{name}\""))
+        .collect();
+    match found.is_empty() {
+        true => format!("no {what} named \"{named}\" here, and no other either"),
+        false => format!(
+            "no {what} named \"{named}\" here; found {}",
+            found.join(", ")
+        ),
+    }
+}
+
+fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, opening: &Opening) {
     // While the person is asked, the session runs on and the window says
     // the voice waits for them; what opening comes to follows as a frame.
     let asking = unasked();
@@ -120,12 +169,8 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>) {
         let _ = lost.try_send(FromAudio::DeviceError(code, e.to_string()));
     };
     let streams = (|| -> Result<_, Failed> {
-        let mic = host
-            .default_input_device()
-            .ok_or(("no_mic", "this machine has no microphone".to_owned()))?;
-        let speaker = host
-            .default_output_device()
-            .ok_or(("no_speaker", "this machine has no speaker".to_owned()))?;
+        let mic = device(&host, true, opening.microphone.as_deref())?;
+        let speaker = device(&host, false, opening.speaker.as_deref())?;
         let mic_config = mic.default_input_config().map_err(failed("no_mic"))?;
         let speaker_config = speaker
             .default_output_config()
@@ -464,6 +509,23 @@ impl Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_named_that_isn_t_there_says_the_names_that_are() {
+        let found = [
+            "MacBook Pro Microphone".to_owned(),
+            String::new(),
+            "AirPods".to_owned(),
+        ];
+        assert_eq!(
+            missing("microphone", "USB Mic", &found),
+            "no microphone named \"USB Mic\" here; found \"MacBook Pro Microphone\", \"AirPods\""
+        );
+        assert_eq!(
+            missing("speaker", "Desk", &[]),
+            "no speaker named \"Desk\" here, and no other either"
+        );
+    }
 
     fn tone(rate: u32, hz: f32, secs: f32, gain: f32) -> Vec<f32> {
         (0..(rate as f32 * secs) as usize)
