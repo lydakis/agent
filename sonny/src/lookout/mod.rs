@@ -1152,20 +1152,29 @@ impl Made {
     }
 
     fn remove(&mut self, name: &str, record: &Value) {
-        if let Some(by) = record["created_by"].as_str()
+        let by = record["created_by"].as_str();
+        if let Some(by) = by
             && let Some(made) = self.by.get_mut(by)
         {
             made.retain(|(made, _)| made != name);
             if made.is_empty() {
                 self.by.remove(by);
-                self.gone.remove(by);
             }
         }
-        if let Some(by) = record["created_by"].as_str()
+        if let Some(by) = by
             && record["expire_ms"].is_null()
             && self.by.contains_key(name)
         {
             self.gone.insert(name.to_owned(), by.to_owned());
+        }
+        // A deleted task nothing listed is below any more is let go, and
+        // so on up.
+        let mut at = by.map(str::to_owned);
+        while let Some(task) = at.take()
+            && !self.by.contains_key(&task)
+            && !self.gone.values().any(|by| *by == task)
+        {
+            at = self.gone.remove(&task);
         }
         self.leads.remove(name);
     }
@@ -5535,8 +5544,18 @@ mod tests {
         let parser = service.records.remove("calc.parser").unwrap();
         service.made.remove("calc.parser", &parser);
         assert_eq!(above(&service, "calc.lexer"), ["calc.parser", "calc.lead"]);
+        // Through two deleted, as far as the lead.
+        let token = json!({"name": "calc.token", "created_by": "calc.lexer"});
+        service.records.insert("calc.token".into(), token.clone());
+        service.made.add("calc.token", &token);
         service.records.remove("calc.lexer");
         service.made.remove("calc.lexer", &lexer);
+        assert_eq!(
+            above(&service, "calc.token"),
+            ["calc.lexer", "calc.parser", "calc.lead"]
+        );
+        service.records.remove("calc.token");
+        service.made.remove("calc.token", &token);
         // The side chat it opened is listed still.
         assert_eq!(service.made.gone.len(), 1, "{:?}", service.made.gone);
         let chat = service.records.remove("calc.chat").unwrap();
