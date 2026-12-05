@@ -6259,7 +6259,7 @@ impl Turn {
                 .iter()
                 .filter(|gate| {
                     round.clone().any(|c| {
-                        record.gated(c, workspace, &self.ruled()) && gate.tools.contains(&c.name)
+                        record.gated(c, workspace, &self.ruled()) && record.holds(gate, &c.name)
                     })
                 })
                 .filter_map(|gate| gate.expire_ms)
@@ -6313,7 +6313,7 @@ impl Turn {
             if self.lift.is_armed() {
                 let served = self.hub.serving(
                     (record.gates.iter())
-                        .filter(|gate| gate.tools.contains(&call.name))
+                        .filter(|gate| record.holds(gate, &call.name))
                         .map(|gate| gate.tag.as_str()),
                 );
                 match self.lift_call(&call.call_id, Some(call), served).await? {
@@ -6341,7 +6341,7 @@ impl Turn {
             // other bots' reviewers serve.
             let served = self.hub.serving(
                 (record.gates.iter())
-                    .filter(|gate| gate.tools.contains(&call.name))
+                    .filter(|gate| record.holds(gate, &call.name))
                     .map(|gate| gate.tag.as_str()),
             );
             let parked = self

@@ -19,6 +19,13 @@ A client's own declared tool in place of `shell`, every turn one call to it:
 - `answered_parked`: the same with an `approval_hold_ms` of 0; this client
   answers after `turn_waiting`, so every call parks and resumes.
 
+The same `held` answer, on that declared tool:
+
+- `held_declared`: a gate that names the tool.
+- `held_set`: the tool in one of six sets the bots follow, as Sonny's
+  agents do, and a gate that names four of the sets; the matched baseline
+  is `held_declared`.
+
 Over a Unix socket instead of stdio, with the approver a process of its own:
 
 - `socket`: the `held` arm with this client answering over the socket, the
@@ -118,8 +125,17 @@ def run(binary, arm, *, bots, turns, fsync=False):
             gate = ({} if arm == 'ungated'
                     else {'declare': [dict(tool, answered_by='bench') if answered else dict(tool, result='Started.')]}
                     if arm in ('declared', 'answered', 'answered_parked')
+                    else {'declare': [dict(tool, result='Started.')], 'approve': ['start_task'], 'approver': 'probe'}
+                    if arm == 'held_declared'
+                    else {'sets': [f's{n}' for n in range(6)], 'approve_sets': ['s1', 's2', 's4', 's5'],
+                          'approver': 'probe'}
+                    if arm == 'held_set'
                     else {'approve': ['shell'], 'approver': 'probe'})
-            prompt = 'call:start_task' if 'declare' in gate else 'shell:true'
+            if arm == 'held_set':
+                for n in range(6):
+                    held = [dict(tool, result='Started.')] if n == 4 else [dict(tool, name=f'tool_{n}')]
+                    assert 'result' in client.request('declare_set', set=f's{n}', tools=held)
+            prompt = 'call:start_task' if 'declare' in gate or 'sets' in gate else 'shell:true'
             for name in names:
                 assert 'result' in client.request('create', bot=name, workspace=str(path), **gate)
             before = client.request('stats')['result']['store']['operations']
@@ -165,7 +181,7 @@ def run(binary, arm, *, bots, turns, fsync=False):
                         approver_bytes += len(json.dumps(message, separators=(',', ':'))) + 1
                 elif message.get('event') == 'approval_requested':
                     calls = message['data']['calls']
-                    if arm == 'held':
+                    if arm in ('held', 'held_declared', 'held_set'):
                         answer(message, calls)
                     else:
                         announced[message['turn']] = calls
@@ -372,7 +388,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     arms = [('after', arm) for arm in args.arms.split(',')]
     assert arms and all(arm in ('ungated', 'held', 'parked', 'socket', 'judge',
-                                'declared', 'answered', 'answered_parked')
+                                'declared', 'answered', 'answered_parked', 'held_declared', 'held_set')
                         for _, arm in arms)
     if args.before:
         arms.insert(0, ('before', 'declared' if ('after', 'declared') in arms else 'ungated'))

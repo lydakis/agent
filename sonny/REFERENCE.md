@@ -1749,8 +1749,11 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   parked says `paused`), **Idle** (its turn ended with nothing open,
   `idle`; ended without words, `no reply`; or you ended it,
   `interrupted`; a pull request its last reply linked shows on its row),
-  and **Done** (closed). One table gives every state its mark, for
-  the footer, `/status`, the tasks a lead started and `/switch` alike:
+  and **Done** (closed). One function gives every state its word, group
+  and mark, for the footer, `/status`, the tasks a lead started,
+  `/switch`, the sky, the window's title and `sonny status --json` alike,
+  so each says the same of an agent; a turn ended in a way it has no word
+  for reads `idle`, never the daemon's own word:
   `?` needs you or held, `✗` failed, `●` working, `◌` waiting, queued,
   rate limited, parked, paused or starting, `○` idle or no reply, `■`
   interrupted, `✓` done; all but the first three muted.
@@ -2723,8 +2726,9 @@ Task starts render a live status roster (`title`, `name`, state). Clicking an ag
 
 The tasks the lead starts show where it started them, as one roster for
 the tasks started together, each row leading with the task's title, then
-its name and what it is doing now (starting, working, needs you, done, no
-reply, failed), read
+its name and what it is doing now, in the words `/status` uses (starting,
+working, waiting on halves, rate limited, needs you, done, no reply,
+failed), read
 again every few seconds. A task whose model ended its turn with nothing to
 say did not fail, but did not reply either, so it reads `no reply`, not
 `done`, in the roster and in `/status`. A click

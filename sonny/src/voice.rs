@@ -284,8 +284,14 @@ pub fn read_frame(from: &mut impl Read) -> Option<Value> {
 }
 
 /// What `/voice` starts with, from `[sonny.voice]`: the voice model told
-/// `instructions`, in a window that shows the agent `name`.
-pub fn start_frame(config: &agent_client::config::Voice, instructions: &str, name: &str) -> Value {
+/// `instructions`, in a window that shows the agent `name`, hearing and
+/// speaking through `audio` ([`crate::link::voice::audio`]).
+pub fn start_frame(
+    config: &agent_client::config::Voice,
+    instructions: &str,
+    audio: &Value,
+    name: &str,
+) -> Value {
     json!({
         "type": "start",
         "protocol": PROTOCOL,
@@ -296,7 +302,7 @@ pub fn start_frame(config: &agent_client::config::Voice, instructions: &str, nam
         "name": name,
         "instructions": instructions,
         "tools": tools(),
-        "audio": "local",
+        "audio": audio,
     })
 }
 
@@ -370,6 +376,7 @@ impl Voice {
     pub fn start(
         config: &agent_client::config::Voice,
         instructions: &str,
+        audio: &Value,
         name: &str,
     ) -> Result<Voice, String> {
         let program = helper().ok_or_else(|| {
@@ -390,7 +397,7 @@ impl Voice {
         };
         let mut voice = Voice::over(from, to);
         voice.child = Some(child);
-        voice.write(start_frame(config, instructions, name));
+        voice.write(start_frame(config, instructions, audio, name));
         Ok(voice)
     }
 
@@ -673,7 +680,7 @@ mod tests {
     fn the_start_frame_carries_the_config_the_profile_and_the_tools() {
         let config = agent_client::config::Voice::default();
         let lines = instructions_in(&temp("start"), None, &config.profile).unwrap();
-        let start = start_frame(&config, &lines, "shop.lead");
+        let start = start_frame(&config, &lines, &json!("local"), "shop.lead");
         assert_eq!(start["type"], "start");
         assert_eq!(start["protocol"], PROTOCOL);
         assert_eq!(start["model"], "amazon.nova-2-5-sonic");
