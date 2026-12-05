@@ -402,6 +402,7 @@ class Bench:
         tasks = self.tasks()
         lookout = Sampler(self.lookout.pid) if with_lookout else None
         daemon = Sampler(self.daemon.pid)
+        asked = self.lookout_requests()
         started = time.monotonic()
         submitted, n = 0, 0
         stop = started + seconds
@@ -428,7 +429,24 @@ class Bench:
         if lookout:
             result['lookout'] = lookout.done()
             result['lookout_alive'] = self.lookout.poll() is None
+            # What the lookout asked of the daemon meanwhile (its reads,
+            # notes and listings), and how long they waited there to be
+            # served, as the daemon's `stats` counts the lookout's program.
+            now = self.lookout_requests()
+            count = now['count'] - asked['count']
+            result['lookout_requests'] = {
+                'count': count, 'per_s': round(count / (ran + self.args.settle), 1),
+                'waited_ms': now['waited_ms'] - asked['waited_ms'],
+                'waited_ms_mean': round((now['waited_ms'] - asked['waited_ms']) / count, 2)
+                if count else None}
         return result
+
+    def lookout_requests(self):
+        """The requests the lookout's program made of the daemon so far, and
+        how long they waited there, summed."""
+        programs = self.control.request('stats')['result'].get('programs', {})
+        row = programs.get('lookout', {})
+        return {'count': row.get('count', 0), 'waited_ms': row.get('waited_ms', 0)}
 
     def running_tasks(self):
         """Tasks with a turn running or queued, as the daemon lists them."""
@@ -522,9 +540,12 @@ class Bench:
                     (note['lead'], note.get('request_id') or f"lookout-{fnv(','.join(note['woke']))}")
                     not in started for note in notes),
                 'submit_ms_p50': pct(sent, .5), 'submit_ms_p95': pct(sent, .95),
+                'submit_ms_p99': pct(sent, .99),
                 'delay_ms_p50': pct(begun, .5), 'delay_ms_p95': pct(begun, .95),
+                'delay_ms_p99': pct(begun, .99),
                 'delay_ms_max': max(begun) if begun else None,
-                'read_ms_p95': pct(reads, .95)}
+                'read_ms_p50': pct(reads, .5), 'read_ms_p95': pct(reads, .95),
+                'read_ms_p99': pct(reads, .99)}
 
     def stop_lookout(self):
         if self.lookout and self.lookout.poll() is None:
