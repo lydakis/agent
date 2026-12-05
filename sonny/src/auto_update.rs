@@ -196,13 +196,21 @@ fn stage(lock: &Lock, prefix: &Path, os: &str, arch: &str) -> Result<(), String>
     let opt = prefix.join("opt");
     if update::unpacked_at(&opt.join(&name)) {
         println!("Found {name}, downloaded and checked before");
-    } else if let Err(detail) = update::fetch(&opt, &name, &latest) {
-        state.failed = Some(Failed {
-            version: latest,
-            detail: detail.clone(),
-        });
-        state.write();
-        return Err(detail);
+    } else {
+        match update::fetch(&opt, &name, &latest) {
+            Ok(()) => {}
+            // Tried again at the next check, as a check that cannot reach
+            // GitHub is.
+            Err(update::Unfetched::Unreachable(detail)) => return Err(detail),
+            Err(update::Unfetched::Rejected(detail)) => {
+                state.failed = Some(Failed {
+                    version: latest,
+                    detail: detail.clone(),
+                });
+                state.write();
+                return Err(detail);
+            }
+        }
     }
     println!("{latest} is ready; the next window opens on it");
     state.stage(&latest);

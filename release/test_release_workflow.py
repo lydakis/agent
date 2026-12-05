@@ -71,6 +71,21 @@ class LinuxBuildTest(unittest.TestCase):
         # Nothing is signed: no Apple secret reaches any job.
         self.assertNotIn("secrets.APP", workflow)
 
+    def test_each_sonny_tarball_carries_its_attestation_beside_it(self):
+        # Sonny checks a release against this bundle before taking it, with
+        # no GitHub CLI: the file the attest step wrote, uploaded by name.
+        workflow = (WORKFLOWS / "release.yml").read_text()
+        for job_name, os_name, end in [("linux", "linux", "\n  mac:\n"), ("mac", "darwin", None)]:
+            start = workflow.index(f"\n  {job_name}:\n")
+            job = workflow[start:workflow.index(end) if end else len(workflow)]
+            attest = job.index("uses: actions/attest-build-provenance@")
+            self.assertIn("id: attest", job[job.rindex("- name:", 0, attest):attest])
+            self.assertIn("BUNDLE: ${{ steps.attest.outputs.bundle-path }}", job)
+            self.assertIn('cp "$BUNDLE" "$tarball.sigstore.json"', job)
+            upload = job[job.index('gh release upload "$RELEASE_TAG"'):]
+            self.assertIn(f"dist/sonny-*-{os_name}-*.tar.gz.sigstore.json", upload)
+            self.assertLess(attest, job.index('cp "$BUNDLE"'))
+
     def test_mac_builds_join_the_draft_laid_out_as_the_linux_ones(self):
         workflow = (WORKFLOWS / "release.yml").read_text()
         job = workflow[workflow.index("\n  mac:\n"):]

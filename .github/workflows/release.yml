@@ -287,9 +287,19 @@ jobs:
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           sha256sum --check "$name.tar.gz.sha256"
       - name: Attest the Linux assets
+        id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/sonny-*-linux-*.tar.gz
+      - name: Publish the attestation beside the tarball
+        # Sonny checks it before taking the release (auto update, sonny
+        # upgrade), with no GitHub CLI and no rate-limited API call.
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          for tarball in dist/sonny-*-linux-*.tar.gz; do
+            cp "$BUNDLE" "$tarball.sigstore.json"
+          done
       - name: Verify release tag before adding to the draft
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -309,7 +319,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
-          gh release upload "$RELEASE_TAG" dist/sonny-*-linux-*.tar.gz dist/sonny-*-linux-*.tar.gz.sha256
+          gh release upload "$RELEASE_TAG" dist/sonny-*-linux-*.tar.gz dist/sonny-*-linux-*.tar.gz.sha256 \
+            dist/sonny-*-linux-*.tar.gz.sigstore.json
 
   mac:
     # Mac builds of Sonny and its daemon, laid out as the Linux ones, so a
@@ -395,9 +406,19 @@ jobs:
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
           shasum -a 256 --check "$name.tar.gz.sha256"
       - name: Attest the Mac assets
+        id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/sonny-*-darwin-*.tar.gz
+      - name: Publish the attestation beside the tarball
+        # Sonny checks it before taking the release (auto update, sonny
+        # upgrade), with no GitHub CLI and no rate-limited API call.
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          for tarball in dist/sonny-*-darwin-*.tar.gz; do
+            cp "$BUNDLE" "$tarball.sigstore.json"
+          done
       - name: Verify release tag before adding to the draft
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -417,4 +438,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
-          gh release upload "$RELEASE_TAG" dist/sonny-*-darwin-*.tar.gz dist/sonny-*-darwin-*.tar.gz.sha256
+          gh release upload "$RELEASE_TAG" dist/sonny-*-darwin-*.tar.gz dist/sonny-*-darwin-*.tar.gz.sha256 \
+            dist/sonny-*-darwin-*.tar.gz.sigstore.json

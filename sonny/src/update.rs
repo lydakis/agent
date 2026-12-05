@@ -37,6 +37,7 @@ const INSTALLED: &str = "--installed";
 pub(crate) const AUTO: &str = "--auto";
 
 const REPO: &str = "https://github.com/lydakis/agent";
+const API: &str = "https://api.github.com/repos/lydakis/agent";
 /// The Homebrew formulas a stable install has: Sonny's, and the daemon's.
 const FORMULAS: [&str; 2] = ["lydakis/agent/sonny", "lydakis/agent/agent"];
 const NIGHTLY: &str = "lydakis/agent/sonny-nightly";
@@ -352,8 +353,8 @@ enum Fetched {
 }
 
 /// The latest release's tarball, as install.sh installs it: downloaded,
-/// checked against its sha256 and, when the GitHub CLI is signed in, the
-/// release workflow's build attestation, unpacked to
+/// checked against the release workflow's build attestation (no GitHub
+/// CLI needed), unpacked to
 /// `PREFIX/opt/sonny-VERSION-OS-ARCH`, then `PREFIX/opt/sonny` and
 /// `PREFIX/bin/sonny` linked to it. Earlier versions stay, as install.sh
 /// leaves them. One a `--download` unpacked already is not fetched again.
@@ -449,90 +450,170 @@ pub(crate) fn latest_release() -> Result<String, String> {
 
 /// Download `name`'s tarball for `version` to a folder of its own in
 /// `opt`, check it, and move what it unpacks to `opt/name`.
-pub(crate) fn fetch(opt: &Path, name: &str, version: &str) -> Result<(), String> {
+pub(crate) fn fetch(opt: &Path, name: &str, version: &str) -> Result<(), Unfetched> {
     let work = opt.join(format!(".sonny-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    std::fs::create_dir_all(&work)
+        .map_err(|e| Unfetched::Unreachable(format!("{}: {e}", work.display())))?;
     let result = fetch_in(&work, opt, name, version);
     let _ = std::fs::remove_dir_all(&work);
     result
 }
 
-fn fetch_in(work: &Path, opt: &Path, name: &str, version: &str) -> Result<(), String> {
+/// Why a release was not fetched: it could not be reached, to try again
+/// later, or what was reached failed its checks.
+#[derive(Debug)]
+pub(crate) enum Unfetched {
+    Unreachable(String),
+    Rejected(String),
+}
+
+impl From<Unfetched> for String {
+    fn from(unfetched: Unfetched) -> String {
+        match unfetched {
+            Unfetched::Unreachable(detail) | Unfetched::Rejected(detail) => detail,
+        }
+    }
+}
+
+/// `url` downloaded to `to` with curl, as install.sh downloads.
+fn download(url: &str, to: &Path) -> Result<(), Unfetched> {
+    let fetched = std::process::Command::new("curl")
+        .args(["-fsSL", "-o"])
+        .arg(to)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|e| Unfetched::Unreachable(format!("curl: {e}")))?;
+    match fetched.success() {
+        true => Ok(()),
+        false => Err(Unfetched::Unreachable(format!("could not download {url}"))),
+    }
+}
+
+fn fetch_in(work: &Path, opt: &Path, name: &str, version: &str) -> Result<(), Unfetched> {
     let url = format!("{REPO}/releases/download/v{version}/{name}.tar.gz");
     let archive = work.join(format!("{name}.tar.gz"));
-    let sum = work.join(format!("{name}.tar.gz.sha256"));
     println!("Downloading {name}");
-    for (from, to) in [(url.clone(), &archive), (format!("{url}.sha256"), &sum)] {
-        let fetched = std::process::Command::new("curl")
-            .args(["-fsSL", "-o"])
-            .arg(to)
-            .arg(&from)
-            .stdin(std::process::Stdio::null())
-            .status()
-            .map_err(|e| format!("curl: {e}"))?;
-        if !fetched.success() {
-            return Err(format!("could not download {from}"));
-        }
-    }
-    let published = std::fs::read_to_string(&sum).map_err(|e| format!("{}: {e}", sum.display()))?;
-    let published = published.split_whitespace().next().unwrap_or_default();
-    if !published.eq_ignore_ascii_case(&sha256(&archive)?) {
-        return Err(format!("{name}.tar.gz does not match its published sha256"));
-    }
-    let gh_signed_in = std::process::Command::new("gh")
-        .args(["auth", "status"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if gh_signed_in {
-        let attested = std::process::Command::new("gh")
-            .args(["attestation", "verify"])
-            .arg(&archive)
-            .args([
-                "--repo",
-                "lydakis/agent",
-                "--signer-workflow",
-                "lydakis/agent/.github/workflows/release.yml",
-                "--deny-self-hosted-runners",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !attested {
-            return Err(format!(
-                "{name}.tar.gz has no build attestation from the release workflow"
-            ));
-        }
-        println!("Checked its sha256 and the release workflow's build attestation");
-    } else {
-        println!(
-            "Checked its sha256 (with the GitHub CLI signed in, its build attestation is checked too)"
-        );
-    }
+    download(&url, &archive)?;
+    let digest = sha256(&archive).map_err(Unfetched::Unreachable)?;
+    let bundles = attestations(work, &url, &digest)?;
+    attested(&bundles, &format!("{name}.tar.gz"), &digest).map_err(Unfetched::Rejected)?;
+    println!("Checked the release workflow's build attestation");
     let unpacked = std::process::Command::new("tar")
         .arg("-xzf")
         .arg(&archive)
         .arg("-C")
         .arg(work)
         .status()
-        .map_err(|e| format!("tar: {e}"))?;
+        .map_err(|e| Unfetched::Unreachable(format!("tar: {e}")))?;
     let laid_out = |rest: &str| {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(work.join(name).join(rest))
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     };
     if !unpacked.success() || !laid_out("bin/sonny") || !laid_out("libexec/agent") {
-        return Err(format!(
+        return Err(Unfetched::Rejected(format!(
             "{name}.tar.gz is not laid out as bin/sonny and libexec/agent"
-        ));
+        )));
     }
     let to = opt.join(name);
     let _ = std::fs::remove_dir_all(&to);
-    std::fs::rename(work.join(name), &to).map_err(|e| format!("{}: {e}", to.display()))
+    std::fs::rename(work.join(name), &to)
+        .map_err(|e| Unfetched::Unreachable(format!("{}: {e}", to.display())))
+}
+
+/// The release workflow's attestation bundles for the tarball at `url`
+/// with SHA-256 `digest`: the one published beside it, or, for a release
+/// published before that, those GitHub's attestations API lists (open to
+/// anyone for a public repository, no sign-in).
+fn attestations(work: &Path, url: &str, digest: &str) -> Result<Vec<String>, Unfetched> {
+    let beside = work.join("attestation.json");
+    if download(&format!("{url}.sigstore.json"), &beside).is_ok() {
+        let text = std::fs::read_to_string(&beside)
+            .map_err(|e| Unfetched::Unreachable(format!("{}: {e}", beside.display())))?;
+        return Ok(vec![text]);
+    }
+    let listed = work.join("attestations.json");
+    download(&format!("{API}/attestations/sha256:{digest}"), &listed)?;
+    let text = std::fs::read_to_string(&listed)
+        .map_err(|e| Unfetched::Unreachable(format!("{}: {e}", listed.display())))?;
+    let listed: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Unfetched::Unreachable(format!("GitHub's attestations: {e}")))?;
+    Ok((listed["attestations"].as_array().into_iter().flatten())
+        .map(|attestation| attestation["bundle"].to_string())
+        .collect())
+}
+
+/// The workflow that builds and attests releases, as its signing
+/// certificate names it: release.yml on main, from this repository.
+const SIGNER: &str =
+    "https://github.com/lydakis/agent/.github/workflows/release.yml@refs/heads/main";
+const ISSUER: &str = "https://token.actions.githubusercontent.com";
+const PROVENANCE: &str = "https://slsa.dev/provenance/v1";
+
+/// Ok when one of `bundles` is the release workflow's build attestation of
+/// the file `file` with SHA-256 `digest`, checked as `gh attestation
+/// verify --signer-workflow ... --deny-self-hosted-runners` checks it:
+/// Sigstore's certificate chain, transparency log entry and signature
+/// against its public root built into Sonny, signed by release.yml on main
+/// on a GitHub-hosted runner, for a statement naming this file and digest.
+/// Naming the file binds the version, so an older release's tarball is
+/// never taken for a newer one.
+fn attested(bundles: &[String], file: &str, digest: &str) -> Result<(), String> {
+    use sigstore_verify::trust_root::{SigstoreInstance, TrustedRoot};
+    use sigstore_verify::types::{Bundle, Sha256Hash};
+    let refused =
+        |why: String| format!("{file} has no build attestation from the release workflow: {why}");
+    let root = TrustedRoot::from_embedded(SigstoreInstance::PublicGood)
+        .map_err(|e| refused(e.to_string()))?;
+    let verifier = sigstore_verify::Verifier::new(&root).map_err(|e| refused(e.to_string()))?;
+    let policy = sigstore_verify::VerificationPolicy::new(
+        sigstore_verify::IdentityMatcher::Uri(SIGNER.to_owned()),
+        ISSUER,
+    );
+    let wanted = Sha256Hash::from_hex(digest).map_err(|e| refused(e.to_string()))?;
+    let mut why = "none was published".to_owned();
+    for text in bundles {
+        let checked = (|| {
+            let statement = statement_of(text)?;
+            if statement["predicateType"] != PROVENANCE {
+                return Err("it is not build provenance".to_owned());
+            }
+            let names = (statement["subject"].as_array().into_iter().flatten())
+                .any(|subject| subject["name"] == file && subject["digest"]["sha256"] == digest);
+            if !names {
+                return Err("it names another file".to_owned());
+            }
+            let bundle: Bundle = serde_json::from_str(text).map_err(|e| e.to_string())?;
+            let verified = verifier
+                .verify(wanted, &bundle, &policy)
+                .map_err(|e| e.to_string())?;
+            let hosted = (verified.certificate())
+                .and_then(|certificate| certificate.ci_claims.runner_environment.as_deref())
+                == Some("github-hosted");
+            match hosted {
+                true => Ok(()),
+                false => Err("it was not built on a GitHub-hosted runner".to_owned()),
+            }
+        })();
+        match checked {
+            Ok(()) => return Ok(()),
+            Err(detail) => why = detail,
+        }
+    }
+    Err(refused(why))
+}
+
+/// The in-toto statement a bundle's DSSE envelope signs.
+fn statement_of(bundle: &str) -> Result<serde_json::Value, String> {
+    use base64::Engine;
+    let bundle: serde_json::Value = serde_json::from_str(bundle).map_err(|e| e.to_string())?;
+    let payload = (bundle["dsseEnvelope"]["payload"].as_str())
+        .ok_or_else(|| "it is not a signed statement".to_owned())?;
+    let payload =
+        (base64::engine::general_purpose::STANDARD.decode(payload)).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&payload).map_err(|e| e.to_string())
 }
 
 /// The SHA-256 of the file at `path`, in hex.
@@ -1165,6 +1246,52 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The build attestation GitHub keeps for 0.12.2's Linux x86_64
+    /// tarball, as its attestations API lists it: public, from release.yml.
+    const ATTESTED: &str =
+        include_str!("../tests/data/sonny-0.12.2-linux-x86_64.tar.gz.sigstore.json");
+    const ATTESTED_SHA256: &str =
+        "f111b752d7e776495af04eae8146e637d77ad1d433e0f2bdf1eab0e9d24b40fd";
+
+    #[test]
+    fn a_release_is_taken_only_with_the_release_workflows_attestation_of_it() {
+        let file = "sonny-0.12.2-linux-x86_64.tar.gz";
+        assert_eq!(
+            attested(&[ATTESTED.to_owned()], file, ATTESTED_SHA256),
+            Ok(())
+        );
+        // Another tarball, or this one served as another release.
+        let other = "0".repeat(64);
+        assert!(attested(&[ATTESTED.to_owned()], file, &other).is_err());
+        let older = attested(
+            &[ATTESTED.to_owned()],
+            "sonny-0.12.3-linux-x86_64.tar.gz",
+            ATTESTED_SHA256,
+        );
+        assert!(older.unwrap_err().contains("it names another file"));
+        // Nothing published, or a bundle whose signature was tampered with.
+        assert!(
+            attested(&[], file, ATTESTED_SHA256)
+                .unwrap_err()
+                .contains("none was published")
+        );
+        let mut tampered: serde_json::Value = serde_json::from_str(ATTESTED).unwrap();
+        let signature = tampered["dsseEnvelope"]["signatures"][0]["sig"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let flipped = if signature.starts_with('M') {
+            signature.replacen('M', "N", 1)
+        } else {
+            format!("M{}", &signature[1..])
+        };
+        tampered["dsseEnvelope"]["signatures"][0]["sig"] = flipped.into();
+        assert!(attested(&[tampered.to_string()], file, ATTESTED_SHA256).is_err());
+        // One good bundle among others is enough.
+        let both = ["{}".to_owned(), ATTESTED.to_owned()];
+        assert_eq!(attested(&both, file, ATTESTED_SHA256), Ok(()));
     }
 
     #[test]
