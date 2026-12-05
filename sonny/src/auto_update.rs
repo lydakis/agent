@@ -111,7 +111,6 @@ impl State {
             self.failed = None;
         }
         self.staged = Some(version.to_owned());
-        self.out = None;
     }
 }
 
@@ -195,21 +194,9 @@ fn stage(lock: &Lock, prefix: &Path, os: &str, arch: &str) -> Result<(), String>
     }
     let name = update::tarball_name(&latest, os, arch);
     let opt = prefix.join("opt");
-    // Run with no one asking, only a build the release workflow attested
-    // is taken; without the GitHub CLI to check that, the window says the
-    // release is out, as on Homebrew.
-    if !update::unpacked_at(&opt.join(&name)) && !update::gh_signed_in() {
-        println!(
-            "{latest} is out; sonny upgrade installs it (auto update downloads only with the GitHub CLI signed in, to check the build attestation)"
-        );
-        state.out = Some(latest);
-        state.staged = None;
-        state.write();
-        return Ok(());
-    }
     if update::unpacked_at(&opt.join(&name)) {
         println!("Found {name}, downloaded and checked before");
-    } else if let Err(detail) = update::fetch(&opt, &name, &latest, true) {
+    } else if let Err(detail) = update::fetch(&opt, &name, &latest) {
         state.failed = Some(Failed {
             version: latest,
             detail: detail.clone(),

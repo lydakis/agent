@@ -379,7 +379,7 @@ fn tarball(prefix: &Path, os: &str, arch: &str, download: bool) -> Result<Fetche
             crate::tilde(&unpacked.to_string_lossy())
         );
     } else {
-        fetch(&opt, &name, &latest, false)?;
+        fetch(&opt, &name, &latest)?;
         println!("Unpacked to {}", crate::tilde(&unpacked.to_string_lossy()));
     }
     if download {
@@ -447,38 +447,18 @@ pub(crate) fn latest_release() -> Result<String, String> {
     }
 }
 
-/// Whether the GitHub CLI is here and signed in, so it can check a
-/// release's build attestation.
-pub(crate) fn gh_signed_in() -> bool {
-    std::process::Command::new("gh")
-        .args(["auth", "status"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
 /// Download `name`'s tarball for `version` to a folder of its own in
 /// `opt`, check it, and move what it unpacks to `opt/name`.
-/// With `attested`, only a tarball whose build attestation the GitHub CLI
-/// checked is taken: what auto update downloads with no one asking.
-pub(crate) fn fetch(opt: &Path, name: &str, version: &str, attested: bool) -> Result<(), String> {
+pub(crate) fn fetch(opt: &Path, name: &str, version: &str) -> Result<(), String> {
     let work = opt.join(format!(".sonny-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let result = fetch_in(&work, opt, name, version, attested);
+    let result = fetch_in(&work, opt, name, version);
     let _ = std::fs::remove_dir_all(&work);
     result
 }
 
-fn fetch_in(
-    work: &Path,
-    opt: &Path,
-    name: &str,
-    version: &str,
-    attested: bool,
-) -> Result<(), String> {
+fn fetch_in(work: &Path, opt: &Path, name: &str, version: &str) -> Result<(), String> {
     let url = format!("{REPO}/releases/download/v{version}/{name}.tar.gz");
     let archive = work.join(format!("{name}.tar.gz"));
     let sum = work.join(format!("{name}.tar.gz.sha256"));
@@ -500,13 +480,14 @@ fn fetch_in(
     if !published.eq_ignore_ascii_case(&sha256(&archive)?) {
         return Err(format!("{name}.tar.gz does not match its published sha256"));
     }
-    let checks = gh_signed_in();
-    if attested && !checks {
-        return Err(format!(
-            "{name}.tar.gz needs the GitHub CLI signed in to check its build attestation"
-        ));
-    }
-    if checks {
+    let gh_signed_in = std::process::Command::new("gh")
+        .args(["auth", "status"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if gh_signed_in {
         let attested = std::process::Command::new("gh")
             .args(["attestation", "verify"])
             .arg(&archive)
