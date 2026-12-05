@@ -24,12 +24,17 @@ pub const USAGE: &str = "usage: sonny upgrade [--download] [--store PATH] [--soc
      Upgrades Sonny and its daemon to the latest release, as it was installed (Homebrew, or the\n\
      release tarball install.sh unpacks), then replaces the running daemon with the new one (its\n\
      running turns continue on it) and has open windows reopen on it. --download only fetches\n\
-     and checks the release tarball, switching nothing; a later sonny upgrade switches to it.";
+     and checks the release tarball, switching nothing; a later sonny upgrade switches to it, as does\n\
+     the next window opened while [sonny] auto_update is on.";
 
 /// Unlisted: how the Sonny that installed a release has it do the rest,
 /// naming the version it updated from. Kept as it is across releases: an
 /// older Sonny runs the newer one with it.
 const INSTALLED: &str = "--installed";
+
+/// Unlisted: how a window has auto update's check run, apart from it
+/// ([`crate::auto_update::check`]).
+pub(crate) const AUTO: &str = "--auto";
 
 const REPO: &str = "https://github.com/lydakis/agent";
 /// The Homebrew formulas a stable install has: Sonny's, and the daemon's.
@@ -41,20 +46,24 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How Sonny was installed, from where its program is.
 #[derive(Debug, PartialEq)]
-enum Install {
+pub(crate) enum Install {
     /// Homebrew's `sonny` formula, under `PREFIX/Cellar`.
     Brew { prefix: PathBuf },
     /// Homebrew's `sonny-nightly` formula, built from main.
     Nightly { prefix: PathBuf },
-    /// The release tarball, unpacked to `PREFIX/opt/sonny-VERSION-linux-ARCH`
+    /// The release tarball, unpacked to `PREFIX/opt/sonny-VERSION-OS-ARCH`
     /// and linked by `PREFIX/opt/sonny`.
-    Tarball { prefix: PathBuf, arch: String },
+    Tarball {
+        prefix: PathBuf,
+        os: String,
+        arch: String,
+    },
     /// Anything else: a checkout's build, `cargo install`, a copy.
     Other,
 }
 
 /// How the Sonny at `exe`, its links resolved, was installed.
-fn install_of(exe: &Path) -> Install {
+pub(crate) fn install_of(exe: &Path) -> Install {
     let parts: Vec<&std::ffi::OsStr> = exe.iter().collect();
     if let Some(at) = parts.iter().position(|part| *part == "Cellar")
         && at + 3 < parts.len()
@@ -74,13 +83,14 @@ fn install_of(exe: &Path) -> Install {
     let opt = unpacked.and_then(Path::parent);
     if named(bin, "bin")
         && named(opt, "opt")
-        && let Some((_, arch)) = (unpacked.and_then(Path::file_name))
+        && let Some((_, os, arch)) = (unpacked.and_then(Path::file_name))
             .and_then(|name| name.to_str())
             .and_then(release_of)
         && let Some(prefix) = opt.and_then(Path::parent)
     {
         return Install::Tarball {
             prefix: prefix.to_owned(),
+            os: os.to_owned(),
             arch: arch.to_owned(),
         };
     }
@@ -101,28 +111,32 @@ pub(crate) fn installed() -> &'static str {
     }
 }
 
-/// The version and architecture a release tarball's folder names:
-/// `sonny-VERSION-linux-ARCH`, as install.sh unpacks it.
-pub(crate) fn release_of(name: &str) -> Option<(&str, &str)> {
-    let (version, arch) = name.strip_prefix("sonny-")?.rsplit_once("-linux-")?;
+/// The version, system and architecture a release tarball's folder names:
+/// `sonny-VERSION-OS-ARCH`, `linux` or `darwin`, as install.sh unpacks it.
+pub(crate) fn release_of(name: &str) -> Option<(&str, &str, &str)> {
+    let rest = name.strip_prefix("sonny-")?;
+    let (version, os, arch) = ["linux", "darwin"].into_iter().find_map(|os| {
+        let (version, arch) = rest.rsplit_once(&format!("-{os}-"))?;
+        Some((version, os, arch))
+    })?;
     let release = version
         .split_once('-')
         .map_or(version, |(release, _)| release);
     (release.split('.').count() == 3
         && release.split('.').all(|n| n.parse::<u64>().is_ok())
         && matches!(arch, "x86_64" | "aarch64"))
-    .then_some((version, arch))
+    .then_some((version, os, arch))
 }
 
 /// The folder a release tarball unpacks to.
-fn tarball_name(version: &str, arch: &str) -> String {
-    format!("sonny-{version}-linux-{arch}")
+pub(crate) fn tarball_name(version: &str, os: &str, arch: &str) -> String {
+    format!("sonny-{version}-{os}-{arch}")
 }
 
 /// Whether `latest` is a newer release than `current`, as Codex compares
 /// them: plain `MAJOR.MINOR.PATCH` only, so a prerelease is never offered.
 /// A build from main is 0.0.0, older than any release.
-fn is_newer(latest: &str, current: &str) -> Option<bool> {
+pub(crate) fn is_newer(latest: &str, current: &str) -> Option<bool> {
     Some(parse_version(latest)? > parse_version(current)?)
 }
 
@@ -154,6 +168,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             }
             "--download" => download = true,
             INSTALLED => installed = Some(value()?),
+            AUTO if args.len() == 1 => return crate::auto_update::check(),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -194,8 +209,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let updated = match &install {
         Install::Brew { prefix } => brew(prefix)?,
         Install::Nightly { prefix } => nightly(prefix)?,
-        Install::Tarball { prefix, arch } => match tarball(prefix, arch, download)? {
-            Fetched::Downloaded => return Ok(()),
+        Install::Tarball { prefix, os, arch } => match tarball(prefix, os, arch, download)? {
+            Fetched::Downloaded(version) => {
+                // The next window opens on it, with auto update on.
+                crate::auto_update::staged(&version);
+                return Ok(());
+            }
             Fetched::Linked(link) => Some(link),
             Fetched::Current => None,
         },
@@ -326,8 +345,8 @@ fn nightly(prefix: &Path) -> Result<Option<PathBuf>, String> {
 enum Fetched {
     /// This Sonny is the latest.
     Current,
-    /// Unpacked and checked, not linked: `--download`.
-    Downloaded,
+    /// Unpacked and checked, not linked: `--download`, with its version.
+    Downloaded(String),
     /// Linked, by `PREFIX/opt/sonny/bin/sonny`.
     Linked(PathBuf),
 }
@@ -335,10 +354,10 @@ enum Fetched {
 /// The latest release's tarball, as install.sh installs it: downloaded,
 /// checked against its sha256 and, when the GitHub CLI is signed in, the
 /// release workflow's build attestation, unpacked to
-/// `PREFIX/opt/sonny-VERSION-linux-ARCH`, then `PREFIX/opt/sonny` and
+/// `PREFIX/opt/sonny-VERSION-OS-ARCH`, then `PREFIX/opt/sonny` and
 /// `PREFIX/bin/sonny` linked to it. Earlier versions stay, as install.sh
 /// leaves them. One a `--download` unpacked already is not fetched again.
-fn tarball(prefix: &Path, arch: &str, download: bool) -> Result<Fetched, String> {
+fn tarball(prefix: &Path, os: &str, arch: &str, download: bool) -> Result<Fetched, String> {
     println!("Checking for a new release...");
     let latest = latest_release()?;
     match is_newer(&latest, VERSION) {
@@ -351,10 +370,10 @@ fn tarball(prefix: &Path, arch: &str, download: bool) -> Result<Fetched, String>
             return Ok(Fetched::Current);
         }
     }
-    let name = tarball_name(&latest, arch);
+    let name = tarball_name(&latest, os, arch);
     let opt = prefix.join("opt");
     let unpacked = opt.join(&name);
-    if unpacked.join("bin/sonny").is_file() && unpacked.join("libexec/agent").is_file() {
+    if unpacked_at(&unpacked) {
         println!(
             "Found {}, downloaded and checked before",
             crate::tilde(&unpacked.to_string_lossy())
@@ -364,9 +383,29 @@ fn tarball(prefix: &Path, arch: &str, download: bool) -> Result<Fetched, String>
         println!("Unpacked to {}", crate::tilde(&unpacked.to_string_lossy()));
     }
     if download {
-        println!("Downloaded {latest} without switching to it; sonny upgrade switches");
-        return Ok(Fetched::Downloaded);
+        println!(
+            "Downloaded {latest} without switching to it; sonny upgrade switches, as does the next window with auto update on"
+        );
+        return Ok(Fetched::Downloaded(latest));
     }
+    let linked = link_release(prefix, &name)?;
+    println!(
+        "Linked {} and {} to {latest}",
+        crate::tilde(&opt.join("sonny").to_string_lossy()),
+        crate::tilde(&prefix.join("bin/sonny").to_string_lossy())
+    );
+    Ok(Fetched::Linked(linked))
+}
+
+/// Whether a release's folder holds both programs, as only a checked
+/// download is moved into place.
+pub(crate) fn unpacked_at(folder: &Path) -> bool {
+    folder.join("bin/sonny").is_file() && folder.join("libexec/agent").is_file()
+}
+
+/// `PREFIX/opt/sonny` and `PREFIX/bin/sonny` linked to the release
+/// unpacked at `PREFIX/opt/NAME`: the Sonny they lead to now.
+pub(crate) fn link_release(prefix: &Path, name: &str) -> Result<PathBuf, String> {
     let link = |path: &Path, target: &str| -> Result<(), String> {
         // Made beside it and moved over it, so `sonny` is never missing.
         let made = path.with_file_name(format!(".sonny-update-{}", std::process::id()));
@@ -378,21 +417,17 @@ fn tarball(prefix: &Path, arch: &str, download: bool) -> Result<Fetched, String>
                 format!("{}: {e}", path.display())
             })
     };
-    link(&opt.join("sonny"), &name)?;
+    let opt = prefix.join("opt");
+    link(&opt.join("sonny"), name)?;
     std::fs::create_dir_all(prefix.join("bin"))
         .map_err(|e| format!("{}: {e}", prefix.join("bin").display()))?;
     link(&prefix.join("bin/sonny"), "../opt/sonny/bin/sonny")?;
-    println!(
-        "Linked {} and {} to {latest}",
-        crate::tilde(&opt.join("sonny").to_string_lossy()),
-        crate::tilde(&prefix.join("bin/sonny").to_string_lossy())
-    );
-    Ok(Fetched::Linked(opt.join("sonny/bin/sonny")))
+    Ok(opt.join("sonny/bin/sonny"))
 }
 
 /// The latest release's version: where its page redirects, as install.sh
 /// finds it.
-fn latest_release() -> Result<String, String> {
+pub(crate) fn latest_release() -> Result<String, String> {
     let out = std::process::Command::new("curl")
         .args(["-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}"])
         .arg(format!("{REPO}/releases/latest"))
@@ -414,7 +449,7 @@ fn latest_release() -> Result<String, String> {
 
 /// Download `name`'s tarball for `version` to a folder of its own in
 /// `opt`, check it, and move what it unpacks to `opt/name`.
-fn fetch(opt: &Path, name: &str, version: &str) -> Result<(), String> {
+pub(crate) fn fetch(opt: &Path, name: &str, version: &str) -> Result<(), String> {
     let work = opt.join(format!(".sonny-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
@@ -548,6 +583,8 @@ fn finish(last: Last, store: &Path, socket: &Path) -> Result<(), String> {
     // release; the scheduler's job is written again when it ran another.
     crate::skills::install_own();
     crate::trigger::refresh_now();
+    // What auto update could not do, done now.
+    crate::auto_update::upgraded();
     if let Some(sonny) = crate::skills::sonny_path() {
         println!(
             "Scripts, automations and the scheduler run {}",
@@ -911,11 +948,17 @@ fn agent_version(agent: &Path) -> String {
 
 /// One update at a time, by a lock on `~/.agent/sonny/update.lock`, which
 /// names the process holding it.
-struct Lock {
+pub(crate) struct Lock {
     _file: std::fs::File,
 }
 
 impl Lock {
+    /// The lock, or none while another update holds it: auto update's
+    /// check and switch, which wait for nothing.
+    pub(crate) fn try_take() -> Option<Self> {
+        Self::take().ok()
+    }
+
     fn take() -> Result<Self, String> {
         use std::io::{Read, Seek, Write};
         use std::os::fd::AsRawFd;
@@ -1032,6 +1075,7 @@ mod tests {
             )),
             Install::Tarball {
                 prefix: PathBuf::from("/home/me/.local"),
+                os: "linux".into(),
                 arch: "x86_64".into()
             }
         );
@@ -1041,6 +1085,17 @@ mod tests {
             )),
             Install::Tarball {
                 prefix: PathBuf::from("/srv"),
+                os: "linux".into(),
+                arch: "aarch64".into()
+            }
+        );
+        assert_eq!(
+            install_of(Path::new(
+                "/Users/me/.local/opt/sonny-0.12.3-darwin-aarch64/bin/sonny"
+            )),
+            Install::Tarball {
+                prefix: PathBuf::from("/Users/me/.local"),
+                os: "darwin".into(),
                 arch: "aarch64".into()
             }
         );
@@ -1059,17 +1114,29 @@ mod tests {
     fn a_release_folder_names_its_version_and_architecture() {
         assert_eq!(
             release_of("sonny-0.9.5-linux-x86_64"),
-            Some(("0.9.5", "x86_64"))
+            Some(("0.9.5", "linux", "x86_64"))
         );
         assert_eq!(
             release_of("sonny-1.0.0-rc.1-linux-aarch64"),
-            Some(("1.0.0-rc.1", "aarch64"))
+            Some(("1.0.0-rc.1", "linux", "aarch64"))
         );
+        assert_eq!(
+            release_of("sonny-0.12.3-darwin-x86_64"),
+            Some(("0.12.3", "darwin", "x86_64"))
+        );
+        assert_eq!(release_of("sonny-0.12.3-windows-x86_64"), None);
         assert_eq!(release_of("sonny-tools"), None);
         assert_eq!(release_of("sonny-0.9-linux-x86_64"), None);
         assert_eq!(release_of("sonny-0.9.5-linux-riscv64"), None);
         assert_eq!(release_of("sonny"), None);
-        assert_eq!(tarball_name("0.9.5", "x86_64"), "sonny-0.9.5-linux-x86_64");
+        assert_eq!(
+            tarball_name("0.9.5", "linux", "x86_64"),
+            "sonny-0.9.5-linux-x86_64"
+        );
+        assert_eq!(
+            tarball_name("0.12.3", "darwin", "aarch64"),
+            "sonny-0.12.3-darwin-aarch64"
+        );
     }
 
     #[test]

@@ -1,23 +1,25 @@
 #!/bin/sh
-# Installs Sonny and its daemon on Linux from a GitHub release, for machines
-# without Homebrew (Homebrew does not run on ARM Linux):
+# Installs Sonny and its daemon on Linux or macOS from a GitHub release, the
+# install Sonny's auto update keeps current (a Homebrew install it leaves to
+# `sonny upgrade`):
 #
 #   curl -fsSL https://raw.githubusercontent.com/lydakis/agent/main/install.sh | sh
 #
-# It downloads sonny-VERSION-linux-ARCH.tar.gz, which holds static builds of
-# Sonny (bin/sonny) and the daemon (libexec/agent), checks it against the
+# It downloads sonny-VERSION-OS-ARCH.tar.gz (OS linux or darwin), which holds
+# builds of Sonny (bin/sonny) and the daemon (libexec/agent), checks it against the
 # release's .sha256 and, when the GitHub CLI is signed in, against the
 # release workflow's build attestation (the checksum alone only guards the
-# download), unpacks it to PREFIX/opt/sonny-VERSION-linux-ARCH, points
+# download), unpacks it to PREFIX/opt/sonny-VERSION-OS-ARCH, points
 # PREFIX/opt/sonny at it and links PREFIX/bin/sonny to its Sonny. Earlier
 # versions stay where they are, since a running daemon may still use one.
 # Later, `sonny upgrade` does the same for the next release and switches the
 # running daemon and open windows to it.
 #
-# It also installs, with the system's package manager (through sudo when
-# not root), what Sonny's own features need and the release cannot carry:
+# On Linux it also installs, with the system's package manager (through sudo
+# when not root), what Sonny's own features need and the release cannot carry:
 # bubblewrap, the sandbox Sonny's agents run their commands in by default,
-# and ripgrep, which they search code with.
+# and ripgrep, which they search code with. On macOS, whose own sandbox the
+# agents use, it says how to install ripgrep when it is missing.
 #
 #   SONNY_VERSION  a release such as 0.4.1 (default: the latest)
 #   PREFIX         where to install (default: ~/.local)
@@ -42,12 +44,12 @@ bwrap_found() {
 
 packages() {
     missing=""
-    bwrap_found || missing="bubblewrap"
+    [ "$os" = darwin ] || bwrap_found || missing="bubblewrap"
     command -v rg >/dev/null || missing="$missing ripgrep"
     missing=${missing# }
     [ -n "$missing" ] || return 0
     hint="Sonny's sandbox and code search need $missing; install with your package manager"
-    if [ "${SONNY_PACKAGES:-1}" = 0 ]; then
+    if [ "${SONNY_PACKAGES:-1}" = 0 ] || [ "$os" = darwin ]; then
         echo "$hint"
         return 0
     fi
@@ -84,10 +86,19 @@ packages() {
     fi
 }
 
+# Moves the link `from` over the link `to`, never following `to` into the
+# folder it leads to: GNU's mv says so with -T, the Mac's with -h.
+move_link() {
+    case "$os" in
+        darwin) mv -hf "$1" "$2" ;;
+        *) mv -Tf "$1" "$2" ;;
+    esac
+}
+
 main() {
     case "$(uname -s)" in
-        Linux) ;;
-        Darwin) fail "on macOS, install with Homebrew: brew install lydakis/agent/sonny" ;;
+        Linux) os=linux ;;
+        Darwin) os=darwin ;;
         *) fail "Sonny runs on Linux and macOS, not $(uname -s)" ;;
     esac
     case "$(uname -m)" in
@@ -118,7 +129,7 @@ main() {
     fi
     version=${version#v}
     prefix=${PREFIX:-$HOME/.local}
-    name="sonny-$version-linux-$arch"
+    name="sonny-$version-$os-$arch"
     url="$repo/releases/download/v$version/$name.tar.gz"
 
     mkdir -p "$prefix/opt" "$prefix/bin"
@@ -152,9 +163,9 @@ main() {
     # Each link is made aside and renamed over the old one, so neither name
     # is ever missing.
     ln -s "$name" "$work/sonny"
-    mv -Tf "$work/sonny" "$prefix/opt/sonny"
+    move_link "$work/sonny" "$prefix/opt/sonny"
     ln -s "../opt/sonny/bin/sonny" "$link"
-    mv -Tf "$link" "$prefix/bin/sonny"
+    move_link "$link" "$prefix/bin/sonny"
 
     echo "Installed $("$prefix/bin/sonny" --version) at $prefix/bin/sonny"
     packages

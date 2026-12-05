@@ -62,7 +62,7 @@ class LinuxBuildTest(unittest.TestCase):
 
     def test_static_linux_builds_join_the_draft_the_package_job_made(self):
         workflow = (WORKFLOWS / "release.yml").read_text()
-        job = workflow[workflow.index("\n  linux:\n"):]
+        job = workflow[workflow.index("\n  linux:\n"):workflow.index("\n  mac:\n")]
         self.assertIn("needs: [resolve, package]", job)
         for runner, arch in [("ubuntu-24.04", "x86_64"), ("ubuntu-24.04-arm", "aarch64")]:
             self.assertIn(f"- runner: {runner}\n            arch: {arch}", job)
@@ -70,6 +70,25 @@ class LinuxBuildTest(unittest.TestCase):
         self.assertIn('gh release upload "$RELEASE_TAG"', job)
         # Nothing is signed: no Apple secret reaches any job.
         self.assertNotIn("secrets.APP", workflow)
+
+    def test_mac_builds_join_the_draft_laid_out_as_the_linux_ones(self):
+        workflow = (WORKFLOWS / "release.yml").read_text()
+        job = workflow[workflow.index("\n  mac:\n"):]
+        self.assertIn("needs: [resolve, package]", job)
+        for arch in ("aarch64", "x86_64"):
+            self.assertIn(f"- arch: {arch}", job)
+        self.assertIn('target="${ARCH}-apple-darwin"', job)
+        # install.sh and sonny upgrade find it by this name and layout.
+        self.assertIn('name="sonny-${version}-darwin-${ARCH}"', job)
+        for laid in ('"$stage/bin/sonny"', '"$stage/libexec/agent"',
+                     'install -m 755 release/store_down.py release/store_lift_yields.py "$stage/libexec/"'):
+            self.assertIn(laid, job)
+        self.assertIn('shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"', job)
+        self.assertIn("subject-path: dist/sonny-*-darwin-*.tar.gz", job)
+        self.assertIn('gh release upload "$RELEASE_TAG" dist/sonny-*-darwin-*.tar.gz', job)
+        stamp = 'run: python3 release/stamp_version.py "${RELEASE_TAG#v}"'
+        self.assertEqual(job.count(stamp), 1)
+        self.assertLess(job.index(stamp), job.index("cargo build"))
 
 
 class StoreDownShipsTest(unittest.TestCase):
@@ -117,7 +136,7 @@ class StampTest(unittest.TestCase):
     def test_each_job_stamps_the_tags_version_before_it_tests_or_builds(self):
         workflow = (WORKFLOWS / "release.yml").read_text()
         package = workflow[workflow.index("\n  package:\n"):workflow.index("\n  linux:\n")]
-        linux = workflow[workflow.index("\n  linux:\n"):]
+        linux = workflow[workflow.index("\n  linux:\n"):workflow.index("\n  mac:\n")]
         stamp = 'run: python3 release/stamp_version.py "${RELEASE_TAG#v}"'
         for job, first in [(package, "cargo test"), (linux, "cargo build")]:
             self.assertEqual(job.count(stamp), 1)

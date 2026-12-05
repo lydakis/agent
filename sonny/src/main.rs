@@ -15,6 +15,7 @@ mod asked;
 mod asks;
 mod attach;
 mod audit;
+mod auto_update;
 mod away;
 mod background;
 mod banner;
@@ -585,6 +586,9 @@ struct Options {
     draft: Option<PathBuf>,
     /// This window reopened on a Sonny installed while it was open.
     reopened: bool,
+    /// The release the window that opened as this one ran, auto update
+    /// having switched to this one at its start ([`auto_update`]).
+    updated_from: Option<String>,
     /// Opened by going to its agent where it needs the person (`alt+n`,
     /// `enter` on its row in `/status`): what it needs is brought into
     /// view once known.
@@ -3799,6 +3803,7 @@ fn parse() -> Result<Options, String> {
     let (mut layout, mut rex_host, mut sound) = (true, None, true);
     let (mut side, mut embedded) = (None, false);
     let (mut window_place, mut send, mut draft, mut reopened) = (None, None, None, false);
+    let mut updated_from = None;
     let (mut land, mut before) = (false, None);
     let mut folder = None;
     let mut lead = project::Pick::Last;
@@ -3833,6 +3838,9 @@ fn parse() -> Result<Options, String> {
             // was open, with what was typed in its composer.
             "--draft-file" => draft = Some(PathBuf::from(value()?)),
             "--reopened" => reopened = true,
+            // Unlisted: how a window auto update switched to a release at
+            // its start opens as it, naming the release it ran.
+            "--updated-from" => updated_from = Some(value()?),
             // Unlisted: how going to an agent that needs the person lands
             // on what it needs.
             "--land" => land = true,
@@ -3885,6 +3893,7 @@ fn parse() -> Result<Options, String> {
         send,
         draft,
         reopened,
+        updated_from,
         land,
         before,
         by_setting,
@@ -3927,7 +3936,7 @@ fn reopen_from(given: &[String], bot: &str) -> Vec<String> {
         match arg.as_str() {
             "--new" | "--reopened" | "--land" => {}
             "--folder" | "--lead" | "--agent" | "--window-place" | "--send-file"
-            | "--draft-file" | "--before" => {
+            | "--draft-file" | "--before" | "--updated-from" => {
                 args.next();
             }
             "--new-lead" => {
@@ -4378,6 +4387,16 @@ async fn run() -> Result<bool, String> {
     }
     // Opened by `/switch` in the place of a window still on the screen.
     let held = SCREEN_HELD.load(std::sync::atomic::Ordering::Relaxed);
+    // A newer release auto update unpacked: a window the person opens
+    // opens as it, before anything else, as Claude Code's next launch
+    // does. Not a side chat or a task in the pane: their window's own.
+    let beside = (args().iter()).any(|arg| arg == "--side" || arg == "--embedded");
+    if !held
+        && !beside
+        && let Some(program) = auto_update::switch_at_open()
+    {
+        eprintln!("sonny: {}", open_as_updated(&program));
+    }
     let options = parse()?;
     SIDE.store(options.side.is_some(), std::sync::atomic::Ordering::Relaxed);
     let since = Instant::now();
@@ -4403,7 +4422,14 @@ async fn run() -> Result<bool, String> {
         // So are the syntaxes, before the first code is colored.
         std::thread::spawn(highlight::preload);
     }
+    // The window auto update opened as: the daemon replaced by this
+    // build's, whatever its release, as `sonny upgrade` replaces it, so
+    // its companions are put on this build.
+    let switched = (!held && ours && options.updated_from.is_some())
+        .then(|| start_daemon_replacing(&options.store, &options.socket));
+    let replaced = matches!(switched, Some(Ok(())));
     let (client, mut events, companions) = match Client::connect(&options.socket).await {
+        Ok((client, events)) if replaced => (client, events, Companions::Replace),
         Ok((client, events)) => (client, events, Companions::Add),
         Err(error) => {
             // What starting the daemon says, and asks, is said on the
@@ -4500,6 +4526,16 @@ async fn run() -> Result<bool, String> {
         let _ = wipe(&mut terminal);
     }
     let mut app = App::new(client, &name, &bot, options.clone());
+    if ours {
+        app.auto_update = auto_update::Watch::new();
+    }
+    if replaced {
+        auto_update::after_switch();
+    }
+    if let Some(Err(failed)) = switched {
+        app.warnings
+            .push(format!("the daemon was not replaced: {failed}"));
+    }
     // The opening, or the window this one opened in place of, stays on the
     // screen until this one's first frame clears it and draws whole, in
     // one update; **Projects** open on what the window before read.
@@ -4823,6 +4859,34 @@ async fn run() -> Result<bool, String> {
         ));
     }
     result.map(|()| false)
+}
+
+/// This window opened as `program`, the Sonny auto update just linked,
+/// with its own arguments and the release it ran, in the same terminal:
+/// it returns only when that could not run, saying why.
+fn open_as_updated(program: &std::path::Path) -> String {
+    use std::os::unix::process::CommandExt;
+    let mut args = std::env::args_os().skip(1).peekable();
+    let mut given = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg == "--updated-from" {
+            true => drop(args.next()),
+            false => given.push(arg),
+        }
+    }
+    let mut command = std::process::Command::new(program);
+    command
+        .args(given)
+        .args(["--updated-from", env!("CARGO_PKG_VERSION")]);
+    // The same window going on keeps the terminal's resume token.
+    if let Some((var, token)) = resume::token() {
+        command.env(var, token);
+    }
+    let error = command.exec();
+    format!(
+        "could not open the updated Sonny at {}: {error}",
+        program.display()
+    )
 }
 
 /// Keeps `brief`, a new lead's first message, in a file of the person's
@@ -7253,6 +7317,9 @@ struct App {
     /// The Sonny installed while this window was open, which it reopens on
     /// once it quits ([`update::installed_since`]).
     reopen_on: Option<PathBuf>,
+    /// Auto update's check and what it found, for the footer; none while
+    /// it is off or does not update this Sonny.
+    auto_update: Option<auto_update::Watch>,
     started: Instant,
     fleet: Option<Fleet>,
     /// This window, noted as the one the person uses each time they do,
@@ -9604,6 +9671,7 @@ impl App {
             told_keeps: false,
             heard: false,
             reopen_on: None,
+            auto_update: None,
             started: Instant::now(),
             fleet: None,
             marker: None,
@@ -9959,6 +10027,12 @@ impl App {
                 env!("CARGO_PKG_VERSION")
             ));
         }
+        if let Some(from) = &self.options.updated_from {
+            self.notice = Some(format!(
+                "Updated to {} from {from}",
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
         // The first message `/new` was given, sent as the person wrote it:
         // a message as it is, never a command or a shell line typed anew.
         if let Some(file) = self.options.send.take() {
@@ -10241,6 +10315,9 @@ impl App {
             }
             if self.picked_read.elapsed() > Duration::from_secs(1) {
                 self.picked_read = Instant::now();
+                // Auto update: what the machine's check found, and the
+                // check started apart from the window when due.
+                changed |= (self.auto_update.as_mut()).is_some_and(auto_update::Watch::tick);
                 // The person's reactions another program kept, as a client
                 // over ACP does: under their replies, as the window's own.
                 for node in self.reactions.refresh() {
@@ -26638,6 +26715,15 @@ impl App {
             forms[0].insert(0, Span::raw("← ").dim());
             items.push(Item::new(Slot::Elsewhere, forms).opens("projects"));
         }
+        // Auto update: a release ready for the next window, one out for
+        // `sonny upgrade`, or a failure, which never goes whole.
+        if let Some(shown) = self
+            .auto_update
+            .as_ref()
+            .and_then(auto_update::Watch::shown)
+        {
+            items.push(Item::new(Slot::Update, update_forms(&shown)));
+        }
         // How full the next round is, as what is left of its window: no
         // hue while there is room, then yellow, then red, and it never
         // goes once half is used.
@@ -26666,6 +26752,29 @@ impl App {
             items.push(item);
         }
         footer::lay(items, width)
+    }
+}
+
+/// What the footer says of auto update, long to short.
+fn update_forms(shown: &auto_update::Shown) -> Vec<Vec<Span<'static>>> {
+    match shown {
+        auto_update::Shown::Ready(version) => vec![
+            vec![Span::raw(format!("{version} ready · next window opens on it")).dim()],
+            vec![Span::raw(format!("{version} ready")).dim()],
+            Vec::new(),
+        ],
+        auto_update::Shown::Out(version) => vec![
+            vec![Span::raw(format!("{version} is out · sonny upgrade")).dim()],
+            vec![Span::raw(format!("{version} is out")).dim()],
+            Vec::new(),
+        ],
+        auto_update::Shown::Failed => vec![
+            vec![
+                Span::raw("Auto-update failed").fg(Color::Red),
+                Span::raw(" · sonny upgrade").dim(),
+            ],
+            vec![Span::raw("update failed").fg(Color::Red)],
+        ],
     }
 }
 
@@ -28930,6 +29039,7 @@ mod tests {
             send: None,
             draft: None,
             reopened: false,
+            updated_from: None,
             land: false,
             before: None,
             by_setting: false,

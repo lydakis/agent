@@ -275,6 +275,7 @@ impl Agent {
             send: None,
             draft: None,
             reopened: false,
+            updated_from: None,
             land: false,
             before: None,
             by_setting: false,

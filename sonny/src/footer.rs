@@ -35,6 +35,8 @@ pub enum Slot {
     /// What needs the person in the other projects, drawn `← ? N`: the
     /// arrow to **Projects** and the count, one item.
     Elsewhere,
+    /// Auto update: a new release ready or out, or a failure.
+    Update,
     /// The context while under half of it is used: good to know.
     RoomyContext,
     /// The context once half of it is used: it never goes.
@@ -49,12 +51,14 @@ impl Slot {
 
 /// The order things give way: each step takes that item to its next
 /// form, and a step for an item absent or at its last form is passed.
-const LADDER: [Slot; 13] = [
+const LADDER: [Slot; 15] = [
     Slot::Idle,
+    Slot::Update,
     Slot::Folded,
     Slot::Access,
     Slot::Place,
     Slot::RoomyContext,
+    Slot::Update,
     Slot::Place,
     Slot::LowContext,
     Slot::Place,
