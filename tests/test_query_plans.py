@@ -18,9 +18,11 @@ class QueryPlanTests(unittest.TestCase):
             with self.subTest(table=table):
                 self.assertIn(f'DELETE FROM {table} WHERE turn=?', queries)
         self.assertIn("DELETE FROM processes WHERE turn=? AND status!='running'", queries)
-        # Every filter and direction of a listing is planned.
+        # Every filter and direction of a listing is planned, with its
+        # records and without.
         bots = [q for q in queries if q.startswith('SELECT name,head,') and ' FROM bots WHERE name ' in q]
-        self.assertEqual(len(bots), 24)
+        self.assertEqual(len(bots), 48)
+        self.assertEqual(len([q for q in bots if ',settings,fallback,compaction_model' in q]), 24)
         self.assertTrue(any('name IN (SELECT value FROM json_each(?6))' in q for q in bots))
         self.assertTrue(any('running_turn IS NOT NULL AND closed_ms IS NULL ORDER BY name' in q
                             for q in bots))

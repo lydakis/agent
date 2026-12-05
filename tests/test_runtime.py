@@ -765,7 +765,8 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
             if 'thinking' in request:
                 assert request['thinking']['block_binding'] == {'prefix_mismatch_behavior': 'drop_block'}
             assert request['model'] in ('synthetic-claude', 'synthetic-claude-2', 'synthetic-claude-3',
-                                        'claude-opus-5-5', 'claude-opus-4-8') and request['stream']
+                                        'claude-opus-5-5', 'claude-opus-4-8',
+                                        *getattr(self.server, 'more_models', ())) and request['stream']
             # The API refuses blank text wherever a message holds it.
             if any(b['type'] == 'text' and not b['text'].strip()
                    for m in request['messages'] for b in m['content']):
