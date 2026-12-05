@@ -37,6 +37,10 @@ for arg in "\$@"; do
   case "\${arg}" in
     --target) skip_next=1; continue ;;
     --target=*|-target=*) continue ;;
+    # rustc asks aarch64 links for the Cortex-A53 erratum fix, which zig's
+    # linker front end refuses; the helper goes without it, as zig-built
+    # programs do.
+    -Wl,--fix-cortex-a53-843419|--fix-cortex-a53-843419) continue ;;
   esac
   args+=("\${arg}")
 done
