@@ -385,7 +385,9 @@ approval gate as a call that leaves the sandbox would; `memory` and
   draft afterwards publish nothing. `install.sh` checks the download's
   sha256 and, when `gh` is signed in, the attestation; it may run the
   system's package manager through `sudo` to install bubblewrap and
-  ripgrep.
+  ripgrep. `sonny upgrade` checks the same. Sonny's auto update, which
+  downloads with no one asking, takes only a release whose attestation
+  `gh` verified; without `gh` signed in it only says a release is out.
 - The Homebrew formulas build from source on the person's machine. The
   Linux tarballs are static builds and are not code-signed.
 - The repository has secret scanning, Dependabot alerts and Dependabot

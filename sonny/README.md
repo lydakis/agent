@@ -45,7 +45,7 @@ sonny upgrade
 
 Updates Homebrew, static, or nightly installs, seamlessly swaps the running daemon (running turns park and continue), updates companions, and reopens open Sonny windows in place with your unsent draft intact. See [upgrading](../docs/SONNY.md#upgrading).
 
-A release installer install also updates itself, as Claude Code does: a new release is downloaded in the background and the next window you open runs it (the footer says `0.12.3 ready · next window opens on it` meanwhile). A Homebrew install says `0.12.3 is out · sonny upgrade` instead. `[sonny] auto_update = false` turns it off. See [auto update](../docs/SONNY.md#auto-update).
+A release installer install also updates itself, as Claude Code does: a new release is downloaded in the background and the next window you open runs it (the footer says `0.12.3 ready · next window opens on it` meanwhile). It takes only a build whose GitHub attestation it could check, so it needs the GitHub CLI signed in; without it, and on a Homebrew install, the footer says `0.12.3 is out · sonny upgrade` instead. `[sonny] auto_update = false` turns it off. See [auto update](../docs/SONNY.md#auto-update).
 
 ### Nightly builds
 
