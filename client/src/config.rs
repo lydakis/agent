@@ -123,7 +123,7 @@
 //! region = "us-east-1"          # where it runs; unset, the AWS chain's region
 //! voice = "matthew"             # the voice it speaks in
 //! silence = "medium"            # how long a silence ends what you say: short, medium or long (1.5, 1.75, 2 s)
-//! profile = "voice"             # the profile the voice model is told, ~/.agents/agents/voice.md to edit
+//! profile = "voice"             # the profile the voice model is told, ~/.agents/voice/NAME.md, a folder's .agents/voice/NAME.md first
 //! [sonny.sources.slack]         # what Sonny's lookout runs for news
 //! command = "~/bin/slack-poll"  # run with sh -c; each line it prints is one event
 //! every = "1m"                  # how long after it exits it runs again

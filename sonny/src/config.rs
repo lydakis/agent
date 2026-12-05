@@ -557,7 +557,7 @@ pub const SETTINGS: &[Setting] = &[
         group: "",
         name: "voice profile",
         label: "",
-        about: "the profile the voice model is told, found as every profile is: the folder's `.agents/agents/NAME.md`, else `~/.agents/agents/NAME.md`, else Sonny's own `voice`; read as `/voice` starts",
+        about: "the profile the voice model is told, the folder's `.agents/voice/NAME.md`, else `~/.agents/voice/NAME.md`, else Sonny's own `voice`; read as `/voice` starts",
         values: &[],
         default: "voice",
     },
