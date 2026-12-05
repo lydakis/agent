@@ -101,6 +101,17 @@ impl State {
             let _ = std::fs::remove_file(&made);
         }
     }
+
+    /// `version` downloaded whole: the next window opens on it, and a
+    /// failure of it or of an older release is behind it.
+    fn stage(&mut self, version: &str) {
+        if (self.failed.as_ref())
+            .is_some_and(|failed| update::is_newer(&failed.version, version) != Some(true))
+        {
+            self.failed = None;
+        }
+        self.staged = Some(version.to_owned());
+    }
 }
 
 /// The state changed by `change`, by one holding the update lock.
@@ -194,7 +205,7 @@ fn stage(lock: &Lock, prefix: &Path, os: &str, arch: &str) -> Result<(), String>
         return Err(detail);
     }
     println!("{latest} is ready; the next window opens on it");
-    state.staged = Some(latest);
+    state.stage(&latest);
     state.write();
     Ok(())
 }
@@ -203,7 +214,7 @@ fn stage(lock: &Lock, prefix: &Path, os: &str, arch: &str) -> Result<(), String>
 /// `version`: the next window opens on it, as on one the check unpacked.
 pub(crate) fn staged(version: &str) {
     let mut state = State::read();
-    state.staged = Some(version.to_owned());
+    state.stage(version);
     state.write();
 }
 
@@ -339,6 +350,9 @@ pub struct Watch {
     /// Whether auto update is on, read at the first tick rather than at
     /// the window's start.
     enabled: Option<bool>,
+    /// The config file's time when `enabled` was last read: `/config`
+    /// may turn auto update on or off in a window already open.
+    config_read: Option<SystemTime>,
     /// The state file's time when last read.
     read: Option<SystemTime>,
     state: State,
@@ -359,6 +373,7 @@ impl Watch {
         Some(Watch {
             program: crate::skills::opt_path(&real),
             enabled: None,
+            config_read: None,
             read: None,
             state: State::default(),
             looked: None,
@@ -368,12 +383,26 @@ impl Watch {
 
     /// Done about once a second, off the drawing: one look at the state
     /// file's time, read again when it changed, and once a minute one at
-    /// the stamp's. Whether what the footer says changed.
+    /// the config's (the setting read again when it changed) and the
+    /// stamp's. Whether what the footer says changed.
     pub fn tick(&mut self) -> bool {
-        if !*self.enabled.get_or_insert_with(enabled) {
-            return false;
-        }
         let mut changed = false;
+        let look = self.looked.is_none_or(|at| at.elapsed() >= LOOK);
+        if look {
+            self.looked = Some(Instant::now());
+            let modified = agent_client::config::path()
+                .and_then(|file| std::fs::metadata(file).ok())
+                .and_then(|m| m.modified().ok());
+            if self.enabled.is_none() || modified != self.config_read {
+                self.config_read = modified;
+                let before = self.shown();
+                self.enabled = Some(enabled());
+                changed = self.shown() != before;
+            }
+        }
+        if self.enabled != Some(true) {
+            return changed;
+        }
         let modified = state_file()
             .and_then(|file| std::fs::metadata(file).ok())
             .and_then(|m| m.modified().ok());
@@ -381,18 +410,15 @@ impl Watch {
             self.read = modified;
             let before = shown(&self.state, VERSION);
             self.state = State::read();
-            changed = shown(&self.state, VERSION) != before;
+            changed |= shown(&self.state, VERSION) != before;
         }
         if let Some(check) = &mut self.check
             && !matches!(check.try_wait(), Ok(None))
         {
             self.check = None;
         }
-        if self.looked.is_none_or(|at| at.elapsed() >= LOOK) {
-            self.looked = Some(Instant::now());
-            if self.check.is_none() && due(SystemTime::now()) {
-                self.check = start(&self.program);
-            }
+        if look && self.check.is_none() && due(SystemTime::now()) {
+            self.check = start(&self.program);
         }
         changed
     }
@@ -562,6 +588,16 @@ mod tests {
             shown(&state(Some("0.12.4"), None, Some("0.12.3")), "0.12.2"),
             Some(Shown::Failed)
         );
+    }
+
+    #[test]
+    fn a_release_downloaded_whole_puts_a_failure_of_it_or_older_behind() {
+        for (failed, kept) in [("0.12.2", false), ("0.12.3", false), ("0.12.4", true)] {
+            let mut staging = state(None, None, Some(failed));
+            staging.stage("0.12.3");
+            assert_eq!(staging.staged.as_deref(), Some("0.12.3"));
+            assert_eq!(staging.failed.is_some(), kept, "{failed}");
+        }
     }
 
     #[test]
