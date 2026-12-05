@@ -31,40 +31,27 @@ impl Agent {
     /// Its mark says idle; any other state is said in words too, before
     /// the folder.
     fn about(state: &str, folder: Option<&str>) -> String {
-        let state = Some(state).filter(|state| *state != crate::started::IDLE);
+        let state = Some(state).filter(|state| *state != crate::status::IDLE);
         (state.into_iter().chain(folder))
             .collect::<Vec<_>>()
             .join(" · ")
     }
 }
 
-/// What a `bots` row says its agent is doing, as `/status` reads it: needs
-/// you while it `waits` on the person; else held on a cause, waiting,
-/// rate limited, retrying or working while a turn runs; an ended one as its end
-/// did; one never run starting.
-fn state(bot: &Value, waits: bool) -> String {
-    if waits {
-        return "needs you".to_owned();
-    }
-    let blocked = &bot["waiting_on"]["blocked"];
-    if blocked.is_object() {
-        let code = blocked["code"].as_str().unwrap_or("");
-        let (what, _) = crate::status::held_cause(code, blocked["detail"].as_str());
-        return format!("{}{what}", crate::status::HELD);
-    }
-    match (bot["running_turn"].is_null(), bot["status"].as_str()) {
-        // A call a reviewer weighs waits on no one here.
-        (false, Some("waiting")) if bot["waiting_on"]["approval"] == true => {
-            "waiting on its reviewer".to_owned()
-        }
-        (false, Some("waiting")) => "waiting".to_owned(),
-        (false, Some("paced")) => crate::status::waits_out(&bot["waiting_on"]),
-        (false, _) => "working".to_owned(),
-        (true, _) => match &bot["last"] {
-            Value::Null => "starting".to_owned(),
-            last => crate::started::state(last),
-        },
-    }
+/// What a `bots` row says its agent is doing, as every surface says it
+/// ([`crate::status::state`]): needs you while it `waits` on the person,
+/// done once closed, and an agent it waits on named as `name` names it,
+/// at `now` in milliseconds.
+fn state(bot: &Value, waits: bool, now: u64, name: &dyn Fn(&str) -> String) -> String {
+    let (turn, closed) = crate::status::Turn::of(bot);
+    let beside = crate::status::Beside {
+        needs_you: waits,
+        listed: true,
+        done: closed,
+        now,
+        name,
+    };
+    crate::status::state(&turn, &beside).word
 }
 
 pub struct Picker {
@@ -110,6 +97,17 @@ pub fn listed(
             _ => 3,
         }
     };
+    // An agent one waits on is named as `/status` names it: short in this
+    // window's project, whole outside it.
+    let (here, lead) = match home.as_deref().and_then(|home| home.strip_suffix('.')) {
+        Some(here) => match crate::project::is_lead(current) {
+            true => (here.to_owned(), current.to_owned()),
+            false => (here.to_owned(), format!("{here}.lead")),
+        },
+        None => (String::new(), current.to_owned()),
+    };
+    let named = |bot: &str| crate::short(bot, &here, &lead);
+    let now = crate::home::now_ms() as u64;
     let mut rows: Vec<(u8, bool, &str, &Value)> = (bots.iter())
         // Side chats go once idle; they are never switched to, nor
         // Sonny's own bots, nor a workflow's workers.
@@ -125,7 +123,7 @@ pub fn listed(
     let agents: Vec<Agent> = rows
         .into_iter()
         .map(|(rank, _, name, bot)| {
-            let state = state(bot, waits(name));
+            let state = state(bot, waits(name), now, &named);
             // Another project's folder tells it apart; this project's
             // are this folder or its copies, which say nothing more.
             let folder = (bot["workspace"].as_str())
@@ -227,7 +225,7 @@ impl Picker {
         else {
             return;
         };
-        agent.state = "needs you".to_owned();
+        agent.state = crate::status::NEEDS_YOU.to_owned();
         agent.about = Agent::about(&agent.state, agent.folder.as_deref());
     }
 

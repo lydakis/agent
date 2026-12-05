@@ -2056,52 +2056,6 @@ async fn read_status_of(
                 last.and_then(|last| last.finished_ms),
             ),
         };
-        let waiting_on = match running {
-            true => &bot.waiting_on,
-            false => &Value::Null,
-        };
-        // A turn held on a cause, parked on its call or in line, says so.
-        let blocked = &bot.waiting_on["blocked"];
-        let blocked_on = blocked.is_object().then(|| {
-            status::held_cause(
-                blocked["code"].as_str().unwrap_or(""),
-                blocked["detail"].as_str(),
-            )
-            .0
-        });
-        let state = match (running, ran_status) {
-            _ if let Some(what) = &blocked_on => format!("{}{what}", status::HELD),
-            // A call a reviewer weighs waits on no one here.
-            (true, Some("waiting")) if waiting_on["approval"] == true => {
-                match held {
-                    Ok(_) => "waiting on its reviewer".into(),
-                    // Unlisted, the call may be the person's.
-                    Err(_) => "needs you".into(),
-                }
-            }
-            (true, Some("waiting")) => {
-                let on: Vec<String> = waiting_on["handles"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(calls::handle_bot)
-                    .map(|b| short(&b, &project, &lead))
-                    .collect();
-                format!("waiting on {}", on.join(", "))
-            }
-            (true, Some("paced")) => status::paced(waiting_on, now),
-            (true, _) => "working".into(),
-            (false, Some("completed")) => started::IDLE.into(),
-            (false, Some("failed"))
-                if last.and_then(|last| last.error.as_deref()) == Some(EMPTY) =>
-            {
-                started::QUIET.into()
-            }
-            (false, Some("interrupted")) => started::INTERRUPTED.into(),
-            (false, Some(other)) => other.to_owned(),
-            (false, None) => "idle".into(),
-        };
         // A running turn counts on from its start; one that ended
         // shows how long it took.
         let (at, seconds) = match running {
@@ -2164,15 +2118,25 @@ async fn read_status_of(
         if let Some(ask) = &ask {
             step = format!("asks: {}", first_line(&ask.question));
         }
-        let state = match needs.waits(name) || asking == Some(true) {
-            true => "needs you".to_owned(),
-            false => state,
-        };
-        let state = match resolved && !running {
-            true => started::DONE.to_owned(),
-            false => state,
-        };
-        let group = status::group(&state, running, ask.is_some(), resolved);
+        // Its state as every surface says it: from its turn as the
+        // listing has it, and what is known beside it here.
+        let status::State {
+            word: state, group, ..
+        } = status::state(
+            &status::Turn {
+                running,
+                status: bot.status.as_deref(),
+                waiting_on: &bot.waiting_on,
+                last: last.map(|last| (last.status.as_str(), last.error.as_deref())),
+            },
+            &status::Beside {
+                needs_you: needs.waits(name) || asking == Some(true) || ask.is_some(),
+                listed: held.is_ok(),
+                done: resolved,
+                now,
+                name: &|bot: &str| short(bot, &project, &lead),
+            },
+        );
         let place = match view.places.get(name) {
             Some((tab, Some((side, other)))) => {
                 format!("tab {tab}, {side} {}", short(other, &project, &lead))
@@ -4722,7 +4686,7 @@ async fn run() -> Result<bool, String> {
         let _ = wipe(&mut terminal);
         let_screen_go();
     }
-    report_status("clear", &name);
+    report_status("clear", "", &name);
     // The person quit: nothing comes back in this terminal. A `/switch`
     // or an upgrade goes on in it and says its own command.
     if result.is_ok() && app.switch_to.is_none() && app.reopen_on.is_none() {
@@ -4919,8 +4883,8 @@ impl Kept {
 /// on a done row.
 fn done_line() -> Line<'static> {
     Line::from(vec![
-        status::mark(started::DONE),
-        Span::raw(started::DONE).dim(),
+        status::mark(status::DONE),
+        Span::raw(status::DONE).dim(),
     ])
 }
 
@@ -5306,11 +5270,37 @@ fn resolves(name: &str) -> bool {
     name == resolved::TOOL || name == served::REMOVE
 }
 
+/// The word a window's title says of its agent as it rests, from the
+/// turn that ended (a `turn_finished` event's data, or a listed turn),
+/// as every surface says it.
+fn rested_word(ended: &Value) -> String {
+    let beside = status::Beside {
+        needs_you: false,
+        listed: true,
+        done: false,
+        now: 0,
+        name: &|bot: &str| bot.to_owned(),
+    };
+    let turn = status::Turn {
+        running: false,
+        status: None,
+        waiting_on: &Value::Null,
+        // A window on an agent that never ran: it is starting.
+        last: (!ended.is_null()).then(|| {
+            (
+                ended["status"].as_str().unwrap_or(""),
+                ended["error"].as_str(),
+            )
+        }),
+    };
+    status::state(&turn, &beside).word
+}
+
 /// Program status (OSC 7501), so a terminal or multiplexer that reads it
 /// (Ghostty, Rex, cmux) can mark this pane working, blocked or done; and
 /// the same to Herdr, which takes it from its own CLI instead. `asking`
 /// is blocked on the person's answer, not their approval.
-fn report_status(state: &str, bot: &str) {
+fn report_status(state: &str, word: &str, bot: &str) {
     use base64::Engine;
     // A side chat borrows its agent's pane, which keeps saying what the
     // agent itself is doing.
@@ -5342,20 +5332,11 @@ fn report_status(state: &str, bot: &str) {
     let mut stdout = std::io::stdout();
     let _ = write!(stdout, "\x1b]7501;{body}\x1b\\");
     // The terminal title, which Rex shows on the block: the bot's name in
-    // its project, and what it is doing.
+    // its project, and what it is doing, in its state's word.
     let name = bot.split_once('.').map_or(bot, |(_, name)| name);
-    let doing = match state {
-        "blocked" | "asking" => "needs you",
-        "error" => "failed",
-        // A turn that ended, seen or not yet: it rests.
-        "done" => started::IDLE,
-        "clear" => "",
-        other => other,
-    };
-    let title = if doing.is_empty() {
-        String::new()
-    } else {
-        format!("{name} · {doing}")
+    let title = match word {
+        "" => String::new(),
+        word => format!("{name} · {word}"),
     };
     let _ = write!(stdout, "\x1b]2;{title}\x07");
     let _ = stdout.flush();
@@ -6138,6 +6119,9 @@ struct TasksAsked {
     heads: HashMap<String, i64>,
     /// The tasks that waited on the person when last read.
     waited: std::collections::HashSet<String>,
+    /// The window's project and lead, which name an agent a task waits on.
+    project: String,
+    lead: String,
 }
 
 /// What that read found.
@@ -6172,7 +6156,23 @@ impl TasksAsked {
             mut seen,
             heads,
             waited,
+            project,
+            lead,
         } = self;
+        // A task's state as every surface says it, from its record, at
+        // the time of this pass.
+        let now = home::now_ms() as u64;
+        let waited_on = |bot: &str| short(bot, &project, &lead);
+        let say = |read: &(Value, Value), needs_you: bool, listed: bool, done: bool| {
+            let beside = status::Beside {
+                needs_you,
+                listed,
+                done,
+                now,
+                name: &waited_on,
+            };
+            status::state(&task_turn(read), &beside).word
+        };
         let mut came = TasksRead {
             named,
             seen: Vec::new(),
@@ -6190,10 +6190,13 @@ impl TasksAsked {
         if let Some(Ok(held)) = &held {
             waiting.held(held.clone(), |_| true);
         }
+        let listed = matches!(held, Some(Ok(_)));
         for bot in others {
-            let state = match task_turn_at(&client, &bot).await {
-                Ok((turn, _, closed)) => {
-                    let state = started::state(&turn);
+            let state = match task_read(&client, &bot).await {
+                Ok((turn, _, closed, record)) => {
+                    let read = (record, turn);
+                    let state = say(&read, false, listed, false);
+                    let turn = &read.1;
                     if let (true, Some(last)) = (started::settled(&state), turn["turn"].as_i64()) {
                         let seen = match seen.get(&bot) {
                             Some((at, seen)) if *at == last => Some(seen.clone()),
@@ -6211,11 +6214,11 @@ impl TasksAsked {
                         }
                     }
                     match waiting.waits(&bot) {
-                        true => "needs you".to_owned(),
+                        true => say(&read, true, listed, false),
                         false => state,
                     }
                 }
-                Err(error) if error.code == "bot_not_found" => "removed".to_owned(),
+                Err(error) if error.code == "bot_not_found" => status::REMOVED.to_owned(),
                 Err(_) => continue,
             };
             came.set_states.push((bot, state));
@@ -6235,9 +6238,11 @@ impl TasksAsked {
         for bot in bots {
             // Closed, by itself or its lead, since its newest turn: done.
             let mut done = false;
-            let state = match task_turn_at(&client, &bot).await {
-                Ok((turn, head, closed)) => {
-                    let state = started::state(&turn);
+            let state = match task_read(&client, &bot).await {
+                Ok((turn, head, closed, record)) => {
+                    let task = (record, turn);
+                    let state = say(&task, false, held.is_ok(), false);
+                    let turn = &task.1;
                     // A running task may ask and go on working: read again
                     // now and then, once its history grew since.
                     if !started::settled(&state)
@@ -6284,15 +6289,14 @@ impl TasksAsked {
                     // One not read again this pass waits on what it asked.
                     let waits =
                         needs.waits(&bot) || (!asked.contains(&bot) && waited.contains(&bot));
-                    match (waits, done) {
-                        (true, _) => "needs you".to_owned(),
-                        (false, true) => started::DONE.to_owned(),
-                        _ => state,
+                    match waits || done {
+                        true => say(&task, waits, held.is_ok(), done),
+                        false => state,
                     }
                 }
                 Err(error) if error.code == "bot_not_found" => {
                     removed.push(bot.clone());
-                    "removed".to_owned()
+                    status::REMOVED.to_owned()
                 }
                 // Not read this time: it stays as it was.
                 Err(_) => continue,
@@ -6678,6 +6682,40 @@ async fn task_turn_at(
     client: &Client,
     bot: &str,
 ) -> Result<(Value, Option<i64>, bool), agent_client::Error> {
+    task_read(client, bot)
+        .await
+        .map(|(turn, head, closed, _)| (turn, head, closed))
+}
+
+/// A task's turn as [`task_read`] read it, for its state: what its
+/// turn waits on from its record, and whether it runs and how it ended
+/// from the turn it works on or last ran (null for none).
+fn task_turn(read: &(Value, Value)) -> status::Turn<'_> {
+    let (record, turn) = read;
+    let running = !record["running_turn"].is_null()
+        || matches!(
+            turn["status"].as_str(),
+            Some("running" | "taken" | "waiting" | "paced")
+        );
+    status::Turn {
+        running,
+        status: record["status"].as_str(),
+        waiting_on: &record["waiting_on"],
+        last: (!running && !turn.is_null()).then(|| {
+            (
+                turn["status"].as_str().unwrap_or(""),
+                turn["error"].as_str(),
+            )
+        }),
+    }
+}
+
+/// What [`task_turn_at`] reads, and the agent's record it read it from,
+/// whose turn says its state ([`task_turn`]).
+async fn task_read(
+    client: &Client,
+    bot: &str,
+) -> Result<(Value, Option<i64>, bool, Value), agent_client::Error> {
     let record = client.request("inspect", json!({"bot": bot})).await?;
     let turn = active_turn(client, bot, record["running_turn"].as_i64(), None).await?;
     let closed = resolved::closed(&record);
@@ -6685,6 +6723,7 @@ async fn task_turn_at(
         with_error(client, turn).await,
         record["head"].as_i64(),
         closed,
+        record,
     ))
 }
 
@@ -7115,10 +7154,10 @@ struct App {
     /// Calls waiting on the person, as `approvals` lists them.
     approvals: Vec<Value>,
     /// How the agent's last turn ended, as it rests between turns: `idle`,
-    /// `done` or `error`; none until known.
-    rest: Option<&'static str>,
+    /// `done` or `error`, and its state's word; none until known.
+    rest: Option<(&'static str, String)>,
     /// What the multiplexer was last told of the agent ([`App::tab_status`]).
-    told: Option<&'static str>,
+    told: Option<(&'static str, String)>,
     /// Calls of the bots below this window waiting on the person, as
     /// `approvals` lists them, each with its `bot`: its tasks', and those
     /// of the leads it follows and theirs. Answered here after its own.
@@ -8167,7 +8206,7 @@ fn room_for(
         project: project.to_owned(),
         mine: lineage.iter().chain(doing.keys()).cloned().collect(),
         keep: (doing.iter())
-            .filter(|(_, doing)| matches!(**doing, "needs you" | "failed"))
+            .filter(|(_, doing)| matches!(**doing, status::NEEDS_YOU | status::FAILED))
             .map(|(bot, _)| bot.clone())
             .collect(),
         used: Arc::new(used::when),
@@ -8463,7 +8502,7 @@ impl Naming {
             .or_else(|| bots.first())
             .copied()?;
         let mut name = format!("{} · {}", self.named(first), self.doing[first]);
-        for state in ["needs you", "working"] {
+        for state in [status::NEEDS_YOU, status::WORKING] {
             let others = bots
                 .iter()
                 .filter(|b| **b != first && self.doing.get(**b) == Some(&state))
@@ -8606,7 +8645,7 @@ impl Fleet {
         fleet.layout.send(move |layout| layout.adopt_own(&own));
         // Read now, so `/status` has where each task sits when it opens.
         let _ = fleet.layout.places();
-        fleet.doing(lead, "idle");
+        fleet.doing(lead, status::IDLE);
         fleet.reconcile().await;
         Some(fleet)
     }
@@ -8727,10 +8766,10 @@ impl Fleet {
                 && self
                     .doing
                     .get(name)
-                    .is_none_or(|doing| matches!(*doing, "working" | "needs you"))
+                    .is_none_or(|doing| matches!(*doing, status::WORKING | status::NEEDS_YOU))
             {
-                self.activity.insert(name.to_owned(), "idle");
-                self.doing.insert(name.to_owned(), "idle");
+                self.activity.insert(name.to_owned(), status::IDLE);
+                self.doing.insert(name.to_owned(), status::IDLE);
             }
             // A turn that ended while away ends what its events left
             // unsure: its history, read below, says.
@@ -8897,7 +8936,7 @@ impl Fleet {
     /// closed by itself in that turn, or closed since, with no turn of its
     /// opening it again, as `/status` files it.
     fn open_ask(&self, bot: &str, seen: needs::Seen) -> Option<asks::Ask> {
-        let running = self.activity.get(bot) == Some(&"working");
+        let running = self.activity.get(bot) == Some(&status::WORKING);
         seen.open(self.closed.contains(bot), running)
     }
 
@@ -9042,13 +9081,13 @@ impl Fleet {
     /// row.
     fn show(&mut self, bot: &str, tell: bool) {
         if !self.windows.lock().is_ok_and(|mut windows| windows.every()) {
-            self.doing(bot, "working");
+            self.doing(bot, status::WORKING);
             return;
         }
         let needs = self.needs.waits(bot);
         let doing = match needs {
-            true => "needs you",
-            false => "working",
+            true => status::NEEDS_YOU,
+            false => status::WORKING,
         };
         let (command, name) = self.window(bot, doing);
         let (bot_name, home, here) = (
@@ -9087,7 +9126,7 @@ impl Fleet {
                 let _ = told.send(Told::Line(said));
             }
         });
-        self.doing(bot, "working");
+        self.doing(bot, status::WORKING);
     }
 
     /// Bring the task's own tab into view in the multiplexer, as the
@@ -9096,7 +9135,7 @@ impl Fleet {
     /// now, as `task_tabs = "asked"` opens a task's tab when the person
     /// asks. With none, `beside` opens it in the pane, else says so.
     fn go_to(&mut self, bot: &str, beside: bool) {
-        let doing = self.doing.get(bot).copied().unwrap_or("idle");
+        let doing = self.doing.get(bot).copied().unwrap_or(status::IDLE);
         let (command, name) = self.window(bot, doing);
         let (windows, mut room) = self.room();
         let task = bot != self.lead && self.lineage.contains(bot);
@@ -9257,7 +9296,7 @@ impl Fleet {
     /// closes itself once the person looks away from it.
     fn resolved(&mut self, task: &str) {
         if self.lineage.contains(task)
-            && self.activity.get(task) != Some(&"working")
+            && self.activity.get(task) != Some(&status::WORKING)
             && !self.needs.holds(task)
         {
             // Resolved, a question it left open waits on nobody.
@@ -9306,7 +9345,7 @@ impl Fleet {
             return;
         };
         let doing = match self.needs.waits(bot) {
-            true => "needs you",
+            true => status::NEEDS_YOU,
             false => activity,
         };
         if self.doing.get(bot) != Some(&doing) {
@@ -9317,19 +9356,19 @@ impl Fleet {
                 _ if !ring => None,
                 // The lead's own questions end its turn, which its view
                 // rings for; its calls held for the person ring here.
-                "needs you" if bot == self.lead && !self.needs.holds(bot) => None,
+                status::NEEDS_YOU if bot == self.lead && !self.needs.holds(bot) => None,
                 // In zen the lead breaks through with a question alone.
-                _ if self.zen && !(bot == self.lead && doing == "needs you") => None,
+                _ if self.zen && !(bot == self.lead && doing == status::NEEDS_YOU) => None,
                 // The lead's view rings for its own ends: only it knows
                 // whether a turn the lookout started said anything.
-                started::IDLE if bot == self.lead => None,
-                started::IDLE => Some((sound::Alert::TaskDone, format!("{short} finished"))),
-                started::QUIET => Some((
+                status::IDLE if bot == self.lead => None,
+                status::IDLE => Some((sound::Alert::TaskDone, format!("{short} finished"))),
+                status::QUIET => Some((
                     sound::Alert::TaskDone,
                     format!("{short} finished, no reply"),
                 )),
-                "failed" => Some((sound::Alert::Failed, format!("{short} failed"))),
-                "needs you" => Some((sound::Alert::NeedsYou, format!("{short} needs you"))),
+                status::FAILED => Some((sound::Alert::Failed, format!("{short} failed"))),
+                status::NEEDS_YOU => Some((sound::Alert::NeedsYou, format!("{short} needs you"))),
                 _ => None,
             };
             self.alerts.extend(alert);
@@ -9393,7 +9432,7 @@ impl Fleet {
                 "closed" => {
                     self.closed.insert(bot.to_owned());
                     // At rest, it is done: what it asked waits on nobody.
-                    if self.activity.get(bot) != Some(&"working") {
+                    if self.activity.get(bot) != Some(&status::WORKING) {
                         self.needs.asked(bot, None);
                         let waits = self.needs.waits(bot);
                         self.settle(bot, waits);
@@ -9402,21 +9441,21 @@ impl Fleet {
                 "accepted" => {
                     self.closed.remove(bot);
                     if bot == self.lead {
-                        self.doing(bot, "working");
+                        self.doing(bot, status::WORKING);
                     }
                 }
                 "turn_finished" => {
                     self.doing(
                         bot,
                         match data["status"].as_str() {
-                            Some("completed") => started::IDLE,
+                            Some("completed") => status::IDLE,
                             // A lead says nothing to news by design.
                             Some("failed") if data["error"] == EMPTY && bot == self.lead => {
-                                started::IDLE
+                                status::IDLE
                             }
-                            Some("failed") if data["error"] == EMPTY => started::QUIET,
-                            Some("interrupted") => started::INTERRUPTED,
-                            _ => "failed",
+                            Some("failed") if data["error"] == EMPTY => status::QUIET,
+                            Some("interrupted") => status::INTERRUPTED,
+                            _ => status::FAILED,
                         },
                     );
                     // A task that resolved itself in the turn it finished.
@@ -9927,7 +9966,7 @@ impl App {
             // opened again on an agent whose turn failed still says so, and
             // keeps its place among the lead's windows.
             // A model that said nothing is no failure, as live.
-            let (failed, ended) = match self.task_turn_at(&self.bot).await {
+            let (failed, ended, rests) = match self.task_turn_at(&self.bot).await {
                 Ok((last, _, closed)) => {
                     self.own_closed = closed;
                     (
@@ -9935,11 +9974,12 @@ impl App {
                         (last["status"] == "completed" || last["error"] == EMPTY)
                             .then(|| last["turn"].as_i64())
                             .flatten(),
+                        rested_word(&last),
                     )
                 }
-                Err(_) => (false, None),
+                Err(_) => (false, None, rested_word(&json!({}))),
             };
-            self.rest = Some(if failed { "error" } else { "idle" });
+            self.rest = Some((if failed { "error" } else { "idle" }, rests));
             self.rested(ended);
         }
         self.configure();
@@ -12097,7 +12137,7 @@ impl App {
             bot,
             name,
             title: arguments["title"].as_str().unwrap_or("").trim().to_owned(),
-            state: "starting".into(),
+            state: status::STARTING.into(),
         };
         // Its name opens it at once, where it was drawn before it was made.
         self.names.get_mut().learn(task.bot.clone(), true);
@@ -12204,7 +12244,7 @@ impl App {
             .find(|task| task.bot == bot)
             .map(|task| task.state.clone())
             .or_else(|| self.set_states.get(bot).cloned())
-            .unwrap_or_else(|| "working".to_owned())
+            .unwrap_or_else(|| status::WORKING.to_owned())
     }
 
     /// The `└` row `at` and the buttons on it that open each agent it names.
@@ -12559,6 +12599,7 @@ impl App {
             .cloned()
             .collect();
         others.sort();
+        let scope = self.scope();
         let asked = TasksAsked {
             client: self.client.clone(),
             all,
@@ -12575,6 +12616,8 @@ impl App {
             bots,
             others,
             named,
+            project: scope.project,
+            lead: scope.lead,
         };
         // Applied at the next look-round, which draws anyway: a read
         // repeated every few seconds draws no frame of its own.
@@ -16541,12 +16584,15 @@ impl App {
                 if status == "completed" && !quiet && turn.is_some() && turn == self.yours {
                     self.suggest();
                 }
-                self.rest = Some(match status {
-                    _ if quiet => "idle",
-                    "completed" => "done",
-                    "interrupted" => "idle",
-                    _ => "error",
-                });
+                self.rest = Some((
+                    match status {
+                        _ if quiet => "idle",
+                        "completed" => "done",
+                        "interrupted" => "idle",
+                        _ => "error",
+                    },
+                    rested_word(data),
+                ));
                 self.configure();
                 // Only this view knows whether the turn said anything, so it
                 // rings for the end of every turn of its own; the project's
@@ -24720,15 +24766,33 @@ impl App {
     /// too, else a turn running (`working`), else how its last turn ended.
     /// An approval or a question answered in another window clears here as
     /// the daemon says so, and the tab with it.
-    fn tab_status(&self) -> Option<&'static str> {
+    /// With it, the word its window's title says, as every surface says
+    /// it ([`status::state`]).
+    fn tab_status(&self) -> Option<(&'static str, String)> {
+        let say = |needs_you: bool| {
+            let beside = status::Beside {
+                needs_you,
+                listed: true,
+                done: false,
+                now: 0,
+                name: &|bot: &str| bot.to_owned(),
+            };
+            let turn = status::Turn {
+                running: true,
+                status: None,
+                waiting_on: &Value::Null,
+                last: None,
+            };
+            status::state(&turn, &beside).word
+        };
         if !self.approvals.is_empty() {
-            Some("blocked")
+            Some(("blocked", say(true)))
         } else if !self.asks.is_empty() {
-            Some("asking")
+            Some(("asking", say(true)))
         } else if self.running.is_some() {
-            Some("working")
+            Some(("working", say(false)))
         } else {
-            self.rest
+            self.rest.clone()
         }
     }
 
@@ -24736,10 +24800,10 @@ impl App {
     fn tell_status(&mut self) {
         let status = self.tab_status();
         if status != self.told
-            && let Some(status) = status
+            && let Some((status, word)) = status.clone()
         {
-            self.told = Some(status);
-            report_status(status, &self.bot);
+            self.told = Some((status, word.clone()));
+            report_status(status, &word, &self.bot);
         }
     }
 
@@ -26567,7 +26631,7 @@ impl App {
         pulse.see(waiting, Instant::now());
         self.needs_pulse.set(pulse);
         if waiting > 0 {
-            let mut forms = footer::count(status::sign("needs you"), waiting, false);
+            let mut forms = footer::count(status::Group::NeedsYou.state().sign(), waiting, false);
             if pulse.on(Instant::now()) {
                 forms.iter_mut().flatten().for_each(footer::beat);
             }
@@ -26611,18 +26675,18 @@ impl App {
         // `/status` lists both.
         let failed = counts.failed + self.failed;
         if failed > 0 {
-            let forms = footer::count(status::sign("failed"), failed, false);
+            let forms = footer::count(status::Group::Failed.state().sign(), failed, false);
             items.push(Item::new(Slot::Failed, forms).opens("status"));
         }
         if working > 0 {
-            let forms = footer::count(status::sign("working"), working, true);
+            let forms = footer::count(status::Group::Working.state().sign(), working, true);
             items.push(Item::new(Slot::Working, forms).opens("status"));
         }
         // At rest, they may be given work. What is done, and what runs in
         // the background while healthy, ask nothing of the person: /status
         // and /background list them.
         if counts.idle > 0 {
-            let forms = footer::count(status::sign(started::IDLE), counts.idle, true);
+            let forms = footer::count(status::Group::Idle.state().sign(), counts.idle, true);
             items.push(Item::new(Slot::Idle, forms).opens("status"));
         }
         // What needs the person in the other projects, as `← ? N`: the
@@ -26634,7 +26698,7 @@ impl App {
         pulse.see(elsewhere, Instant::now());
         self.elsewhere_pulse.set(pulse);
         if elsewhere > 0 {
-            let mut forms = footer::count(status::sign("needs you"), elsewhere, true);
+            let mut forms = footer::count(status::Group::NeedsYou.state().sign(), elsewhere, true);
             if pulse.on(Instant::now()) {
                 footer::beat(&mut forms[0][0]);
             }
@@ -26936,13 +27000,19 @@ fn hint_agents(
 /// Whether `said` on a `/status` row leads to an agent: `waiting on fix,
 /// docs`, and the window a task's sits beside, `tab 2, right of fix`.
 fn status_named_after(said: &str) -> bool {
-    let sides = ["waiting on ", "right of ", "left of ", "above ", "below "];
+    let sides = [
+        status::WAITING_ON,
+        "right of ",
+        "left of ",
+        "above ",
+        "below ",
+    ];
     if sides.iter().any(|side| said.ends_with(side)) {
         return true;
     }
     // A name after another the row waits on.
-    said.rfind("waiting on ").is_some_and(|at| {
-        let list = &said[at + "waiting on ".len()..];
+    said.rfind(status::WAITING_ON).is_some_and(|at| {
+        let list = &said[at + status::WAITING_ON.len()..];
         list.ends_with(", ")
             && (list.split(", ").filter(|name| !name.is_empty())).all(|name| {
                 name.chars()
@@ -27048,15 +27118,15 @@ fn picks_in_order(
 /// A folding group's name in its heading's button.
 fn group_id(group: status::Group) -> &'static str {
     match group {
-        status::Group::Idle => "idle",
-        _ => "done",
+        status::Group::Idle => status::Group::Idle.key(),
+        _ => status::Group::Done.key(),
     }
 }
 
 fn group_of(id: &str) -> status::Group {
-    match id {
-        "idle" => status::Group::Idle,
-        _ => status::Group::Done,
+    match id == status::Group::Idle.key() {
+        true => status::Group::Idle,
+        false => status::Group::Done,
     }
 }
 
@@ -29953,7 +30023,9 @@ mod tests {
         );
         let row = |bot: &str| read.rows.iter().find(|row| row.bot == bot).unwrap();
         assert_eq!(row("shop.done").group.key(), "done");
-        assert_eq!(row("shop.new").group.key(), "idle");
+        // One that never ran is starting, at work (the States table).
+        assert_eq!(row("shop.new").state, "starting");
+        assert_eq!(row("shop.new").group.key(), "working");
         assert_eq!(row("shop.noted").profile, "reviewer");
         assert_eq!(row("shop.new").profile, "");
         std::fs::remove_dir_all(dir).unwrap();
@@ -30666,7 +30738,8 @@ mod tests {
         let (client, events) = daemon_with_events(json!({}), move |asked| {
             match asked["op"].as_str().unwrap_or_default() {
                 "bots" => json!({"bots": [
-                    {"name": "shop.lead", "bot_id": 1, "head": 1, "running_turn": null},
+                    {"name": "shop.lead", "bot_id": 1, "head": 1, "running_turn": null,
+                        "last": {"turn": 1, "status": "completed"}},
                     {"name": "shop.fix", "bot_id": 2, "head": 1, "running_turn": 4,
                         "status": "waiting", "waiting_on": {"approval": true},
                         "created_by": "shop.lead"},
@@ -30919,7 +30992,8 @@ mod tests {
             true => json!({"name": "shop.fix", "bot_id": 2, "head": 2,
                 "last": {"turn": 4, "status": "completed"}, "created_by": "shop.lead"}),
         };
-        let lead = json!({"name": "shop.lead", "bot_id": 1, "head": 1});
+        let lead = json!({"name": "shop.lead", "bot_id": 1, "head": 1,
+            "last": {"turn": 1, "status": "completed"}});
         // A helper of the task folds under it, as on /status.
         let help = json!({"name": "shop.fix.help", "bot_id": 3, "head": 1, "running_turn": 2,
             "status": "running", "created_by": "shop.fix"});
@@ -31031,7 +31105,8 @@ mod tests {
     #[tokio::test]
     async fn a_closed_agent_counts_done_on_its_close_and_open_again_with_a_message() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let lead = json!({"name": "shop.lead", "bot_id": 1, "head": 1});
+        let lead = json!({"name": "shop.lead", "bot_id": 1, "head": 1,
+            "last": {"turn": 1, "status": "completed"}});
         let fix = |closed: bool| {
             let mut row = json!({"name": "shop.fix", "bot_id": 2, "head": 2,
                 "last": {"turn": 4, "status": "completed"}, "created_by": "shop.lead"});
@@ -32839,6 +32914,14 @@ mod tests {
                 bot_id: Some(id),
                 head: Some(1),
                 running_turn: running.then_some(1),
+                // One not at work rests from a turn it ran.
+                last: (!running).then(|| standing::Ended {
+                    turn: 1,
+                    status: "completed".into(),
+                    started_ms: None,
+                    finished_ms: None,
+                    error: None,
+                }),
                 created_by: maker.map(str::to_owned),
                 workspace: Some(
                     home.join(name.split('.').next().unwrap())
@@ -32895,7 +32978,15 @@ mod tests {
         .unwrap();
         assert!(state.writing.is_none());
         // The task ends: what shows is kept again.
-        Arc::make_mut(&mut listed[2]).running_turn = None;
+        let ended = Arc::make_mut(&mut listed[2]);
+        ended.running_turn = None;
+        ended.last = Some(standing::Ended {
+            turn: 1,
+            status: "completed".into(),
+            started_ms: None,
+            finished_ms: None,
+            error: None,
+        });
         read_projects(
             &client,
             &store,
@@ -38594,6 +38685,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_surface_says_one_state_for_one_listing() {
+        // One listing of each kind, as the daemon lists it.
+        let running = |name: &str, status: &str, on: Value| {
+            json!({"name": format!("calc.{name}"), "bot_id": 1, "head": 1, "running_turn": 4,
+                "status": status, "waiting_on": on, "created_by": "calc.lead"})
+        };
+        let ended = |name: &str, last: Value| {
+            json!({"name": format!("calc.{name}"), "bot_id": 1, "head": 1, "running_turn": null,
+                "last": last, "created_by": "calc.lead"})
+        };
+        let kinds = [
+            running("tasks", "waiting", json!({"handles": ["calc.fix/3"]})),
+            running("review", "waiting", json!({"approval": true})),
+            running("paced", "paced", json!({"resume_at_ms": null})),
+            running(
+                "paused",
+                "paced",
+                json!({"resume_at_ms": null, "paused": true}),
+            ),
+            running(
+                "parked",
+                "paced",
+                json!({"resume_at_ms": null, "stopped": true}),
+            ),
+            ended("new", Value::Null),
+            ended("ended", json!({"turn": 2, "status": "completed"})),
+            ended(
+                "broke",
+                json!({"turn": 2, "status": "failed", "error": "provider_http_500"}),
+            ),
+            ended(
+                "quiet",
+                json!({"turn": 2, "status": "failed", "error": EMPTY}),
+            ),
+            ended("stopped", json!({"turn": 2, "status": "interrupted"})),
+            ended("odd", json!({"turn": 2, "status": "vanished"})),
+        ];
+        let words = [
+            "waiting on fix",
+            "waiting on its reviewer",
+            "rate limited",
+            "paused",
+            "parked by a restart",
+            "starting",
+            "idle",
+            "failed",
+            "no reply",
+            "interrupted",
+            "idle",
+        ];
+        let lead = json!({"name": "calc.lead", "bot_id": 1, "head": 1, "running_turn": null,
+            "last": {"turn": 1, "status": "completed"}});
+        let listed: Vec<Value> = kinds.iter().cloned().chain([lead]).collect();
+        let rows = listed.clone();
+        let client = daemon_answering(move |asked| {
+            let named = |bot: &Value| rows.iter().find(|row| row["name"] == *bot).cloned();
+            match asked["op"].as_str().unwrap_or_default() {
+                "bots" => json!({"bots": rows, "next_after": null}),
+                "approvals" => json!({"approvals": []}),
+                "history_nodes" => json!({"nodes": []}),
+                "inspect" => named(&asked["bot"]).unwrap_or(json!({"error": "bot_not_found"})),
+                // The turn it runs, by its message.
+                "messages" => {
+                    let row = named(&asked["bot"]).unwrap_or_default();
+                    json!({"messages": [{"message": 4, "turn": 4, "status": row["status"]}]})
+                }
+                // The turn it last ran, none for one that never ran.
+                "turns" => {
+                    let row = named(&asked["bot"]).unwrap_or_default();
+                    match &row["last"] {
+                        Value::Null => json!({"turns": []}),
+                        last => json!({"turns": [last]}),
+                    }
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "calc.lead".into();
+        app.width = 100;
+        // The one function.
+        let name = |bot: &str| short(bot, "calc", "calc.lead");
+        let said: Vec<status::State> = (kinds.iter())
+            .map(|row| {
+                let beside = status::Beside {
+                    needs_you: false,
+                    listed: true,
+                    done: false,
+                    now: home::now_ms() as u64,
+                    name: &name,
+                };
+                status::state(&status::Turn::of(row).0, &beside)
+            })
+            .collect();
+        let said_words: Vec<&str> = said.iter().map(|state| state.word.as_str()).collect();
+        assert_eq!(said_words, words);
+        // No word of the daemon's, and never `·` for a mark.
+        assert!(said.iter().all(|state| state.mark != "·"));
+        // /status, and the footer's and `sonny status --json`'s counts.
+        let (_, status_rows) = app.status_rows().await.unwrap();
+        for (row, state) in kinds.iter().zip(&said) {
+            let listed = (status_rows.iter())
+                .find(|listed| listed.bot == row["name"])
+                .unwrap();
+            assert_eq!(
+                (listed.state.as_str(), listed.group),
+                (state.word.as_str(), state.group)
+            );
+            let json = status_said("calc", None, std::slice::from_ref(listed), true);
+            let json: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(json["agents"][0]["state"], state.word.as_str());
+        }
+        // /switch.
+        let (agents, _) = switch::listed(
+            &listed,
+            |_| false,
+            |_| None,
+            "calc.lead",
+            Some("calc"),
+            "/w",
+            None,
+        );
+        for (row, state) in kinds.iter().zip(&said) {
+            let agent = agents
+                .iter()
+                .find(|agent| agent.name == row["name"])
+                .unwrap();
+            assert_eq!(agent.state, state.word, "{}", agent.name);
+            assert_eq!(status::sign(&agent.state).content, state.mark);
+        }
+        // The roster of started tasks.
+        for row in &kinds {
+            let task = row["name"].as_str().unwrap().strip_prefix("calc.").unwrap();
+            let arguments = json!({"name": task, "title": "", "brief": "Now."});
+            app.commit_call(
+                "c",
+                Some(1),
+                served::START,
+                &arguments,
+                &format!("calc.{task}/1"),
+                false,
+            );
+        }
+        app.read_tasks_through().await;
+        let roster: Vec<started::Task> = app.tasks.values().flatten().cloned().collect();
+        for (row, state) in kinds.iter().zip(&said) {
+            let task = roster.iter().find(|task| task.bot == row["name"]).unwrap();
+            assert_eq!(task.state, state.word, "{}", task.bot);
+        }
+    }
+
+    #[tokio::test]
     async fn tasks_started_in_a_row_are_one_roster_a_click_opens_one_from() {
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let read = reads.clone();
@@ -39859,9 +40103,9 @@ mod tests {
         .await;
         let mut app = app(client);
         app.bot = "calc.fix".into();
-        app.rest = Some("idle");
+        app.rest = Some(("idle", "idle".into()));
         app.tell_status();
-        assert_eq!(app.told, Some("idle"));
+        assert_eq!(app.told, Some(("idle", "idle".into())));
         app.running = Some(Running {
             turn: 4,
             started: Instant::now(),
@@ -39871,17 +40115,17 @@ mod tests {
             acted: false,
         });
         app.tell_status();
-        assert_eq!(app.told, Some("working"));
+        assert_eq!(app.told, Some(("working", "working".into())));
         let event = |kind: &str| json!({"event": kind, "bot": "calc.fix", "turn": 4, "data": {"call_id": "c1"}});
         app.daemon(event("approval_requested")).await;
         app.tell_status();
-        assert_eq!(app.told, Some("blocked"));
+        assert_eq!(app.told, Some(("blocked", "needs you".into())));
         // Answered in the lead's window, not this one: the daemon says it
         // was decided, and the tab says working again.
         decided.store(true, Ordering::SeqCst);
         app.daemon(event("step_decided")).await;
         app.tell_status();
-        assert_eq!(app.told, Some("working"));
+        assert_eq!(app.told, Some(("working", "working".into())));
         // A question of its own open here says it needs the person; its
         // turn's end, once the question closes, says how it ended.
         app.asks.push(
@@ -39892,12 +40136,12 @@ mod tests {
             .unwrap(),
         );
         app.tell_status();
-        assert_eq!(app.told, Some("asking"));
+        assert_eq!(app.told, Some(("asking", "needs you".into())));
         app.asks.clear();
         app.running = None;
-        app.rest = Some("done");
+        app.rest = Some(("done", "idle".into()));
         app.tell_status();
-        assert_eq!(app.told, Some("done"));
+        assert_eq!(app.told, Some(("done", "idle".into())));
         // A question pinned here from another project's agent, under a
         // lead this one follows, is answered here: the tab says so too.
         let mut forwarded = asks::call(
@@ -39911,7 +40155,7 @@ mod tests {
         });
         app.asks.push(forwarded);
         app.tell_status();
-        assert_eq!(app.told, Some("asking"));
+        assert_eq!(app.told, Some(("asking", "needs you".into())));
     }
 
     /// The leads a lead follows by name, and theirs in turn, each once:
