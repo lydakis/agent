@@ -52,9 +52,10 @@ pub fn instructions(dir: &Path, name: &str) -> Result<String, String> {
 fn instructions_in(dir: &Path, home: Option<&Path>, name: &str) -> Result<String, String> {
     let file = format!("{name}.md");
     let places = std::iter::once(dir).chain(home);
+    let hidden = agent_client::hidden::known();
     for place in places {
         let path = place.join(".agents").join(FOLDER).join(&file);
-        match std::fs::read_to_string(&path) {
+        match read_profile(&path, &hidden) {
             Ok(text) => {
                 return Ok(agent_client::policy::front_matter(&text)
                     .1
@@ -72,6 +73,34 @@ fn instructions_in(dir: &Path, home: Option<&Path>, name: &str) -> Result<String
             .to_owned()),
         _ => Err(format!("✗ there is no voice profile {name}")),
     }
+}
+
+/// The most a voice profile may hold.
+const PROFILE_MOST: u64 = 64 * 1024;
+
+/// The profile at `path`, read as agents' instructions files are: a
+/// regular file, opened without waiting, judged by the file opened and
+/// not the path, so no link reaches a folder kept from agents (`hidden`,
+/// `~/.agent/keys` among them), and at most [`PROFILE_MOST`] bytes. What
+/// it says goes to the voice model, outside any sandbox.
+fn read_profile(path: &Path, hidden: &[PathBuf]) -> std::io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("it is not a regular file"));
+    }
+    if agent_client::hidden::holds(hidden, &file) {
+        return Err(std::io::Error::other("it is kept unreadable from agents"));
+    }
+    let mut text = String::new();
+    file.take(PROFILE_MOST + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > PROFILE_MOST {
+        return Err(std::io::Error::other("it is larger than 64 KiB"));
+    }
+    Ok(text)
 }
 
 /// [`PROFILE`] as `~/.agents/voice/voice.md`, written at each start when
@@ -675,6 +704,16 @@ mod tests {
             "Say one word."
         );
         assert!(instructions_in(folder, Some(home), "loud").is_err());
+        // A link to a folder kept from agents is refused, not read.
+        let keys = home.join(".agent/keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("env"), "SECRET=1\n").unwrap();
+        std::os::unix::fs::symlink(keys.join("env"), its.join("leak.md")).unwrap();
+        let hidden = [std::fs::canonicalize(&keys).unwrap()];
+        let refused = read_profile(&its.join("leak.md"), &hidden).unwrap_err();
+        assert!(refused.to_string().contains("unreadable"), "{refused}");
+        std::fs::write(its.join("big.md"), "x".repeat(PROFILE_MOST as usize + 1)).unwrap();
+        assert!(read_profile(&its.join("big.md"), &hidden).is_err());
         // Sonny's own text, not edited, follows Sonny's.
         std::fs::remove_file(&theirs).unwrap();
         install_in(home, PROFILE).unwrap();
