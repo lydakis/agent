@@ -371,7 +371,7 @@ fn releases(opt: &Path, os: &str, arch: &str) -> Vec<((u64, u64, u64), String)> 
                 .then_some((version, name))
         })
         .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
     found
 }
 
