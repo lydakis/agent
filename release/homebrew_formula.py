@@ -39,10 +39,14 @@ FORMULAS = {
         # Sonny starts this daemon when none runs, by its `opt` path, which
         # outlasts the versions upgrades remove. Its bots search code with
         # `rg`, as other harnesses' agents do. Sonny installs its own
-        # agent-browser, at the version its tools list.
-        '  depends_on "lydakis/agent/agent"\n  depends_on "ripgrep"\n',
-        '    system "cargo", "install", *std_cargo_args(path: "sonny")\n',
-        '    assert_equal "sonny #{version}", shell_output("#{bin}/sonny --version").strip\n',
+        # agent-browser, at the version its tools list. Its voice helper
+        # (/voice) goes beside it; on Linux it reaches the mic through ALSA.
+        '  depends_on "lydakis/agent/agent"\n  depends_on "ripgrep"\n\n'
+        '  on_linux do\n    depends_on "pkgconf" => :build\n    depends_on "alsa-lib"\n  end\n',
+        '    system "cargo", "install", *std_cargo_args(path: "sonny")\n'
+        '    system "cargo", "install", *std_cargo_args(path: "voice")\n',
+        '    assert_equal "sonny #{version}", shell_output("#{bin}/sonny --version").strip\n'
+        '    assert_equal "sonny-voice #{version}", shell_output("#{bin}/sonny-voice --version").strip\n',
     ),
 }
 

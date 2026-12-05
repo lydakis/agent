@@ -40,6 +40,7 @@ mod draw_bench;
 mod drawing;
 mod elsewhere;
 mod embed;
+mod end_turn;
 mod exec;
 mod find;
 mod footer;
