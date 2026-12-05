@@ -1272,6 +1272,28 @@ class AnthropicRuntimeTests(unittest.TestCase):
         self.assertEqual(sorted((m['model'], m['speed'], m['turns']) for m in spent),
                          [('anthropic/synthetic-claude', 'fast', 1), ('anthropic/synthetic-claude', 'standard', 2)])
 
+    def test_a_call_past_its_models_long_context_threshold_is_filed_long(self):
+        # Messages, as on the Claude API and Bedrock Runtime: Haiku 5.5's
+        # 100,000, counted with cache reads and writes.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       settings={'long_context': {'anthropic/synthetic-claude': 100_000}})
+        def served(request_id, read, written):
+            model.start_usage = {'cache_read_input_tokens': read, 'cache_creation_input_tokens': written}
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            return [(u['input_tokens'], u.get('tier', 'standard')) for u in usage]
+        # 5 fresh, the rest read or written.
+        self.assertEqual(served('l1', 99_990, 5), [(100_000, 'standard')])
+        self.assertEqual(served('l2', 99_990, 6), [(100_001, 'long')])
+        spent = client.request('usage', since_ms=0)['result']['models']
+        self.assertEqual(sorted((m['model'], m['speed'], m['tier'], m['input_tokens']) for m in spent),
+                         [('anthropic/synthetic-claude', 'standard', 'long', 100_001),
+                          ('anthropic/synthetic-claude', 'standard', 'standard', 100_000)])
+        self.assertEqual(client.request('inspect', bot='Bob')['result']['settings']['long_context'],
+                         {'anthropic/synthetic-claude': 100_000})
+
     def test_a_fast_call_capacity_refuses_goes_again_at_standard(self):
         # As Claude Code's fast mode: the call goes again at standard at
         # once, the tier cools down for the wait the provider names, and
@@ -2197,6 +2219,35 @@ class RuntimeTests(ModelFixture):
         # A bot's own speeds still go over the listing.
         client.request('configure', bot='Bob', settings={'speeds': {'openai/synthetic-model': []}})
         self.assertEqual(served('s3'), (None, 'standard'))
+
+    def test_a_call_past_its_models_long_context_threshold_is_filed_long(self):
+        # Responses, as on OpenAI and Bedrock Mantle and Runtime: GPT's
+        # 272,000, the whole call at the long tier and at its speed.
+        self.model.service_tiers = {'synthetic-model': ['priority']}
+        self.model.context_window = 1_000_000
+        client = self.client()
+        client.request('create', bot='Bob', workspace=str(self.path),
+                       settings={'long_context': {'openai/synthetic-*': 272_000}})
+        def served(request_id, tokens, **speed):
+            self.model.tokens = lambda request: tokens
+            turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello',
+                                  **speed)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            usage = [m['data'] for m in client.saved if m.get('event') == 'usage' and m.get('turn') == turn]
+            return [(u['speed'], u.get('tier', 'standard')) for u in usage]
+        client.request('provider_models')
+        self.assertEqual(served('l1', 272_000), [('standard', 'standard')])
+        self.assertEqual(served('l2', 272_001), [('standard', 'long')])
+        self.assertEqual(served('l3', 400_000, speed='fast'), [('fast', 'long')])
+        spent = client.request('usage', since_ms=0)['result']['models']
+        self.assertEqual(sorted((m['speed'], m['tier'], m['turns']) for m in spent),
+                         [('fast', 'long', 1), ('standard', 'long', 1), ('standard', 'standard', 1)])
+        # The thresholds change at the next turn; taken away, flat again.
+        client.request('configure', bot='Bob', settings={'long_context': None})
+        self.assertEqual(served('l4', 400_000), [('standard', 'standard')])
+        for wrong in ({'synthetic-model': 1}, {'openai/x': -1}, {'openai/x': '272K'}):
+            error = client.request('configure', bot='Bob', settings={'long_context': wrong})['error']
+            self.assertEqual(error, 'invalid_setting', wrong)
 
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_sandbox_off_the_network_neither_offers_nor_runs_web_fetch(self):
