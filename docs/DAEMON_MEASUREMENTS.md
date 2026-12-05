@@ -15956,3 +15956,65 @@ holds, and the two compared unequal. A 4-CPU Linux container.
   10,000 agents 14.9 against 11.3 s, host RSS 113 against 71 MiB.
 - What is left of a start is the config pass, which reads every agent
   once for settings; tools no longer add to it.
+
+## Agent listing pages written once
+
+A `bots` page measured each row by encoding it (`encoded_len`) to keep the
+page under half an event, then the whole page was encoded again to send
+it. The store now writes each row's JSON as it measures it, and the reply
+goes out as written (`output::Reply::Json`): the same bytes, encoded once.
+A store contract test checks every page against the bytes its value
+encodes to, cut by the byte budget, by the limit, last and empty.
+
+Main 044c98f against the branch, both `cargo build --release --bin agent`
+into the same target folder, a 4-CPU Linux container. Every page of 256 of
+every agent (2 KB instructions each, a third closed), the binaries taking
+turns on one store, four rounds of ten listings a side (client time
+includes Python parsing the pages):
+
+| Agents | Listing p50, ms (main / branch) | Fastest, ms | Daemon CPU per listing, ms |
+| ---: | ---: | ---: | ---: |
+| 50 | 1.7 / 0.9 | 1.3 / 0.6 | 1.2 / 0.5 |
+| 5,000 | 114.0 / 73.0 | 92.4 / 49.2 | 88.5 / 34.0 |
+| 10,000 | 244.2 / 133.7 | 197.0 / 105.2 | 182.8 / 69.2 |
+
+`bench.switch_open` on the `bench.projects_open --seed` store (100
+projects of 100), Sonny from main on both sides, three runs a side of
+three opens each: daemon CPU per `/switch` open 0.20 to 0.24 s on main
+against 0.06 to 0.11 s, the same 41 `bots` requests and 5.47 MiB back;
+the window's CPU (0.15 to 0.25 s, parsing the rows) and the first rows
+(0.05 to 0.06 s) unchanged.
+
+`bench.hub_windows` on the same store, 30 busy tasks, Sonny from main,
+one run a side (CPU % of a core, closed / Projects open / closed again):
+
+| Windows | Daemon CPU, main | Branch | Windows' CPU, main | Branch | Projects open p99, s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 14.7 / 21.7 / 27.2 | 14.8 / 23.0 / 25.3 | 1.9 / 3.8 / 2.0 | 1.6 / 3.6 / 1.9 | 0.49 / 0.27 |
+| 100 | 47.8 / 73.1 / 88.4 | 48.2 / 71.6 / 84.3 | 20.0 / 22.3 / 21.2 | 20.5 / 22.1 / 20.2 | 0.54 / 0.44 |
+| 200 | 54.4 / 71.1 / 79.6 | 53.6 / 69.6 / 77.2 | 40.8 / 40.1 / 37.2 | 39.3 / 39.2 / 36.1 | 0.89 / 0.78 |
+
+Windows' RSS at 200: 6,571 MiB on main, 6,616 MiB on the branch, the same
+Sonny binary on both sides (run-to-run spread).
+
+Every reply now goes through `output::Reply`, so the standard screens ran
+too, as the Perf workflow runs them (`bench.perf_gate`, two alternating
+rounds a side, main 044c98f as base, the same container):
+
+| Bench | Measure | Main | Branch | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 42.222 | 43.556 | +3.2% |
+| admission | burst submit p99, ms | 6.429 | 6.655 | +3.5% |
+| completion | release to terminal p99, ms | 14.001 | 14.041 | +0.3% |
+| footprint | idle RSS, MiB | 16.826 | 16.764 | -0.4% |
+| footprint | per idle bot, KiB | 2.452 | 2.224 | -9.3% |
+| footprint | RSS after a turn each, MiB | 33.098 | 33.049 | -0.1% |
+| footprint | CPU per turn, ms | 1.075 | 1.063 | -1.1% |
+| footprint | written to disk per turn, KiB | 44.222 | 46.558 | +5.3% |
+| lifecycle | CPU, s | 0.635 | 0.65 | +2.4% |
+| lifecycle | p95 turn, ms | 589.432 | 585.505 | -0.7% |
+| lifecycle | peak RSS, MiB | 30.627 | 30.998 | +1.2% |
+
+No measure past the gate's 15%, and store work per turn the same. A reply
+that is a value is encoded as before (`Frame::encode` of the same response
+object); only the listing answers with written JSON.

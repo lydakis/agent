@@ -6825,12 +6825,12 @@ impl Service {
 
     /// Answer `read` from the observation lane, beside the run loop; the
     /// session's next request waits for it.
-    fn observe(
+    fn observe<T: Into<output::Reply>>(
         &mut self,
         session: u64,
         output: &Output,
         id: Value,
-        read: impl Future<Output = Result<Value>> + Send + 'static,
+        read: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<Value> {
         let output = output.clone();
         self.lane.observe(
@@ -8670,7 +8670,7 @@ impl Service {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
                     (reader.read("list", move |db| {
-                        db.list(
+                        db.list_json(
                             after.as_deref(),
                             limit.unwrap_or(64),
                             name.as_deref(),
@@ -9668,9 +9668,9 @@ fn deliver(
     session: u64,
     output: Output,
     id: Value,
-    result: Result<Value>,
+    result: Result<output::Reply>,
 ) -> futures_util::future::BoxFuture<'static, bool> {
-    Box::pin(async move { retention_reply(session, &output, id, result).await })
+    Box::pin(async move { reply_of(session, &output, id, result).await })
 }
 
 /// Answer a request from a task of its own: the stdio owner waits a few
@@ -9720,13 +9720,18 @@ async fn pack(store: Store, from: i64, quiet: bool) -> Result<std::result::Resul
 }
 
 async fn retention_reply(session: u64, output: &Output, id: Value, result: Result<Value>) -> bool {
+    reply_of(session, output, id, result.map(output::Reply::Value)).await
+}
+
+/// [`retention_reply`] for a result that may be written already.
+async fn reply_of(session: u64, output: &Output, id: Value, result: Result<output::Reply>) -> bool {
     let sent = if session == 0 {
         matches!(
-            tokio::time::timeout(Duration::from_secs(5), output.respond(id, result)).await,
+            tokio::time::timeout(Duration::from_secs(5), output.respond_reply(id, result)).await,
             Ok(Ok(()))
         )
     } else {
-        output.try_respond(id, result).is_ok()
+        output.try_respond_reply(id, result).is_ok()
     };
     if !sent {
         output.close();
