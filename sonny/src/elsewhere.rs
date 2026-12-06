@@ -62,8 +62,9 @@ use crate::standing;
 /// a wait on the person, a call lifted out of its turn and its end (a
 /// step of it held for the person waits past the turn), a fork made (it
 /// keeps any question open in its source's history), an agent made (who
-/// made it), an agent's closing or deletion, and what relates to one of
-/// its entries.
+/// made it), an agent's closing or deletion, and an answer or close the
+/// ask backfill relates apart from any message (goes with
+/// `asks::RELATED`).
 pub const WIDE: [&str; 10] = [
     "approval_requested",
     "approval_asked",

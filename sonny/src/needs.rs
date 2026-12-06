@@ -99,7 +99,8 @@ pub struct Seen {
     pub through: Option<i64>,
     /// When this read began, in milliseconds since the epoch: one begun
     /// before the store's asks were related ([`crate::asks::backfilled`])
-    /// may say an ask answered before then is open.
+    /// may say an ask answered before then is open. Goes with
+    /// [`crate::asks::RELATED`].
     #[serde(default)]
     pub began: u64,
 }

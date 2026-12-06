@@ -2343,6 +2343,7 @@ pub const RELATED: &str = "ask-relations";
 /// When the asks of `store` were related ([`backfill`]), in milliseconds
 /// since the epoch, as its record was last written; none until they are.
 /// A history read begun before may find an ask answered before them open.
+/// Goes with [`RELATED`].
 pub fn backfilled(store: &std::path::Path) -> Option<u64> {
     static DONE: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
         std::sync::Mutex::new(Vec::new());

@@ -2718,7 +2718,8 @@ pub(crate) fn seen_stamp(identity: Option<&str>) -> String {
 /// related at `since` ([`asks::backfilled`]): one begun before may hold an
 /// answered ask open, so it is of no turn and read on from
 /// ([`needs::scan_since`] reads each question it held where it stands),
-/// keeping one asked further back than a fresh read reaches.
+/// keeping one asked further back than a fresh read reaches. Goes with
+/// [`asks::RELATED`].
 fn read_as_of(read: &mut (i64, Seen), since: Option<u64>) {
     if !read.1.stands(since) {
         read.0 = i64::MIN;
@@ -2726,7 +2727,7 @@ fn read_as_of(read: &mut (i64, Seen), since: Option<u64>) {
 }
 
 /// [`read_as_of`] each question read held, as of when the asks of `store`
-/// were related, which it returns.
+/// were related, which it returns. Goes with [`asks::RELATED`].
 fn reads_as_of(
     store: &std::path::Path,
     asks_seen: &mut HashMap<String, (i64, Seen)>,
@@ -8937,7 +8938,8 @@ const FLEET_KINDS: [&str; 16] = [
     // A call a message lifted out of its turn waits on past it.
     "call_lifted",
     "lifted_ended",
-    // An answer or close written apart from any message.
+    // An answer or close the ask backfill writes apart from any message;
+    // goes with `asks::RELATED`.
     "related",
 ];
 
