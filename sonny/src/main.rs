@@ -23344,14 +23344,30 @@ impl App {
             return;
         };
         let cards = self.cards.values().map(|(_, ask, _)| ask);
-        let of = (self.asks.iter().chain(&self.unpinned).chain(cards))
+        let asked = (self.asks.iter().chain(&self.unpinned).chain(cards))
+            .filter(|ask| ask.task.is_none())
+            .filter(|ask| asks::named(&ask.id).is_some_and(|(_, asked)| asked == call));
+        let of = match call.contains('/') {
             // A script step's ask was read at the script's result, and its
-            // answer relates to the script's call.
-            .filter(|ask| {
-                ask.task.is_none() && (call.contains('/') || ask.node.is_none_or(|at| at == node))
-            })
-            .filter(|ask| asks::named(&ask.id).is_some_and(|(_, asked)| asked == call))
-            .max_by_key(|ask| (ask.node.is_some(), asks::turn_of(&ask.id)));
+            // answer relates to the script's call: the first result after
+            // that call is its script's, as a later turn's nodes all come
+            // after it. One not read at a result is still running.
+            true => {
+                let asked: Vec<&asks::Ask> = asked.collect();
+                (asked.iter())
+                    .filter(|ask| ask.node.is_some_and(|at| at >= node))
+                    .min_by_key(|ask| ask.node)
+                    .or_else(|| {
+                        (asked.iter())
+                            .filter(|ask| ask.node.is_none())
+                            .max_by_key(|ask| asks::turn_of(&ask.id))
+                    })
+                    .copied()
+            }
+            false => asked
+                .filter(|ask| ask.node.is_none_or(|at| at == node))
+                .max_by_key(|ask| (ask.node.is_some(), asks::turn_of(&ask.id))),
+        };
         if let Some(id) = of.map(asks::Ask::key) {
             self.settle(&id, state);
             self.settle_asks();
@@ -33054,6 +33070,41 @@ mod tests {
         app.press("answer/0/ask:1/c7").await;
         app.beside_done().await;
         assert_eq!(app.asking().map(|a| a.id.as_str()), Some("ask:1/c6"));
+    }
+
+    /// Two turns' scripts asked under the same step ID: an answer heard
+    /// live settles the question of the script whose call it relates to.
+    #[tokio::test]
+    async fn a_script_s_answer_heard_live_settles_its_own_turn_s_question() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let ask = |id: &str, node: Option<i64>| {
+            let mut ask = asks::call(id, &json!({"question": "Ship?"})).unwrap();
+            ask.node = node;
+            ask
+        };
+        // Turn 1's script called at node 4 and ended at 6; turn 2's called
+        // at 8, ended at 10. Turn 3's, called at 12, still runs.
+        let answered = |at: i64| {
+            let mut relation = asks::answer_relation("script-0/1", 20, "Yes");
+            relation["node"] = json!(at);
+            relation
+        };
+        for (call, settled) in [
+            (4, "ask:1/script-0/1"),
+            (8, "ask:2/script-0/1"),
+            (12, "ask:3/script-0/1"),
+        ] {
+            app.asks = vec![
+                ask("ask:1/script-0/1", Some(6)),
+                ask("ask:2/script-0/1", Some(10)),
+                ask("ask:3/script-0/1", None),
+            ];
+            app.settled.clear();
+            app.related(&answered(call));
+            let open: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
+            assert!(!open.contains(&settled), "{call}: {open:?}");
+            assert_eq!(open.len(), 2, "{call}: {open:?}");
+        }
     }
 
     #[tokio::test]

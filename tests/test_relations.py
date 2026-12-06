@@ -262,6 +262,39 @@ class RelationTests(ModelFixture):
             self.assertEqual([r['kind'] for r in steps[0]['relations']], [kind], (of, steps))
 
 
+    def test_a_page_of_steps_holds_what_relates_to_them_within_its_bytes(self):
+        client = self.client('echo')
+        client.request('create', bot='Lead', workspace=str(self.path), declare=[EXEC])
+        self.model.call_script = [('exec', {'code': 'run()'})]
+        turn = client.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
+        for step in range(1, 10):
+            client.request('approve_step', bot='Lead', turn=turn, call_id='script-0', step=str(step),
+                           name='ask', arguments={'question': str(step)})
+            client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step=str(step), output='ok')
+        client.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='done')
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        call = call_entry(client, 'Lead', 'script-0')
+        # Each step as full of notes as a step's bundle holds.
+        for step in range(1, 10):
+            for n in range(64):
+                noted = client.request('relate', bot='Lead', at=call['node'], request_id=f'{step}.{n}', kind='note',
+                                       target={'node': call['node'], 'call_id': f'script-0/{step}'},
+                                       body={'words': 'x' * 2000})
+                self.assertIn('result', noted, noted)
+        read, after = [], None
+        while True:
+            asked = {'after': after} if after else {}
+            page = client.request('step_calls', bot='Lead', turn=turn, call_id='script-0', **asked)
+            self.assertIn('result', page, str(page)[:300])
+            read += page['result']['steps']
+            after = page['result']['next_after']
+            if after is None:
+                break
+        self.assertEqual([(s['call_id'], len(s['relations'])) for s in read],
+                         [(f'script-0/{step}', 64) for step in range(1, 10)])
+
+
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class RelationSwitchTests(unittest.TestCase):
     start = SwitchFamilyTests.start

@@ -20600,16 +20600,34 @@ impl Database {
                 },
             )?;
             let mut bytes = 0;
+            // What the history holds said of each step, read with the first.
+            let mut related = None;
             for row in rows {
                 let (id, step, tool, arguments, output, failed) = row?;
                 if steps.len() >= limit.clamp(1, 1000) {
                     next = steps.last().map(|step: &Value| step["id"].clone());
                     break;
                 }
+                let related = match &mut related {
+                    Some(related) => related,
+                    None => {
+                        let from = match at {
+                            StepsOf::Node(node) => Some(node),
+                            StepsOf::Turn(_) => head,
+                        };
+                        related
+                            .insert(self.relations_on_steps(bot.bot_id, head, from, turn, call_id)?)
+                    }
+                };
+                let relations = related.remove(&step);
                 let size = step.len()
                     + tool.len()
                     + arguments.len()
-                    + output.as_ref().map_or(0, String::len);
+                    + output.as_ref().map_or(0, String::len)
+                    + match &relations {
+                        Some(relations) => serde_json::to_vec(relations)?.len(),
+                        None => 0,
+                    };
                 if !steps.is_empty() && bytes + size > 768 * 1024 {
                     next = steps.last().map(|step: &Value| step["id"].clone());
                     break;
@@ -20620,22 +20638,10 @@ impl Database {
                     kept["output"] = json!(output);
                     kept["failed"] = json!(failed.unwrap_or(false));
                 }
-                steps.push(kept);
-            }
-            // What the history holds said of each step.
-            if !steps.is_empty() {
-                let from = match at {
-                    StepsOf::Node(node) => Some(node),
-                    StepsOf::Turn(_) => head,
-                };
-                let mut related = self.relations_on_steps(bot.bot_id, head, from, turn, call_id)?;
-                for step in &mut steps {
-                    if let Some(relations) =
-                        step["call_id"].as_str().and_then(|id| related.remove(id))
-                    {
-                        step["relations"] = json!(relations);
-                    }
+                if let Some(relations) = relations {
+                    kept["relations"] = json!(relations);
                 }
+                steps.push(kept);
             }
         }
         snapshot.commit()?;
