@@ -976,10 +976,16 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             changed |= needs.done(&bot);
             seen_of.remove(&bot);
         }
-        // A turn that may have asked or answered, read once it ends.
+        // A turn that may have asked or answered, read once it ends, or an
+        // answer or close related apart from one: read on from what was
+        // read, which keeps a question asked further back than one read.
         for (due, turn) in needs.due() {
             let stirred = needs.stirred(&due);
-            if let Some(seen) = needs::scan(&client, &due, turn).await
+            let seen = match seen_of.get(&due) {
+                Some(was) => needs::scan_since(&client, &due, turn, was).await,
+                None => needs::scan(&client, &due, turn).await,
+            };
+            if let Some(seen) = seen
                 && needs.stirred(&due) == stirred
             {
                 match needs.read(&due, &seen, closed.contains(&due), false) {
