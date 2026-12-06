@@ -361,6 +361,27 @@ impl Database {
         }
     }
 
+    /// The node `head`'s history holds the entry at `node` as: it, or a
+    /// switch's copy of it, or the entry it copies; itself when none.
+    fn held_as(&self, head: Option<i64>, node: i64) -> Result<i64> {
+        if self.in_lineage(head, node)? {
+            return Ok(node);
+        }
+        let root: i64 = (self.conn)
+            .prepare_cached("SELECT COALESCE((SELECT source FROM translated WHERE node=?1),?1)")?
+            .query_row([node], |r| r.get(0))?;
+        let copies: Vec<i64> = (self.conn)
+            .prepare_cached("SELECT node FROM translated WHERE source=?")?
+            .query_map([root], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for entry in std::iter::once(root).chain(copies) {
+            if entry != node && self.in_lineage(head, entry)? {
+                return Ok(entry);
+            }
+        }
+        Ok(node)
+    }
+
     /// Whether `head`'s history holds the entry at `node`: it, or, for a
     /// switch's copy of an entry, the entry it copies or another copy of
     /// that, so a relation at either reads on both sides of a switch.
@@ -400,20 +421,19 @@ impl Database {
              FROM keys JOIN relations r ON r.node=keys.k
              JOIN json_each(?2) room ON r.bot_id=json_extract(room.value,'$[0]')
                 AND r.id<=json_extract(room.value,'$[1]')
-             WHERE r.at IS NOT NULL",
+             WHERE r.at IS NOT NULL ORDER BY keys.p,r.id",
         )?;
         let rooms = rooms(&self.conn, bot_id)?;
         let mut rows = statement.query(params![json!(nodes).to_string(), rooms])?;
-        let mut found: Vec<(i64, Value)> = Vec::new();
-        while let Some(row) = rows.next()? {
-            found.push((row.get(0)?, view(row, 1)?));
-        }
-        found.sort_by_key(|(node, relation)| (*node, relation["id"].as_i64()));
         let mut held = HashMap::new();
         let mut on: HashMap<i64, Vec<Value>> = HashMap::new();
         let mut more = Vec::new();
-        for (node, relation) in found {
-            let at = relation["at"].as_i64().unwrap_or_default();
+        while let Some(row) = rows.next()? {
+            let (node, at): (i64, i64) = (row.get(0)?, row.get(5)?);
+            // A node with more than it carries is read no further.
+            if more.last() == Some(&node) {
+                continue;
+            }
             let seen = match held.get(&at) {
                 Some(seen) => *seen,
                 None => *held
@@ -425,11 +445,13 @@ impl Database {
             }
             let kept = on.entry(node).or_default();
             if kept.len() == most {
-                if more.last() != Some(&node) {
-                    more.push(node);
-                }
+                more.push(node);
                 continue;
             }
+            // About the entry as this history holds it, whichever copy of
+            // it a switch made the relation was written about.
+            let mut relation = view(row, 1)?;
+            relation["node"] = json!(node);
             kept.push(relation);
         }
         Ok((on, more))
@@ -511,16 +533,24 @@ impl Database {
         found.truncate(limit);
         let next = more.then(|| found.last().map(|relation| relation["id"].clone()));
         let mut held = HashMap::new();
+        let mut entries = HashMap::new();
         let mut relations = Vec::new();
-        for relation in found {
+        for mut relation in found {
             let at = relation["at"].as_i64().unwrap_or_default();
             let seen = match held.get(&at) {
                 Some(seen) => *seen,
                 None => *held.entry(at).or_insert(self.holds_entry(bot.head, at)?),
             };
-            if seen {
-                relations.push(relation);
+            if !seen {
+                continue;
             }
+            let node = relation["node"].as_i64().unwrap_or_default();
+            let entry = match entries.get(&node) {
+                Some(entry) => *entry,
+                None => *entries.entry(node).or_insert(self.held_as(bot.head, node)?),
+            };
+            relation["node"] = json!(entry);
+            relations.push(relation);
         }
         snapshot.commit()?;
         Ok(json!({"relations":relations,"next_before":next.flatten()}))

@@ -477,10 +477,8 @@ pub async fn relation(
 fn closed_body(state: &State) -> Option<Value> {
     match state {
         State::Recorded { option, note } => Some(json!({"outcome": "answered",
-            "option": option, "note": crate::transcript::cut(note, WORDS)})),
-        State::Withdrawn(note) => {
-            Some(json!({"outcome": "withdrawn", "note": crate::transcript::cut(note, WORDS)}))
-        }
+            "option": option, "note": kept_words(note)})),
+        State::Withdrawn(note) => Some(json!({"outcome": "withdrawn", "note": kept_words(note)})),
         _ => None,
     }
 }
@@ -1473,7 +1471,7 @@ pub async fn relate_answer(
     let Some((_, answer)) = split(submitted["prompt"].as_str().unwrap_or("")) else {
         return;
     };
-    let words = crate::transcript::cut(answer.trim(), WORDS);
+    let words = kept_words(answer.trim());
     // A script step's ask was read at the script's result: its answer
     // relates to the script's call, looked up.
     let node = match node.filter(|_| !call.contains('/')) {
@@ -1490,6 +1488,24 @@ pub async fn relate_answer(
 /// as much as an agent is quoted of them, well within the 2 KiB a
 /// relation's body may take.
 const WORDS: usize = QUOTED;
+
+/// The most bytes those words take as JSON writes them, as narrow text
+/// can take many: room for the rest of the body within its 2 KiB.
+const WORDS_BYTES: usize = 1900;
+
+/// What a relation keeps of an answer's words or a close's note: cut to
+/// [`WORDS`] columns, then to [`WORDS_BYTES`] as written.
+fn kept_words(text: &str) -> String {
+    let mut kept = crate::transcript::cut(text, WORDS);
+    let written = |text: &str| serde_json::to_string(text).map_or(0, |json| json.len());
+    if written(&kept) > WORDS_BYTES {
+        while written(&kept) + '…'.len_utf8() > WORDS_BYTES {
+            kept.pop();
+        }
+        kept.push('…');
+    }
+    kept
+}
 
 /// The trigger an ask's deadline is, by its agent, turn and call (call IDs
 /// repeat across turns): a name the person reads in `/background` beside
@@ -2192,7 +2208,7 @@ impl Backfill {
                     if let (true, Some(asked), Some((_, answer))) =
                         (person, answered(&text), split(&text))
                     {
-                        let body = json!({"words": crate::transcript::cut(answer.trim(), WORDS)});
+                        let body = json!({"words": kept_words(answer.trim())});
                         (self.said.entry(asked.to_owned()).or_default())
                             .push((ANSWERED, node, body));
                     }
@@ -3044,6 +3060,26 @@ mod tests {
             &json!({"question": question, "options": [{"label": "Yes", "explanation": "e"}]}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_answer_s_words_fit_a_relation_however_many_bytes_each_column_takes() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        for words in [
+            format!("a{}", family.repeat(100)),
+            "\"".repeat(1000),
+            "plain".to_owned(),
+        ] {
+            let kept = kept_words(&words);
+            assert!(
+                serde_json::to_string(&json!({"words": kept}))
+                    .unwrap()
+                    .len()
+                    <= 2048
+            );
+            assert!(words.starts_with(kept.trim_end_matches('…')), "{kept}");
+        }
+        assert_eq!(kept_words("plain"), "plain");
     }
 
     #[test]

@@ -283,6 +283,9 @@ class RelationSwitchTests(unittest.TestCase):
             self.assertIn('reaction', [r['kind'] for r in first.get('relations', [])], (model, first))
             listed = client.request('relations', bot='Bob', kinds=['reaction'])['result']['relations']
             self.assertEqual(len(listed), 1, model)
+            # Each names the entry as this side of the switch holds it.
+            [bundled] = [r for r in first['relations'] if r['kind'] == 'reaction']
+            self.assertEqual((bundled['node'], listed[0]['node']), (first['node'], first['node']), model)
             # Related at the copy, it reads on the original too once the
             # bot switches back.
             if model.startswith('anthropic'):
