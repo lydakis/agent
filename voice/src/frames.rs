@@ -10,6 +10,12 @@ pub const PROTOCOL: u64 = 1;
 /// The longest frame either side takes.
 pub const MAX_FRAME: usize = 1 << 20;
 
+/// What the voice model is told when the window goes to another agent,
+/// voice still on: who it talks with from then on.
+pub fn window_line(name: &str) -> String {
+    format!("[window] {name}")
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Tool {
     pub name: String,

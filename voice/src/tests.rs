@@ -673,12 +673,19 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     first.say.send(None).unwrap();
     let mut second = mock.take().await;
     setup(&mut second).await;
-    // A window going to another agent, and a frame this helper doesn't
-    // know, change nothing.
+    // A window going to another agent: the voice model is told who it
+    // talks with now, as the window's text is told.
     let name = FromWindow::Name {
         name: "reviewer".into(),
     };
     run.window.send(name).unwrap();
+    let start = second.next_not_audio().await;
+    assert_eq!(start["event"]["contentStart"]["role"], "USER");
+    assert_eq!(
+        second.next_not_audio().await["event"]["textInput"]["content"],
+        "[window] reviewer"
+    );
+    // A frame this helper doesn't know changes nothing.
     run.window.send(FromWindow::Unknown).unwrap();
     run.audio
         .to

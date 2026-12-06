@@ -310,6 +310,26 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
         said.push_str(piece);
     }
     assert_eq!(said, reply);
+    // The window goes to another agent: GPT-Live is told so as Sonny's
+    // own word, and what the window says next answers no delegation the
+    // agent before was sent.
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+        })
+        .unwrap();
+    let told = session.next_not_audio().await;
+    assert_eq!(told["type"], "session.instructions.append");
+    assert_eq!(told["delegation_id"], Value::Null);
+    assert_eq!(told["content"], "[window] reviewer");
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Looking.".into(),
+        })
+        .unwrap();
+    let said = session.next_not_audio().await;
+    assert_eq!(said["type"], "session.commentary.append");
+    assert_eq!(said["delegation_id"], Value::Null);
     // The words after the delegation wait for the next one.
     session.say(
         json!({"type": "session.delegation.created", "offset_ms": 3000,
