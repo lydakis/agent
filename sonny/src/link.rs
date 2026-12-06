@@ -2236,7 +2236,7 @@ async fn lends(link: &agent_client::config::Link, hub: &crate::mcp::Hub, calls: 
         "desktop": crate::desktop::here(),
         "open": true,
         "files": true,
-        "voice": voice::helper().is_some(),
+        "voice": crate::voice::helper().is_some(),
         "servers": servers,
         "build": build(),
         "upgrade": link.upgrade,

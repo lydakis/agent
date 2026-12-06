@@ -10,19 +10,17 @@
 //! agent-desktop does, so on a Mac the mic is granted to the helper, which
 //! carries its own reason for it, whatever started Sonny's tool host.
 use super::{
-    ACK, Failed, LINE_BYTES, Machine, Out, connect, encode_line, ended, here, lines, machines,
-    ssh_client, this_machine, up, write_line,
+    ACK, Behind, Failed, LINE_BYTES, Machine, Out, behind, build, connect, encode_line, ended,
+    here, lines, machines, shown, ssh_client, this_machine, up, write_line,
 };
 use base64::Engine;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 /// The name of the call that lends a machine's mic and speaker.
 pub const NAME: &str = "voice";
-/// The helper's program.
-const HELPER: &str = "sonny-voice";
 /// How the helper's audio half is told what it opens with, each carried
 /// down the link under its key: the name of the window's agent, for the
 /// mic lock to say whose window took the mic, and the mic and speaker to
@@ -46,19 +44,6 @@ const SOUND: u8 = 1;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
-/// Sonny's voice helper here: the one beside this program, as a release
-/// ships it, else one on `PATH`.
-pub(crate) fn helper() -> Option<PathBuf> {
-    let beside = (std::env::current_exe().ok())
-        .and_then(|me| Some(me.parent()?.join(HELPER)))
-        .filter(|path| path.is_file());
-    beside.or_else(|| {
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|dir| dir.join(HELPER))
-            .find(|path| path.is_file())
-    })
-}
-
 /// Where `/voice` in a window here hears and speaks, as the helper's
 /// `start` names it: this machine's mic and speaker (`"local"`); or, for a
 /// window reached over SSH, those of the machine linked here from where
@@ -69,15 +54,17 @@ pub fn audio() -> Result<Value, String> {
         return Ok(json!("local"));
     };
     let sonny = std::env::current_exe().map_err(|e| e.to_string())?;
-    lender(machines(), &client, up)
+    lender(machines(), &client, &build(), up)
         .map(|machine| json!({"command": [sonny.to_string_lossy(), "link", NAME, machine]}))
 }
 
 /// The machine of `machines` that lends its voice to a window whose SSH
-/// session comes from `client`, or why none does.
+/// session comes from `client`, or why none does, this machine running
+/// `mine`.
 fn lender(
     machines: Vec<Machine>,
     client: &str,
+    mine: &Value,
     up: impl Fn(&str) -> bool,
 ) -> Result<String, String> {
     let theirs: Vec<Machine> = (machines.into_iter())
@@ -88,6 +75,12 @@ fn lender(
     }
     // As the Rulebook's Voice page words a failure.
     Err(match theirs.iter().find(|machine| up(&machine.name)) {
+        // A Sonny from before it lent its voice says nothing of a helper.
+        Some(old) if behind(mine, &old.build) == Behind::There => format!(
+            "✗ voice stopped: {} runs Sonny {}: upgrade it there to lend its mic",
+            old.name,
+            shown(&old.build)
+        ),
         Some(old) => format!("✗ voice stopped: {} has no voice helper", old.name),
         None => match theirs.first() {
             Some(away) => format!(
@@ -155,7 +148,10 @@ pub(super) async fn lend(
     down: mpsc::UnboundedReceiver<Value>,
     out: &Out,
 ) -> Result<Value, Failed> {
-    let program = helper().ok_or(("voice_refused", format!("{HELPER} is not installed here")))?;
+    let program = crate::voice::helper().ok_or((
+        "voice_refused",
+        format!("{} is not installed here", crate::voice::HELPER),
+    ))?;
     lend_with(&program, id, payload, down, out).await
 }
 
@@ -319,34 +315,36 @@ mod tests {
 
     #[test]
     fn the_machine_typed_from_lends_its_voice_and_none_else_does() {
+        let mine = json!({"version": "0.12.3", "installed": "tarball"});
+        let lender = |machines, client| lender(machines, client, &mine, |_: &str| true);
         let machines = vec![
             machine("desk", "10.0.0.9", true),
             machine("laptop", "10.0.0.5", true),
         ];
-        assert_eq!(
-            lender(machines.clone(), "10.0.0.5", |_| true),
-            Ok("laptop".into())
-        );
+        assert_eq!(lender(machines.clone(), "10.0.0.5"), Ok("laptop".into()));
         // Another machine's mic is never the person's.
-        let none = lender(machines.clone(), "10.0.0.7", |_| true).unwrap_err();
+        let none = lender(machines.clone(), "10.0.0.7").unwrap_err();
         assert!(
             none.starts_with("✗ no microphone here: run sonny link "),
             "{none}"
         );
         assert!(none.ends_with(" on the machine you type from"), "{none}");
-        let away = lender(machines, "10.0.0.5", |name| name != "laptop").unwrap_err();
+        let away = super::lender(machines, "10.0.0.5", &mine, |name| name != "laptop");
         assert_eq!(
-            away,
+            away.unwrap_err(),
             "✗ voice stopped: laptop is linked here but not connected"
         );
-        let old = lender(
-            vec![machine("laptop", "10.0.0.5", false)],
-            "10.0.0.5",
-            |_| true,
-        );
+        let mut old = machine("laptop", "10.0.0.5", false);
+        old.build = json!({"version": "0.12.3", "installed": "tarball"});
         assert_eq!(
-            old.unwrap_err(),
+            lender(vec![old.clone()], "10.0.0.5").unwrap_err(),
             "✗ voice stopped: laptop has no voice helper"
+        );
+        // A Sonny from before voice over a link, not yet upgraded to match.
+        old.build = json!({"version": "0.12.2", "installed": "tarball"});
+        assert_eq!(
+            lender(vec![old], "10.0.0.5").unwrap_err(),
+            "✗ voice stopped: laptop runs Sonny 0.12.2: upgrade it there to lend its mic"
         );
     }
 
