@@ -11692,6 +11692,10 @@ impl App {
             self.notice = Some("could not read the conversation".into());
             return true;
         };
+        // Drawn again, the history is the same: where its questions stand
+        // stays known, for the pages above drawn again as the view nears
+        // them, in whatever order, though their answers are not read again.
+        let settled = std::mem::take(&mut self.settled);
         match then {
             Repainted::Pages(pages, unpaired) => {
                 self.draw_since(history).await;
@@ -11703,6 +11707,9 @@ impl App {
                 self.draw_since(history).await;
             }
             Repainted::Attach => self.draw_since(history).await,
+        }
+        for (key, state) in settled {
+            self.settled.entry(key).or_insert(state);
         }
         true
     }
@@ -11861,7 +11868,9 @@ impl App {
                 // drawn as the view nears them, so none is skipped.
                 continue;
             }
-            // Only read: what its calls returned is all drawing it gives.
+            // Only read: what its calls returned is all drawing it gives,
+            // and where the asks before it stand, as drawing it would say.
+            self.settle_read(&ours);
             self.unpaired = unpaired(ours.into_iter().chain(after));
             let (rows, items) = self.page_rows;
             blanks.push((id, paged.nodes.len() * rows.max(1) / items.max(1)));
@@ -23093,6 +23102,42 @@ impl App {
             .position(|open| asks::turn_of(&open.id) > asks::turn_of(&ask.id))
             .unwrap_or(self.asks.len());
         self.asks.insert(to, ask);
+    }
+
+    /// What `items`, read on the way up but not drawn, say of the asks
+    /// older than them: each answer and close settles its question, as
+    /// drawing them would, so a card drawn above knows where it stands.
+    fn settle_read(&mut self, items: &[(i64, Value)]) {
+        // Kept cut to a line, as for a card no longer drawn: these pages
+        // are not drawn, and a long read back holds no more than that.
+        let mut closes: HashMap<&str, (String, asks::State)> = HashMap::new();
+        for (_, item) in items {
+            match (item["type"].as_str(), item["role"].as_str()) {
+                (_, Some("user")) => {
+                    let said = text(item);
+                    if let Some(id) = asks::answer_of(&said, item["from"].as_str())
+                        && let Some((_, answer)) = asks::split(&said)
+                    {
+                        self.settle(id, asks::State::Answered(answer.trim().into()).kept());
+                    }
+                }
+                (Some("function_call"), _) => {
+                    if let Some(closed) = asks::closed_by(item) {
+                        closes.insert(item["call_id"].as_str().unwrap_or(""), closed);
+                    }
+                }
+                (Some("function_call_output"), _) => {
+                    if let Some((id, state)) = closes.remove(item["call_id"].as_str().unwrap_or(""))
+                        && !output(item).1
+                        && denial(item).is_none()
+                        && !reactions::refused(item)
+                    {
+                        self.settle(&id, state.kept());
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// A `close_ask` call of this window's agent, with `arguments`: the
@@ -45366,6 +45411,110 @@ mod tests {
                 .as_deref()
                 .is_some_and(|notice| notice.contains("busy"))
         );
+    }
+
+    /// `Ship it?`, asked at node 1 and picked `Now` for at node 150 of 400:
+    /// Home draws the first turn's page before the pages between, which it
+    /// only reads: a question answered on one of those is drawn answered,
+    /// pinned nowhere, and stays so once the window is drawn again and its
+    /// page comes back before the answer's.
+    #[tokio::test]
+    async fn a_question_answered_on_a_page_home_walks_past_is_drawn_answered() {
+        let said = |text: String| {
+            json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": text}]})
+        };
+        let mut history: Vec<(i64, i64, Value)> = (3..=400)
+            .rev()
+            .map(|node| match node {
+                150 => (
+                    node,
+                    node,
+                    json!({"type": "message", "role": "user", "content": [{"type": "input_text",
+                        "text": "You asked (ask:1/c1): Ship it?\n\nNow\nand why, at length"}]}),
+                ),
+                node => (node, node, said(format!("worked on {node}"))),
+            })
+            .collect();
+        history.push((
+            2,
+            1,
+            json!({"type": "function_call_output", "call_id": "c1", "output": "{\"asked\": true}"}),
+        ));
+        history.push((
+            1,
+            1,
+            json!({"type": "function_call", "name": asks::TOOL, "call_id": "c1",
+                "arguments": two_options("Ship it?").to_string()}),
+        ));
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => {
+                let from = asked["from"].as_i64().unwrap_or(i64::MAX);
+                let limit = asked["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                let older: Vec<&(i64, i64, Value)> = (history.iter())
+                    .filter(|(node, ..)| *node <= from)
+                    .collect();
+                let nodes: Vec<Value> = (older.iter().take(limit))
+                    .map(|(node, turn, _)| json!({"node": node, "turn": turn}))
+                    .collect();
+                json!({"nodes": nodes, "next_from": older.get(limit).map(|(node, ..)| node)})
+            }
+            _ => history_read(&history, asked).unwrap_or_else(|| json!({})),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        app.history().await;
+        app.draw(&mut terminal).unwrap();
+        app.key(Event::Key(event::KeyEvent::new(
+            KeyCode::Home,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        for _ in 0..400 {
+            if !app.to_first && app.older_read.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.by_rows().await;
+            app.draw(&mut terminal).unwrap();
+        }
+        assert!(!app.to_first);
+        let rows = drawn(&mut app);
+        assert!(rows.iter().any(|row| row == "✓ Ship it?"), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row == "? Ship it?"));
+        assert!(app.asking().is_none());
+        // Drawn again, as /verbose does: the pages above come back blank
+        // and the first turn's is drawn again before the answer's.
+        app.repaint(&mut terminal).unwrap();
+        for _ in 0..200 {
+            if app.repaint_read.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.repaint_came().await;
+        }
+        let first = (app.pages.iter())
+            .find(|(_, paged)| paged.nodes.contains(&1))
+            .map(|(id, _)| *id)
+            .unwrap();
+        for _ in 0..400 {
+            if !app.screen.let_go_page(first) {
+                break;
+            }
+            if app.again.is_none() {
+                app.draw_again(first);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.again_came().await;
+        }
+        assert!(!app.screen.let_go_page(first));
+        assert!(app.asking().is_none());
+        // Kept cut to its line, as the page that said it was not drawn.
+        let card = app.cards[&asks::id(1, "c1")].1.clone();
+        assert_eq!(app.card_state(&card), asks::State::Answered("Now".into()));
     }
 
     /// The footer's `?` still opens `/status`, whoever needs you, this
