@@ -45670,6 +45670,250 @@ mod tests {
         assert_eq!(app.card_state(&card), asks::State::Answered("Now".into()));
     }
 
+    /// Whatever the history, and however the window reads it (its newest
+    /// page, Home's walk to the first turn, a repaint drawing the pages
+    /// again), every question says the fold of the relations on its call,
+    /// and every reply the fold of the reactions on it: the earliest
+    /// answer, else the earliest close, else open; the latest of each
+    /// emoji.
+    #[tokio::test]
+    async fn every_card_and_reply_says_the_fold_of_its_relations_however_the_window_reads_it() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n.max(1)
+        };
+        let said = |role: &str, text: String| {
+            let kind = if role == "user" {
+                "input_text"
+            } else {
+                "output_text"
+            };
+            json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]})
+        };
+        for round in 0..8 {
+            // Each item at its node, newest first, with its turn; the
+            // relations on each node, written in order.
+            let mut history: Vec<(i64, i64, Value)> = Vec::new();
+            let mut related: HashMap<i64, Vec<Value>> = HashMap::new();
+            let mut written = 0;
+            let mut relate = |related: &mut HashMap<i64, Vec<Value>>, mut relation: Value| {
+                written += 1;
+                relation["id"] = json!(written);
+                let on = relation["node"].as_i64().unwrap();
+                related.entry(on).or_default().push(relation);
+            };
+            // The asks put (ID, call, node), and where each should stand.
+            let mut asked: Vec<(String, String, i64)> = Vec::new();
+            let mut stands: HashMap<String, asks::State> = HashMap::new();
+            let mut replies: Vec<i64> = Vec::new();
+            let mut on: HashMap<i64, Vec<String>> = HashMap::new();
+            let (mut node, mut turn) = (0, 1);
+            let last = 150 + next(450) as i64;
+            while node < last {
+                node += 1;
+                if next(6) == 0 {
+                    turn += 1;
+                }
+                let picked = asked.get(next(asked.len() as u64) as usize).cloned();
+                match (next(7), picked) {
+                    (0, _) => {
+                        let call = format!("c{node}");
+                        let arguments = two_options(&format!("Q{node}?"));
+                        history.push((node, turn, json!({"type": "function_call",
+                            "name": asks::TOOL, "call_id": call, "arguments": arguments.to_string()})));
+                        node += 1;
+                        history.push((
+                            node,
+                            turn,
+                            json!({"type": "function_call_output",
+                            "call_id": call, "output": "{\"asked\": true}"}),
+                        ));
+                        let id = asks::id(turn, &call);
+                        stands.insert(id.clone(), asks::State::Open);
+                        asked.push((id, call, node - 1));
+                    }
+                    (1, Some((id, call, at))) => {
+                        let words = format!("pick {node}");
+                        history.push((
+                            node,
+                            turn,
+                            said("user", format!("You asked ({id}): Q?\n\n{words}")),
+                        ));
+                        relate(
+                            &mut related,
+                            json!({"kind": "answer", "node": at, "call_id": call,
+                            "at": node, "body": {"words": words}}),
+                        );
+                        if !matches!(stands[&id], asks::State::Answered(_)) {
+                            stands.insert(id, asks::State::Answered(words));
+                        }
+                    }
+                    (2, Some((id, call, at))) => {
+                        let note = format!("n{node}");
+                        let (outcome, state) = match next(2) {
+                            0 => ("withdrawn", asks::State::Withdrawn(note.clone())),
+                            _ => (
+                                "answered",
+                                asks::State::Recorded {
+                                    option: Some(1),
+                                    note: note.clone(),
+                                },
+                            ),
+                        };
+                        let mut arguments = json!({"id": id, "outcome": outcome, "note": note});
+                        let mut body = json!({"outcome": outcome, "note": note});
+                        if outcome == "answered" {
+                            arguments["option"] = json!(1);
+                            body["option"] = json!(1);
+                        }
+                        let closing = format!("k{node}");
+                        history.push((
+                            node,
+                            turn,
+                            json!({"type": "function_call", "name": asks::CLOSE,
+                            "call_id": closing, "arguments": arguments.to_string()}),
+                        ));
+                        node += 1;
+                        history.push((
+                            node,
+                            turn,
+                            json!({"type": "function_call_output",
+                            "call_id": closing, "output": "Closed."}),
+                        ));
+                        relate(
+                            &mut related,
+                            json!({"kind": "closed", "node": at, "call_id": call,
+                            "at": node - 1, "body": body}),
+                        );
+                        if stands[&id] == asks::State::Open {
+                            stands.insert(id, state);
+                        }
+                    }
+                    (3 | 4, _) if !replies.is_empty() && next(2) == 0 => {
+                        let reply = replies[next(replies.len() as u64) as usize];
+                        let emoji = ["👍", "🎉", "👀"][next(3) as usize];
+                        let put = !on
+                            .get(&reply)
+                            .is_some_and(|on| on.iter().any(|e| e == emoji));
+                        history.push((node, turn, said("user", emoji.to_owned())));
+                        let mut body = json!({"key": emoji});
+                        if !put {
+                            body["off"] = json!(true);
+                        }
+                        relate(
+                            &mut related,
+                            json!({"kind": "reaction", "node": reply, "at": reply,
+                            "body": body}),
+                        );
+                        let now = on.entry(reply).or_default();
+                        now.retain(|e| e != emoji);
+                        if put {
+                            now.push(emoji.to_owned());
+                        }
+                    }
+                    _ => {
+                        history.push((node, turn, said("assistant", format!("Worked on {node}."))));
+                        replies.push(node);
+                    }
+                }
+            }
+            // Each round puts every kind of end to the test.
+            let ends = |of: fn(&asks::State) -> bool| stands.values().filter(|s| of(s)).count();
+            assert!(
+                ends(|s| matches!(s, asks::State::Answered(_))) > 0,
+                "round {round}"
+            );
+            assert!(
+                ends(|s| matches!(s, asks::State::Withdrawn(_) | asks::State::Recorded { .. })) > 0
+            );
+            assert!(
+                ends(|s| *s == asks::State::Open) > 0 && !on.is_empty(),
+                "round {round}"
+            );
+            history.reverse();
+            let client = daemon_answering(move |asked| match asked["op"].as_str() {
+                Some("history_nodes") => {
+                    let from = asked["from"].as_i64().unwrap_or(i64::MAX);
+                    let min = asked["min_node"].as_i64().unwrap_or(i64::MIN);
+                    let limit = asked["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                    let older: Vec<&(i64, i64, Value)> = (history.iter())
+                        .filter(|(node, ..)| *node <= from && *node >= min)
+                        .collect();
+                    let nodes: Vec<Value> = (older.iter().take(limit))
+                        .map(|(node, turn, _)| json!({"node": node, "turn": turn}))
+                        .collect();
+                    json!({"nodes": nodes, "next_from": older.get(limit).map(|(node, ..)| node)})
+                }
+                Some("history_items") => {
+                    let items: Vec<Value> = (asked["nodes"].as_array().unwrap().iter())
+                        .filter_map(|wanted| history.iter().find(|(node, ..)| wanted == node))
+                        .map(|(node, _, item)| {
+                            let mut entry = json!({"node": node, "item": item});
+                            if let Some(relations) = related.get(node) {
+                                entry["relations"] = json!(relations);
+                            }
+                            entry
+                        })
+                        .collect();
+                    json!({"items": items})
+                }
+                _ => json!({}),
+            })
+            .await;
+            let mut app = app(client);
+            app.bot = "shop.lead".into();
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
+            app.draw(&mut terminal).unwrap();
+            app.history().await;
+            app.draw(&mut terminal).unwrap();
+            let says = |app: &App, how: &str| {
+                for (id, stands) in &stands {
+                    let state =
+                        (app.settled.get(id).cloned()).unwrap_or_else(|| app.ledger.state(id));
+                    assert_eq!(&state, stands, "round {round}, {how}: {id}");
+                }
+                for reply in &replies {
+                    let expected = on.get(reply).cloned().unwrap_or_default();
+                    assert_eq!(
+                        app.reactions.on(*reply),
+                        expected,
+                        "round {round}, {how}: reply {reply}"
+                    );
+                }
+            };
+            // Home: up to the first turn, every page read.
+            app.key(Event::Key(event::KeyEvent::new(
+                KeyCode::Home,
+                KeyModifiers::NONE,
+            )))
+            .await;
+            for _ in 0..800 {
+                if !app.to_first && app.older_read.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                app.by_rows().await;
+                app.draw(&mut terminal).unwrap();
+            }
+            assert!(!app.to_first, "round {round}");
+            says(&app, "home");
+            // Drawn again: the pages come back as the view nears them.
+            app.repaint(&mut terminal).unwrap();
+            for _ in 0..400 {
+                if app.repaint_read.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                app.repaint_came().await;
+            }
+            says(&app, "repaint");
+        }
+    }
+
     /// The footer's `?` still opens `/status`, whoever needs you, this
     /// window's agent too, and never scrolls.
     #[tokio::test]
