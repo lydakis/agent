@@ -3814,10 +3814,11 @@ async fn send_pick(
         Some(person) => {
             submitted["person"] = json!(person);
             let key = format!("{} {person}", ask.id);
+            asks::relate_answer(client, bot, &ask.id, ask.node, &mut submitted).await;
             (crate::submit_once(client, &key, submitted).await).map_err(|e| e.to_string())?;
         }
         None => {
-            crate::answer_once(client, &ask.id, submitted).await?;
+            crate::answer_once(client, &ask.id, ask.node, submitted).await?;
         }
     }
     Ok(true)

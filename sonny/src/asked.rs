@@ -597,6 +597,7 @@ mod tests {
                 deadline: None,
                 covers: None,
                 task: None,
+                node: None,
             },
             state,
         }

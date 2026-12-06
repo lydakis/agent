@@ -2970,9 +2970,11 @@ struct TaskAnswer {
 pub(crate) async fn answer_once(
     client: &Client,
     ask: &str,
-    submitted: Value,
+    node: Option<i64>,
+    mut submitted: Value,
 ) -> Result<Value, String> {
     let bot = submitted["bot"].as_str().unwrap_or_default().to_owned();
+    asks::relate_answer(client, &bot, ask, node, &mut submitted).await;
     let reply = submit_once(client, ask, submitted).await;
     // Answered, it has nothing left to remind of: its deadline goes
     // now, beside the window, rather than wait in `/background` for a
@@ -15115,6 +15117,8 @@ impl App {
             false => None,
         };
         let mut calls: HashMap<String, (String, Value)> = HashMap::new();
+        // Each call's node, as an answer to a question it put relates to it.
+        let mut call_nodes: HashMap<String, i64> = HashMap::new();
         let mut unpaired = Vec::new();
         // The bot's words, quiet if a call follows them, as they were live.
         let mut said: Option<(i64, Vec<Line<'static>>)> = None;
@@ -15346,6 +15350,7 @@ impl App {
                             .unwrap_or(Value::Null);
                         let name = item["name"].as_str().unwrap_or("tool").to_owned();
                         let id = item["call_id"].as_str().unwrap_or("").to_owned();
+                        call_nodes.insert(id.clone(), node);
                         calls.insert(id, (name, arguments));
                     }
                     (Some("function_call_output"), _)
@@ -15436,7 +15441,8 @@ impl App {
                             );
                         }
                         if name == asks::TOOL && !failed && !reactions::refused(&item) {
-                            self.asked(id, turns.get(&node).copied(), &arguments);
+                            let at = call_nodes.get(id).copied();
+                            self.asked_at(id, turns.get(&node).copied(), at, &arguments);
                         }
                     }
                     _ => {}
@@ -22003,11 +22009,14 @@ impl App {
                     prompt = repick::renamed(&prompt, &ask.id, &whole.id);
                     submitted["prompt"] = json!(prompt);
                     (
-                        answer_once(&client, &whole.id, submitted).await,
+                        answer_once(&client, &whole.id, whole.node, submitted).await,
                         Some((**whole).clone()),
                     )
                 }
-                _ => (answer_once(&client, &ask.id, submitted).await, None),
+                _ => (
+                    answer_once(&client, &ask.id, ask.node, submitted).await,
+                    None,
+                ),
             };
             let answered = match verdict {
                 Some(repick::Verdict::Answered(answer)) => Some(answer),
@@ -23368,7 +23377,12 @@ impl App {
     /// words being typed ([`App::keep_draft`]); with nothing typed after
     /// Esc, none is being answered, and the composer answers it.
     fn asked(&mut self, id: &str, turn: Option<i64>, arguments: &Value) {
-        if let Some(ask) = asks::call(&Self::ask_id(turn, id), arguments)
+        self.asked_at(id, turn, None, arguments);
+    }
+
+    /// [`App::asked`] by the call at `node`, when its node is known.
+    fn asked_at(&mut self, id: &str, turn: Option<i64>, node: Option<i64>, arguments: &Value) {
+        if let Some(mut ask) = asks::call(&Self::ask_id(turn, id), arguments)
             && !(self.asks.iter().chain(&self.unpinned)).any(|open| open.id == ask.id)
             && !self.card_state(&ask).settled()
         {
@@ -23378,6 +23392,7 @@ impl App {
                 self.chatting = false;
                 self.focus = Some(ask.key());
             }
+            ask.node = node;
             self.asks.push(ask);
         }
     }
@@ -28489,7 +28504,16 @@ async fn submit_message(client: &Client, message: &mut Sent) -> Result<Value, St
     }
     let submitted = message.submitted.clone();
     match asks::answer_of(&message.prompt, message.origin) {
-        Some(ask) => answer_once(client, ask, submitted).await,
+        Some(ask) => {
+            let node = (message.pick.as_ref())
+                .map(|pick| match &pick.verdict {
+                    Some(repick::Verdict::Send(whole)) => &**whole,
+                    _ => &pick.ask,
+                })
+                .filter(|known| known.id == ask)
+                .and_then(|known| known.node);
+            answer_once(client, ask, node, submitted).await
+        }
         None => {
             let mut submitted = submitted;
             submitted["request_id"] = json!(unique("tui"));
@@ -42887,12 +42911,12 @@ mod tests {
         app.fleet = Some(fleet);
         // Both cards drawn from the conversation, the first not yet seen
         // answered: its answer is on a page not read.
-        app.asked("c1", Some(4), &ship_it());
+        app.asked_at("c1", Some(4), Some(16), &ship_it());
         app.commit_ask(&app.asks[0].clone());
         let tag = json!({"question": "Tag it?", "why": "w",
             "options": [{"label": "Now", "explanation": "e"},
                         {"label": "Later", "explanation": "e"}]});
-        app.asked("c2", Some(6), &tag);
+        app.asked_at("c2", Some(6), Some(20), &tag);
         app.commit_ask(&app.asks[1].clone());
         let reads = |asked: &Arc<std::sync::Mutex<Vec<Value>>>| {
             let asked = asked.lock().unwrap();
@@ -43735,6 +43759,7 @@ mod tests {
                 bot: bot.into(),
                 name: bot.into(),
             }),
+            node: None,
         };
         // The lead's three, a task's one; and one more of another task's
         // the window does not list yet, which the follow read.
@@ -48881,6 +48906,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
+            node: None,
         }];
         let (voice, mut hears, mut says) = mock_voice();
         app.voice = Some(voice);
@@ -48929,6 +48955,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
+            node: None,
         };
         app.last_reply = "All 40 tests pass.".into();
         app.asks = vec![ask("ask:1/c1", "Which store?")];
@@ -49105,6 +49132,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
+            node: None,
         };
         left.asks = vec![ask.clone()];
         let (voice, mut hears, mut says) = mock_voice();

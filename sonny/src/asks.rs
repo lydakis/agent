@@ -41,6 +41,11 @@ use unicode_width::UnicodeWidthStr;
 pub const TOOL: &str = "ask";
 /// The name of the tool an agent closes a question of its own with.
 pub const CLOSE: &str = "close_ask";
+/// The kinds of the relations an ask's call carries: its result's that it
+/// put a question, the person's answer, and the agent's close.
+pub const OPENED: &str = "opened";
+pub const ANSWERED: &str = "answer";
+pub const CLOSED: &str = "closed";
 /// Options are picked by one digit.
 const OPTIONS: usize = 9;
 /// The mark a decision starts with, and the bar down its left side.
@@ -80,6 +85,10 @@ pub struct Ask {
     /// goes to the task, the same answer to the same ask its own window
     /// sends.
     pub task: Option<Asker>,
+    /// The node of the call that asked it, when read where it was asked:
+    /// an answer relates to it there. None for one heard live, whose
+    /// node is looked up when answered ([`call_node`]).
+    pub node: Option<i64>,
 }
 
 impl Ask {
@@ -445,6 +454,36 @@ pub fn lists(arguments: &Value) -> bool {
     ASKING.iter().all(|field| arguments.get(field).is_none())
 }
 
+/// What a taken call of tool `name` with `arguments`, `bot`'s, says as
+/// its result's `relates_to`: an `ask` that put a question says it is
+/// `opened`, so the questions an agent's history holds open are those
+/// with no answer or close after; a `close_ask` says it closed the ask's
+/// call, with its outcome and note.
+pub async fn relation(
+    client: &agent_client::Client,
+    bot: &str,
+    name: &str,
+    arguments: &Value,
+) -> Option<Value> {
+    match name {
+        TOOL if !lists(arguments) => Some(json!({"kind": OPENED})),
+        CLOSE => {
+            let (asked, state) = closing(arguments)?;
+            let (_, call) = named(&asked)?;
+            let node = call_node(client, bot, &asked).await?;
+            let body = match state {
+                State::Recorded { option, note } => {
+                    json!({"outcome": "answered", "option": option, "note": note})
+                }
+                State::Withdrawn(note) => json!({"outcome": "withdrawn", "note": note}),
+                _ => return None,
+            };
+            Some(json!({"kind": CLOSED, "target": {"node": node, "call_id": call}, "body": body}))
+        }
+        _ => None,
+    }
+}
+
 /// Whether a started `ask` call, as its event's `data` previews its
 /// arguments, lists what was asked: a preview cut short is a question's,
 /// as a list's arguments are a few words.
@@ -492,6 +531,7 @@ pub fn call(id: &str, arguments: &Value) -> Option<Ask> {
         deadline: None,
         covers: Covers::of(&arguments["covers"]),
         task: None,
+        node: None,
     })
 }
 
@@ -1355,6 +1395,97 @@ pub fn named(asked: &str) -> Option<(i64, &str)> {
     (!call.is_empty()).then_some((turn.parse().ok()?, call))
 }
 
+/// The node of `bot`'s history holding the model's call that put ask
+/// `asked`: for an ask a script's step put, its script's call. Read
+/// forward from its turn's first prompt; a fork, whose inherited turns
+/// were another agent's messages, reads back from its head instead.
+pub async fn call_node(client: &agent_client::Client, bot: &str, asked: &str) -> Option<i64> {
+    let (turn, call) = named(asked)?;
+    let model_call = call.split('/').next()?;
+    let holds = |entry: &Value| {
+        crate::responses(&entry["item"]).iter().any(|item| {
+            item["call_id"] == model_call
+                && matches!(
+                    item["type"].as_str(),
+                    Some("function_call" | "custom_tool_call")
+                )
+        })
+    };
+    let first = (client.request(
+        "messages",
+        json!({"bot": bot, "after": turn - 1, "limit": 1}),
+    ))
+    .await
+    .ok()
+    .and_then(|page| {
+        let row = page["messages"].get(0)?;
+        (row["message"].as_i64() == Some(turn)).then(|| row["node"].as_i64())?
+    });
+    if let Some(first) = first {
+        let page = (client.request(
+            "history_nodes",
+            json!({"bot": bot, "min_node": first, "oldest_first": true, "limit": 400}),
+        ))
+        .await
+        .ok()?;
+        let nodes: Vec<i64> = (page["nodes"].as_array().into_iter().flatten())
+            .filter(|n| n["turn"].as_i64() == Some(turn))
+            .filter_map(|n| n["node"].as_i64())
+            .collect();
+        for chunk in nodes.chunks(100) {
+            let read = (client.request("history_items", json!({"bot": bot, "nodes": chunk})))
+                .await
+                .ok()?;
+            if let Some(entry) = (read["items"].as_array().into_iter().flatten()).find(|e| holds(e))
+            {
+                return entry["node"].as_i64();
+            }
+        }
+    }
+    let mut found = None;
+    let _ = crate::said::walk(client, bot, turn, |at, entry| {
+        if at == turn && holds(entry) {
+            found = entry["node"].as_i64();
+        }
+        found.is_some()
+    })
+    .await;
+    found
+}
+
+/// Has the person's answer to ask `asked`, about to be `submitted` to
+/// `bot`, say so of the ask's own call, as its message's `relates_to`, so
+/// the card reads its answer there: the words of the answer, cut to what
+/// a card shows of them. `node` is the call's, when known; otherwise it is
+/// looked up.
+pub async fn relate_answer(
+    client: &agent_client::Client,
+    bot: &str,
+    asked: &str,
+    node: Option<i64>,
+    submitted: &mut Value,
+) {
+    let Some((_, call)) = named(asked) else {
+        return;
+    };
+    let Some((_, answer)) = split(submitted["prompt"].as_str().unwrap_or("")) else {
+        return;
+    };
+    let words = crate::transcript::cut(answer.trim(), WORDS);
+    let node = match node {
+        Some(node) => Some(node),
+        None => call_node(client, bot, asked).await,
+    };
+    if let Some(node) = node {
+        submitted["relates_to"] = json!({"kind": ANSWERED,
+            "target": {"node": node, "call_id": call}, "body": {"words": words}});
+    }
+}
+
+/// The most of an answer's words its relation keeps, in characters: well
+/// within the 2 KiB a relation's body may take.
+const WORDS: usize = 500;
+
 /// The trigger an ask's deadline is, by its agent, turn and call (call IDs
 /// repeat across turns): a name the person reads in `/background` beside
 /// the agent's own.
@@ -1566,7 +1697,8 @@ impl Standing {
             .filter(|_| *came != Came::Refused)
             .and_then(|a| serde_json::from_str::<Value>(a).ok())
             .and_then(|arguments| self::call(&asked, &arguments));
-        Some(ask.map(|ask| {
+        Some(ask.map(|mut ask| {
+            ask.node = entry["node"].as_i64();
             let state = self.state(&asked);
             (ask, state)
         }))

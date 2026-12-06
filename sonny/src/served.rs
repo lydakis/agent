@@ -2383,7 +2383,15 @@ fn take<Run, Ran>(
             let mut asked = json!({"bot": call["bot"], "turn": call["turn"],
                 "call_id": call["call_id"]});
             match answer {
-                Ok(output) => asked["output"] = cut_parts(output),
+                Ok(output) => {
+                    asked["output"] = cut_parts(output);
+                    let (bot, name) = (str_of(&call["bot"]), str_of(&call["name"]));
+                    if let Some(relation) =
+                        crate::asks::relation(&client, &bot, &name, &call["arguments"]).await
+                    {
+                        asked["relates_to"] = relation;
+                    }
+                }
                 Err((code, detail)) => {
                     asked["error"] = json!({"code": code, "detail": cut(detail)})
                 }

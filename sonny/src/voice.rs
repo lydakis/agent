@@ -1118,6 +1118,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
+            node: None,
         };
         let (from, to) = (std::io::empty(), std::io::sink());
         let mut voice = Voice::over(from, to);

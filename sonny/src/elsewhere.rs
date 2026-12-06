@@ -1612,6 +1612,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
+            node: None,
         };
         let chain = |bots: &[&str]| bots.iter().map(|bot| (*bot).to_owned()).collect();
         let shared = Shared {
