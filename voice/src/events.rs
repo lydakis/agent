@@ -34,19 +34,35 @@ pub fn prompt_start(prompt: &str, voice: &str, tools: &[Tool]) -> Value {
     }}})
 }
 
+/// The most one `textInput` carries: longer text goes in several within
+/// its block, as AWS asks of chat history.
+pub const TEXT_INPUT_BYTES: usize = 50 * 1024;
+
 /// A text block: the system prompt (`SYSTEM`), history (`USER` or
 /// `ASSISTANT`, not interactive), or text mid-session (`USER`,
 /// interactive).
-pub fn text(prompt: &str, content: &str, role: &str, interactive: bool, text: &str) -> [Value; 3] {
-    [
-        json!({"event": {"contentStart": {
-            "promptName": prompt, "contentName": content, "type": "TEXT",
-            "interactive": interactive, "role": role,
-            "textInputConfiguration": {"mediaType": "text/plain"},
-        }}}),
-        json!({"event": {"textInput": {"promptName": prompt, "contentName": content, "content": text}}}),
-        content_end(prompt, content),
-    ]
+pub fn text(prompt: &str, content: &str, role: &str, interactive: bool, text: &str) -> Vec<Value> {
+    let mut events = vec![json!({"event": {"contentStart": {
+        "promptName": prompt, "contentName": content, "type": "TEXT",
+        "interactive": interactive, "role": role,
+        "textInputConfiguration": {"mediaType": "text/plain"},
+    }}})];
+    let mut rest = text;
+    loop {
+        let mut end = rest.len().min(TEXT_INPUT_BYTES);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        events.push(json!({"event": {"textInput": {
+            "promptName": prompt, "contentName": content, "content": &rest[..end],
+        }}}));
+        rest = &rest[end..];
+        if rest.is_empty() {
+            break;
+        }
+    }
+    events.push(content_end(prompt, content));
+    events
 }
 
 pub fn audio_start(prompt: &str, content: &str) -> Value {
