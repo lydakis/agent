@@ -957,14 +957,17 @@ class AcpTests(ModelFixture):
         self.assertEqual(react({'messageId': 'calc.lead-0-9', 'emoji': '🎉'})['error']['code'], -32602)
         self.assertEqual(react({'messageId': older, 'emoji': 'nice'})['error']['code'], -32602)
         self.assertEqual(react({'messageId': older, 'emoji': '🎉'})['result'], {})
-        # The person's own is kept where Sonny's window draws it, under that
-        # reply; one again is the same one, and is not sent twice.
-        kept = self.path / '.agent/sonny/reactions'
-        [file] = [f for f in kept.iterdir() if f.name.endswith('.json') and not f.name.endswith('.by.json')]
-        self.assertEqual(list(json.loads(file.read_text()).values()), [['🎉']])
+        # The person's own is a relation about that reply, which every
+        # window draws under it; one again is the same one, and is not sent
+        # twice. A teammate's is told the lead, and kept nowhere.
+        def on():
+            related = self.daemon.request('relations', bot='calc.lead', kinds=['reaction'])['result']['relations']
+            return [(r['node'], r['body']) for r in reversed(related)]
+        self.assertEqual(len(on()), 1)
+        self.assertEqual(on()[0][1], {'key': '🎉'})
         self.assertIn('result', react({'messageId': older, 'emoji': '🎉'}))
         self.assertIn('result', react({'messageId': last, 'emoji': '👍', '_meta': {'person': 'ana'}}))
-        self.assertEqual(list(json.loads(file.read_text()).values()), [['🎉']])
+        self.assertEqual(len(on()), 1)
         while not self.model.requests.empty():
             self.model.requests.get_nowait()
         hello = [{'type': 'text', 'text': 'hello'}]
@@ -979,7 +982,8 @@ class AcpTests(ModelFixture):
         self.assertRegex(said[said.index('👍') + 1], rf'^\[Message calc\.lead/\d+, written by ana\.{SENT}\]$')
         # Taken off: off in the window too, and the lead is not told.
         self.assertIn('result', react({'messageId': older, 'emoji': '🎉', 'remove': True}))
-        self.assertEqual(json.loads(file.read_text()), {})
+        self.assertEqual([body for _, body in on()], [{'key': '🎉'}, {'key': '🎉', 'off': True}])
+        self.assertEqual(len({node for node, _ in on()}), 1)
         # Moved to another lead: the first lead's replies are not its.
         moved, _ = thread.answer_of(thread.ask('session/set_config_option', {
             'sessionId': session, 'configId': 'agent', 'type': 'id', 'value': 'calc.lead.billing'}))

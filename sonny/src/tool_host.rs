@@ -271,6 +271,20 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
             }
         });
     }
+    // The person's reactions the windows kept in files, likewise.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = home.filter(|_| !crate::upgrade::done(&record, crate::reactions::RELATED)) {
+        let (client, record) = (client.clone(), record.clone());
+        let store = std::fs::canonicalize(&store).unwrap_or_else(|_| store.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            if crate::reactions::backfill(&client, &home, &store).await {
+                crate::upgrade::add(&record, &[crate::reactions::RELATED.to_owned()]);
+                say(json!({"event": "reactions_related",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+        });
+    }
     let mut moved = false;
     let mut read = inputs();
     loop {

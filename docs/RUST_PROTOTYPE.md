@@ -4609,8 +4609,8 @@ answers that call, this reaction is on that reply. A relation is a
 `kind` (1 to 128 of `A-Z a-z 0-9 . _ -`), a `target` (`{"node","call_id"?}`,
 an entry of the bot's history and maybe one call or step within it) and a
 `body` (any JSON, up to 2,048 bytes). The daemon reads no meaning into the
-kind or the body; they are the client's. A relation is written only riding
-on something else, and happens `at` a node of the history:
+kind or the body; they are the client's. A relation happens `at` a node
+of the history, written one of three ways:
 
 - `submit` with `relates_to: {"kind","target","body"?}`: the message's
   relation, which needs a target the bot's history holds (else
@@ -4626,8 +4626,8 @@ on something else, and happens `at` a node of the history:
   answered with `error`, or a step that `failed`, relates nothing
   (`invalid_relation`).
 - `{"op":"relate","bot","at","request_id","kind","target","body"?}`: for a
-  client that annotates after the fact, at `at`, a node already in the
-  bot's history. `request_id` makes it once: the same again replies the
+  client that annotates the history on its own, as a reaction to a reply
+  or a backfill, at `at`, a node already in the bot's history. `request_id` makes it once: the same again replies the
   first, anything else under it is `idempotency_conflict` with the first's
   `relation` id. Replies `{"relation"}`.
 
@@ -4640,8 +4640,9 @@ event as it happens. A bad kind, body, target or `call_id` is
 `invalid_relation`.
 
 A bot sees a relation when its history holds the relation's `at`: a fork
-sees what was related before it forked and nothing after, and none of its
-sibling forks' relations; a switch's copies of an entry carry the
+sees what its source had related when it forked and nothing its source
+relates after, even at nodes the two share, and none of its sibling
+forks' relations; a switch's copies of an entry carry the
 relations of the entry they copy, both ways. Each `history_items` entry
 carries the relations it is the target of, oldest first, in `relations`,
 read for the whole page in one statement; past 64 it says
@@ -4651,8 +4652,8 @@ relations of `kinds` (1 to 16) the bot's history holds, newest first, up
 to `limit` (default 64, at most 256, else `invalid_relation_page`) looked
 at: `{"relations","next_before"}`, `next_before` passed as `before`
 reading the next. Schema 124 adds `relations` and `forks` (which bots a
-fork reads relations of, filled at migration from the `forked` events
-kept). `release/store_down.py` takes it back, writing both to
+fork reads relations of, and the last relation of each it reads, filled
+at migration from the `forked` events kept). `release/store_down.py` takes it back, writing both to
 `STORE.relations.jsonl` beside the store, which the next migration up reads
 again, keeping those whose entries are still there.
 

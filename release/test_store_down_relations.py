@@ -56,7 +56,7 @@ class BackFromRelations(unittest.TestCase):
     def test_sonny_writes_its_asks_relations_again_going_forward(self):
         record = self.store + ".sonny-migrated"
         with open(record, "w") as f:
-            f.write("tool-sets\nask-relations\n")
+            f.write("tool-sets\nask-relations\nreaction-relations\n")
         store_down.down(self.store, 123)
         with open(record) as f:
             self.assertEqual(f.read(), "tool-sets\n")

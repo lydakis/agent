@@ -594,11 +594,13 @@ def down(store, to, dry=False):
             # again.
             if not dry and to < 121 <= at:
                 forget(f"{store}.sonny-migrated", "tool-sets")
-            # And of writing what its histories said of asks as relations:
-            # answers and closes made back there have none, so forward
+            # And of writing what its histories said of asks, and the
+            # reactions its windows kept in files, as relations: answers,
+            # closes and reactions made back there have none, so forward
             # again writes them.
             if not dry and to < 124 <= at:
                 forget(f"{store}.sonny-migrated", "ask-relations")
+                forget(f"{store}.sonny-migrated", "reaction-relations")
             return at
         finally:
             conn.close()

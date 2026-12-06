@@ -518,8 +518,13 @@ pub fn related_to(entry: &Value, item: &mut Value) {
         })
         .cloned()
         .collect();
+    // More than the entry carries: read whole where it matters.
+    let more = call.is_none() && entry["relations_more"] == true;
     if !about.is_empty() {
         item["relations"] = Value::Array(about);
+    }
+    if more {
+        item["relations_more"] = json!(true);
     }
 }
 
