@@ -16183,3 +16183,74 @@ Again with each fork reading its source's relations only up to the fork
 driver, main at c3fe4a2 (container, 12-06): all pages p50 18.44 against
 19.02 ms (+0.58), p99 28.91 against 29.32; daemon CPU over the reads 5.96
 against 6.06 s. Within what the first run showed (+0.53 ms p50).
+
+## Release 0.12.4 against 0.12.3
+
+0.12.4 is a patch release. It holds every pull request since 0.12.3
+(#1615, #1616 and #1618 to #1621). Protocol goes from 117 to 118 and the
+schema from 123 to 124 (#1616, relations), which only adds, so the daemon
+takes no store copy before migrating.
+
+This measures v0.12.3 (3edcefd) against v0.12.4 (ac6aeb5), with the same
+setup as "Release 0.12.3 against 0.12.2": release builds (glibc) on one
+4-core Linux container, each side built with `cargo build --release
+--locked --bin agent`, then `-p sonny --bin sonny`, in its own worktree and
+target folder; each side its own daemon and Sonny, with its own
+10,000-agent seed; base and head alternated, binaries copied fresh and the
+page cache dropped before each run.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.12.3 | 0.12.4 |
+| --- | ---: | ---: |
+| window start, s | 0.06 / 0.045 / 0.052 / 0.046 / 0.053 / 0.048 | 0.056 / 0.059 / 0.05 / 0.046 / 0.055 / 0.049 |
+| key p99, ms | 1.72 / 1.69 / 1.36 / 1.54 / 1.75 / 1.45 | 1.48 / 5.5 / 1.24 / 1.35 / 1.69 / 1.29 |
+| turn p50, ms | 48.02 / 47.98 / 47.82 / 47.91 / 47.96 / 48.01 | 48.02 / 47.94 / 48.01 / 47.76 / 47.98 / 47.85 |
+| turn p99, ms | 51.98 / 51.47 / 48.43 / 50.9 / 51.81 / 49.48 | 51.65 / 51.91 / 52.3 / 48.3 / 51.13 / 48.57 |
+| idle daemon PSS, MiB | 18.1 / 18.1 / 18.2 / 18.1 / 17.7 / 18.0 | 18.3 / 18.2 / 18.2 / 18.2 / 18.6 / 18.2 |
+| idle window PSS, MiB | 16.2 / 16.3 / 16.1 / 16.4 / 16.4 / 16.3 | 16.1 / 15.9 / 16.1 / 15.9 / 16.1 / 16.0 |
+| idle window wakeups, /s | 4.5 / 4.6 / 4.5 / 4.5 / 4.6 / 4.5 | 4.5 / 4.5 / 4.6 / 4.5 / 4.5 / 4.5 |
+
+- Window start is 50 and 53 ms at the median, with overlapping ranges
+  (45 to 60 and 46 to 59 ms).
+- Key p99's medians are 1.6 and 1.4 ms (one 0.12.4 round at 5.5 ms).
+  Turns, the idle daemon and the idle window are even.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.3 | 0.12.4 |
+| --- | ---: | ---: |
+| turns finished | 8789 / 8706 / 8438 / 8397 | 8721 / 8295 / 8603 / 8421 |
+| scripts finished | 1077 / 1064 / 1026 / 1014 | 1076 / 1007 / 1062 / 1013 |
+| windows CPU, % | 4.44 / 3.99 / 4.29 / 4.39 | 4.34 / 4.49 / 4.39 / 4.34 |
+| windows PSS, MiB | 155.0 / 154.8 / 155.1 / 154.9 | 155.2 / 155.3 / 155.3 / 155.4 |
+| daemon CPU, % | 138.04 / 138.96 / 137.4 / 136.27 | 138.06 / 136.6 / 138.27 / 136.98 |
+| daemon PSS, MiB | 37.8 / 36.3 / 35.4 / 36.9 | 37.7 / 37.9 / 37.5 / 37.1 |
+| key p50, ms | 1.16 / 1.16 / 1.08 / 1.19 | 1.15 / 1.25 / 1.11 / 1.18 |
+| key p99, ms | 9.69 / 9.8 / 9.53 / 11.79 | 8.69 / 14.73 / 8.63 / 7.98 |
+| window start p50, ms | 15.9 / 16.22 / 13.26 / 15.57 | 13.11 / 12.05 / 17.32 / 13.01 |
+| window start p99, ms | 53.08 / 54.3 / 64.97 / 57.44 | 47.69 / 54.7 / 81.2 / 61.79 |
+
+- Even. Turns finished are 8,572 and 8,512 at the median (-0.7%), with
+  overlapping ranges; daemon and windows CPU, key times and window start
+  are within noise.
+- Daemon PSS is 36.6 and 37.6 MiB at the median (+1.0 MiB), with
+  overlapping ranges (35.4 to 37.8 and 37.1 to 37.9). This bench writes
+  no relations.
+- The cost of reading and writing relations themselves is measured in
+  "Relations on history pages" above: +0.5 to +0.8 ms per 400-node page
+  under load, and about 0.9 ms on a `tool_result` that relates.
+- #1621's first frame on a lead with a big gap is measured in its pull
+  request (135 to about 20 ms at 5,000 agents); a plain switch is even.
+
+### Store test
+
+`tests/test_release_stores.py` with the 0.12.4 fixture
+(`tests/fixtures/store-v0.12.4.sql`, made from the published daemon) and
+0.12.3's: each opens on main, runs, goes down with `store_down.py` and
+opens on its release. It passes. 0.12.2's fixture goes, keeping the last
+two releases'.
