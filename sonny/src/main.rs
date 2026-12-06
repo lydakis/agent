@@ -9864,7 +9864,7 @@ impl App {
             drawn_after: HashMap::new(),
             cards_kept: 0,
             settled: HashMap::new(),
-            ledger: asks::Ledger::default(),
+            ledger: asks::Ledger::cut(),
             unsettled: Vec::new(),
             reopened: Default::default(),
             watched: HashMap::new(),

@@ -520,9 +520,7 @@ type At = (Option<i64>, String);
 /// the history read whole.
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
-    /// The person's first answer to each ask: its node and words. Each
-    /// state here is kept cut to a line ([`State::kept`]), so a long
-    /// history read holds no more than that.
+    /// The person's first answer to each ask: its node and words.
     answers: HashMap<String, (i64, State)>,
     /// The agent's first close of each ask that was taken: its node and
     /// what it left the ask as.
@@ -537,9 +535,22 @@ pub struct Ledger {
     results: HashMap<At, bool>,
     /// The one ask read for, when only its answer and closes are kept.
     only: Option<String>,
+    /// Whether each state is kept cut to a line ([`State::kept`]), as a
+    /// card no longer drawn keeps it, so a long history read for the
+    /// window holds no more than that. A read for the words themselves
+    /// keeps them whole.
+    cut: bool,
 }
 
 impl Ledger {
+    /// A ledger keeping each state cut to a line.
+    pub fn cut() -> Self {
+        Self {
+            cut: true,
+            ..Self::default()
+        }
+    }
+
     /// A ledger of one ask alone, so a long history costs no more than it.
     pub fn of(id: &str) -> Self {
         Self {
@@ -591,7 +602,7 @@ impl Ledger {
                 if !self.wants(id) || self.answers.get(id).is_some_and(|(at, _)| *at <= node) {
                     return None;
                 }
-                let answer = State::Answered(answer.trim().to_owned()).kept();
+                let answer = self.kept(State::Answered(answer.trim().to_owned()));
                 self.answers.insert(id.to_owned(), (node, answer));
                 Some(id.to_owned())
             }
@@ -604,8 +615,17 @@ impl Ledger {
         if !self.wants(&id) || self.closes.get(&id).is_some_and(|(at, _)| *at <= node) {
             return None;
         }
-        self.closes.insert(id.clone(), (node, state.kept()));
+        let state = self.kept(state);
+        self.closes.insert(id.clone(), (node, state));
         Some(id)
+    }
+
+    /// `state` as this ledger keeps it.
+    fn kept(&self, state: State) -> State {
+        match self.cut {
+            true => state.kept(),
+            false => state,
+        }
     }
 
     /// Whether answers and closes of `id` are kept.
@@ -1330,7 +1350,7 @@ pub fn let_deadline_go(bot: &str, asked: &str) {
 }
 
 /// The turn and call ask `asked` names, as [`id`] wrote it.
-fn named(asked: &str) -> Option<(i64, &str)> {
+pub fn named(asked: &str) -> Option<(i64, &str)> {
     let (turn, call) = asked.strip_prefix("ask:")?.split_once('/')?;
     (!call.is_empty()).then_some((turn.parse().ok()?, call))
 }
@@ -2713,6 +2733,24 @@ mod tests {
         let mut arguments = keep_api();
         arguments["one_way"] = json!(one_way);
         arguments
+    }
+
+    /// A read for the person's words keeps them whole; the window's
+    /// ledger keeps them cut to a line, as a card no longer drawn does.
+    #[test]
+    fn the_ledger_keeps_answers_whole_unless_cut() {
+        let answer = json!({"type": "message", "role": "user", "content": [{"type": "input_text",
+            "text": "You asked (ask:1/c1): Ship it?\n\nYes\nOnly after the tests pass"}]});
+        let mut whole = Ledger::default();
+        let mut cut = Ledger::cut();
+        whole.read(2, Some(1), &answer, true);
+        cut.read(2, Some(1), &answer, true);
+        let asked = id(1, "c1");
+        assert_eq!(
+            whole.state(&asked),
+            State::Answered("Yes\nOnly after the tests pass".into())
+        );
+        assert_eq!(cut.state(&asked), State::Answered("Yes".into()));
     }
 
     /// One reader, any order: a history of asks, the person's picks, another
