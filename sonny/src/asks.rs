@@ -2340,6 +2340,35 @@ pub fn related_entries(entries: &[Value], turn: impl Fn(&Value) -> i64) -> Vec<V
 /// of their asks before Sonny wrote them ([`backfill`]), once a store.
 pub const RELATED: &str = "ask-relations";
 
+/// When the asks of `store` were related ([`backfill`]), in milliseconds
+/// since the epoch, as its record was last written; none until they are.
+/// A history read begun before may find an ask answered before them open.
+/// Goes with [`RELATED`].
+pub fn backfilled(store: &std::path::Path) -> Option<u64> {
+    static DONE: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut done = DONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, at)) = done.iter().find(|(of, _)| of == store) {
+        return Some(*at);
+    }
+    let canonical = agent_client::socket::canonical_store(store).unwrap_or_else(|_| store.into());
+    let record = crate::lookout::beside(&canonical, ".sonny-migrated");
+    if !crate::upgrade::done(&record, RELATED) {
+        return None;
+    }
+    let written = std::fs::metadata(&record)
+        .and_then(|meta| meta.modified())
+        .ok()?;
+    let at = written
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    done.push((store.to_owned(), at));
+    Some(at)
+}
+
 /// Writes on every agent of the store `client` reaches the relations its
 /// history said of its asks before Sonny wrote them ([`Backfill`]): each
 /// ask taken, each answer of the person's, each close taken. Whether every

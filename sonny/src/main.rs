@@ -1887,6 +1887,7 @@ async fn read_status_of(
     kept_rows: Option<(&mut Built, &std::collections::BTreeSet<String>)>,
 ) -> Result<StatusRead, String> {
     let _underway = view.readers.map(Readers::underway);
+    let since = reads_as_of(options_store, asks_seen);
     let background::Scope {
         project,
         lead,
@@ -2037,7 +2038,8 @@ async fn read_status_of(
                 true => unread_here.push(name.to_owned()),
                 false => {
                     fresh = true;
-                    whole &= read_agent(client, bot, status_read, asks_seen, view.readers).await;
+                    whole &=
+                        read_agent(client, bot, status_read, asks_seen, view.readers, since).await;
                 }
             }
         }
@@ -2299,6 +2301,7 @@ async fn fill_status(
     } = fill;
     let kept = agent_client::socket::canonical_store(options_store)
         .unwrap_or_else(|_| options_store.to_path_buf());
+    let since = reads_as_of(&kept, asks_seen);
     let listing = async {
         match listed {
             Some(listed) => Some(listed),
@@ -2398,7 +2401,7 @@ async fn fill_status(
                 continue;
             };
             fresh = true;
-            if !read_agent(client, bot, status_read, asks_seen, view.readers).await {
+            if !read_agent(client, bot, status_read, asks_seen, view.readers, since).await {
                 failed.insert(name.clone());
             }
         }
@@ -2539,6 +2542,7 @@ async fn read_agent(
     status_read: &mut HashMap<String, (Value, Latest)>,
     asks_seen: &mut HashMap<String, (i64, Seen)>,
     readers: Option<&Readers>,
+    since: Option<u64>,
 ) -> bool {
     let name = bot.name.as_str();
     let mut whole = true;
@@ -2560,7 +2564,9 @@ async fn read_agent(
                     && let Some(seen) =
                         (shared.seen.get(name)).filter(|(turn, _)| *turn == last.turn)
                 {
-                    asks_seen.insert(name.to_owned(), seen.clone());
+                    let mut seen = seen.clone();
+                    read_as_of(&mut seen, since);
+                    asks_seen.insert(name.to_owned(), seen);
                 }
                 if is_read(bot, &head, status_read, asks_seen) {
                     return true;
@@ -2647,6 +2653,7 @@ pub(crate) fn kept_seen(
     }
     let store = agent_client::socket::canonical_store(store).unwrap_or_else(|_| store.into());
     let stamp = seen_stamp(identity);
+    let since = asks::backfilled(&store);
     let mut seen: HashMap<String, (i64, Seen)> = HashMap::new();
     let files = std::fs::read_dir(reads_dir(&store)).into_iter().flatten();
     for file in files.flatten() {
@@ -2657,14 +2664,18 @@ pub(crate) fn kept_seen(
         else {
             continue;
         };
+        // The newest read of each, the latest begun of one turn.
         for (name, read) in kept.seen {
             match seen.get(&name) {
-                Some((turn, _)) if *turn >= read.0 => {}
+                Some((turn, was)) if (*turn, was.began) >= (read.0, read.1.began) => {}
                 _ => {
                     seen.insert(name, read);
                 }
             }
         }
+    }
+    for read in seen.values_mut() {
+        read_as_of(read, since);
     }
     seen
 }
@@ -2703,6 +2714,31 @@ pub(crate) fn seen_stamp(identity: Option<&str>) -> String {
     format!("{:016x} {}", needs::READS, identity.unwrap_or(""))
 }
 
+/// A question read of an ended turn as it is taken, the store's asks
+/// related at `since` ([`asks::backfilled`]): one begun before may hold an
+/// answered ask open, so it is of no turn and read on from
+/// ([`needs::scan_since`] reads each question it held where it stands),
+/// keeping one asked further back than a fresh read reaches. Goes with
+/// [`asks::RELATED`].
+fn read_as_of(read: &mut (i64, Seen), since: Option<u64>) {
+    if !read.1.stands(since) {
+        read.0 = i64::MIN;
+    }
+}
+
+/// [`read_as_of`] each question read held, as of when the asks of `store`
+/// were related, which it returns. Goes with [`asks::RELATED`].
+fn reads_as_of(
+    store: &std::path::Path,
+    asks_seen: &mut HashMap<String, (i64, Seen)>,
+) -> Option<u64> {
+    let since = asks::backfilled(store);
+    for read in asks_seen.values_mut() {
+        read_as_of(read, since);
+    }
+    since
+}
+
 /// Take what an earlier window kept of each agent's history, where this
 /// one has nothing newer: the same head is the same history, and an ended
 /// turn's question is the same question, so a window opened later reads
@@ -2733,7 +2769,9 @@ fn take_reads(
         }
     }
     if kept.reads == seen_stamp(identity) {
-        for (name, seen) in kept.seen {
+        let since = asks::backfilled(store);
+        for (name, mut seen) in kept.seen {
+            read_as_of(&mut seen, since);
             asks_seen.entry(name).or_insert(seen);
         }
     }
@@ -8879,7 +8917,7 @@ impl Naming {
 
 /// The kinds of event a lead's layout acts on (`Fleet::event`, `taken`,
 /// `resolved::Own::event`).
-const FLEET_KINDS: [&str; 15] = [
+const FLEET_KINDS: [&str; 16] = [
     "created",
     "forked",
     "deleted",
@@ -8898,6 +8936,9 @@ const FLEET_KINDS: [&str; 15] = [
     // A call a message lifted out of its turn waits on past it.
     "call_lifted",
     "lifted_ended",
+    // An answer or close the ask backfill writes apart from any message;
+    // goes with `asks::RELATED`.
+    "related",
 ];
 
 /// A file as it was when read: when it was changed and its length, none
@@ -9332,13 +9373,20 @@ impl Fleet {
             return;
         }
         let following = self.follow_due(false);
+        // Each read keeps the questions held open from further back than
+        // it reads, unless something since settled them.
         let due: Vec<_> = (self.needs.due().into_iter())
             .map(|(bot, turn)| {
-                let stirred = self.needs.stirred(&bot);
-                (bot, turn, stirred)
+                let (stirred, held) = (self.needs.stirred(&bot), self.needs.open_of(&bot));
+                (bot, turn, stirred, held)
             })
             .collect();
-        let one = (self.unread.pop()).filter(|(bot, _)| self.below(bot));
+        let one = (self.unread.pop())
+            .filter(|(bot, _)| self.below(bot))
+            .map(|(bot, head)| {
+                let held = self.needs.open_of(&bot);
+                (bot, head, held)
+            });
         if following.is_none() && due.is_empty() && one.is_none() {
             return;
         }
@@ -9349,15 +9397,15 @@ impl Fleet {
                 None => None,
             };
             let mut scanned = Vec::new();
-            for (bot, turn, stirred) in due {
-                if let Some(seen) = needs::scan(&client, &bot, turn).await {
+            for (bot, turn, stirred, held) in due {
+                if let Some(seen) = needs::rescan(&client, &bot, turn, held).await {
                     scanned.push((bot, seen, stirred));
                 }
             }
             // One that failed is read at the next reconcile.
             let one = match one {
-                Some((bot, head)) => {
-                    (needs::scan(&client, &bot, None).await).map(|seen| (bot, head, seen))
+                Some((bot, head, held)) => {
+                    (needs::rescan(&client, &bot, None, held).await).map(|seen| (bot, head, seen))
                 }
                 None => None,
             };
@@ -31622,6 +31670,68 @@ mod tests {
         std::fs::write(run.join("result.json"), "{}").unwrap();
         let (_, rows) = app.status_rows().await.unwrap();
         assert_eq!(rows.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn question_reads_from_before_asks_were_related_are_read_on_from_once_they_are() {
+        let dir = std::env::temp_dir().join(format!("related-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        std::fs::write(&store, b"").unwrap();
+        let read = |began| {
+            let seen = Seen {
+                turn: Some(5),
+                began,
+                ..Seen::default()
+            };
+            (5, seen)
+        };
+        // One begun long before the asks are related, one after.
+        let reads = HashMap::from([
+            ("a.old".to_owned(), read(1)),
+            ("a.new".to_owned(), read(u64::MAX)),
+        ]);
+        keep_seen(&store, ".sky", None, &reads);
+        // An older read of one, kept by another, is not the one taken.
+        let older = HashMap::from([("a.old".to_owned(), (4, Seen::default()))]);
+        keep_seen(&store, ".switch", None, &older);
+        write_reads(
+            &store,
+            "a.lead",
+            None,
+            &HashMap::new(),
+            reads.iter().collect(),
+        );
+        let taken = || {
+            let (mut latest, mut seen) = (HashMap::new(), HashMap::new());
+            take_reads(&store, "a.lead", None, &mut latest, &mut seen);
+            seen
+        };
+        // Until the store's asks are related, every read stands.
+        assert!(kept_seen(&store, None).values().all(|(turn, _)| *turn == 5));
+        assert!(taken().values().all(|(turn, _)| *turn == 5));
+        // Once they are, one begun before may hold an answered ask open.
+        crate::upgrade::add(
+            &crate::lookout::beside(&store, ".sonny-migrated"),
+            &[asks::RELATED.to_owned()],
+        );
+        // Kept as of no turn, so read on from: each question it held is
+        // read where it stands, and one asked further back stays.
+        let turns = |reads: HashMap<String, (i64, Seen)>| {
+            let mut turns: Vec<(String, i64)> = reads
+                .into_iter()
+                .map(|(name, (turn, _))| (name, turn))
+                .collect();
+            turns.sort();
+            turns
+        };
+        let as_of = vec![("a.new".to_owned(), 5), ("a.old".to_owned(), i64::MIN)];
+        assert_eq!(turns(kept_seen(&store, None)), as_of);
+        assert_eq!(turns(taken()), as_of);
+        // Read on from the newest of its reads.
+        assert_eq!(kept_seen(&store, None)["a.old"].1.turn, Some(5));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

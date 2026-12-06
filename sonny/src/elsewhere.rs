@@ -62,8 +62,10 @@ use crate::standing;
 /// a wait on the person, a call lifted out of its turn and its end (a
 /// step of it held for the person waits past the turn), a fork made (it
 /// keeps any question open in its source's history), an agent made (who
-/// made it), and an agent's closing or deletion.
-pub const WIDE: [&str; 9] = [
+/// made it), an agent's closing or deletion, and an answer or close the
+/// ask backfill relates apart from any message (goes with
+/// `asks::RELATED`).
+pub const WIDE: [&str; 10] = [
     "approval_requested",
     "approval_asked",
     "tool_started",
@@ -73,6 +75,7 @@ pub const WIDE: [&str; 9] = [
     "created",
     "closed",
     "deleted",
+    "related",
 ];
 
 /// The kinds of event an agent that waits on the person is followed for as
@@ -974,10 +977,16 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             changed |= needs.done(&bot);
             seen_of.remove(&bot);
         }
-        // A turn that may have asked or answered, read once it ends.
+        // A turn that may have asked or answered, read once it ends, or an
+        // answer or close related apart from one: read on from what was
+        // read, which keeps a question asked further back than one read.
         for (due, turn) in needs.due() {
             let stirred = needs.stirred(&due);
-            if let Some(seen) = needs::scan(&client, &due, turn).await
+            let seen = match seen_of.get(&due) {
+                Some(was) => needs::scan_since(&client, &due, turn, was).await,
+                None => needs::scan(&client, &due, turn).await,
+            };
+            if let Some(seen) = seen
                 && needs.stirred(&due) == stirred
             {
                 match needs.read(&due, &seen, closed.contains(&due), false) {

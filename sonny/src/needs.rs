@@ -97,9 +97,22 @@ pub struct Seen {
     /// The node a later read goes on from ([`scan_since`]): the newest
     /// read, or the one before a close whose result is not written yet.
     pub through: Option<i64>,
+    /// When this read began, in milliseconds since the epoch: one begun
+    /// before the store's asks were related ([`crate::asks::backfilled`])
+    /// may say an ask answered before then is open. Goes with
+    /// [`crate::asks::RELATED`].
+    #[serde(default)]
+    pub began: u64,
 }
 
 impl Seen {
+    /// Whether this read still stands, the store's asks related at `since`
+    /// ([`crate::asks::backfilled`]): a read begun in the same millisecond
+    /// may have begun before.
+    pub fn stands(&self, since: Option<u64>) -> bool {
+        since.is_none_or(|since| self.began > since)
+    }
+
     /// The questions still open, oldest first, as every surface reads
     /// them: none for an agent done, closed by its own call in the turn
     /// read, or `closed` as the daemon lists it while nothing `running`.
@@ -155,6 +168,21 @@ pub async fn scan(client: &Client, bot: &str, last: Option<i64>) -> Option<Seen>
     scan_over(client, bot, last, None).await
 }
 
+/// [`scan`], keeping each of `held`, the questions read open before, that
+/// is asked before the nodes it reads, unless something since settled it.
+pub async fn rescan(
+    client: &Client,
+    bot: &str,
+    last: Option<i64>,
+    held: Vec<crate::asks::Ask>,
+) -> Option<Seen> {
+    let was = Seen {
+        asks: held,
+        ..Seen::default()
+    };
+    scan_over(client, bot, last, Some(&was)).await
+}
+
 /// [`scan`], keeping what `was` held open from before the nodes it reads,
 /// unless they answer or close it: a question open further back than one
 /// scan reads stays open, as nothing since settled it.
@@ -164,6 +192,7 @@ async fn scan_over(
     last: Option<i64>,
     was: Option<&Seen>,
 ) -> Option<Seen> {
+    let began = crate::home::now_ms() as u64;
     let page = client
         .request("history_nodes", json!({"bot": bot, "limit": SCANNED}))
         .await
@@ -212,6 +241,7 @@ async fn scan_over(
         itself: resolved_itself(&turn, bot),
         turn: last,
         through: read_through(&items, &at, last, nodes.iter().copied().max()),
+        began,
     })
 }
 
@@ -327,6 +357,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
     let Some(through) = was.through else {
         return scan_over(client, bot, last, Some(was)).await;
     };
+    let began = crate::home::now_ms() as u64;
     let page = client
         .request(
             "history_nodes",
@@ -383,6 +414,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
         },
         turn: last,
         through: read_through(&since, &at, last, nodes.iter().copied().max()).or(Some(through)),
+        began,
     })
 }
 
@@ -705,6 +737,11 @@ impl Needs {
             .flat_map(|(bot, open)| open.asks.iter().map(move |ask| (bot.as_str(), ask)))
     }
 
+    /// `bot`'s open questions, oldest first, as last read.
+    pub fn open_of(&self, bot: &str) -> Vec<crate::asks::Ask> {
+        (self.asks.get(bot)).map_or_else(Vec::new, |open| open.asks.clone())
+    }
+
     /// What [`Needs::asks`] says changes whenever this does.
     pub fn version(&self) -> u64 {
         self.version
@@ -942,7 +979,12 @@ impl Needs {
             // An answer or a close related to one of its questions, or the
             // person's words, which may answer one or be words of their own
             // that leave it open: their history says which, read at once.
-            "related" | "accepted" | "steered" if kind == "related" || from_person(data) => {
+            "related" | "accepted" | "steered"
+                if match kind {
+                    "related" => crate::asks::state_of(data).is_some(),
+                    _ => from_person(data),
+                } =>
+            {
                 if self.asks.contains_key(bot) {
                     self.due.push((bot.to_owned(), event["turn"].as_i64()));
                     self.stir(bot);
@@ -1183,6 +1225,8 @@ mod tests {
         add(1, output("a1"));
         let was = scan(&client, "p.lead", None).await.unwrap();
         assert_eq!(was.asks.len(), 1);
+        // It stands unless the asks were related after it began.
+        assert!(was.stands(None) && was.stands(Some(0)) && !was.stands(Some(u64::MAX)));
         // More than one scan reads is written since: read whole again, the
         // question asked before it is still open.
         for turn in 2..(SCANNED as i64 + 52) {
@@ -1191,6 +1235,13 @@ mod tests {
         let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
         let open: Vec<&str> = was.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(open, [crate::asks::id(1, "a1")]);
+        // Read again from the questions held alone, as the fleet does on an
+        // event: kept too, where a fresh read does not reach it.
+        assert!(scan(&client, "p.lead", None).await.unwrap().asks.is_empty());
+        let again = rescan(&client, "p.lead", None, was.asks.clone())
+            .await
+            .unwrap();
+        assert_eq!(again.asks, was.asks);
         // The agent closes it; until the close's result is written, it
         // stands, and the next read reads the close again.
         let closing =
@@ -1710,6 +1761,27 @@ mod tests {
         // Closed, none is open.
         assert!(!needs.read("p.fix", &seen(&["Tag it?"]), true, false));
         assert!(!needs.waits("p.fix"));
+    }
+
+    #[test]
+    fn an_answer_related_apart_from_a_message_reads_its_question_again() {
+        let mut needs = Needs::default();
+        needs.asked("p.fix", vec![whole("Ship it?")]);
+        // As an upgrade relates what a history held: no turn, no message.
+        let related = |data: Value| json!({"bot": "p.fix", "event": "related", "data": data});
+        needs.event(&related(
+            json!({"kind": "reaction", "node": 4, "body": {"key": "+1"}}),
+        ));
+        assert!(needs.due().is_empty(), "a reaction says nothing of it");
+        needs.event(&related(
+            json!({"kind": "answer", "node": 3, "call_id": "a1",
+            "body": {"words": "Yes"}}),
+        ));
+        assert_eq!(needs.due(), vec![("p.fix".to_owned(), None)]);
+        // One with no question open reads nothing.
+        needs.event(&json!({"bot": "p.other", "event": "related",
+            "data": {"kind": "answer", "node": 3, "call_id": "a1", "body": {"words": "Yes"}}}));
+        assert!(needs.due().is_empty());
     }
 
     #[test]

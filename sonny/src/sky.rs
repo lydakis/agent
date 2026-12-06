@@ -58,6 +58,9 @@ const LIVE: &[&str] = &[
     "lifted_ended",
     "configured",
     "closed",
+    // An answer or close the ask backfill writes apart from any message;
+    // goes with `asks::RELATED`.
+    "related",
 ];
 /// How long a spark takes to cross.
 const FLIGHT: Duration = Duration::from_millis(1100);
