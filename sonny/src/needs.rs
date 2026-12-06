@@ -243,10 +243,80 @@ fn newest_first(
 /// holds for it.
 fn ledger_of(items: &[Value], at: &[i64]) -> crate::asks::Ledger {
     let mut ledger = crate::asks::Ledger::default();
+    read_into(&mut ledger, items, at);
+    ledger
+}
+
+/// `ledger` given `items` too, at the nodes `at` holds for them.
+fn read_into(ledger: &mut crate::asks::Ledger, items: &[Value], at: &[i64]) {
     for (item, &node) in items.iter().zip(at) {
         ledger.read(node, item["turn"].as_i64(), item, item["from"].is_null());
     }
-    ledger
+}
+
+/// The asks whose call `items` say failed or was refused, as [`crate::asks::id`]
+/// names them.
+fn failed_of(items: &[Value]) -> impl Iterator<Item = String> + '_ {
+    (items.iter())
+        .filter(|item| item["type"] == "function_call_output")
+        .filter(|item| item["failed"] == true || crate::reactions::refused(item))
+        .filter_map(|item| {
+            Some(crate::asks::id(
+                item["turn"].as_i64()?,
+                item["call_id"].as_str()?,
+            ))
+        })
+}
+
+/// `was`, its questions less those the nodes after `through` and from
+/// `from` back answer or close, or say failed: the nodes one read past
+/// [`SCANNED`] leaves out, which a question open further back may have
+/// been settled in. None if they could not be read whole.
+async fn settled_between(
+    client: &Client,
+    bot: &str,
+    through: i64,
+    mut from: Value,
+    was: &Seen,
+) -> Option<Seen> {
+    let mut nodes = Vec::new();
+    while !from.is_null() {
+        let asked = json!({"bot": bot, "limit": SCANNED, "min_node": through + 1, "from": from});
+        let page = client.request("history_nodes", asked).await.ok()?;
+        nodes.extend(
+            (page["nodes"].as_array().into_iter().flatten()).filter_map(|n| {
+                let node = n["node"].as_i64()?;
+                Some((node, n["turn"].as_i64()?))
+            }),
+        );
+        from = page["next_from"].clone();
+    }
+    let turns: HashMap<i64, i64> = nodes.iter().copied().collect();
+    let listed: Vec<i64> = nodes.iter().map(|(node, _)| *node).collect();
+    let (mut ledger, mut failed) = (crate::asks::Ledger::default(), Vec::new());
+    for chunk in listed.chunks(READ) {
+        let (read, short) = self::items(client, bot, chunk).await;
+        if short {
+            return None;
+        }
+        let (mut items, mut at) = (Vec::new(), Vec::new());
+        newest_first(
+            read,
+            &turns,
+            &HashSet::new(),
+            (&mut items, &mut at, &mut Vec::new()),
+        );
+        read_into(&mut ledger, &items, &at);
+        failed.extend(failed_of(&items));
+    }
+    let asks = (was.asks.iter())
+        .filter(|ask| !ledger.state(&ask.id).settled() && !failed.contains(&ask.id))
+        .cloned()
+        .collect();
+    Some(Seen {
+        asks,
+        ..was.clone()
+    })
 }
 
 /// How far the next scan may go on from: up to `newest`, but before an
@@ -296,7 +366,13 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
         .await
         .ok()?;
     if !page["next_from"].is_null() {
-        return scan_over(client, bot, last, Some(was)).await;
+        // Read whole again; what was open further back stays open unless
+        // the nodes the read leaves out settle it.
+        let was = match was.asks.is_empty() {
+            true => was.clone(),
+            false => settled_between(client, bot, through, page["next_from"].clone(), was).await?,
+        };
+        return scan_over(client, bot, last, Some(&was)).await;
     }
     let listed = page["nodes"].as_array().cloned().unwrap_or_default();
     let nodes: Vec<i64> = listed.iter().filter_map(|n| n["node"].as_i64()).collect();
@@ -324,16 +400,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
     // say the call that asked it failed, read again where they say more of
     // it (what Sonny took it as); what they ask is open after it.
     let ledger = ledger_of(&since, &at);
-    let failed: Vec<String> = (since.iter())
-        .filter(|item| item["type"] == "function_call_output")
-        .filter(|item| item["failed"] == true || crate::reactions::refused(item))
-        .filter_map(|item| {
-            Some(crate::asks::id(
-                item["turn"].as_i64()?,
-                item["call_id"].as_str()?,
-            ))
-        })
-        .collect();
+    let failed: Vec<String> = failed_of(&since).collect();
     let mut fresh = crate::asks::opens(&since);
     let mut asks: Vec<crate::asks::Ask> = (was.asks.iter())
         .filter(|ask| !ledger.state(&ask.id).settled() && !failed.contains(&ask.id))
@@ -1108,16 +1175,17 @@ mod tests {
             let history = kept.lock().unwrap();
             match asked["op"].as_str() {
                 Some("history_nodes") => {
-                    let from = asked["min_node"].as_i64().unwrap_or(1);
+                    // Newest first from `from`, down to `min_node`, a page
+                    // at a time.
+                    let least = asked["min_node"].as_i64().unwrap_or(1);
+                    let most = asked["from"].as_i64().unwrap_or(history.len() as i64);
                     let limit = asked["limit"].as_u64().unwrap() as usize;
-                    let since: Vec<Value> = (1..=history.len() as i64)
+                    let since: Vec<Value> = (least..=most)
                         .rev()
-                        .filter(|node| *node >= from)
                         .map(|node| json!({"node": node, "turn": history[node as usize - 1].0}))
                         .collect();
-                    let more = since.len() > limit;
-                    json!({"nodes": since[..since.len().min(limit)],
-                        "next_from": if more { json!(1) } else { Value::Null }})
+                    let next = (since.get(limit)).map_or(Value::Null, |n| n["node"].clone());
+                    json!({"nodes": since[..since.len().min(limit)], "next_from": next})
                 }
                 Some("history_items") => {
                     let items: Vec<Value> = (asked["nodes"].as_array().unwrap().iter())
@@ -1189,6 +1257,18 @@ mod tests {
         let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
         assert_eq!(questions(&was), ["First?", "Second?"]);
         assert_eq!(was.asks[1].deadline, Some(1234));
+        // Answered, then more written than one read reads: the answer the
+        // read leaves out still settles it.
+        add(
+            502,
+            json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "You asked (ask:501/a2): First?\n\nYes"}]}),
+        );
+        for turn in 503..(503 + SCANNED as i64 + 10) {
+            add(turn, said("working"));
+        }
+        let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
+        assert_eq!(questions(&was), ["Second?"]);
     }
 
     #[tokio::test]
