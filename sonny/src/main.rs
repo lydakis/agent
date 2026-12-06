@@ -20932,8 +20932,14 @@ impl App {
                     KeyCode::End => self.input.end(),
                     // The questions Esc set aside come back, typed or not,
                     // while a turn runs too, as Codex's alt+↑ opens its
-                    // questions: there Esc stops the turn.
-                    KeyCode::Up if alt && self.chatting && !self.asks.is_empty() => {
+                    // questions: there Esc stops the turn. Not over an
+                    // approval that waits, which `y` and `n` answer.
+                    KeyCode::Up
+                        if alt
+                            && self.chatting
+                            && !self.asks.is_empty()
+                            && self.waiting().is_none() =>
+                    {
                         self.chatting = false
                     }
                     // With nothing typed, the open questions are a list.
@@ -23409,13 +23415,9 @@ impl App {
     }
 
     /// The open question what is typed answers, unless Esc set them
-    /// aside for a message of the person's own, or an approval waits:
-    /// that comes first, as Esc sets it aside first, so `y` and `n`
-    /// answer what the composer shows.
+    /// aside for a message of the person's own.
     fn asking(&self) -> Option<&asks::Ask> {
-        (!self.chatting && self.waiting().is_none())
-            .then(|| self.asks.get(self.at()))
-            .flatten()
+        (!self.chatting).then(|| self.asks.get(self.at())).flatten()
     }
 
     /// The question in focus that sending `typed` answers: any words but
@@ -38610,6 +38612,15 @@ mod tests {
         assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("c1"));
         assert_eq!(app.input.trim(), "keep it for now");
         assert!(asked.lock().unwrap().is_empty(), "the turn runs on");
+        // Over an approval that waits, the question stays aside: a `y`
+        // typed for it would answer the approval.
+        app.chatting = true;
+        app.approvals
+            .push(json!({"turn": 1, "call_id": "s1", "name": "shell"}));
+        app.key(press(KeyCode::Up, KeyModifiers::ALT)).await;
+        assert!(app.chatting);
+        app.approvals.clear();
+        app.chatting = false;
         // Idle, Esc brings them back itself, as the hint says.
         app.input.set("");
         app.key(press(KeyCode::Esc, KeyModifiers::NONE)).await;
@@ -38618,42 +38629,6 @@ mod tests {
         assert!(hint(&app).ends_with("A message of your own · esc answer"));
         app.key(press(KeyCode::Esc, KeyModifiers::NONE)).await;
         assert!(!app.chatting);
-        assert!(asked.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_approval_that_waits_takes_the_composer_before_an_open_question() {
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = asked.clone();
-        let client = daemon_answering(move |request| {
-            seen.lock().unwrap().push(request["op"].clone());
-            json!({})
-        })
-        .await;
-        let mut app = app(client);
-        app.asks = vec![
-            asks::call(
-                "c1",
-                &json!({"question": "Keep the old API?", "options": [
-                    {"label": "Keep it", "explanation": "e"},
-                    {"label": "Drop it", "explanation": "e"}]}),
-            )
-            .unwrap(),
-        ];
-        let hint = |app: &App| {
-            let (lines, _) = app.composer(100);
-            lines.iter().map(ToString::to_string).collect::<String>()
-        };
-        assert!(hint(&app).contains("Answer “Keep the old API?”"));
-        // A call asked after the question waits on the person: the
-        // composer shows it, and the `y` typed answers what it shows.
-        app.approvals
-            .push(json!({"turn": 1, "call_id": "s1", "name": "shell"}));
-        assert!(app.asking().is_none());
-        assert!(hint(&app).contains("An approval waits"), "{}", hint(&app));
-        // Esc sets the approval aside first, and the question is back.
-        app.key(Event::Key(KeyCode::Esc.into())).await;
-        assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("c1"));
         assert!(asked.lock().unwrap().is_empty());
     }
 
