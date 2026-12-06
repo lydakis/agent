@@ -154,19 +154,17 @@ pub async fn of_reply(client: &Client, bot: &str, node: i64) -> Result<Vec<Value
     if entry["relations_more"] != true {
         return Ok(entry["relations"].as_array().cloned().unwrap_or_default());
     }
-    let mut listed = self::listed(client, bot).await?;
-    listed.retain(|relation| relation["node"] == node);
-    Ok(listed)
+    listed(client, bot, Some(node)).await
 }
 
-/// Every reaction `bot`'s history holds.
-pub async fn listed(client: &Client, bot: &str) -> Result<Vec<Value>, String> {
+/// Reactions in the bot's history, optionally restricted to one reply.
+pub async fn listed(client: &Client, bot: &str, node: Option<i64>) -> Result<Vec<Value>, String> {
     let (mut listed, mut before) = (Vec::new(), Value::Null);
     loop {
         let page = client
             .request(
                 "relations",
-                json!({"bot": bot, "kinds": [KIND], "before": before, "limit": 256}),
+                json!({"bot": bot, "kinds": [KIND], "node": node, "before": before, "limit": 256}),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -180,7 +178,9 @@ pub async fn listed(client: &Client, bot: &str) -> Result<Vec<Value>, String> {
 
 /// The record, beside the store, that says the reactions the windows
 /// kept in files before they were relations are written as relations.
-pub const RELATED: &str = "reaction-relations";
+// Recheck imports marked complete before file errors made an import retry.
+// Stable per-reaction request IDs keep that second pass idempotent.
+pub const RELATED: &str = "reaction-relations-checked";
 
 /// The person's reactions the windows kept in files under `home`, one
 /// per bot of `store` (its canonical path), written as relations about
@@ -192,10 +192,21 @@ pub async fn backfill(client: &Client, home: &Path, store: &Path) -> bool {
             continue;
         };
         let file = home.join(format!(".agent/sonny/reactions/{}.json", key(store, id)));
-        let Some(kept) = std::fs::read(&file).ok() else {
-            continue;
+        let kept = match tokio::fs::read(&file).await {
+            Ok(bytes) => serde_json::from_slice::<BTreeMap<i64, Vec<String>>>(&bytes)
+                .map_err(std::io::Error::other),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => Err(error),
         };
-        let kept: BTreeMap<i64, Vec<String>> = serde_json::from_slice(&kept).unwrap_or_default();
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(error) => {
+                crate::lookout::say(json!({"event": "reaction_import_failed", "bot": name,
+                    "file": file, "error": error.to_string()}));
+                whole = false;
+                continue;
+            }
+        };
         for (node, on) in kept {
             for emoji in on {
                 // FNV-1a of the emoji: its request ID says what it puts on.
@@ -561,6 +572,26 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
+    async fn overflow_reads_only_the_selected_reply_on_every_page() {
+        let client = crate::tests::daemon_answering(|request| match request["op"].as_str() {
+            Some("history_items") => json!({"items": [{"relations_more": true}]}),
+            Some("relations") if request["node"] == 9 && request["kinds"] == json!([KIND]) => {
+                if request["before"].is_null() {
+                    json!({"relations": [reaction(8, 9, "+1", true)], "next_before": 8})
+                } else {
+                    json!({"relations": [reaction(7, 9, "+1", false)], "next_before": null})
+                }
+            }
+            _ => json!({"error": {"code": "unexpected", "message": request.to_string()}}),
+        })
+        .await;
+        assert_eq!(
+            of_reply(&client, "lead", 9).await.unwrap(),
+            vec![reaction(8, 9, "+1", true), reaction(7, 9, "+1", false)]
+        );
+    }
+
+    #[tokio::test]
     async fn a_reaction_naming_another_agent_lands_on_the_person_s_newest_words_in_its_project() {
         let ids = [
             ("calc.lead", 1),
@@ -811,6 +842,19 @@ mod tests {
         // Run again, the same requests: the daemon writes nothing new.
         assert!(backfill(&client, &home, store).await);
         assert_eq!(taken(), first);
+        let file = dir.join(format!("{}.json", key(store, 4)));
+        std::fs::create_dir(&file).unwrap();
+        assert!(!backfill(&client, &home, store).await);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "{").unwrap();
+        assert!(!backfill(&client, &home, store).await);
+        std::fs::write(&file, r#"{"8":["ok"]}"#).unwrap();
+        assert!(backfill(&client, &home, store).await);
+        assert!(
+            taken()
+                .iter()
+                .any(|r| r["bot"] == "shop.fix" && r["at"] == 8)
+        );
         std::fs::remove_dir_all(&home).unwrap();
     }
 

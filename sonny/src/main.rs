@@ -23329,7 +23329,7 @@ impl App {
         if item["relations_more"] == true && self.reactions_read.insert(node) {
             let (client, bot) = (self.client.clone(), self.bot.clone());
             self.write(async move {
-                Wrote::ReactionsRead(node, reactions::of_reply(&client, &bot, node).await)
+                Wrote::ReactionsRead(node, reactions::listed(&client, &bot, Some(node)).await)
             });
         }
     }

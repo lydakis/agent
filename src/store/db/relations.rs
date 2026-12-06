@@ -552,6 +552,7 @@ impl Database {
         &self,
         name: &str,
         kinds: &[String],
+        target: Option<i64>,
         before: Option<i64>,
         limit: usize,
     ) -> Result<Value> {
@@ -566,8 +567,19 @@ impl Database {
         let rooms: Vec<(i64, i64)> = serde_json::from_str(&rooms(&self.conn, bot.bot_id)?)?;
         let before = before.unwrap_or(i64::MAX);
         // Each bot's newest of each kind, by its index, merged.
+        let source = match target {
+            // Include the original and all translated copies. Seek by node
+            // even for a bot with a long history of this kind of relation.
+            Some(_) => {
+                "relations INDEXED BY relations_node WHERE node IN (
+                WITH root(n) AS (SELECT COALESCE((SELECT source FROM translated WHERE node=?5),?5))
+                SELECT n FROM root UNION ALL SELECT node FROM translated JOIN root ON source=n
+            ) AND"
+            }
+            None => "relations WHERE",
+        };
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT {RELATION} FROM relations WHERE bot_id=?1 AND kind=?2 AND id<?3
+            "SELECT {RELATION} FROM {source} bot_id=?1 AND kind=?2 AND id<?3
                 AND at IS NOT NULL ORDER BY id DESC LIMIT ?4"
         ))?;
         let mut found = Vec::new();
@@ -575,12 +587,13 @@ impl Database {
             let before = before.min(upto.saturating_add(1));
             for kind in kinds {
                 // One past the page, so a page that leaves some out says so.
-                let rows = statement
-                    .query_map(params![room, kind, before, limit as i64 + 1], |r| {
-                        view(r, 0)
-                    })?;
-                for row in rows {
-                    found.push(row?);
+                let take = limit as i64 + 1;
+                let mut rows = match target {
+                    Some(node) => statement.query(params![room, kind, before, take, node])?,
+                    None => statement.query(params![room, kind, before, take])?,
+                };
+                while let Some(row) = rows.next()? {
+                    found.push(view(row, 0)?);
                 }
             }
         }
@@ -605,6 +618,9 @@ impl Database {
                 Some(entry) => *entry,
                 None => *entries.entry(node).or_insert(self.held_as(bot.head, node)?),
             };
+            if target.is_some_and(|target| entry != target) {
+                continue;
+            }
             relation["node"] = json!(entry);
             relations.push(relation);
         }

@@ -4647,11 +4647,13 @@ relations of the entry they copy, both ways. Each `history_items` entry
 carries the relations it is the target of, oldest first, in `relations`,
 read for the whole page in one statement; past 64 it says
 `relations_more: true`. Each step of `step_calls` carries those about it,
-up to 64. `{"op":"relations","bot","kinds","before"?,"limit"?}` lists the
+up to 64. `{"op":"relations","bot","kinds","node"?,"before"?,"limit"?}` lists the
 relations of `kinds` (1 to 16) the bot's history holds, newest first, up
 to `limit` (default 64, at most 256, else `invalid_relation_page`) looked
 at: `{"relations","next_before"}`, `next_before` passed as `before`
-reading the next. Schema 124 adds `relations` and `forks` (which bots a
+reading the next. In protocol 119, supply `node` to page only relations
+on that history entry, including relations written on its translated copies.
+Schema 124 adds `relations` and `forks` (which bots a
 fork reads relations of, and the last relation of each it reads, filled
 at migration from the `forked` events kept). `release/store_down.py` takes it back, writing both to
 `STORE.relations.jsonl` beside the store, which the next migration up reads

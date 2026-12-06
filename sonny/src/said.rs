@@ -93,7 +93,7 @@ pub async fn said(client: &Client, since_ms: i64) -> Result<Value, String> {
         };
         // What the bot's replies are reacted with now, by node.
         let mut on = Reactions::default();
-        for relation in (crate::reactions::listed(client, name).await)
+        for relation in (crate::reactions::listed(client, name, None).await)
             .map_err(|e| format!("said_unread: {e}"))?
         {
             on.read(&relation);

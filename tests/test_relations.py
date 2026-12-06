@@ -2,8 +2,11 @@
 with the entry it is about by the bots whose histories hold it."""
 import os
 import sqlite3
+import subprocess
+import sys
 import unittest
 from contextlib import closing
+from pathlib import Path
 
 from tests.test_answered import EXEC, START
 from tests.test_runtime import ModelFixture, SwitchFamilyTests
@@ -90,6 +93,26 @@ class RelationTests(ModelFixture):
                                                             'target': {'node': call['node'], 'call_id': 'script-0'}})
         self.assertEqual((other['error'], other['field']), ('idempotency_conflict', 'relates_to'))
 
+    def test_retry_of_interrupted_downgrade_restores_the_same_relations_and_fork(self):
+        client, _, call = self.asked()
+        self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
+        self.answer(client, call, 'answer')
+        def listed(client, bot):
+            return client.request('relations', bot=bot, kinds=['opened', 'answer'])['result']['relations']
+        before = {bot: listed(client, bot) for bot in ('Lead', 'Copy')}
+        self.assertEqual([len(before[bot]) for bot in ('Lead', 'Copy')], [2, 1])
+        client.close()
+        store = self.path / 'state.sqlite'
+        script = Path(__file__).resolve().parents[1] / 'release/store_down.py'
+        command = [sys.executable, str(script), str(store), '123']
+        subprocess.run(command, check=True, capture_output=True)
+        # The on-disk state after v0.12.4 committed but its rename failed.
+        export = Path(str(store) + '.relations.jsonl')
+        export.rename(str(export) + '.partial')
+        subprocess.run(command, check=True, capture_output=True)
+        reopened = self.client('echo')
+        self.assertEqual({bot: listed(reopened, bot) for bot in before}, before)
+
     def test_a_fork_sees_what_was_related_before_it_and_its_source_nothing_after(self):
         client, turn, call = self.asked()
         self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
@@ -151,6 +174,26 @@ class RelationTests(ModelFixture):
         rest = client.request('relations', bot='Lead', kinds=['note'], limit=2,
                               before=page['next_before'])['result']
         self.assertEqual(([r['body']['n'] for r in rest['relations']], rest['next_before']), ([0], None))
+
+    def test_target_pages_ignore_newer_reactions_on_other_replies(self):
+        client, _, call = self.asked()
+        node = call['node']
+        other = next(e['node'] for e in entries(client, 'Lead') if e['node'] != node)
+        for target, count in ((node, 65), (other, 80)):
+            for n in range(count):
+                write = client.request('relate', bot='Lead', at=target, kind='reaction',
+                                       target={'node': target}, request_id=f'r-{target}-{n}',
+                                       body={'key': str(n)})
+                self.assertIn('result', write)
+        item = client.request('history_items', bot='Lead', nodes=[node])['result']['items'][0]
+        self.assertTrue(item['relations_more'])
+        query = dict(bot='Lead', kinds=['reaction'], node=node, limit=64)
+        page = client.request('relations', **query)['result']
+        rest = client.request('relations', before=page['next_before'], **query)['result']
+        self.assertEqual([len(page['relations']), len(rest['relations'])], [64, 1])
+        self.assertIsNone(rest['next_before'])
+        self.assertEqual([(r['node'], r['body']['key']) for r in page['relations'] + rest['relations']],
+                         [(node, str(n)) for n in reversed(range(65))])
 
     def test_a_message_no_turn_took_in_relates_nothing(self):
         client, turn, call = self.asked()
@@ -321,6 +364,8 @@ class RelationSwitchTests(unittest.TestCase):
             self.assertIn('reaction', [r['kind'] for r in first.get('relations', [])], (model, first))
             listed = client.request('relations', bot='Bob', kinds=['reaction'])['result']['relations']
             self.assertEqual(len(listed), 1, model)
+            scoped = client.request('relations', bot='Bob', kinds=['reaction'], node=first['node'])
+            self.assertEqual(scoped['result']['relations'], listed)
             # Each names the entry as this side of the switch holds it.
             [bundled] = [r for r in first['relations'] if r['kind'] == 'reaction']
             self.assertEqual((bundled['node'], listed[0]['node']), (first['node'], first['node']), model)

@@ -1040,6 +1040,7 @@ enum Command {
     Relations {
         bot: String,
         kinds: Vec<String>,
+        node: Option<i64>,
         before: Option<i64>,
         limit: Option<usize>,
     },
@@ -8970,6 +8971,7 @@ impl Service {
             Command::Relations {
                 bot,
                 kinds,
+                node,
                 before,
                 limit,
             } => {
@@ -8977,7 +8979,7 @@ impl Service {
                 self.observe(session, output, id, async move {
                     reader
                         .read("relations", move |db| {
-                            db.relations(&bot, &kinds, before, limit.unwrap_or(64))
+                            db.relations(&bot, &kinds, node, before, limit.unwrap_or(64))
                         })
                         .await
                 })
