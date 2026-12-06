@@ -7446,6 +7446,10 @@ struct App {
     /// Where the questions stand that were answered or closed, by key,
     /// drawn or not: a page read later draws a card answered after it.
     settled: HashMap<String, asks::State>,
+    /// Where this window's agent's asks stand by every item of its
+    /// history this window read, drawn or not: the one reader, kept for
+    /// the window's life, as the history only grows.
+    ledger: asks::Ledger,
     /// The tasks' questions that left this window's pins without an
     /// answer from here: where each stands is read from its task.
     unsettled: Vec<asks::Ask>,
@@ -9861,6 +9865,7 @@ impl App {
             drawn_after: HashMap::new(),
             cards_kept: 0,
             settled: HashMap::new(),
+            ledger: asks::Ledger::cut(),
             unsettled: Vec::new(),
             reopened: Default::default(),
             watched: HashMap::new(),
@@ -11693,10 +11698,6 @@ impl App {
             self.notice = Some("could not read the conversation".into());
             return true;
         };
-        // Drawn again, the history is the same: where its questions stand
-        // stays known, for the pages above drawn again as the view nears
-        // them, in whatever order, though their answers are not read again.
-        let settled = std::mem::take(&mut self.settled);
         match then {
             Repainted::Pages(pages, unpaired) => {
                 self.draw_since(history).await;
@@ -11708,9 +11709,6 @@ impl App {
                 self.draw_since(history).await;
             }
             Repainted::Attach => self.draw_since(history).await,
-        }
-        for (key, state) in settled {
-            self.settled.entry(key).or_insert(state);
         }
         true
     }
@@ -11871,7 +11869,7 @@ impl App {
             }
             // Only read: what its calls returned is all drawing it gives,
             // and where the asks before it stand, as drawing it would say.
-            self.settle_read(&ours);
+            self.read_asks(&ours, &paged.turns);
             self.unpaired = unpaired(ours.into_iter().chain(after));
             let (rows, items) = self.page_rows;
             blanks.push((id, paged.nodes.len() * rows.max(1) / items.max(1)));
@@ -15237,6 +15235,8 @@ impl App {
                     None => break,
                 },
             };
+            // Where the asks stand by these items, before any card is drawn.
+            self.read_asks(&items, turns);
             for (node, item) in items {
                 // A reaction leaves the words before it as they were.
                 let call = item["type"] == "function_call" && item["name"] != reactions::TOOL;
@@ -15298,18 +15298,10 @@ impl App {
                         // The bot's reactions to the message before, as they
                         // were drawn live.
                         self.draw_bot_reactions();
-                        match older {
-                            false => self.answered(&text(&item), item["from"].as_str()),
-                            // Answered on a page read later, its card says so.
-                            true => {
-                                let said = text(&item);
-                                if let Some(id) = asks::answer_of(&said, item["from"].as_str())
-                                    && let Some((_, answer)) = asks::split(&said)
-                                {
-                                    let id = id.to_owned();
-                                    self.settle(&id, asks::State::Answered(answer.trim().into()));
-                                }
-                            }
+                        // Answered on a page read later, the ledger read
+                        // it as the page was read.
+                        if !older {
+                            self.answered(&text(&item), item["from"].as_str());
                         }
                         self.dated(node, &item);
                         self.land(
@@ -15420,6 +15412,9 @@ impl App {
                                 self.commit_call(id, turn, &name, &arguments, &output, failed)
                             }
                         }
+                        // A close whose call was heard live, before the
+                        // window lost the daemon, is not in the ledger: its
+                        // result alone was read again.
                         if name == asks::CLOSE && !failed && !reactions::refused(&item) {
                             self.ask_closed(&arguments);
                         }
@@ -23056,7 +23051,8 @@ impl App {
 
     /// Where `ask` stands: answered or closed as last heard, else open.
     fn card_state(&self, ask: &asks::Ask) -> asks::State {
-        (self.settled.get(&ask.key()).cloned()).unwrap_or(asks::State::Open)
+        let key = ask.key();
+        (self.settled.get(&key).cloned()).unwrap_or_else(|| self.ledger.state(&key))
     }
 
     /// The question at `key` answered or closed, `state` saying how: let
@@ -23094,7 +23090,7 @@ impl App {
     /// first read is; unpinned while this agent is closed.
     fn pin_unless_settled(&mut self, id: &str) {
         let known = (self.asks.iter().chain(&self.unpinned)).any(|ask| ask.id == id);
-        if self.settled.contains_key(id) || known {
+        if self.settled.contains_key(id) || self.ledger.state(id).settled() || known {
             return;
         }
         let Some((_, ask, _)) = self.cards.get(id).cloned() else {
@@ -23111,38 +23107,17 @@ impl App {
         self.asks.insert(to, ask);
     }
 
-    /// What `items`, read on the way up but not drawn, say of the asks
-    /// older than them: each answer and close settles its question, as
-    /// drawing them would, so a card drawn above knows where it stands.
-    fn settle_read(&mut self, items: &[(i64, Value)]) {
-        // Kept cut to a line, as for a card no longer drawn: these pages
-        // are not drawn, and a long read back holds no more than that.
-        let mut closes: HashMap<&str, (String, asks::State)> = HashMap::new();
-        for (_, item) in items {
-            match (item["type"].as_str(), item["role"].as_str()) {
-                (_, Some("user")) => {
-                    let said = text(item);
-                    if let Some(id) = asks::answer_of(&said, item["from"].as_str())
-                        && let Some((_, answer)) = asks::split(&said)
-                    {
-                        self.settle(id, asks::State::Answered(answer.trim().into()).kept());
-                    }
-                }
-                (Some("function_call"), _) => {
-                    if let Some(closed) = asks::closed_by(item) {
-                        closes.insert(item["call_id"].as_str().unwrap_or(""), closed);
-                    }
-                }
-                (Some("function_call_output"), _) => {
-                    if let Some((id, state)) = closes.remove(item["call_id"].as_str().unwrap_or(""))
-                        && !output(item).1
-                        && denial(item).is_none()
-                        && !reactions::refused(item)
-                    {
-                        self.settle(&id, state.kept());
-                    }
-                }
-                _ => {}
+    /// What `items`, of the nodes `turns` names the turns of, say of the
+    /// asks of this window's agent, as every history it reads is read,
+    /// drawn or not: each answer and taken close goes into the ledger, and
+    /// settles its question, so a card drawn in any order knows where it
+    /// stands.
+    fn read_asks(&mut self, items: &[(i64, Value)], turns: &HashMap<i64, i64>) {
+        for (node, item) in items {
+            let turn = turns.get(node).copied();
+            if let Some(id) = self.ledger.read(*node, turn, item, item["from"].is_null()) {
+                let state = self.ledger.state(&id);
+                self.settle(&id, state);
             }
         }
     }
@@ -23402,6 +23377,7 @@ impl App {
     fn asked(&mut self, id: &str, turn: Option<i64>, arguments: &Value) {
         if let Some(ask) = asks::call(&Self::ask_id(turn, id), arguments)
             && !(self.asks.iter().chain(&self.unpinned)).any(|open| open.id == ask.id)
+            && !self.card_state(&ask).settled()
         {
             let idle = self.chatting && !self.writing();
             self.keep_draft();
@@ -35851,6 +35827,25 @@ mod tests {
         assert!(app.staged.is_empty());
         // Nor waiting in line, so the row never says `Queued` for it.
         assert!(!app.in_line.contains(&6));
+    }
+
+    /// A close heard live, its result read only on reconnecting: the
+    /// question it closed is closed, though the ledger never read its call.
+    #[tokio::test]
+    async fn a_close_heard_live_closes_its_question_once_its_result_is_read_again() {
+        let result = json!({"type": "function_call_output", "call_id": "k1",
+            "output": json!({"closed": "ask:1/c1", "outcome": "withdrawn"}).to_string()});
+        let client = daemon_with(json!({"5": result})).await;
+        let mut app = app(client.clone());
+        let arguments = json!({"id": "ask:1/c1", "outcome": "withdrawn", "note": "moot"});
+        app.calls
+            .insert("k1".into(), (asks::CLOSE.to_owned(), arguments));
+        let page = read_gap(&client, &app.bot.clone(), &[5], &[]).await;
+        (app.draw_nodes(&[5], &HashMap::new(), false, Vec::new(), None, Some(page))).await;
+        assert_eq!(
+            app.settled.get(&asks::id(1, "c1")),
+            Some(&asks::State::Withdrawn("moot".into()))
+        );
     }
 
     /// A reconnect's long gap, read a chunk ahead beside the loop, draws

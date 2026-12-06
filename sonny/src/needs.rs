@@ -94,8 +94,8 @@ pub struct Seen {
     pub asks: Vec<crate::asks::Ask>,
     pub itself: bool,
     pub turn: Option<i64>,
-    /// The newest node read, from which a later read goes on
-    /// ([`scan_since`]).
+    /// The node a later read goes on from ([`scan_since`]): the newest
+    /// read, or the one before a close whose result is not written yet.
     pub through: Option<i64>,
 }
 
@@ -152,6 +152,18 @@ const READ: usize = 100;
 /// on, may hold the open question or the mark, so what was read is no
 /// answer, and nobody keeps it as one.
 pub async fn scan(client: &Client, bot: &str, last: Option<i64>) -> Option<Seen> {
+    scan_over(client, bot, last, None).await
+}
+
+/// [`scan`], keeping what `was` held open from before the nodes it reads,
+/// unless they answer or close it: a question open further back than one
+/// scan reads stays open, as nothing since settled it.
+async fn scan_over(
+    client: &Client,
+    bot: &str,
+    last: Option<i64>,
+    was: Option<&Seen>,
+) -> Option<Seen> {
     let page = client
         .request("history_nodes", json!({"bot": bot, "limit": SCANNED}))
         .await
@@ -168,49 +180,134 @@ pub async fn scan(client: &Client, bot: &str, last: Option<i64>) -> Option<Seen>
         .filter(|n| last.is_some() && n["turn"].as_i64() == last)
         .filter_map(|n| n["node"].as_i64())
         .collect();
-    let (mut items, mut turn) = (Vec::new(), Vec::new());
+    let (mut items, mut at, mut turn) = (Vec::new(), Vec::new(), Vec::new());
     for chunk in nodes.chunks(READ) {
         let (read, short) = self::items(client, bot, chunk).await;
-        // Newest first, as the nodes were asked for; each node's items
-        // newest first too.
-        let mut read = read.into_iter().peekable();
-        let mut fresh = Vec::new();
-        while let Some((node, item)) = read.next() {
-            let mut kept = vec![item];
-            while let Some((_, item)) = read.next_if(|(next, _)| *next == node) {
-                kept.push(item);
-            }
-            if let Some(&at) = turns.get(&node) {
-                for item in &mut kept {
-                    item["turn"] = json!(at);
-                }
-            }
-            if in_last.contains(&node) {
-                turn.extend(kept.iter().cloned());
-            }
-            fresh.extend(kept.into_iter().rev());
-        }
         if short {
             return None;
         }
-        items.extend(fresh);
+        newest_first(read, &turns, &in_last, (&mut items, &mut at, &mut turn));
+    }
+    let mut asks = crate::asks::opens(&items);
+    // Those asked before the oldest node read, each read where it stands
+    // as a pick's check reads it, all its history after it: still open
+    // unless something since settled it.
+    if let (Some(was), Some(oldest)) = (was, nodes.iter().copied().min()) {
+        let first = turns.get(&oldest).copied().unwrap_or(i64::MIN);
+        let mut before = Vec::new();
+        for ask in &was.asks {
+            let Some((turn, call)) = crate::asks::named(&ask.id).filter(|(turn, _)| *turn < first)
+            else {
+                continue;
+            };
+            let read = crate::asks::standing(client, bot, turn, call, None)
+                .await
+                .ok()?;
+            if matches!(read, Some((_, crate::asks::State::Open))) {
+                before.push(ask.clone());
+            }
+        }
+        asks.splice(0..0, before);
     }
     Some(Seen {
-        asks: crate::asks::opens(&items),
+        asks,
         itself: resolved_itself(&turn, bot),
         turn: last,
-        through: nodes.iter().copied().max(),
+        through: read_through(&items, &at, last, nodes.iter().copied().max()),
     })
 }
 
+/// `read`, the items of nodes asked for newest first, put newest first
+/// in `items`, each node's items newest first too and marked with its
+/// turn, its node in `at`; those of the `last` turn's nodes kept in
+/// `turn` as read.
+fn newest_first(
+    read: Vec<(i64, Value)>,
+    turns: &HashMap<i64, i64>,
+    last: &HashSet<i64>,
+    (items, at, turn): (&mut Vec<Value>, &mut Vec<i64>, &mut Vec<Value>),
+) {
+    let mut read = read.into_iter().peekable();
+    while let Some((node, item)) = read.next() {
+        let mut kept = vec![item];
+        while let Some((_, item)) = read.next_if(|(next, _)| *next == node) {
+            kept.push(item);
+        }
+        if let Some(&of) = turns.get(&node) {
+            for item in &mut kept {
+                item["turn"] = json!(of);
+            }
+        }
+        if last.contains(&node) {
+            turn.extend(kept.iter().cloned());
+        }
+        at.extend(std::iter::repeat_n(node, kept.len()));
+        items.extend(kept.into_iter().rev());
+    }
+}
+
+/// The ledger of `items`, each marked with its turn, at the node `at`
+/// holds for it.
+fn ledger_of(items: &[Value], at: &[i64]) -> crate::asks::Ledger {
+    let mut ledger = crate::asks::Ledger::cut();
+    for (item, &node) in items.iter().zip(at) {
+        ledger.read(node, item["turn"].as_i64(), item, item["from"].is_null());
+    }
+    ledger
+}
+
+/// The asks whose call `items` say failed or was refused, as [`crate::asks::id`]
+/// names them.
+fn failed_of(items: &[Value]) -> impl Iterator<Item = String> + '_ {
+    (items.iter())
+        .filter(|item| item["type"] == "function_call_output")
+        .filter(|item| item["failed"] == true || crate::reactions::refused(item))
+        .filter_map(|item| {
+            Some(crate::asks::id(
+                item["turn"].as_i64()?,
+                item["call_id"].as_str()?,
+            ))
+        })
+}
+
+/// How far the next scan may go on from: up to `newest`, but before an
+/// ask or a close in the `last` turn whose result is not written yet, so
+/// the next scan reads it with its result: whether a close was taken,
+/// what Sonny took an ask as. Older turns' results are written.
+fn read_through(
+    items: &[Value],
+    at: &[i64],
+    last: Option<i64>,
+    newest: Option<i64>,
+) -> Option<i64> {
+    let result = |call: &Value| {
+        (items.iter()).any(|item| {
+            item["type"] == "function_call_output"
+                && item["turn"] == call["turn"]
+                && item["call_id"] == call["call_id"]
+        })
+    };
+    let waiting = (items.iter().zip(at))
+        .filter(|(item, _)| last.is_some() && item["turn"].as_i64() == last)
+        .filter(|(item, _)| item["type"] == "function_call")
+        .filter(|(item, _)| item["name"] == crate::asks::TOOL || item["name"] == crate::asks::CLOSE)
+        .filter(|(item, _)| !result(item))
+        .map(|(_, node)| *node)
+        .min();
+    match waiting {
+        Some(node) => Some(node - 1),
+        None => newest,
+    }
+}
+
 /// [`scan`], going on from what was read before (`was`): only the nodes
-/// written since are read, and while none of them asks, closes or answers
-/// a question, the question is the one read before and the newest turn
-/// says whether it resolved it. Anything
-/// else, or more nodes than one scan reads, is read whole again.
+/// written since are read. The questions open are those open before that
+/// the nodes since do not answer or close, then those they ask, and the
+/// newest turn says whether it resolved it. More nodes than one scan
+/// reads are read whole again, keeping what was open further back.
 pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &Seen) -> Option<Seen> {
     let Some(through) = was.through else {
-        return scan(client, bot, last).await;
+        return scan_over(client, bot, last, Some(was)).await;
     };
     let page = client
         .request(
@@ -220,7 +317,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
         .await
         .ok()?;
     if !page["next_from"].is_null() {
-        return scan(client, bot, last).await;
+        return scan_over(client, bot, last, Some(was)).await;
     }
     let listed = page["nodes"].as_array().cloned().unwrap_or_default();
     let nodes: Vec<i64> = listed.iter().filter_map(|n| n["node"].as_i64()).collect();
@@ -233,49 +330,42 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
         .filter_map(|n| n["node"].as_i64())
         .collect();
     if in_last.is_empty() && last != was.turn {
-        return scan(client, bot, last).await;
+        return scan_over(client, bot, last, Some(was)).await;
     }
     let (read, short) = items(client, bot, &nodes).await;
     if short {
         return None;
     }
-    let mut turn = Vec::new();
-    // The calls that asked what was open, whose output, should one come
-    // late, may say it failed.
-    let open: Vec<&str> = (was.asks.iter())
-        .filter_map(|ask| ask.id.rsplit_once('/').map(|(_, call)| call))
+    let turns: HashMap<i64, i64> = (listed.iter())
+        .filter_map(|n| Some((n["node"].as_i64()?, n["turn"].as_i64()?)))
         .collect();
-    for (node, item) in read {
-        let of_open = item["type"] == "function_call_output"
-            && open.iter().any(|call| item["call_id"] == *call);
-        if answers(&item) || asks(&item) || of_open {
-            return scan(client, bot, last).await;
-        }
-        if in_last.contains(&node) {
-            turn.push(item);
-        }
-    }
+    let (mut since, mut at, mut turn) = (Vec::new(), Vec::new(), Vec::new());
+    newest_first(read, &turns, &in_last, (&mut since, &mut at, &mut turn));
+    // What was open stays so unless the nodes since answer or close it, or
+    // say the call that asked it failed, read again where they say more of
+    // it (what Sonny took it as); what they ask is open after it.
+    let ledger = ledger_of(&since, &at);
+    let failed: Vec<String> = failed_of(&since).collect();
+    let mut fresh = crate::asks::opens(&since);
+    let mut asks: Vec<crate::asks::Ask> = (was.asks.iter())
+        .filter(|ask| !ledger.state(&ask.id).settled() && !failed.contains(&ask.id))
+        .map(
+            |ask| match fresh.iter().position(|again| again.id == ask.id) {
+                Some(at) => fresh.remove(at),
+                None => ask.clone(),
+            },
+        )
+        .collect();
+    asks.extend(fresh);
     Some(Seen {
-        asks: was.asks.clone(),
+        asks,
         itself: match in_last.is_empty() {
             true => was.itself,
             false => resolved_itself(&turn, bot),
         },
         turn: last,
-        through: nodes.iter().copied().max().or(Some(through)),
+        through: read_through(&since, &at, last, nodes.iter().copied().max()).or(Some(through)),
     })
-}
-
-/// Whether `item` answers a question: the person's pick.
-fn answers(item: &Value) -> bool {
-    item["role"] == "user"
-        && crate::asks::answer_of(&crate::text(item), item["from"].as_str()).is_some()
-}
-
-/// Whether `item` asks a question or closes one.
-fn asks(item: &Value) -> bool {
-    item["type"] == "function_call"
-        && (item["name"] == crate::asks::TOOL || item["name"] == crate::asks::CLOSE)
 }
 
 /// `bot`'s items kept at `nodes`, each with its node, as the transcript
@@ -1005,6 +1095,7 @@ pub fn from_person(data: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     fn event(bot: &str, turn: i64, kind: &str, data: Value) -> Value {
         json!({"bot": bot, "turn": turn, "event": kind, "data": data})
@@ -1018,6 +1109,123 @@ mod tests {
     fn ask(call: &str, question: &str) -> Value {
         let arguments = json!({"question": question, "why": "w", "options": [{"label": "a"}]});
         json!({"name": "ask", "call_id": call, "arguments": arguments.to_string()})
+    }
+
+    #[tokio::test]
+    async fn a_question_asked_further_back_than_a_scan_reads_stays_open_until_closed() {
+        // The history, oldest first: each node's turn and item.
+        let history: Arc<Mutex<Vec<(i64, Value)>>> = Arc::default();
+        let kept = history.clone();
+        let client = crate::tests::daemon_answering(move |asked| {
+            let history = kept.lock().unwrap();
+            match asked["op"].as_str() {
+                Some("history_nodes") => {
+                    // Newest first from `from`, down to `min_node`, a page
+                    // at a time.
+                    let least = asked["min_node"].as_i64().unwrap_or(1);
+                    let most = asked["from"].as_i64().unwrap_or(history.len() as i64);
+                    let limit = asked["limit"].as_u64().unwrap() as usize;
+                    let since: Vec<Value> = (least..=most)
+                        .rev()
+                        .map(|node| json!({"node": node, "turn": history[node as usize - 1].0}))
+                        .collect();
+                    let next = (since.get(limit)).map_or(Value::Null, |n| n["node"].clone());
+                    json!({"nodes": since[..since.len().min(limit)], "next_from": next})
+                }
+                Some("history_items") => {
+                    let items: Vec<Value> = (asked["nodes"].as_array().unwrap().iter())
+                        .map(|node| {
+                            let node = node.as_i64().unwrap();
+                            json!({"node": node, "item": history[node as usize - 1].1})
+                        })
+                        .collect();
+                    json!({"items": items})
+                }
+                _ => json!({"error": {"code": "unexpected", "message": asked.to_string()}}),
+            }
+        })
+        .await;
+        let call = |call: &str, name: &str, arguments: Value| {
+            json!({"type": "function_call", "name": name, "call_id": call,
+                "arguments": arguments.to_string()})
+        };
+        let output =
+            |call: &str| json!({"type": "function_call_output", "call_id": call, "output": "ok"});
+        let said = |text: &str| {
+            json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": text}]})
+        };
+        let add = |turn: i64, item: Value| history.lock().unwrap().push((turn, item));
+        let asking = json!({"question": "Ship it?", "options": [{"label": "Yes"}]});
+        add(1, call("a1", crate::asks::TOOL, asking));
+        add(1, output("a1"));
+        let was = scan(&client, "p.lead", None).await.unwrap();
+        assert_eq!(was.asks.len(), 1);
+        // More than one scan reads is written since: read whole again, the
+        // question asked before it is still open.
+        for turn in 2..(SCANNED as i64 + 52) {
+            add(turn, said("working"));
+        }
+        let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
+        let open: Vec<&str> = was.asks.iter().map(|ask| ask.id.as_str()).collect();
+        assert_eq!(open, [crate::asks::id(1, "a1")]);
+        // The agent closes it; until the close's result is written, it
+        // stands, and the next read reads the close again.
+        let closing =
+            json!({"id": crate::asks::id(1, "a1"), "outcome": "withdrawn", "note": "moot"});
+        add(500, call("c1", crate::asks::CLOSE, closing));
+        let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
+        assert_eq!(was.asks.len(), 1);
+        add(500, output("c1"));
+        let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
+        assert!(was.asks.is_empty(), "{:?}", was.asks);
+        assert_eq!(was.through, Some(history.lock().unwrap().len() as i64));
+        // Two asks at nodes of their own, the newer before its result:
+        // oldest first, as a whole read finds them, and once its result
+        // is written, the deadline Sonny set is read with it.
+        let asking = |question: &str| json!({"question": question, "options": [{"label": "Yes"}]});
+        add(501, call("a2", crate::asks::TOOL, asking("First?")));
+        add(501, output("a2"));
+        add(501, call("a3", crate::asks::TOOL, asking("Second?")));
+        let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
+        let whole = scan(&client, "p.lead", None).await.unwrap();
+        let questions = |seen: &Seen| -> Vec<String> {
+            seen.asks.iter().map(|ask| ask.question.clone()).collect()
+        };
+        assert_eq!(questions(&was), ["First?", "Second?"]);
+        assert_eq!(questions(&was), questions(&whole));
+        add(
+            501,
+            json!({"type": "function_call_output", "call_id": "a3",
+            "output": json!({"deadline_s": 1234}).to_string()}),
+        );
+        let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
+        assert_eq!(questions(&was), ["First?", "Second?"]);
+        assert_eq!(was.asks[1].deadline, Some(1234));
+        // Answered, then more written than one read reads: the answer the
+        // read leaves out still settles it.
+        add(
+            502,
+            json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "You asked (ask:501/a2): First?\n\nYes"}]}),
+        );
+        for turn in 503..(503 + SCANNED as i64 + 10) {
+            add(turn, said("working"));
+        }
+        let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
+        assert_eq!(questions(&was), ["Second?"]);
+        // A close whose call is further back than one read reads, its
+        // result among the newest: closed all the same.
+        let turn = 503 + SCANNED as i64 + 10;
+        let closing =
+            json!({"id": crate::asks::id(501, "a3"), "outcome": "withdrawn", "note": "moot"});
+        add(turn, call("c9", crate::asks::CLOSE, closing));
+        for _ in 0..(SCANNED + 10) {
+            add(turn, said("working"));
+        }
+        add(turn, output("c9"));
+        let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
+        assert!(was.asks.is_empty(), "{:?}", was.asks);
     }
 
     #[tokio::test]
