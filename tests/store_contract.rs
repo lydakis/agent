@@ -27988,7 +27988,9 @@ fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
             "{bot}"
         );
     }
-    let noted = db.relations("Bob", &["note".to_owned()], None, None, 64).unwrap();
+    let noted = db
+        .relations("Bob", &["note".to_owned()], None, None, 64)
+        .unwrap();
     assert_eq!(noted["relations"].as_array().unwrap().len(), 1, "{noted}");
     // The next relation is numbered past what Copy reads.
     let next: i64 = Connection::open(&path)

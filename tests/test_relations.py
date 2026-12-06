@@ -173,6 +173,26 @@ class RelationTests(ModelFixture):
         self.assertEqual({r['node'] for r in listed}, {call['node']})
         self.assertEqual(listed[::-1][:64], call['relations'])
 
+    def test_target_pages_ignore_newer_reactions_on_other_replies(self):
+        client, _, call = self.asked()
+        node = call['node']
+        other = next(e['node'] for e in entries(client, 'Lead') if e['node'] != node)
+        for target, count in ((node, 65), (other, 80)):
+            for n in range(count):
+                write = client.request('relate', bot='Lead', at=target, kind='reaction',
+                                       target={'node': target}, request_id=f'r-{target}-{n}',
+                                       body={'key': str(n)})
+                self.assertIn('result', write)
+        item = client.request('history_items', bot='Lead', nodes=[node])['result']['items'][0]
+        self.assertTrue(item['relations_more'])
+        query = dict(bot='Lead', kinds=['reaction'], node=node, limit=64)
+        page = client.request('relations', **query)['result']
+        rest = client.request('relations', before=page['next_before'], **query)['result']
+        self.assertEqual([len(page['relations']), len(rest['relations'])], [64, 1])
+        self.assertIsNone(rest['next_before'])
+        self.assertEqual([(r['node'], r['body']['key']) for r in page['relations'] + rest['relations']],
+                         [(node, str(n)) for n in reversed(range(65))])
+
     def test_a_message_no_turn_took_in_relates_nothing(self):
         client, turn, call = self.asked()
         # Attached to a call the idle bot has not made: not read, so not

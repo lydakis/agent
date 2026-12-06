@@ -7771,7 +7771,7 @@ impl Service {
                     (reader.read("inspect", move |db| {
                         let held = db.inspect_held(&bot, bot_id)?;
                         let mut record = serde_json::to_value(&held)?;
-                        record["passes"] = json!(db.passes(&held)?);
+                        record["passes"] = json!(held.choice.passed_names(&held.sets, &held.own));
                         Ok(record)
                     }))
                     .await

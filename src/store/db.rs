@@ -6155,17 +6155,6 @@ impl Database {
             })?;
         Ok(Choice::from_stored(stored.as_deref())?.passed_on(sets))
     }
-    /// The client tools a bot `bot` makes may have, by name, before the
-    /// made bot's own selection: those of the sets and own list it passes
-    /// on, as `create` resolves them.
-    pub fn passes(&self, bot: &Bot) -> Result<Vec<String>> {
-        let choice = Choice {
-            select: None,
-            ..bot.choice.clone().passed_on(&bot.sets)
-        };
-        let passed = self.resolve(&bot.sets, &choice, &bot.own.passed_on()?)?;
-        Ok(passed.iter().map(|tool| tool.name.to_string()).collect())
-    }
     /// The bot holding identity `id`, whatever it is named.
     pub fn inspect_id(&self, id: i64) -> Result<Bot> {
         self.with_snapshot(|| {

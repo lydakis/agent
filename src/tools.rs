@@ -761,6 +761,23 @@ impl Choice {
             .retain(|name| sets.get(name).is_none_or(|set| set.inherit));
         self
     }
+    /// The client tools a bot made by the bot that chose it, with `own`
+    /// as its own list, may have before its own selection, by name, in
+    /// the order [`Choice::resolve`] gives them: those of the sets it
+    /// passes on, then its own that pass on.
+    pub fn passed_names(&self, sets: &Sets, own: &ToolList) -> Vec<String> {
+        let from_sets = (self.sets.iter())
+            .filter_map(|name| sets.get(name))
+            .filter(|set| set.inherit)
+            .flat_map(|set| set.tools.iter());
+        let mut names: Vec<String> = Vec::new();
+        for tool in from_sets.chain(own.iter().filter(|tool| tool.inherit.passes())) {
+            if !names.contains(&tool.name) {
+                names.push(tool.name.clone());
+            }
+        }
+        names
+    }
     /// As the store keeps it: nothing for none.
     pub fn stored(&self) -> Result<Option<String>> {
         Ok((!self.is_empty())
