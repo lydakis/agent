@@ -447,6 +447,120 @@ pub fn read_frame(from: &mut impl Read) -> Option<Value> {
         .filter(Value::is_object)
 }
 
+/// The most of the window's conversation the voice model is given:
+/// Nova Sonic's chat history limit, the larger of the two models' (the
+/// helper keeps to GPT-Live's own).
+pub const HISTORY_BYTES: usize = 200 * 1024;
+
+/// One message of the conversation as the voice model's history holds
+/// it: the person's (`user`) or the agent's (`assistant`), whose voice
+/// the voice model is.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Said {
+    pub role: &'static str,
+    pub text: String,
+}
+
+/// The conversation in history `entries`, oldest first, as the voice
+/// model is given it: the person's messages (another sender's named),
+/// and the agent's replies, the tools it called and what they returned,
+/// one message for each run of either.
+pub fn history(entries: &[Value]) -> Vec<Said> {
+    let mut said: Vec<Said> = Vec::new();
+    for entry in entries.iter().filter(|entry| entry["stop_note"] != true) {
+        for item in crate::responses(&entry["item"]) {
+            let (role, text) = match (item["type"].as_str(), item["role"].as_str()) {
+                (Some("function_call"), _) => (
+                    "assistant",
+                    format!(
+                        "[called {}] {}",
+                        item["name"].as_str().unwrap_or_default(),
+                        item["arguments"].as_str().unwrap_or_default()
+                    ),
+                ),
+                (Some("function_call_output"), _) => (
+                    "assistant",
+                    format!("[result] {}", crate::joined(&item["output"])),
+                ),
+                (_, Some("user")) => {
+                    let words = crate::text(&item);
+                    let from = crate::transcript::sender(
+                        entry["from"]["bot"].as_str(),
+                        entry["origin"].as_str(),
+                        entry["person"].as_str(),
+                    );
+                    match from {
+                        Some(from) => ("user", format!("[from {from}] {words}")),
+                        None => ("user", words),
+                    }
+                }
+                (_, Some("assistant")) => ("assistant", crate::text(&item)),
+                _ => continue,
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            add(&mut said, role, text);
+        }
+    }
+    said
+}
+
+/// `text` as `role`'s, joined to the message before when that is
+/// `role`'s too.
+pub fn add(said: &mut Vec<Said>, role: &'static str, text: String) {
+    match said.last_mut() {
+        Some(last) if last.role == role => {
+            last.text.push_str("\n\n");
+            last.text.push_str(&text);
+        }
+        _ => said.push(Said { role, text }),
+    }
+}
+
+/// The newest of `said` that fit in `room` bytes, the oldest of them cut
+/// to its end when it does not fit whole, starting with the person's.
+pub fn fit(said: Vec<Said>, mut room: usize) -> Vec<Said> {
+    let mut older = said.into_iter().rev();
+    let mut kept = Vec::new();
+    while room > 0 {
+        let Some(mut message) = older.next() else {
+            break;
+        };
+        let over = message.text.len().saturating_sub(room);
+        cut_head(&mut message.text, over);
+        room -= message.text.len();
+        kept.push(message);
+    }
+    // Sonic takes history from the person's words on: the person's message
+    // the oldest reply kept answers comes too, in room taken from that
+    // reply's start, or the reply goes if that room is too little.
+    if kept
+        .last()
+        .is_some_and(|message| message.role == "assistant")
+        && let Some(asked) = older.find(|message| message.role == "user")
+    {
+        let reply = kept.last_mut().unwrap();
+        if asked.text.len() < reply.text.len() {
+            cut_head(&mut reply.text, asked.text.len());
+            kept.push(asked);
+        } else {
+            kept.pop();
+        }
+    }
+    kept.reverse();
+    kept
+}
+
+/// `text` without its first `bytes`, or the few more that end a character.
+fn cut_head(text: &mut String, bytes: usize) {
+    let mut from = bytes;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    text.drain(..from);
+}
+
 /// What `/voice` starts with, from `[sonny.voice]`: the voice model told
 /// `instructions`, in a window that shows the agent `name`, hearing and
 /// speaking through `audio` ([`crate::link::voice::audio`]).
@@ -499,6 +613,8 @@ pub struct Voice {
     /// IDs and takes its own answers, so a number answers only in the
     /// agent's window that was told it.
     asked: Vec<(String, String)>,
+    /// The numbers of the questions the voice model's session was told.
+    told_asks: HashSet<usize>,
     /// The calls told as waiting, by bot, turn and call.
     told: HashSet<(String, i64, String)>,
     /// The running turn's latest reply, told as the turn ends.
@@ -509,6 +625,13 @@ pub struct Voice {
     /// to another agent, each with what it is to send: kept, as what is
     /// typed meanwhile is, for the agent the window lands on.
     held: Vec<(String, String)>,
+    /// What the person typed to the agent, by the turn that takes it in,
+    /// told with that turn's reply.
+    pub typed: Vec<(i64, String)>,
+    /// The `start` frame, until the window's conversation is read for it
+    /// ([`Voice::begin`]), and the frames written meanwhile, which go
+    /// after it.
+    starting: Option<(Value, Vec<Value>)>,
 }
 
 /// Voice on while its window went to another agent, for the window that
@@ -568,8 +691,26 @@ impl Voice {
         let mut voice = Voice::over(from, to);
         voice.child = Some(child);
         voice.live = config.live();
-        voice.write(start_frame(config, instructions, audio, name));
+        voice.starting = Some((start_frame(config, instructions, audio, name), Vec::new()));
         Ok(voice)
+    }
+
+    /// The helper told to start, from `history`, the window's
+    /// conversation; then what was written for it meanwhile.
+    pub fn begin(&mut self, history: Vec<Said>) {
+        let Some((mut start, early)) = self.starting.take() else {
+            return;
+        };
+        start["history"] = json!(history);
+        self.write(start);
+        for value in early {
+            self.write(value);
+        }
+    }
+
+    /// Whether the helper has been told to start.
+    pub fn begun(&self) -> bool {
+        self.starting.is_none()
     }
 
     /// Voice over the helper's ends: `from` what it says, `to` what it
@@ -609,10 +750,13 @@ impl Voice {
             live: false,
             heard: Vec::new(),
             asked: Vec::new(),
+            told_asks: HashSet::new(),
             told: HashSet::new(),
             reply: None,
             waiting: Vec::new(),
             held: Vec::new(),
+            typed: Vec::new(),
+            starting: None,
         }
     }
 
@@ -631,23 +775,29 @@ impl Voice {
         LEFT.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    fn write(&self, value: Value) {
-        let _ = self.out.send(frame(&value));
+    fn write(&mut self, value: Value) {
+        match &mut self.starting {
+            Some((_, early)) => early.push(value),
+            None => {
+                let _ = self.out.send(frame(&value));
+            }
+        }
     }
 
     /// The window went to `name`'s agent, voice still on: the voice model
-    /// is told who it talks with now.
-    pub fn name(&self, name: &str) {
-        self.write(json!({"type": "name", "name": name}));
+    /// is told who it talks with now, and starts again from `history`,
+    /// that agent's conversation.
+    pub fn name(&mut self, name: &str, history: Vec<Said>) {
+        self.write(json!({"type": "name", "name": name, "history": history}));
     }
 
     /// Text for the voice model, mid-session.
-    pub fn inject(&self, text: String) {
+    pub fn inject(&mut self, text: String) {
         self.write(json!({"type": "inject", "text": text}));
     }
 
     /// The answer to the voice model's call `id`.
-    pub fn result(&self, id: &str, content: &str) {
+    pub fn result(&mut self, id: &str, content: &str) {
         self.write(json!({"type": "tool_result", "id": id, "content": content}));
     }
 
@@ -736,14 +886,25 @@ impl Voice {
     }
 
     /// The text that tells the voice model of question `ask` in `bot`'s
-    /// window, numbered for `answer`: none when it was told there already.
+    /// window, numbered for `answer`: none when its session was told it
+    /// there already. A question keeps its number across sessions.
     pub fn ask(&mut self, bot: &str, ask: &crate::asks::Ask) -> Option<String> {
         let told = (bot.to_owned(), ask.key());
-        if self.asked.contains(&told) {
-            return None;
-        }
-        self.asked.push(told);
-        Some(ask_text(self.asked.len(), ask))
+        let number = match self.asked.iter().position(|asked| *asked == told) {
+            Some(at) => at + 1,
+            None => {
+                self.asked.push(told);
+                self.asked.len()
+            }
+        };
+        self.told_asks.insert(number).then(|| ask_text(number, ask))
+    }
+
+    /// A new session of the voice model, which knows of nothing that
+    /// waits: each question and call is told it again.
+    pub fn anew(&mut self) {
+        self.told_asks.clear();
+        self.told.clear();
     }
 
     /// The question the voice model numbered `number`: the agent whose
@@ -1089,7 +1250,7 @@ mod tests {
         assert_eq!(start["silence"], "medium");
         assert_eq!(start["name"], "shop.lead");
         assert_eq!(start["audio"], "local");
-        assert_eq!(start["instructions"].as_str().unwrap().lines().count(), 7);
+        assert_eq!(start["instructions"].as_str().unwrap().lines().count(), 10);
         let names: Vec<&str> = (start["tools"].as_array().unwrap().iter())
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
@@ -1121,7 +1282,7 @@ mod tests {
         assert_eq!(start["voice"], "marin");
         assert_eq!(start["tools"], json!([]));
         assert!(!lines.contains("call "), "{lines}");
-        assert_eq!(lines.lines().count(), 6);
+        assert_eq!(lines.lines().count(), 9);
     }
 
     #[test]
@@ -1217,7 +1378,7 @@ mod tests {
             .1
             .trim()
             .to_owned();
-        assert_eq!(shipped.lines().count(), 7);
+        assert_eq!(shipped.lines().count(), 10);
         assert_eq!(
             instructions_in(folder, Some(home), "voice").unwrap(),
             shipped

@@ -28,7 +28,7 @@ pub struct Tool {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromWindow {
-    Start(Start),
+    Start(Box<Start>),
     Inject {
         text: String,
     },
@@ -39,9 +39,12 @@ pub enum FromWindow {
     Mute {
         on: bool,
     },
-    /// The window went to another agent, voice still on.
+    /// The window went to another agent, voice still on: who, and that
+    /// agent's conversation, which a fresh session takes up.
     Name {
         name: String,
+        #[serde(default)]
+        history: Vec<Said>,
     },
     Stop,
     #[serde(other)]
@@ -71,6 +74,26 @@ pub struct Start {
     pub tools: Vec<Tool>,
     /// Where the mic and speaker are: `"local"` on this machine.
     pub audio: Value,
+    /// The window's conversation so far, oldest first: what the voice
+    /// model starts from, as history it does not answer.
+    #[serde(default)]
+    pub history: Vec<Said>,
+}
+
+/// One message of a conversation as the voice model's history holds it:
+/// the person's (`user`) or the agent's (`assistant`), whose voice the
+/// voice model is.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Said {
+    pub role: Role,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
 }
 
 /// How long a pause ends what the person says: Sonic's endpointing
@@ -261,6 +284,7 @@ mod tests {
         assert_eq!(start.silence.sensitivity(), "HIGH");
         assert_eq!(start.name.as_deref(), Some("lead"));
         assert_eq!(start.tools[0].name, "send");
+        assert!(start.history.is_empty());
     }
 
     #[tokio::test]

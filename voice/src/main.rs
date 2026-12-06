@@ -69,7 +69,7 @@ async fn serve() -> i32 {
         });
     };
     let start: Start = match frames::read(&mut stdin).await {
-        Ok(FromWindow::Start(start)) => start,
+        Ok(FromWindow::Start(start)) => *start,
         Ok(_) => {
             failed("protocol", "the first frame was not start".into());
             return finish(out_tx, writer, 1).await;

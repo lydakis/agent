@@ -16,7 +16,7 @@
 //! engine as its context fills.
 use crate::audio::{self, AudioLink, FromAudio, SPEAK_RATE, ToAudio};
 use crate::devices::Rate;
-use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
+use crate::frames::{Ended, FromWindow, Role, Said, Start, State, ToWindow};
 use crate::levels::Meter;
 use crate::session::{Outcome, open};
 use crate::sonic::Failure;
@@ -140,8 +140,15 @@ fn tls() -> Result<rustls::ClientConfig, String> {
     Ok(config)
 }
 
+/// The most history `session.start` takes: 128 messages.
+pub const INPUT_MESSAGES: usize = 128;
+/// And 8,192 tokens of them, counted as Codex estimates its own initial
+/// items for GPT-Live: four bytes a token.
+pub const INPUT_BYTES: usize = 8_192 * 4;
+
 /// `session.start` for `start`: GPT-Live `model`, the profile, 24 kHz PCM
-/// both ways, the voice, and client delegation as Codex starts it.
+/// both ways, the voice, client delegation as Codex starts it, and the
+/// window's conversation as the session's history.
 pub fn session_start(start: &Start, model: &str) -> Value {
     json!({
         "type": "session.start",
@@ -154,8 +161,39 @@ pub fn session_start(start: &Start, model: &str) -> Value {
                 "output": {"voice": start.voice},
             },
             "delegation": {"type": "client"},
+            "input": input(&start.history),
         },
     })
+}
+
+/// `history` as `session.start` takes it: the newest messages that fit
+/// GPT-Live's limits, the oldest of them cut to its end when it does not
+/// fit whole.
+pub fn input(history: &[Said]) -> Vec<Value> {
+    let mut room = INPUT_BYTES;
+    let mut items = Vec::new();
+    for said in history.iter().rev().take(INPUT_MESSAGES) {
+        if room == 0 {
+            break;
+        }
+        let mut from = said.text.len().saturating_sub(room);
+        while !said.text.is_char_boundary(from) {
+            from += 1;
+        }
+        let text = &said.text[from..];
+        room -= text.len();
+        let (role, kind) = match said.role {
+            Role::User => ("user", "input_text"),
+            Role::Assistant => ("assistant", "output_text"),
+        };
+        items.push(json!({
+            "type": "message",
+            "role": role,
+            "content": [{"type": kind, "text": text}],
+        }));
+    }
+    items.reverse();
+    items
 }
 
 /// `text` in pieces of at most [`APPEND_BYTES`], cut at a character.
@@ -278,6 +316,15 @@ impl Live {
             .collect()
     }
 
+    fn connect(&self) -> Connecting {
+        let endpoint = Arc::clone(&self.endpoint);
+        Box::pin(async move {
+            tokio::time::timeout(CONNECT, endpoint.connect())
+                .await
+                .unwrap_or_else(|_| Err(Failure::new("network", "connecting timed out")))
+        })
+    }
+
     /// Runs the session until the window stops it, the mic moves, or it
     /// fails.
     pub async fn run(mut self, mut window: mpsc::UnboundedReceiver<FromWindow>) -> Outcome {
@@ -366,15 +413,39 @@ impl Live {
                         // from now on answers no delegation made before, and
                         // GPT-Live is told who it talks with, as Sonny's own
                         // word rather than the agent's.
-                        FromWindow::Name { name } => {
+                        // A session's history is fixed at its start, so
+                        // a fresh one starts from that agent's conversation,
+                        // the old one closed beside it.
+                        FromWindow::Name { name, history } => {
                             self.delegation = None;
+                            // Words the old session heard and did not send
+                            // go with the new one's first send: timed by the
+                            // old one's clock, they would hold its sends back.
+                            for words in &mut self.words {
+                                words.start_ms = 0;
+                            }
+                            self.start.history = history;
                             let line = crate::frames::window_line(&name);
-                            vec![json!({
+                            let told = json!({
                                 "type": "session.instructions.append",
                                 "event_id": self.event_id(),
                                 "delegation_id": null,
                                 "content": line,
-                            })]
+                            });
+                            self.queued.push(told);
+                            if let Some(mut old) = socket.take() {
+                                let was = std::mem::replace(&mut started, false);
+                                tokio::spawn(async move { close(&mut old, was).await });
+                                let _ = self.audio.to.send(ToAudio::Flush);
+                                self.speaking = false;
+                                self.saying.clear();
+                                self.shown = Some(State::Connecting);
+                                self.tell(ToWindow::State { state: State::Connecting });
+                            }
+                            if heard_mic && connecting.is_none() {
+                                connecting = Some(self.connect());
+                            }
+                            vec![]
                         }
                         FromWindow::Unknown => vec![],
                     };
@@ -395,12 +466,7 @@ impl Live {
                     Some(FromAudio::Mic(frame)) => {
                         if !heard_mic {
                             heard_mic = true;
-                            let endpoint = Arc::clone(&self.endpoint);
-                            connecting = Some(Box::pin(async move {
-                                tokio::time::timeout(CONNECT, endpoint.connect())
-                                    .await
-                                    .unwrap_or_else(|_| Err(Failure::new("network", "connecting timed out")))
-                            }));
+                            connecting = Some(self.connect());
                         }
                         // The meter's levels, told only while the mic is
                         // open and only as they change.
