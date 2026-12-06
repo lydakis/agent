@@ -9373,13 +9373,20 @@ impl Fleet {
             return;
         }
         let following = self.follow_due(false);
+        // Each read keeps the questions held open from further back than
+        // it reads, unless something since settled them.
         let due: Vec<_> = (self.needs.due().into_iter())
             .map(|(bot, turn)| {
-                let stirred = self.needs.stirred(&bot);
-                (bot, turn, stirred)
+                let (stirred, held) = (self.needs.stirred(&bot), self.needs.open_of(&bot));
+                (bot, turn, stirred, held)
             })
             .collect();
-        let one = (self.unread.pop()).filter(|(bot, _)| self.below(bot));
+        let one = (self.unread.pop())
+            .filter(|(bot, _)| self.below(bot))
+            .map(|(bot, head)| {
+                let held = self.needs.open_of(&bot);
+                (bot, head, held)
+            });
         if following.is_none() && due.is_empty() && one.is_none() {
             return;
         }
@@ -9390,15 +9397,15 @@ impl Fleet {
                 None => None,
             };
             let mut scanned = Vec::new();
-            for (bot, turn, stirred) in due {
-                if let Some(seen) = needs::scan(&client, &bot, turn).await {
+            for (bot, turn, stirred, held) in due {
+                if let Some(seen) = needs::rescan(&client, &bot, turn, held).await {
                     scanned.push((bot, seen, stirred));
                 }
             }
             // One that failed is read at the next reconcile.
             let one = match one {
-                Some((bot, head)) => {
-                    (needs::scan(&client, &bot, None).await).map(|seen| (bot, head, seen))
+                Some((bot, head, held)) => {
+                    (needs::rescan(&client, &bot, None, held).await).map(|seen| (bot, head, seen))
                 }
                 None => None,
             };

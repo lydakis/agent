@@ -167,6 +167,21 @@ pub async fn scan(client: &Client, bot: &str, last: Option<i64>) -> Option<Seen>
     scan_over(client, bot, last, None).await
 }
 
+/// [`scan`], keeping each of `held`, the questions read open before, that
+/// is asked before the nodes it reads, unless something since settled it.
+pub async fn rescan(
+    client: &Client,
+    bot: &str,
+    last: Option<i64>,
+    held: Vec<crate::asks::Ask>,
+) -> Option<Seen> {
+    let was = Seen {
+        asks: held,
+        ..Seen::default()
+    };
+    scan_over(client, bot, last, Some(&was)).await
+}
+
 /// [`scan`], keeping what `was` held open from before the nodes it reads,
 /// unless they answer or close it: a question open further back than one
 /// scan reads stays open, as nothing since settled it.
@@ -717,6 +732,11 @@ impl Needs {
             .flat_map(|(bot, open)| open.asks.iter().map(move |ask| (bot.as_str(), ask)))
     }
 
+    /// `bot`'s open questions, oldest first, as last read.
+    pub fn open_of(&self, bot: &str) -> Vec<crate::asks::Ask> {
+        (self.asks.get(bot)).map_or_else(Vec::new, |open| open.asks.clone())
+    }
+
     /// What [`Needs::asks`] says changes whenever this does.
     pub fn version(&self) -> u64 {
         self.version
@@ -1210,6 +1230,13 @@ mod tests {
         let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
         let open: Vec<&str> = was.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(open, [crate::asks::id(1, "a1")]);
+        // Read again from the questions held alone, as the fleet does on an
+        // event: kept too, where a fresh read does not reach it.
+        assert!(scan(&client, "p.lead", None).await.unwrap().asks.is_empty());
+        let again = rescan(&client, "p.lead", None, was.asks.clone())
+            .await
+            .unwrap();
+        assert_eq!(again.asks, was.asks);
         // The agent closes it; until the close's result is written, it
         // stands, and the next read reads the close again.
         let closing =
