@@ -11145,9 +11145,11 @@ impl App {
                     self.redraw_reactions(node);
                 }
                 Wrote::ReactionsRead(node, Ok(related)) => {
-                    let changed = related
-                        .iter()
-                        .any(|relation| self.reactions.read(relation).is_some());
+                    // Every one taken in, whatever the first changed.
+                    let mut changed = false;
+                    for relation in &related {
+                        changed |= self.reactions.read(relation).is_some();
+                    }
                     if changed {
                         self.redraw_reactions(node);
                     }

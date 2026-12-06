@@ -5148,7 +5148,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS stepped_calls(node INTEGER NOT NULL, call_id TEXT NOT NULL,
                 turn INTEGER NOT NULL, PRIMARY KEY(node,call_id)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS stepped_calls_turn ON stepped_calls(turn);
-            CREATE TABLE IF NOT EXISTS relations(id INTEGER PRIMARY KEY, bot_id INTEGER NOT NULL,
+            CREATE TABLE IF NOT EXISTS relations(id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL,
                 kind TEXT NOT NULL, node INTEGER NOT NULL, call_id TEXT, at INTEGER, message INTEGER,
                 body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS relations_node ON relations(node);
@@ -25587,7 +25587,7 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
 /// 123 -> 124: see [`migrate_since_73`].
 fn migrate_relations(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS relations(id INTEGER PRIMARY KEY, bot_id INTEGER NOT NULL,
+        "CREATE TABLE IF NOT EXISTS relations(id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL,
             kind TEXT NOT NULL, node INTEGER NOT NULL, call_id TEXT, at INTEGER, message INTEGER,
             body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,

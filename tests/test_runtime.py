@@ -377,7 +377,12 @@ class Model(http.server.BaseHTTPRequestHandler):
                 # One round a step of `call_script`, then an answer; a cut
                 # inside the turn keeps at least its newest call in view. A
                 # step is a call, or a list of calls made in one round.
-                done = max((int(i['call_id'][7:].split('.')[0]) + 1 for i in request['input']
+                # `script_ids_per_turn`: each turn numbers its calls from
+                # 0, as a model that reuses call IDs across turns does.
+                rounds = request['input']
+                if getattr(self.server, 'script_ids_per_turn', False):
+                    rounds = rounds[max(n for n, i in enumerate(rounds) if i.get('role') == 'user'):]
+                done = max((int(i['call_id'][7:].split('.')[0]) + 1 for i in rounds
                             if i.get('type') in ('function_call', 'custom_tool_call')
                             and i['call_id'].startswith('script-')),
                            default=0)

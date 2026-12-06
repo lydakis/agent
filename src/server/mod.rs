@@ -8611,6 +8611,14 @@ impl Service {
                                         db.place_on_call(&bot, turn, &call_id, Some(&step), to)
                                     })
                                     .transpose()?;
+                                // Told again, the first telling holds, and
+                                // relates nothing more.
+                                let placed = match placed {
+                                    Some(placed) if db.step_untold(turn, &call_id, &step)? => {
+                                        Some(placed)
+                                    }
+                                    _ => None,
+                                };
                                 let ended = db.step_result(
                                     &bot,
                                     turn,

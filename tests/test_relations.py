@@ -123,6 +123,35 @@ class RelationTests(ModelFixture):
             self.assertEqual([db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
                               for table in ('relations', 'forks')], [0, 0])
 
+    def test_a_fork_never_sees_what_its_source_relates_after_it_though_others_are_deleted(self):
+        client, turn, call = self.asked()
+        # Another bot's relation is the newest there is when Lead forks.
+        client.request('create', bot='Other', workspace=str(self.path))
+        other = client.request('submit', bot='Other', request_id='o', prompt='hello')['result']['message']
+        self.assertEqual(client.finished(other)['data']['status'], 'completed')
+        node = entries(client, 'Other')[0]['node']
+        client.request('relate', bot='Other', at=node, request_id='o1', kind='note', target={'node': node})
+        self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
+        # Gone, its relation's number is never given again: what Lead
+        # relates next stays out of the fork.
+        self.assertIn('result', client.request('delete', bot='Other'))
+        late = client.request('relate', bot='Lead', at=call['node'], request_id='late', kind='note',
+                              target={'node': call['node']})
+        self.assertIn('result', late, late)
+        self.assertEqual(client.request('relations', bot='Copy', kinds=['note'])['result']['relations'], [])
+
+    def test_a_page_of_one_kind_says_when_there_are_more(self):
+        client, turn, call = self.asked()
+        for n in range(3):
+            client.request('relate', bot='Lead', at=call['node'], request_id=f'n{n}', kind='note',
+                           target={'node': call['node']}, body={'n': n})
+        page = client.request('relations', bot='Lead', kinds=['note'], limit=2)['result']
+        self.assertEqual([r['body']['n'] for r in page['relations']], [2, 1])
+        self.assertIsNotNone(page['next_before'])
+        rest = client.request('relations', bot='Lead', kinds=['note'], limit=2,
+                              before=page['next_before'])['result']
+        self.assertEqual(([r['body']['n'] for r in rest['relations']], rest['next_before']), ([0], None))
+
     def test_a_message_no_turn_took_in_relates_nothing(self):
         client, turn, call = self.asked()
         # Attached to a call the idle bot has not made: not read, so not
@@ -196,15 +225,41 @@ class RelationTests(ModelFixture):
         ended = client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step='1', output='asked',
                                relates_to={'kind': 'opened'})
         self.assertIn('result', ended, ended)
+        # Told again, the first telling holds and relates nothing more.
+        again = client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step='1', output='asked',
+                               relates_to={'kind': 'opened'})
+        self.assertIn('result', again, again)
+        # A step that failed relates nothing, though told again as taken.
+        step = client.request('approve_step', bot='Lead', turn=turn, call_id='script-0', step='2',
+                              name='ask', arguments={'question': 'and?'})
+        self.assertEqual(step['result']['decision'], 'allow', step)
+        client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step='2', failed=True)
+        client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step='2', output='asked',
+                       relates_to={'kind': 'opened'})
         running = client.request('step_calls', bot='Lead', turn=turn, call_id='script-0')['result']['steps']
-        self.assertEqual([(s['call_id'], [r['kind'] for r in s['relations']]) for s in running],
-                         [('script-0/1', ['opened'])])
+        self.assertEqual([(s['call_id'], [r['kind'] for r in s.get('relations', [])]) for s in running],
+                         [('script-0/1', ['opened']), ('script-0/2', [])])
+        self.assertEqual(len(client.request('relations', bot='Lead', kinds=['opened'])['result']['relations']), 1)
         self.assertEqual(running[0]['relations'][0]['call_id'], 'script-0/1')
         client.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='done')
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         [answer] = [e for e in entries(client, 'Lead') if e.get('stepped') == ['script-0']]
         kept = client.request('step_calls', bot='Lead', node=answer['node'], call_id='script-0')['result']['steps']
-        self.assertEqual([[r['kind'] for r in s['relations']] for s in kept], [['opened']])
+        self.assertEqual([[r['kind'] for r in s.get('relations', [])] for s in kept], [['opened'], []])
+        # A later turn's call of the same ID relates its own steps; each
+        # turn's read by turn finds its own.
+        self.model.script_ids_per_turn = True
+        later = client.request('submit', bot='Lead', request_id='t2', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == later)
+        client.request('approve_step', bot='Lead', turn=later, call_id='script-0', step='1',
+                       name='ask', arguments={'question': 'later?'})
+        client.request('step_result', bot='Lead', turn=later, call_id='script-0', step='1', output='asked',
+                       relates_to={'kind': 'later'})
+        client.request('tool_result', bot='Lead', turn=later, call_id='script-0', output='done')
+        self.assertEqual(client.finished(later)['data']['status'], 'completed')
+        for of, kind in ((turn, 'opened'), (later, 'later')):
+            steps = client.request('step_calls', bot='Lead', turn=of, call_id='script-0')['result']['steps']
+            self.assertEqual([r['kind'] for r in steps[0]['relations']], [kind], (of, steps))
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
@@ -225,6 +280,15 @@ class RelationSwitchTests(unittest.TestCase):
             client.request('configure', bot='Bob', model=model, effort='low')
             self.run_turn(client, request_id, 'hello again')
             first = [e for e in entries(client, 'Bob') if e['item'].get('role') == 'assistant'][0]
-            self.assertEqual([r['kind'] for r in first.get('relations', [])], ['reaction'], (model, first))
+            self.assertIn('reaction', [r['kind'] for r in first.get('relations', [])], (model, first))
             listed = client.request('relations', bot='Bob', kinds=['reaction'])['result']['relations']
             self.assertEqual(len(listed), 1, model)
+            # Related at the copy, it reads on the original too once the
+            # bot switches back.
+            if model.startswith('anthropic'):
+                noted = client.request('relate', bot='Bob', at=first['node'], request_id='n', kind='note',
+                                       target={'node': first['node']})
+                self.assertIn('result', noted, noted)
+        last = [e for e in entries(client, 'Bob') if e['item'].get('role') == 'assistant'][0]
+        self.assertEqual([r['kind'] for r in last.get('relations', [])], ['reaction', 'note'], last)
+        self.assertEqual(len(client.request('relations', bot='Bob', kinds=['note'])['result']['relations']), 1)

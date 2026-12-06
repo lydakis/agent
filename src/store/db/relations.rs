@@ -134,7 +134,8 @@ pub(super) fn taken(
 
 /// The node in a bot's history holding the call `call_id`, which a turn
 /// `turn` made: found walking back from `from`, the newest node the
-/// call's answer may follow, no further than the turn's first prompt.
+/// call's answer may follow, no further than the turn's first prompt. A
+/// later turn's call of the same ID (providers repeat them) is passed by.
 fn call_node(
     conn: &Connection,
     from: Option<i64>,
@@ -142,22 +143,28 @@ fn call_node(
     call_id: &str,
 ) -> Result<Option<i64>> {
     let mut read = conn.prepare_cached(concat!(
-        "SELECT parent,message,",
+        "SELECT parent,turn,",
         unpacked!(),
         " FROM nodes WHERE id=?"
     ))?;
+    // The newest of the calls since the last turn's first prompt passed.
+    let mut found = None;
     let mut at = from;
     while let Some(node) = at {
-        let (parent, message, item): (Option<i64>, Option<i64>, Vec<u8>) =
+        let (parent, started, item): (Option<i64>, Option<i64>, Vec<u8>) =
             read.query_row([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        if planned_calls(&item)
-            .iter()
-            .any(|planned| planned == call_id)
+        if found.is_none()
+            && planned_calls(&item)
+                .iter()
+                .any(|planned| planned == call_id)
         {
-            return Ok(Some(node));
+            found = Some(node);
         }
-        if message == Some(turn) {
-            break;
+        match started {
+            Some(started) if started == turn => return Ok(found),
+            // A later turn's.
+            Some(_) => found = None,
+            None => {}
         }
         at = parent;
     }
@@ -334,11 +341,40 @@ impl Database {
         Ok(relation)
     }
 
+    /// Whether step `step` of call `call_id` in `turn` is kept with
+    /// nothing yet told of how it ended: a step's relation is written
+    /// with its first telling only, as a retry keeps the first.
+    pub fn step_untold(&self, turn: i64, call_id: &str, step: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM step_calls WHERE turn=? AND call_id=? AND output IS NULL)",
+            )?
+            .query_row(params![turn, format!("{call_id}/{step}")], |r| r.get(0))?)
+    }
+
     /// Refused unless `head`'s history holds `node`.
     pub(super) fn must_hold(&self, head: Option<i64>, node: i64) -> Result<()> {
-        match self.history_holds(head, node)? {
+        match self.holds_entry(head, node)? {
             true => Ok(()),
             false => fail("item_not_in_bot_history"),
+        }
+    }
+
+    /// Whether `head`'s history holds the entry at `node`: it, or, for a
+    /// switch's copy of an entry, the entry it copies or another copy of
+    /// that, so a relation at either reads on both sides of a switch.
+    fn holds_entry(&self, head: Option<i64>, node: i64) -> Result<bool> {
+        if self.history_holds(head, node)? {
+            return Ok(true);
+        }
+        let copied: Option<i64> = (self.conn)
+            .prepare_cached("SELECT source FROM translated WHERE node=?")?
+            .query_row([node], |r| r.get(0))
+            .optional()?;
+        match copied {
+            Some(original) => self.history_holds(head, original),
+            None => Ok(false),
         }
     }
 
@@ -382,7 +418,7 @@ impl Database {
                 Some(seen) => *seen,
                 None => *held
                     .entry(at)
-                    .or_insert(nodes.contains(&at) || self.history_holds(head, at)?),
+                    .or_insert(nodes.contains(&at) || self.holds_entry(head, at)?),
             };
             if !seen {
                 continue;
@@ -460,8 +496,11 @@ impl Database {
         for &(room, upto) in &rooms {
             let before = before.min(upto.saturating_add(1));
             for kind in kinds {
+                // One past the page, so a page that leaves some out says so.
                 let rows = statement
-                    .query_map(params![room, kind, before, limit as i64], |r| view(r, 0))?;
+                    .query_map(params![room, kind, before, limit as i64 + 1], |r| {
+                        view(r, 0)
+                    })?;
                 for row in rows {
                     found.push(row?);
                 }
@@ -477,7 +516,7 @@ impl Database {
             let at = relation["at"].as_i64().unwrap_or_default();
             let seen = match held.get(&at) {
                 Some(seen) => *seen,
-                None => *held.entry(at).or_insert(self.history_holds(bot.head, at)?),
+                None => *held.entry(at).or_insert(self.holds_entry(bot.head, at)?),
             };
             if seen {
                 relations.push(relation);
