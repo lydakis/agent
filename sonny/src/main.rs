@@ -8071,11 +8071,6 @@ struct App {
     /// The conversation being read for the voice model, beside the
     /// window, as voice starts here or comes here ([`App::voice_seeded`]).
     voice_seed: Option<tokio::task::JoinHandle<Vec<Value>>>,
-    /// The messages `/voice` sent, by message, until they are drawn.
-    spoken: std::collections::HashSet<i64>,
-    /// The person's messages drawn as spoken, by node: those `/voice`
-    /// sent, kept as the conversation is drawn again.
-    spoken_nodes: std::collections::HashSet<i64>,
     /// The voice model's calls to send, each with its words, held while
     /// the window before went here: sent to this window's agent.
     voice_landed: Vec<(String, String)>,
@@ -10182,8 +10177,6 @@ impl App {
             zen: None,
             voice: None,
             voice_seed: None,
-            spoken: Default::default(),
-            spoken_nodes: Default::default(),
             voice_landed: Vec::new(),
             elsewhere: false,
             colors: false,
@@ -13876,12 +13869,12 @@ impl App {
     /// message the bot now answers. Drawn `older` than the rest, what
     /// they ran is no part of what this window ran. Words someone else
     /// `attached` to a call are no message the bot answers: they hang
-    /// under what that call carried.
+    /// under what that call carried. Words `spoken` say so.
     fn land(
         &mut self,
         node: i64,
         (said, quotes): (&str, &str),
-        (from, attached): (Option<&str>, bool),
+        (from, attached, spoken): (Option<&str>, bool, bool),
         older: bool,
     ) {
         let attached = attached && transcript::relays(said, from);
@@ -13914,7 +13907,7 @@ impl App {
                     false => transcript::with_quotes(lines, quotes, prose),
                 };
                 // Said out loud: its last row of words says so.
-                if self.spoken_nodes.contains(&node) {
+                if spoken {
                     transcript::spoken(&mut lines, prose);
                 }
                 let count = lines.len();
@@ -15478,7 +15471,11 @@ impl App {
                         self.land(
                             node,
                             (&text(&item), &quotes_of(&item)),
-                            (item["from"].as_str(), item["attached"] == true),
+                            (
+                                item["from"].as_str(),
+                                item["attached"] == true,
+                                item["spoken"] == true,
+                            ),
                             older,
                         );
                     }
@@ -16416,11 +16413,6 @@ impl App {
                     self.turn_hints.turn = turn;
                 }
                 if let Some(node) = data["node"].as_i64()
-                    && turn.is_some_and(|turn| self.spoken.remove(&turn))
-                {
-                    self.spoken_nodes.insert(node);
-                }
-                if let Some(node) = data["node"].as_i64()
                     && let Some(item) = &woke
                     && !self.note_closed(node, &text(item))
                     && !quiet_message(&text(item))
@@ -16430,17 +16422,16 @@ impl App {
                     self.land(
                         node,
                         (&text(item), &quotes_of(item)),
-                        (item["from"].as_str(), item["attached"] == true),
+                        (
+                            item["from"].as_str(),
+                            item["attached"] == true,
+                            item["spoken"] == true,
+                        ),
                         false,
                     );
                 }
             }
             "steered" => {
-                if let Some(node) = data["node"].as_i64()
-                    && (data["message"].as_i64()).is_some_and(|sent| self.spoken.remove(&sent))
-                {
-                    self.spoken_nodes.insert(node);
-                }
                 // A reaction was drawn when it was sent.
                 if let Some(node) = data["node"].as_i64()
                     && let Some(item) = read.items.first()
@@ -16461,7 +16452,11 @@ impl App {
                     self.land(
                         node,
                         (&text(item), &quotes_of(item)),
-                        (item["from"].as_str(), item["attached"] == true),
+                        (
+                            item["from"].as_str(),
+                            item["attached"] == true,
+                            item["spoken"] == true,
+                        ),
                         false,
                     );
                 }
@@ -21882,9 +21877,13 @@ impl App {
             }),
             _ => None,
         };
-        let submitted = json!({"bot": self.bot, "prompt": prompt, "delivery": delivery,
+        let mut submitted = json!({"bot": self.bot, "prompt": prompt, "delivery": delivery,
             "model": model, "workspace": workspace, "effort": effort, "origin": origin,
             "images": attach::submitted(pictures)});
+        // Kept with the message: the agent reads the words as a transcript.
+        if matches!(then, Then::Spoken) {
+            submitted["spoken"] = json!(true);
+        }
         // Shown where it will land while it goes, under a number of its own.
         self.unsent_rows += 1;
         let sending = -self.unsent_rows;
@@ -21998,9 +21997,6 @@ impl App {
         }
         match reply["message"].as_i64() {
             Some(turn) => {
-                if matches!(then, Then::Spoken) {
-                    self.spoken.insert(turn);
-                }
                 // A steer is a message of its own that a turn takes in; the
                 // person's is the turn it joins: the running one, or the one
                 // the message before it started.
@@ -28828,8 +28824,8 @@ enum Then {
     Zen(Option<String>, String),
     /// `/retry`'s approval: the denials as they were should it not go.
     Retried(Vec<Denial>),
-    /// What the person said out loud, which `/voice` sent: drawn as
-    /// spoken once it lands; in the composer should it not go.
+    /// What the person said out loud, which `/voice` sent as spoken; in
+    /// the composer should it not go.
     Spoken,
 }
 
@@ -36845,7 +36841,7 @@ mod tests {
         app.daemon(turn_event("accepted", 1, json!({}))).await;
         // News in, a plan, a send, a call: none of them a row.
         let updates = "[tasks · calc.neg · calc.neg replied, completed]\ndone";
-        app.land(5, (updates, ""), (Some("the lookout"), false), false);
+        app.land(5, (updates, ""), (Some("the lookout"), false, false), false);
         let plan = json!({"steps": ["[x] Read", "[>] Fix", "[ ] Test"]});
         app.commit_call("p1", Some(1), "plan", &plan, "Plan set.", false);
         let steer = json!({"command":
@@ -38463,7 +38459,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.land(5, (&long, ""), (None, false), false);
+        app.land(5, (&long, ""), (None, false, false), false);
         let texts = |app: &mut App| -> Vec<String> {
             (drawn(app).into_iter())
                 .map(|row| row.trim_end().to_owned())
@@ -38508,7 +38504,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.land(5, (&said, ""), (None, false), false);
+        app.land(5, (&said, ""), (None, false, false), false);
         let texts = |app: &mut App| -> Vec<String> {
             (drawn(app).into_iter())
                 .map(|row| row.trim_end().to_owned())
@@ -38614,7 +38610,7 @@ mod tests {
         let mut app = app(client);
         app.width = 80;
         let quotes = "\n\ncalc.fix replied:\n> Fixed **it**.\n> 1\n> 2\n> 3\n> 4\n> 5\n> 6\n> 7";
-        app.land(6, ("ship that", quotes), (None, false), false);
+        app.land(6, ("ship that", quotes), (None, false, false), false);
         let rows = drawn(&mut app);
         let rows: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
         assert_eq!(
@@ -38648,7 +38644,7 @@ mod tests {
             transcript::reply("Merged it.", 80, std::path::Path::new("/")),
         );
         app.saw_reply(4, "Merged it.");
-        app.land(6, ("and tag it", ""), (None, false), false);
+        app.land(6, ("and tag it", ""), (None, false, false), false);
         app.commit_said(
             8,
             transcript::reply("Tagged 0.4.0.", 80, std::path::Path::new("/")),
@@ -38794,7 +38790,7 @@ mod tests {
         };
         // Attached mid-turn: the history drew the message and what the bot
         // reacted with so far, and the turn's start comes again after it.
-        app.land(5, ("ship it", ""), (None, false), false);
+        app.land(5, ("ship it", ""), (None, false, false), false);
         app.daemon(react("c1", "👀")).await;
         app.daemon(turn_event("tool_completed", 4, json!({"call_id": "c1"})))
             .await;
@@ -38820,7 +38816,7 @@ mod tests {
     async fn the_leads_reaction_goes_under_the_persons_message_wherever_it_is() {
         let client = daemon_answering(|_| json!({})).await;
         let mut app = app(client);
-        app.land(5, ("ship it", ""), (None, false), false);
+        app.land(5, ("ship it", ""), (None, false, false), false);
         app.commit(vec![Line::from("• Shipped.")]);
         app.picked.set(5, "calc.lead", "👀", false);
         app.place_picked(5);
@@ -38846,7 +38842,7 @@ mod tests {
         );
         // Reacted to before it landed: under it once it does.
         app.picked.set(7, "calc.lead", "👀", false);
-        app.land(7, ("and the notes", ""), (None, false), false);
+        app.land(7, ("and the notes", ""), (None, false, false), false);
         assert_eq!(drawn(&mut app).last().unwrap(), "   👀 calc.lead ");
     }
 
@@ -39758,7 +39754,7 @@ mod tests {
         app.land(
             4,
             ("The build is green.\nI pushed the fix to calc.add.", ""),
-            (Some("calc.add"), false),
+            (Some("calc.add"), false, false),
             false,
         );
         assert_eq!(drawn(&mut app), ["↳ From calc.add ▸"]);
@@ -39792,7 +39788,7 @@ mod tests {
         // Those that come one after another are one row that counts them,
         // and says what the agent did while it said nothing.
         let updates = "[tasks · calc.neg · calc.neg replied, completed]\ndone";
-        app.land(5, (updates, ""), (Some("the lookout"), false), false);
+        app.land(5, (updates, ""), (Some("the lookout"), false, false), false);
         let steer =
             r#""$AGENT_BIN" run --detach --delivery steer --bot calc.neg -- 'Check div too.'"#;
         app.commit_call(
@@ -39831,18 +39827,18 @@ mod tests {
         assert_eq!(drawn(&mut app), [shut]);
         // The agent's words end it: what comes after starts anew.
         app.commit(vec![Line::from("• calc.neg is done.")]);
-        app.land(6, (updates, ""), (Some("the lookout"), false), false);
+        app.land(6, (updates, ""), (Some("the lookout"), false, false), false);
         assert_eq!(
             drawn(&mut app)[2..],
             ["• calc.neg is done.", "", "↳ Lookout · calc.neg finished ▸"]
         );
         // The person's own words are drawn as ever.
-        app.land(7, ("thanks", ""), (None, false), false);
+        app.land(7, ("thanks", ""), (None, false, false), false);
         assert_eq!(drawn(&mut app).iter().rev().nth(1).unwrap(), "› thanks");
         // A message a page drawn again put in a newer cluster opens there,
         // not in the cluster its rows were let go from.
         app.next_group = 9;
-        app.land(8, (updates, ""), (Some("the lookout"), false), false);
+        app.land(8, (updates, ""), (Some("the lookout"), false, false), false);
         let stale = Cluster {
             entries: vec![Gathered::Message(Clustered {
                 node: 8,
@@ -39880,21 +39876,26 @@ mod tests {
         .await;
         let mut app = app(client);
         app.width = 80;
-        app.land(3, ("What changed?", ""), (None, false), false);
+        app.land(3, ("What changed?", ""), (None, false, false), false);
         let mine = drawn(&mut app).len();
         // Read with the person's message: right under it, a clip for an
         // arrow, and no message the bot answers.
-        app.land(4, (note, ""), (Some("an automation"), true), false);
+        app.land(4, (note, ""), (Some("an automation"), true, false), false);
         let rows = drawn(&mut app);
         assert_eq!(rows[mine..], ["  📎 From an automation ▸"], "{rows:?}");
         assert_eq!(app.answering.as_ref().map(|(_, _, node)| *node), Some(3));
         // Another joins it; a message between agents does not.
-        app.land(5, (note, ""), (Some("calc.add"), true), false);
+        app.land(5, (note, ""), (Some("calc.add"), true, false), false);
         assert_eq!(
             drawn(&mut app)[mine..],
             ["  📎 2 attached notes · an automation, calc.add ▸"]
         );
-        app.land(6, ("Check div too.", ""), (Some("calc.add"), false), false);
+        app.land(
+            6,
+            ("Check div too.", ""),
+            (Some("calc.add"), false, false),
+            false,
+        );
         assert_eq!(
             drawn(&mut app)[mine..],
             [
@@ -39918,7 +39919,7 @@ mod tests {
             ]
         );
         // The person's own words attached are theirs, as ever.
-        app.land(7, ("thanks", ""), (None, true), false);
+        app.land(7, ("thanks", ""), (None, true, false), false);
         assert_eq!(drawn(&mut app).iter().rev().nth(1).unwrap(), "› thanks");
     }
 
@@ -46434,7 +46435,7 @@ mod tests {
         let said = format!("{} bb", "a".repeat(33));
         let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(40, 20))).unwrap();
         app.draw(&mut terminal).unwrap();
-        app.land(5, (&said, ""), (None, false), false);
+        app.land(5, (&said, ""), (None, false, false), false);
         // The same words as a reply, laid as the conversation lays one.
         let reply = transcript::reply(&said, app.prose(), Path::new("/"));
         app.pending.extend(reply);
@@ -46480,7 +46481,7 @@ mod tests {
         app.land(
             5,
             ("check the totals\nand the halves", ""),
-            (None, false),
+            (None, false, false),
             false,
         );
         app.draw(&mut terminal).unwrap();
@@ -48540,7 +48541,7 @@ mod tests {
         app.width = 120;
         app.commit(vec![Line::from("› check on the tasks")]);
         let note = "[tasks · calc.readme · calc.readme replied, completed]\ndone";
-        app.land(5, (note, ""), (Some("the lookout"), false), false);
+        app.land(5, (note, ""), (Some("the lookout"), false, false), false);
         let steer = json!({"command":
             r#""$AGENT_BIN" run --detach --delivery steer --bot calc.neg -- 'Check div too.'"#});
         app.commit_call("c1", Some(1), "shell", &steer, "calc.neg/4", false);
@@ -48569,7 +48570,12 @@ mod tests {
         );
         // One alone: its shut row by its short name, which opens it.
         app.commit(vec![Line::from("› and now?")]);
-        app.land(9, ("Look at div.", ""), (Some("calc.neg"), false), false);
+        app.land(
+            9,
+            ("Look at div.", ""),
+            (Some("calc.neg"), false, false),
+            false,
+        );
         app.commit(vec![Line::from("• Looking.")]);
         app.flush();
         let texts = app.screen.texts();
@@ -48581,7 +48587,12 @@ mod tests {
         // One not known to be there is written whole, as any name is.
         app.status_bots.clear();
         app.commit(vec![Line::from("› and div?")]);
-        app.land(11, ("Div too.", ""), (Some("calc.div"), false), false);
+        app.land(
+            11,
+            ("Div too.", ""),
+            (Some("calc.div"), false, false),
+            false,
+        );
         app.flush();
         assert!(
             app.screen
@@ -48615,7 +48626,7 @@ mod tests {
         let plan = json!({"steps": ["[x] Read", "[>] Fix", "[ ] Test"]});
         app.commit_call("p1", Some(1), "plan", &plan, "Plan set.", false);
         let updates = "[tasks · calc.neg · calc.neg replied, completed]\ndone";
-        app.land(5, (updates, ""), (Some("the lookout"), false), false);
+        app.land(5, (updates, ""), (Some("the lookout"), false, false), false);
         let steer = |bot: &str| {
             json!({"command": format!(
                 r#""$AGENT_BIN" run --detach --delivery steer --bot {bot} -- 'Check div too.'"#
@@ -48748,7 +48759,12 @@ mod tests {
         app.width = 120;
         let news = |task: &str| format!("[tasks · {task} · {task} replied, completed]\ndone");
         let land = |app: &mut App, node: i64, task: &str| {
-            app.land(node, (&news(task), ""), (Some("the lookout"), false), false);
+            app.land(
+                node,
+                (&news(task), ""),
+                (Some("the lookout"), false, false),
+                false,
+            );
         };
         let texts = |app: &App| -> Vec<String> {
             (app.screen.texts().iter())
@@ -49785,7 +49801,7 @@ mod tests {
             seen.lock().unwrap().push(request.clone());
             match request["op"].as_str().unwrap_or_default() {
                 "submit" => json!({"message": 5, "turn": 5, "status": "accepted"}),
-                "history_items" => json!({"items": [{"node": 9, "item": {
+                "history_items" => json!({"items": [{"node": 9, "spoken": true, "item": {
                     "type": "message", "role": "user",
                     "content": [{"type": "input_text", "text": "Run the tests, then ship it."}]}}]}),
                 _ => json!({}),
@@ -49810,7 +49826,8 @@ mod tests {
         .await;
         app.beside_done().await;
         // Their words verbatim, as Enter sends typed ones: no origin, so
-        // the agent reads them as the person's, and nothing wraps them.
+        // the agent reads them as the person's, and marked spoken, which
+        // the daemon keeps with them and the agent reads on them.
         assert_eq!(
             submits(&asked),
             [(
@@ -49819,11 +49836,16 @@ mod tests {
                 Value::Null
             )]
         );
+        let sent = (asked.lock().unwrap().iter())
+            .find(|request| request["op"] == "submit")
+            .cloned();
+        assert_eq!(sent.unwrap()["spoken"], true);
         assert_eq!(
             told(&mut hears).await,
             json!({"type": "tool_result", "id": "t1", "content": "sent"})
         );
-        // Drawn as the person's own message, its band saying spoken.
+        // Drawn as the person's own message, its band saying spoken, as
+        // the history the daemon keeps says.
         app.daemon(turn_event("accepted", 5, json!({"node": 9})))
             .await;
         let rows: Vec<String> = app.pending.iter().map(|line| line.to_string()).collect();

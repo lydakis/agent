@@ -773,6 +773,10 @@ enum Command {
         /// characters); absent with no `from` or `origin` is the daemon's
         /// own person. Not verified.
         person: Option<String>,
+        /// The words came from speech, as the client transcribed them,
+        /// not typing. The model reads this on the message. Not verified.
+        #[serde(default)]
+        spoken: bool,
         /// Turns whose words the daemon copies after the prompt's, each
         /// with who wrote them: a turn's prompt, or with `reply` the reply
         /// it ended with.
@@ -9251,6 +9255,7 @@ impl Service {
             from,
             origin,
             person,
+            spoken,
             quotes,
             budget_tokens,
             budget_counts,
@@ -9293,6 +9298,12 @@ impl Service {
                 code: "invalid_person".into(),
                 ..e
             })?;
+        }
+        if spoken && from.is_some() {
+            return fail_with(
+                "invalid_spoken",
+                "a bot's turn writes its words, so from and spoken are mutually exclusive",
+            );
         }
         let quotes = quotes.unwrap_or_default();
         if quotes.len() > MAX_QUOTES {
@@ -9423,6 +9434,7 @@ impl Service {
             from: from.map(|author| (author.bot, author.turn)),
             origin,
             person,
+            spoken,
             quotes,
             kept: None,
             budget_tokens,
@@ -11155,6 +11167,7 @@ mod tests {
             from: None,
             origin: None,
             person: None,
+            spoken: false,
             quotes: None,
             budget_tokens: None,
             budget_counts: Default::default(),

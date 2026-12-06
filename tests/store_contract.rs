@@ -223,6 +223,7 @@ fn historical_fork_and_exact_resume_preserve_independent_lineage() {
         from: None,
         origin: None,
         person: None,
+        spoken: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -4759,6 +4760,174 @@ fn a_bot_whose_trailer_names_the_time_reads_when_each_message_was_sent() {
     );
 }
 
+/// Words a client says were spoken read as a transcript on their line, on
+/// a turn's first message and on a steer, whatever the trailer names, and
+/// every read of the message says so, a fork's too. Typed words read as
+/// they did.
+#[test]
+fn spoken_words_read_as_a_transcript_and_every_read_says_so() {
+    const TRANSCRIPT: &str =
+        ": a transcript that may be unpunctuated or contain recognition errors.]";
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let mut quiet = binding();
+    quiet.settings.trailer = Some(Vec::new());
+    db.create("Carol", Some("/synthetic"), quiet).unwrap();
+    let spoken = TurnOptions {
+        spoken: true,
+        ..TurnOptions::default()
+    };
+    let started = db
+        .begin(
+            "Bob",
+            "s1",
+            "run the tests then ship it",
+            true,
+            &spoken,
+            allow_provider,
+        )
+        .unwrap();
+    let turn = started.turn;
+    let data = &started.entry.as_ref().unwrap()["data"];
+    assert_eq!(data["spoken"], true);
+    let node = data["node"].as_i64().unwrap();
+    let read = db.history_items("Bob", &[node]).unwrap();
+    assert_eq!(read["items"][0]["spoken"], true);
+    assert_eq!(
+        read["items"][0]["item"]["content"],
+        json!([{"type":"input_text","text":"run the tests then ship it"},
+            {"type":"input_text","text":format!("[Message Bob/{turn}, spoken{TRANSCRIPT}")}])
+    );
+    // A steer a named person spoke, then one typed.
+    let by_ana = TurnOptions {
+        delivery: Delivery::Steer,
+        person: Some("ana".into()),
+        spoken: true,
+        ..TurnOptions::default()
+    };
+    let said = (db.begin("Bob", "s2", "and the docs", true, &by_ana, allow_provider))
+        .unwrap()
+        .turn;
+    let typed = TurnOptions {
+        delivery: Delivery::Steer,
+        ..TurnOptions::default()
+    };
+    let wrote = (db.begin("Bob", "s3", "no, wait", true, &typed, allow_provider))
+        .unwrap()
+        .turn;
+    let absorbed = db
+        .absorb(
+            turn,
+            None,
+            8 << 20,
+            4096,
+            ContextUsage::default(),
+            false,
+            true,
+        )
+        .unwrap();
+    let steered: Vec<Value> = (absorbed.entries.iter())
+        .filter(|e| e["event"] == "steered")
+        .map(|e| {
+            let node = e["data"]["node"].as_i64().unwrap();
+            let read = db.history_items("Bob", &[node]).unwrap();
+            json!([
+                e["data"]["spoken"],
+                read["items"][0]["spoken"],
+                read["items"][0]["item"]["content"][1]["text"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        steered,
+        [
+            json!([
+                true,
+                true,
+                format!("[Message Bob/{said}, spoken by ana{TRANSCRIPT}")
+            ]),
+            json!([null, null, format!("[Message Bob/{wrote}.]")]),
+        ]
+    );
+    // A bot whose trailer names nothing reads typed words alone, and
+    // spoken ones as spoken still.
+    for (request, options, line) in [
+        ("c1", &spoken, true),
+        ("c2", &TurnOptions::default(), false),
+    ] {
+        let started = db
+            .begin("Carol", request, "hello", true, options, allow_provider)
+            .unwrap();
+        let turn = started.turn;
+        let node = started.entry.unwrap()["data"]["node"].as_i64().unwrap();
+        let mut said = vec![json!({"type":"input_text","text":"hello"})];
+        if line {
+            said.push(json!({"type":"input_text","text":format!("[Message Carol/{turn}, spoken{TRANSCRIPT}")}));
+        }
+        assert_eq!(
+            read_item(&db, "Carol", node).unwrap()["content"],
+            json!(said)
+        );
+        db.finish(turn, None).unwrap();
+    }
+    // A fork reads it on the nodes it shares.
+    db.finish(turn, None).unwrap();
+    db.fork("Bob", "Branch", Fork::default()).unwrap();
+    assert_eq!(
+        db.history_items("Branch", &[node]).unwrap()["items"][0]["spoken"],
+        true
+    );
+}
+
+/// Schema 125 lets a message say its words were spoken: a store from 124
+/// comes forward with none said so, and says so of those sent after.
+#[test]
+fn schema_125_lets_a_message_say_its_words_were_spoken() {
+    let path = std::env::temp_dir().join(format!("agent-schema125-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let typed = {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        let started = db
+            .begin(
+                "Bob",
+                "p1",
+                "work",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap();
+        db.finish(started.turn, None).unwrap();
+        started.entry.unwrap()["data"]["node"].as_i64().unwrap()
+    };
+    // As 124 wrote it: what release/store_down.py's step leaves.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE messages DROP COLUMN spoken; ALTER TABLE senders DROP COLUMN spoken;
+             PRAGMA user_version=124;",
+        )
+        .unwrap();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let read = db.history_items("Bob", &[typed]).unwrap();
+    assert_eq!(read["items"][0]["spoken"], Value::Null);
+    let spoken = TurnOptions {
+        spoken: true,
+        ..TurnOptions::default()
+    };
+    let started = db
+        .begin("Bob", "p2", "more work", true, &spoken, allow_provider)
+        .unwrap();
+    let node = started.entry.unwrap()["data"]["node"].as_i64().unwrap();
+    assert_eq!(
+        db.history_items("Bob", &[node]).unwrap()["items"][0]["spoken"],
+        true
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn a_turn_started_from_the_line_names_its_author_again() {
     let mut db = db();
@@ -7101,6 +7270,7 @@ fn turn_options_are_recorded_and_part_of_idempotency() {
         from: None,
         origin: None,
         person: None,
+        spoken: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -7240,6 +7410,7 @@ fn a_bot_without_a_default_workspace_needs_one_per_submission() {
         from: None,
         origin: None,
         person: None,
+        spoken: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -9593,6 +9764,7 @@ fn forks_start_at_any_answered_message_and_default_to_the_head() {
                 from: None,
                 origin: None,
                 person: None,
+                spoken: false,
                 quotes: Vec::new(),
                 kept: None,
                 budget_tokens: None,

@@ -457,6 +457,10 @@ pub async fn read_items(
                 if entry["attached"] == true && item["role"] == "user" {
                     item["attached"] = json!(true);
                 }
+                // The person said it out loud.
+                if entry["spoken"] == true && item["role"] == "user" {
+                    item["spoken"] = json!(true);
+                }
                 // Where its quoted words are among its parts, and who
                 // wrote them.
                 if let Some(quotes) = entry.get("quotes").filter(|_| item["role"] == "user") {

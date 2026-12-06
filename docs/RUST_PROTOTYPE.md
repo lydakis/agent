@@ -2143,6 +2143,17 @@ prompt with a `person` is no consent to the approver, which answers to the
 daemon's own person only. A command run from a bot's sandboxed tool cannot
 send one (it would speak as a person from inside an agent).
 
+`spoken: true` says the words came from speech, as the client transcribed
+them, not typing (refused with `from` as `invalid_spoken`: a bot's turn
+writes its words). It is kept with the message, and with the node it
+becomes, a fork's too, reported as `spoken: true` on `accepted`, `queued`,
+`steered` and `history_items`, and read by the model on the message's line
+whatever its `trailer` names, as Codex tells its agent of each spoken
+input: `[Message BOT/N, spoken: a transcript that may be unpunctuated or
+contain recognition errors.]` (`spoken by PERSON` with a `person`, `sent
+by ORIGIN, spoken` with an `origin`). The words themselves are kept as
+sent. Like `person` it is the client's word, not verified.
+
 `quotes`, a list of `{bot, message, reply?}`, copies other messages'
 words into the prompt: a message's own words, or with `reply: true` the
 last message the finished turn it opened ended with. The daemon copies them at submit, so

@@ -8,6 +8,9 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    125 -> 124  messages no longer say their words were spoken: the
+                model has read it already, and a client draws them as
+                typed
     124 -> 123  relations between history entries, and what each fork
                 read them of, are written to STORE.relations.jsonl beside
                 the store and leave it; the daemon reads them back when it
@@ -89,7 +92,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 124
+NEWEST = 125
 OLDEST = 106
 
 
@@ -143,6 +146,18 @@ def unpacked_file():
     except ImportError:
         return None
     return lambda path: zstandard.open(path, "rb")
+
+
+def back_125(conn):
+    """Messages, and the nodes they became, no longer say their words
+    were spoken. A node's sender row kept for that alone goes."""
+    run(conn, "ALTER TABLE messages DROP COLUMN spoken")
+    run(
+        conn,
+        "DELETE FROM senders WHERE spoken IS NOT NULL AND bot IS NULL AND origin IS NULL"
+        " AND person IS NULL AND quotes IS NULL AND attached IS NULL",
+    )
+    run(conn, "ALTER TABLE senders DROP COLUMN spoken")
 
 
 def back_124(conn):
@@ -526,7 +541,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):

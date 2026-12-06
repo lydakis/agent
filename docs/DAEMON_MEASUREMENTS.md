@@ -16254,3 +16254,29 @@ page cache dropped before each run.
 0.12.3's: each opens on main, runs, goes down with `store_down.py` and
 opens on its release. It passes. 0.12.2's fixture goes, keeping the last
 two releases'.
+
+## Spoken messages (schema 125, protocol 120), 2026-12-06
+
+A message may say its words were spoken: one more column on `messages`
+and `senders`, written in the same insert and read in the same selects as
+before, so a turn does no more store work. Matched screen against main
+df08d18 on a cloud container, two alternating rounds a side, as the Perf
+workflow runs it (`bench.perf_gate`; the Sonny screen not run here).
+
+| Bench | Measure | main | head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 46.366 | 45.263 | -2.4% |
+| admission | burst submit p99, ms | 6.008 | 5.966 | -0.7% |
+| completion | release to terminal p99, ms | 14.648 | 12.831 | -12.4% |
+| footprint | idle RSS, MiB | 18.783 | 18.717 | -0.4% |
+| footprint | per idle bot, KiB | 2.156 | 2.098 | -2.7% |
+| footprint | RSS after a turn each, MiB | 35.416 | 37.611 | +6.2% |
+| footprint | CPU per turn, ms | 1.077 | 1.095 | +1.6% |
+| footprint | written to disk per turn, KiB | 48.354 | 48.904 | +1.1% |
+| lifecycle | CPU, s | 0.705 | 0.765 | +8.5% |
+| lifecycle | p95 turn, ms | 597.885 | 598.642 | +0.1% |
+| lifecycle | peak RSS, MiB | 29.807 | 29.342 | -1.6% |
+
+- Store work per turn is the same on both. Nothing passes the gate's 15%
+  line; the moves either way are within run-to-run noise on one runner
+  (the benches send no spoken messages, so the head writes a NULL more).
