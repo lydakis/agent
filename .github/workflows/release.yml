@@ -396,6 +396,8 @@ jobs:
           cargo build --release --locked --bin agent --target "$target"
           # On its own, as Homebrew builds it, so shared features leave the daemon as built.
           cargo build --release --locked -p sonny --bin sonny --target "$target"
+          # The voice helper /voice runs, and a Mac lending its mic over sonny link.
+          cargo build --release --locked -p sonny-voice --bin sonny-voice --target "$target"
       - name: Package Sonny for the Mac and verify it
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -409,10 +411,12 @@ jobs:
           mkdir -p "$stage/bin" "$stage/libexec" dist
           cp ".local/target/$target/release/sonny" "$stage/bin/sonny"
           cp ".local/target/$target/release/agent" "$stage/libexec/agent"
+          # Beside Sonny, where /voice looks for it.
+          cp ".local/target/$target/release/sonny-voice" "$stage/bin/sonny-voice"
           install -m 755 release/store_down.py release/store_lift_yields.py "$stage/libexec/"
           "$stage/libexec/store_down.py" --help | grep -F "store_down.py STORE SCHEMA" > /dev/null
           machine=$([ "$ARCH" = aarch64 ] && echo arm64 || echo x86_64)
-          for binary in "$stage/bin/sonny" "$stage/libexec/agent"; do
+          for binary in "$stage/bin/sonny" "$stage/bin/sonny-voice" "$stage/libexec/agent"; do
             test "$(lipo -archs "$binary")" = "$machine"
           done
           # The build for this runner runs here, and names its commit.
@@ -420,6 +424,7 @@ jobs:
             short=$(git rev-parse --short=9 HEAD)
             test "$("$stage/bin/sonny" --version)" = "sonny ${version} (${short})"
             test "$("$stage/libexec/agent" --version)" = "agent-runtime ${version} (${short})"
+            test "$("$stage/bin/sonny-voice" --version)" = "sonny-voice ${version}"
           fi
           tar -C "$RUNNER_TEMP" -czf "dist/$name.tar.gz" "$name"
           cd dist
