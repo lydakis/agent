@@ -2905,15 +2905,21 @@ pub struct CompactionPlan {
     /// of the threshold: the messages kept beside a pinned prompt take no
     /// more than it, newest first.
     pub keep_bytes: i64,
+    /// Whether the rest of the turn after `ids`, up to `cut`, is too large
+    /// for the request even as stubs: it goes unread, and the request
+    /// says so.
+    pub unread: bool,
 }
 impl CompactionPlan {
     /// The summarizer request around the span's items: the previous summary
     /// to merge, if any, with its separating comma, and the request to
-    /// write, with its leading comma.
+    /// write, with its leading comma, after a note on the part left unread
+    /// when there is one.
     pub fn frame(
         family: Family,
         previous_summary: Option<&str>,
         summary_bytes: usize,
+        unread: bool,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let mut head = Vec::new();
         if let Some(previous) = previous_summary {
@@ -2922,10 +2928,17 @@ impl CompactionPlan {
             ))?;
             head.push(b',');
         }
-        let mut tail = family.user_item(&format!(
+        let mut tail = Vec::new();
+        if unread {
+            tail.push(b',');
+            tail.extend(family.user_item(
+                "[not shown: the rest of this turn, larger than a summary request can take]",
+            )?);
+        }
+        tail.push(b',');
+        tail.extend(family.user_item(&format!(
             "[compaction request] Write the summary of the conversation above now, following your instructions. Keep the summary within {summary_bytes} UTF-8 bytes."
-        ))?;
-        tail.insert(0, b',');
+        ))?);
         Ok((head, tail))
     }
     /// The request that turns a copy of the bot's call into a summary
@@ -2984,6 +2997,12 @@ pub struct CatchUp {
     next: Option<(i64, Option<i64>, Option<i64>)>,
     /// Rows inside the budget, in no particular order.
     rows: Vec<CatchUpRow>,
+    /// Whether every result is sized as its stub
+    /// ([`Database::compaction_plan`]).
+    stubbed: bool,
+    /// In a stubbed walk, the oldest prompt past the budget so far: where
+    /// a part left unread ends.
+    beyond: Option<CatchUpRow>,
 }
 impl CatchUp {
     pub fn done(&self) -> bool {
@@ -8684,6 +8703,13 @@ impl Database {
     /// exists to summarize. A span larger than the budget is caught up
     /// oldest first instead: this returns the walk to take in pieces with
     /// `catch_up_piece`, and `catch_up_plan` chooses from it.
+    ///
+    /// With `stubbed`, every tool result that has a stub goes to the
+    /// summarizer as that stub, even above the bot's elision floor, as Pi
+    /// shortens every tool result in its summary requests, and the span is
+    /// always caught up in steps. The caller asks for this when no step
+    /// fits otherwise.
+    #[allow(clippy::too_many_arguments)]
     pub fn compaction_plan(
         &self,
         name: &str,
@@ -8692,6 +8718,7 @@ impl Database {
         max_bytes: i64,
         max_items: i64,
         again: bool,
+        stubbed: bool,
     ) -> Result<Option<Planning>> {
         let bot = self.inspect(name)?;
         let Some(head) = bot.head else {
@@ -8733,9 +8760,9 @@ impl Database {
         ): Span = self
             .conn
                 .prepare_cached(
-                    "SELECT COALESCE(c.cut,-1),h.total_bytes-MIN(h.total_elided,COALESCE(e.saved,0)),
-                        h.depth,COALESCE(p.total_bytes-MIN(p.total_elided,COALESCE(e.saved,0)),0),
-                        COALESCE(p.depth,0),COALESCE(e.through,0),COALESCE(e.saved,0),c.pinned,pn.turn_seq,
+                    "SELECT COALESCE(c.cut,-1),h.total_bytes-MIN(h.total_elided,COALESCE(?4,e.saved,0)),
+                        h.depth,COALESCE(p.total_bytes-MIN(p.total_elided,COALESCE(?4,e.saved,0)),0),
+                        COALESCE(p.depth,0),COALESCE(?4,e.through,0),COALESCE(?4,e.saved,0),c.pinned,pn.turn_seq,
                         h.total_thinking,COALESCE(p.total_thinking,0)
                  FROM nodes h LEFT JOIN compactions c ON c.node=?2
                  LEFT JOIN nodes cut ON cut.id=c.cut LEFT JOIN nodes p ON p.id=cut.parent
@@ -8743,7 +8770,7 @@ impl Database {
                  LEFT JOIN elisions e ON e.node=?3
                  WHERE h.id=?1",
                 )?
-                .query_row(params![head, bot.compaction, bot.elision], |r| {
+                .query_row(params![head, bot.compaction, bot.elision, stubbed.then_some(i64::MAX)], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -8759,7 +8786,8 @@ impl Database {
                     ))
                 })?;
         let totals = (head_total, before, depth_before, thinking_before);
-        if head_total - head_thinking - (before - thinking_before) > max_bytes
+        if stubbed
+            || head_total - head_thinking - (before - thinking_before) > max_bytes
             || head_depth - depth_before > max_items
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
@@ -8772,6 +8800,8 @@ impl Database {
                 bounds: (keep_bytes, keep_items, max_bytes, max_items),
                 next: Some((head, None, None)),
                 rows: Vec::new(),
+                stubbed,
+                beyond: None,
             })));
         }
         // A source bot's turn records may be deleted while its nodes survive
@@ -8906,6 +8936,7 @@ impl Database {
             bot.family()?,
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
+            false,
         )?;
         if plan.sizes.iter().map(|s| *s as usize).sum::<usize>()
             + plan.ids.len().saturating_sub(1)
@@ -8925,6 +8956,8 @@ impl Database {
                 bounds: (keep_bytes, keep_items, max_bytes, max_items),
                 next: Some((head, None, None)),
                 rows: Vec::new(),
+                stubbed,
+                beyond: None,
             })));
         }
         Ok(Some(Planning::Plan(plan)))
@@ -8955,8 +8988,9 @@ impl Database {
         // Each row carries its child on the lineage, so cutting at a prompt
         // child needs no parent lookup: the span ends at this row. Only rows
         // inside the budget, the piece's oldest row, and, until the newest
-        // prompt is found, prompts leave SQLite. The budget holds bytes as
-        // the summarizer is sent them, without thinking.
+        // prompt is found or throughout a stubbed walk, prompts leave
+        // SQLite; a stubbed walk keeps the oldest past the budget. The budget holds bytes as the summarizer is sent them,
+        // without thinking.
         let mut statement = self.conn.prepare_cached(
             "WITH RECURSIVE chain(id,parent,depth,total_bytes,turn_seq,child,child_seq,k,total_thinking,pictured) AS (
                 SELECT id,parent,depth,total_bytes-MIN(total_elided,?9),turn_seq,?3,?4,1,total_thinking,
@@ -8986,7 +9020,7 @@ impl Database {
             max_total,
             max_depth,
             saved,
-            walk.newest_prompt.is_none(),
+            walk.newest_prompt.is_none() || walk.stubbed,
             elided
         ])?;
         let mut last: Option<(i64, i64, Option<i64>, Option<i64>)> = None;
@@ -8994,18 +9028,24 @@ impl Database {
             let (id, parent, depth, total, seq): (i64, Option<i64>, i64, i64, Option<i64>) =
                 (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
             let thinking: i64 = r.get(8)?;
+            let row = (
+                id,
+                depth,
+                total,
+                seq,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                thinking,
+                r.get(9)?,
+            );
             if total - thinking <= max_total && depth <= max_depth {
-                walk.rows.push((
-                    id,
-                    depth,
-                    total,
-                    seq,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    thinking,
-                    r.get(9)?,
-                ));
+                walk.rows.push(row);
+            } else if walk.stubbed
+                && seq.is_some()
+                && walk.beyond.as_ref().is_none_or(|oldest| depth < oldest.1)
+            {
+                walk.beyond = Some(row);
             }
             if seq.is_some() && walk.newest_prompt.is_none_or(|newest| depth > newest) {
                 walk.newest_prompt = Some(depth);
@@ -9024,10 +9064,15 @@ impl Database {
     }
     /// Choose a finished catch-up walk's step: the longest run from the
     /// previous cut whose summarizer request, previous summary included,
-    /// fits the budget, cut at the next prompt or, inside the newest turn,
-    /// at the next round that follows a tool result or message that follows
-    /// another. A turn older than the newest that alone exceeds the budget
-    /// is cut at one too.
+    /// fits the budget and leaves the tail targets verbatim, cut at the next
+    /// prompt or, inside the newest turn, at the next round that follows a
+    /// tool result or message that follows another. A turn older than the
+    /// newest that alone exceeds the budget is cut at one too. As in Pi, the
+    /// tail targets are aims, not limits: when no end leaves them, the
+    /// shortest run that fits is taken, which keeps the most. Refused with
+    /// `compaction_span_limit` when no end fits; the caller then plans a
+    /// stubbed walk, in which the part of a turn past the budget goes
+    /// unread, up to the next prompt.
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
         let bot = self.inspect(name)?;
         if walk.next.is_some() || bot.head != Some(walk.head) {
@@ -9040,22 +9085,28 @@ impl Database {
             newest_prompt,
             bounds: (keep_bytes, keep_items, max_bytes, max_items),
             mut rows,
+            stubbed,
+            beyond,
             ..
         } = walk;
         // Oldest first.
+        rows.extend(beyond);
         rows.sort_unstable_by_key(|row| row.1);
         // The request carries the previous summary and the request to write
         // besides the span, and a comma between the span's items.
         let previous_summary = self.previous_summary(&bot)?;
-        let (head_frame, tail_frame) = CompactionPlan::frame(
-            bot.family()?,
-            previous_summary.as_deref(),
-            (max_bytes as usize / 3).min(64 * 1024),
-        )?;
-        let span_bytes = max_bytes - (head_frame.len() + tail_frame.len()) as i64 + 1;
+        let (family, summary_bytes) = (bot.family()?, (max_bytes as usize / 3).min(64 * 1024));
+        // The bytes left for the span, with or without the note on a part
+        // left unread.
+        let room = |unread: bool| -> Result<i64> {
+            let (head, tail) =
+                CompactionPlan::frame(family, previous_summary.as_deref(), summary_bytes, unread)?;
+            Ok(max_bytes - (head.len() + tail.len()) as i64 + 1)
+        };
+        let span_bytes = room(false)?;
         let span_items = max_items - 1 - previous_summary.is_some() as i64;
         // The span ending at row i is cut at its child, which must start a
-        // turn, leave keep_bytes verbatim, and follow at least one prompt.
+        // turn and follow at least one prompt.
         let head_depth: i64 =
             self.conn
                 .query_row("SELECT depth FROM nodes WHERE id=?", [walk.head], |r| {
@@ -9067,12 +9118,21 @@ impl Database {
         // The newest turn: after the newest prompt, or all of it when the
         // previous cut split that turn and no later prompt followed.
         let newest_depth = newest_prompt.unwrap_or(depth_before);
-        let fits = rows
+        let fit = |span_bytes: i64, span_items: i64| {
+            rows.iter()
+                .take_while(|(_, depth, total, .., thinking, _)| {
+                    let items = depth - depth_before;
+                    items <= span_items
+                        && total - thinking - (before - thinking_before) + items <= span_bytes
+                })
+                .count()
+        };
+        let fits = fit(span_bytes, span_items);
+        // Ends before `kept` leave a tail that reaches either target.
+        let kept = rows[..fits]
             .iter()
-            .take_while(|(_, depth, total, .., thinking, _)| {
-                let items = depth - depth_before;
-                items <= span_items
-                    && total - thinking - (before - thinking_before) + items <= span_bytes
+            .take_while(|(_, depth, total, ..)| {
+                head_total - total >= keep_bytes || head_depth - depth >= keep_items
             })
             .count();
         let mut item =
@@ -9081,30 +9141,56 @@ impl Database {
         let mut kind = |id: i64| -> Result<Part> {
             Ok(item.query_row([id], |r| Ok(Part::of(r.get_ref(0)?.as_blob()?)))?)
         };
-        // The longest step, newest end first: a prompt child, or a round
-        // start or a message after another inside the newest turn; failing
-        // both, one inside the oldest turn, which alone exceeds the budget.
-        // Only items at candidate ends are read.
+        // The longest step that keeps the tail, newest end first, else the
+        // shortest that does not: a prompt child, or a round start or a
+        // message after another inside the newest turn; failing both, one
+        // inside the oldest turn, which alone exceeds the budget. Only items
+        // at candidate ends are read.
         let mut end = None;
-        'search: for any_turn in [false, true] {
-            for index in (0..fits).rev() {
-                let (id, depth, total, _, child, child_seq, ..) = rows[index];
-                if !prompted(index)
-                    || (head_total - total < keep_bytes && head_depth - depth < keep_items)
-                {
-                    continue;
+        'search: for (ends, newest_first) in [(kept, true), (fits - kept, false)] {
+            for any_turn in [false, true] {
+                for step in 0..ends {
+                    let index = if newest_first {
+                        kept - 1 - step
+                    } else {
+                        kept + step
+                    };
+                    let (id, depth, _, _, child, child_seq, ..) = rows[index];
+                    if !prompted(index) {
+                        continue;
+                    }
+                    if child_seq.is_some() {
+                        end = Some((index, false));
+                        break 'search;
+                    }
+                    if let Some(child) = child
+                        && (any_turn || depth > newest_depth)
+                        && kind(id)?.starts(kind(child)?)
+                    {
+                        end = Some((index, true));
+                        break 'search;
+                    }
                 }
-                if child_seq.is_some() {
-                    end = Some((index, false));
-                    break 'search;
-                }
-                if let Some(child) = child
-                    && (any_turn || depth > newest_depth)
-                    && kind(id)?.starts(kind(child)?)
-                {
-                    end = Some((index, true));
-                    break 'search;
-                }
+            }
+        }
+        // A stubbed walk past every end: the person's messages that open the
+        // stretch go whole, as far as they fit, so no call is parted from
+        // its result; the rest of the turn goes unread, and the next prompt
+        // is the cut.
+        let mut unread = None;
+        if end.is_none() && stubbed {
+            let fits = fit(room(true)?, span_items - 1);
+            let mut read = 0;
+            while read < fits && kind(rows[read].0)? == Part::Message {
+                read += 1;
+            }
+            let next = (read.max(1)..rows.len()).find(|&index| rows[index].3.is_some());
+            if let Some(next) = next
+                && read > 0
+                && prompted(next - 1)
+            {
+                end = Some((read - 1, false));
+                unread = Some(rows[next].0);
             }
         }
         let Some((end, within)) = end else {
@@ -9114,7 +9200,10 @@ impl Database {
             );
         };
         // The cut is the node that follows the span on the head's lineage.
-        let cut = rows[end].4.ok_or(Error::new("storage_error"))?;
+        let cut = match unread {
+            Some(next) => next,
+            None => rows[end].4.ok_or(Error::new("storage_error"))?,
+        };
         let mut previous = before;
         let span = rows[..=end]
             .iter()
@@ -9129,10 +9218,11 @@ impl Database {
             partial.map(|(_, turn)| turn),
             previous_summary,
             true,
-            (max_bytes as usize / 3).min(64 * 1024),
+            summary_bytes,
             elided,
         );
         plan.keep_bytes = keep_bytes;
+        plan.unread = unread.is_some();
         if let Some((_, turn)) = partial {
             plan.covered = (plan.covered.0.min(turn), plan.covered.1.max(turn));
         }
@@ -9236,6 +9326,7 @@ impl Database {
             summary_bytes,
             elided,
             keep_bytes: 0,
+            unread: false,
         }
     }
     /// Record a compaction at the current head. The separate cut marks the

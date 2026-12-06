@@ -72,9 +72,11 @@ impl Endpoint {
         })
     }
 
-    /// Opens a connection to `model`. It is open once the response's
-    /// headers came back with 200; events sent before then wait in order.
-    pub async fn open(&self, model: &str) -> Result<Connection, Failure> {
+    /// Opens a connection to `model`, `setup` its first events. It is open
+    /// once the response's headers came back with 200; events sent before
+    /// then wait in order. The setup goes up before then: Bedrock may hold
+    /// its answer until the session is started.
+    pub async fn open(&self, model: &str, setup: &[Value]) -> Result<Connection, Failure> {
         let keys = self
             .aws
             .current()
@@ -112,6 +114,9 @@ impl Endpoint {
             keys,
             Signer::new(seed),
         ));
+        for event in setup {
+            let _ = up_tx.send(Up::Event(serde_json::to_vec(event).unwrap_or_default()));
+        }
         let response = request
             .send()
             .await

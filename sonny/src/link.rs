@@ -1751,13 +1751,14 @@ fn behind(here: &Value, there: &Value) -> Behind {
 }
 
 /// How long a pair of builds that are still apart after an upgrade waits
-/// to be tried again: a release the host has but Homebrew does not yet.
-const AGAIN: Duration = Duration::from_secs(60 * 60);
+/// to be tried again: a release the host has but Homebrew does not yet,
+/// which it has minutes later.
+const AGAIN: Duration = Duration::from_secs(5 * 60);
 
 /// Whether to upgrade for the builds `here` and `there` now, after what
 /// was `tried` last: always for another pair; for the same pair, never
 /// once it failed, as T3 Code never installs again on its own a version
-/// that did not apply, else an hour after the last try.
+/// that did not apply, else [`AGAIN`] after the last try.
 fn due(tried: &Value, here: &Value, there: &Value, now: u64) -> bool {
     if tried["here"] != *here || tried["there"] != *there {
         return true;
@@ -2236,7 +2237,7 @@ async fn lends(link: &agent_client::config::Link, hub: &crate::mcp::Hub, calls: 
         "desktop": crate::desktop::here(),
         "open": true,
         "files": true,
-        "voice": voice::helper().is_some(),
+        "voice": crate::voice::helper().is_some(),
         "servers": servers,
         "build": build(),
         "upgrade": link.upgrade,
@@ -3021,7 +3022,9 @@ fn releases(key: &str, link: &agent_client::config::Link, there: &Value) -> Stri
             " · the upgrade to match failed {at}: {}; `sonny upgrade` on the end behind tries again (output: {log})",
             tried["detail"].as_str().unwrap_or("no reason given")
         ),
-        _ => format!(" · upgraded {at}, still apart; tried again within the hour (output: {log})"),
+        _ => format!(
+            " · upgraded {at}, still apart; tried again within five minutes (output: {log})"
+        ),
     };
     said
 }
@@ -4005,23 +4008,24 @@ mod tests {
     }
 
     #[test]
-    fn an_upgrade_is_tried_once_for_a_pair_of_builds_and_again_an_hour_on_unless_it_failed() {
+    fn an_upgrade_is_tried_once_for_a_pair_of_builds_and_again_minutes_on_unless_it_failed() {
         let (here, there) = (
             built("0.10.4", None, "brew"),
             built("0.10.5", None, "tarball"),
         );
-        let hour = AGAIN.as_millis() as u64;
+        let again = AGAIN.as_millis() as u64;
         assert!(due(&Value::Null, &here, &there, 0));
         let tried =
             |ended: &str| json!({"here": here, "there": there, "at": 1_000, "ended": ended});
         // Running, or done with the builds still apart (Homebrew without
-        // the release yet): the same pair again in an hour.
+        // the release yet): the same pair again five minutes on.
+        assert_eq!(AGAIN, Duration::from_secs(5 * 60));
         for ended in ["running", "ok"] {
-            assert!(!due(&tried(ended), &here, &there, 1_000 + hour - 1));
-            assert!(due(&tried(ended), &here, &there, 1_000 + hour));
+            assert!(!due(&tried(ended), &here, &there, 1_000 + again - 1));
+            assert!(due(&tried(ended), &here, &there, 1_000 + again));
         }
         // Failed: never again on its own for that pair.
-        assert!(!due(&tried("failed"), &here, &there, 1_000 + 100 * hour));
+        assert!(!due(&tried("failed"), &here, &there, 1_000 + 100 * again));
         // Another build at either end is another pair.
         assert!(due(
             &tried("failed"),

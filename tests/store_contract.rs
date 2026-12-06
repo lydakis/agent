@@ -64,7 +64,8 @@ fn binding() -> Binding<'static> {
         profile: None,
     }
 }
-/// Compaction planning as a turn runs it: a catch-up walk goes in pieces.
+/// Compaction planning as a turn runs it: a catch-up walk goes in pieces,
+/// and a step that fits no other way is planned again stubbed.
 fn compaction_plan(
     db: &Database,
     name: &str,
@@ -72,14 +73,20 @@ fn compaction_plan(
     max_bytes: i64,
     max_items: i64,
 ) -> Result<Option<CompactionPlan>> {
-    match db.compaction_plan(name, keep, i64::MAX, max_bytes, max_items, false)? {
-        None => Ok(None),
-        Some(Planning::Plan(plan)) => Ok(Some(plan)),
-        Some(Planning::CatchUp(mut walk)) => {
-            while !walk.done() {
-                db.catch_up_piece(&mut walk, 16)?;
-            }
-            db.catch_up_plan(name, walk)
+    let mut stubbed = false;
+    loop {
+        let mut walk =
+            match db.compaction_plan(name, keep, i64::MAX, max_bytes, max_items, false, stubbed)? {
+                None => return Ok(None),
+                Some(Planning::Plan(plan)) => return Ok(Some(plan)),
+                Some(Planning::CatchUp(walk)) => walk,
+            };
+        while !walk.done() {
+            db.catch_up_piece(&mut walk, 16)?;
+        }
+        match db.catch_up_plan(name, walk) {
+            Err(error) if error.code == "compaction_span_limit" && !stubbed => stubbed = true,
+            planned => return planned,
         }
     }
 }
@@ -15938,6 +15945,7 @@ fn oversized_backlogs_are_summarized_oldest_first_in_bounded_spans() {
             Family::Responses,
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
+            false,
         )
         .unwrap();
         let request = bytes
@@ -16023,7 +16031,7 @@ fn catch_up_is_bounded_by_items_and_rejects_a_turn_larger_than_the_budget() {
     // The walk's pieces do not change the plan, whatever their size.
     for piece in [1, 7, 4096] {
         let Some(Planning::CatchUp(mut walk)) = db
-            .compaction_plan("Bob", 1, i64::MAX, i64::MAX, 16, false)
+            .compaction_plan("Bob", 1, i64::MAX, i64::MAX, 16, false, false)
             .unwrap()
         else {
             panic!("expected a catch-up walk");
@@ -16057,6 +16065,163 @@ fn catch_up_is_bounded_by_items_and_rejects_a_turn_larger_than_the_budget() {
             .len(),
         200
     );
+}
+
+#[test]
+fn catch_up_keeps_less_than_the_tail_target_rather_than_refuse() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    for n in 1..=100 {
+        converse(&mut db, "Bob", n);
+    }
+    // No step can leave a tail this large: the shortest step goes, which
+    // keeps the most, as Pi keeps less than its target when it must.
+    let plan = compaction_plan(&db, "Bob", i64::MAX, i64::MAX, 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.covered, (1, 1));
+    assert_eq!(plan.ids.len(), 2);
+    assert!(plan.catch_up && !plan.unread);
+    // A tail the step can leave is still left whole.
+    let tail = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+    let keep = tail.item_bytes - tail.sizes[..170].iter().map(|&s| i64::from(s)).sum::<i64>();
+    let plan = compaction_plan(&db, "Bob", keep, i64::MAX, 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.covered, (1, 7));
+}
+
+/// A round of `count` calls made together, each answered with `output`.
+fn parallel(db: &mut Database, turn: i64, tag: &str, count: usize, output: &str) {
+    let calls: Vec<ToolCall> = (0..count)
+        .map(|n| ToolCall {
+            custom: false,
+            name: "shell".into(),
+            call_id: format!("{tag}{n}"),
+            arguments: "{}".into(),
+            links: Default::default(),
+        })
+        .collect();
+    let items = calls
+        .iter()
+        .map(|call| {
+            let item = json!({"type":"function_call","call_id":call.call_id,"name":"shell","arguments":"{}"});
+            Bytes::from(serde_json::to_vec(&item).unwrap())
+        })
+        .collect();
+    db.append(turn, items, &calls, None).unwrap();
+    for call in &calls {
+        db.tool_start(turn, call, false, false).unwrap();
+        db.tool_finish(turn, &call.call_id, &result(output))
+            .unwrap();
+    }
+}
+
+/// A turn whose one round of six calls answered at length has no place
+/// to cut inside it, then `later` short turns.
+fn wide_turn(db: &mut Database, later: usize) {
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "wide task",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    parallel(db, turn, "c", 6, &lines(1, 400));
+    db.append(turn, vec![assistant("done")], &[], None).unwrap();
+    db.finish(turn, None).unwrap();
+    for n in 2..=later + 1 {
+        converse(db, "Bob", n);
+    }
+}
+
+#[test]
+fn a_round_larger_than_a_catch_up_step_goes_to_the_summarizer_as_stubs() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+    let round: i64 = window.sizes[..13].iter().map(|&s| i64::from(s)).sum();
+    // The step is smaller than the round's results, so before they go as
+    // stubs no step fits.
+    let max_bytes = round / 2;
+    let Some(Planning::CatchUp(mut walk)) = db
+        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false, false)
+        .unwrap()
+    else {
+        panic!("expected a catch-up walk");
+    };
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 16).unwrap();
+    }
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_span_limit"
+    );
+    let plan = compaction_plan(&db, "Bob", 1, max_bytes, 256)
+        .unwrap()
+        .unwrap();
+    assert!(plan.catch_up && !plan.unread);
+    assert_eq!(plan.covered.0, 1);
+    assert_eq!(plan.ids[..14], window.ids[..14]);
+    // Each result goes as its stub, and the sizes count them so.
+    let mut stubs = 0;
+    for (id, size) in plan.ids.iter().zip(&plan.sizes) {
+        let bytes = db.items_by_ids(&[*id], 0, plan.elided).unwrap();
+        assert_eq!(bytes.len(), *size as usize, "node {id}");
+        stubs += String::from_utf8_lossy(&bytes).contains("[tool result elided") as usize;
+    }
+    assert_eq!(stubs, 6);
+    let (head, tail) =
+        CompactionPlan::frame(Family::Responses, None, plan.summary_bytes, false).unwrap();
+    let sizes: i64 = plan.sizes.iter().map(|&s| i64::from(s)).sum();
+    assert!(sizes + plan.ids.len() as i64 - 1 + (head.len() + tail.len()) as i64 <= max_bytes);
+}
+
+#[test]
+fn a_round_too_large_even_as_stubs_goes_unread_up_to_the_next_turn() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+    // Eight items: the prompt and five calls fit beside the note and the
+    // request, but a call goes only with its result, so only the prompt is
+    // read; the round, its results and its reply are not.
+    let plan = compaction_plan(&db, "Bob", 1, i64::MAX, 8)
+        .unwrap()
+        .unwrap();
+    assert!(plan.catch_up && plan.unread);
+    assert_eq!(plan.ids, window.ids[..1]);
+    assert_eq!(plan.cut, window.ids[14]);
+    assert_eq!((plan.covered, plan.pinned), ((1, 1), None));
+    let (_, tail) =
+        CompactionPlan::frame(Family::Responses, None, plan.summary_bytes, true).unwrap();
+    let tail: Value = serde_json::from_slice(&[b"[", &tail[1..], b"]"].concat()).unwrap();
+    assert!(
+        tail[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[not shown: the rest of this turn")
+    );
+    // Recorded, the summary's cut starts the next turn.
+    db.compact(
+        "Bob",
+        &plan,
+        "summary of a part",
+        None,
+        0,
+        agent_runtime::store::ContextUsage {
+            bytes: 4096,
+            items: 8,
+        },
+        Value::Null,
+    )
+    .unwrap();
+    let after = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+    assert_eq!(after.ids.first(), Some(&window.ids[14]));
 }
 
 #[test]
@@ -17649,7 +17814,7 @@ fn a_catch_up_step_may_end_before_a_steer_that_follows_a_result() {
     let mut db = db();
     let (prompt, steered, calls) = steered_turn(&mut db);
     let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false, false)
         .unwrap()
     else {
         panic!("expected a catch-up walk");
@@ -17758,7 +17923,7 @@ fn a_catch_up_step_through_a_turn_of_messages_ends_between_two_of_them() {
         .unwrap();
     // Each further step at this head, as an overflow takes them.
     let again = |db: &Database| match db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, true)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, true, false)
         .unwrap()
     {
         None => None,
@@ -17986,7 +18151,7 @@ fn a_summary_span_is_sized_without_the_thinking_its_request_leaves_out() {
         assert_eq!(plan.catch_up, catch_up);
         assert!(plan.ids.len() >= 4);
         let (head, tail) =
-            CompactionPlan::frame(Family::Anthropic, None, plan.summary_bytes).unwrap();
+            CompactionPlan::frame(Family::Anthropic, None, plan.summary_bytes, false).unwrap();
         let sent = db.items_by_ids(&plan.ids, i64::MAX, 0).unwrap();
         assert!(!String::from_utf8_lossy(&sent).contains("\"thinking\""));
         assert!(head.len() + sent.len() + tail.len() <= 2048);
@@ -18006,7 +18171,7 @@ fn catch_up_steps(
 ) -> Vec<CompactionPlan> {
     let mut steps: Vec<CompactionPlan> = Vec::new();
     while let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false)
+        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false, false)
         .unwrap()
     {
         while !walk.done() {
@@ -18092,7 +18257,7 @@ fn catch_up_through_a_turn_larger_than_the_budget_cuts_at_its_rounds() {
     let mut first = Vec::new();
     for piece in [1, 7, 4096] {
         let Some(Planning::CatchUp(mut walk)) = db
-            .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false)
+            .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false, false)
             .unwrap()
         else {
             panic!("expected a catch-up walk");
@@ -18167,7 +18332,7 @@ fn catch_up_cuts_a_finished_turn_larger_than_the_budget_at_its_rounds() {
         converse(&mut db, "Bob", n);
     }
     let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false, false)
         .unwrap()
     else {
         panic!("expected a catch-up walk");
@@ -18202,7 +18367,7 @@ fn catch_up_cuts_a_finished_turn_larger_than_the_budget_at_its_rounds() {
     let mut n = 5;
     converse(&mut db, "Bob", n);
     while let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false, false)
         .unwrap()
     {
         while !walk.done() {
@@ -18619,7 +18784,7 @@ fn catch_up_steps_at_one_head_extend_the_summary_made_there() {
     let head = db.inspect("Bob").unwrap().head;
     let max_bytes = 8192;
     let plan = |db: &Database, again: bool| match db
-        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, again)
+        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, again, false)
         .unwrap()
     {
         None => None,
@@ -18707,7 +18872,7 @@ fn a_version_a_fork_sees_is_not_extended_under_it() {
         items: 256,
     };
     let plan = |db: &Database, again: bool| match db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, again)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, again, false)
         .unwrap()
     {
         None => None,

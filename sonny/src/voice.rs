@@ -846,12 +846,18 @@ pub fn error_notice(code: &str, detail: &str, host: &str, live: bool) -> String 
 }
 
 /// The helper: beside this Sonny's own program, as the release ships it,
-/// else on `PATH`.
-fn helper() -> Option<PathBuf> {
-    let beside = (crate::named::me().ok())
-        .and_then(|me| me.parent().map(|dir| dir.join(HELPER)))
-        .filter(|path| path.is_file());
-    beside.or_else(|| on_path(HELPER))
+/// else on `PATH`. The window and a link lending this machine's voice
+/// both find it here.
+pub(crate) fn helper() -> Option<PathBuf> {
+    (crate::named::me().ok().and_then(|me| beside(&me))).or_else(|| on_path(HELPER))
+}
+
+/// The helper beside the program `me` is, its links followed: Sonny is
+/// started through `bin/sonny`, a link into the release it ships with,
+/// and a companion through a name of its own.
+fn beside(me: &Path) -> Option<PathBuf> {
+    let me = std::fs::canonicalize(me).ok()?;
+    Some(me.parent()?.join(HELPER)).filter(|path| path.is_file())
 }
 
 fn on_path(program: &str) -> Option<PathBuf> {
@@ -863,6 +869,27 @@ fn on_path(program: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_helper_is_found_beside_the_program_sonny_is_started_through() {
+        let dir = temp("beside");
+        let release = dir.join("opt/sonny-0.12.3-darwin-aarch64/bin");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("names")).unwrap();
+        std::fs::write(release.join("sonny"), "").unwrap();
+        // `bin/sonny`, linked into the release as install.sh links it, and
+        // the tool host's name, a hard link, which a link lends from.
+        std::os::unix::fs::symlink(release.join("sonny"), dir.join("bin/sonny")).unwrap();
+        assert_eq!(beside(&dir.join("bin/sonny")), None);
+        std::fs::write(release.join(HELPER), "").unwrap();
+        let found = std::fs::canonicalize(release.join(HELPER)).unwrap();
+        assert_eq!(beside(&dir.join("bin/sonny")), Some(found.clone()));
+        assert_eq!(beside(&release.join("sonny")), Some(found));
+        std::fs::hard_link(release.join("sonny"), dir.join("names/sonny-tool-host")).unwrap();
+        assert_eq!(beside(&dir.join("names/sonny-tool-host")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("sonny-voice-{name}-{}", std::process::id()));
