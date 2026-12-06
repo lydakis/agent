@@ -1062,6 +1062,25 @@ impl Margin {
         }
     }
 
+    /// This margin's notes as a margin of their own that keeps no file:
+    /// what a catch-up brings up off the screen ([`Margin::caught_up`]).
+    pub fn copy(&self) -> Margin {
+        Margin {
+            kept: self.kept.clone(),
+            ..Margin::default()
+        }
+    }
+
+    /// The notes, and the calls and messages applied, as `copy` holds
+    /// them, brought up off the screen from a [`Margin::copy`] of this
+    /// one; whether the person closed the margin, and what its template
+    /// notes filled, stay as they are here.
+    pub fn caught_up(&mut self, copy: Margin) {
+        self.kept.notes = copy.kept.notes;
+        self.kept.seen = copy.kept.seen;
+        self.save();
+    }
+
     /// The notes that show another bot's: each note's id, the bot, and
     /// the note there.
     pub fn references(&self) -> Vec<(String, String, String)> {

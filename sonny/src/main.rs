@@ -5508,51 +5508,44 @@ async fn tell_upgrades(
 /// the message it answered, its turn and when it was written.
 type NoteCall = (String, Value, Option<i64>, Option<i64>, Option<i64>);
 
-/// What changes the margin, held while [`App::margin_beside`] reads what
-/// came before it.
+/// What changed the margin while [`App::margin_beside`] read what came
+/// before it: done at once, and done again, in order, on the margin as
+/// the read brings it up ([`App::margin_in`]).
 enum Held {
     Call(NoteCall),
     /// The person's message at a node, taking a note away.
     Closed(i64, String),
-    /// The output of a call the read may have seen start.
+    /// A note the person took away here.
+    Removed(String),
+    /// The output of a call the read may have seen start, done only then.
     Ended(NoteCall),
 }
 
 /// The margin's catch-up, read beside the window ([`App::margin_beside`]).
 struct MarginBehind {
     job: tokio::task::JoinHandle<Option<MarginRead>>,
-    /// What the page drawn and the events since did to the margin, in
-    /// order, done once the read is in.
     held: Vec<Held>,
     /// The page's newest node, which the margin is brought up to then.
     through: Option<i64>,
 }
 
-/// What changed the margin between where it was brought up to and the
-/// page drawn, oldest first ([`margin_read`]).
+/// The margin brought up off the screen ([`margin_read`]).
 struct MarginRead {
-    changes: Vec<Missed>,
+    margin: margin::Margin,
     /// The `margin` calls whose outputs it did not reach, by call id.
     calls: HashMap<String, Value>,
     /// The newest node read.
     last: Option<i64>,
 }
 
-/// One change [`margin_read`] found.
-enum Missed {
-    /// A `margin` call that ran: its id, arguments and when written.
-    Call(String, Value, Option<i64>),
-    /// The person's message at a node, taking a note away.
-    Closed(i64, String),
-}
-
-/// The margin's changes in `bot`'s history after node `through` and
-/// before the page that starts before `from`: only its `margin` calls that
-/// ran and the person's closes, oldest first, whatever the conversation
-/// shows. Read short, none.
+/// `margin`, a copy of the window's ([`margin::Margin::copy`]), brought up
+/// from node `through` of `bot`'s history to the page that starts before
+/// `from`: only its `margin` calls that ran and the person's closes are
+/// read, oldest first, whatever the conversation shows. Read short, none.
 async fn margin_read(
     client: &Client,
     bot: &str,
+    mut margin: margin::Margin,
     through: i64,
     mut from: Option<i64>,
 ) -> Option<MarginRead> {
@@ -5570,11 +5563,7 @@ async fn margin_read(
     }
     nodes.sort_unstable();
     nodes.dedup();
-    let mut read = MarginRead {
-        changes: Vec::new(),
-        calls: HashMap::new(),
-        last: nodes.last().copied(),
-    };
+    let mut calls = HashMap::new();
     for chunk in nodes.chunks(100) {
         let (items, short) = needs::items(client, bot, chunk).await;
         if short {
@@ -5584,32 +5573,35 @@ async fn margin_read(
             let id = item["call_id"].as_str().unwrap_or("").to_owned();
             match (item["type"].as_str(), item["role"].as_str()) {
                 (_, Some("user")) => {
-                    let said = text(&item);
-                    if margin::closed(&said).is_some() {
-                        read.changes.push(Missed::Closed(node, said));
+                    if let Some(closed) = margin::closed(&text(&item)) {
+                        margin.remove(closed, Some((node, &format!("m{node}"))));
                     }
                 }
                 (Some("function_call"), _) if item["name"] == margin::TOOL => {
                     let arguments = (item["arguments"].as_str())
                         .and_then(|a| serde_json::from_str(a).ok())
                         .unwrap_or(Value::Null);
-                    read.calls.insert(id, arguments);
+                    calls.insert(id, arguments);
                 }
                 (Some("function_call_output"), _) => {
-                    if let Some(arguments) = read.calls.remove(&id)
+                    if let Some(arguments) = calls.remove(&id)
                         && !output(&item).1
                         && denial(&item).is_none()
                         && !reactions::refused(&item)
                     {
                         let written = item["written_ms"].as_i64();
-                        read.changes.push(Missed::Call(id, arguments, written));
+                        margin.apply(&id, &arguments, None, None, written);
                     }
                 }
                 _ => {}
             }
         }
     }
-    Some(read)
+    Some(MarginRead {
+        margin,
+        calls,
+        last: nodes.last().copied(),
+    })
 }
 
 /// What [`App::open_beside`] read beside a window that drew without it.
@@ -11276,6 +11268,9 @@ impl App {
                 // again when it could not be told.
                 Wrote::NoteClosed(id, None) => {
                     self.margin.remove(&id, None);
+                    if let Some(behind) = &mut self.margin_behind {
+                        behind.held.push(Held::Removed(id.clone()));
+                    }
                     self.closing.insert(id);
                 }
                 Wrote::NoteClosed(_, Some(error)) => self.notice = Some(error),
@@ -13813,10 +13808,10 @@ impl App {
         written: Option<i64>,
     ) {
         let applied = self.note_taken(call, arguments.clone(), turn, written);
-        match &mut self.margin_behind {
-            Some(behind) => behind.held.push(Held::Call(applied)),
-            None => self.note_applied(applied),
+        if let Some(behind) = &mut self.margin_behind {
+            behind.held.push(Held::Call(applied.clone()));
         }
+        self.note_applied(applied);
     }
 
     /// A `margin` call as it is taken now: after the message being
@@ -13854,8 +13849,7 @@ impl App {
             return false;
         };
         if let Some(behind) = &mut self.margin_behind {
-            behind.held.push(Held::Closed(node, said.to_owned()));
-            return true;
+            behind.held.push(Held::Closed(node, id.to_owned()));
         }
         let key = format!("m{node}");
         if self.margin.holds(node) {
@@ -15160,36 +15154,31 @@ impl App {
     }
 
     /// The margin brought up from node `through` to the page of history
-    /// drawn, beside the window: what the page and the events after it do
-    /// to the margin is held ([`App::note_call`], [`App::note_closed`])
-    /// until the read is in, and done after it, in order
-    /// ([`App::margin_in`]).
+    /// drawn, off the screen and beside the window, which draws without
+    /// waiting on it; what changes the margin meanwhile is held to be done
+    /// again on the margin it brings ([`App::margin_in`]).
     fn margin_beside(&mut self, through: i64) {
         let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
-        let from = self.older;
+        let (margin, from) = (self.margin.copy(), self.older);
         let job = tokio::spawn(async move {
-            let read = margin_read(&client, &bot, through, from).await;
+            let read = margin_read(&client, &bot, margin, through, from).await;
             woken.notify_one();
             read
         });
-        match &mut self.margin_behind {
-            Some(behind) => {
-                behind.job.abort();
-                behind.job = job;
-            }
-            None => {
-                self.margin_behind = Some(MarginBehind {
-                    job,
-                    held: Vec::new(),
-                    through: None,
-                })
-            }
+        if let Some(behind) = self.margin_behind.take() {
+            behind.job.abort();
         }
+        self.margin_behind = Some(MarginBehind {
+            job,
+            held: Vec::new(),
+            through: None,
+        });
     }
 
-    /// [`App::margin_beside`]'s read, once in: the margin brought up to
-    /// the page drawn and what was held since done, as drawing them after
-    /// the read would have. Whether it came.
+    /// [`App::margin_beside`]'s read, once in: the margin it brought up
+    /// taken, what was held done again on it in order, and the margin
+    /// brought up to the page drawn. Read short, the margin stays as it
+    /// was drawn, and the next window reads it again. Whether it came.
     async fn margin_in(&mut self) -> bool {
         let Some(behind) = self
             .margin_behind
@@ -15197,27 +15186,23 @@ impl App {
         else {
             return false;
         };
-        // Read short, the margin stays where it was, and the next window
-        // reads it again; what was held is done all the same.
-        let (mut calls, mut last) = (HashMap::new(), None);
-        if let Ok(Some(read)) = behind.job.await {
-            for change in read.changes {
-                match change {
-                    Missed::Call(call, arguments, written) => {
-                        self.margin.apply(&call, &arguments, None, None, written);
-                    }
-                    Missed::Closed(node, said) => {
-                        self.note_closed(node, &said);
-                    }
-                }
-            }
-            (calls, last) = (read.calls, behind.through.or(read.last));
-        }
+        let Ok(Some(MarginRead {
+            margin,
+            mut calls,
+            last,
+        })) = behind.job.await
+        else {
+            return true;
+        };
+        self.margin.caught_up(margin);
         for held in behind.held {
             match held {
                 Held::Call(applied) => self.note_applied(applied),
-                Held::Closed(node, said) => {
-                    self.note_closed(node, &said);
+                Held::Closed(node, id) => {
+                    self.margin.remove(&id, Some((node, &format!("m{node}"))));
+                }
+                Held::Removed(id) => {
+                    self.margin.remove(&id, None);
                 }
                 // A note the read saw start ends on the page.
                 Held::Ended((call, _, after, turn, written)) => {
@@ -15227,7 +15212,7 @@ impl App {
                 }
             }
         }
-        if let Some(last) = last {
+        if let Some(last) = behind.through.or(last) {
             self.margin.advance(last);
         }
         true
@@ -48252,9 +48237,10 @@ mod tests {
 
     /// George 12-06: going to a lead whose history grew a lot since a
     /// window last showed it froze the screen while the margin caught up.
-    /// The newest page draws without waiting on that read; what the page
-    /// does to the margin waits for it, so the page's own change to a
-    /// note, newer than the catch-up's, is the one that stays.
+    /// The newest page draws without waiting on that read, its notes put
+    /// up as it draws; once the read is in they are done again after it,
+    /// so the page's own change to a note, newer than the catch-up's, is
+    /// the one that stays.
     #[tokio::test]
     async fn the_page_draws_before_the_margin_catches_up_and_its_notes_stay_newest() {
         let call = |id: &str, markdown: &str| {
@@ -48292,10 +48278,14 @@ mod tests {
         // The newest page read with the agent, as a window opens.
         let page = read_conversation(&app.client, "b", 0, false).await.unwrap();
         app.draw_since(page).await;
-        // Drawn, with the margin as it was until the read is in.
+        // Drawn, with the page's note, before the read is in.
         assert!(app.margin_behind.is_some());
         let body = |app: &App| app.margin.note("kept").map(|note| note.body.clone());
-        assert_eq!(body(&app), Some(margin::Body::Markdown("old".into())));
+        assert_eq!(
+            body(&app),
+            Some(margin::Body::Markdown("on the page".into()))
+        );
+        assert!(app.margin.note("gone").is_some());
         assert_eq!(app.margin.through(), Some(2));
         margin_landed(&mut app).await;
         assert_eq!(
@@ -48304,6 +48294,48 @@ mod tests {
         );
         assert!(app.margin.note("gone").is_none());
         assert_eq!(app.margin.through(), Some(10));
+    }
+
+    /// A note the person takes away while the margin catches up stays
+    /// away, though the catch-up read an older change to it.
+    #[tokio::test]
+    async fn a_note_taken_away_while_the_margin_catches_up_stays_away() {
+        let items = json!({
+            "3": {"type": "function_call", "call_id": "c3", "name": "margin",
+                "arguments": json!({"kind": "pinned", "id": "kept", "markdown": "before the page"}).to_string()},
+            "4": {"type": "function_call_output", "call_id": "c3", "output": "In the margin."},
+            "9": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+        });
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") if asked["min_node"].is_null() => {
+                json!({"nodes": [{"node": 9}], "next_from": 8})
+            }
+            Some("history_nodes") => {
+                json!({"nodes": (3..=8).rev().map(|node| json!({"node": node})).collect::<Vec<_>>(),
+                    "next_from": null})
+            }
+            _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
+                .map(|node| json!({"node": node, "item": items.get(node.to_string())
+                    .cloned().unwrap_or(json!({"type": "reasoning"}))}))
+                .collect::<Vec<_>>()}),
+        })
+        .await;
+        let mut app = app(client);
+        let post = json!({"kind": "pinned", "id": "kept", "title": "kept", "markdown": "old"});
+        app.margin.apply("c1", &post, None, None, None);
+        app.margin.advance(2);
+        let page = read_conversation(&app.client, "b", 0, false).await.unwrap();
+        app.draw_since(page).await;
+        assert!(app.margin_behind.is_some());
+        // Taken away here, the agent told, before the read is in.
+        let (sent, closed) = tokio::sync::oneshot::channel();
+        sent.send(Wrote::NoteClosed("kept".into(), None)).ok();
+        app.writes.push_back(closed);
+        app.wrote();
+        assert!(app.margin.note("kept").is_none());
+        margin_landed(&mut app).await;
+        assert!(app.margin.note("kept").is_none());
+        assert_eq!(app.margin.through(), Some(9));
     }
 
     #[tokio::test]
