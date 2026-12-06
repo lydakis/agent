@@ -3072,11 +3072,16 @@ impl Turn {
         accounting: &mut Accounting,
     ) -> Result<(Choice, Option<(&'a Window, usize, Strip, Bytes)>)> {
         let family = summarizer.family();
-        let span = view.window.as_ref().and_then(|window| {
-            let at = window.ids.binary_search(plan.ids.first()?).ok()?;
-            let span = at..at + plan.ids.len();
-            (window.ids.get(span.end - 1) == plan.ids.last()).then_some((window, span))
-        });
+        // A copy could not say that a part goes unread.
+        let span = view
+            .window
+            .as_ref()
+            .filter(|_| !plan.unread)
+            .and_then(|window| {
+                let at = window.ids.binary_search(plan.ids.first()?).ok()?;
+                let span = at..at + plan.ids.len();
+                (window.ids.get(span.end - 1) == plan.ids.last()).then_some((window, span))
+            });
         let Some((window, span)) = span else {
             return Ok((Choice::default(), None));
         };
@@ -3199,31 +3204,41 @@ impl Turn {
         again: bool,
     ) -> Result<Option<agent_runtime::store::CompactionPlan>> {
         use agent_runtime::store::Planning;
-        let bot = self.bot.clone();
-        let planning = self
-            .store
-            .read("compaction_plan", move |db| {
-                db.compaction_plan(&bot, keep, keep_items, max_bytes, max_items, again)
-            })
-            .await?;
-        let mut walk = match planning {
-            None => return Ok(None),
-            Some(Planning::Plan(plan)) => return Ok(Some(plan)),
-            Some(Planning::CatchUp(walk)) => walk,
-        };
-        while !walk.done() {
-            walk = self
+        // A step that fits no other way is planned again with every tool
+        // result as its stub.
+        let mut stubbed = false;
+        loop {
+            let bot = self.bot.clone();
+            let planning = self
                 .store
-                .read("catch_up_piece", move |db| {
-                    db.catch_up_piece(&mut walk, CATCH_UP_PIECE_NODES)?;
-                    Ok(walk)
+                .read("compaction_plan", move |db| {
+                    db.compaction_plan(&bot, keep, keep_items, max_bytes, max_items, again, stubbed)
                 })
                 .await?;
+            let mut walk = match planning {
+                None => return Ok(None),
+                Some(Planning::Plan(plan)) => return Ok(Some(plan)),
+                Some(Planning::CatchUp(walk)) => walk,
+            };
+            while !walk.done() {
+                walk = self
+                    .store
+                    .read("catch_up_piece", move |db| {
+                        db.catch_up_piece(&mut walk, CATCH_UP_PIECE_NODES)?;
+                        Ok(walk)
+                    })
+                    .await?;
+            }
+            let bot = self.bot.clone();
+            match self
+                .store
+                .read("catch_up_plan", move |db| db.catch_up_plan(&bot, walk))
+                .await
+            {
+                Err(error) if error.code == "compaction_span_limit" && !stubbed => stubbed = true,
+                planned => return planned,
+            }
         }
-        let bot = self.bot.clone();
-        self.store
-            .read("catch_up_plan", move |db| db.catch_up_plan(&bot, walk))
-            .await
     }
 
     /// Whether the bot's newest failed summary was refused on the summary
@@ -3346,6 +3361,7 @@ impl Turn {
             family,
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
+            plan.unread,
         )?;
         let total = own_items(family, plan)?.saturating_sub(stripped);
         let limit = self.summary_limit(family, &instructions, &reference)?;
@@ -9667,6 +9683,7 @@ fn own_items(
         family,
         plan.previous_summary.as_deref(),
         plan.summary_bytes,
+        plan.unread,
     )?;
     Ok(head.len()
         + plan.sizes.iter().map(|&size| size as usize).sum::<usize>()
