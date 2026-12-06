@@ -183,30 +183,10 @@ async fn scan_over(
     let (mut items, mut at, mut turn) = (Vec::new(), Vec::new(), Vec::new());
     for chunk in nodes.chunks(READ) {
         let (read, short) = self::items(client, bot, chunk).await;
-        // Newest first, as the nodes were asked for; each node's items
-        // newest first too.
-        let mut read = read.into_iter().peekable();
-        let mut fresh = Vec::new();
-        while let Some((node, item)) = read.next() {
-            let mut kept = vec![item];
-            while let Some((_, item)) = read.next_if(|(next, _)| *next == node) {
-                kept.push(item);
-            }
-            if let Some(&at) = turns.get(&node) {
-                for item in &mut kept {
-                    item["turn"] = json!(at);
-                }
-            }
-            if in_last.contains(&node) {
-                turn.extend(kept.iter().cloned());
-            }
-            at.extend(std::iter::repeat_n(node, kept.len()));
-            fresh.extend(kept.into_iter().rev());
-        }
         if short {
             return None;
         }
-        items.extend(fresh);
+        newest_first(read, &turns, &in_last, (&mut items, &mut at, &mut turn));
     }
     let ledger = ledger_of(&items, &at);
     let mut asks = crate::asks::opens(&items);
@@ -226,8 +206,37 @@ async fn scan_over(
         asks,
         itself: resolved_itself(&turn, bot),
         turn: last,
-        through: read_through(&ledger, last, nodes.iter().copied().max()),
+        through: read_through(&items, &at, last, nodes.iter().copied().max()),
     })
+}
+
+/// `read`, the items of nodes asked for newest first, put newest first
+/// in `items`, each node's items newest first too and marked with its
+/// turn, its node in `at`; those of the `last` turn's nodes kept in
+/// `turn` as read.
+fn newest_first(
+    read: Vec<(i64, Value)>,
+    turns: &HashMap<i64, i64>,
+    last: &HashSet<i64>,
+    (items, at, turn): (&mut Vec<Value>, &mut Vec<i64>, &mut Vec<Value>),
+) {
+    let mut read = read.into_iter().peekable();
+    while let Some((node, item)) = read.next() {
+        let mut kept = vec![item];
+        while let Some((_, item)) = read.next_if(|(next, _)| *next == node) {
+            kept.push(item);
+        }
+        if let Some(&of) = turns.get(&node) {
+            for item in &mut kept {
+                item["turn"] = json!(of);
+            }
+        }
+        if last.contains(&node) {
+            turn.extend(kept.iter().cloned());
+        }
+        at.extend(std::iter::repeat_n(node, kept.len()));
+        items.extend(kept.into_iter().rev());
+    }
 }
 
 /// The ledger of `items`, each marked with its turn, at the node `at`
@@ -240,15 +249,31 @@ fn ledger_of(items: &[Value], at: &[i64]) -> crate::asks::Ledger {
     ledger
 }
 
-/// How far the next scan may go on from: up to `newest`, but before a
-/// close in the `last` turn whose result is not written yet, so the next
-/// scan reads the close with its result. Older turns' results are written.
+/// How far the next scan may go on from: up to `newest`, but before an
+/// ask or a close in the `last` turn whose result is not written yet, so
+/// the next scan reads it with its result: whether a close was taken,
+/// what Sonny took an ask as. Older turns' results are written.
 fn read_through(
-    ledger: &crate::asks::Ledger,
+    items: &[Value],
+    at: &[i64],
     last: Option<i64>,
     newest: Option<i64>,
 ) -> Option<i64> {
-    match ledger.waiting(last) {
+    let result = |call: &Value| {
+        (items.iter()).any(|item| {
+            item["type"] == "function_call_output"
+                && item["turn"] == call["turn"]
+                && item["call_id"] == call["call_id"]
+        })
+    };
+    let waiting = (items.iter().zip(at))
+        .filter(|(item, _)| last.is_some() && item["turn"].as_i64() == last)
+        .filter(|(item, _)| item["type"] == "function_call")
+        .filter(|(item, _)| item["name"] == crate::asks::TOOL || item["name"] == crate::asks::CLOSE)
+        .filter(|(item, _)| !result(item))
+        .map(|(_, node)| *node)
+        .min();
+    match waiting {
         Some(node) => Some(node - 1),
         None => newest,
     }
@@ -293,25 +318,11 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
     let turns: HashMap<i64, i64> = (listed.iter())
         .filter_map(|n| Some((n["node"].as_i64()?, n["turn"].as_i64()?)))
         .collect();
-    // Newest first, each marked with its turn, as a scan reads them.
-    let (mut since, mut at) = (
-        Vec::with_capacity(read.len()),
-        Vec::with_capacity(read.len()),
-    );
-    let mut turn = Vec::new();
-    for (node, mut item) in read.into_iter().rev() {
-        if let Some(&of) = turns.get(&node) {
-            item["turn"] = json!(of);
-        }
-        if in_last.contains(&node) {
-            turn.push(item.clone());
-        }
-        since.push(item);
-        at.push(node);
-    }
-    turn.reverse();
+    let (mut since, mut at, mut turn) = (Vec::new(), Vec::new(), Vec::new());
+    newest_first(read, &turns, &in_last, (&mut since, &mut at, &mut turn));
     // What was open stays so unless the nodes since answer or close it, or
-    // say the call that asked it failed; what they ask is open after it.
+    // say the call that asked it failed, read again where they say more of
+    // it (what Sonny took it as); what they ask is open after it.
     let ledger = ledger_of(&since, &at);
     let failed: Vec<String> = (since.iter())
         .filter(|item| item["type"] == "function_call_output")
@@ -323,15 +334,17 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
             ))
         })
         .collect();
+    let mut fresh = crate::asks::opens(&since);
     let mut asks: Vec<crate::asks::Ask> = (was.asks.iter())
         .filter(|ask| !ledger.state(&ask.id).settled() && !failed.contains(&ask.id))
-        .cloned()
+        .map(
+            |ask| match fresh.iter().position(|again| again.id == ask.id) {
+                Some(at) => fresh.remove(at),
+                None => ask.clone(),
+            },
+        )
         .collect();
-    for ask in crate::asks::opens(&since) {
-        if !asks.iter().any(|open| open.id == ask.id) {
-            asks.push(ask);
-        }
-    }
+    asks.extend(fresh);
     Some(Seen {
         asks,
         itself: match in_last.is_empty() {
@@ -339,7 +352,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
             false => resolved_itself(&turn, bot),
         },
         turn: last,
-        through: read_through(&ledger, last, nodes.iter().copied().max()).or(Some(through)),
+        through: read_through(&since, &at, last, nodes.iter().copied().max()).or(Some(through)),
     })
 }
 
@@ -1154,6 +1167,28 @@ mod tests {
         let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
         assert!(was.asks.is_empty(), "{:?}", was.asks);
         assert_eq!(was.through, Some(history.lock().unwrap().len() as i64));
+        // Two asks at nodes of their own, the newer before its result:
+        // oldest first, as a whole read finds them, and once its result
+        // is written, the deadline Sonny set is read with it.
+        let asking = |question: &str| json!({"question": question, "options": [{"label": "Yes"}]});
+        add(501, call("a2", crate::asks::TOOL, asking("First?")));
+        add(501, output("a2"));
+        add(501, call("a3", crate::asks::TOOL, asking("Second?")));
+        let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
+        let whole = scan(&client, "p.lead", None).await.unwrap();
+        let questions = |seen: &Seen| -> Vec<String> {
+            seen.asks.iter().map(|ask| ask.question.clone()).collect()
+        };
+        assert_eq!(questions(&was), ["First?", "Second?"]);
+        assert_eq!(questions(&was), questions(&whole));
+        add(
+            501,
+            json!({"type": "function_call_output", "call_id": "a3",
+            "output": json!({"deadline_s": 1234}).to_string()}),
+        );
+        let was = scan_since(&client, "p.lead", None, &was).await.unwrap();
+        assert_eq!(questions(&was), ["First?", "Second?"]);
+        assert_eq!(was.asks[1].deadline, Some(1234));
     }
 
     #[tokio::test]

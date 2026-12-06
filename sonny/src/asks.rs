@@ -608,15 +608,6 @@ impl Ledger {
         Some(id)
     }
 
-    /// The first node of `turn` holding a close whose result is not read
-    /// yet: it settles nothing until its result is.
-    pub fn waiting(&self, turn: Option<i64>) -> Option<i64> {
-        (self.calls.iter())
-            .filter(|((of, _), _)| turn.is_some() && *of == turn)
-            .filter_map(|(_, close)| close.as_ref().map(|(node, _, _)| *node))
-            .min()
-    }
-
     /// Whether answers and closes of `id` are kept.
     fn wants(&self, id: &str) -> bool {
         self.only.as_deref().is_none_or(|only| only == id)
