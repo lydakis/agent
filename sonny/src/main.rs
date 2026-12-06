@@ -15180,10 +15180,16 @@ impl App {
         // since: it is read whole again.
         self.reactions_read.clear();
         let mut turns: HashMap<i64, i64> = HashMap::new();
-        let open: Vec<asks::Ask> = (self.asks.iter().chain(&self.unpinned))
+        // The open ones, and the cards a pick still answers: one the agent
+        // closed may have taken the person's answer from another window.
+        let cards = (self.cards.values().map(|(_, ask, _)| ask))
+            .filter(|ask| self.card_state(ask).takes_a_pick());
+        let mut open: Vec<asks::Ask> = (self.asks.iter().chain(&self.unpinned).chain(cards))
             .filter(|ask| ask.task.is_none())
             .cloned()
             .collect();
+        open.sort_by(|a, b| a.id.cmp(&b.id));
+        open.dedup_by(|a, b| a.id == b.id);
         for ask in open {
             let node = match ask.node {
                 Some(node) => Some(node),
@@ -36176,6 +36182,42 @@ mod tests {
             Some(&asks::State::Withdrawn("moot".into()))
         );
         assert!(app.asks.is_empty());
+    }
+
+    /// A question its agent closed, which the person then answered from
+    /// another window while this one was away, shows their answer once it
+    /// reconnects: its card still took a pick, so it is read again too.
+    #[tokio::test]
+    async fn a_closed_question_answered_while_the_window_was_away_shows_the_answer() {
+        let arguments = json!({"question": "Keep it?", "options": [{"label": "Yes"}]});
+        let asking = json!({"type": "function_call", "name": asks::TOOL, "call_id": "c1",
+            "arguments": arguments.to_string()});
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => json!({"nodes": [{"node": 6, "turn": 2}], "next_from": null}),
+            Some("history_items") => json!({"items": (asked["nodes"].as_array().unwrap().iter())
+                .map(|node| match node.as_i64() {
+                    Some(3) => json!({"node": 3, "item": asking,
+                        "relations": [asks::closed_relation("c1", 5, "moot"),
+                            asks::answer_relation("c1", 6, "Yes")]}),
+                    _ => json!({"node": node, "item": {"role": "assistant",
+                        "content": [{"type": "output_text", "text": "Noted."}]}}),
+                })
+                .collect::<Vec<_>>()}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client.clone());
+        let mut ask = asks::call(&asks::id(1, "c1"), &arguments).unwrap();
+        ask.node = Some(3);
+        app.cards.insert(ask.key(), (0, ask, false));
+        app.settled
+            .insert(asks::id(1, "c1"), asks::State::Withdrawn("moot".into()));
+        app.seen_node = 5;
+        app.history_after(5).await;
+        assert_eq!(
+            app.settled.get(&asks::id(1, "c1")),
+            Some(&asks::State::Answered("Yes".into()))
+        );
     }
 
     /// A reconnect's long gap, read a chunk ahead beside the loop, draws

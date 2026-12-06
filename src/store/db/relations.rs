@@ -171,6 +171,22 @@ fn call_node(
     Ok(None)
 }
 
+/// The turn that wrote the entry at `node`: the one whose first prompt
+/// it is or follows.
+fn written_by(conn: &Connection, node: i64) -> Result<Option<i64>> {
+    let mut read = conn.prepare_cached("SELECT parent,turn FROM nodes WHERE id=?")?;
+    let mut at = Some(node);
+    while let Some(node) = at {
+        let (parent, turn): (Option<i64>, Option<i64>) =
+            read.query_row([node], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if turn.is_some() {
+            return Ok(turn);
+        }
+        at = parent;
+    }
+    Ok(None)
+}
+
 /// The bots whose relations a bot reads, as a JSON array of `[bot, upto]`
 /// pairs: its own, all of them, and those of every bot it was forked
 /// from, up to the newest relation there was when it forked.
@@ -320,11 +336,20 @@ impl Database {
             self.must_hold(bot.head, node)?;
         }
         let tx = self.conn.savepoint()?;
-        let turn: Option<i64> = tx
-            .prepare_cached("SELECT turn FROM nodes WHERE id=?")?
-            .query_row([at], |r| r.get(0))?;
+        // The turn that wrote the entry: the one whose first prompt it
+        // follows, and the bot that ran it, a fork's source for one it
+        // inherited.
+        let turn = written_by(&tx, at)?;
+        let by: String = match turn {
+            Some(turn) => tx
+                .prepare_cached("SELECT bot FROM turns WHERE id=?")?
+                .query_row([turn], |r| r.get(0))
+                .optional()?
+                .unwrap_or_else(|| name.to_owned()),
+            None => name.to_owned(),
+        };
         let author: Option<String> = tx.prepare_cached(AUTHOR)?.query_row(
-            rusqlite::named_params! {":at": at, ":bot": name, ":turn": turn},
+            rusqlite::named_params! {":at": at, ":bot": by, ":turn": turn},
             |r| r.get(0),
         )?;
         let placed = Placed {
@@ -457,10 +482,10 @@ impl Database {
         Ok((on, more))
     }
 
-    /// The relations the steps of call `call_id` carry, by step: those
-    /// about the call's node and one of its steps, up to [`PER_ENTRY`] a
-    /// step. `from` is the newest node the call's answer may follow,
-    /// `turn` the turn that made it.
+    /// The relations steps `steps` of call `call_id` carry, by step:
+    /// those about the call's node and the step, up to [`PER_ENTRY`] a
+    /// step, read no further. `from` is the newest node the call's answer
+    /// may follow, `turn` the turn that made it.
     pub(super) fn relations_on_steps(
         &self,
         bot_id: i64,
@@ -468,23 +493,54 @@ impl Database {
         from: Option<i64>,
         turn: i64,
         call_id: &str,
+        steps: &[&str],
     ) -> Result<HashMap<String, Vec<Value>>> {
         let Some(node) = call_node(&self.conn, from, turn, call_id)? else {
             return Ok(HashMap::new());
         };
-        let (mut on, _) = self.relations_on(bot_id, head, &[node], usize::MAX)?;
+        let mut statement = self.conn.prepare_cached(
+            "WITH page(p) AS (SELECT value FROM json_each(?1)),
+             keys(p,k) AS (SELECT p,p FROM page
+                UNION ALL SELECT p,t.source FROM page JOIN translated t ON t.node=p
+                UNION ALL SELECT p,c.node FROM page JOIN translated t ON t.node=p
+                    JOIN translated c ON c.source=t.source AND c.node<>p
+                UNION ALL SELECT p,c.node FROM page JOIN translated c ON c.source=p)
+             SELECT r.call_id,r.id,r.kind,r.node,r.call_id,r.at,r.body,r.author,r.written_ms
+             FROM keys JOIN relations r ON r.node=keys.k
+             JOIN json_each(?2) room ON r.bot_id=json_extract(room.value,'$[0]')
+                AND r.id<=json_extract(room.value,'$[1]')
+             WHERE r.at IS NOT NULL AND r.call_id IN (SELECT value FROM json_each(?3))
+             ORDER BY r.call_id,r.id",
+        )?;
+        let rooms = rooms(&self.conn, bot_id)?;
+        let mut rows = statement.query(params![
+            json!([node]).to_string(),
+            rooms,
+            json!(steps).to_string()
+        ])?;
+        let mut held = HashMap::new();
         let mut by_step: HashMap<String, Vec<Value>> = HashMap::new();
-        let prefix = format!("{call_id}/");
-        for relation in on.remove(&node).unwrap_or_default() {
-            if let Some(step) = relation["call_id"]
-                .as_str()
-                .filter(|c| c.starts_with(&prefix))
+        while let Some(row) = rows.next()? {
+            let (step, at): (String, i64) = (row.get(0)?, row.get(5)?);
+            // A step with all it carries is read no further.
+            if by_step
+                .get(&step)
+                .is_some_and(|kept| kept.len() == PER_ENTRY)
             {
-                let kept = by_step.entry(step.to_owned()).or_default();
-                if kept.len() < PER_ENTRY {
-                    kept.push(relation);
-                }
+                continue;
             }
+            let seen = match held.get(&at) {
+                Some(seen) => *seen,
+                None => *held
+                    .entry(at)
+                    .or_insert(at == node || self.holds_entry(head, at)?),
+            };
+            if !seen {
+                continue;
+            }
+            let mut relation = view(row, 1)?;
+            relation["node"] = json!(node);
+            by_step.entry(step).or_default().push(relation);
         }
         Ok(by_step)
     }

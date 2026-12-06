@@ -27960,9 +27960,12 @@ fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
     std::fs::write(
         &kept,
         format!(
-            "{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n",
             row(1, node),
             row(2, node + 1000),
+            // Taken in from a message since deleted: its entries hold it.
+            json!({"id":3,"bot_id":1,"kind":"note","node":node,"call_id":null,"at":node,
+                "message":999,"body":null,"author":null,"request_id":null,"written_ms":5}),
             json!({"bot_id":99,"source":1,"node":node,"upto":2,"fork":true}),
             json!({"bot_id":2,"source":1,"node":node,"upto":5,"fork":true})
         ),
@@ -27980,8 +27983,13 @@ fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
             "{bot}"
         );
         let read = db.history_items(bot, &[node]).unwrap();
-        assert_eq!(read["items"][0]["relations"], listed["relations"], "{bot}");
+        assert_eq!(
+            read["items"][0]["relations"][0], listed["relations"][0],
+            "{bot}"
+        );
     }
+    let noted = db.relations("Bob", &["note".to_owned()], None, 64).unwrap();
+    assert_eq!(noted["relations"].as_array().unwrap().len(), 1, "{noted}");
     // The next relation is numbered past what Copy reads.
     let next: i64 = Connection::open(&path)
         .unwrap()

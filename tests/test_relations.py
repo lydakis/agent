@@ -207,11 +207,16 @@ class RelationTests(ModelFixture):
         outside = client.request('relate', bot='Lead', at=999_999, request_id='backfill-2', kind='answer',
                                  target={'node': call['node']})
         self.assertEqual(outside['error'], 'item_not_in_bot_history')
-        # On the model's own item, it is the bot's own.
+        # On the model's own item, it is the turn's that wrote it.
         mine = client.request('relate', bot='Lead', at=call['node'], request_id='backfill-3', kind='closed',
                               target={'node': call['node'], 'call_id': 'script-0'})['result']['relation']
-        self.assertEqual(mine['by'], {'from': {'bot': 'Lead', 'turn': None}})
+        self.assertEqual(mine['by'], {'from': {'bot': 'Lead', 'turn': turn}})
         self.assertEqual([k for k, _, _ in said(call_entry(client, 'Lead', 'script-0'))], ['opened', 'answer', 'closed'])
+        # A fork's relation on an entry it inherited names its source's turn.
+        self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
+        theirs = client.request('relate', bot='Copy', at=call['node'], request_id='backfill-4', kind='note',
+                                target={'node': call['node']})['result']['relation']
+        self.assertEqual(theirs['by'], {'from': {'bot': 'Lead', 'turn': turn}})
 
     def test_a_script_s_step_relates_to_itself_before_and_after_its_call_ends(self):
         client = self.client('echo')

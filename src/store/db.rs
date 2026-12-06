@@ -20599,31 +20599,49 @@ impl Database {
                     ))
                 },
             )?;
+            // The page as its own bytes bound it, then what the history
+            // holds said of each of its steps, which counts too.
             let mut bytes = 0;
-            // What the history holds said of each step, read with the first.
-            let mut related = None;
+            let mut read: Vec<(Value, usize)> = Vec::new();
             for row in rows {
                 let (id, step, tool, arguments, output, failed) = row?;
-                if steps.len() >= limit.clamp(1, 1000) {
-                    next = steps.last().map(|step: &Value| step["id"].clone());
+                if read.len() >= limit.clamp(1, 1000) {
+                    next = read.last().map(|(step, _)| step["id"].clone());
                     break;
                 }
-                let related = match &mut related {
-                    Some(related) => related,
-                    None => {
-                        let from = match at {
-                            StepsOf::Node(node) => Some(node),
-                            StepsOf::Turn(_) => head,
-                        };
-                        related
-                            .insert(self.relations_on_steps(bot.bot_id, head, from, turn, call_id)?)
-                    }
-                };
-                let relations = related.remove(&step);
                 let size = step.len()
                     + tool.len()
                     + arguments.len()
-                    + output.as_ref().map_or(0, String::len)
+                    + output.as_ref().map_or(0, String::len);
+                if !read.is_empty() && bytes + size > 768 * 1024 {
+                    next = read.last().map(|(step, _)| step["id"].clone());
+                    break;
+                }
+                bytes += size;
+                let mut kept = json!({"id":id,"call_id":step,"name":tool,"arguments":arguments});
+                if let Some(output) = output {
+                    kept["output"] = json!(output);
+                    kept["failed"] = json!(failed.unwrap_or(false));
+                }
+                read.push((kept, size));
+            }
+            let from = match at {
+                StepsOf::Node(node) => Some(node),
+                StepsOf::Turn(_) => head,
+            };
+            let named: Vec<&str> = (read.iter())
+                .filter_map(|(step, _)| step["call_id"].as_str())
+                .collect();
+            let mut related = match named.is_empty() {
+                true => HashMap::new(),
+                false => self.relations_on_steps(bot.bot_id, head, from, turn, call_id, &named)?,
+            };
+            let mut bytes = 0;
+            for (mut kept, size) in read {
+                let relations = kept["call_id"]
+                    .as_str()
+                    .and_then(|step| related.remove(step));
+                let size = size
                     + match &relations {
                         Some(relations) => serde_json::to_vec(relations)?.len(),
                         None => 0,
@@ -20633,11 +20651,6 @@ impl Database {
                     break;
                 }
                 bytes += size;
-                let mut kept = json!({"id":id,"call_id":step,"name":tool,"arguments":arguments});
-                if let Some(output) = output {
-                    kept["output"] = json!(output);
-                    kept["failed"] = json!(failed.unwrap_or(false));
-                }
                 if let Some(relations) = relations {
                     kept["relations"] = json!(relations);
                 }
@@ -25639,7 +25652,8 @@ fn migrate_relations(conn: &Connection) -> Result<()> {
 }
 
 /// The relations and forks `kept`, a way back's file of them, put back:
-/// those whose entries the store still holds.
+/// those whose entries the store still holds, and those still waiting on
+/// a message, whose message it does.
 fn relations_kept(conn: &Connection, kept: &str) -> Result<()> {
     let mut relation = conn.prepare(
         "INSERT OR IGNORE INTO relations(id,bot_id,kind,node,call_id,at,message,body,author,
@@ -25647,7 +25661,7 @@ fn relations_kept(conn: &Connection, kept: &str) -> Result<()> {
          SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11
          WHERE EXISTS(SELECT 1 FROM nodes WHERE id=?4)
            AND (?6 IS NULL OR EXISTS(SELECT 1 FROM nodes WHERE id=?6))
-           AND (?7 IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=?7))",
+           AND (?6 IS NOT NULL OR EXISTS(SELECT 1 FROM messages WHERE id=?7))",
     )?;
     let mut fork = conn.prepare(
         "INSERT OR IGNORE INTO forks(bot_id,source,node,upto)
