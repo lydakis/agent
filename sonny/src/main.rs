@@ -5527,6 +5527,8 @@ struct MarginBehind {
     held: Vec<Held>,
     /// The page's newest node, which the margin is brought up to then.
     through: Option<i64>,
+    /// The page's oldest node: the read covers what came before it.
+    first: i64,
 }
 
 /// The margin brought up off the screen ([`margin_read`]).
@@ -13848,12 +13850,15 @@ impl App {
         let Some(id) = margin::closed(said) else {
             return false;
         };
-        if let Some(behind) = &mut self.margin_behind {
-            behind.held.push(Held::Closed(node, id.to_owned()));
-        }
         let key = format!("m{node}");
         if self.margin.holds(node) {
             return true;
+        }
+        // One the read covers is the read's to take away.
+        if let Some(behind) = &mut self.margin_behind
+            && node >= behind.first
+        {
+            behind.held.push(Held::Closed(node, id.to_owned()));
         }
         match self.closing.remove(id) {
             true => self.margin.applied(&key),
@@ -15113,7 +15118,7 @@ impl App {
             && let (Some(through), Some(&first)) = (self.margin.through(), nodes.first())
             && first > through + 1
         {
-            self.margin_beside(through);
+            self.margin_beside(through, first);
         }
         // Drawn from the start (attaching, or a repaint), the bot's
         // reactions are read again with the rest; after a gap, those it
@@ -15157,7 +15162,7 @@ impl App {
     /// drawn, off the screen and beside the window, which draws without
     /// waiting on it; what changes the margin meanwhile is held to be done
     /// again on the margin it brings ([`App::margin_in`]).
-    fn margin_beside(&mut self, through: i64) {
+    fn margin_beside(&mut self, through: i64, first: i64) {
         let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
         let (margin, from) = (self.margin.copy(), self.older);
         let job = tokio::spawn(async move {
@@ -15168,10 +15173,12 @@ impl App {
         if let Some(behind) = self.margin_behind.take() {
             behind.job.abort();
         }
+        self.margin.catching_up();
         self.margin_behind = Some(MarginBehind {
             job,
             held: Vec::new(),
             through: None,
+            first,
         });
     }
 
@@ -48336,6 +48343,25 @@ mod tests {
         margin_landed(&mut app).await;
         assert!(app.margin.note("kept").is_none());
         assert_eq!(app.margin.through(), Some(9));
+    }
+
+    /// Scrolled into older history while the margin catches up, a close
+    /// the catch-up reads, or one the margin held already, is not done
+    /// again once it lands: the note put up again after it would go.
+    #[tokio::test]
+    async fn an_older_close_drawn_while_the_margin_catches_up_is_not_done_again() {
+        let client =
+            daemon_answering(|_| json!({"nodes": [], "items": [], "next_from": null})).await;
+        let mut app = app(client);
+        app.margin.advance(2);
+        app.margin_beside(2, 9);
+        for node in [1, 5] {
+            assert!(app.note_closed(node, &margin::closed_message("n")));
+        }
+        assert!(app.margin_behind.as_ref().unwrap().held.is_empty());
+        // One on the page, or newer, is done again.
+        assert!(app.note_closed(9, &margin::closed_message("n")));
+        assert_eq!(app.margin_behind.as_ref().unwrap().held.len(), 1);
     }
 
     #[tokio::test]

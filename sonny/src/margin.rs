@@ -1032,6 +1032,9 @@ pub struct Margin {
     /// Template notes as last filled, by note id; the person's own by
     /// `~NAME`.
     watch: crate::live::Watch,
+    /// The notes as kept before a catch-up began beside the window
+    /// ([`Margin::catching_up`]): what the file keeps until it lands.
+    behind: Option<Kept>,
 }
 
 /// The number a note's pin goes by on the screen: its call's, the same
@@ -1066,8 +1069,18 @@ impl Margin {
     /// what a catch-up brings up off the screen ([`Margin::caught_up`]).
     pub fn copy(&self) -> Margin {
         Margin {
-            kept: self.kept.clone(),
+            kept: self.behind.as_ref().unwrap_or(&self.kept).clone(),
             ..Margin::default()
+        }
+    }
+
+    /// A catch-up begun beside the window: what changes here from now
+    /// shows, but the file keeps the notes as they were until
+    /// [`Margin::caught_up`], so a window gone before it lands leaves
+    /// the next one to read the same again.
+    pub fn catching_up(&mut self) {
+        if self.behind.is_none() {
+            self.behind = Some(self.kept.clone());
         }
     }
 
@@ -1078,6 +1091,8 @@ impl Margin {
     pub fn caught_up(&mut self, copy: Margin) {
         self.kept.notes = copy.kept.notes;
         self.kept.seen = copy.kept.seen;
+        self.posted += copy.posted;
+        self.behind = None;
         self.save();
     }
 
@@ -1373,7 +1388,16 @@ impl Margin {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            let json = serde_json::to_vec(&self.kept.json()).map_err(std::io::Error::other)?;
+            let json = match &self.behind {
+                Some(base) => Kept {
+                    closed: self.kept.closed,
+                    filled: self.kept.filled.clone(),
+                    ..base.clone()
+                }
+                .json(),
+                None => self.kept.json(),
+            };
+            let json = serde_json::to_vec(&json).map_err(std::io::Error::other)?;
             let next = file.with_extension("json.next");
             std::fs::write(&next, json)?;
             std::fs::rename(&next, file)
@@ -2149,6 +2173,54 @@ mod tests {
         again.kept.notes.clear();
         drawn(&mut again, Path::new("/"));
         assert!(again.kept.filled.is_empty());
+    }
+
+    /// While a catch-up runs beside the window, what changes here shows
+    /// but is not kept: a window gone before it lands leaves the next
+    /// one to read the same again, the page's newer calls not counted
+    /// applied before the older ones in the gap. Once it lands, the
+    /// notes it brought are kept, and counted posted so a closed margin
+    /// opens on them.
+    #[test]
+    fn a_margin_catching_up_keeps_what_it_was_until_the_catch_up_lands() {
+        let file = std::env::temp_dir().join(format!(
+            "sonny-margin-catching-up-{}.json",
+            std::process::id()
+        ));
+        let kept = || Kept::read(&serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap());
+        let post = |markdown: &str| json!({"kind": "pinned", "id": "n", "markdown": markdown});
+        let mut margin = Margin {
+            file: Some(file.clone()),
+            ..Margin::default()
+        };
+        margin.apply("c1", &post("old"), None, None, None);
+        margin.advance(2);
+        margin.close(true);
+        margin.catching_up();
+        let mut copy = margin.copy();
+        // The page's newer call, shown at once; the person opens the
+        // margin and closes it again.
+        margin.apply("c9", &post("page"), None, None, None);
+        margin.close(false);
+        margin.close(true);
+        let file_now = kept();
+        assert!(!file_now.seen.contains(&"c9".to_owned()));
+        assert_eq!(file_now.through, Some(2));
+        assert!(file_now.closed);
+        // The gap's call, read beside the window.
+        let posted = margin.posted();
+        copy.apply("c5", &post("gap"), None, None, None);
+        margin.caught_up(copy);
+        assert!(margin.posted() > posted);
+        margin.apply("c9", &post("page"), None, None, None);
+        margin.advance(10);
+        let file_now = kept();
+        assert!(
+            file_now.seen.contains(&"c5".to_owned()) && file_now.seen.contains(&"c9".to_owned())
+        );
+        assert_eq!(file_now.through, Some(10));
+        assert!(matches!(&file_now.notes[0].body, Body::Markdown(m) if m == "page"));
+        std::fs::remove_file(&file).ok();
     }
 
     #[test]
