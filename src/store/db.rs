@@ -6116,20 +6116,7 @@ impl Database {
         let Some(stored) = stored else {
             return Ok(ToolList::default());
         };
-        let list = tool_list(conn, &stored)?;
-        // Tools every generation takes pass on as they are: the same list.
-        if list
-            .iter()
-            .all(|tool| tool.inherit == crate::tools::Inherit::All)
-        {
-            return Ok(list);
-        }
-        let mut declared = list.to_vec();
-        declared.retain(|tool| tool.inherit.passes());
-        for tool in &mut declared {
-            tool.inherit = tool.inherit.passed();
-        }
-        ToolList::new(declared)
+        tool_list(conn, &stored)?.passed_on()
     }
     /// What the creating bot chose of the client tools, which a bot it
     /// creates takes unless its own client chooses: the sets it follows
@@ -6166,11 +6153,7 @@ impl Database {
             conn.query_row("SELECT tool_choice FROM bots WHERE id=?", [id], |r| {
                 r.get(0)
             })?;
-        let mut choice = Choice::from_stored(stored.as_deref())?;
-        choice
-            .sets
-            .retain(|name| sets.get(name).is_none_or(|set| set.inherit));
-        Ok(choice)
+        Ok(Choice::from_stored(stored.as_deref())?.passed_on(sets))
     }
     /// The bot holding identity `id`, whatever it is named.
     pub fn inspect_id(&self, id: i64) -> Result<Bot> {

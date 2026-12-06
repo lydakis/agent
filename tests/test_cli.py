@@ -1379,6 +1379,23 @@ class SocketAndCliTests(ModelFixture):
         own = [gate for gate in gates if gate['tag'] == 'manual']
         self.assertEqual([(gate['tools'], gate.get('sets')) for gate in own], [([], ['s.later'])], gates)
 
+    def test_tools_names_its_maker_s_own_tool_where_a_set_it_keeps_has_one_so_named(self):
+        """--tools names what its maker passes on as the daemon says: an
+        own tool that takes the place of a set's it keeps passes on."""
+        self.agent('run', *self.common, '--new', '--bot', 'p.first', 'hello')
+        control = Connection(self.socket)
+        self.addCleanup(control.close)
+        tool = {'name': 'new_project', 'description': 'New.', 'parameters': {'type': 'object'}}
+        self.assertIn('result', control.request('declare_set', set='s.lead', tools=[tool], inherit=False))
+        made = control.request('create', bot='p.lead', workspace=str(self.path), model='openai/synthetic-model',
+                               tools=['echo'], sets=['s.lead'], declare=[{**tool, 'description': 'Its own.'}])
+        self.assertIn('result', made, made)
+        self.assertEqual(control.request('inspect', bot='p.lead')['result']['passes'], ['new_project'])
+        self.agent('run', *self.common[:6], '--tools', 'echo,new_project', '--new', '--created-by', 'p.lead',
+                   '--bot', 'p.own', '--detach', 'hi')
+        own = control.request('inspect', bot='p.own')['result']
+        self.assertEqual((own['tools'], [t['description'] for t in own['declared']]), (['echo'], ['Its own.']))
+
     def test_a_client_makes_a_bot_for_another_while_the_prompt_stays_its_own(self):
         # As Sonny's /new starts a task for the lead in its window: the task
         # is the lead's, by its id, and what it was told has no bot author.

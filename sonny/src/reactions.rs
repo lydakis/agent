@@ -142,21 +142,15 @@ impl Reactions {
     }
 }
 
-/// The reactions on the reply at `node` of `bot`, read from the daemon:
-/// those its entry carries, or, past what an entry carries, every one
-/// the bot's history holds about it.
+/// The relations on the reply at `node` of `bot`, read from the daemon:
+/// its reactions among them.
 pub async fn of_reply(client: &Client, bot: &str, node: i64) -> Result<Vec<Value>, String> {
-    let read = (client
-        .request("history_items", json!({"bot": bot, "nodes": [node]}))
-        .await)
+    let read = (crate::history_items(client, json!({"bot": bot, "nodes": [node]})).await)
         .map_err(|e| e.to_string())?;
-    let entry = &read["items"][0];
-    if entry["relations_more"] != true {
-        return Ok(entry["relations"].as_array().cloned().unwrap_or_default());
-    }
-    let mut listed = self::listed(client, bot).await?;
-    listed.retain(|relation| relation["node"] == node);
-    Ok(listed)
+    Ok(read["items"][0]["relations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default())
 }
 
 /// Every reaction `bot`'s history holds.

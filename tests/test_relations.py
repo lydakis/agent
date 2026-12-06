@@ -152,6 +152,47 @@ class RelationTests(ModelFixture):
                               before=page['next_before'])['result']
         self.assertEqual(([r['body']['n'] for r in rest['relations']], rest['next_before']), ([0], None))
 
+    def test_an_entry_past_what_it_carries_is_listed_whole_by_its_node(self):
+        client, turn, call = self.asked()
+        prompt = entries(client, 'Lead')[0]
+        client.request('relate', bot='Lead', at=call['node'], request_id='p', kind='note',
+                       target={'node': prompt['node']})
+        for n in range(70):
+            client.request('relate', bot='Lead', at=call['node'], request_id=f'n{n}', kind='note',
+                           target={'node': call['node']}, body={'n': n})
+        call = call_entry(client, 'Lead', 'script-0')
+        self.assertEqual((len(call['relations']), call.get('relations_more')), (64, True))
+        # Its own, newest first, a page at a time, and no other entry's.
+        page = client.request('relations', bot='Lead', kinds=['note', 'opened'], node=call['node'],
+                              limit=40)['result']
+        rest = client.request('relations', bot='Lead', kinds=['note', 'opened'], node=call['node'],
+                              before=page['next_before'], limit=40)['result']
+        listed = page['relations'] + rest['relations']
+        self.assertIsNone(rest['next_before'])
+        self.assertEqual([r.get('body', {}).get('n') for r in listed], [*range(69, -1, -1), None])
+        self.assertEqual({r['node'] for r in listed}, {call['node']})
+        self.assertEqual(listed[::-1][:64], call['relations'])
+
+    def test_target_pages_ignore_newer_reactions_on_other_replies(self):
+        client, _, call = self.asked()
+        node = call['node']
+        other = next(e['node'] for e in entries(client, 'Lead') if e['node'] != node)
+        for target, count in ((node, 65), (other, 80)):
+            for n in range(count):
+                write = client.request('relate', bot='Lead', at=target, kind='reaction',
+                                       target={'node': target}, request_id=f'r-{target}-{n}',
+                                       body={'key': str(n)})
+                self.assertIn('result', write)
+        item = client.request('history_items', bot='Lead', nodes=[node])['result']['items'][0]
+        self.assertTrue(item['relations_more'])
+        query = dict(bot='Lead', kinds=['reaction'], node=node, limit=64)
+        page = client.request('relations', **query)['result']
+        rest = client.request('relations', before=page['next_before'], **query)['result']
+        self.assertEqual([len(page['relations']), len(rest['relations'])], [64, 1])
+        self.assertIsNone(rest['next_before'])
+        self.assertEqual([(r['node'], r['body']['key']) for r in page['relations'] + rest['relations']],
+                         [(node, str(n)) for n in reversed(range(65))])
+
     def test_a_message_no_turn_took_in_relates_nothing(self):
         client, turn, call = self.asked()
         # Attached to a call the idle bot has not made: not read, so not
@@ -321,6 +362,9 @@ class RelationSwitchTests(unittest.TestCase):
             self.assertIn('reaction', [r['kind'] for r in first.get('relations', [])], (model, first))
             listed = client.request('relations', bot='Bob', kinds=['reaction'])['result']['relations']
             self.assertEqual(len(listed), 1, model)
+            # Listed by the entry as this side holds it, too.
+            by_node = client.request('relations', bot='Bob', kinds=['reaction'], node=first['node'])
+            self.assertEqual(by_node['result']['relations'], listed, model)
             # Each names the entry as this side of the switch holds it.
             [bundled] = [r for r in first['relations'] if r['kind'] == 'reaction']
             self.assertEqual((bundled['node'], listed[0]['node']), (first['node'], first['node']), model)

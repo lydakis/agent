@@ -512,7 +512,9 @@ enum Command {
         bot_id: Option<i64>,
     },
     /// A bot's whole record: what `bots` lists plus its instructions and
-    /// settings. A read; nothing about the bot changes.
+    /// settings, and `passes`, the client tools a bot it makes may have,
+    /// by name, before that bot's own `select`. A read; nothing about the
+    /// bot changes.
     Inspect {
         bot: String,
         /// The identity `bot` must hold; another is `bot_not_found`.
@@ -1035,11 +1037,12 @@ enum Command {
         target: Target,
         body: Option<Value>,
     },
-    /// The relations of `kinds` the bot's history holds, newest first. A
-    /// read.
+    /// The relations of `kinds` the bot's history holds, newest first:
+    /// all of them, or those about the entry at `node`. A read.
     Relations {
         bot: String,
         kinds: Vec<String>,
+        node: Option<i64>,
         before: Option<i64>,
         limit: Option<usize>,
     },
@@ -7766,7 +7769,10 @@ impl Service {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
                     (reader.read("inspect", move |db| {
-                        Ok(serde_json::to_value(db.inspect_held(&bot, bot_id)?)?)
+                        let held = db.inspect_held(&bot, bot_id)?;
+                        let mut record = serde_json::to_value(&held)?;
+                        record["passes"] = json!(held.choice.passed_names(&held.sets, &held.own));
+                        Ok(record)
                     }))
                     .await
                 })
@@ -8970,6 +8976,7 @@ impl Service {
             Command::Relations {
                 bot,
                 kinds,
+                node,
                 before,
                 limit,
             } => {
@@ -8977,7 +8984,7 @@ impl Service {
                 self.observe(session, output, id, async move {
                     reader
                         .read("relations", move |db| {
-                            db.relations(&bot, &kinds, before, limit.unwrap_or(64))
+                            db.relations(&bot, &kinds, node, before, limit.unwrap_or(64))
                         })
                         .await
                 })

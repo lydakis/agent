@@ -518,13 +518,8 @@ pub fn related_to(entry: &Value, item: &mut Value) {
         })
         .cloned()
         .collect();
-    // More than the entry carries: read whole where it matters.
-    let more = call.is_none() && entry["relations_more"] == true;
     if !about.is_empty() {
         item["relations"] = Value::Array(about);
-    }
-    if more {
-        item["relations_more"] = json!(true);
     }
 }
 
@@ -4345,6 +4340,34 @@ mod tests {
         // A step of the person's waits for them.
         let step = json!({"question": "Sign in?", "why": "w", "one_way": false});
         assert!(waits(step, json!({"if_unanswered": "wait"})).await);
+    }
+
+    /// An answer past the relations its call's entry carries is read by
+    /// the call's node, so the ask stands answered.
+    #[tokio::test]
+    async fn an_answer_past_what_the_call_s_entry_carries_settles_the_ask() {
+        let carried: Vec<Value> = (1..=64)
+            .map(|id| json!({"id": id, "kind": "note", "node": 1, "call_id": "c1", "at": 1}))
+            .collect();
+        let call = json!({"node": 1, "relations": carried, "relations_more": true,
+            "item": {"type": "function_call", "call_id": "c1", "name": TOOL,
+                "arguments": json!({"question": "Ship?"}).to_string()}});
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => json!({"nodes": [{"node": 1, "turn": 4}], "next_from": null}),
+            Some("history_items") => json!({"items": [call.clone()]}),
+            Some("relations") => {
+                assert_eq!(asked["node"], 1);
+                json!({"relations": [{"id": 65, "kind": ANSWERED, "node": 1, "call_id": "c1",
+                    "at": 3, "body": {"words": "Yes"}}], "next_before": null})
+            }
+            op => panic!("unexpected {op:?}"),
+        })
+        .await;
+        let (_, state) = standing(&client, "shop.w.1", 4, "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state, State::Answered("Yes".into()));
     }
 
     /// A question a script asked while it still runs, which no node names
