@@ -186,10 +186,26 @@ pub async fn backfill(client: &Client, home: &Path, store: &Path) -> bool {
             continue;
         };
         let file = home.join(format!(".agent/sonny/reactions/{}.json", key(store, id)));
-        let Some(kept) = std::fs::read(&file).ok() else {
-            continue;
+        let kept = match std::fs::read(&file) {
+            Ok(kept) => kept,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // Read again on the next start.
+            Err(error) => {
+                crate::lookout::say(json!({"event": "reaction_import_failed", "bot": name,
+                    "file": file, "error": error.to_string()}));
+                whole = false;
+                continue;
+            }
         };
-        let kept: BTreeMap<i64, Vec<String>> = serde_json::from_slice(&kept).unwrap_or_default();
+        // A file that does not parse never will: said once, not read again.
+        let kept: BTreeMap<i64, Vec<String>> = match serde_json::from_slice(&kept) {
+            Ok(kept) => kept,
+            Err(error) => {
+                crate::lookout::say(json!({"event": "reaction_import_failed", "bot": name,
+                    "file": file, "error": error.to_string()}));
+                continue;
+            }
+        };
         for (node, on) in kept {
             for emoji in on {
                 // FNV-1a of the emoji: its request ID says what it puts on.
@@ -805,6 +821,14 @@ mod tests {
         // Run again, the same requests: the daemon writes nothing new.
         assert!(backfill(&client, &home, store).await);
         assert_eq!(taken(), first);
+        // A file that cannot be read is read again on the next start; one
+        // that does not parse is said once and counted done.
+        let file = dir.join(format!("{}.json", key(store, 4)));
+        std::fs::create_dir(&file).unwrap();
+        assert!(!backfill(&client, &home, store).await);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "{").unwrap();
+        assert!(backfill(&client, &home, store).await);
         std::fs::remove_dir_all(&home).unwrap();
     }
 

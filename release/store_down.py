@@ -150,7 +150,7 @@ def back_124(conn):
     for STORE.relations.jsonl beside it, one row a line, with the store's
     permissions; the daemon reads them back when it takes the store to
     124 again (src/store/db.rs, migrate_relations). Written beside it as
-    STORE.relations.jsonl.partial, which `down` puts in place once the
+    STORE.relations.jsonl.partial, which `down` puts in place before the
     store commits."""
     store = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
     partial = f"{store}.relations.jsonl.partial"
@@ -547,6 +547,18 @@ def back_up(conn, store, copy):
         raise
 
 
+def publish_relations(store):
+    """The relations' file put in place and kept through a power loss,
+    before the store lets go of them: a crash on either side of the
+    commit leaves them in the store or in the file."""
+    os.replace(f"{store}.relations.jsonl.partial", f"{store}.relations.jsonl")
+    directory = os.open(os.path.dirname(store), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def down(store, to, dry=False):
     """Take `store` back to schema `to`; gives the schema it was at."""
     store = os.path.realpath(store)
@@ -565,7 +577,7 @@ def down(store, to, dry=False):
             if to == at:
                 return at
             if not dry:
-                back_up(conn, store, f"{store}.schema-{at}.{int(time.time())}.backup")
+                back_up(conn, store, f"{store}.schema-{at}.{time.time_ns()}.backup")
             # A table others point at is dropped; checked before the commit.
             conn.execute("PRAGMA foreign_keys=OFF")
             conn.execute("BEGIN IMMEDIATE")
@@ -576,31 +588,32 @@ def down(store, to, dry=False):
                 if broken:
                     raise SystemExit(f"foreign keys broken in {sorted({row[0] for row in broken})}")
                 conn.execute(f"PRAGMA user_version={int(to)}")
+                if not dry and to < 124 <= at:
+                    publish_relations(store)
+                    # Sonny's record of writing what its histories said
+                    # of asks, and the reactions its windows kept in
+                    # files, as relations: answers, closes and reactions
+                    # made back there have none, so forward again writes
+                    # them. Forgotten before the commit: a store that
+                    # stays at 124 only has them written again, by the
+                    # same request IDs.
+                    forget(f"{store}.sonny-migrated", "ask-relations")
+                    forget(f"{store}.sonny-migrated", "reaction-relations")
                 conn.execute("ROLLBACK" if dry else "COMMIT")
             except BaseException:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
             finally:
-                # The relations the store let go of, kept only once it did.
+                # A file the store did not let go of the relations for.
                 partial = f"{store}.relations.jsonl.partial"
-                if os.path.exists(partial):
-                    if dry or conn.execute("PRAGMA user_version").fetchone()[0] != to:
-                        os.unlink(partial)
-                    else:
-                        os.replace(partial, f"{store}.relations.jsonl")
+                if to < 124 <= at and os.path.exists(partial):
+                    os.unlink(partial)
             # Sonny's record of moving its agents onto tool sets, beside
             # the store, goes with the sets, so forward again moves them
             # again.
             if not dry and to < 121 <= at:
                 forget(f"{store}.sonny-migrated", "tool-sets")
-            # And of writing what its histories said of asks, and the
-            # reactions its windows kept in files, as relations: answers,
-            # closes and reactions made back there have none, so forward
-            # again writes them.
-            if not dry and to < 124 <= at:
-                forget(f"{store}.sonny-migrated", "ask-relations")
-                forget(f"{store}.sonny-migrated", "reaction-relations")
             return at
         finally:
             conn.close()
