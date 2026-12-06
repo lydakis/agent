@@ -91,8 +91,8 @@ pub const MIGRATIONS: &[Migration] = &[
     // relations (the person's answers, the agent's closes, the asks
     // taken) is written as relations once a store, by the tool host; the
     // record is beside the store, which `release/store_down.py` clears
-    // going back. Question reads say whether it was done when they began
-    // (`needs::Seen::related`), which goes with it.
+    // going back. A question read begun before it was written is read on
+    // from (`needs::Seen::began`), which goes with it.
     Migration {
         id: crate::asks::RELATED,
         retire: "0.15.0",

@@ -97,18 +97,19 @@ pub struct Seen {
     /// The node a later read goes on from ([`scan_since`]): the newest
     /// read, or the one before a close whose result is not written yet.
     pub through: Option<i64>,
-    /// Whether the store's asks were related ([`crate::asks::backfilled`])
-    /// when this read began: one from before may say an ask answered
-    /// before then is open, so once they are it is read again.
+    /// When this read began, in milliseconds since the epoch: one begun
+    /// before the store's asks were related ([`crate::asks::backfilled`])
+    /// may say an ask answered before then is open.
     #[serde(default)]
-    pub related: bool,
+    pub began: u64,
 }
 
 impl Seen {
-    /// Whether this read still stands, `related` saying whether the
-    /// store's asks are related now.
-    pub fn stands(&self, related: bool) -> bool {
-        self.related || !related
+    /// Whether this read still stands, the store's asks related at `since`
+    /// ([`crate::asks::backfilled`]): a read begun in the same millisecond
+    /// may have begun before.
+    pub fn stands(&self, since: Option<u64>) -> bool {
+        since.is_none_or(|since| self.began > since)
     }
 
     /// The questions still open, oldest first, as every surface reads
@@ -175,7 +176,7 @@ async fn scan_over(
     last: Option<i64>,
     was: Option<&Seen>,
 ) -> Option<Seen> {
-    let related = related(client);
+    let began = crate::home::now_ms() as u64;
     let page = client
         .request("history_nodes", json!({"bot": bot, "limit": SCANNED}))
         .await
@@ -224,14 +225,8 @@ async fn scan_over(
         itself: resolved_itself(&turn, bot),
         turn: last,
         through: read_through(&items, &at, last, nodes.iter().copied().max()),
-        related,
+        began,
     })
-}
-
-/// Whether the asks of the store `client` reaches are related
-/// ([`crate::asks::backfilled`]).
-pub fn related(client: &Client) -> bool {
-    (client.store()).is_some_and(|store| crate::asks::backfilled(std::path::Path::new(store)))
 }
 
 /// `read`, the items of nodes asked for newest first, put newest first
@@ -346,7 +341,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
     let Some(through) = was.through else {
         return scan_over(client, bot, last, Some(was)).await;
     };
-    let related = related(client);
+    let began = crate::home::now_ms() as u64;
     let page = client
         .request(
             "history_nodes",
@@ -403,7 +398,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
         },
         turn: last,
         through: read_through(&since, &at, last, nodes.iter().copied().max()).or(Some(through)),
-        related,
+        began,
     })
 }
 
@@ -1205,6 +1200,8 @@ mod tests {
         add(1, output("a1"));
         let was = scan(&client, "p.lead", None).await.unwrap();
         assert_eq!(was.asks.len(), 1);
+        // It stands unless the asks were related after it began.
+        assert!(was.stands(None) && was.stands(Some(0)) && !was.stands(Some(u64::MAX)));
         // More than one scan reads is written since: read whole again, the
         // question asked before it is still open.
         for turn in 2..(SCANNED as i64 + 52) {

@@ -1887,6 +1887,7 @@ async fn read_status_of(
     kept_rows: Option<(&mut Built, &std::collections::BTreeSet<String>)>,
 ) -> Result<StatusRead, String> {
     let _underway = view.readers.map(Readers::underway);
+    let since = reads_as_of(options_store, asks_seen);
     let background::Scope {
         project,
         lead,
@@ -2037,7 +2038,8 @@ async fn read_status_of(
                 true => unread_here.push(name.to_owned()),
                 false => {
                     fresh = true;
-                    whole &= read_agent(client, bot, status_read, asks_seen, view.readers).await;
+                    whole &=
+                        read_agent(client, bot, status_read, asks_seen, view.readers, since).await;
                 }
             }
         }
@@ -2299,6 +2301,7 @@ async fn fill_status(
     } = fill;
     let kept = agent_client::socket::canonical_store(options_store)
         .unwrap_or_else(|_| options_store.to_path_buf());
+    let since = reads_as_of(&kept, asks_seen);
     let listing = async {
         match listed {
             Some(listed) => Some(listed),
@@ -2398,7 +2401,7 @@ async fn fill_status(
                 continue;
             };
             fresh = true;
-            if !read_agent(client, bot, status_read, asks_seen, view.readers).await {
+            if !read_agent(client, bot, status_read, asks_seen, view.readers, since).await {
                 failed.insert(name.clone());
             }
         }
@@ -2539,16 +2542,12 @@ async fn read_agent(
     status_read: &mut HashMap<String, (Value, Latest)>,
     asks_seen: &mut HashMap<String, (i64, Seen)>,
     readers: Option<&Readers>,
+    since: Option<u64>,
 ) -> bool {
     let name = bot.name.as_str();
     let mut whole = true;
     let head = json!([bot.bot_id, bot.head]);
     let ended = (bot.last.as_ref()).filter(|_| bot.running_turn.is_none());
-    // A question read before the store's asks were related is read on from.
-    let related = needs::related(client);
-    if let Some(read) = asks_seen.remove(name) {
-        asks_seen.insert(name.to_owned(), read_as_of(read, related));
-    }
     let _reading = match readers {
         Some(readers) => loop {
             let landed = readers.landed.notified();
@@ -2565,7 +2564,9 @@ async fn read_agent(
                     && let Some(seen) =
                         (shared.seen.get(name)).filter(|(turn, _)| *turn == last.turn)
                 {
-                    asks_seen.insert(name.to_owned(), read_as_of(seen.clone(), related));
+                    let mut seen = seen.clone();
+                    read_as_of(&mut seen, since);
+                    asks_seen.insert(name.to_owned(), seen);
                 }
                 if is_read(bot, &head, status_read, asks_seen) {
                     return true;
@@ -2652,7 +2653,7 @@ pub(crate) fn kept_seen(
     }
     let store = agent_client::socket::canonical_store(store).unwrap_or_else(|_| store.into());
     let stamp = seen_stamp(identity);
-    let related = asks::backfilled(&store);
+    let since = asks::backfilled(&store);
     let mut seen: HashMap<String, (i64, Seen)> = HashMap::new();
     let files = std::fs::read_dir(reads_dir(&store)).into_iter().flatten();
     for file in files.flatten() {
@@ -2663,8 +2664,8 @@ pub(crate) fn kept_seen(
         else {
             continue;
         };
-        for (name, read) in kept.seen {
-            let read = read_as_of(read, related);
+        for (name, mut read) in kept.seen {
+            read_as_of(&mut read, since);
             match seen.get(&name) {
                 Some((turn, _)) if *turn >= read.0 => {}
                 _ => {
@@ -2710,16 +2711,28 @@ pub(crate) fn seen_stamp(identity: Option<&str>) -> String {
     format!("{:016x} {}", needs::READS, identity.unwrap_or(""))
 }
 
-/// A question read of an ended turn as it is taken, `related` saying whether
-/// the store's asks are related now: one begun before they were may hold
-/// an answered ask open, so it is of no turn and read on from
+/// A question read of an ended turn as it is taken, the store's asks
+/// related at `since` ([`asks::backfilled`]): one begun before may hold an
+/// answered ask open, so it is of no turn and read on from
 /// ([`needs::scan_since`] reads each question it held where it stands),
 /// keeping one asked further back than a fresh read reaches.
-fn read_as_of((turn, seen): (i64, Seen), related: bool) -> (i64, Seen) {
-    match seen.stands(related) {
-        true => (turn, seen),
-        false => (i64::MIN, seen),
+fn read_as_of(read: &mut (i64, Seen), since: Option<u64>) {
+    if !read.1.stands(since) {
+        read.0 = i64::MIN;
     }
+}
+
+/// [`read_as_of`] each question read held, as of when the asks of `store`
+/// were related, which it returns.
+fn reads_as_of(
+    store: &std::path::Path,
+    asks_seen: &mut HashMap<String, (i64, Seen)>,
+) -> Option<u64> {
+    let since = asks::backfilled(store);
+    for read in asks_seen.values_mut() {
+        read_as_of(read, since);
+    }
+    since
 }
 
 /// Take what an earlier window kept of each agent's history, where this
@@ -2752,9 +2765,10 @@ fn take_reads(
         }
     }
     if kept.reads == seen_stamp(identity) {
-        let related = asks::backfilled(store);
-        for (name, seen) in kept.seen {
-            asks_seen.entry(name).or_insert(read_as_of(seen, related));
+        let since = asks::backfilled(store);
+        for (name, mut seen) in kept.seen {
+            read_as_of(&mut seen, since);
+            asks_seen.entry(name).or_insert(seen);
         }
     }
 }
@@ -31532,17 +31546,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("state.sqlite");
         std::fs::write(&store, b"").unwrap();
-        let read = |related| {
+        let read = |began| {
             let seen = Seen {
                 turn: Some(5),
-                related,
+                began,
                 ..Seen::default()
             };
             (5, seen)
         };
+        // One begun long before the asks are related, one after.
         let reads = HashMap::from([
-            ("a.old".to_owned(), read(false)),
-            ("a.new".to_owned(), read(true)),
+            ("a.old".to_owned(), read(1)),
+            ("a.new".to_owned(), read(u64::MAX)),
         ]);
         keep_seen(&store, ".sky", None, &reads);
         write_reads(
