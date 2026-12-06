@@ -2544,13 +2544,10 @@ async fn read_agent(
     let mut whole = true;
     let head = json!([bot.bot_id, bot.head]);
     let ended = (bot.last.as_ref()).filter(|_| bot.running_turn.is_none());
-    // A question read before the store's asks were related is read again.
+    // A question read before the store's asks were related is read on from.
     let related = needs::related(client);
-    if asks_seen
-        .get(name)
-        .is_some_and(|(_, seen)| !seen.stands(related))
-    {
-        asks_seen.remove(name);
+    if let Some(read) = asks_seen.remove(name) {
+        asks_seen.insert(name.to_owned(), read_as_of(read, related));
     }
     let _reading = match readers {
         Some(readers) => loop {
@@ -2565,10 +2562,10 @@ async fn read_agent(
                     status_read.insert(name.to_owned(), read.clone());
                 }
                 if let Some(last) = ended
-                    && let Some(seen) = (shared.seen.get(name))
-                        .filter(|(turn, seen)| *turn == last.turn && seen.stands(related))
+                    && let Some(seen) =
+                        (shared.seen.get(name)).filter(|(turn, _)| *turn == last.turn)
                 {
-                    asks_seen.insert(name.to_owned(), seen.clone());
+                    asks_seen.insert(name.to_owned(), read_as_of(seen.clone(), related));
                 }
                 if is_read(bot, &head, status_read, asks_seen) {
                     return true;
@@ -2666,8 +2663,8 @@ pub(crate) fn kept_seen(
         else {
             continue;
         };
-        let standing = (kept.seen.into_iter()).filter(|(_, (_, read))| read.stands(related));
-        for (name, read) in standing {
+        for (name, read) in kept.seen {
+            let read = read_as_of(read, related);
             match seen.get(&name) {
                 Some((turn, _)) if *turn >= read.0 => {}
                 _ => {
@@ -2713,6 +2710,18 @@ pub(crate) fn seen_stamp(identity: Option<&str>) -> String {
     format!("{:016x} {}", needs::READS, identity.unwrap_or(""))
 }
 
+/// A question read of an ended turn as it is taken, `related` saying whether
+/// the store's asks are related now: one begun before they were may hold
+/// an answered ask open, so it is of no turn and read on from
+/// ([`needs::scan_since`] reads each question it held where it stands),
+/// keeping one asked further back than a fresh read reaches.
+fn read_as_of((turn, seen): (i64, Seen), related: bool) -> (i64, Seen) {
+    match seen.stands(related) {
+        true => (turn, seen),
+        false => (i64::MIN, seen),
+    }
+}
+
 /// Take what an earlier window kept of each agent's history, where this
 /// one has nothing newer: the same head is the same history, and an ended
 /// turn's question is the same question, so a window opened later reads
@@ -2745,9 +2754,7 @@ fn take_reads(
     if kept.reads == seen_stamp(identity) {
         let related = asks::backfilled(store);
         for (name, seen) in kept.seen {
-            if seen.1.stands(related) {
-                asks_seen.entry(name).or_insert(seen);
-            }
+            asks_seen.entry(name).or_insert(read_as_of(seen, related));
         }
     }
 }
@@ -31519,7 +31526,7 @@ mod tests {
     }
 
     #[test]
-    fn question_reads_from_before_asks_were_related_are_not_taken_once_they_are() {
+    fn question_reads_from_before_asks_were_related_are_read_on_from_once_they_are() {
         let dir = std::env::temp_dir().join(format!("related-reads-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -31548,23 +31555,29 @@ mod tests {
         let taken = || {
             let (mut latest, mut seen) = (HashMap::new(), HashMap::new());
             take_reads(&store, "a.lead", None, &mut latest, &mut seen);
-            let mut names: Vec<String> = seen.into_keys().collect();
-            names.sort();
-            names
+            seen
         };
         // Until the store's asks are related, every read stands.
-        assert_eq!(kept_seen(&store, None).len(), 2);
-        assert_eq!(taken(), ["a.new", "a.old"]);
+        assert!(kept_seen(&store, None).values().all(|(turn, _)| *turn == 5));
+        assert!(taken().values().all(|(turn, _)| *turn == 5));
         // Once they are, one begun before may hold an answered ask open.
         crate::upgrade::add(
             &crate::lookout::beside(&store, ".sonny-migrated"),
             &[asks::RELATED.to_owned()],
         );
-        assert_eq!(
-            kept_seen(&store, None).into_keys().collect::<Vec<_>>(),
-            ["a.new"]
-        );
-        assert_eq!(taken(), ["a.new"]);
+        // Kept as of no turn, so read on from: each question it held is
+        // read where it stands, and one asked further back stays.
+        let turns = |reads: HashMap<String, (i64, Seen)>| {
+            let mut turns: Vec<(String, i64)> = reads
+                .into_iter()
+                .map(|(name, (turn, _))| (name, turn))
+                .collect();
+            turns.sort();
+            turns
+        };
+        let as_of = vec![("a.new".to_owned(), 5), ("a.old".to_owned(), i64::MIN)];
+        assert_eq!(turns(kept_seen(&store, None)), as_of);
+        assert_eq!(turns(taken()), as_of);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
