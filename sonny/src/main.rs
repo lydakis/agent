@@ -28776,7 +28776,6 @@ enum Wrote {
     /// [`reactions::Reactions::want`] gave: the relations written, and
     /// why the daemon refused it.
     Reacted(i64, u64, Vec<Value>, Option<String>),
-    /// The reactions on the reply at a node, more than its entry carried.
     /// What the daemon said of `/compact`.
     Compacted(agent_client::Result<Value>),
     /// An answer to a task's question, and what the daemon said of it.
