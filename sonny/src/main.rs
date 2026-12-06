@@ -7737,9 +7737,6 @@ struct App {
     send_waiting: Option<bool>,
     /// The person's reactions to this bot's replies.
     reactions: reactions::Reactions,
-    /// Replies whose reactions were read whole, more than their entry
-    /// carried, so each is read once.
-    reactions_read: std::collections::HashSet<i64>,
     /// The slash commands the person ran, for the menu to rank.
     picks: fuzzy::Picks,
     /// Whether picks are kept in the person's file, as they are once the
@@ -10056,7 +10053,6 @@ impl App {
             dropped: Vec::new(),
             send_waiting: None,
             reactions: reactions::Reactions::default(),
-            reactions_read: std::collections::HashSet::new(),
             picks: fuzzy::Picks::default(),
             picks_kept: false,
             confirming: None,
@@ -11256,20 +11252,6 @@ impl App {
                         self.notice = Some(error);
                     }
                     self.redraw_reactions(node);
-                }
-                Wrote::ReactionsRead(node, Ok(related)) => {
-                    // Every one taken in, whatever the first changed.
-                    let mut changed = false;
-                    for relation in &related {
-                        changed |= self.reactions.read(relation).is_some();
-                    }
-                    if changed {
-                        self.redraw_reactions(node);
-                    }
-                }
-                Wrote::ReactionsRead(node, Err(error)) => {
-                    self.reactions_read.remove(&node);
-                    self.notice = Some(error);
                 }
                 Wrote::Quoted(said) => {
                     self.quote_reading = None;
@@ -15176,9 +15158,6 @@ impl App {
     /// heard live, its node not known, is looked up within its turn. The
     /// replies it knows are read again too, for their reactions.
     async fn recheck_asks(&mut self) {
-        // A reply read whole before may have taken reactions on or off
-        // since: it is read whole again.
-        self.reactions_read.clear();
         let mut turns: HashMap<i64, i64> = HashMap::new();
         // The open ones, and the cards a pick still answers: one the agent
         // closed may have taken the person's answer from another window.
@@ -23316,8 +23295,7 @@ impl App {
     }
 
     /// The person's reactions an item read carries, on the reply at
-    /// `node`: drawn again where the reply is drawn already; read whole
-    /// beside the loop when there are more than its entry carried.
+    /// `node`: drawn again where the reply is drawn already.
     fn read_reactions(&mut self, node: i64, item: &Value) {
         let mut changed = false;
         for relation in item["relations"].as_array().into_iter().flatten() {
@@ -23325,12 +23303,6 @@ impl App {
         }
         if changed && self.screen.has(screen::Tag::End(node)) {
             self.redraw_reactions(node);
-        }
-        if item["relations_more"] == true && self.reactions_read.insert(node) {
-            let (client, bot) = (self.client.clone(), self.bot.clone());
-            self.write(async move {
-                Wrote::ReactionsRead(node, reactions::of_reply(&client, &bot, node).await)
-            });
         }
     }
 
@@ -28805,7 +28777,6 @@ enum Wrote {
     /// why the daemon refused it.
     Reacted(i64, u64, Vec<Value>, Option<String>),
     /// The reactions on the reply at a node, more than its entry carried.
-    ReactionsRead(i64, Result<Vec<Value>, String>),
     /// What the daemon said of `/compact`.
     Compacted(agent_client::Result<Value>),
     /// An answer to a task's question, and what the daemon said of it.
@@ -29394,6 +29365,50 @@ fn responses(item: &Value) -> Vec<Value> {
         });
     }
     items
+}
+
+/// The kinds of relation Sonny writes: an ask's, and a reaction.
+const RELATION_KINDS: [&str; 4] = [asks::OPENED, asks::ANSWERED, asks::CLOSED, reactions::KIND];
+
+/// `history_items` as `query` asks for it, an entry that carries fewer
+/// relations than are about it (`relations_more`) given the rest of those
+/// of Sonny's kinds, read by its node, so whatever reads its asks and
+/// reactions reads them all.
+pub async fn history_items(client: &Client, query: Value) -> agent_client::Result<Value> {
+    let bot = query["bot"].clone();
+    let mut read = client.request("history_items", query).await?;
+    for entry in read["items"].as_array_mut().into_iter().flatten() {
+        if entry["relations_more"] != true {
+            continue;
+        }
+        let mut relations = entry["relations"].as_array().cloned().unwrap_or_default();
+        let mut before = Value::Null;
+        loop {
+            let page = client
+                .request(
+                    "relations",
+                    json!({"bot": bot, "kinds": RELATION_KINDS, "node": entry["node"],
+                        "before": before, "limit": 256}),
+                )
+                .await?;
+            let carried = |id: &Value| relations.iter().any(|kept| kept["id"] == *id);
+            let rest: Vec<Value> = (page["relations"].as_array().into_iter().flatten())
+                .filter(|relation| !carried(&relation["id"]))
+                .cloned()
+                .collect();
+            relations.extend(rest);
+            before = page["next_before"].clone();
+            if before.is_null() {
+                break;
+            }
+        }
+        relations.sort_by_key(|relation| relation["id"].as_i64());
+        entry["relations"] = Value::Array(relations);
+        if let Some(entry) = entry.as_object_mut() {
+            entry.remove("relations_more");
+        }
+    }
+    Ok(read)
 }
 
 /// An entry of a bot's history as its items ([`responses`]), each with

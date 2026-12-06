@@ -38,6 +38,15 @@ pub struct RelatesTo {
 /// The columns a relation is read by, in this order, for [`view`].
 const RELATION: &str = "id,kind,node,call_id,at,body,author,written_ms";
 
+/// The entries a relation about each node `p` of `page` may be about:
+/// the node itself, the entry a switch copied it from, and every other
+/// copy of that entry.
+const KEYS: &str = "keys(p,k) AS (SELECT p,p FROM page
+    UNION ALL SELECT p,t.source FROM page JOIN translated t ON t.node=p
+    UNION ALL SELECT p,c.node FROM page JOIN translated t ON t.node=p
+        JOIN translated c ON c.source=t.source AND c.node<>p
+    UNION ALL SELECT p,c.node FROM page JOIN translated c ON c.source=p)";
+
 /// A relation as reads, lists and the `related` event give it.
 fn view(r: &rusqlite::Row<'_>, from: usize) -> rusqlite::Result<Value> {
     let mut relation = json!({
@@ -435,19 +444,14 @@ impl Database {
         nodes: &[i64],
         most: usize,
     ) -> Result<Bundled> {
-        let mut statement = self.conn.prepare_cached(
-            "WITH page(p) AS (SELECT value FROM json_each(?1)),
-             keys(p,k) AS (SELECT p,p FROM page
-                UNION ALL SELECT p,t.source FROM page JOIN translated t ON t.node=p
-                UNION ALL SELECT p,c.node FROM page JOIN translated t ON t.node=p
-                    JOIN translated c ON c.source=t.source AND c.node<>p
-                UNION ALL SELECT p,c.node FROM page JOIN translated c ON c.source=p)
+        let mut statement = self.conn.prepare_cached(&format!(
+            "WITH page(p) AS (SELECT value FROM json_each(?1)), {KEYS}
              SELECT keys.p,r.id,r.kind,r.node,r.call_id,r.at,r.body,r.author,r.written_ms
              FROM keys JOIN relations r ON r.node=keys.k
              JOIN json_each(?2) room ON r.bot_id=json_extract(room.value,'$[0]')
                 AND r.id<=json_extract(room.value,'$[1]')
-             WHERE r.at IS NOT NULL ORDER BY keys.p,r.id",
-        )?;
+             WHERE r.at IS NOT NULL ORDER BY keys.p,r.id"
+        ))?;
         let rooms = rooms(&self.conn, bot_id)?;
         let mut rows = statement.query(params![json!(nodes).to_string(), rooms])?;
         let mut held = HashMap::new();
@@ -498,20 +502,15 @@ impl Database {
         let Some(node) = call_node(&self.conn, from, turn, call_id)? else {
             return Ok(HashMap::new());
         };
-        let mut statement = self.conn.prepare_cached(
-            "WITH page(p) AS (SELECT value FROM json_each(?1)),
-             keys(p,k) AS (SELECT p,p FROM page
-                UNION ALL SELECT p,t.source FROM page JOIN translated t ON t.node=p
-                UNION ALL SELECT p,c.node FROM page JOIN translated t ON t.node=p
-                    JOIN translated c ON c.source=t.source AND c.node<>p
-                UNION ALL SELECT p,c.node FROM page JOIN translated c ON c.source=p)
+        let mut statement = self.conn.prepare_cached(&format!(
+            "WITH page(p) AS (SELECT value FROM json_each(?1)), {KEYS}
              SELECT r.call_id,r.id,r.kind,r.node,r.call_id,r.at,r.body,r.author,r.written_ms
              FROM keys JOIN relations r ON r.node=keys.k
              JOIN json_each(?2) room ON r.bot_id=json_extract(room.value,'$[0]')
                 AND r.id<=json_extract(room.value,'$[1]')
              WHERE r.at IS NOT NULL AND r.call_id IN (SELECT value FROM json_each(?3))
-             ORDER BY r.call_id,r.id",
-        )?;
+             ORDER BY r.call_id,r.id"
+        ))?;
         let rooms = rooms(&self.conn, bot_id)?;
         let mut rows = statement.query(params![
             json!([node]).to_string(),
@@ -546,12 +545,15 @@ impl Database {
     }
 
     /// A page of the relations of `kinds` bot `name`'s history holds,
-    /// newest first, below `before`. Up to `limit` are looked at; a page
-    /// that leaves some out is shorter, and `next_before` goes on.
+    /// newest first, below `before`: all of them, or those about the
+    /// entry at `node`, past what its entry carries. Up to `limit` are
+    /// looked at; a page that leaves some out is shorter, and
+    /// `next_before` goes on.
     pub fn relations(
         &self,
         name: &str,
         kinds: &[String],
+        node: Option<i64>,
         before: Option<i64>,
         limit: usize,
     ) -> Result<Value> {
@@ -565,20 +567,30 @@ impl Database {
         let bot = self.inspect(name)?;
         let rooms: Vec<(i64, i64)> = serde_json::from_str(&rooms(&self.conn, bot.bot_id)?)?;
         let before = before.unwrap_or(i64::MAX);
-        // Each bot's newest of each kind, by its index, merged.
-        let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT {RELATION} FROM relations WHERE bot_id=?1 AND kind=?2 AND id<?3
-                AND at IS NOT NULL ORDER BY id DESC LIMIT ?4"
-        ))?;
+        // Each bot's newest of each kind, by its index, or by the entry's
+        // when one entry's are asked for, merged.
+        let mut statement = self.conn.prepare_cached(&match node {
+            None => format!(
+                "SELECT {RELATION} FROM relations WHERE bot_id=?1 AND kind=?2 AND id<?3
+                    AND at IS NOT NULL ORDER BY id DESC LIMIT ?4"
+            ),
+            Some(_) => format!(
+                "WITH page(p) AS (SELECT value FROM json_each(?5)), {KEYS}
+                 SELECT {RELATION} FROM relations WHERE node IN (SELECT k FROM keys)
+                    AND +bot_id=?1 AND +kind=?2 AND id<?3 AND at IS NOT NULL
+                 ORDER BY id DESC LIMIT ?4"
+            ),
+        })?;
+        let page = node.map(|node| json!([node]).to_string());
         let mut found = Vec::new();
         for &(room, upto) in &rooms {
             let before = before.min(upto.saturating_add(1));
             for kind in kinds {
                 // One past the page, so a page that leaves some out says so.
-                let rows = statement
-                    .query_map(params![room, kind, before, limit as i64 + 1], |r| {
-                        view(r, 0)
-                    })?;
+                let fetched = limit as i64 + 1;
+                let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&room, kind, &before, &fetched];
+                bound.extend(page.as_ref().map(|page| page as &dyn rusqlite::ToSql));
+                let rows = statement.query_map(&*bound, |r| view(r, 0))?;
                 for row in rows {
                     found.push(row?);
                 }

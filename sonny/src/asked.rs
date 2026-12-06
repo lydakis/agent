@@ -400,9 +400,7 @@ async fn asked(
         let mut next = 0;
         while next < ids.len() {
             let chunk = &ids[next..(next + 100).min(ids.len())];
-            let read = match (client.request("history_items", json!({"bot": bot, "nodes": chunk})))
-                .await
-            {
+            let read = match crate::history_items(client, json!({"bot": bot, "nodes": chunk})).await {
                 Ok(read) => read,
                 Err(error) if error.code == "bot_not_found" => return Ok(None),
                 Err(error) => return Err(failed(error)),

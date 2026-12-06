@@ -381,9 +381,7 @@ async fn walk_while(
                 .iter()
                 .map(|(node, _)| *node)
                 .collect();
-            let items = client
-                .request("history_items", json!({"bot": bot, "nodes": chunk}))
-                .await?;
+            let items = crate::history_items(client, json!({"bot": bot, "nodes": chunk})).await?;
             // Fewer than asked when they are large; at least one.
             let items = items["items"].as_array().cloned().unwrap_or_default();
             if items.is_empty() {

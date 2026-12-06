@@ -1629,30 +1629,6 @@ fn author() -> Result<Value> {
     }
 }
 
-/// The client tools `maker` passes on to the bots it makes, by name: of
-/// those it has, none it keeps from them (`inherit` `false` or spent),
-/// nor those only a set it follows with `inherit: false` gives it. `sets`
-/// is the daemon's `sets` answer.
-fn passed_names(maker: &Value, sets: &Value) -> Vec<String> {
-    let follows = |set: &&Value| {
-        (maker["sets"].as_array().into_iter().flatten()).any(|name| *name == set["set"])
-    };
-    // The tools of the sets it follows that are inherited, or not.
-    let held_by = |inherited: bool| -> Vec<&Value> {
-        (sets["sets"].as_array().into_iter().flatten())
-            .filter(follows)
-            .filter(|set| (set["inherit"] != false) == inherited)
-            .flat_map(|set| set["tools"].as_array().into_iter().flatten())
-            .collect()
-    };
-    let (kept, given) = (held_by(false), held_by(true));
-    (maker["declared"].as_array().into_iter().flatten())
-        .filter(|tool| tool["inherit"] != false && tool["inherit"] != 0)
-        .filter(|tool| !kept.contains(&&tool["name"]) || given.contains(&&tool["name"]))
-        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-        .collect()
-}
-
 /// A `select` that goes without `taken` too: an exact list less those
 /// taken, else all but those it removes and those taken.
 pub(crate) fn going_without(select: &Value, taken: &[String]) -> Value {
@@ -2300,8 +2276,9 @@ fn run(options: &Options) -> Result<i32> {
             Some(by) => {
                 let maker =
                     connection.request("inspect", json!({"bot": by, "bot_id": created_by_id}))?;
-                let sets = connection.request("sets", json!({}))?;
-                let passed = passed_names(&maker, &sets);
+                let passed: Vec<String> = (maker["passes"].as_array().into_iter().flatten())
+                    .filter_map(|name| name.as_str().map(str::to_owned))
+                    .collect();
                 Some((maker, passed))
             }
             None => None,
@@ -2388,10 +2365,11 @@ fn run(options: &Options) -> Result<i32> {
             create["select"] = select.clone();
         }
         // Its gate asks for the tools it gets, those it takes of its
-        // creator's too.
+        // creator's too: with no `select` of its own, as its creator
+        // selects.
         let taken_on: Vec<String> = (maker.as_ref())
-            .map(|(_, passed)| {
-                let select = select.as_ref().unwrap_or(&Value::Null);
+            .map(|(maker, passed)| {
+                let select = select.as_ref().unwrap_or(&maker["select"]);
                 selected(passed, select).into_iter().cloned().collect()
             })
             .unwrap_or_default();
@@ -4416,16 +4394,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_made_bot_takes_what_its_creator_passes_on_and_goes_without_those_taken() {
-        let sets = json!({"sets": [
-            {"set": "base", "tools": ["memory"], "inherit": true},
-            {"set": "lead", "tools": ["new_project"], "inherit": false}]});
-        let maker = json!({"sets": ["base", "lead"],
-            "declared": [{"name": "memory"}, {"name": "new_project"},
-                {"name": "start_task", "inherit": 2}, {"name": "secret", "inherit": false}]});
-        // Of a set not inherited nothing, nor a tool it keeps.
-        assert_eq!(passed_names(&maker, &sets), ["memory", "start_task"]);
-        let passed = passed_names(&maker, &sets);
+    fn a_made_bot_goes_without_those_taken() {
+        let passed = ["memory".to_owned(), "start_task".to_owned()];
         let taken = ["start_task".to_owned()];
         assert_eq!(
             going_without(&Value::Null, &taken),

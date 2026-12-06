@@ -594,6 +594,20 @@ impl ToolList {
         map.insert(listed.digest.clone(), Arc::downgrade(&listed));
         Ok(Self(Some(listed)))
     }
+    /// What a bot made by the bot holding it as its own list takes of
+    /// it: each tool that passes on, one generation fewer.
+    pub fn passed_on(&self) -> Result<Self> {
+        // Tools every generation takes pass on as they are: the same list.
+        if self.iter().all(|tool| tool.inherit == Inherit::All) {
+            return Ok(self.clone());
+        }
+        let mut passed = self.to_vec();
+        passed.retain(|tool| tool.inherit.passes());
+        for tool in &mut passed {
+            tool.inherit = tool.inherit.passed();
+        }
+        Self::new(passed)
+    }
     /// The digest that names the list; `None` for the empty one.
     pub fn digest(&self) -> Option<&str> {
         self.0.as_ref().map(|listed| &*listed.digest)
@@ -738,6 +752,14 @@ impl Choice {
     /// It names no set and selects nothing: the bot has its own list.
     pub fn is_empty(&self) -> bool {
         self.sets.is_empty() && self.select.is_none()
+    }
+    /// What a bot made by the bot that chose it takes of it: the sets it
+    /// follows but those whose followers do not pass them on, and its
+    /// selection.
+    pub fn passed_on(mut self, sets: &Sets) -> Self {
+        self.sets
+            .retain(|name| sets.get(name).is_none_or(|set| set.inherit));
+        self
     }
     /// As the store keeps it: nothing for none.
     pub fn stored(&self) -> Result<Option<String>> {
