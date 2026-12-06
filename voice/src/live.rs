@@ -39,8 +39,9 @@ pub const URL: &str = "wss://api.openai.com/v1/live/sessions";
 pub const APPEND_BYTES: usize = 500;
 /// How long the mic has to send its first audio.
 const FIRST_MIC: Duration = Duration::from_secs(5);
-/// How long connecting, and `session.started`, may take.
-const CONNECT: Duration = Duration::from_secs(10);
+/// How long connecting, and `session.started`, may take; Sonic's
+/// connection too.
+pub const CONNECT: Duration = Duration::from_secs(10);
 /// The mic heard while the session starts, sent once it has: OpenAI asks
 /// that the opening speech be kept through the setup.
 const OPENING_SECONDS: usize = 5;

@@ -219,11 +219,14 @@ impl Session {
         let endpoint = Arc::clone(&self.endpoint);
         let model = self.start.model.clone();
         tokio::spawn(async move {
-            let opened = (endpoint.open(&model, &setup).await).map(|conn| Opened {
-                conn,
-                prompt,
-                audio,
-            });
+            let opened = tokio::time::timeout(crate::live::CONNECT, endpoint.open(&model, &setup));
+            let opened = (opened.await)
+                .unwrap_or_else(|_| Err(Failure::new("network", "connecting timed out")))
+                .map(|conn| Opened {
+                    conn,
+                    prompt,
+                    audio,
+                });
             let _ = tx.send(opened);
         });
         rx
