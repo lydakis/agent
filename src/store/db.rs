@@ -25602,6 +25602,14 @@ fn migrate_relations(conn: &Connection) -> Result<()> {
             Err(error) => return Err(Error::with("store_migration_relations", error.to_string())),
         }
     }
+    // No relation is numbered at or below what a fork kept reads, so none
+    // written from now on reads there.
+    conn.execute_batch(
+        "INSERT INTO sqlite_sequence(name,seq) SELECT 'relations',0
+            WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='relations');
+         UPDATE sqlite_sequence SET seq=MAX(seq,(SELECT IFNULL(MAX(upto),0) FROM forks))
+            WHERE name='relations';",
+    )?;
     // Forks made before relations read every relation of their sources
     // there is now.
     conn.execute_batch(
@@ -27272,6 +27280,24 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         let (from, to) = steps_range(&call_id);
         conn.prepare_cached("DELETE FROM step_calls WHERE turn=? AND call_id>=? AND call_id<?")?
             .execute(params![turn, from, to])?;
+    }
+    // A switch's copy of the node, or the entry it copies, may outlive
+    // it: what relates at or to the node goes there, and the copy written
+    // first stands for the entry from now on.
+    let heir: Option<i64> = conn
+        .prepare_cached(
+            "SELECT COALESCE((SELECT source FROM translated WHERE node=?1),
+                (SELECT MIN(node) FROM translated WHERE source=?1))",
+        )?
+        .query_row([id], |r| r.get(0))?;
+    if let Some(heir) = heir {
+        for moved in [
+            "UPDATE relations SET at=?2 WHERE at=?1",
+            "UPDATE relations SET node=?2 WHERE node=?1",
+            "UPDATE translated SET source=?2 WHERE source=?1 AND node<>?2",
+        ] {
+            conn.prepare_cached(moved)?.execute(params![id, heir])?;
+        }
     }
     for table in [
         "DELETE FROM pins WHERE compaction=?",

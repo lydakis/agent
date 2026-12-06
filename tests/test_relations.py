@@ -292,3 +292,22 @@ class RelationSwitchTests(unittest.TestCase):
         last = [e for e in entries(client, 'Bob') if e['item'].get('role') == 'assistant'][0]
         self.assertEqual([r['kind'] for r in last.get('relations', [])], ['reaction', 'note'], last)
         self.assertEqual(len(client.request('relations', bot='Bob', kinds=['note'])['result']['relations']), 1)
+
+    def test_a_fork_keeps_what_its_deleted_source_related_before_a_switch(self):
+        client, openai, anthropic, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low')
+        self.run_turn(client, '1', 'hello')
+        [reply] = [e for e in entries(client, 'Bob') if e['item'].get('role') == 'assistant']
+        noted = client.request('relate', bot='Bob', at=reply['node'], request_id='n', kind='note',
+                               target={'node': reply['node']})
+        self.assertIn('result', noted, noted)
+        client.request('configure', bot='Bob', model='anthropic/synthetic-claude', effort='low')
+        self.run_turn(client, '2', 'hello again')
+        self.assertIn('result', client.request('fork', source='Bob', bot='Copy', workspace=str(path)))
+        # Bob's own history, written before the switch, goes with Bob; the
+        # fork holds only the copy of it, which keeps what was related.
+        self.assertIn('result', client.request('delete', bot='Bob'))
+        first = [e for e in entries(client, 'Copy') if e['item'].get('role') == 'assistant'][0]
+        self.assertEqual([r['kind'] for r in first.get('relations', [])], ['note'], first)
+        [kept] = client.request('relations', bot='Copy', kinds=['note'])['result']['relations']
+        self.assertEqual(kept['at'], first['node'], kept)

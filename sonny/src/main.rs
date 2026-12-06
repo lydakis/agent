@@ -11154,7 +11154,10 @@ impl App {
                         self.redraw_reactions(node);
                     }
                 }
-                Wrote::ReactionsRead(_, Err(error)) => self.notice = Some(error),
+                Wrote::ReactionsRead(node, Err(error)) => {
+                    self.reactions_read.remove(&node);
+                    self.notice = Some(error);
+                }
                 Wrote::Quoted(said) => {
                     self.quote_reading = None;
                     match said {
@@ -15031,6 +15034,9 @@ impl App {
     /// heard live, its node not known, is looked up within its turn. The
     /// replies it knows are read again too, for their reactions.
     async fn recheck_asks(&mut self) {
+        // A reply read whole before may have taken reactions on or off
+        // since: it is read whole again.
+        self.reactions_read.clear();
         let mut turns: HashMap<i64, i64> = HashMap::new();
         let open: Vec<asks::Ask> = (self.asks.iter().chain(&self.unpinned))
             .filter(|ask| ask.task.is_none())
@@ -23187,7 +23193,11 @@ impl App {
         };
         let cards = self.cards.values().map(|(_, ask, _)| ask);
         let of = (self.asks.iter().chain(&self.unpinned).chain(cards))
-            .filter(|ask| ask.task.is_none() && ask.node.is_none_or(|at| at == node))
+            // A script step's ask was read at the script's result, and its
+            // answer relates to the script's call.
+            .filter(|ask| {
+                ask.task.is_none() && (call.contains('/') || ask.node.is_none_or(|at| at == node))
+            })
             .filter(|ask| asks::named(&ask.id).is_some_and(|(_, asked)| asked == call))
             .max_by_key(|ask| (ask.node.is_some(), asks::turn_of(&ask.id)));
         if let Some(id) = of.map(asks::Ask::key) {

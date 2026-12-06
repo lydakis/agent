@@ -27951,7 +27951,8 @@ fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
         .execute_batch("DROP TABLE relations; DROP TABLE forks; PRAGMA user_version=123;")
         .unwrap();
     // What store_down.py wrote: one relation on Bob's reply, one on a
-    // node since freed, and a fork whose bot is gone.
+    // node since freed, a fork whose bot is gone, and Copy's fork, which
+    // read relations up to 5 whose bots are gone too.
     let row = |id: i64, on: i64| {
         json!({"id":id,"bot_id":1,"kind":"reaction","node":on,"call_id":null,"at":on,
             "message":null,"body":"{\"key\":\"+1\"}","author":null,"request_id":null,"written_ms":5})
@@ -27959,10 +27960,11 @@ fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
     std::fs::write(
         &kept,
         format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n",
             row(1, node),
             row(2, node + 1000),
-            json!({"bot_id":99,"source":1,"node":node,"upto":2,"fork":true})
+            json!({"bot_id":99,"source":1,"node":node,"upto":2,"fork":true}),
+            json!({"bot_id":2,"source":1,"node":node,"upto":5,"fork":true})
         ),
     )
     .unwrap();
@@ -27980,6 +27982,16 @@ fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
         let read = db.history_items(bot, &[node]).unwrap();
         assert_eq!(read["items"][0]["relations"], listed["relations"], "{bot}");
     }
+    // The next relation is numbered past what Copy reads.
+    let next: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='relations'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(next, 5);
     let _ = std::fs::remove_file(&kept);
     let _ = std::fs::remove_file(&path);
 }

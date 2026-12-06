@@ -86,8 +86,10 @@ pub struct Ask {
     /// sends.
     pub task: Option<Asker>,
     /// The node of the call that asked it, when read where it was asked:
-    /// an answer relates to it there. None for one heard live, whose
-    /// node is looked up when answered ([`call_node`]).
+    /// an answer relates to it there. For a script step's, the script's
+    /// result, its steps read there. None for one heard live. Where it
+    /// is none or a step's, the call's node is looked up when answered
+    /// ([`call_node`]).
     #[serde(default)]
     pub node: Option<i64>,
 }
@@ -1472,7 +1474,9 @@ pub async fn relate_answer(
         return;
     };
     let words = crate::transcript::cut(answer.trim(), WORDS);
-    let node = match node {
+    // A script step's ask was read at the script's result: its answer
+    // relates to the script's call, looked up.
+    let node = match node.filter(|_| !call.contains('/')) {
         Some(node) => Some(node),
         None => call_node(client, bot, asked).await,
     };
@@ -4348,6 +4352,33 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(now, Some((_, State::Withdrawn(_)))), "{now:?}");
+    }
+
+    /// An answer relates to the call that asked: the node it was read at
+    /// for a model's call, and for a script step's, read at the script's
+    /// result, the script's call, looked up.
+    #[tokio::test]
+    async fn an_answer_relates_to_the_call_that_asked() {
+        let client = crate::tests::daemon_answering(|asked| match asked["op"].as_str() {
+            Some("messages") => json!({"messages": [{"message": 4, "node": 1}]}),
+            Some("history_nodes") => {
+                json!({"nodes": [{"node": 1, "turn": 4}, {"node": 2, "turn": 4},
+                {"node": 3, "turn": 4}]})
+            }
+            _ => json!({"items": [{"node": 2, "item": {"type": "function_call",
+                "call_id": "script-0", "name": "exec", "arguments": "{}"}}]}),
+        })
+        .await;
+        for (asked, read_at, node) in [("ask:4/c1", 7, 7), ("ask:4/script-0/1", 3, 2)] {
+            let mut submitted = json!({"prompt": format!("You asked ({asked}): Ship?\n\nYes")});
+            relate_answer(&client, "shop", asked, Some(read_at), &mut submitted).await;
+            let call = asked.split_once('/').unwrap().1;
+            assert_eq!(
+                submitted["relates_to"]["target"],
+                json!({"node": node, "call_id": call}),
+                "{asked}"
+            );
+        }
     }
 
     /// A question stays open however much the agent did after it: one
