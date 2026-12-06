@@ -20932,8 +20932,14 @@ impl App {
                     KeyCode::End => self.input.end(),
                     // The questions Esc set aside come back, typed or not,
                     // while a turn runs too, as Codex's alt+↑ opens its
-                    // questions: there Esc stops the turn.
-                    KeyCode::Up if alt && self.chatting && !self.asks.is_empty() => {
+                    // questions: there Esc stops the turn. Not over an
+                    // approval that waits, which `y` and `n` answer.
+                    KeyCode::Up
+                        if alt
+                            && self.chatting
+                            && !self.asks.is_empty()
+                            && self.waiting().is_none() =>
+                    {
                         self.chatting = false
                     }
                     // With nothing typed, the open questions are a list.
@@ -38606,6 +38612,15 @@ mod tests {
         assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("c1"));
         assert_eq!(app.input.trim(), "keep it for now");
         assert!(asked.lock().unwrap().is_empty(), "the turn runs on");
+        // Over an approval that waits, the question stays aside: a `y`
+        // typed for it would answer the approval.
+        app.chatting = true;
+        app.approvals
+            .push(json!({"turn": 1, "call_id": "s1", "name": "shell"}));
+        app.key(press(KeyCode::Up, KeyModifiers::ALT)).await;
+        assert!(app.chatting);
+        app.approvals.clear();
+        app.chatting = false;
         // Idle, Esc brings them back itself, as the hint says.
         app.input.set("");
         app.key(press(KeyCode::Esc, KeyModifiers::NONE)).await;
