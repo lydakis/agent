@@ -17132,14 +17132,18 @@ impl App {
                 }
                 // The turn's reply, for the voice to say the gist of, after
                 // what the person typed that it answers.
-                if let Some(voice) = &mut self.voice
-                    && let Some(reply) = voice.reply.take()
-                {
-                    let mut text = String::new();
-                    for typed in std::mem::take(&mut voice.typed) {
-                        text.push_str(&format!("[typed] {typed}\n"));
+                if let Some(voice) = &mut self.voice {
+                    let (answered, typed) = std::mem::take(&mut voice.typed)
+                        .into_iter()
+                        .partition(|(answers, _)| Some(*answers) == turn);
+                    voice.typed = typed;
+                    if let Some(reply) = voice.reply.take() {
+                        let mut text = String::new();
+                        for (_, typed) in answered {
+                            text.push_str(&format!("[typed] {typed}\n"));
+                        }
+                        voice.inject(format!("{text}[agent] {reply}"));
                     }
-                    voice.inject(format!("{text}[agent] {reply}"));
                 }
             }
             "related" => self.related(data),
@@ -21992,12 +21996,6 @@ impl App {
         if origin.is_none() && self.options.side.is_none() {
             project::wrote_to(self.client.store(), &self.workspace, &self.bot);
         }
-        // What the person typed, for the voice to be told with the reply.
-        if let (Then::Composed { typed, .. }, Some(voice), None) = (&then, &mut self.voice, origin)
-            && !typed.trim().is_empty()
-        {
-            voice.typed.push(typed.clone());
-        }
         match reply["message"].as_i64() {
             Some(turn) => {
                 if matches!(then, Then::Spoken) {
@@ -22013,6 +22011,14 @@ impl App {
                         true => (self.running.as_ref().map(|r| r.turn))
                             .or_else(|| before.map(|(started, _)| *started)),
                     };
+                    // What the person typed, for the voice to be told with
+                    // the reply of the turn that takes it.
+                    if let (Then::Composed { typed, .. }, Some(voice), Some(answers)) =
+                        (&then, &mut self.voice, self.yours)
+                        && !typed.trim().is_empty()
+                    {
+                        voice.typed.push((answers, typed.clone()));
+                    }
                 }
                 match at {
                     Some(at) => self.staged[at].0 = turn,
@@ -23145,13 +23151,14 @@ impl App {
         self.voice = Some(voice);
     }
 
-    /// What waits on the person here as the voice model is given the
-    /// conversation: the questions and approvals, each taken as told, and
-    /// the margin's notes.
+    /// What waits on the person here as a new session of the voice model
+    /// is given the conversation: every question and approval, each taken
+    /// as told, and the margin's notes.
     fn voice_waiting(&mut self) -> Vec<String> {
         let Some(mut voice) = self.voice.take() else {
             return Vec::new();
         };
+        voice.anew();
         let mut texts = self.voice_new(&mut voice);
         for note in self.margin.notes() {
             if let Some(quoted) = self.margin.quoted(&note.id) {
@@ -50020,6 +50027,18 @@ mod tests {
         app.asks.push(ask("ask:2/c2", "Ship it?"));
         app.voice_tell();
         assert_eq!(told(&mut hears).await["text"], "[ask] #2 Ship it?");
+        // A new session, as after going to another agent and back, is told
+        // all that waits again, each question by the number it had.
+        app.voice_seed();
+        while !app.voice_seed.as_ref().unwrap().is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.voice_seeded().await;
+        let name = told(&mut hears).await;
+        assert_eq!(
+            name["history"][1]["text"],
+            "[result] test result: ok. 40 passed\n\nAll 40 tests pass.\n\n[ask] #1 Which store?\n\n[ask] #2 Ship it?\n\n[approval] Wrote src/lib.rs"
+        );
     }
 
     #[test]
@@ -50043,9 +50062,38 @@ mod tests {
             ]
         );
         // The newest that fit, the oldest of them cut to its end.
-        let kept = voice::fit(said, 20);
+        let kept = voice::fit(said.clone(), 45);
         let texts: Vec<&str> = (kept.iter()).map(|s| s.text.as_str()).collect();
-        assert_eq!(texts, [" shell] {\"cmd\":\"ls\"}"]);
+        assert_eq!(
+            texts,
+            ["om shop.fix] Done.", "[called shell] {\"cmd\":\"ls\"}"]
+        );
+        // A reply cut keeps the person's message it answers before it, in
+        // room taken from the reply; with too little room, the reply goes.
+        let said = vec![
+            voice::Said {
+                role: "user",
+                text: "Hi".into(),
+            },
+            voice::Said {
+                role: "assistant",
+                text: "0123456789".repeat(3),
+            },
+        ];
+        let kept = voice::fit(said, 20);
+        let texts: Vec<(&str, &str)> = (kept.iter()).map(|s| (s.role, s.text.as_str())).collect();
+        assert_eq!(texts, [("user", "Hi"), ("assistant", "234567890123456789")]);
+        let said = vec![
+            voice::Said {
+                role: "user",
+                text: "x".repeat(30),
+            },
+            voice::Said {
+                role: "assistant",
+                text: "0123456789".repeat(3),
+            },
+        ];
+        assert!(voice::fit(said, 20).is_empty());
     }
 
     #[tokio::test]
@@ -50090,12 +50138,10 @@ mod tests {
         app.width = 80;
         let (voice, mut hears, _says) = mock_voice();
         app.voice = Some(voice);
-        // What the person typed is told with the reply that answers it.
-        app.voice
-            .as_mut()
-            .unwrap()
-            .typed
-            .push("Run the tests".into());
+        // What the person typed is told with the reply of the turn that
+        // takes it; what waits for a later turn waits on.
+        app.voice.as_mut().unwrap().typed =
+            vec![(1, "Run the tests".into()), (2, "Then deploy".into())];
         app.daemon(turn_event("accepted", 1, json!({}))).await;
         app.daemon(turn_event("message", 1, json!({"node": 4})))
             .await;
@@ -50108,6 +50154,10 @@ mod tests {
         assert_eq!(
             told(&mut hears).await,
             json!({"type": "inject", "text": "[typed] Run the tests\n[agent] All 40 tests pass."})
+        );
+        assert_eq!(
+            app.voice.as_ref().unwrap().typed,
+            [(2, "Then deploy".into())]
         );
     }
 
@@ -50122,7 +50172,10 @@ mod tests {
         app.input.set("Run the tests");
         app.submit().await;
         app.beside_done().await;
-        assert_eq!(app.voice.as_ref().unwrap().typed, ["Run the tests"]);
+        assert_eq!(
+            app.voice.as_ref().unwrap().typed,
+            [(7, "Run the tests".into())]
+        );
     }
 
     #[tokio::test]

@@ -519,23 +519,46 @@ pub fn add(said: &mut Vec<Said>, role: &'static str, text: String) {
 }
 
 /// The newest of `said` that fit in `room` bytes, the oldest of them cut
-/// to its end when it does not fit whole.
+/// to its end when it does not fit whole, starting with the person's.
 pub fn fit(said: Vec<Said>, mut room: usize) -> Vec<Said> {
+    let mut older = said.into_iter().rev();
     let mut kept = Vec::new();
-    for mut message in said.into_iter().rev() {
-        if room == 0 {
+    while room > 0 {
+        let Some(mut message) = older.next() else {
             break;
-        }
-        let mut from = message.text.len().saturating_sub(room);
-        while !message.text.is_char_boundary(from) {
-            from += 1;
-        }
-        message.text.drain(..from);
+        };
+        let over = message.text.len().saturating_sub(room);
+        cut_head(&mut message.text, over);
         room -= message.text.len();
         kept.push(message);
     }
+    // Sonic takes history from the person's words on: the person's message
+    // the oldest reply kept answers comes too, in room taken from that
+    // reply's start, or the reply goes if that room is too little.
+    if kept
+        .last()
+        .is_some_and(|message| message.role == "assistant")
+        && let Some(asked) = older.find(|message| message.role == "user")
+    {
+        let reply = kept.last_mut().unwrap();
+        if asked.text.len() < reply.text.len() {
+            cut_head(&mut reply.text, asked.text.len());
+            kept.push(asked);
+        } else {
+            kept.pop();
+        }
+    }
     kept.reverse();
     kept
+}
+
+/// `text` without its first `bytes`, or the few more that end a character.
+fn cut_head(text: &mut String, bytes: usize) {
+    let mut from = bytes;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    text.drain(..from);
 }
 
 /// What `/voice` starts with, from `[sonny.voice]`: the voice model told
@@ -590,6 +613,8 @@ pub struct Voice {
     /// IDs and takes its own answers, so a number answers only in the
     /// agent's window that was told it.
     asked: Vec<(String, String)>,
+    /// The numbers of the questions the voice model's session was told.
+    told_asks: HashSet<usize>,
     /// The calls told as waiting, by bot, turn and call.
     told: HashSet<(String, i64, String)>,
     /// The running turn's latest reply, told as the turn ends.
@@ -600,9 +625,9 @@ pub struct Voice {
     /// to another agent, each with what it is to send: kept, as what is
     /// typed meanwhile is, for the agent the window lands on.
     held: Vec<(String, String)>,
-    /// What the person typed to the agent since its last reply was told,
-    /// told with that reply.
-    pub typed: Vec<String>,
+    /// What the person typed to the agent, by the turn that takes it in,
+    /// told with that turn's reply.
+    pub typed: Vec<(i64, String)>,
     /// The `start` frame, until the window's conversation is read for it
     /// ([`Voice::begin`]), and the frames written meanwhile, which go
     /// after it.
@@ -725,6 +750,7 @@ impl Voice {
             live: false,
             heard: Vec::new(),
             asked: Vec::new(),
+            told_asks: HashSet::new(),
             told: HashSet::new(),
             reply: None,
             waiting: Vec::new(),
@@ -860,14 +886,25 @@ impl Voice {
     }
 
     /// The text that tells the voice model of question `ask` in `bot`'s
-    /// window, numbered for `answer`: none when it was told there already.
+    /// window, numbered for `answer`: none when its session was told it
+    /// there already. A question keeps its number across sessions.
     pub fn ask(&mut self, bot: &str, ask: &crate::asks::Ask) -> Option<String> {
         let told = (bot.to_owned(), ask.key());
-        if self.asked.contains(&told) {
-            return None;
-        }
-        self.asked.push(told);
-        Some(ask_text(self.asked.len(), ask))
+        let number = match self.asked.iter().position(|asked| *asked == told) {
+            Some(at) => at + 1,
+            None => {
+                self.asked.push(told);
+                self.asked.len()
+            }
+        };
+        self.told_asks.insert(number).then(|| ask_text(number, ask))
+    }
+
+    /// A new session of the voice model, which knows of nothing that
+    /// waits: each question and call is told it again.
+    pub fn anew(&mut self) {
+        self.told_asks.clear();
+        self.told.clear();
     }
 
     /// The question the voice model numbered `number`: the agent whose

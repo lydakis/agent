@@ -108,9 +108,6 @@ pub struct Session {
     last_said: Instant,
     /// The window's meter: what the mic heard and the speech as played.
     meter: Meter,
-    /// The window went to another agent: the next connection takes over
-    /// as soon as it opens, starting from that agent's conversation.
-    reseed: bool,
 }
 
 /// How a session ended.
@@ -151,7 +148,6 @@ impl Session {
             shown: None,
             last_said: Instant::now(),
             meter: Meter::default(),
-            reseed: false,
         };
         session.seed(&history);
         session
@@ -276,7 +272,7 @@ impl Session {
     /// Text from the window, as the person's: sent now on the connection
     /// in use, else kept for the next, and remembered for a handover.
     fn told(&mut self, current: Option<&Live>, handing_over: bool, text: String) {
-        match current.filter(|_| !handing_over && !self.reseed) {
+        match current.filter(|_| !handing_over) {
             Some(live) => {
                 self.remember("USER", &text);
                 self.inject(live, &text);
@@ -355,17 +351,10 @@ impl Session {
                         Err(_) => return self.fail(Failure::new("network", "the connection was dropped")),
                     };
                     let live = self.ready(conn);
-                    if current.is_none() || self.reseed {
+                    if current.is_none() {
                         // The first connection, one after a loss, or one
                         // for the agent the window went to, takes over at
                         // once.
-                        if let Some(mut old) = current.take() {
-                            Self::close(&old);
-                            old.closed = true;
-                            draining = Some(old);
-                            self.speaking = false;
-                        }
-                        self.reseed = false;
                         self.switched(&live);
                         current = Some(live);
                         self.show();
@@ -386,32 +375,31 @@ impl Session {
                         }
                     }
                     FromWindow::Inject { text } => self.told(current.as_ref(), next.is_some(), text),
-                    // The window went to another agent: the voice model is
-                    // told who it talks with now, as it is told the window's
-                    // text.
                     // The window went to another agent: a fresh connection
                     // starts from that agent's conversation, told who it
-                    // talks with now, as it is told the window's text.
+                    // talks with now, as it is told the window's text. The
+                    // old one is let go at once: what it says or calls from
+                    // now on was meant for the agent before.
                     FromWindow::Name { name, history } => {
                         self.seed(&history);
                         self.queued.push(crate::frames::window_line(&name));
-                        if current.is_some() {
-                            self.reseed = true;
-                            // One opened ahead is told the new history as it
-                            // takes over, so it is dropped for a fresh one
-                            // only if none is opening.
-                            if let Some(ready) = next.take() {
-                                self.reseed = false;
-                                let mut old = current.take().unwrap();
-                                Self::close(&old);
-                                old.closed = true;
-                                draining = Some(old);
-                                self.speaking = false;
-                                self.switched(&ready);
-                                current = Some(ready);
-                                self.show();
-                            } else if opening.is_none() {
-                                opening = Some(self.open());
+                        if let Some(mut old) = current.take() {
+                            Self::close(&old);
+                            old.closed = true;
+                            draining = Some(old);
+                            let _ = self.audio.to.send(ToAudio::Flush);
+                            self.meter.flush();
+                            self.speaking = false;
+                            // One opened ahead is told the new history as
+                            // it takes over.
+                            match next.take() {
+                                Some(ready) => {
+                                    self.switched(&ready);
+                                    current = Some(ready);
+                                    self.show();
+                                }
+                                None if opening.is_none() => opening = Some(self.open()),
+                                None => {}
                             }
                         }
                     }

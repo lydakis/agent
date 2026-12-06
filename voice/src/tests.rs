@@ -756,6 +756,13 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
         ],
     };
     run.window.send(name).unwrap();
+    // The connection before is closed at once, as what it says or calls
+    // from now on was meant for the agent before.
+    let mut closing = Vec::new();
+    while closing.len() < 3 {
+        closing.push(kind(&second.next_not_audio().await).to_owned());
+    }
+    assert_eq!(closing, ["contentEnd", "promptEnd", "sessionEnd"]);
     let mut third = mock.take().await;
     assert_eq!(
         told_history(&setup(&mut third).await),
@@ -771,12 +778,6 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
         third.next_not_audio().await["event"]["textInput"]["content"],
         "[window] reviewer"
     );
-    // The connection before is closed.
-    let mut closing = Vec::new();
-    while closing.len() < 3 {
-        closing.push(kind(&second.next_not_audio().await).to_owned());
-    }
-    assert_eq!(closing, ["contentEnd", "promptEnd", "sessionEnd"]);
     // A frame this helper doesn't know changes nothing.
     run.window.send(FromWindow::Unknown).unwrap();
     run.audio

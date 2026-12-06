@@ -418,6 +418,12 @@ impl Live {
                         // the old one closed beside it.
                         FromWindow::Name { name, history } => {
                             self.delegation = None;
+                            // Words the old session heard and did not send
+                            // go with the new one's first send: timed by the
+                            // old one's clock, they would hold its sends back.
+                            for words in &mut self.words {
+                                words.start_ms = 0;
+                            }
                             self.start.history = history;
                             let line = crate::frames::window_line(&name);
                             let told = json!({

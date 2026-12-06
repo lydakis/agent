@@ -376,9 +376,10 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     let said = session.next_not_audio().await;
     assert_eq!(said["type"], "session.commentary.append");
     assert_eq!(said["delegation_id"], Value::Null);
-    // The words after the delegation wait for the next one.
+    // The words heard after the last delegation go with the new session's
+    // first, though its clock started again.
     session.say(
-        json!({"type": "session.delegation.created", "offset_ms": 3000,
+        json!({"type": "session.delegation.created", "offset_ms": 500,
         "delegation": {"id": "del_2", "target": "client"}}),
     );
     assert_eq!(
