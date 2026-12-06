@@ -128,22 +128,24 @@ class ReleaseStoreTests(ModelFixture):
         self.assertEqual(down.returncode, 0, down.stderr)
         self.assertEqual(json.loads(down.stdout)['schema'], schema)
         self.assertEqual(json.loads(down.stdout)['from'], current)
-        # Going back keeps each agent's tools as its own list, not its choice;
-        # up again, each has the same tools, and chose nothing.
-        with sqlite3.connect(store) as conn:
-            columns = [row[1] for row in conn.execute('PRAGMA table_info(bots)')]
-        conn.close()
-        self.assertNotIn('tool_choice', columns)
-        again = self.open(self.binary, store)
-        for bot in BOTS:
-            record = again.request('inspect', bot=bot)['result']
-            self.assertEqual([t['name'] for t in record.get('declared', [])], had[bot], bot)
-            self.assertNotIn('sets', record)
-            self.assertNotIn('description_sandboxed', json.dumps(record.get('declared', [])))
-        # The gate names the set's tools instead.
-        self.assertEqual(again.request('inspect', bot='Helper')['result']['gates'],
-                         [{'tag': 'manual', 'tools': sorted(t for t in had['Helper'] if t.startswith('tool_'))}])
-        again.close()
+        # Going back past tool sets (schema 121) keeps each agent's tools as
+        # its own list, not its choice; up again, each has the same tools,
+        # and chose nothing. A release on sets keeps them.
+        if schema < 121:
+            with sqlite3.connect(store) as conn:
+                columns = [row[1] for row in conn.execute('PRAGMA table_info(bots)')]
+            conn.close()
+            self.assertNotIn('tool_choice', columns)
+            again = self.open(self.binary, store)
+            for bot in BOTS:
+                record = again.request('inspect', bot=bot)['result']
+                self.assertEqual([t['name'] for t in record.get('declared', [])], had[bot], bot)
+                self.assertNotIn('sets', record)
+                self.assertNotIn('description_sandboxed', json.dumps(record.get('declared', [])))
+            # The gate names the set's tools instead.
+            self.assertEqual(again.request('inspect', bot='Helper')['result']['gates'],
+                             [{'tag': 'manual', 'tools': sorted(t for t in had['Helper'] if t.startswith('tool_'))}])
+            again.close()
         # The first pass's copy, named by the second, makes way for this one's.
         for copy in Path(store).parent.glob(Path(store).name + '.schema-*.backup'):
             copy.unlink()
