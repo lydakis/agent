@@ -5531,6 +5531,13 @@ struct MarginBehind {
     first: i64,
 }
 
+/// The read stops with the window that began it.
+impl Drop for MarginBehind {
+    fn drop(&mut self) {
+        self.job.abort();
+    }
+}
+
 /// The margin brought up off the screen ([`margin_read`]).
 struct MarginRead {
     margin: margin::Margin,
@@ -15170,9 +15177,6 @@ impl App {
             woken.notify_one();
             read
         });
-        if let Some(behind) = self.margin_behind.take() {
-            behind.job.abort();
-        }
         self.margin.catching_up();
         self.margin_behind = Some(MarginBehind {
             job,
@@ -15187,7 +15191,7 @@ impl App {
     /// brought up to the page drawn. Read short, the margin stays as it
     /// was drawn, and the next window reads it again. Whether it came.
     async fn margin_in(&mut self) -> bool {
-        let Some(behind) = self
+        let Some(mut behind) = self
             .margin_behind
             .take_if(|behind| behind.job.is_finished())
         else {
@@ -15197,14 +15201,19 @@ impl App {
             margin,
             mut calls,
             last,
-        })) = behind.job.await
+        })) = (&mut behind.job).await
         else {
             return true;
         };
         self.margin.caught_up(margin);
-        for held in behind.held {
+        for held in std::mem::take(&mut behind.held) {
             match held {
-                Held::Call(applied) => self.note_applied(applied),
+                // Counted posted when it was done the first time.
+                Held::Call(applied) => {
+                    let posted = self.margin.posted();
+                    self.note_applied(applied);
+                    self.margin.recount(posted);
+                }
                 Held::Closed(node, id) => {
                     self.margin.remove(&id, Some((node, &format!("m{node}"))));
                 }
@@ -48343,6 +48352,40 @@ mod tests {
         margin_landed(&mut app).await;
         assert!(app.margin.note("kept").is_none());
         assert_eq!(app.margin.through(), Some(9));
+    }
+
+    /// A note the page put up counts once: done again when the catch-up
+    /// lands, with nothing changed in the gap, a closed margin stays closed.
+    #[tokio::test]
+    async fn a_page_note_done_again_after_the_catch_up_is_not_counted_new() {
+        let items = json!({
+            "9": {"type": "function_call", "call_id": "c9", "name": "margin",
+                "arguments": json!({"kind": "pinned", "id": "kept", "markdown": "on the page"}).to_string()},
+            "10": {"type": "function_call_output", "call_id": "c9", "output": "In the margin."},
+        });
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") if asked["min_node"].is_null() => json!({
+                "nodes": [{"node": 10}, {"node": 9}], "next_from": 8,
+            }),
+            Some("history_nodes") => {
+                json!({"nodes": (3..=8).rev().map(|node| json!({"node": node})).collect::<Vec<_>>(),
+                    "next_from": null})
+            }
+            _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
+                .map(|node| json!({"node": node, "item": items.get(node.to_string())
+                    .cloned().unwrap_or(json!({"type": "reasoning"}))}))
+                .collect::<Vec<_>>()}),
+        })
+        .await;
+        let mut app = app(client);
+        app.margin.advance(2);
+        let page = read_conversation(&app.client, "b", 0, false).await.unwrap();
+        app.draw_since(page).await;
+        assert!(app.margin_behind.is_some());
+        let posted = app.margin.posted();
+        margin_landed(&mut app).await;
+        assert_eq!(app.margin.posted(), posted);
+        assert!(app.margin.note("kept").is_some());
     }
 
     /// Scrolled into older history while the margin catches up, a close

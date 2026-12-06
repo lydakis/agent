@@ -1286,6 +1286,12 @@ impl Margin {
         self.posted
     }
 
+    /// The notes put up or changed counted `posted` again: a change done
+    /// again is not a new one.
+    pub fn recount(&mut self, posted: u64) {
+        self.posted = posted;
+    }
+
     /// Why the margin as it stands refuses the call `arguments`: see
     /// [`refusal`].
     pub fn refusal(&self, arguments: &Value) -> Option<(&'static str, String)> {
