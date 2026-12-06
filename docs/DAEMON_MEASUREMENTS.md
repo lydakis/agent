@@ -16018,3 +16018,63 @@ rounds a side, main 044c98f as base, the same container):
 No measure past the gate's 15%, and store work per turn the same. A reply
 that is a value is encoded as before (`Frame::encode` of the same response
 object); only the listing answers with written JSON.
+
+## Relations on history pages
+
+Relations (schema 124, protocol 118) put each entry's relations on its
+`history_items` entry, read for the whole page in one cached statement
+(the page's nodes through `json_each`, each keyed through a switch's
+`translated` copies, filtered to the bots the reader reads relations of),
+then kept to those whose `at` the reader's history holds. Objective: an
+entry carries what was said about it at no page cost a person would see.
+Guardrails: no page read more than 1 ms slower than main, plain `submit`
+and `tool_result` as fast as main, no store job added to a turn.
+
+`bench.relations_ab` on stores `bench.grow_store` grew with main c3fe4a2
+(5,000 agents, 38k turns, 1.4 GB; 10,000 agents, 77k turns, 2.8 GB),
+both sides from one copy main prepared: ten leads switched to the other
+family, five leads forked twenty times with a turn on each fork, fifty
+`asker` bots declaring `ask`. The branch's copy then got ten relations on
+every bot's newest page (50k and 98k relations), and each fork one more on
+a node its lead's page holds. Both daemons ran at once on a 4-CPU Linux
+container, each 400-node page (about 700 KB) read on one side then the
+other, five times a round, three rounds, while four turns ran on each
+side's other bots (the branch's sent with `relates_to`). Page latency in
+ms, client side, 750 reads a side:
+
+| Agents | Page | Main p50 / p99 | Branch p50 / p99 |
+| ---: | --- | ---: | ---: |
+| 5,000 | switched lead | 20.51 / 32.57 | 21.32 / 36.16 |
+| 5,000 | forked lead | 19.89 / 26.03 | 20.60 / 27.64 |
+| 5,000 | fork | 19.81 / 28.52 | 20.32 / 28.09 |
+| 5,000 | lead | 19.84 / 26.53 | 20.26 / 30.06 |
+| 5,000 | all | 20.00 / 28.49 | 20.53 / 30.95 |
+| 10,000 | switched lead | 22.37 / 30.41 | 22.89 / 32.35 |
+| 10,000 | forked lead | 21.39 / 28.22 | 22.51 / 30.90 |
+| 10,000 | fork | 21.51 / 31.92 | 21.79 / 31.98 |
+| 10,000 | lead | 21.04 / 29.85 | 22.32 / 32.57 |
+| 10,000 | all | 21.42 / 31.41 | 22.19 / 32.43 |
+
+Daemon CPU over the reads (with the writers' turns): 6.78 against 7.07 s
+at 5,000, 7.54 against 7.51 s at 10,000. Under that load one group's p50
+moves by up to 1.5 ms between rounds on the same side, so the daemon's own
+cost was also read alone, the 10,000 store, 30 leads and 20 forks read
+ten times a side with nothing else running: the storage reader's time per
+page 11.72 ms on main, 11.93 ms on the branch (+0.21 ms), the daemon's CPU
+per page 15.30 against 15.66 ms (+0.36 ms, the relations read and written
+into the page), p50 20.27 against 20.69 ms.
+
+Writes, one at a time on bots nothing else runs on, ms:
+
+| Agents | Request | Main p50 / p99 | Branch, plain | Branch, with `relates_to` |
+| ---: | --- | ---: | ---: | ---: |
+| 5,000 | `submit` | 2.14 / 4.54 | 2.20 / 3.05 | 2.54 / 5.21 |
+| 5,000 | `tool_result` | 0.78 / 2.64 | 0.77 / 1.10 | 1.64 / 2.50 |
+| 10,000 | `submit` | 2.23 / 10.36 | 2.12 / 4.01 | 2.39 / 9.59 |
+| 10,000 | `tool_result` | 0.75 / 1.04 | 0.74 / 0.99 | 1.64 / 2.88 |
+
+A plain `tool_result` to a running turn writes nothing: the answer is held
+until the turn's own commit. One with a relation writes it at once, so its
+reply waits for a group commit (about 0.9 ms more); only results that
+relate pay it. A message's relation joins the commits its submit and its
+take already make.
