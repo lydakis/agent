@@ -34,6 +34,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use unicode_width::UnicodeWidthStr;
 
 /// The name of the tool the lead asks with.
@@ -507,6 +508,130 @@ pub fn settled(mut ask: Ask, output: &str) -> Ask {
     ask
 }
 
+/// A call in a history: its turn and call ID, as provider IDs repeat
+/// across turns.
+type At = (Option<i64>, String);
+
+/// Where a history's asks stand, read in any order: the person's first
+/// answer to each and the agent's first close of each that was taken, by
+/// the ask each names. The one reader every surface asks: a window's
+/// cards, the store's follow, a pick's check and a close read it, so a
+/// card read back in any order, past pages only read, says the same as
+/// the history read whole.
+#[derive(Clone, Debug, Default)]
+pub struct Ledger {
+    /// The person's first answer to each ask: its node and words. Each
+    /// state here is kept cut to a line ([`State::kept`]), so a long
+    /// history read holds no more than that.
+    answers: HashMap<String, (i64, State)>,
+    /// The agent's first close of each ask that was taken: its node and
+    /// what it left the ask as.
+    closes: HashMap<String, (i64, State)>,
+    /// Calls whose result is not read yet, by turn and call: a
+    /// `close_ask`'s node and close, as one still running may yet fail,
+    /// and none for any other, so its result is let go when read.
+    calls: HashMap<At, Option<(i64, String, State)>>,
+    /// Results read before their call, as a history read newest first
+    /// reads them, by turn and call: whether each was taken. Let go once
+    /// their call is read.
+    results: HashMap<At, bool>,
+    /// The one ask read for, when only its answer and closes are kept.
+    only: Option<String>,
+}
+
+impl Ledger {
+    /// A ledger of one ask alone, so a long history costs no more than it.
+    pub fn of(id: &str) -> Self {
+        Self {
+            only: Some(id.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// Takes in `item`, at `node` of `turn`, the person's own words when
+    /// `person`: the ask it answers, or closes once its result says the
+    /// close was taken, settled by it. The ask it settled, if any.
+    pub fn read(
+        &mut self,
+        node: i64,
+        turn: Option<i64>,
+        item: &Value,
+        person: bool,
+    ) -> Option<String> {
+        let at = || (turn, item["call_id"].as_str().unwrap_or("").to_owned());
+        match item["type"].as_str() {
+            Some("function_call") => {
+                let closing = closed_by(item).filter(|(closed, _)| self.wants(closed));
+                match (self.results.remove(&at()), closing) {
+                    (Some(true), Some((closed, state))) => self.close(closed, node, state),
+                    (Some(_), _) => None,
+                    (None, closing) => {
+                        let close = closing.map(|(closed, state)| (node, closed, state));
+                        self.calls.insert(at(), close);
+                        None
+                    }
+                }
+            }
+            Some("function_call_output") => {
+                let taken = item["failed"] != true && !crate::reactions::refused(item);
+                match self.calls.remove(&at()) {
+                    Some(Some((node, closed, state))) if taken => self.close(closed, node, state),
+                    Some(_) => None,
+                    None => {
+                        self.results.insert(at(), taken);
+                        None
+                    }
+                }
+            }
+            _ if item["role"] == "user" && person => {
+                let text = crate::text(item);
+                let (Some(id), Some((_, answer))) = (answered(&text), split(&text)) else {
+                    return None;
+                };
+                if !self.wants(id) || self.answers.get(id).is_some_and(|(at, _)| *at <= node) {
+                    return None;
+                }
+                let answer = State::Answered(answer.trim().to_owned()).kept();
+                self.answers.insert(id.to_owned(), (node, answer));
+                Some(id.to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    /// `id` closed at `node` as `state`, unless closed before.
+    fn close(&mut self, id: String, node: i64, state: State) -> Option<String> {
+        if !self.wants(&id) || self.closes.get(&id).is_some_and(|(at, _)| *at <= node) {
+            return None;
+        }
+        self.closes.insert(id.clone(), (node, state.kept()));
+        Some(id)
+    }
+
+    /// The first node of `turn` holding a close whose result is not read
+    /// yet: it settles nothing until its result is.
+    pub fn waiting(&self, turn: Option<i64>) -> Option<i64> {
+        (self.calls.iter())
+            .filter(|((of, _), _)| turn.is_some() && *of == turn)
+            .filter_map(|(_, close)| close.as_ref().map(|(node, _, _)| *node))
+            .min()
+    }
+
+    /// Whether answers and closes of `id` are kept.
+    fn wants(&self, id: &str) -> bool {
+        self.only.as_deref().is_none_or(|only| only == id)
+    }
+
+    /// Where ask `id` stands by what was read: the person's answer, which
+    /// the daemon takes once, over any close; then the agent's close.
+    pub fn state(&self, id: &str) -> State {
+        match self.answers.get(id).or_else(|| self.closes.get(id)) {
+            Some((_, state)) => state.clone(),
+            None => State::Open,
+        }
+    }
+}
+
 /// The oldest question still open among `bot`'s `items`, newest first,
 /// whole, as its card shows it, under the ID [`id`] gives it from the
 /// `turn` each call is marked with: an `ask` call that was
@@ -519,60 +644,54 @@ pub fn open(items: &[Value]) -> Option<Ask> {
     opens(items).into_iter().next()
 }
 
-/// Every question [`open`] would find open among `items`, oldest first.
+/// Every question [`open`] would find open among `items`, oldest first:
+/// each `ask` call taken whose ask the [`Ledger`] of the same items holds
+/// open.
 pub fn opens(items: &[Value]) -> Vec<Ask> {
-    let (mut answers, mut refused, mut open) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ledger = Ledger::default();
     // Each call's result, by turn and call, as provider IDs repeat across
     // turns: what Sonny took an ask as, its plan and deadline, is there.
-    let mut results: Vec<((Value, Value), String)> = Vec::new();
-    for item in items {
+    let mut results: HashMap<(Value, Value), (bool, String)> = HashMap::new();
+    for (node, item) in items.iter().enumerate() {
         let at = (item["turn"].clone(), item["call_id"].clone());
-        if item["role"] == "user"
-            && let Some(call) = answer_of(&crate::text(item), item["from"].as_str())
-        {
-            answers.push(call.to_owned());
-        }
+        // Read newest first: a later item is an older node.
+        let node = -(node as i64);
+        ledger.read(node, item["turn"].as_i64(), item, item["from"].is_null());
         if item["type"] == "function_call_output" {
-            match item["failed"] == true || crate::reactions::refused(item) {
-                true => refused.push(at.clone()),
-                false => results.push((at.clone(), crate::output(item).0)),
-            }
-        }
-        // The agent closed it, as an answer would, once its close was
-        // taken: one still running may yet fail.
-        if let Some((closed, _)) = closed_by(item)
-            && results.iter().any(|(of, _)| *of == at)
-        {
-            answers.push(closed);
-        }
-        if item["type"] == "function_call"
-            && item["name"] == TOOL
-            && !refused.contains(&at)
-            && let Some(mut ask) = item["arguments"]
-                .as_str()
-                .and_then(|a| serde_json::from_str::<Value>(a).ok())
-                .and_then(|arguments| call("", &arguments))
-        {
-            let asked = (item["turn"].as_i64())
-                .zip(item["call_id"].as_str())
-                .map(|(turn, call)| id(turn, call));
-            match (answers.iter()).position(|answered| Some(answered) == asked.as_ref()) {
-                Some(at) => {
-                    answers.remove(at);
-                }
-                None => {
-                    // One whose turn is not known no answer names.
-                    ask.id = (asked.or_else(|| item["call_id"].as_str().map(str::to_owned)))
-                        .unwrap_or_default();
-                    if let Some((_, said)) = results.iter().find(|(of, _)| *of == at) {
-                        ask = settled(ask, said);
-                    }
-                    open.push(ask);
-                }
-            }
+            let taken = item["failed"] != true && !crate::reactions::refused(item);
+            results.insert(at, (taken, crate::output(item).0));
         }
     }
-    open.reverse();
+    let mut open = Vec::new();
+    for item in items.iter().rev() {
+        let at = (item["turn"].clone(), item["call_id"].clone());
+        let result = results.get(&at);
+        if item["type"] != "function_call"
+            || item["name"] != TOOL
+            || result.is_some_and(|(taken, _)| !taken)
+        {
+            continue;
+        }
+        let Some(mut ask) = (item["arguments"].as_str())
+            .and_then(|a| serde_json::from_str::<Value>(a).ok())
+            .and_then(|arguments| call("", &arguments))
+        else {
+            continue;
+        };
+        // One whose turn is not known no answer names.
+        ask.id = (item["turn"].as_i64())
+            .zip(item["call_id"].as_str())
+            .map(|(turn, call)| id(turn, call))
+            .or_else(|| item["call_id"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if ledger.state(&ask.id).settled() {
+            continue;
+        }
+        if let Some((_, said)) = result {
+            ask = settled(ask, said);
+        }
+        open.push(ask);
+    }
     open
 }
 
@@ -1396,21 +1515,15 @@ pub fn reminder(gate: &str, when: &str, message: &str) -> Option<Reminder> {
 /// answered by the person, closed by the agent, or open.
 #[derive(Default)]
 struct Standing {
-    /// The person's answers after the call, by ask, newest first.
-    answers: Vec<(String, String)>,
-    /// The agent's closes after it that were taken, by ask, newest first.
-    closes: Vec<(String, State)>,
+    /// What the history after the call says of the asks: the one reader.
+    ledger: Ledger,
     /// The calls taken whose call is not read yet, by turn and call: a
-    /// close counts once its result says it was taken, as one still
-    /// running may yet fail. A result comes after its call, so each is
-    /// let go once its call is read.
+    /// result comes after its call, so each is let go once its call is
+    /// read.
     taken: Vec<(i64, Value)>,
     /// The calls that failed or were refused whose call is not read yet,
     /// by turn and call, let go the same way.
     refused: Vec<(i64, Value)>,
-    /// The one ask read for, when only its answers and closes are kept,
-    /// so a long history costs no more than that ask's.
-    wanted: Option<String>,
     /// A call not to count, by turn and call: the close being answered.
     skip: Option<(i64, Value)>,
 }
@@ -1453,20 +1566,23 @@ impl Standing {
     /// each with what came of it.
     fn read(&mut self, at: i64, entry: &Value) -> Vec<(Value, Came)> {
         let items = crate::responses(&entry["item"]);
+        let node = entry["node"].as_i64().unwrap_or(i64::MIN);
+        let person = crate::reactions::said_by_person(entry).is_some();
         let mut read = Vec::with_capacity(items.len());
-        let wanted = |of: &str| self.wanted.as_deref().is_none_or(|wanted| wanted == of);
         // An entry's results first, as they come after its calls.
         for item in items
             .iter()
             .filter(|item| item["type"] == "function_call_output")
         {
             let made = (at, item["call_id"].clone());
+            if self.skip.as_ref() != Some(&made) {
+                self.ledger.read(node, Some(at), item, person);
+            }
             match item["failed"] == true || crate::reactions::refused(item) {
                 true => self.refused.push(made),
                 false => self.taken.push(made),
             }
         }
-        let mut closes = Vec::new();
         for item in items.iter().filter(|item| item["type"] == "function_call") {
             let made = (at, item["call_id"].clone());
             let mut came = Came::Running;
@@ -1480,39 +1596,19 @@ impl Standing {
                 }
             }
             read.push((item.clone(), came));
-            if let Some((closed, state)) = closed_by(item)
-                && self.skip.as_ref() != Some(&made)
-                && came == Came::Taken
-                && wanted(&closed)
-            {
-                closes.push((closed, state));
+            if self.skip.as_ref() != Some(&made) {
+                self.ledger.read(node, Some(at), item, person);
             }
         }
-        self.closes.extend(closes);
-        if crate::reactions::said_by_person(entry).is_some() {
-            let text = crate::text(&entry["item"]);
-            if let (Some(answered), Some((_, answer))) = (answer_of(&text, None), split(&text))
-                && wanted(answered)
-            {
-                self.answers
-                    .push((answered.to_owned(), answer.trim().to_owned()));
-            }
+        for item in items.iter().filter(|item| item["role"] == "user") {
+            self.ledger.read(node, Some(at), item, person);
         }
         read
     }
 
-    /// Where ask `asked` stands by what was read after it. The person's
-    /// first answer counts, as the daemon takes only the first, over any
-    /// close; then the agent's first close that was taken.
+    /// Where ask `asked` stands by what was read after it.
     fn state(&self, asked: &str) -> State {
-        if let Some((_, answer)) = (self.answers.iter().rev()).find(|(of, _)| of == asked) {
-            return State::Answered(answer.clone());
-        }
-        let closed = (self.closes.iter().rev()).find(|(of, _)| of == asked);
-        match closed {
-            Some((_, state)) => state.clone(),
-            None => State::Open,
-        }
+        self.ledger.state(asked)
     }
 }
 
@@ -1561,7 +1657,7 @@ pub async fn standing(
 ) -> agent_client::Result<Option<(Ask, State)>> {
     let mut reading = Standing {
         skip: skip.map(|(turn, call)| (turn, json!(call))),
-        wanted: Some(id(turn, call)),
+        ledger: Ledger::of(&id(turn, call)),
         ..Standing::default()
     };
     let mut found = None;
@@ -2628,6 +2724,154 @@ mod tests {
         arguments
     }
 
+    /// One reader, any order: a history of asks, the person's picks, another
+    /// agent's same words, and the agent's closes (some failed, some of
+    /// questions already answered), call IDs repeating across turns, read
+    /// whole oldest first (a window drawing it), newest first (a pick's
+    /// check), and cut into pages read in any order (Home's walk, a redraw
+    /// drawing pages as the view nears them), says the same of every ask;
+    /// and [`opens`] finds open just the asks it holds open.
+    #[test]
+    fn the_ledger_says_the_same_whatever_order_the_history_is_read_in() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let output = |call: &str, refused: bool| {
+            let said = match refused {
+                true => r#"{"error":"invalid_arguments"}"#,
+                false => r#"{"asked":true}"#,
+            };
+            json!({"type": "function_call_output", "call_id": call, "output": said})
+        };
+        for _ in 0..500 {
+            // Each item at its node, oldest first, with its turn; the asks
+            // put, and where each stands, as the person and the agent left it.
+            let mut history: Vec<(i64, i64, Value)> = Vec::new();
+            let mut asked: Vec<String> = Vec::new();
+            let mut stands: HashMap<String, State> = HashMap::new();
+            for turn in 1..=(2 + next(6) as i64) {
+                for step in 0..=next(6) {
+                    let node = history.len() as i64 + 1;
+                    let picked = asked.get(next(asked.len().max(1) as u64) as usize).cloned();
+                    match (next(5), picked) {
+                        (0, _) => {
+                            let call = format!("c{step}");
+                            let refused = next(5) == 0;
+                            let arguments = json!({"question": format!("Q{turn}/{step}?"),
+                                "options": [{"label": "Yes", "explanation": "e"},
+                                    {"label": "No", "explanation": "e"}]});
+                            history.push((
+                                node,
+                                turn,
+                                json!({"type": "function_call",
+                                "name": TOOL, "call_id": call,
+                                "arguments": arguments.to_string()}),
+                            ));
+                            history.push((node + 1, turn, output(&call, refused)));
+                            if !refused {
+                                asked.push(id(turn, &call));
+                                stands.insert(id(turn, &call), State::Open);
+                            }
+                        }
+                        (1, Some(ask)) => {
+                            let text = format!("You asked ({ask}): Q?\n\npick {node}");
+                            let mut said = json!({"type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": text}]});
+                            // Another agent's same words answer nothing.
+                            match next(4) == 0 {
+                                true => said["from"] = json!("calc.other"),
+                                false => {
+                                    let first = !matches!(stands[&ask], State::Answered(_));
+                                    if first {
+                                        stands.insert(ask, State::Answered(format!("pick {node}")));
+                                    }
+                                }
+                            }
+                            history.push((node, turn, said));
+                        }
+                        (2, Some(ask)) => {
+                            let call = format!("k{step}");
+                            let failed = next(4) == 0;
+                            let mut close =
+                                closing_call(&ask, "withdrawn", None, &format!("n{node}"));
+                            close["call_id"] = json!(call);
+                            history.push((node, turn, close));
+                            history.push((node + 1, turn, output(&call, failed)));
+                            if !failed && stands[&ask] == State::Open {
+                                stands.insert(ask, State::Withdrawn(format!("n{node}")));
+                            }
+                        }
+                        _ => history.push((
+                            node,
+                            turn,
+                            json!({"type": "message",
+                            "role": "assistant", "content": [{"type": "output_text",
+                            "text": "ok"}]}),
+                        )),
+                    }
+                }
+            }
+            let read = |order: &[&(i64, i64, Value)]| {
+                let mut ledger = Ledger::default();
+                for (node, turn, item) in order {
+                    ledger.read(*node, Some(*turn), item, item["from"].is_null());
+                }
+                ledger
+            };
+            let oldest: Vec<&(i64, i64, Value)> = history.iter().collect();
+            let newest: Vec<&(i64, i64, Value)> = history.iter().rev().collect();
+            // Pages of any size, oldest first within, read in any order.
+            let mut pages: Vec<Vec<&(i64, i64, Value)>> = Vec::new();
+            let mut rest = &oldest[..];
+            while !rest.is_empty() {
+                let cut = (1 + next(8) as usize).min(rest.len());
+                pages.push(rest[..cut].to_vec());
+                rest = &rest[cut..];
+            }
+            for at in (1..pages.len()).rev() {
+                pages.swap(at, next(at as u64 + 1) as usize);
+            }
+            let paged: Vec<&(i64, i64, Value)> = pages.into_iter().flatten().collect();
+            // Calls still running, whose result is not written.
+            let running = (history.iter())
+                .filter(|(_, turn, item)| {
+                    item["type"] == "function_call"
+                        && !history.iter().any(|(_, of, result)| {
+                            of == turn
+                                && result["type"] == "function_call_output"
+                                && result["call_id"] == item["call_id"]
+                        })
+                })
+                .count();
+            for ledger in [read(&oldest), read(&newest), read(&paged)] {
+                for (ask, state) in &stands {
+                    assert_eq!(&ledger.state(ask), state, "{ask} in {history:#?}");
+                }
+                // A call's result read, both are let go, in either order.
+                assert!(ledger.results.is_empty());
+                assert_eq!(ledger.calls.len(), running);
+            }
+            // What the store's follow finds open, from the history newest first.
+            let items: Vec<Value> = (history.iter().rev())
+                .map(|(_, turn, item)| {
+                    let mut item = item.clone();
+                    item["turn"] = json!(turn);
+                    item
+                })
+                .collect();
+            let open: Vec<String> = opens(&items).into_iter().map(|ask| ask.id).collect();
+            let held: Vec<String> = (asked.iter())
+                .filter(|ask| stands[*ask] == State::Open)
+                .cloned()
+                .collect();
+            assert_eq!(open, held, "{history:#?}");
+        }
+    }
+
     fn closing_call(id: &str, outcome: &str, option: Option<u64>, note: &str) -> Value {
         let mut arguments = json!({"id": id, "outcome": outcome, "note": note});
         if let Some(option) = option {
@@ -2810,7 +3054,7 @@ mod tests {
         // and a result goes once its call is read.
         let other = call(&id(1, "z9"), &asked(true)).unwrap();
         let mut reading = Standing {
-            wanted: Some(id(2, "a1")),
+            ledger: Ledger::of(&id(2, "a1")),
             ..Standing::default()
         };
         let mut withdrawn_other = closing_call("ask:1/z9", "withdrawn", None, "n");
@@ -2831,7 +3075,7 @@ mod tests {
         ] {
             reading.entry(at, &entry, 2, "a1");
         }
-        assert!(reading.answers.is_empty() && reading.closes.is_empty());
+        assert!(reading.ledger.answers.is_empty() && reading.ledger.closes.is_empty());
         assert_eq!(reading.taken, [(3, json!("k2"))]);
     }
 
