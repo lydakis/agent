@@ -23108,7 +23108,9 @@ impl App {
     /// older than them: each answer and close settles its question, as
     /// drawing them would, so a card drawn above knows where it stands.
     fn settle_read(&mut self, items: &[(i64, Value)]) {
-        let mut closes: HashMap<&str, &Value> = HashMap::new();
+        // Kept cut to a line, as for a card no longer drawn: these pages
+        // are not drawn, and a long read back holds no more than that.
+        let mut closes: HashMap<&str, (String, asks::State)> = HashMap::new();
         for (_, item) in items {
             match (item["type"].as_str(), item["role"].as_str()) {
                 (_, Some("user")) => {
@@ -23116,19 +23118,21 @@ impl App {
                     if let Some(id) = asks::answer_of(&said, item["from"].as_str())
                         && let Some((_, answer)) = asks::split(&said)
                     {
-                        self.settle(id, asks::State::Answered(answer.trim().into()));
+                        self.settle(id, asks::State::Answered(answer.trim().into()).kept());
                     }
                 }
-                (Some("function_call"), _) if item["name"] == asks::CLOSE => {
-                    closes.insert(item["call_id"].as_str().unwrap_or(""), &item["arguments"]);
+                (Some("function_call"), _) => {
+                    if let Some(closed) = asks::closed_by(item) {
+                        closes.insert(item["call_id"].as_str().unwrap_or(""), closed);
+                    }
                 }
                 (Some("function_call_output"), _) => {
-                    if let Some(arguments) = closes.remove(item["call_id"].as_str().unwrap_or(""))
+                    if let Some((id, state)) = closes.remove(item["call_id"].as_str().unwrap_or(""))
                         && !output(item).1
                         && denial(item).is_none()
                         && !reactions::refused(item)
                     {
-                        self.ask_closed(arguments);
+                        self.settle(&id, state.kept());
                     }
                 }
                 _ => {}
@@ -45427,7 +45431,7 @@ mod tests {
                     node,
                     node,
                     json!({"type": "message", "role": "user", "content": [{"type": "input_text",
-                        "text": "You asked (ask:1/c1): Ship it?\n\nNow"}]}),
+                        "text": "You asked (ask:1/c1): Ship it?\n\nNow\nand why, at length"}]}),
                 ),
                 node => (node, node, said(format!("worked on {node}"))),
             })
@@ -45508,6 +45512,7 @@ mod tests {
         }
         assert!(!app.screen.let_go_page(first));
         assert!(app.asking().is_none());
+        // Kept cut to its line, as the page that said it was not drawn.
         let card = app.cards[&asks::id(1, "c1")].1.clone();
         assert_eq!(app.card_state(&card), asks::State::Answered("Now".into()));
     }
