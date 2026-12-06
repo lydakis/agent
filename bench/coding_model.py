@@ -4,7 +4,8 @@ store-growth and packing screens (`bench.grow_store`, `bench.packing_busy`).
 Prompt `run:SEED:ROUNDS:` followed by prose: the model answers ROUNDS rounds,
 each a reasoning item (random encrypted content, as real reasoning is) and a
 shell call reading a slice of a source file, then a reasoning item and a
-reply. Compaction requests get a ~4 KB summary.
+reply. Prompt `ask:SEED:1:` makes one round a call of `ask`, a tool its
+client declares, instead. Compaction requests get a ~4 KB summary.
 """
 import base64
 import hashlib
@@ -60,16 +61,19 @@ class Model(http.server.BaseHTTPRequestHandler):
         last = request['input'][-1]
         done = sum(1 for i in request['input'] if i.get('type') == 'function_call_output'
                    and i.get('call_id', '').startswith('t' + str(len(users)) + '-'))
-        if user.startswith('[compaction request]') or 'summar' in (request.get('instructions') or '')[:200].lower() and not user.startswith('run:'):
+        if user.startswith('[compaction request]') or 'summar' in (request.get('instructions') or '')[:200].lower() and not user.startswith(('run:', 'ask:')):
             rng = random.Random(length)
             output = [{'type': 'message', 'role': 'assistant',
                        'content': [{'type': 'output_text', 'text': prose(rng, 4000)}]}]
         else:
             head = user.split(':', 3)
-            seed, rounds = (int(head[1]), int(head[2])) if user.startswith('run:') else (length, 0)
+            seed, rounds = (int(head[1]), int(head[2])) if user.startswith(('run:', 'ask:')) else (length, 0)
             rng = random.Random(seed * 1000 + done)
             # Only count calls of this turn: ids carry the user-message count.
-            if done < rounds:
+            if done < rounds and user.startswith('ask:'):
+                output = [{'type': 'function_call', 'name': 'ask', 'call_id': f't{len(users)}-{done}',
+                           'arguments': json.dumps({'question': prose(rng, 120)})}]
+            elif done < rounds:
                 path, n = rng.choice(CORPUS)
                 a = rng.randint(1, max(1, n - 60))
                 b = a + rng.randint(25, 110)

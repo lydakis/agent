@@ -344,7 +344,7 @@ impl Agent {
             },
             "session/list" => self.listed(params).await,
             REACT => match self.session(params) {
-                Ok(session) => session.react(&self, params).await,
+                Ok(session) => session.react(params).await,
                 Err(error) => Err(error),
             },
             "session/set_config_option" => match self.session(params) {
@@ -1677,9 +1677,10 @@ impl Session {
     /// A client's reaction to one of the bot's replies, by its
     /// `messageId`: attached to the bot's next model call, as a reaction
     /// in Sonny's window is, so it starts no turn. Without a person named
-    /// it is the person's own, kept where the window draws it, and taking
-    /// it off takes it off there; the bot is told only of one added.
-    async fn react(&self, agent: &Agent, params: &Value) -> Reply {
+    /// it is the person's own, a relation about the reply that every
+    /// window draws, and taking it off takes it off there; the bot is told
+    /// only of one added.
+    async fn react(&self, params: &Value) -> Reply {
         let person = person(params).map_err(|error| (INVALID_PARAMS, error))?;
         let emoji = params["emoji"].as_str().map(str::trim).unwrap_or("");
         if crate::transcript::reaction(emoji) != Some(emoji) {
@@ -1713,18 +1714,22 @@ impl Session {
                 last,
             )
         };
-        let kept = match (person, bot_id) {
-            (None, Some(bot_id)) => {
-                let store = agent_client::socket::canonical_store(&agent.options.store)
-                    .unwrap_or_else(|_| agent.options.store.clone());
-                let mut kept = reactions::Reactions::load(Some(&reactions::key(&store, bot_id)));
-                if !(kept.set(node, emoji, !remove)).map_err(|error| (FAILED, error))? {
-                    return Ok(json!({}));
-                }
-                Some(kept)
+        let failed = |error: agent_client::Error| (FAILED, error.to_string());
+        // The person's own: a relation about the reply, unless it is so
+        // already.
+        let own = person.is_none();
+        if own {
+            let mut kept = reactions::Reactions::default();
+            let read = reactions::of_reply(&client, &bot, node).await;
+            for relation in read.map_err(|error| (FAILED, error))? {
+                kept.read(&relation);
             }
-            _ => None,
-        };
+            if kept.on(node).iter().any(|on| on == emoji) != remove {
+                return Ok(json!({}));
+            }
+            let relate = reactions::relate(&bot, node, emoji, !remove, crate::unique("acp"));
+            client.request("relate", relate).await.map_err(failed)?;
+        }
         if remove {
             return Ok(json!({}));
         }
@@ -1735,10 +1740,11 @@ impl Session {
             submitted["person"] = json!(person);
         }
         if let Err(error) = client.request("submit", submitted).await {
-            if let Some(mut kept) = kept {
-                let _ = kept.set(node, emoji, false);
+            if own {
+                let off = reactions::relate(&bot, node, emoji, false, crate::unique("acp"));
+                let _ = client.request("relate", off).await;
             }
-            return Err((FAILED, error.to_string()));
+            return Err(failed(error));
         }
         Ok(json!({}))
     }
@@ -3814,10 +3820,11 @@ async fn send_pick(
         Some(person) => {
             submitted["person"] = json!(person);
             let key = format!("{} {person}", ask.id);
+            asks::relate_answer(client, bot, &ask.id, ask.node, &mut submitted).await;
             (crate::submit_once(client, &key, submitted).await).map_err(|e| e.to_string())?;
         }
         None => {
-            crate::answer_once(client, &ask.id, submitted).await?;
+            crate::answer_once(client, &ask.id, ask.node, submitted).await?;
         }
     }
     Ok(true)

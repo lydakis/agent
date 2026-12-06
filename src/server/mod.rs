@@ -383,6 +383,56 @@ struct ToolError {
     code: String,
     detail: Option<String>,
 }
+/// What a message or a result says of an entry of the bot's history:
+/// its `kind` and `body`, which are the client's, and the entry, its
+/// `target`. A result's relation with no target is about its own call.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Relation {
+    kind: String,
+    target: Option<Target>,
+    body: Option<Value>,
+}
+/// An entry of a bot's history: a node, and maybe one call within it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    node: i64,
+    call_id: Option<String>,
+}
+/// The most bytes a relation's body may take as JSON.
+const RELATION_BODY_BYTES: usize = 2048;
+impl Relation {
+    /// Checked as the store keeps it.
+    fn checked(self) -> Result<agent_runtime::store::RelatesTo> {
+        let invalid = |detail: &str| fail_with("invalid_relation", detail);
+        if name("kind", &self.kind).is_err() {
+            return invalid("kind is 1 to 128 of A-Z a-z 0-9 . _ -");
+        }
+        let body = self.body.map(|body| body.to_string());
+        if body
+            .as_ref()
+            .is_some_and(|body| body.len() > RELATION_BODY_BYTES)
+        {
+            return invalid("body may be up to 2048 bytes as JSON");
+        }
+        let (node, call_id) = match self.target {
+            Some(Target { node, call_id }) => (Some(node), call_id),
+            None => (None, None),
+        };
+        if call_id.as_ref().is_some_and(|call| {
+            call.is_empty() || call.len() > 512 || call.chars().any(char::is_control)
+        }) {
+            return invalid("a target's call_id is 1 to 512 characters");
+        }
+        Ok(agent_runtime::store::RelatesTo {
+            kind: self.kind,
+            node,
+            call_id,
+            body,
+        })
+    }
+}
 /// Who wrote a submitted prompt: a bot's turn. Declared by the submitter.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -742,6 +792,9 @@ enum Command {
         /// A message of this bot's, from this same sender, that this one
         /// replaces: withdrawn if still in line, else left as it is.
         replaces: Option<i64>,
+        /// What it says of an entry already in the bot's history, which
+        /// happens when a turn takes it in.
+        relates_to: Option<Relation>,
     },
     Interrupt {
         bot: String,
@@ -868,6 +921,9 @@ enum Command {
         call_id: String,
         output: Option<ToolOutput>,
         error: Option<ToolError>,
+        /// With `output`: what the call says of an entry of the bot's
+        /// history, at the call's node.
+        relates_to: Option<Relation>,
     },
     /// Hand a declared call this client answers, of a tool declared
     /// `yields`, back to the model while the client still runs it, with
@@ -964,6 +1020,28 @@ enum Command {
         /// What came of it, as its script read it: kept with the step in
         /// its turn's history, bounded as a step's arguments are.
         output: Option<String>,
+        /// Unless it failed: what the step says of an entry of the bot's
+        /// history, at its call's node.
+        relates_to: Option<Relation>,
+    },
+    /// A relation at `at`, a node already in the bot's history, about
+    /// another entry of it, for a client that annotates after the fact.
+    /// `request_id` makes it once.
+    Relate {
+        bot: String,
+        at: i64,
+        request_id: String,
+        kind: String,
+        target: Target,
+        body: Option<Value>,
+    },
+    /// The relations of `kinds` the bot's history holds, newest first. A
+    /// read.
+    Relations {
+        bot: String,
+        kinds: Vec<String>,
+        before: Option<i64>,
+        limit: Option<usize>,
     },
     /// Calls still waiting for the client `tag` names, oldest first.
     ToolCalls {
@@ -1372,6 +1450,7 @@ impl Command {
                 | Command::HistoryNodes { .. }
                 | Command::HistoryItems { .. }
                 | Command::StepCalls { .. }
+                | Command::Relations { .. }
                 | Command::HistorySearch { .. }
                 | Command::Audit { .. }
                 | Command::Prompts { .. }
@@ -1392,6 +1471,7 @@ impl Command {
                 | Command::TakeCall { .. }
                 | Command::ApproveStep { .. }
                 | Command::StepResult { .. }
+                | Command::Relate { .. }
                 | Command::Call { .. }
                 | Command::CallOutput { .. }
         )
@@ -1454,6 +1534,8 @@ impl Command {
             | Command::RunStep { bot, .. }
             | Command::CallOutput { bot, .. }
             | Command::StepResult { bot, .. }
+            | Command::Relate { bot, .. }
+            | Command::Relations { bot, .. }
             | Command::StopProcess { bot, .. }
             | Command::ProcessOutput { bot, .. } => Some(bot),
             Command::Close { bot, .. }
@@ -1535,6 +1617,8 @@ impl Command {
             Command::YieldCall { .. } => "yield_call",
             Command::ApproveStep { .. } => "approve_step",
             Command::StepResult { .. } => "step_result",
+            Command::Relate { .. } => "relate",
+            Command::Relations { .. } => "relations",
             Command::Call { .. } => "call",
             Command::CallOutput { .. } => "call_output",
             Command::RunStep { .. } => "run_step",
@@ -8154,7 +8238,12 @@ impl Service {
                 call_id,
                 output: given,
                 error,
+                relates_to,
             } => {
+                if relates_to.is_some() && error.is_some() {
+                    return fail_with("invalid_relation", "a call refused relates nothing");
+                }
+                let relates_to = relates_to.map(Relation::checked).transpose()?;
                 let outcome = match (given, error) {
                     (Some(given), None) => self.answer_output(given).await?,
                     (None, Some(ToolError { code, detail })) => {
@@ -8196,7 +8285,15 @@ impl Service {
                     Written::Answered(
                         store
                             .op("tool_result", move |db| {
-                                db.answer_call(&name, turn, &call_id, outcome, now_ms())
+                                let placed = relates_to
+                                    .map(|to| db.place_on_call(&name, turn, &call_id, None, to))
+                                    .transpose()?;
+                                let answered =
+                                    db.answer_call(&name, turn, &call_id, outcome, now_ms())?;
+                                if let Some(placed) = placed {
+                                    db.relate_placed(placed)?;
+                                }
+                                Ok(answered)
                             })
                             .await,
                     )
@@ -8489,7 +8586,12 @@ impl Service {
                 step,
                 failed,
                 output: said,
+                relates_to,
             } => {
+                if relates_to.is_some() && failed {
+                    return fail_with("invalid_relation", "a failed step relates nothing");
+                }
+                let relates_to = relates_to.map(Relation::checked).transpose()?;
                 if said
                     .as_ref()
                     .is_some_and(|said| said.len() > ANSWERED_ARGUMENTS)
@@ -8504,7 +8606,31 @@ impl Service {
                     Written::Value(
                         store
                             .op("step_result", move |db| {
-                                db.step_result(&bot, turn, &call_id, &step, failed, said.as_deref())
+                                let placed = relates_to
+                                    .map(|to| {
+                                        db.place_on_call(&bot, turn, &call_id, Some(&step), to)
+                                    })
+                                    .transpose()?;
+                                // Told again, the first telling holds, and
+                                // relates nothing more.
+                                let placed = match placed {
+                                    Some(placed) if db.step_untold(turn, &call_id, &step)? => {
+                                        Some(placed)
+                                    }
+                                    _ => None,
+                                };
+                                let ended = db.step_result(
+                                    &bot,
+                                    turn,
+                                    &call_id,
+                                    &step,
+                                    failed,
+                                    said.as_deref(),
+                                )?;
+                                if let Some(placed) = placed {
+                                    db.relate_placed(placed)?;
+                                }
+                                Ok(ended)
                             })
                             .await,
                     )
@@ -8814,6 +8940,48 @@ impl Service {
                     .await
                 })
             }
+            Command::Relate {
+                bot,
+                at,
+                request_id,
+                kind,
+                target,
+                body,
+            } => {
+                name("request_id", &request_id)?;
+                let to = Relation {
+                    kind,
+                    target: Some(target),
+                    body,
+                }
+                .checked()?;
+                let store = store.clone();
+                self.write(session, output, id, Then::Reply, async move {
+                    Written::Value(
+                        store
+                            .op("relate", move |db| {
+                                db.relate(&bot, at, to, &request_id)
+                                    .map(|relation| json!({"relation":relation}))
+                            })
+                            .await,
+                    )
+                })
+            }
+            Command::Relations {
+                bot,
+                kinds,
+                before,
+                limit,
+            } => {
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    reader
+                        .read("relations", move |db| {
+                            db.relations(&bot, &kinds, before, limit.unwrap_or(64))
+                        })
+                        .await
+                })
+            }
             Command::HistoryItems { bot, nodes } => {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
@@ -9083,6 +9251,7 @@ impl Service {
             wait_ms,
             output_schema,
             replaces,
+            relates_to,
         } = command
         else {
             unreachable!("only a submit is submitted")
@@ -9255,6 +9424,12 @@ impl Service {
             wait_ms,
             output_schema,
             fact: false,
+            relates_to: match relates_to.map(Relation::checked).transpose()? {
+                Some(to) if to.node.is_none() => {
+                    return fail_with("invalid_relation", "a message's relation names its target");
+                }
+                to => to,
+            },
         };
         // A slot is promised before the commit that may take it, so
         // admissions queued together cannot start more turns than
@@ -10977,6 +11152,7 @@ mod tests {
             budget_tokens: None,
             budget_counts: Default::default(),
             images: None,
+            relates_to: None,
             wait_ms: None,
             output_schema: None,
             replaces: None,
@@ -12854,6 +13030,7 @@ mod tests {
             step: "1".into(),
             failed: false,
             output: None,
+            relates_to: None,
         };
         // Each goes to the store from its own task, and its session waits
         // for it while the loop goes on.

@@ -1357,9 +1357,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
         crate::asks::CLOSE => {
             // The bot whose history holds the ask: a side chat's own.
             let asker = invocation.call_bot.clone();
-            // This call is in the history it reads: it closes nothing yet.
-            let this = (invocation.turn).zip(Some(invocation.call.as_str()));
-            crate::asks::served_close(arguments, &asker, this)
+            crate::asks::served_close(arguments, &asker)
                 .await
                 .map_err(|e| ("ask_close_refused", e))
         }
@@ -2383,7 +2381,17 @@ fn take<Run, Ran>(
             let mut asked = json!({"bot": call["bot"], "turn": call["turn"],
                 "call_id": call["call_id"]});
             match answer {
-                Ok(output) => asked["output"] = cut_parts(output),
+                Ok(output) => {
+                    asked["output"] = cut_parts(output);
+                    let (bot, name) = (str_of(&call["bot"]), str_of(&call["name"]));
+                    // A refusal says nothing of the ask.
+                    if !crate::reactions::refused(&asked)
+                        && let Some(relation) =
+                            crate::asks::relation(&client, &bot, &name, &call["arguments"]).await
+                    {
+                        asked["relates_to"] = relation;
+                    }
+                }
                 Err((code, detail)) => {
                     asked["error"] = json!({"code": code, "detail": cut(detail)})
                 }

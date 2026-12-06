@@ -4601,6 +4601,62 @@ holds it keeps them when the bot that ran them is deleted. Schema 118 adds `step
 (which node answered a call that ran steps);
 `release/store_down.py` takes it back, dropping them.
 
+### Relations
+
+Protocol version 118 lets a client say what one entry of a bot's history
+says about another, as Matrix relates one event to another: this message
+answers that call, this reaction is on that reply. A relation is a
+`kind` (1 to 128 of `A-Z a-z 0-9 . _ -`), a `target` (`{"node","call_id"?}`,
+an entry of the bot's history and maybe one call or step within it) and a
+`body` (any JSON, up to 2,048 bytes). The daemon reads no meaning into the
+kind or the body; they are the client's. A relation happens `at` a node
+of the history, written one of three ways:
+
+- `submit` with `relates_to: {"kind","target","body"?}`: the message's
+  relation, which needs a target the bot's history holds (else
+  `item_not_in_bot_history`). It happens at the node the message becomes
+  when a turn takes it in (as its turn's prompt, a steer, or an attached
+  message), not before: a message still in line relates nothing yet.
+  Retrying the submit with a different `relates_to` is
+  `idempotency_conflict` with `field: "relates_to"`.
+- `tool_result` or `step_result` with `relates_to`: what the call (or
+  step) says, at the node of the model's call it answers (a command's call
+  of a declared tool, at the call that launched the command). With no
+  `target` it is about that call itself, or the step `CALL/STEP`. A call
+  answered with `error`, or a step that `failed`, relates nothing
+  (`invalid_relation`).
+- `{"op":"relate","bot","at","request_id","kind","target","body"?}`: for a
+  client that annotates the history on its own, as a reaction to a reply
+  or a backfill, at `at`, a node already in the bot's history. `request_id` makes it once: the same again replies the
+  first, anything else under it is `idempotency_conflict` with the first's
+  `relation` id. Replies `{"relation"}`.
+
+A relation reads as `{"id","kind","node","call_id"?,"at","body"?,"by"?,
+"written_ms"}`, where `by` names who wrote the entry at `at`, as `submit`
+named the sender (`{"person"}`, `{"origin"}`, `{"from":{"bot","turn"}}`),
+or the bot's own turn for its own items and results; none for the
+daemon's own person. Each is told on the bot's stream as a `related`
+event as it happens. A bad kind, body, target or `call_id` is
+`invalid_relation`.
+
+A bot sees a relation when its history holds the relation's `at`: a fork
+sees what its source had related when it forked and nothing its source
+relates after, even at nodes the two share, and none of its sibling
+forks' relations; a switch's copies of an entry carry the
+relations of the entry they copy, both ways. Each `history_items` entry
+carries the relations it is the target of, oldest first, in `relations`,
+read for the whole page in one statement; past 64 it says
+`relations_more: true`. Each step of `step_calls` carries those about it,
+up to 64. `{"op":"relations","bot","kinds","before"?,"limit"?}` lists the
+relations of `kinds` (1 to 16) the bot's history holds, newest first, up
+to `limit` (default 64, at most 256, else `invalid_relation_page`) looked
+at: `{"relations","next_before"}`, `next_before` passed as `before`
+reading the next. Schema 124 adds `relations` and `forks` (which bots a
+fork reads relations of, and the last relation of each it reads, filled
+at migration from the `forked` events kept). `release/store_down.py` takes it back, writing both to
+`STORE.relations.jsonl` beside the store, which the next migration up reads
+again, keeping those whose entries are still there.
+
 Protocol version 109 lets a sandboxed command call one of its bot's
 declared tools, as `sonny mcp exec` runs a script as the agent's own
 `exec`. A command the daemon runs confined in the foreground of a call (a

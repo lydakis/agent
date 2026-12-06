@@ -258,6 +258,33 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     let mut sets = crate::declared::sets();
     let mut declared = publish(&client, &sets).await;
     let record = beside(&store, ".sonny-migrated");
+    // What the store's histories said of their asks, written once as
+    // relations, beside the rest.
+    if !crate::upgrade::done(&record, crate::asks::RELATED) {
+        let (client, record) = (client.clone(), record.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            if crate::asks::backfill(&client).await {
+                crate::upgrade::add(&record, &[crate::asks::RELATED.to_owned()]);
+                say(json!({"event": "asks_related",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+        });
+    }
+    // The person's reactions the windows kept in files, likewise.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = home.filter(|_| !crate::upgrade::done(&record, crate::reactions::RELATED)) {
+        let (client, record) = (client.clone(), record.clone());
+        let store = std::fs::canonicalize(&store).unwrap_or_else(|_| store.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            if crate::reactions::backfill(&client, &home, &store).await {
+                crate::upgrade::add(&record, &[crate::reactions::RELATED.to_owned()]);
+                say(json!({"event": "reactions_related",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+        });
+    }
     let mut moved = false;
     let mut read = inputs();
     loop {

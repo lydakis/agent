@@ -10238,6 +10238,13 @@ mod tests {
                         json!({"nodes": [{"node": 12, "turn": 3}, {"node": 11, "turn": 3}]})
                     }
                     "history_nodes" => json!({"nodes": [{"node": 4, "turn": 1}]}),
+                    // `c`'s question read again where it was asked: the
+                    // answer since is on it.
+                    "history_items" if asked["nodes"] == json!([3]) => {
+                        json!({"items": [{"node": 3, "item": {"type": "function_call",
+                            "name": crate::asks::TOOL, "call_id": "a1", "arguments": "{}"},
+                            "relations": [crate::asks::answer_relation("a1", 11, "Yes")]}]})
+                    }
                     _ => {
                         let first = match bot {
                             "c" => json!({"type": "message", "role": "user",
@@ -10278,11 +10285,14 @@ mod tests {
         ask.send(("b".to_owned(), None, Some(was.clone()), false))
             .unwrap();
         // `c` held a question open, which the person answers since.
+        let mut asked_c = crate::asks::call(
+            &crate::asks::id(1, "a1"),
+            &json!({"question": "Ship it?", "options": [{"label": "Yes"}]}),
+        )
+        .unwrap();
+        asked_c.node = Some(3);
         let open = crate::needs::Seen {
-            asks: Vec::from_iter(crate::asks::call(
-                &crate::asks::id(1, "a1"),
-                &json!({"question": "Ship it?", "options": [{"label": "Yes"}]}),
-            )),
+            asks: vec![asked_c],
             ..was.clone()
         };
         ask.send(("c".to_owned(), None, Some(open), false)).unwrap();
@@ -10311,6 +10321,7 @@ mod tests {
                 "history_nodes b 11",
                 "history_items b null",
                 "history_nodes c 11",
+                "history_items c null",
                 "history_items c null",
             ]
         );

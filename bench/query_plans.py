@@ -9,7 +9,9 @@ each step found by the `bots_maker` index), the `held` turns (each half
 found by the `turns_ready` or `turns_paced` index), and per-turn sorts over a turn's tool
 rows, plus schema metadata (`sqlite_sequence` holds one row per
 autoincrement table), the tool sets, read whole once at open: a row for
-each set a client declares, which no turn or bot adds to, and the sets kept
+each set a client declares, which no turn or bot adds to, the keys a page
+of history reads relations by (`keys`): each node of the page and its
+switch copies, and the sets kept
 for turns a set changed under (`turn_sets`): a row for each such turn
 still running, read at open and when a list is let go. Statements inside
 the one-time migration function are skipped. Exit
@@ -44,7 +46,7 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{text}': ('',),
             '{text_node}': ('',)}
 
-STRUCTURAL_SCANS = {'SCAN CONSTANT ROW', 'SCAN c', 'SCAN chain', 'SCAN held', 'SCAN kin', 'SCAN sqlite_master',
+STRUCTURAL_SCANS = {'SCAN CONSTANT ROW', 'SCAN c', 'SCAN chain', 'SCAN held', 'SCAN keys', 'SCAN kin', 'SCAN sqlite_master',
                     'SCAN sqlite_sequence', 'SCAN tool_sets', 'SCAN turn_sets'}
 
 
@@ -74,7 +76,7 @@ def expanded(source):
 def statements(source):
     source = expanded(source)
     constants = {name: value.replace('\\"', '"') for name, value in re.findall(
-        r'const (COLUMNS|READING_ITEM|TURN_VIEW|PICTURELESS|REPLY_NODE|HELD|MESSAGE_FROM|MESSAGE_TEXT|MESSAGE_NODE|'
+        r'const (COLUMNS|RELATION|AUTHOR|READING_ITEM|TURN_VIEW|PICTURELESS|REPLY_NODE|HELD|MESSAGE_FROM|MESSAGE_TEXT|MESSAGE_NODE|'
         r'PREVIEW|PREVIEW_NODE|N_ITEM|WOKEN): &str =\s*"((?:[^"\\]|\\.)*)";', source, re.S)}
     literals = re.findall(r'r?#?"((?:[^"\\]|\\.)*)"#?', source, re.S)
     for literal in literals:
@@ -116,7 +118,7 @@ def main():
         print(__doc__)
         return 2
     root = Path(__file__).resolve().parent.parent
-    modules = ('src/store/db.rs', 'src/store/db/message_pairs.rs', 'src/store/artifact.rs')
+    modules = ('src/store/db.rs', 'src/store/db/message_pairs.rs', 'src/store/db/relations.rs', 'src/store/artifact.rs')
     source = '\n'.join((root / name).read_text().split('#[cfg(test)]', 1)[0] for name in modules)
     # One-time migrations may read a whole table by design; audit the runtime
     # paths. Every `fn migrate*` is one, including the backfills it calls.

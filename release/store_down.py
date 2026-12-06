@@ -8,6 +8,10 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    124 -> 123  relations between history entries, and what each fork
+                read them of, are written to STORE.relations.jsonl beside
+                the store and leave it; the daemon reads them back when it
+                brings the store forward again
     123 -> 122  a round whose every result carries the end mark no
                 longer ends its turn: a turn cut off there goes on with
                 another model call, as before
@@ -85,7 +89,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 123
+NEWEST = 124
 OLDEST = 106
 
 
@@ -139,6 +143,31 @@ def unpacked_file():
     except ImportError:
         return None
     return lambda path: zstandard.open(path, "rb")
+
+
+def back_124(conn):
+    """Relations, and the bots each fork reads them of, leave the store
+    for STORE.relations.jsonl beside it, one row a line, with the store's
+    permissions; the daemon reads them back when it takes the store to
+    124 again (src/store/db.rs, migrate_relations). Written beside it as
+    STORE.relations.jsonl.partial, which `down` puts in place once the
+    store commits."""
+    store = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
+    partial = f"{store}.relations.jsonl.partial"
+    if os.path.lexists(partial):
+        os.unlink(partial)
+    with private(partial, store) as out:
+        conn.row_factory = sqlite3.Row
+        try:
+            for row in conn.execute("SELECT * FROM relations ORDER BY id"):
+                out.write((json.dumps(dict(row)) + "\n").encode())
+            for row in conn.execute("SELECT bot_id,source,node,upto FROM forks"):
+                out.write((json.dumps(dict(row, fork=True)) + "\n").encode())
+        finally:
+            conn.row_factory = None
+        out.flush()
+        os.fsync(out.fileno())
+    run(conn, "DROP TABLE relations; DROP TABLE forks")
 
 
 def back_123(conn):
@@ -497,7 +526,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):
@@ -552,11 +581,26 @@ def down(store, to, dry=False):
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
+            finally:
+                # The relations the store let go of, kept only once it did.
+                partial = f"{store}.relations.jsonl.partial"
+                if os.path.exists(partial):
+                    if dry or conn.execute("PRAGMA user_version").fetchone()[0] != to:
+                        os.unlink(partial)
+                    else:
+                        os.replace(partial, f"{store}.relations.jsonl")
             # Sonny's record of moving its agents onto tool sets, beside
             # the store, goes with the sets, so forward again moves them
             # again.
             if not dry and to < 121 <= at:
                 forget(f"{store}.sonny-migrated", "tool-sets")
+            # And of writing what its histories said of asks, and the
+            # reactions its windows kept in files, as relations: answers,
+            # closes and reactions made back there have none, so forward
+            # again writes them.
+            if not dry and to < 124 <= at:
+                forget(f"{store}.sonny-migrated", "ask-relations")
+                forget(f"{store}.sonny-migrated", "reaction-relations")
             return at
         finally:
             conn.close()

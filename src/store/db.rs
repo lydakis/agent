@@ -22,6 +22,7 @@ macro_rules! unpacked {
         )
     };
 }
+mod relations;
 use crate::rules::{Rules, Ruling};
 use crate::{
     Error, Result,
@@ -32,6 +33,7 @@ use crate::{
     tools::{Choice, Declared, Outcome, Select, Sets, ToolList, ToolSet},
 };
 use bytes::Bytes;
+pub use relations::{Placed, RelatesTo};
 use rusqlite::{Connection, OptionalExtension, config::DbConfig, params};
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
@@ -1778,6 +1780,9 @@ pub struct TurnOptions {
     /// such as a dropped reply: no budget refuses it, since that turn's
     /// calls are what the budget bounds, and its last call should read it.
     pub fact: bool,
+    /// What the message says of an entry already in the bot's history,
+    /// which happens when a turn takes it in.
+    pub relates_to: Option<RelatesTo>,
 }
 /// A message's provenance as its first admission checked it: its
 /// sender's bot id, and the words it quoted as JSON.
@@ -4760,7 +4765,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 123;
+    pub const SCHEMA: i32 = 124;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5143,6 +5148,19 @@ impl Database {
             CREATE TABLE IF NOT EXISTS stepped_calls(node INTEGER NOT NULL, call_id TEXT NOT NULL,
                 turn INTEGER NOT NULL, PRIMARY KEY(node,call_id)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS stepped_calls_turn ON stepped_calls(turn);
+            CREATE TABLE IF NOT EXISTS relations(id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL,
+                kind TEXT NOT NULL, node INTEGER NOT NULL, call_id TEXT, at INTEGER, message INTEGER,
+                body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS relations_node ON relations(node);
+            CREATE INDEX IF NOT EXISTS relations_at ON relations(at);
+            CREATE INDEX IF NOT EXISTS relations_kind ON relations(bot_id,kind,id);
+            CREATE INDEX IF NOT EXISTS relations_message ON relations(message)
+                WHERE message IS NOT NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS relations_request ON relations(bot_id,request_id)
+                WHERE request_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,
+                node INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(bot_id,source))
+                WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS bot_sequence(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 last_id INTEGER NOT NULL CHECK(last_id>=0));
             INSERT OR IGNORE INTO bot_sequence VALUES (1,0);
@@ -10865,6 +10883,8 @@ impl Database {
                             wait_ms: r.get::<_, Option<i64>>(16)?.map(|n| n as u64),
                             output_schema: r.get(18)?,
                             fact: false,
+                            // Read from its relation below.
+                            relates_to: None,
                         },
                         r.get(7)?,
                         r.get(13)?,
@@ -10914,7 +10934,9 @@ impl Database {
                 output_schema,
                 // Admission alone: not kept with the turn.
                 fact: _,
+                relates_to: _,
             } = &saved_options;
+            let relates_to = relations::kept(&self.conn, turn)?;
             let images = saved_images.map(|kept| pictures_digest(&kept));
             let differs = [
                 ("prompt", saved != prompt),
@@ -10932,6 +10954,7 @@ impl Database {
                 ("budget_counts", *budget_counts != same.budget_counts),
                 ("wait_ms", *wait_ms != same.wait_ms),
                 ("output_schema", *output_schema != same.output_schema),
+                ("relates_to", relates_to != same.relates_to),
                 (
                     "images",
                     images != stored_images(&same.images)?.map(|json| pictures_digest(&json)),
@@ -11004,6 +11027,9 @@ impl Database {
             None => self.quote(&options.quotes, prompt.len())?,
         };
         let attach = options.delivery == Delivery::Attach;
+        if let Some(node) = options.relates_to.as_ref().and_then(|to| to.node) {
+            self.must_hold(bot.head, node)?;
+        }
         // An attached message runs on no model of its own: it joins
         // whichever call the bot makes next.
         if !attach && let Err(error) = validate(&bot, options.model.as_deref()) {
@@ -11144,6 +11170,9 @@ impl Database {
                 (status == "running").then_some(turn), (status == "running").then_some(now),
                 options.speed.map(crate::provider::Speed::name)],
         )?;
+        if let Some(to) = &options.relates_to {
+            relations::keep(&tx, bot.bot_id, turn, to)?;
+        }
         if moved {
             // A running turn that named no folder keeps the one it began in.
             if let Some(running) = bot.running_turn {
@@ -11234,6 +11263,9 @@ impl Database {
         // The message's own event; one that opened a turn names it too.
         let opened = (status == "running").then_some(turn);
         let cursor = message_event(&tx, name, opened, Some(turn), kind, data.clone())?;
+        if let (Some(turn), Some(node)) = (opened, data["node"].as_i64()) {
+            relations::taken(&tx, name, turn, turn, node)?;
+        }
         tx.commit()?;
         if status != "running" && !attach {
             self.pending.0 += 1;
@@ -11340,8 +11372,11 @@ impl Database {
         let tx = self.conn.savepoint()?;
         let mut data = json!({"request_id":request_id,"workspace":workspace,"model":model,
             "effort":effort,"speed":turn_speed(speed, &bot)});
-        start_locked(&tx, &bot, turn, &prompt, &mut data, false)?;
+        let node = start_locked(&tx, &bot, turn, &prompt, &mut data, false)?;
         let cursor = message_event(&tx, &name, Some(turn), Some(turn), "accepted", data.clone())?;
+        if let Some(node) = node {
+            relations::taken(&tx, &name, turn, turn, node)?;
+        }
         tx.commit()?;
         self.pending_left(waiting as usize);
         let steers = self.steers_waiting(&name)?;
@@ -11866,6 +11901,7 @@ impl Database {
                 "steered",
                 data.clone(),
             )?;
+            relations::taken(&tx, &bot.name, turn, steer, id)?;
             absorbed.entries.push(message_entry(
                 cursor,
                 &bot.name,
@@ -19341,6 +19377,7 @@ impl Database {
             )?;
             tx.prepare_cached("INSERT INTO checkpoints VALUES (?,?)")?
                 .execute(params![name, node])?;
+            relations::forked(&tx, id, parent.bot_id, node)?;
             // The newest compaction at or before the checkpoint, along the
             // source's version chain; ids grow along a lineage. After a
             // switch, one whose cut is not on the branch the bot's family
@@ -19884,6 +19921,15 @@ impl Database {
             )?;
             // Its checkpoints reference nodes the walk below will free.
             tx.execute("DELETE FROM checkpoints WHERE bot=?", [name])?;
+            // Relations no turn took in, and the bots it read relations of.
+            tx.execute(
+                "DELETE FROM relations WHERE at IS NULL AND bot_id=(SELECT id FROM bots WHERE name=?)",
+                [name],
+            )?;
+            tx.execute(
+                "DELETE FROM forks WHERE bot_id=(SELECT id FROM bots WHERE name=?)",
+                [name],
+            )?;
         }
         // Operational records, a piece of turns at a time.
         let turns: Vec<i64> = tx
@@ -20499,9 +20545,10 @@ impl Database {
         limit: usize,
     ) -> Result<Value> {
         let snapshot = self.conn.unchecked_transaction()?;
+        let bot = self.inspect(name)?;
+        let head = bot.head;
         let turn = match at {
             StepsOf::Node(node) => {
-                let head = self.inspect(name)?.head;
                 if !self.in_lineage(head, node)? {
                     return fail("item_not_in_bot_history");
                 }
@@ -20552,19 +20599,22 @@ impl Database {
                     ))
                 },
             )?;
+            // The page as its own bytes bound it, then what the history
+            // holds said of each of its steps, which counts too.
             let mut bytes = 0;
+            let mut read: Vec<(Value, usize)> = Vec::new();
             for row in rows {
                 let (id, step, tool, arguments, output, failed) = row?;
-                if steps.len() >= limit.clamp(1, 1000) {
-                    next = steps.last().map(|step: &Value| step["id"].clone());
+                if read.len() >= limit.clamp(1, 1000) {
+                    next = read.last().map(|(step, _)| step["id"].clone());
                     break;
                 }
                 let size = step.len()
                     + tool.len()
                     + arguments.len()
                     + output.as_ref().map_or(0, String::len);
-                if !steps.is_empty() && bytes + size > 768 * 1024 {
-                    next = steps.last().map(|step: &Value| step["id"].clone());
+                if !read.is_empty() && bytes + size > 768 * 1024 {
+                    next = read.last().map(|(step, _)| step["id"].clone());
                     break;
                 }
                 bytes += size;
@@ -20572,6 +20622,37 @@ impl Database {
                 if let Some(output) = output {
                     kept["output"] = json!(output);
                     kept["failed"] = json!(failed.unwrap_or(false));
+                }
+                read.push((kept, size));
+            }
+            let from = match at {
+                StepsOf::Node(node) => Some(node),
+                StepsOf::Turn(_) => head,
+            };
+            let named: Vec<&str> = (read.iter())
+                .filter_map(|(step, _)| step["call_id"].as_str())
+                .collect();
+            let mut related = match named.is_empty() {
+                true => HashMap::new(),
+                false => self.relations_on_steps(bot.bot_id, head, from, turn, call_id, &named)?,
+            };
+            let mut bytes = 0;
+            for (mut kept, size) in read {
+                let relations = kept["call_id"]
+                    .as_str()
+                    .and_then(|step| related.remove(step));
+                let size = size
+                    + match &relations {
+                        Some(relations) => serde_json::to_vec(relations)?.len(),
+                        None => 0,
+                    };
+                if !steps.is_empty() && bytes + size > 768 * 1024 {
+                    next = steps.last().map(|step: &Value| step["id"].clone());
+                    break;
+                }
+                bytes += size;
+                if let Some(relations) = relations {
+                    kept["relations"] = json!(relations);
                 }
                 steps.push(kept);
             }
@@ -20590,12 +20671,16 @@ impl Database {
             return fail("duplicate_history_node");
         }
         let snapshot = self.conn.unchecked_transaction()?;
-        let head = self.inspect(name)?.head;
+        let bot = self.inspect(name)?;
+        let head = bot.head;
         for &node in wanted {
             if !self.in_lineage(head, node)? {
                 return fail("item_not_in_bot_history");
             }
         }
+        // What the history holds said of each, read for the page at once.
+        let (mut related, more) =
+            self.relations_on(bot.bot_id, head, wanted, relations::PER_ENTRY)?;
         let mut items = Vec::new();
         let mut bytes = 0;
         let maximum = crate::output::MAX_EVENT - 1024;
@@ -20690,6 +20775,12 @@ impl Database {
                 .optional()?
             {
                 entry["cut"] = serde_json::from_str(&facts)?;
+            }
+            if let Some(relations) = related.remove(&node) {
+                entry["relations"] = json!(relations);
+                if more.contains(&node) {
+                    entry["relations_more"] = json!(true);
+                }
             }
             sender_fields(
                 &mut entry,
@@ -23752,7 +23843,7 @@ fn store_size(bytes: u64) -> String {
 /// takes no copy before steps that are all named here. Each step is named
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
-const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119, 120, 121, 123];
+const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
 fn only_adds(from: i32) -> bool {
@@ -25500,7 +25591,112 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
             conn.execute_batch("ALTER TABLE bots ADD COLUMN ending INTEGER;")?;
         }
     }
+    // 123 -> 124: relations between entries of a bot's history, and the
+    // bots each fork reads relations of, from the `forked` events still
+    // kept. Relations release/store_down.py took back are read again from
+    // the file it wrote beside the store, those whose entries are still
+    // there.
+    if from < 124 {
+        migrate_relations(conn)?;
+    }
 
+    Ok(())
+}
+
+/// 123 -> 124: see [`migrate_since_73`].
+fn migrate_relations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS relations(id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL,
+            kind TEXT NOT NULL, node INTEGER NOT NULL, call_id TEXT, at INTEGER, message INTEGER,
+            body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,
+            node INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(bot_id,source))
+            WITHOUT ROWID;",
+    )?;
+    // What an earlier way back kept beside the store comes back first.
+    if let Some(store) = conn.path().filter(|path| !path.is_empty()) {
+        match std::fs::read_to_string(format!("{store}.relations.jsonl")) {
+            Ok(kept) => relations_kept(conn, &kept)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::with("store_migration_relations", error.to_string())),
+        }
+    }
+    // No relation is numbered at or below what a fork kept reads, so none
+    // written from now on reads there.
+    conn.execute_batch(
+        "INSERT INTO sqlite_sequence(name,seq) SELECT 'relations',0
+            WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='relations');
+         UPDATE sqlite_sequence SET seq=MAX(seq,(SELECT IFNULL(MAX(upto),0) FROM forks))
+            WHERE name='relations';",
+    )?;
+    // Forks made before relations read every relation of their sources
+    // there is now.
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO forks(bot_id,source,node,upto)
+            SELECT json_extract(e.data,'$.bot_id'),s.id,json_extract(e.data,'$.checkpoint'),
+                (SELECT IFNULL(MAX(id),0) FROM relations)
+            FROM events e JOIN bots s ON s.name=json_extract(e.data,'$.source')
+            JOIN bots b ON b.id=json_extract(e.data,'$.bot_id')
+            WHERE e.kind='forked' AND json_extract(e.data,'$.checkpoint') IS NOT NULL
+            ORDER BY e.id;",
+    )?;
+    // A fork of a fork reads its source's sources too.
+    while conn.execute(
+        "INSERT OR IGNORE INTO forks(bot_id,source,node,upto)
+         SELECT f.bot_id,g.source,MIN(f.node,g.node),MIN(f.upto,g.upto)
+         FROM forks f JOIN forks g ON g.bot_id=f.source",
+        [],
+    )? > 0
+    {}
+    Ok(())
+}
+
+/// The relations and forks `kept`, a way back's file of them, put back:
+/// those whose entries the store still holds, and those still waiting on
+/// a message, whose message it does.
+fn relations_kept(conn: &Connection, kept: &str) -> Result<()> {
+    let mut relation = conn.prepare(
+        "INSERT OR IGNORE INTO relations(id,bot_id,kind,node,call_id,at,message,body,author,
+            request_id,written_ms)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11
+         WHERE EXISTS(SELECT 1 FROM nodes WHERE id=?4)
+           AND (?6 IS NULL OR EXISTS(SELECT 1 FROM nodes WHERE id=?6))
+           AND (?6 IS NOT NULL OR EXISTS(SELECT 1 FROM messages WHERE id=?7))",
+    )?;
+    let mut fork = conn.prepare(
+        "INSERT OR IGNORE INTO forks(bot_id,source,node,upto)
+         SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM bots WHERE id=?1)",
+    )?;
+    for line in kept.lines().filter(|line| !line.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line)
+            .map_err(|e| Error::with("store_migration_relations", e.to_string()))?;
+        let text = |key: &str| row[key].as_str();
+        match &row["fork"] {
+            Value::Bool(true) => {
+                fork.execute(params![
+                    row["bot_id"].as_i64(),
+                    row["source"].as_i64(),
+                    row["node"].as_i64(),
+                    row["upto"].as_i64()
+                ])?;
+            }
+            _ => {
+                relation.execute(params![
+                    row["id"].as_i64(),
+                    row["bot_id"].as_i64(),
+                    text("kind"),
+                    row["node"].as_i64(),
+                    text("call_id"),
+                    row["at"].as_i64(),
+                    row["message"].as_i64(),
+                    text("body"),
+                    text("author"),
+                    text("request_id"),
+                    row["written_ms"].as_i64()
+                ])?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -27105,6 +27301,24 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         conn.prepare_cached("DELETE FROM step_calls WHERE turn=? AND call_id>=? AND call_id<?")?
             .execute(params![turn, from, to])?;
     }
+    // A switch's copy of the node, or the entry it copies, may outlive
+    // it: what relates at or to the node goes there, and the copy written
+    // first stands for the entry from now on.
+    let heir: Option<i64> = conn
+        .prepare_cached(
+            "SELECT COALESCE((SELECT source FROM translated WHERE node=?1),
+                (SELECT MIN(node) FROM translated WHERE source=?1))",
+        )?
+        .query_row([id], |r| r.get(0))?;
+    if let Some(heir) = heir {
+        for moved in [
+            "UPDATE relations SET at=?2 WHERE at=?1",
+            "UPDATE relations SET node=?2 WHERE node=?1",
+            "UPDATE translated SET source=?2 WHERE source=?1 AND node<>?2",
+        ] {
+            conn.prepare_cached(moved)?.execute(params![id, heir])?;
+        }
+    }
     for table in [
         "DELETE FROM pins WHERE compaction=?",
         "DELETE FROM compactions WHERE node=?",
@@ -27113,6 +27327,8 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         "DELETE FROM declined WHERE node=?",
         "DELETE FROM stop_notes WHERE node=?",
         "DELETE FROM cut_replies WHERE node=?",
+        "DELETE FROM relations WHERE at=?",
+        "DELETE FROM relations WHERE node=?",
         "DELETE FROM openings WHERE node=?",
         "DELETE FROM senders WHERE node=?",
         "DELETE FROM translated WHERE node=?",

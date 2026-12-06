@@ -41,6 +41,11 @@ use unicode_width::UnicodeWidthStr;
 pub const TOOL: &str = "ask";
 /// The name of the tool an agent closes a question of its own with.
 pub const CLOSE: &str = "close_ask";
+/// The kinds of the relations an ask's call carries: its result's that it
+/// put a question, the person's answer, and the agent's close.
+pub const OPENED: &str = "opened";
+pub const ANSWERED: &str = "answer";
+pub const CLOSED: &str = "closed";
 /// Options are picked by one digit.
 const OPTIONS: usize = 9;
 /// The mark a decision starts with, and the bar down its left side.
@@ -80,6 +85,13 @@ pub struct Ask {
     /// goes to the task, the same answer to the same ask its own window
     /// sends.
     pub task: Option<Asker>,
+    /// The node of the call that asked it, when read where it was asked:
+    /// an answer relates to it there. For a script step's, the script's
+    /// result, its steps read there. None for one heard live. Where it
+    /// is none or a step's, the call's node is looked up when answered
+    /// ([`call_node`]).
+    #[serde(default)]
+    pub node: Option<i64>,
 }
 
 impl Ask {
@@ -159,15 +171,6 @@ pub fn closing(arguments: &Value) -> Option<(String, State)> {
         _ => return None,
     };
     Some((asked.to_owned(), state))
-}
-
-/// The ask a history `item` closes, when it is a `close_ask` call.
-pub fn closed_by(item: &Value) -> Option<(String, State)> {
-    if item["type"] != "function_call" || item["name"] != CLOSE {
-        return None;
-    }
-    let arguments = serde_json::from_str::<Value>(item["arguments"].as_str()?).ok()?;
-    closing(&arguments)
 }
 
 /// A task whose question a lead's window shows: the agent its answer goes
@@ -445,6 +448,86 @@ pub fn lists(arguments: &Value) -> bool {
     ASKING.iter().all(|field| arguments.get(field).is_none())
 }
 
+/// What a taken call of tool `name` with `arguments`, `bot`'s, says as
+/// its result's `relates_to`: an `ask` that put a question says it is
+/// `opened`, so the questions an agent's history holds open are those
+/// with no answer or close after; a `close_ask` says it closed the ask's
+/// call, with its outcome and note.
+pub async fn relation(
+    client: &agent_client::Client,
+    bot: &str,
+    name: &str,
+    arguments: &Value,
+) -> Option<Value> {
+    match name {
+        TOOL if !lists(arguments) => Some(json!({"kind": OPENED})),
+        CLOSE => {
+            let (asked, state) = closing(arguments)?;
+            let (_, call) = named(&asked)?;
+            let body = closed_body(&state)?;
+            let node = call_node(client, bot, &asked).await?;
+            Some(json!({"kind": CLOSED, "target": {"node": node, "call_id": call}, "body": body}))
+        }
+        _ => None,
+    }
+}
+
+/// What a close leaving an ask as `state` says of it, as the body of its
+/// relation ([`state_of`] reads it back).
+fn closed_body(state: &State) -> Option<Value> {
+    match state {
+        State::Recorded { option, note } => Some(json!({"outcome": "answered",
+            "option": option, "note": kept_words(note)})),
+        State::Withdrawn(note) => Some(json!({"outcome": "withdrawn", "note": kept_words(note)})),
+        _ => None,
+    }
+}
+
+/// Where a relation an ask's call carries leaves the ask: the person's
+/// answer, or the agent's close. Its being asked ([`OPENED`]) leaves it
+/// open: none.
+pub fn state_of(relation: &Value) -> Option<State> {
+    let body = &relation["body"];
+    let note = || body["note"].as_str().unwrap_or("").to_owned();
+    match (relation["kind"].as_str()?, body["outcome"].as_str()) {
+        (ANSWERED, _) => Some(State::Answered(body["words"].as_str()?.to_owned())),
+        (CLOSED, Some("answered")) => Some(State::Recorded {
+            option: body["option"].as_u64().map(|n| n as usize),
+            note: note(),
+        }),
+        (CLOSED, Some("withdrawn")) => Some(State::Withdrawn(note())),
+        _ => None,
+    }
+}
+
+/// Puts on `item`, one of `entry`'s ([`crate::responses`]), the relations
+/// `entry` carries about it: a call's, those about the call or one of its
+/// steps; any other item's, those about the entry as a whole.
+pub fn related_to(entry: &Value, item: &mut Value) {
+    let Some(all) = entry["relations"].as_array() else {
+        return;
+    };
+    let call = (item["call_id"].as_str()).filter(|_| item["type"] == "function_call");
+    let about: Vec<Value> = (all.iter())
+        .filter(|relation| match (call, relation["call_id"].as_str()) {
+            (Some(call), Some(of)) => of
+                .strip_prefix(call)
+                .is_some_and(|step| step.is_empty() || step.starts_with('/')),
+            (None, None) => true,
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    // More than the entry carries: read whole where it matters.
+    let more = call.is_none() && entry["relations_more"] == true;
+    if !about.is_empty() {
+        item["relations"] = Value::Array(about);
+    }
+    if more {
+        item["relations_more"] = json!(true);
+    }
+}
+
 /// Whether a started `ask` call, as its event's `data` previews its
 /// arguments, lists what was asked: a preview cut short is a question's,
 /// as a list's arguments are a few words.
@@ -492,6 +575,7 @@ pub fn call(id: &str, arguments: &Value) -> Option<Ask> {
         deadline: None,
         covers: Covers::of(&arguments["covers"]),
         task: None,
+        node: None,
     })
 }
 
@@ -508,31 +592,20 @@ pub fn settled(mut ask: Ask, output: &str) -> Ask {
     ask
 }
 
-/// A call in a history: its turn and call ID, as provider IDs repeat
-/// across turns.
-type At = (Option<i64>, String);
-
-/// Where a history's asks stand, read in any order: the person's first
-/// answer to each and the agent's first close of each that was taken, by
-/// the ask each names. The one reader every surface asks: a window's
-/// cards, the store's follow, a pick's check and a close read it, so a
-/// card read back in any order, past pages only read, says the same as
-/// the history read whole.
+/// Where a history's asks stand, read in any order from the relations
+/// each ask's call carries ([`related_to`]): the person's first answer to
+/// each and the agent's first close of each. The one reader every surface
+/// asks: a window's cards, the store's follow, a pick's check and a close
+/// read it, so a card read back in any order, past pages only read, says
+/// the same as the history read whole.
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
-    /// The person's first answer to each ask: its node and words.
+    /// The person's first answer to each ask: the node it happened at,
+    /// and its words.
     answers: HashMap<String, (i64, State)>,
-    /// The agent's first close of each ask that was taken: its node and
+    /// The agent's first close of each ask: the node it happened at, and
     /// what it left the ask as.
     closes: HashMap<String, (i64, State)>,
-    /// Calls whose result is not read yet, by turn and call: a
-    /// `close_ask`'s node and close, as one still running may yet fail,
-    /// and none for any other, so its result is let go when read.
-    calls: HashMap<At, Option<(i64, String, State)>>,
-    /// Results read before their call, as a history read newest first
-    /// reads them, by turn and call: whether each was taken. Let go once
-    /// their call is read.
-    results: HashMap<At, bool>,
     /// The one ask read for, when only its answer and closes are kept.
     only: Option<String>,
     /// Whether each state is kept cut to a line ([`State::kept`]), as a
@@ -559,65 +632,33 @@ impl Ledger {
         }
     }
 
-    /// Takes in `item`, at `node` of `turn`, the person's own words when
-    /// `person`: the ask it answers, or closes once its result says the
-    /// close was taken, settled by it. The ask it settled, if any.
-    pub fn read(
-        &mut self,
-        node: i64,
-        turn: Option<i64>,
-        item: &Value,
-        person: bool,
-    ) -> Option<String> {
-        let at = || (turn, item["call_id"].as_str().unwrap_or("").to_owned());
-        match item["type"].as_str() {
-            Some("function_call") => {
-                let closing = closed_by(item).filter(|(closed, _)| self.wants(closed));
-                match (self.results.remove(&at()), closing) {
-                    (Some(true), Some((closed, state))) => self.close(closed, node, state),
-                    (Some(_), _) => None,
-                    (None, closing) => {
-                        let close = closing.map(|(closed, state)| (node, closed, state));
-                        self.calls.insert(at(), close);
-                        None
-                    }
-                }
+    /// Takes in what the relations on `item`, of `turn`, say of its asks:
+    /// the asks whose state that changed.
+    pub fn read(&mut self, turn: Option<i64>, item: &Value) -> Vec<String> {
+        let mut changed = Vec::new();
+        let Some(turn) = turn else {
+            return changed;
+        };
+        for relation in item["relations"].as_array().into_iter().flatten() {
+            let (Some(call), Some(at)) = (relation["call_id"].as_str(), relation["at"].as_i64())
+            else {
+                continue;
+            };
+            let asked = id(turn, call);
+            let Some(state) = state_of(relation).filter(|_| self.wants(&asked)) else {
+                continue;
+            };
+            let state = self.kept(state);
+            let kept = match relation["kind"] == ANSWERED {
+                true => &mut self.answers,
+                false => &mut self.closes,
+            };
+            if kept.get(&asked).is_none_or(|(first, _)| at < *first) {
+                kept.insert(asked.clone(), (at, state));
+                changed.push(asked);
             }
-            Some("function_call_output") => {
-                let taken = item["failed"] != true && !crate::reactions::refused(item);
-                match self.calls.remove(&at()) {
-                    Some(Some((node, closed, state))) if taken => self.close(closed, node, state),
-                    Some(_) => None,
-                    None => {
-                        self.results.insert(at(), taken);
-                        None
-                    }
-                }
-            }
-            _ if item["role"] == "user" && person => {
-                let text = crate::text(item);
-                let (Some(id), Some((_, answer))) = (answered(&text), split(&text)) else {
-                    return None;
-                };
-                if !self.wants(id) || self.answers.get(id).is_some_and(|(at, _)| *at <= node) {
-                    return None;
-                }
-                let answer = self.kept(State::Answered(answer.trim().to_owned()));
-                self.answers.insert(id.to_owned(), (node, answer));
-                Some(id.to_owned())
-            }
-            _ => None,
         }
-    }
-
-    /// `id` closed at `node` as `state`, unless closed before.
-    fn close(&mut self, id: String, node: i64, state: State) -> Option<String> {
-        if !self.wants(&id) || self.closes.get(&id).is_some_and(|(at, _)| *at <= node) {
-            return None;
-        }
-        let state = self.kept(state);
-        self.closes.insert(id.clone(), (node, state));
-        Some(id)
+        changed
     }
 
     /// `state` as this ledger keeps it.
@@ -663,11 +704,9 @@ pub fn opens(items: &[Value]) -> Vec<Ask> {
     // Each call's result, by turn and call, as provider IDs repeat across
     // turns: what Sonny took an ask as, its plan and deadline, is there.
     let mut results: HashMap<(Value, Value), (bool, String)> = HashMap::new();
-    for (node, item) in items.iter().enumerate() {
+    for item in items {
         let at = (item["turn"].clone(), item["call_id"].clone());
-        // Read newest first: a later item is an older node.
-        let node = -(node as i64);
-        ledger.read(node, item["turn"].as_i64(), item, item["from"].is_null());
+        ledger.read(item["turn"].as_i64(), item);
         if item["type"] == "function_call_output" {
             let taken = item["failed"] != true && !crate::reactions::refused(item);
             results.insert(at, (taken, crate::output(item).0));
@@ -695,6 +734,7 @@ pub fn opens(items: &[Value]) -> Vec<Ask> {
             .map(|(turn, call)| id(turn, call))
             .or_else(|| item["call_id"].as_str().map(str::to_owned))
             .unwrap_or_default();
+        ask.node = item["node"].as_i64();
         if ledger.state(&ask.id).settled() {
             continue;
         }
@@ -1355,6 +1395,118 @@ pub fn named(asked: &str) -> Option<(i64, &str)> {
     (!call.is_empty()).then_some((turn.parse().ok()?, call))
 }
 
+/// The node of `bot`'s history holding the model's call that put ask
+/// `asked`: for an ask a script's step put, its script's call. Read
+/// forward from its turn's first prompt; a fork, whose inherited turns
+/// were another agent's messages, reads back from its head instead.
+pub async fn call_node(client: &agent_client::Client, bot: &str, asked: &str) -> Option<i64> {
+    let (turn, call) = named(asked)?;
+    let model_call = call.split('/').next()?;
+    let holds = |entry: &Value| {
+        crate::responses(&entry["item"]).iter().any(|item| {
+            item["call_id"] == model_call
+                && matches!(
+                    item["type"].as_str(),
+                    Some("function_call" | "custom_tool_call")
+                )
+        })
+    };
+    let first = (client.request(
+        "messages",
+        json!({"bot": bot, "after": turn - 1, "limit": 1}),
+    ))
+    .await
+    .ok()
+    .and_then(|page| {
+        let row = page["messages"].get(0)?;
+        (row["message"].as_i64() == Some(turn)).then(|| row["node"].as_i64())?
+    });
+    if let Some(first) = first {
+        let page = (client.request(
+            "history_nodes",
+            json!({"bot": bot, "min_node": first, "oldest_first": true, "limit": 400}),
+        ))
+        .await
+        .ok()?;
+        let nodes: Vec<i64> = (page["nodes"].as_array().into_iter().flatten())
+            .filter(|n| n["turn"].as_i64() == Some(turn))
+            .filter_map(|n| n["node"].as_i64())
+            .collect();
+        for chunk in nodes.chunks(100) {
+            let read = (client.request("history_items", json!({"bot": bot, "nodes": chunk})))
+                .await
+                .ok()?;
+            if let Some(entry) = (read["items"].as_array().into_iter().flatten()).find(|e| holds(e))
+            {
+                return entry["node"].as_i64();
+            }
+        }
+    }
+    let mut found = None;
+    let _ = crate::said::walk(client, bot, turn, |at, entry| {
+        if at == turn && holds(entry) {
+            found = entry["node"].as_i64();
+        }
+        found.is_some()
+    })
+    .await;
+    found
+}
+
+/// Has the person's answer to ask `asked`, about to be `submitted` to
+/// `bot`, say so of the ask's own call, as its message's `relates_to`, so
+/// the card reads its answer there: the words of the answer, cut to what
+/// a card shows of them. `node` is the call's, when known; otherwise it is
+/// looked up.
+pub async fn relate_answer(
+    client: &agent_client::Client,
+    bot: &str,
+    asked: &str,
+    node: Option<i64>,
+    submitted: &mut Value,
+) {
+    let Some((_, call)) = named(asked) else {
+        return;
+    };
+    let Some((_, answer)) = split(submitted["prompt"].as_str().unwrap_or("")) else {
+        return;
+    };
+    let words = kept_words(answer.trim());
+    // A script step's ask was read at the script's result: its answer
+    // relates to the script's call, looked up.
+    let node = match node.filter(|_| !call.contains('/')) {
+        Some(node) => Some(node),
+        None => call_node(client, bot, asked).await,
+    };
+    if let Some(node) = node {
+        submitted["relates_to"] = json!({"kind": ANSWERED,
+            "target": {"node": node, "call_id": call}, "body": {"words": words}});
+    }
+}
+
+/// The most of an answer's words, or a close's note, its relation keeps:
+/// as much as an agent is quoted of them, well within the 2 KiB a
+/// relation's body may take.
+const WORDS: usize = QUOTED;
+
+/// The most bytes those words take as JSON writes them, as narrow text
+/// can take many: room for the rest of the body within its 2 KiB.
+const WORDS_BYTES: usize = 1900;
+
+/// What a relation keeps of an answer's words or a close's note: cut to
+/// [`WORDS`] columns, then to [`WORDS_BYTES`] as written.
+fn kept_words(text: &str) -> String {
+    let mut kept = crate::transcript::cut(text, WORDS);
+    let written = |text: &str| serde_json::to_string(text).map_or(0, |json| json.len());
+    if written(&kept) > WORDS_BYTES {
+        while written(&kept) + '…'.len_utf8() > WORDS_BYTES {
+            kept.pop();
+        }
+        kept.push('…');
+    }
+    kept
+}
+
 /// The trigger an ask's deadline is, by its agent, turn and call (call IDs
 /// repeat across turns): a name the person reads in `/background` beside
 /// the agent's own.
@@ -1535,8 +1687,6 @@ struct Standing {
     /// The calls that failed or were refused whose call is not read yet,
     /// by turn and call, let go the same way.
     refused: Vec<(i64, Value)>,
-    /// A call not to count, by turn and call: the close being answered.
-    skip: Option<(i64, Value)>,
 }
 
 impl Standing {
@@ -1566,19 +1716,18 @@ impl Standing {
             .filter(|_| *came != Came::Refused)
             .and_then(|a| serde_json::from_str::<Value>(a).ok())
             .and_then(|arguments| self::call(&asked, &arguments));
-        Some(ask.map(|ask| {
+        Some(ask.map(|mut ask| {
+            ask.node = entry["node"].as_i64();
             let state = self.state(&asked);
             (ask, state)
         }))
     }
 
-    /// Takes in what `entry`, of turn `at`, says of the asks before it:
-    /// answers, closes and results. Its calls,
-    /// each with what came of it.
+    /// Takes in what `entry`, of turn `at`, says of the asks it asked:
+    /// the relations on them, and its results. Its calls, each with what
+    /// came of it.
     fn read(&mut self, at: i64, entry: &Value) -> Vec<(Value, Came)> {
-        let items = crate::responses(&entry["item"]);
-        let node = entry["node"].as_i64().unwrap_or(i64::MIN);
-        let person = crate::reactions::said_by_person(entry).is_some();
+        let items = crate::entry_items(entry);
         let mut read = Vec::with_capacity(items.len());
         // An entry's results first, as they come after its calls.
         for item in items
@@ -1586,9 +1735,6 @@ impl Standing {
             .filter(|item| item["type"] == "function_call_output")
         {
             let made = (at, item["call_id"].clone());
-            if self.skip.as_ref() != Some(&made) {
-                self.ledger.read(node, Some(at), item, person);
-            }
             match item["failed"] == true || crate::reactions::refused(item) {
                 true => self.refused.push(made),
                 false => self.taken.push(made),
@@ -1606,13 +1752,8 @@ impl Standing {
                     came = so;
                 }
             }
+            self.ledger.read(Some(at), item);
             read.push((item.clone(), came));
-            if self.skip.as_ref() != Some(&made) {
-                self.ledger.read(node, Some(at), item, person);
-            }
-        }
-        for item in items.iter().filter(|item| item["role"] == "user") {
-            self.ledger.read(node, Some(at), item, person);
         }
         read
     }
@@ -1657,17 +1798,14 @@ impl Asked {
 }
 
 /// Where ask `call` of `bot`'s turn `turn` stands, read from its history:
-/// none when that call put no question. A close made as call `skip`, the
-/// one being answered, is not counted.
+/// none when that call put no question.
 pub async fn standing(
     client: &agent_client::Client,
     bot: &str,
     turn: i64,
     call: &str,
-    skip: Option<(i64, &str)>,
 ) -> agent_client::Result<Option<(Ask, State)>> {
     let mut reading = Standing {
-        skip: skip.map(|(turn, call)| (turn, json!(call))),
         ledger: Ledger::of(&id(turn, call)),
         ..Standing::default()
     };
@@ -1697,11 +1835,7 @@ pub async fn standing(
 /// Sonny's answer to a `close_ask` call by `bot`: the ask closed, once it
 /// is the agent's and nobody answered it, its deadline let go. The
 /// person's own answer stands: a question they answered is not closed.
-pub async fn served_close(
-    arguments: &Value,
-    bot: &str,
-    this: Option<(i64, &str)>,
-) -> Result<String, String> {
+pub async fn served_close(arguments: &Value, bot: &str) -> Result<String, String> {
     let (asked, state) = closing(arguments).ok_or(
         "invalid_arguments: the ask's ID as ask gave it (ask:TURN/CALL), and outcome answered or \
          withdrawn",
@@ -1715,7 +1849,7 @@ pub async fn served_close(
     let daemon = crate::trigger::Daemon::current()?;
     let socket = daemon.socket()?;
     let client = crate::trigger::connect(&socket, &daemon).await?;
-    let found = standing(&client, bot, turn, &call, this)
+    let found = standing(&client, bot, turn, &call)
         .await
         .map_err(|e| e.to_string())?;
     let Some((ask, now)) = found else {
@@ -1766,7 +1900,7 @@ pub async fn still_open(bot: &str, turn: i64, call: &str) -> Result<bool, String
     let daemon = crate::trigger::Daemon::current()?;
     let socket = daemon.socket()?;
     let client = crate::trigger::connect(&socket, &daemon).await?;
-    let found = standing(&client, bot, turn, call, None)
+    let found = standing(&client, bot, turn, call)
         .await
         .map_err(|e| e.to_string())?;
     Ok(found.is_some_and(|(_, state)| state == State::Open))
@@ -2004,6 +2138,299 @@ fn plain(question: &str) -> String {
 /// written reads as it will be read.
 pub fn answering_typed(ask: &Ask, at: usize, of: usize, width: usize) -> Line<'static> {
     answering_row(&ask.question, &place(at, of), width)
+}
+
+/// What a bot's history said of its asks before Sonny wrote relations,
+/// read once to write them ([`backfill`]): the old readings of a person's
+/// `You asked` message and of a taken `close_ask`, kept for that alone.
+/// Read newest first, an entry at a time; each relation is written once
+/// both its ends are read: the node it happens at and the ask's call.
+#[derive(Default)]
+pub struct Backfill {
+    /// Results read before their calls, by turn and call: whether each
+    /// was taken.
+    taken: HashMap<(i64, String), bool>,
+    /// The steps of calls not read yet, by turn and the model's call:
+    /// each step's call and whether it was taken.
+    steps: HashMap<(i64, String), Vec<(Value, bool)>>,
+    /// What was said of asks whose call is not read yet, by ask: each
+    /// relation's kind, the node it happens at, and its body.
+    said: HashMap<String, Vec<(&'static str, i64, Value)>>,
+}
+
+/// A relation [`Backfill`] found, as the daemon's `relate` takes it.
+#[derive(Debug, PartialEq)]
+pub struct Found {
+    pub kind: &'static str,
+    pub at: i64,
+    pub node: i64,
+    pub call_id: String,
+    pub body: Option<Value>,
+}
+
+impl Found {
+    /// The `relate` request writing it on `bot`, once: its request ID
+    /// names what it says, so a backfill run again writes nothing new.
+    pub fn request(&self, bot: &str) -> Value {
+        let call = (self.call_id.bytes()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let mut request = json!({"bot": bot, "at": self.at,
+            "request_id": format!("backfill.{}.{}.{}.{call:016x}", self.kind, self.at, self.node),
+            "kind": self.kind, "target": {"node": self.node, "call_id": self.call_id}});
+        if let Some(body) = &self.body {
+            request["body"] = body.clone();
+        }
+        request
+    }
+}
+
+impl Backfill {
+    /// Takes in `entry`, of turn `turn`, newest first, with the items of
+    /// the steps its calls' scripts ran ([`crate::needs::steps_before`]):
+    /// the relations whose ends are both read now.
+    pub fn entry(&mut self, turn: i64, entry: &Value, steps: &[Value]) -> Vec<Found> {
+        let Some(node) = entry["node"].as_i64() else {
+            return Vec::new();
+        };
+        let items = crate::responses(&entry["item"]);
+        let mut found = Vec::new();
+        for item in &items {
+            let call = item["call_id"].as_str().unwrap_or("").to_owned();
+            match item["type"].as_str() {
+                Some("function_call_output") => {
+                    let taken = item["failed"] != true && !crate::reactions::refused(item);
+                    self.taken.insert((turn, call), taken);
+                }
+                _ if item["role"] == "user" => {
+                    let text = crate::text(item);
+                    let person = crate::reactions::said_by_person(entry).is_some();
+                    if let (true, Some(asked), Some((_, answer))) =
+                        (person, answered(&text), split(&text))
+                    {
+                        let body = json!({"words": kept_words(answer.trim())});
+                        (self.said.entry(asked.to_owned()).or_default())
+                            .push((ANSWERED, node, body));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A script's steps, read with the entry answering its call, each
+        // happen at that call's node.
+        let mut ran: HashMap<String, Vec<(Value, bool)>> = HashMap::new();
+        for step in steps.iter().rev() {
+            let of = step["step_of"].as_str().unwrap_or("").to_owned();
+            let id = step["call_id"].as_str().unwrap_or("").to_owned();
+            match step["type"].as_str() {
+                Some("function_call_output") => {
+                    let taken = step["failed"] != true && !crate::reactions::refused(step);
+                    self.taken.insert((turn, id), taken);
+                }
+                Some("function_call") => {
+                    let taken = self.taken.remove(&(turn, id)).unwrap_or(false);
+                    ran.entry(of).or_default().push((step.clone(), taken));
+                }
+                _ => {}
+            }
+        }
+        for (of, steps) in ran {
+            self.steps.entry((turn, of)).or_default().extend(steps);
+        }
+        // Newest first, a close before the ask it closes.
+        for item in items
+            .iter()
+            .rev()
+            .filter(|item| item["type"] == "function_call")
+        {
+            let call = item["call_id"].as_str().unwrap_or("").to_owned();
+            let taken = self.taken.remove(&(turn, call.clone())).unwrap_or(false);
+            let steps = self.steps.remove(&(turn, call.clone())).unwrap_or_default();
+            let made = std::iter::once((item.clone(), taken)).chain(steps);
+            for (made, taken) in made {
+                let id = made["call_id"].as_str().unwrap_or("").to_owned();
+                if made["name"] == CLOSE
+                    && taken
+                    && let Some(arguments) = (made["arguments"].as_str())
+                        .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                    && let Some((asked, state)) = closing(&arguments)
+                    && let Some(body) = closed_body(&state)
+                {
+                    (self.said.entry(asked).or_default()).push((CLOSED, node, body));
+                }
+                if made["name"] != TOOL {
+                    continue;
+                }
+                let said = self.said.remove(&self::id(turn, &id)).unwrap_or_default();
+                let arguments = (made["arguments"].as_str())
+                    .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                    .unwrap_or_default();
+                if taken && !lists(&arguments) {
+                    found.push(Found {
+                        kind: OPENED,
+                        at: node,
+                        node,
+                        call_id: id.clone(),
+                        body: None,
+                    });
+                }
+                for (kind, at, body) in said {
+                    found.push(Found {
+                        kind,
+                        at,
+                        node,
+                        call_id: id.clone(),
+                        body: Some(body),
+                    });
+                }
+            }
+        }
+        found
+    }
+}
+
+/// `items`, newest first, each marked with its turn, with the relations
+/// Sonny would have written on them ([`Backfill`]) on the calls they are
+/// about.
+#[cfg(test)]
+pub fn related(items: &[Value]) -> Vec<Value> {
+    let mut items = items.to_vec();
+    let node = |at: usize| (items.len() - at) as i64;
+    let mut backfill = Backfill::default();
+    let mut found = Vec::new();
+    for (at, item) in items.iter().enumerate() {
+        let entry = json!({"node": node(at), "item": item, "from": item["from"]});
+        found.extend(backfill.entry(item["turn"].as_i64().unwrap_or(0), &entry, &[]));
+    }
+    for found in found {
+        let at = items.len() - found.node as usize;
+        let relation = json!({"kind": found.kind, "node": found.node,
+            "call_id": found.call_id, "at": found.at, "body": found.body});
+        match items[at]["relations"].as_array_mut() {
+            Some(relations) => relations.push(relation),
+            None => items[at]["relations"] = json!([relation]),
+        }
+    }
+    items
+}
+
+/// `entries`, newest first, each of the turn `turn` says, with the
+/// relations Sonny would have written ([`Backfill`]) on the entries of the
+/// calls they are about, as the daemon reads them.
+#[cfg(test)]
+pub fn related_entries(entries: &[Value], turn: impl Fn(&Value) -> i64) -> Vec<Value> {
+    let mut entries = entries.to_vec();
+    let mut backfill = Backfill::default();
+    let mut found = Vec::new();
+    for entry in &entries {
+        found.extend(backfill.entry(turn(entry), entry, &[]));
+    }
+    for found in found {
+        let relation = json!({"kind": found.kind, "node": found.node,
+            "call_id": found.call_id, "at": found.at, "body": found.body});
+        for entry in entries
+            .iter_mut()
+            .filter(|entry| entry["node"] == found.node)
+        {
+            match entry["relations"].as_array_mut() {
+                Some(relations) => relations.push(relation.clone()),
+                None => entry["relations"] = json!([relation]),
+            }
+        }
+    }
+    entries
+}
+
+/// The one-time step writing the relations Sonny's agents' histories said
+/// of their asks before Sonny wrote them ([`backfill`]), once a store.
+pub const RELATED: &str = "ask-relations";
+
+/// Writes on every agent of the store `client` reaches the relations its
+/// history said of its asks before Sonny wrote them ([`Backfill`]): each
+/// ask taken, each answer of the person's, each close taken. Whether every
+/// history was read whole and each relation written: run again, it writes
+/// nothing twice.
+pub async fn backfill(client: &agent_client::Client) -> bool {
+    let (bots, mut whole) = crate::lookout::listed(client).await;
+    for bot in bots {
+        if let Some(name) = bot["name"].as_str() {
+            whole &= backfill_bot(client, name).await;
+        }
+    }
+    whole
+}
+
+/// [`backfill`] of `bot`'s history, read newest first.
+async fn backfill_bot(client: &agent_client::Client, bot: &str) -> bool {
+    let mut reading = Backfill::default();
+    let mut from = Value::Null;
+    loop {
+        let asked = json!({"bot": bot, "from": from, "limit": 200});
+        let page = match client.request("history_nodes", asked).await {
+            Ok(page) => page,
+            // Deleted since it was listed: nothing left to say.
+            Err(error) => return error.code == "unknown_bot",
+        };
+        let listed: Vec<(i64, i64)> = (page["nodes"].as_array().into_iter().flatten())
+            .filter_map(|n| Some((n["node"].as_i64()?, n["turn"].as_i64()?)))
+            .collect();
+        let turns: HashMap<i64, i64> = listed.iter().copied().collect();
+        let mut next = 0;
+        while next < listed.len() {
+            let chunk: Vec<i64> = (listed[next..(next + 100).min(listed.len())].iter())
+                .map(|(node, _)| *node)
+                .collect();
+            let Ok(read) =
+                (client.request("history_items", json!({"bot": bot, "nodes": chunk}))).await
+            else {
+                return false;
+            };
+            // Fewer than asked when they are large; at least one.
+            let entries = read["items"].as_array().cloned().unwrap_or_default();
+            if entries.is_empty() {
+                return false;
+            }
+            next += entries.len();
+            for entry in &entries {
+                let Some(&turn) = entry["node"].as_i64().and_then(|node| turns.get(&node)) else {
+                    continue;
+                };
+                let steps = crate::needs::steps_before(client, bot, entry).await;
+                for found in reading.entry(turn, entry, &steps) {
+                    match client.request("relate", found.request(bot)).await {
+                        Ok(_) => {}
+                        // What the history no longer holds, or a relation
+                        // it would not take, is left unsaid.
+                        Err(error)
+                            if matches!(
+                                error.code.as_str(),
+                                "item_not_in_bot_history" | "invalid_relation"
+                            ) => {}
+                        Err(_) => return false,
+                    }
+                }
+            }
+        }
+        if page["next_from"].is_null() {
+            return true;
+        }
+        from = page["next_from"].clone();
+    }
+}
+
+/// The relation an answer to call `call`, taken in at node `at`, puts on
+/// the call.
+#[cfg(test)]
+pub fn answer_relation(call: &str, at: i64, words: &str) -> Value {
+    json!({"kind": ANSWERED, "node": 1, "call_id": call, "at": at, "body": {"words": words}})
+}
+
+/// The relation a taken close of call `call`, made at node `at`, puts on
+/// the call.
+#[cfg(test)]
+pub fn closed_relation(call: &str, at: i64, note: &str) -> Value {
+    json!({"kind": CLOSED, "node": 1, "call_id": call, "at": at,
+        "body": {"outcome": "withdrawn", "note": note}})
 }
 
 #[cfg(test)]
@@ -2560,7 +2987,7 @@ mod tests {
         );
         let other = super::open(&[reply.clone(), took(7), asked.clone()]).unwrap();
         assert_eq!(other.deadline, None);
-        let open = |items: &[Value]| super::open(items).map(|ask| ask.question);
+        let open = |items: &[Value]| super::open(&related(items)).map(|ask| ask.question);
         // Newest first.
         assert_eq!(
             open(&[reply.clone(), output.clone(), asked.clone()]),
@@ -2633,6 +3060,26 @@ mod tests {
             &json!({"question": question, "options": [{"label": "Yes", "explanation": "e"}]}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_answer_s_words_fit_a_relation_however_many_bytes_each_column_takes() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        for words in [
+            format!("a{}", family.repeat(100)),
+            "\"".repeat(1000),
+            "plain".to_owned(),
+        ] {
+            let kept = kept_words(&words);
+            assert!(
+                serde_json::to_string(&json!({"words": kept}))
+                    .unwrap()
+                    .len()
+                    <= 2048
+            );
+            assert!(words.starts_with(kept.trim_end_matches('…')), "{kept}");
+        }
+        assert_eq!(kept_words("plain"), "plain");
     }
 
     #[test]
@@ -2739,12 +3186,12 @@ mod tests {
     /// ledger keeps them cut to a line, as a card no longer drawn does.
     #[test]
     fn the_ledger_keeps_answers_whole_unless_cut() {
-        let answer = json!({"type": "message", "role": "user", "content": [{"type": "input_text",
-            "text": "You asked (ask:1/c1): Ship it?\n\nYes\nOnly after the tests pass"}]});
+        let asking = json!({"type": "function_call", "name": TOOL, "call_id": "c1",
+            "relations": [answer_relation("c1", 2, "Yes\nOnly after the tests pass")]});
         let mut whole = Ledger::default();
         let mut cut = Ledger::cut();
-        whole.read(2, Some(1), &answer, true);
-        cut.read(2, Some(1), &answer, true);
+        whole.read(Some(1), &asking);
+        cut.read(Some(1), &asking);
         let asked = id(1, "c1");
         assert_eq!(
             whole.state(&asked),
@@ -2754,14 +3201,16 @@ mod tests {
     }
 
     /// One reader, any order: a history of asks, the person's picks, another
-    /// agent's same words, and the agent's closes (some failed, some of
-    /// questions already answered), call IDs repeating across turns, read
-    /// whole oldest first (a window drawing it), newest first (a pick's
-    /// check), and cut into pages read in any order (Home's walk, a redraw
-    /// drawing pages as the view nears them), says the same of every ask;
-    /// and [`opens`] finds open just the asks it holds open.
+    /// agent's same words, and the agent's closes (some failed, some still
+    /// running, some of questions already answered), call IDs repeating
+    /// across turns, each answer and taken close a relation on the ask's
+    /// call as the daemon bundles it, read whole oldest first (a window
+    /// drawing it), newest first (a pick's check), and cut into pages read
+    /// in any order (Home's walk, a redraw drawing pages as the view nears
+    /// them), says the same of every ask: the fold of its relations. And
+    /// [`opens`] finds open just the asks it holds open.
     #[test]
-    fn the_ledger_says_the_same_whatever_order_the_history_is_read_in() {
+    fn a_card_says_the_fold_of_its_relations_whatever_order_the_history_is_read_in() {
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = move |n: u64| {
             seed ^= seed << 13;
@@ -2778,9 +3227,12 @@ mod tests {
         };
         for _ in 0..500 {
             // Each item at its node, oldest first, with its turn; the asks
-            // put, and where each stands, as the person and the agent left it.
+            // put, by ID, with the index of their call; the relations each
+            // call carries; and where each stands, as the person and the
+            // agent left it.
             let mut history: Vec<(i64, i64, Value)> = Vec::new();
-            let mut asked: Vec<String> = Vec::new();
+            let mut asked: Vec<(String, usize)> = Vec::new();
+            let mut related: HashMap<usize, Vec<Value>> = HashMap::new();
             let mut stands: HashMap<String, State> = HashMap::new();
             for turn in 1..=(2 + next(6) as i64) {
                 for step in 0..=next(6) {
@@ -2802,36 +3254,49 @@ mod tests {
                             ));
                             history.push((node + 1, turn, output(&call, refused)));
                             if !refused {
-                                asked.push(id(turn, &call));
+                                asked.push((id(turn, &call), history.len() - 2));
                                 stands.insert(id(turn, &call), State::Open);
                             }
                         }
-                        (1, Some(ask)) => {
+                        (1, Some((ask, at))) => {
                             let text = format!("You asked ({ask}): Q?\n\npick {node}");
-                            let mut said = json!({"type": "message", "role": "user",
+                            let said = json!({"type": "message", "role": "user",
                                 "content": [{"type": "input_text", "text": text}]});
-                            // Another agent's same words answer nothing.
-                            match next(4) == 0 {
-                                true => said["from"] = json!("calc.other"),
-                                false => {
-                                    let first = !matches!(stands[&ask], State::Answered(_));
-                                    if first {
-                                        stands.insert(ask, State::Answered(format!("pick {node}")));
-                                    }
+                            history.push((node, turn, said));
+                            // Another agent's same words answer nothing:
+                            // only the person's answer relates.
+                            if next(4) != 0 {
+                                let call = named(&ask).unwrap().1.to_owned();
+                                let words = format!("pick {node}");
+                                (related.entry(at).or_default())
+                                    .push(answer_relation(&call, node, &words));
+                                if !matches!(stands[&ask], State::Answered(_)) {
+                                    stands.insert(ask, State::Answered(words));
                                 }
                             }
-                            history.push((node, turn, said));
                         }
-                        (2, Some(ask)) => {
+                        (2, Some((ask, at))) => {
                             let call = format!("k{step}");
-                            let failed = next(4) == 0;
                             let mut close =
                                 closing_call(&ask, "withdrawn", None, &format!("n{node}"));
                             close["call_id"] = json!(call);
                             history.push((node, turn, close));
-                            history.push((node + 1, turn, output(&call, failed)));
-                            if !failed && stands[&ask] == State::Open {
-                                stands.insert(ask, State::Withdrawn(format!("n{node}")));
+                            // Failed, or still running, it closed nothing.
+                            match next(4) {
+                                0 => history.push((node + 1, turn, output(&call, true))),
+                                1 => {}
+                                _ => {
+                                    history.push((node + 1, turn, output(&call, false)));
+                                    let of = named(&ask).unwrap().1.to_owned();
+                                    (related.entry(at).or_default()).push(closed_relation(
+                                        &of,
+                                        node,
+                                        &format!("n{node}"),
+                                    ));
+                                    if stands[&ask] == State::Open {
+                                        stands.insert(ask, State::Withdrawn(format!("n{node}")));
+                                    }
+                                }
                             }
                         }
                         _ => history.push((
@@ -2844,10 +3309,15 @@ mod tests {
                     }
                 }
             }
+            // As the daemon reads them: each call with the relations on it,
+            // oldest first.
+            for (at, relations) in related {
+                history[at].2["relations"] = json!(relations);
+            }
             let read = |order: &[&(i64, i64, Value)]| {
                 let mut ledger = Ledger::default();
-                for (node, turn, item) in order {
-                    ledger.read(*node, Some(*turn), item, item["from"].is_null());
+                for (_, turn, item) in order {
+                    ledger.read(Some(*turn), item);
                 }
                 ledger
             };
@@ -2865,24 +3335,10 @@ mod tests {
                 pages.swap(at, next(at as u64 + 1) as usize);
             }
             let paged: Vec<&(i64, i64, Value)> = pages.into_iter().flatten().collect();
-            // Calls still running, whose result is not written.
-            let running = (history.iter())
-                .filter(|(_, turn, item)| {
-                    item["type"] == "function_call"
-                        && !history.iter().any(|(_, of, result)| {
-                            of == turn
-                                && result["type"] == "function_call_output"
-                                && result["call_id"] == item["call_id"]
-                        })
-                })
-                .count();
             for ledger in [read(&oldest), read(&newest), read(&paged)] {
                 for (ask, state) in &stands {
                     assert_eq!(&ledger.state(ask), state, "{ask} in {history:#?}");
                 }
-                // A call's result read, both are let go, in either order.
-                assert!(ledger.results.is_empty());
-                assert_eq!(ledger.calls.len(), running);
             }
             // What the store's follow finds open, from the history newest first.
             let items: Vec<Value> = (history.iter().rev())
@@ -2894,6 +3350,7 @@ mod tests {
                 .collect();
             let open: Vec<String> = opens(&items).into_iter().map(|ask| ask.id).collect();
             let held: Vec<String> = (asked.iter())
+                .map(|(ask, _)| ask)
                 .filter(|ask| stands[*ask] == State::Open)
                 .cloned()
                 .collect();
@@ -2915,7 +3372,14 @@ mod tests {
         let tool = close_tool();
         assert_eq!(tool["answered_by"], crate::served::TAG);
         assert_eq!(tool["name"], CLOSE);
-        let read = |item: Value| closed_by(&item);
+        // As the close reads, and as the relation its result puts on the
+        // ask says it, whatever the reader.
+        let read = |item: Value| {
+            let closed = closing(&serde_json::from_str(item["arguments"].as_str()?).ok()?)?;
+            let relation = json!({"kind": CLOSED, "body": closed_body(&closed.1)?});
+            assert_eq!(state_of(&relation).as_ref(), Some(&closed.1));
+            Some(closed)
+        };
         assert_eq!(
             read(closing_call(
                 "ask:2/a1",
@@ -2966,6 +3430,9 @@ mod tests {
             json!({"type": "function_call_output", "call_id": call,
                 "output": json!({"id": call}).to_string()})
         };
+        // The first's call, with the person's answer on it.
+        let mut first = entry(1, &asking("a1"));
+        first["relations"] = json!([answer_relation("a1", 3, "yes")]);
         // Newest first: a fourth not taken yet and a refused third, which
         // put nothing yet; words past the second, which leave it open, an
         // answer to the first.
@@ -2978,7 +3445,7 @@ mod tests {
             (3, entry(4, &asking("a2"))),
             (3, person(&answer(&ask, "yes"))),
             (2, entry(2, &taken("a1"))),
-            (2, entry(1, &asking("a1"))),
+            (2, first),
         ];
         let mut reading = Asked::default();
         let found: Vec<(String, State)> = (entries.iter())
@@ -2998,25 +3465,21 @@ mod tests {
     fn an_agents_close_settles_its_ask_for_every_reader() {
         let asking = json!({"type": "function_call", "name": TOOL, "call_id": "a1", "turn": 2,
             "arguments": asked(true).to_string()});
-        let mut closed = closing_call("ask:2/a1", "withdrawn", None, "no longer needed");
-        closed["turn"] = json!(3);
-        let taken = json!({"type": "function_call_output", "call_id": "k1", "turn": 3,
-            "output": "{\"closed\":\"ask:2/a1\"}"});
-        // The window's open questions and needs, once the close was taken:
-        // one still running may yet fail.
-        assert!(open(std::slice::from_ref(&asking)).is_some());
-        assert!(open(&[closed.clone(), asking.clone()]).is_some());
-        assert!(open(&[taken.clone(), closed.clone(), asking.clone()]).is_none());
-        // Refused, it closed nothing.
-        let refused = json!({"type": "function_call_output", "call_id": "k1", "turn": 3,
-            "failed": true, "output": "closed already"});
-        assert!(open(&[refused.clone(), closed.clone(), asking.clone()]).is_some());
+        let taken = json!({"type": "function_call_output", "call_id": "a1", "turn": 2,
+            "output": "{\"asked\":true}"});
+        let closed = closed_relation("a1", 5, "no longer needed");
+        let answered = answer_relation("a1", 7, "talk later");
+        let with = |relations: &[&Value]| {
+            let mut asking = asking.clone();
+            asking["relations"] = json!(relations);
+            asking
+        };
+        // The window's open questions and needs: closed once the close's
+        // relation is on the ask.
+        assert!(open(&[taken.clone(), asking.clone()]).is_some());
+        assert!(open(&[taken.clone(), with(&[&closed])]).is_none());
         // The deadline, and where it stands.
         let entry = |node: i64, item: &Value| json!({"node": node, "item": item});
-        let person = |text: &str| {
-            json!({"node": 9, "from": null, "origin": null,
-            "item": {"role": "user", "content": [{"type": "input_text", "text": text}]}})
-        };
         let stands = |entries: &[(i64, Value)]| {
             let mut reading = Standing::default();
             entries
@@ -3025,87 +3488,36 @@ mod tests {
                 .flatten()
                 .map(|(_, state)| state)
         };
-        let open_one = (2, entry(1, &asking));
-        assert_eq!(stands(std::slice::from_ref(&open_one)), Some(State::Open));
-        let closing = (3, entry(5, &closed));
-        let took = (3, entry(6, &taken));
+        assert_eq!(stands(&[(2, entry(1, &asking))]), Some(State::Open));
         assert_eq!(
-            stands(&[took.clone(), closing.clone(), open_one.clone()]),
+            stands(&[(2, entry(1, &with(&[&closed])))]),
             Some(State::Withdrawn("no longer needed".into()))
-        );
-        // Still running, it closed nothing yet.
-        assert_eq!(
-            stands(&[closing.clone(), open_one.clone()]),
-            Some(State::Open)
-        );
-        // The close being answered reads its own call in the history,
-        // and does not count it.
-        let mut reading = Standing {
-            skip: Some((3, json!("k1"))),
-            ..Standing::default()
-        };
-        assert_eq!(
-            [took.clone(), closing.clone(), open_one.clone()]
-                .iter()
-                .find_map(|(at, entry)| reading.entry(*at, entry, 2, "a1"))
-                .flatten()
-                .map(|(_, state)| state),
-            Some(State::Open)
         );
         let mut reading = Reading::default();
         assert_eq!(
-            [took.clone(), closing.clone(), open_one.clone()]
-                .iter()
-                .find_map(|(at, entry)| reading.entry(*at, entry, 2, "a1")),
+            reading.entry(2, &entry(1, &with(&[&closed])), 2, "a1"),
             Some(false)
         );
-        assert_eq!(
-            stands(&[(3, entry(6, &refused)), closing.clone(), open_one.clone()]),
-            Some(State::Open)
-        );
-        // The person's words past it leave it open; their answer stands
-        // over any close.
-        assert_eq!(
-            stands(&[(4, person("hold on")), open_one.clone()]),
-            Some(State::Open)
-        );
-        let ask = call(&id(2, "a1"), &asked(true)).unwrap();
-        assert_eq!(
-            stands(&[
-                (4, person(&answer(&ask, "talk later"))),
-                took.clone(),
-                closing.clone(),
-                open_one
-            ]),
-            Some(State::Answered("talk later".into()))
-        );
-        // Read for one ask, another's answers and closes are not kept,
-        // and a result goes once its call is read.
-        let other = call(&id(1, "z9"), &asked(true)).unwrap();
+        // The person's answer stands over any close, whichever came first.
+        for relations in [[&closed, &answered], [&answered, &closed]] {
+            assert_eq!(
+                stands(&[(2, entry(1, &with(&relations)))]),
+                Some(State::Answered("talk later".into()))
+            );
+        }
+        // Read for one ask, another's answers and closes are not kept.
         let mut reading = Standing {
             ledger: Ledger::of(&id(2, "a1")),
             ..Standing::default()
         };
-        let mut withdrawn_other = closing_call("ask:1/z9", "withdrawn", None, "n");
-        withdrawn_other["turn"] = json!(3);
-        for (at, entry) in [
-            (4, person(&answer(&other, "no"))),
-            (3, entry(7, &withdrawn_other)),
-            (
-                3,
-                entry(
-                    8,
-                    &json!({"type": "function_call_output", "call_id": "k2",
-                "turn": 3, "output": "ok"}),
-                ),
-            ),
-            (3, entry(6, &refused)),
-            closing,
-        ] {
-            reading.entry(at, &entry, 2, "a1");
-        }
-        assert!(reading.ledger.answers.is_empty() && reading.ledger.closes.is_empty());
-        assert_eq!(reading.taken, [(3, json!("k2"))]);
+        let mut other = asking.clone();
+        other["call_id"] = json!("z9");
+        other["relations"] = json!([
+            answer_relation("z9", 7, "no"),
+            closed_relation("z9", 8, "n")
+        ]);
+        reading.entry(1, &entry(1, &other), 2, "a1");
+        assert_eq!(reading.ledger.state(&id(1, "z9")), State::Open);
     }
 
     #[test]
@@ -3683,7 +4095,8 @@ mod tests {
         // Each entry of turn 2 unless it says another.
         let read = |entries: &[Value]| {
             let mut reading = Reading::default();
-            (entries.iter()).find_map(|entry| {
+            let at = |entry: &Value| entry["turn"].as_i64().unwrap_or(2);
+            (related_entries(entries, at).iter()).find_map(|entry| {
                 let at = entry["turn"].as_i64().unwrap_or(2);
                 reading.entry(at, entry, 2, "a1")
             })
@@ -3719,6 +4132,7 @@ mod tests {
         // ask: the reading goes on past it to this one's answer.
         let mut reused = asking.clone();
         reused["turn"] = json!(5);
+        reused["node"] = json!(3);
         let later = call(&id(5, "a1"), &asked(false)).unwrap();
         assert_eq!(
             read(&[
@@ -3873,11 +4287,11 @@ mod tests {
             if let Some(from) = &from {
                 item["from"] = json!(from);
             }
-            let history = open(&[item, asking["item"].clone()]);
+            let history = open(&related(&[item, asking["item"].clone()]));
             assert_eq!(history.is_none(), theirs, "{sender}");
             // The deadline.
             let mut reading = Reading::default();
-            let deadline = [entry, asking.clone()]
+            let deadline = related_entries(&[entry, asking.clone()], |_| 2)
                 .iter()
                 .find_map(|entry| reading.entry(2, entry, 2, "a1"));
             assert_eq!(deadline, Some(!theirs), "{sender}");
@@ -3952,6 +4366,9 @@ mod tests {
                     "arguments": question.to_string(),
                     "output": json!({"if_unanswered": "wait"}).to_string(), "failed": false})];
                 if closing.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Taken, the close's relation is on the step it closes.
+                    steps[0]["relations"] =
+                        json!([closed_relation("script-0/1", 3, "Not needed.")]);
                     steps.push(json!({"id": 2, "call_id": "script-0/2", "name": CLOSE,
                         "arguments": json!({"id": "ask:4/script-0/1", "outcome": "withdrawn",
                             "note": "Not needed."}).to_string(),
@@ -3962,15 +4379,42 @@ mod tests {
             _ => json!({"items": []}),
         })
         .await;
-        let open = standing(&client, "shop.w.1", 4, "script-0/1", None)
+        let open = standing(&client, "shop.w.1", 4, "script-0/1")
             .await
             .unwrap();
         assert!(matches!(open, Some((_, State::Open))), "{open:?}");
         closed.store(true, std::sync::atomic::Ordering::Relaxed);
-        let now = standing(&client, "shop.w.1", 4, "script-0/1", None)
+        let now = standing(&client, "shop.w.1", 4, "script-0/1")
             .await
             .unwrap();
         assert!(matches!(now, Some((_, State::Withdrawn(_)))), "{now:?}");
+    }
+
+    /// An answer relates to the call that asked: the node it was read at
+    /// for a model's call, and for a script step's, read at the script's
+    /// result, the script's call, looked up.
+    #[tokio::test]
+    async fn an_answer_relates_to_the_call_that_asked() {
+        let client = crate::tests::daemon_answering(|asked| match asked["op"].as_str() {
+            Some("messages") => json!({"messages": [{"message": 4, "node": 1}]}),
+            Some("history_nodes") => {
+                json!({"nodes": [{"node": 1, "turn": 4}, {"node": 2, "turn": 4},
+                {"node": 3, "turn": 4}]})
+            }
+            _ => json!({"items": [{"node": 2, "item": {"type": "function_call",
+                "call_id": "script-0", "name": "exec", "arguments": "{}"}}]}),
+        })
+        .await;
+        for (asked, read_at, node) in [("ask:4/c1", 7, 7), ("ask:4/script-0/1", 3, 2)] {
+            let mut submitted = json!({"prompt": format!("You asked ({asked}): Ship?\n\nYes")});
+            relate_answer(&client, "shop", asked, Some(read_at), &mut submitted).await;
+            let call = asked.split_once('/').unwrap().1;
+            assert_eq!(
+                submitted["relates_to"]["target"],
+                json!({"node": node, "call_id": call}),
+                "{asked}"
+            );
+        }
     }
 
     /// A question stays open however much the agent did after it: one

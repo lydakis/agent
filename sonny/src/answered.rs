@@ -351,6 +351,7 @@ mod tests {
                 bot: bot.into(),
                 name: "fix".into(),
             }),
+            node: None,
         }
     }
 

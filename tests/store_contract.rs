@@ -231,6 +231,7 @@ fn historical_fork_and_exact_resume_preserve_independent_lineage() {
         wait_ms: None,
         output_schema: None,
         fact: false,
+        relates_to: None,
     };
     let alt = db
         .begin("Alternative", "r1", "different", true, &branch, |_, _| {
@@ -7108,6 +7109,7 @@ fn turn_options_are_recorded_and_part_of_idempotency() {
         wait_ms: None,
         output_schema: None,
         fact: false,
+        relates_to: None,
     };
     let started = db
         .begin("Bob", "r1", "work", true, &options, allow_provider)
@@ -7246,6 +7248,7 @@ fn a_bot_without_a_default_workspace_needs_one_per_submission() {
         wait_ms: None,
         output_schema: None,
         fact: false,
+        relates_to: None,
     };
     let turn = db
         .begin("Nomad", "r1", "work", true, &options, allow_provider)
@@ -9598,6 +9601,7 @@ fn forks_start_at_any_answered_message_and_default_to_the_head() {
                 wait_ms: None,
                 output_schema: None,
                 fact: false,
+                relates_to: None,
             },
             allow_provider,
         )
@@ -27912,4 +27916,90 @@ fn schema_116_keeps_each_messages_speed() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
+}
+
+#[test]
+fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
+    let path = std::env::temp_dir().join(format!("agent-relations-{}.sqlite", std::process::id()));
+    let kept = format!("{}.relations.jsonl", path.display());
+    let _ = std::fs::remove_file(&path);
+    let node = {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic/bob"), binding()).unwrap();
+        let turn = db
+            .begin(
+                "Bob",
+                "r1",
+                "first",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        db.append(turn, vec![assistant("answer one")], &[], None)
+            .unwrap();
+        let node = db.finish(turn, None).unwrap().last().unwrap()["data"]["checkpoint"]
+            .as_i64()
+            .unwrap();
+        db.fork("Bob", "Copy", Fork::default()).unwrap();
+        db.fork("Copy", "Third", Fork::default()).unwrap();
+        node
+    };
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE relations; DROP TABLE forks; PRAGMA user_version=123;")
+        .unwrap();
+    // What store_down.py wrote: one relation on Bob's reply, one on a
+    // node since freed, a fork whose bot is gone, and Copy's fork, which
+    // read relations up to 5 whose bots are gone too.
+    let row = |id: i64, on: i64| {
+        json!({"id":id,"bot_id":1,"kind":"reaction","node":on,"call_id":null,"at":on,
+            "message":null,"body":"{\"key\":\"+1\"}","author":null,"request_id":null,"written_ms":5})
+    };
+    std::fs::write(
+        &kept,
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            row(1, node),
+            row(2, node + 1000),
+            // Taken in from a message since deleted: its entries hold it.
+            json!({"id":3,"bot_id":1,"kind":"note","node":node,"call_id":null,"at":node,
+                "message":999,"body":null,"author":null,"request_id":null,"written_ms":5}),
+            json!({"bot_id":99,"source":1,"node":node,"upto":2,"fork":true}),
+            json!({"bot_id":2,"source":1,"node":node,"upto":5,"fork":true})
+        ),
+    )
+    .unwrap();
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    for bot in ["Bob", "Copy", "Third"] {
+        let listed = db
+            .relations(bot, &["reaction".to_owned()], None, 64)
+            .unwrap();
+        assert_eq!(
+            listed["relations"],
+            json!([{"id":1,"kind":"reaction","node":node,"at":node,"written_ms":5,
+                "body":{"key":"+1"}}]),
+            "{bot}"
+        );
+        let read = db.history_items(bot, &[node]).unwrap();
+        assert_eq!(
+            read["items"][0]["relations"][0], listed["relations"][0],
+            "{bot}"
+        );
+    }
+    let noted = db.relations("Bob", &["note".to_owned()], None, 64).unwrap();
+    assert_eq!(noted["relations"].as_array().unwrap().len(), 1, "{noted}");
+    // The next relation is numbered past what Copy reads.
+    let next: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='relations'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(next, 5);
+    let _ = std::fs::remove_file(&kept);
+    let _ = std::fs::remove_file(&path);
 }

@@ -1612,6 +1612,7 @@ mod tests {
             deadline: None,
             covers: None,
             task: None,
+            node: None,
         };
         let chain = |bots: &[&str]| bots.iter().map(|bot| (*bot).to_owned()).collect();
         let shared = Shared {
@@ -2584,6 +2585,9 @@ mod tests {
                                             json!({"node": 1, "item": ask})];
                                         if picked {
                                             items.insert(0, json!({"node": 3, "item": pick}));
+                                            // The pick's relation, on the ask.
+                                            items[2]["relations"] = json!([
+                                                crate::asks::answer_relation("q1", 3, "Now")]);
                                         }
                                         let asked: Vec<i64> = (request["nodes"].as_array())
                                             .into_iter().flatten()

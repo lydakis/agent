@@ -200,9 +200,7 @@ async fn scan_over(
             else {
                 continue;
             };
-            let read = crate::asks::standing(client, bot, turn, call, None)
-                .await
-                .ok()?;
+            let read = crate::asks::standing(client, bot, turn, call).await.ok()?;
             if matches!(read, Some((_, crate::asks::State::Open))) {
                 before.push(ask.clone());
             }
@@ -233,8 +231,9 @@ fn newest_first(
         while let Some((_, item)) = read.next_if(|(next, _)| *next == node) {
             kept.push(item);
         }
-        if let Some(&of) = turns.get(&node) {
-            for item in &mut kept {
+        for item in &mut kept {
+            item["node"] = json!(node);
+            if let Some(&of) = turns.get(&node) {
                 item["turn"] = json!(of);
             }
         }
@@ -246,14 +245,32 @@ fn newest_first(
     }
 }
 
-/// The ledger of `items`, each marked with its turn, at the node `at`
-/// holds for it.
-fn ledger_of(items: &[Value], at: &[i64]) -> crate::asks::Ledger {
+/// Where `asks`, open as read before, stand now: their calls read again,
+/// for the relations on them, as an answer or a close since put its
+/// relation there, not on the nodes written since.
+async fn ledger_of(
+    client: &Client,
+    bot: &str,
+    asks: &[crate::asks::Ask],
+) -> Option<crate::asks::Ledger> {
     let mut ledger = crate::asks::Ledger::cut();
-    for (item, &node) in items.iter().zip(at) {
-        ledger.read(node, item["turn"].as_i64(), item, item["from"].is_null());
+    let mut nodes: Vec<i64> = asks.iter().filter_map(|ask| ask.node).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    if nodes.is_empty() {
+        return Some(ledger);
     }
-    ledger
+    let (read, short) = items(client, bot, &nodes).await;
+    if short {
+        return None;
+    }
+    for (node, item) in read {
+        let turn = (asks.iter())
+            .filter(|ask| ask.node == Some(node))
+            .find_map(|ask| crate::asks::named(&ask.id).map(|(turn, _)| turn));
+        ledger.read(turn, &item);
+    }
+    Some(ledger)
 }
 
 /// The asks whose call `items` say failed or was refused, as [`crate::asks::id`]
@@ -272,8 +289,9 @@ fn failed_of(items: &[Value]) -> impl Iterator<Item = String> + '_ {
 
 /// How far the next scan may go on from: up to `newest`, but before an
 /// ask or a close in the `last` turn whose result is not written yet, so
-/// the next scan reads it with its result: whether a close was taken,
-/// what Sonny took an ask as. Older turns' results are written.
+/// the next scan reads it with its result: whether a close was taken (its
+/// relation on the ask written with it), what Sonny took an ask as. Older
+/// turns' results are written.
 fn read_through(
     items: &[Value],
     at: &[i64],
@@ -344,7 +362,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
     // What was open stays so unless the nodes since answer or close it, or
     // say the call that asked it failed, read again where they say more of
     // it (what Sonny took it as); what they ask is open after it.
-    let ledger = ledger_of(&since, &at);
+    let ledger = ledger_of(client, bot, &was.asks).await?;
     let failed: Vec<String> = failed_of(&since).collect();
     let mut fresh = crate::asks::opens(&since);
     let mut asks: Vec<crate::asks::Ask> = (was.asks.iter())
@@ -425,6 +443,8 @@ pub async fn read_items(
                 entry["person"].as_str(),
             );
             for mut item in crate::responses(raw) {
+                // What the history says of it: an ask's answer and close.
+                crate::asks::related_to(entry, &mut item);
                 if let Some(from) = from.as_ref().filter(|_| item["role"] == "user") {
                     item["from"] = json!(from);
                     // A person, not an agent or a client, wrote it.
@@ -541,10 +561,14 @@ async fn kept_steps(client: &Client, mut asked: Value, call: &str) -> Vec<Value>
 }
 
 /// A kept step of call `of`, as the items of a call the model made: its
-/// call, and its output once it ended.
+/// call, with the relations on it, and its output once it ended.
 pub fn step_items(step: &Value, of: &str) -> Vec<Value> {
-    let call = json!({"type": "function_call", "call_id": step["call_id"],
+    let mut call = json!({"type": "function_call", "call_id": step["call_id"],
         "name": step["name"], "arguments": step["arguments"], "step_of": of});
+    // What the history says of it: an ask's answer and close.
+    if let Some(relations) = step.get("relations") {
+        call["relations"] = relations.clone();
+    }
     match step.get("output") {
         Some(output) => vec![
             call,
@@ -914,10 +938,10 @@ impl Needs {
                     }
                 }
             }
-            // The person's words may answer its question, or be words of
-            // their own that leave it open: their history, which holds them
-            // as the turn takes them, says which, read at once.
-            "accepted" | "steered" if from_person(data) => {
+            // An answer or a close related to one of its questions, or the
+            // person's words, which may answer one or be words of their own
+            // that leave it open: their history says which, read at once.
+            "related" | "accepted" | "steered" if kind == "related" || from_person(data) => {
                 if self.asks.contains_key(bot) {
                     self.due.push((bot.to_owned(), event["turn"].as_i64()));
                     self.stir(bot);
@@ -1133,13 +1157,10 @@ mod tests {
                     json!({"nodes": since[..since.len().min(limit)], "next_from": next})
                 }
                 Some("history_items") => {
-                    let items: Vec<Value> = (asked["nodes"].as_array().unwrap().iter())
-                        .map(|node| {
-                            let node = node.as_i64().unwrap();
-                            json!({"node": node, "item": history[node as usize - 1].1})
-                        })
+                    let nodes: Vec<(i64, i64, Value)> = (history.iter().enumerate())
+                        .map(|(at, (turn, item))| (at as i64 + 1, *turn, item.clone()))
                         .collect();
-                    json!({"items": items})
+                    crate::tests::history_read(&nodes, asked).unwrap()
                 }
                 _ => json!({"error": {"code": "unexpected", "message": asked.to_string()}}),
             }

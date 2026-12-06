@@ -1483,16 +1483,21 @@ async fn every_command_and_key_to_another_agent_shows_at_once_and_never_none() {
 }
 
 /// A busy lead's tab: 12,000 rows, and a row under a reply near the top
-/// changed again and again (the person's reactions, as a client over ACP
-/// writes them) while the person types. Only the rows that changed are
+/// changed again and again (the person's reactions, as the daemon tells
+/// of them) while the person types. Only the rows that changed are
 /// laid out again, so no key waits on the 12,000 under them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
-    let (client, mut events, _tell, _asked, socket) =
+    let (client, mut events, tell, _asked, socket) =
         held_daemon(Duration::from_millis(10), kept("Done"), json!([])).await;
     let mut app = window(client, socket);
     // The rows, long ones wrapping, and a reply near the top.
     const NODE: i64 = 1_000_000;
+    // The person's reactions, as the daemon tells of them.
+    let related = |id: i64, key: &str, off: bool| {
+        json!({"event": "related", "bot": "b", "data": {"id": id, "kind": "reaction",
+            "node": NODE, "at": NODE, "body": {"key": key, "off": off}}})
+    };
     let lines: Vec<Line<'static>> = (0..12_000)
         .map(|i| match i % 3 {
             0 => Line::from(format!("• Row {i} of the lead's long day, ").repeat(3)),
@@ -1510,12 +1515,6 @@ async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
     let whole = began.elapsed();
     app.screen
         .push_marked(lines, vec![(4, screen::Mark::Tag(screen::Tag::End(NODE)))]);
-    // The person's reactions, in the file a client over ACP writes too.
-    let home = std::env::temp_dir().join(format!("sonny-busy-tab-{}", std::process::id()));
-    let file = home.join(".agent/sonny/reactions/busy.json");
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "{}").unwrap();
-    app.reactions = reactions::Reactions::kept(&home, "busy").unwrap();
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
         screen: ratatui::backend::TestBackend::new(100, 30),
@@ -1532,7 +1531,7 @@ async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
         let mut wrote = began;
         let word = "the tallies look right ";
         // Six seconds of typing; the reaction put on and taken off every
-        // 300 ms, the window reading it as often as it looks (each second).
+        // 300 ms.
         while began.elapsed() < Duration::from_secs(6) {
             for c in word.chars() {
                 typed.push(c);
@@ -1540,11 +1539,7 @@ async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 if wrote.elapsed() >= Duration::from_millis(300) {
                     written += 1;
-                    let on = match written % 2 {
-                        1 => json!({NODE.to_string(): ["👍"]}),
-                        _ => json!({}),
-                    };
-                    std::fs::write(&file, on.to_string()).unwrap();
+                    tell.send(related(written, "👍", written % 2 == 0)).unwrap();
                     wrote = Instant::now();
                 }
             }
@@ -1554,8 +1549,9 @@ async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
-        // Last put on, and read before the window quits.
-        std::fs::write(&file, json!({NODE.to_string(): ["🎉"]}).to_string()).unwrap();
+        // Last put on, and drawn before the window quits.
+        tell.send(related(written + 1, "👍", true)).unwrap();
+        tell.send(related(written + 2, "🎉", false)).unwrap();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         for c in "/quit".chars() {
             keys.send(key(KeyCode::Char(c))).unwrap();
@@ -1569,7 +1565,6 @@ async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
     .await
     .expect("the window quit");
     ran.unwrap();
-    let _ = std::fs::remove_dir_all(&home);
     let frames = frames.lock().unwrap().clone();
     let mut waited = latencies(&sent, &frames);
     waited.sort();

@@ -1248,7 +1248,7 @@ impl Steps {
             .map(|reply| stepped(&reply))
             .map_err(|(code, detail)| format!("tools.{name} on {machine}: {code}: {detail}"));
         let failed = !matches!(&called, Ok(called) if !called.is_error);
-        self.ran_saying(step, failed, Some(words_read(&called)))
+        self.ran_saying(step, failed, Some(words_read(&called)), None)
             .await;
         called
     }
@@ -1334,13 +1334,21 @@ impl Steps {
     /// Tell the agent how an allowed step ended, so its judge counts it
     /// among the calls done. Its turn may be gone by then: nothing to tell.
     pub async fn ran(&self, step: String, failed: bool) {
-        self.ran_saying(step, failed, None).await
+        self.ran_saying(step, failed, None, None).await
     }
 
     /// [`Steps::ran`], with what the script read of the step, which its
-    /// daemon keeps with the step in the agent's history. A step run for
+    /// daemon keeps with the step in the agent's history, and, unless it
+    /// failed, what the step, a call of `called` (a tool and its
+    /// arguments), says ([`crate::asks::relation`]). A step run for
     /// another machine's agent tells only how it ended.
-    pub async fn ran_saying(&self, step: String, failed: bool, said: Option<String>) {
+    pub async fn ran_saying(
+        &self,
+        step: String,
+        failed: bool,
+        said: Option<String>,
+        called: Option<(String, Value)>,
+    ) {
         match &self.via {
             Via::Daemon {
                 client,
@@ -1352,6 +1360,14 @@ impl Steps {
                     "step": step, "failed": failed});
                 if let Some(said) = said {
                     ran["output"] = json!(cut_to(said, STEP_OUTPUT));
+                }
+                // A refusal says nothing of the ask.
+                if let Some((name, arguments)) =
+                    called.filter(|_| !failed && !crate::reactions::refused(&ran))
+                    && let Some(relation) =
+                        crate::asks::relation(client, bot, &name, &arguments).await
+                {
+                    ran["relates_to"] = relation;
                 }
                 let _ = client.request("step_result", ran).await;
             }
@@ -3564,7 +3580,7 @@ impl Caller {
             .map_err(|e| e.to_string())
             .and_then(|called| called);
         if let Some((steps, step)) = allowed {
-            self.told(steps, step, &result).await;
+            self.told(steps, step, &result, None).await;
         }
         drop(waiting);
         result
@@ -3628,6 +3644,7 @@ impl Caller {
         let asks = declared["steps"] != true;
         let facts = Facts::of(&declared);
         let stopped = self.clock.stop();
+        let called = Some((id.clone(), arguments.clone()));
         let (asking, asked, tool) = (Arc::clone(&steps), arguments.clone(), id.clone());
         let approval = Abort(self.host.spawn(async move {
             let called = format!("tools.{tool}");
@@ -3650,7 +3667,7 @@ impl Caller {
             .await
             .map_err(|e| e.to_string())
             .and_then(|called| called);
-        self.told(steps, step, &result).await;
+        self.told(steps, step, &result, called).await;
         drop(waiting);
         result
     }
@@ -3664,12 +3681,13 @@ impl Caller {
         steps: Arc<Steps>,
         step: String,
         result: &Result<crate::mcp::Called, String>,
+        called: Option<(String, Value)>,
     ) {
         let failed = !matches!(result, Ok(called) if !called.is_error);
         let read = words_read(result);
         let telling = self
             .host
-            .spawn(async move { steps.ran_saying(step, failed, Some(read)).await });
+            .spawn(async move { steps.ran_saying(step, failed, Some(read), called).await });
         let _ = telling.await;
     }
 }

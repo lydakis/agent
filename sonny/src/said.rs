@@ -10,7 +10,7 @@ use crate::reactions::Reactions;
 use agent_client::Client;
 use serde_json::{Value, json};
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 /// The most of the person's words one call returns, the answer whole; the
@@ -25,8 +25,7 @@ pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Every message the person wrote to an agent at or after `since_ms`,
 /// newest first, each with its agent, turn, and the project whose memory
-/// the turn's folder reads (null for none). With the `home` and canonical
-/// store path the windows keep reactions under, a reaction the person took
+/// the turn's folder reads (null for none). A reaction the person took
 /// back since is left out.
 ///
 /// One read finds them: the daemon's messages from people, across every
@@ -34,18 +33,14 @@ pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Only an agent with a reaction or an answer to an ask among them has its
 /// history read, for the reply each reaction answers and what each ask
 /// recommended.
-pub async fn said(
-    client: &Client,
-    kept: Option<(&Path, &Path)>,
-    since_ms: i64,
-) -> Result<Value, String> {
+pub async fn said(client: &Client, since_ms: i64) -> Result<Value, String> {
     let failed = |e: agent_client::Error| format!("said_unread: {e}");
     let mut said = Newest::default();
     // Answers to the bots' asks, each waiting for the ask it answers, for
     // what it recommended.
     let mut answers: Vec<(String, i64)> = Vec::new();
-    // The bots whose history is read, by name, with their ids.
-    let mut histories: BTreeMap<String, Option<i64>> = BTreeMap::new();
+    // The bots whose history is read, by name.
+    let mut histories: BTreeSet<String> = BTreeSet::new();
     let mut folders: HashMap<String, Option<String>> = HashMap::new();
     let mut before = Value::Null;
     loop {
@@ -71,15 +66,12 @@ pub async fn said(
             if !message["person"].is_null() || text.trim().is_empty() {
                 continue;
             }
-            let read_history = || (bot.to_owned(), message["bot_id"].as_i64());
             if crate::reactions::is_reaction(text) {
-                let (name, id) = read_history();
-                histories.insert(name, id);
+                histories.insert(bot.to_owned());
                 continue;
             }
             if crate::asks::answer_of(text, None).is_some() {
-                let (name, id) = read_history();
-                histories.insert(name, id);
+                histories.insert(bot.to_owned());
             }
             let project = message["workspace"]
                 .as_str()
@@ -93,17 +85,19 @@ pub async fn said(
             break;
         }
     }
-    for (name, bot_id) in histories {
+    for name in histories {
         let name = name.as_str();
         let turns = turns_since(client, name, since_ms).await.map_err(failed)?;
         let Some(first) = turns.keys().min().copied() else {
             continue;
         };
-        // What the bot's replies are reacted with now, by node; none
-        // when no window kept a file for it.
-        let on = kept.zip(bot_id).and_then(|((home, store), id)| {
-            Reactions::kept(home, &crate::reactions::key(store, id))
-        });
+        // What the bot's replies are reacted with now, by node.
+        let mut on = Reactions::default();
+        for relation in (crate::reactions::listed(client, name).await)
+            .map_err(|e| format!("said_unread: {e}"))?
+        {
+            on.read(&relation);
+        }
         // Reactions, kept as they are read and each waiting for the
         // reply it answers, which comes later walking back: the next
         // reply for one to the bot's last reply, else a reply it
@@ -117,7 +111,7 @@ pub async fn said(
             if let Some((node, quote, emoji)) = reaction(entry)
                 && written.is_none_or(|ms| ms >= since_ms)
                 // One no reply holds now was taken off: it takes no room.
-                && (on.as_ref()).is_none_or(|on| on.before(i64::MAX, &emoji))
+                && on.before(i64::MAX, &emoji)
             {
                 said.add(
                     node,
@@ -137,10 +131,7 @@ pub async fn said(
                 && let Some(at) = entry["node"].as_i64()
             {
                 let quoted = crate::transcript::cut(&reply, crate::QUOTED);
-                let has = |emoji: &str| {
-                    on.as_ref()
-                        .is_none_or(|on| on.on(at).iter().any(|e| e == emoji))
-                };
+                let has = |emoji: &str| on.on(at).iter().any(|e| e == emoji);
                 // Each emoji once per reply, the newest kept.
                 let mut counted: Vec<String> = Vec::new();
                 waiting.retain_mut(|waiting| {
@@ -172,7 +163,7 @@ pub async fn said(
         // counts once.
         let mut counted: Vec<(Option<String>, String)> = Vec::new();
         for waiting in waiting {
-            let out_of_reach = (on.as_ref()).is_none_or(|on| on.before(oldest, &waiting.emoji));
+            let out_of_reach = on.before(oldest, &waiting.emoji);
             let key = (waiting.quote, waiting.emoji);
             if !out_of_reach || counted.contains(&key) {
                 said.remove(waiting.node);
@@ -492,14 +483,7 @@ fn cut(mut text: String) -> String {
 /// daemon this shell reaches.
 pub async fn read(since_ms: Option<i64>) -> Result<Value, String> {
     let client = connect().await?;
-    // Where the windows keep reactions: the store as the CLI finds it.
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let store = crate::trigger::Daemon::current()
-        .ok()
-        .and_then(|daemon| daemon.store);
-    let store = store.map(|store| std::fs::canonicalize(&store).unwrap_or(store));
-    let kept = home.as_deref().zip(store.as_deref());
-    said(&client, kept, since_ms.unwrap_or(now_ms() - DAY_MS)).await
+    said(&client, since_ms.unwrap_or(now_ms() - DAY_MS)).await
 }
 
 /// Whether the nightly cleanup has work, for its trigger's `--if`: what
@@ -525,7 +509,7 @@ pub async fn changed_on(
     };
     let root = home.join(".agents/memory");
     let since = agent_client::memory::said_since(&root).unwrap_or(now_ms() - DAY_MS);
-    let said = said(client.await?.borrow(), None, since).await?;
+    let said = said(client.await?.borrow(), since).await?;
     match said["said"].as_array().map_or(0, Vec::len) {
         0 => Err(format!("{unchanged}, and the person wrote nothing since")),
         _ => Ok(json!({"changed": true, "said": true})),

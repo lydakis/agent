@@ -1,0 +1,354 @@
+"""Relations: what one entry of a bot's history says about another, read
+with the entry it is about by the bots whose histories hold it."""
+import os
+import sqlite3
+import unittest
+from contextlib import closing
+
+from tests.test_answered import EXEC, START
+from tests.test_runtime import ModelFixture, SwitchFamilyTests
+
+
+def entries(client, bot):
+    """Every entry of `bot`'s history, oldest first."""
+    nodes = client.request('history_nodes', bot=bot, limit=400)['result']['nodes']
+    read = client.request('history_items', bot=bot, nodes=[n['node'] for n in nodes])
+    return sorted(read['result']['items'], key=lambda e: e['node'])
+
+
+def call_entry(client, bot, call_id):
+    """The entry holding the model's call `call_id`."""
+    return next(e for e in entries(client, bot)
+                if e['item'].get('type') == 'function_call' and e['item'].get('call_id') == call_id)
+
+
+def said(entry):
+    """What an entry's relations say, oldest first."""
+    return [(r['kind'], r.get('call_id'), r.get('body')) for r in entry.get('relations', [])]
+
+
+@unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
+class RelationTests(ModelFixture):
+    def asked(self, client=None):
+        """Lead calls its declared tool, and its client answers with a
+        relation on the call; the turn, and the call's entry."""
+        client = client or self.client('echo')
+        client.request('create', bot='Lead', workspace=str(self.path), declare=[START])
+        self.model.call_script = [('start_task', {'name': 'fix'})]
+        turn = client.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
+        answered = client.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='asked',
+                                  relates_to={'kind': 'opened', 'body': {'question': 'which?'}})
+        self.assertIn('result', answered, answered)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        return client, turn, call_entry(client, 'Lead', 'script-0')
+
+    def answer(self, client, call, request_id, bot='Lead', **sent):
+        turn = client.request('submit', bot=bot, request_id=request_id, prompt='the first', delivery='queue',
+                              relates_to={'kind': 'answer', 'target': {'node': call['node'], 'call_id': 'script-0'},
+                                          'body': {'option': 1}}, **sent)['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        return turn
+
+    def test_a_result_and_a_message_relate_to_the_call_they_answer(self):
+        client, turn, call = self.asked()
+        # The result's relation is about its own call, at the call's node,
+        # written by the bot's turn.
+        [opened] = call['relations']
+        self.assertEqual({k: opened[k] for k in ('kind', 'node', 'call_id', 'at', 'body', 'by')},
+                         {'kind': 'opened', 'node': call['node'], 'call_id': 'script-0', 'at': call['node'],
+                          'body': {'question': 'which?'}, 'by': {'from': {'bot': 'Lead', 'turn': turn}}})
+        answered = self.answer(client, call, 'a1', person='George')
+        call = call_entry(client, 'Lead', 'script-0')
+        self.assertEqual(said(call), [('opened', 'script-0', {'question': 'which?'}),
+                                      ('answer', 'script-0', {'option': 1})])
+        answer = call['relations'][1]
+        # At the node the message became, by who sent it.
+        prompt = next(e for e in entries(client, 'Lead') if e.get('message') == answered)
+        self.assertEqual((answer['at'], answer['by']), (prompt['node'], {'person': 'George'}))
+        # Each said so on the bot's stream as it happened.
+        related = [m for m in client.saved if m.get('event') == 'related']
+        self.assertEqual([(m['data']['kind'], m.get('turn')) for m in related],
+                         [('opened', turn), ('answer', answered)])
+        self.assertEqual(related[1]['data'], answer)
+        # Listed newest first, by kind.
+        listed = client.request('relations', bot='Lead', kinds=['answer', 'opened'])['result']
+        self.assertEqual([r['kind'] for r in listed['relations']], ['answer', 'opened'])
+        self.assertIsNone(listed['next_before'])
+        page = client.request('relations', bot='Lead', kinds=['answer', 'opened'], limit=1)['result']
+        self.assertEqual(([r['kind'] for r in page['relations']], page['next_before']), (['answer'], answer['id']))
+        rest = client.request('relations', bot='Lead', kinds=['answer', 'opened'], before=answer['id'])['result']
+        self.assertEqual([r['kind'] for r in rest['relations']], ['opened'])
+        # A retry of the same message relates nothing twice; another
+        # relation under its request is refused.
+        again = client.request('submit', bot='Lead', request_id='a1', prompt='the first', delivery='queue',
+                               person='George', relates_to={'kind': 'answer', 'body': {'option': 1},
+                                                            'target': {'node': call['node'], 'call_id': 'script-0'}})
+        self.assertEqual(again['result']['message'], answered, again)
+        other = client.request('submit', bot='Lead', request_id='a1', prompt='the first', delivery='queue',
+                               person='George', relates_to={'kind': 'answer', 'body': {'option': 2},
+                                                            'target': {'node': call['node'], 'call_id': 'script-0'}})
+        self.assertEqual((other['error'], other['field']), ('idempotency_conflict', 'relates_to'))
+
+    def test_a_fork_sees_what_was_related_before_it_and_its_source_nothing_after(self):
+        client, turn, call = self.asked()
+        self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
+        self.assertEqual(said(call_entry(client, 'Copy', 'script-0')), [('opened', 'script-0', {'question': 'which?'})])
+        # Each answers its own copy of the call; neither sees the other's.
+        self.answer(client, call, 'a1')
+        self.answer(client, call, 'c1', bot='Copy')
+        for bot in ('Lead', 'Copy'):
+            self.assertEqual([k for k, _, _ in said(call_entry(client, bot, 'script-0'))], ['opened', 'answer'])
+            listed = client.request('relations', bot=bot, kinds=['answer'])['result']['relations']
+            self.assertEqual(len(listed), 1, (bot, listed))
+        [lead] = client.request('relations', bot='Lead', kinds=['answer'])['result']['relations']
+        [copy] = client.request('relations', bot='Copy', kinds=['answer'])['result']['relations']
+        self.assertNotEqual(lead['at'], copy['at'])
+        # What the source relates after, even at an entry both hold, the
+        # fork does not see.
+        late = client.request('relate', bot='Lead', at=call['node'], request_id='late', kind='note',
+                              target={'node': call['node']})
+        self.assertIn('result', late, late)
+        self.assertEqual(len(client.request('relations', bot='Lead', kinds=['note'])['result']['relations']), 1)
+        self.assertEqual(client.request('relations', bot='Copy', kinds=['note'])['result']['relations'], [])
+        self.assertNotIn('note', [k for k, _, _ in said(call_entry(client, 'Copy', 'script-0'))])
+        # A fork of the fork reads what each of its sources related before.
+        self.assertIn('result', client.request('fork', source='Copy', bot='Third', workspace=str(self.path)))
+        self.assertEqual(client.request('relations', bot='Third', kinds=['answer', 'opened'])['result']['relations'],
+                         client.request('relations', bot='Copy', kinds=['answer', 'opened'])['result']['relations'])
+        # Deleting them frees every relation and what each fork read.
+        for bot in ('Third', 'Copy', 'Lead'):
+            self.assertIn('result', client.request('delete', bot=bot))
+        with closing(sqlite3.connect(self.path / 'state.sqlite')) as db:
+            self.assertEqual([db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                              for table in ('relations', 'forks')], [0, 0])
+
+    def test_a_fork_never_sees_what_its_source_relates_after_it_though_others_are_deleted(self):
+        client, turn, call = self.asked()
+        # Another bot's relation is the newest there is when Lead forks.
+        client.request('create', bot='Other', workspace=str(self.path))
+        other = client.request('submit', bot='Other', request_id='o', prompt='hello')['result']['message']
+        self.assertEqual(client.finished(other)['data']['status'], 'completed')
+        node = entries(client, 'Other')[0]['node']
+        client.request('relate', bot='Other', at=node, request_id='o1', kind='note', target={'node': node})
+        self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
+        # Gone, its relation's number is never given again: what Lead
+        # relates next stays out of the fork.
+        self.assertIn('result', client.request('delete', bot='Other'))
+        late = client.request('relate', bot='Lead', at=call['node'], request_id='late', kind='note',
+                              target={'node': call['node']})
+        self.assertIn('result', late, late)
+        self.assertEqual(client.request('relations', bot='Copy', kinds=['note'])['result']['relations'], [])
+
+    def test_a_page_of_one_kind_says_when_there_are_more(self):
+        client, turn, call = self.asked()
+        for n in range(3):
+            client.request('relate', bot='Lead', at=call['node'], request_id=f'n{n}', kind='note',
+                           target={'node': call['node']}, body={'n': n})
+        page = client.request('relations', bot='Lead', kinds=['note'], limit=2)['result']
+        self.assertEqual([r['body']['n'] for r in page['relations']], [2, 1])
+        self.assertIsNotNone(page['next_before'])
+        rest = client.request('relations', bot='Lead', kinds=['note'], limit=2,
+                              before=page['next_before'])['result']
+        self.assertEqual(([r['body']['n'] for r in rest['relations']], rest['next_before']), ([0], None))
+
+    def test_a_message_no_turn_took_in_relates_nothing(self):
+        client, turn, call = self.asked()
+        # Attached to a call the idle bot has not made: not read, so not
+        # related, and gone with the message.
+        attached = client.request('submit', bot='Lead', request_id='r1', prompt='+1', delivery='attach',
+                                  relates_to={'kind': 'reaction', 'target': {'node': call['node']},
+                                              'body': {'key': '+1'}})
+        self.assertIn('result', attached, attached)
+        self.assertEqual(client.request('relations', bot='Lead', kinds=['reaction'])['result']['relations'], [])
+        self.assertEqual(said(call_entry(client, 'Lead', 'script-0')), [('opened', 'script-0', {'question': 'which?'})])
+        # Taken in with the next turn's first call, it relates then.
+        self.answer(client, call, 'a1')
+        self.assertEqual([r['kind'] for r in
+                          client.request('relations', bot='Lead', kinds=['reaction'])['result']['relations']],
+                         ['reaction'])
+
+    def test_what_a_relation_may_say_and_be_about(self):
+        client, turn, call = self.asked()
+        bad = [({'kind': ''}, 'invalid_relation'),
+               ({'kind': 'a b'}, 'invalid_relation'),
+               ({'kind': 'answer', 'body': 'x' * 3000, 'target': {'node': call['node']}}, 'invalid_relation'),
+               ({'kind': 'answer', 'target': {'node': call['node'], 'call_id': ''}}, 'invalid_relation'),
+               ({'kind': 'answer'}, 'invalid_relation'),
+               ({'kind': 'answer', 'target': {'node': 999_999}}, 'item_not_in_bot_history'),
+               ({'kind': 'answer', 'target': {'node': call['node']}, 'nope': 1}, 'invalid_request')]
+        for relation, code in bad:
+            refused = client.request('submit', bot='Lead', request_id='bad', prompt='x', delivery='queue',
+                                     relates_to=relation)
+            self.assertEqual(refused.get('error'), code, (relation, refused))
+        # A refusal relates nothing.
+        self.model.call_script = [('start_task', {'name': 'fix'}), ('start_task', {'name': 'again'})]
+        turn = client.request('submit', bot='Lead', request_id='t2', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
+        refused = client.request('tool_result', bot='Lead', turn=turn, call_id='script-1',
+                                 error={'code': 'no'}, relates_to={'kind': 'opened'})
+        self.assertEqual(refused['error'], 'invalid_relation')
+
+    def test_relate_annotates_after_the_fact_once(self):
+        client, turn, call = self.asked()
+        prompt = next(e for e in entries(client, 'Lead') if e.get('message') == turn)
+        related = client.request('relate', bot='Lead', at=prompt['node'], request_id='backfill-1', kind='answer',
+                                 target={'node': call['node'], 'call_id': 'script-0'}, body={'option': 3})
+        relation = related['result']['relation']
+        # Written by the daemon's own person, who is named by no one.
+        self.assertEqual(relation['at'], prompt['node'])
+        self.assertNotIn('by', relation)
+        again = client.request('relate', bot='Lead', at=prompt['node'], request_id='backfill-1', kind='answer',
+                               target={'node': call['node'], 'call_id': 'script-0'}, body={'option': 3})
+        self.assertEqual(again['result']['relation'], relation)
+        other = client.request('relate', bot='Lead', at=prompt['node'], request_id='backfill-1', kind='answer',
+                               target={'node': call['node'], 'call_id': 'script-0'}, body={'option': 4})
+        self.assertEqual(other['error'], 'idempotency_conflict')
+        outside = client.request('relate', bot='Lead', at=999_999, request_id='backfill-2', kind='answer',
+                                 target={'node': call['node']})
+        self.assertEqual(outside['error'], 'item_not_in_bot_history')
+        # On the model's own item, it is the turn's that wrote it.
+        mine = client.request('relate', bot='Lead', at=call['node'], request_id='backfill-3', kind='closed',
+                              target={'node': call['node'], 'call_id': 'script-0'})['result']['relation']
+        self.assertEqual(mine['by'], {'from': {'bot': 'Lead', 'turn': turn}})
+        self.assertEqual([k for k, _, _ in said(call_entry(client, 'Lead', 'script-0'))], ['opened', 'answer', 'closed'])
+        # A fork's relation on an entry it inherited names its source's turn.
+        self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
+        theirs = client.request('relate', bot='Copy', at=call['node'], request_id='backfill-4', kind='note',
+                                target={'node': call['node']})['result']['relation']
+        self.assertEqual(theirs['by'], {'from': {'bot': 'Lead', 'turn': turn}})
+
+    def test_a_script_s_step_relates_to_itself_before_and_after_its_call_ends(self):
+        client = self.client('echo')
+        client.request('create', bot='Lead', workspace=str(self.path), declare=[EXEC])
+        self.model.call_script = [('exec', {'code': 'run()'})]
+        turn = client.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
+        step = client.request('approve_step', bot='Lead', turn=turn, call_id='script-0', step='1',
+                              name='ask', arguments={'question': 'which?'})
+        self.assertEqual(step['result']['decision'], 'allow', step)
+        ended = client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step='1', output='asked',
+                               relates_to={'kind': 'opened'})
+        self.assertIn('result', ended, ended)
+        # Told again, the first telling holds and relates nothing more.
+        again = client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step='1', output='asked',
+                               relates_to={'kind': 'opened'})
+        self.assertIn('result', again, again)
+        # A step that failed relates nothing, though told again as taken.
+        step = client.request('approve_step', bot='Lead', turn=turn, call_id='script-0', step='2',
+                              name='ask', arguments={'question': 'and?'})
+        self.assertEqual(step['result']['decision'], 'allow', step)
+        client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step='2', failed=True)
+        client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step='2', output='asked',
+                       relates_to={'kind': 'opened'})
+        running = client.request('step_calls', bot='Lead', turn=turn, call_id='script-0')['result']['steps']
+        self.assertEqual([(s['call_id'], [r['kind'] for r in s.get('relations', [])]) for s in running],
+                         [('script-0/1', ['opened']), ('script-0/2', [])])
+        self.assertEqual(len(client.request('relations', bot='Lead', kinds=['opened'])['result']['relations']), 1)
+        self.assertEqual(running[0]['relations'][0]['call_id'], 'script-0/1')
+        client.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='done')
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        [answer] = [e for e in entries(client, 'Lead') if e.get('stepped') == ['script-0']]
+        kept = client.request('step_calls', bot='Lead', node=answer['node'], call_id='script-0')['result']['steps']
+        self.assertEqual([[r['kind'] for r in s.get('relations', [])] for s in kept], [['opened'], []])
+        # A later turn's call of the same ID relates its own steps; each
+        # turn's read by turn finds its own.
+        self.model.script_ids_per_turn = True
+        later = client.request('submit', bot='Lead', request_id='t2', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == later)
+        client.request('approve_step', bot='Lead', turn=later, call_id='script-0', step='1',
+                       name='ask', arguments={'question': 'later?'})
+        client.request('step_result', bot='Lead', turn=later, call_id='script-0', step='1', output='asked',
+                       relates_to={'kind': 'later'})
+        client.request('tool_result', bot='Lead', turn=later, call_id='script-0', output='done')
+        self.assertEqual(client.finished(later)['data']['status'], 'completed')
+        for of, kind in ((turn, 'opened'), (later, 'later')):
+            steps = client.request('step_calls', bot='Lead', turn=of, call_id='script-0')['result']['steps']
+            self.assertEqual([r['kind'] for r in steps[0]['relations']], [kind], (of, steps))
+
+
+    def test_a_page_of_steps_holds_what_relates_to_them_within_its_bytes(self):
+        client = self.client('echo')
+        client.request('create', bot='Lead', workspace=str(self.path), declare=[EXEC])
+        self.model.call_script = [('exec', {'code': 'run()'})]
+        turn = client.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
+        for step in range(1, 10):
+            client.request('approve_step', bot='Lead', turn=turn, call_id='script-0', step=str(step),
+                           name='ask', arguments={'question': str(step)})
+            client.request('step_result', bot='Lead', turn=turn, call_id='script-0', step=str(step), output='ok')
+        client.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='done')
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        call = call_entry(client, 'Lead', 'script-0')
+        # Each step as full of notes as a step's bundle holds.
+        for step in range(1, 10):
+            for n in range(64):
+                noted = client.request('relate', bot='Lead', at=call['node'], request_id=f'{step}.{n}', kind='note',
+                                       target={'node': call['node'], 'call_id': f'script-0/{step}'},
+                                       body={'words': 'x' * 2000})
+                self.assertIn('result', noted, noted)
+        read, after = [], None
+        while True:
+            asked = {'after': after} if after else {}
+            page = client.request('step_calls', bot='Lead', turn=turn, call_id='script-0', **asked)
+            self.assertIn('result', page, str(page)[:300])
+            read += page['result']['steps']
+            after = page['result']['next_after']
+            if after is None:
+                break
+        self.assertEqual([(s['call_id'], len(s['relations'])) for s in read],
+                         [(f'script-0/{step}', 64) for step in range(1, 10)])
+
+
+@unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
+class RelationSwitchTests(unittest.TestCase):
+    start = SwitchFamilyTests.start
+    run_turn = SwitchFamilyTests.run_turn
+
+    def test_a_relation_follows_its_entry_to_the_other_family_and_back(self):
+        client, openai, anthropic, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low')
+        self.run_turn(client, '1', 'hello')
+        [reply] = [e for e in entries(client, 'Bob') if e['item'].get('role') == 'assistant']
+        turn = client.request('submit', bot='Bob', request_id='r', prompt='+1', delivery='queue',
+                              relates_to={'kind': 'reaction', 'target': {'node': reply['node']},
+                                          'body': {'key': '+1'}})['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        for request_id, model in (('2', 'anthropic/synthetic-claude'), ('3', 'openai/synthetic-model')):
+            client.request('configure', bot='Bob', model=model, effort='low')
+            self.run_turn(client, request_id, 'hello again')
+            first = [e for e in entries(client, 'Bob') if e['item'].get('role') == 'assistant'][0]
+            self.assertIn('reaction', [r['kind'] for r in first.get('relations', [])], (model, first))
+            listed = client.request('relations', bot='Bob', kinds=['reaction'])['result']['relations']
+            self.assertEqual(len(listed), 1, model)
+            # Each names the entry as this side of the switch holds it.
+            [bundled] = [r for r in first['relations'] if r['kind'] == 'reaction']
+            self.assertEqual((bundled['node'], listed[0]['node']), (first['node'], first['node']), model)
+            # Related at the copy, it reads on the original too once the
+            # bot switches back.
+            if model.startswith('anthropic'):
+                noted = client.request('relate', bot='Bob', at=first['node'], request_id='n', kind='note',
+                                       target={'node': first['node']})
+                self.assertIn('result', noted, noted)
+        last = [e for e in entries(client, 'Bob') if e['item'].get('role') == 'assistant'][0]
+        self.assertEqual([r['kind'] for r in last.get('relations', [])], ['reaction', 'note'], last)
+        self.assertEqual(len(client.request('relations', bot='Bob', kinds=['note'])['result']['relations']), 1)
+
+    def test_a_fork_keeps_what_its_deleted_source_related_before_a_switch(self):
+        client, openai, anthropic, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low')
+        self.run_turn(client, '1', 'hello')
+        [reply] = [e for e in entries(client, 'Bob') if e['item'].get('role') == 'assistant']
+        noted = client.request('relate', bot='Bob', at=reply['node'], request_id='n', kind='note',
+                               target={'node': reply['node']})
+        self.assertIn('result', noted, noted)
+        client.request('configure', bot='Bob', model='anthropic/synthetic-claude', effort='low')
+        self.run_turn(client, '2', 'hello again')
+        self.assertIn('result', client.request('fork', source='Bob', bot='Copy', workspace=str(path)))
+        # Bob's own history, written before the switch, goes with Bob; the
+        # fork holds only the copy of it, which keeps what was related.
+        self.assertIn('result', client.request('delete', bot='Bob'))
+        first = [e for e in entries(client, 'Copy') if e['item'].get('role') == 'assistant'][0]
+        self.assertEqual([r['kind'] for r in first.get('relations', [])], ['note'], first)
+        [kept] = client.request('relations', bot='Copy', kinds=['note'])['result']['relations']
+        self.assertEqual(kept['at'], first['node'], kept)
