@@ -56,7 +56,7 @@ pub async fn check(client: &Client, bot: &str, ask: &asks::Ask) -> Verdict {
         .and_then(|rest| rest.split_once('/'))
         .and_then(|(turn, call)| Some((turn.parse::<i64>().ok()?, call)));
     let read = match named {
-        Some((turn, call)) => asks::standing(client, bot, turn, call, None).await,
+        Some((turn, call)) => asks::standing(client, bot, turn, call).await,
         None => by_call(client, bot, ask).await,
     };
     match (read, named.is_some()) {

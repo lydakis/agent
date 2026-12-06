@@ -23,11 +23,11 @@ class BackFromRelations(unittest.TestCase):
             " body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL);"
             "CREATE INDEX relations_node ON relations(node);"
             "CREATE TABLE forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,"
-            " node INTEGER NOT NULL, PRIMARY KEY(bot_id,source)) WITHOUT ROWID;"
+            " node INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(bot_id,source)) WITHOUT ROWID;"
             "INSERT INTO relations VALUES (1,1,'opened',5,'call-1',5,NULL,'{\"q\":1}',"
             " '{\"from\":{\"bot\":\"Lead\",\"turn\":3}}',NULL,10);"
             "INSERT INTO relations VALUES (2,1,'answer',5,'call-1',NULL,9,NULL,NULL,NULL,11);"
-            "INSERT INTO forks VALUES (2,1,5);"
+            "INSERT INTO forks VALUES (2,1,5,2);"
             "PRAGMA user_version=124;")
         conn.close()
         os.chmod(self.store, 0o640)
@@ -51,16 +51,29 @@ class BackFromRelations(unittest.TestCase):
              "written_ms": 10},
             {"id": 2, "bot_id": 1, "kind": "answer", "node": 5, "call_id": "call-1", "at": None, "message": 9,
              "body": None, "author": None, "request_id": None, "written_ms": 11},
-            {"bot_id": 2, "source": 1, "node": 5, "fork": True}])
+            {"bot_id": 2, "source": 1, "node": 5, "upto": 2, "fork": True}])
+
+    def test_sonny_writes_its_asks_relations_again_going_forward(self):
+        record = self.store + ".sonny-migrated"
+        with open(record, "w") as f:
+            f.write("tool-sets\nask-relations\n")
+        store_down.down(self.store, 123)
+        with open(record) as f:
+            self.assertEqual(f.read(), "tool-sets\n")
 
     def test_a_dry_run_leaves_the_relations_in_the_store(self):
+        record = self.store + ".sonny-migrated"
+        with open(record, "w") as f:
+            f.write("ask-relations\n")
         store_down.down(self.store, 123, dry=True)
+        with open(record) as f:
+            self.assertEqual(f.read(), "ask-relations\n")
         conn = sqlite3.connect(self.store)
         try:
             self.assertEqual(conn.execute("SELECT count(*) FROM relations").fetchone(), (2,))
         finally:
             conn.close()
-        self.assertEqual([name for name in os.listdir(self.dir.name) if "relations" in name], [])
+        self.assertEqual([name for name in os.listdir(self.dir.name) if "relations.jsonl" in name], [])
 
 
 if __name__ == "__main__":

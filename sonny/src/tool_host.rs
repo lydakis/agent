@@ -258,6 +258,19 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     let mut sets = crate::declared::sets();
     let mut declared = publish(&client, &sets).await;
     let record = beside(&store, ".sonny-migrated");
+    // What the store's histories said of their asks, written once as
+    // relations, beside the rest.
+    if !crate::upgrade::done(&record, crate::asks::RELATED) {
+        let (client, record) = (client.clone(), record.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            if crate::asks::backfill(&client).await {
+                crate::upgrade::add(&record, &[crate::asks::RELATED.to_owned()]);
+                say(json!({"event": "asks_related",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+        });
+    }
     let mut moved = false;
     let mut read = inputs();
     loop {

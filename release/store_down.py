@@ -161,7 +161,7 @@ def back_124(conn):
         try:
             for row in conn.execute("SELECT * FROM relations ORDER BY id"):
                 out.write((json.dumps(dict(row)) + "\n").encode())
-            for row in conn.execute("SELECT bot_id,source,node FROM forks"):
+            for row in conn.execute("SELECT bot_id,source,node,upto FROM forks"):
                 out.write((json.dumps(dict(row, fork=True)) + "\n").encode())
         finally:
             conn.row_factory = None
@@ -594,6 +594,11 @@ def down(store, to, dry=False):
             # again.
             if not dry and to < 121 <= at:
                 forget(f"{store}.sonny-migrated", "tool-sets")
+            # And of writing what its histories said of asks as relations:
+            # answers and closes made back there have none, so forward
+            # again writes them.
+            if not dry and to < 124 <= at:
+                forget(f"{store}.sonny-migrated", "ask-relations")
             return at
         finally:
             conn.close()

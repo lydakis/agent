@@ -762,12 +762,16 @@ mod tests {
                 }
                 Some("history_items") => {
                     let wanted = request["nodes"].as_array().cloned().unwrap_or_default();
-                    let items: Vec<Value> = (held.map(|(_, h)| h.as_slice()).unwrap_or_default())
-                        .iter()
+                    let entries = held.map(|(_, h)| h.as_slice()).unwrap_or_default();
+                    let mut related = crate::tests::entry_relations(entries);
+                    let items: Vec<Value> = (entries.iter())
                         .filter(|(node, ..)| wanted.contains(&json!(node)))
                         .map(|(node, _, entry)| {
                             let mut entry = entry.clone();
                             entry["node"] = json!(node);
+                            if let Some(relations) = related.remove(node) {
+                                entry["relations"] = json!(relations);
+                            }
                             entry
                         })
                         .collect();

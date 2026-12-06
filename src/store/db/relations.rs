@@ -164,24 +164,29 @@ fn call_node(
     Ok(None)
 }
 
-/// The bots whose relations a bot reads, as a JSON array: its own, and
-/// those of every bot it was forked from.
+/// The bots whose relations a bot reads, as a JSON array of `[bot, upto]`
+/// pairs: its own, all of them, and those of every bot it was forked
+/// from, up to the newest relation there was when it forked.
 fn rooms(conn: &Connection, bot_id: i64) -> Result<String> {
     Ok(conn
         .prepare_cached(
-            "SELECT json_insert(json_group_array(source),'$[#]',?1) FROM forks WHERE bot_id=?1",
+            "SELECT json_insert(json_group_array(json_array(source,upto)),'$[#]',
+                json_array(?1,9223372036854775807)) FROM forks WHERE bot_id=?1",
         )?
         .query_row([bot_id], |r| r.get(0))?)
 }
 
 /// A fork `bot_id` of `source`, made at `node`: it reads the relations of
-/// its source, and of every bot its source reads.
+/// its source, and of every bot its source reads, related before now.
 pub(super) fn forked(conn: &Connection, bot_id: i64, source: i64, node: i64) -> Result<()> {
+    let now: i64 = conn
+        .prepare_cached("SELECT IFNULL(MAX(id),0) FROM relations")?
+        .query_row([], |row| row.get(0))?;
     conn.prepare_cached(
-        "INSERT OR IGNORE INTO forks(bot_id,source,node)
-         SELECT ?1,?2,?3 UNION ALL SELECT ?1,source,MIN(node,?3) FROM forks WHERE bot_id=?2",
+        "INSERT OR IGNORE INTO forks(bot_id,source,node,upto) VALUES(?1,?2,?3,?4)
+         UNION ALL SELECT ?1,source,MIN(node,?3),MIN(upto,?4) FROM forks WHERE bot_id=?2",
     )?
-    .execute(params![bot_id, source, node])?;
+    .execute(params![bot_id, source, node, now])?;
     Ok(())
 }
 
@@ -357,7 +362,9 @@ impl Database {
                 UNION ALL SELECT p,c.node FROM page JOIN translated c ON c.source=p)
              SELECT keys.p,r.id,r.kind,r.node,r.call_id,r.at,r.body,r.author,r.written_ms
              FROM keys JOIN relations r ON r.node=keys.k
-             WHERE r.at IS NOT NULL AND r.bot_id IN (SELECT value FROM json_each(?2))",
+             JOIN json_each(?2) room ON r.bot_id=json_extract(room.value,'$[0]')
+                AND r.id<=json_extract(room.value,'$[1]')
+             WHERE r.at IS NOT NULL",
         )?;
         let rooms = rooms(&self.conn, bot_id)?;
         let mut rows = statement.query(params![json!(nodes).to_string(), rooms])?;
@@ -442,7 +449,7 @@ impl Database {
         }
         let snapshot = self.conn.unchecked_transaction()?;
         let bot = self.inspect(name)?;
-        let rooms: Vec<i64> = serde_json::from_str(&rooms(&self.conn, bot.bot_id)?)?;
+        let rooms: Vec<(i64, i64)> = serde_json::from_str(&rooms(&self.conn, bot.bot_id)?)?;
         let before = before.unwrap_or(i64::MAX);
         // Each bot's newest of each kind, by its index, merged.
         let mut statement = self.conn.prepare_cached(&format!(
@@ -450,7 +457,8 @@ impl Database {
                 AND at IS NOT NULL ORDER BY id DESC LIMIT ?4"
         ))?;
         let mut found = Vec::new();
-        for room in &rooms {
+        for &(room, upto) in &rooms {
+            let before = before.min(upto.saturating_add(1));
             for kind in kinds {
                 let rows = statement
                     .query_map(params![room, kind, before, limit as i64], |r| view(r, 0))?;

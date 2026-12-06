@@ -104,6 +104,14 @@ class RelationTests(ModelFixture):
         [lead] = client.request('relations', bot='Lead', kinds=['answer'])['result']['relations']
         [copy] = client.request('relations', bot='Copy', kinds=['answer'])['result']['relations']
         self.assertNotEqual(lead['at'], copy['at'])
+        # What the source relates after, even at an entry both hold, the
+        # fork does not see.
+        late = client.request('relate', bot='Lead', at=call['node'], request_id='late', kind='note',
+                              target={'node': call['node']})
+        self.assertIn('result', late, late)
+        self.assertEqual(len(client.request('relations', bot='Lead', kinds=['note'])['result']['relations']), 1)
+        self.assertEqual(client.request('relations', bot='Copy', kinds=['note'])['result']['relations'], [])
+        self.assertNotIn('note', [k for k, _, _ in said(call_entry(client, 'Copy', 'script-0'))])
         # A fork of the fork reads what each of its sources related before.
         self.assertIn('result', client.request('fork', source='Copy', bot='Third', workspace=str(self.path)))
         self.assertEqual(client.request('relations', bot='Third', kinds=['answer', 'opened'])['result']['relations'],

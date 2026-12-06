@@ -87,6 +87,15 @@ pub const MIGRATIONS: &[Migration] = &[
         id: crate::declared::ONTO_SETS,
         retire: "0.15.0",
     },
+    // What each agent's history said of its asks before Sonny wrote
+    // relations (the person's answers, the agent's closes, the asks
+    // taken) is written as relations once a store, by the tool host; the
+    // record is beside the store, which `release/store_down.py` clears
+    // going back.
+    Migration {
+        id: crate::asks::RELATED,
+        retire: "0.15.0",
+    },
 ];
 
 /// The migrations of Sonny's own files in this HOME, at a window's start

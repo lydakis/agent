@@ -1064,6 +1064,19 @@ class AcpTests(ModelFixture):
         self.assertRegex(cache_answer, r'^You asked \(ask:\d+/script-0\.1\): Which cache\?\n\nNone$')
         self.assertTrue(any(re.fullmatch(rf'\[Message calc\.lead\.script/\d+, written by ana\.{SENT}\]', t)
                             for t in texts), texts)
+        # Each taken, and each answered, said so of its own call in the
+        # thread's history: the person's answer with the words picked,
+        # ana's named as hers.
+        related = self.daemon.request('relations', bot='calc.lead.script',
+                                      kinds=['opened', 'answer'])['result']['relations']
+        said = sorted((r['kind'], r['call_id'], (r.get('body') or {}).get('words'),
+                       json.dumps(r.get('by'))) for r in related)
+        self.assertEqual(len(said), 4, related)
+        by_lead = json.dumps({'from': {'bot': 'calc.lead.script', 'turn': json.loads(said[2][3])['from']['turn']}})
+        self.assertEqual(said, [('answer', 'script-0', 'Postgres', 'null'),
+                                ('answer', 'script-0.1', 'None', json.dumps({'person': 'ana'})),
+                                ('opened', 'script-0', None, by_lead),
+                                ('opened', 'script-0.1', None, by_lead)], related)
         # Once the person's answers are in, a question asked live comes as a
         # form on the call that put it; declined, it waits on.
         deadline = time.monotonic() + 30

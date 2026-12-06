@@ -1361,7 +1361,9 @@ impl Steps {
                 if let Some(said) = said {
                     ran["output"] = json!(cut_to(said, STEP_OUTPUT));
                 }
-                if let Some((name, arguments)) = called.filter(|_| !failed)
+                // A refusal says nothing of the ask.
+                if let Some((name, arguments)) =
+                    called.filter(|_| !failed && !crate::reactions::refused(&ran))
                     && let Some(relation) =
                         crate::asks::relation(client, bot, &name, &arguments).await
                 {

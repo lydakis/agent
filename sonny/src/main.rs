@@ -6627,7 +6627,7 @@ async fn reread_watched(
                 continue;
             };
             let call = ask.id.split_once('/').map_or("", |(_, call)| call);
-            let Ok(found) = asks::standing(client, &bot, turn, call, None).await else {
+            let Ok(found) = asks::standing(client, &bot, turn, call).await else {
                 continue;
             };
             read.push((key, found.map(|(_, state)| state), head));
@@ -7464,9 +7464,6 @@ struct App {
     watched: HashMap<String, (asks::Ask, Option<i64>)>,
     /// When the watched questions' tasks were last looked at.
     watched_at: Option<Instant>,
-    /// The asks this window answered and closed, by call, until their
-    /// answers land.
-    sent_answers: Vec<String>,
     /// The tasks' asks this window answered, by [`asks::Ask::key`], until
     /// their tasks read them: none is pinned again meanwhile.
     task_answers: Vec<TaskAnswer>,
@@ -9871,7 +9868,6 @@ impl App {
             reopened: Default::default(),
             watched: HashMap::new(),
             watched_at: None,
-            sent_answers: Vec::new(),
             task_answers: Vec::new(),
             rechecking: None,
             settling: None,
@@ -12235,9 +12231,6 @@ impl App {
             self.commit_call(&step, turn, &name, &arguments, &output, failed);
             if name == asks::TOOL && !failed {
                 self.asked(&step, turn, &arguments);
-            }
-            if name == asks::CLOSE && !failed && !refused {
-                self.ask_closed(&arguments);
             }
             if resolves(&name) && !failed && !refused {
                 self.resolve(&name, &arguments, &output, turn, true);
@@ -15023,6 +15016,36 @@ impl App {
         if from_start {
             self.unpaired = unpaired;
         }
+        if every {
+            self.recheck_asks().await;
+        }
+    }
+
+    /// Where the open questions stand now, read again where they were
+    /// asked: an answer or a close while the window was away left its
+    /// relation on the question's call, which no event told here. One
+    /// heard live, its node not known, is looked up within its turn.
+    async fn recheck_asks(&mut self) {
+        let mut turns: HashMap<i64, i64> = HashMap::new();
+        let open: Vec<asks::Ask> = (self.asks.iter().chain(&self.unpinned))
+            .filter(|ask| ask.task.is_none())
+            .cloned()
+            .collect();
+        for ask in open {
+            let node = match ask.node {
+                Some(node) => Some(node),
+                None => asks::call_node(&self.client, &self.bot, &ask.id).await,
+            };
+            if let (Some(node), Some((turn, _))) = (node, asks::named(&ask.id)) {
+                turns.insert(node, turn);
+            }
+        }
+        if turns.is_empty() {
+            return;
+        }
+        let nodes: Vec<i64> = turns.keys().copied().collect();
+        let items = self.read_items(&nodes, false).await;
+        self.read_asks(&items, &turns);
     }
 
     /// The margin brought up from node `through` to the page of history
@@ -15301,11 +15324,6 @@ impl App {
                         // The bot's reactions to the message before, as they
                         // were drawn live.
                         self.draw_bot_reactions();
-                        // Answered on a page read later, the ledger read
-                        // it as the page was read.
-                        if !older {
-                            self.answered(&text(&item), item["from"].as_str());
-                        }
                         self.dated(node, &item);
                         self.land(
                             node,
@@ -15415,12 +15433,6 @@ impl App {
                                 let turn = turns.get(&node).copied();
                                 self.commit_call(id, turn, &name, &arguments, &output, failed)
                             }
-                        }
-                        // A close whose call was heard live, before the
-                        // window lost the daemon, is not in the ledger: its
-                        // result alone was read again.
-                        if name == asks::CLOSE && !failed && !reactions::refused(&item) {
-                            self.ask_closed(&arguments);
                         }
                         // A card a page read later draws, unless answered or
                         // closed after it, is open, and pinned.
@@ -16264,7 +16276,6 @@ impl App {
                         (item["from"].as_str(), item["attached"] == true),
                         false,
                     );
-                    self.answered(&text(item), item["from"].as_str());
                 }
             }
             "steered" => {
@@ -16296,7 +16307,6 @@ impl App {
                         (item["from"].as_str(), item["attached"] == true),
                         false,
                     );
-                    self.answered(&text(item), item["from"].as_str());
                 }
             }
             // A message in line says nothing on the status row, which is
@@ -16702,12 +16712,6 @@ impl App {
                 if name == asks::TOOL && !shown.1 {
                     self.asked(id, turn, &arguments);
                 }
-                if name == asks::CLOSE
-                    && !shown.1
-                    && !reactions::refused(&json!({"output": shown.0}))
-                {
-                    self.ask_closed(&arguments);
-                }
                 if resolves(&name) && !shown.1 && !reactions::refused(&json!({"output": shown.0})) {
                     self.resolve(&name, &arguments, &shown.0, turn, true);
                 }
@@ -16976,6 +16980,7 @@ impl App {
                     voice.inject(format!("[agent] {reply}"));
                 }
             }
+            "related" => self.related(data),
             "deleted" => {
                 self.notice = Some(format!("{} was deleted", self.bot));
                 self.running = None;
@@ -22234,7 +22239,7 @@ impl App {
                     continue;
                 };
                 let call = ask.id.split_once('/').map_or("", |(_, call)| call);
-                let state = match asks::standing(&client, &task.bot, turn, call, None).await {
+                let state = match asks::standing(&client, &task.bot, turn, call).await {
                     Ok(Some((_, state))) => state,
                     // Unread, or the task gone: nothing settled it.
                     _ => asks::State::Open,
@@ -23117,22 +23122,33 @@ impl App {
     fn read_asks(&mut self, items: &[(i64, Value)], turns: &HashMap<i64, i64>) {
         for (node, item) in items {
             let turn = turns.get(node).copied();
-            if let Some(id) = self.ledger.read(*node, turn, item, item["from"].is_null()) {
+            for id in self.ledger.read(turn, item) {
                 let state = self.ledger.state(&id);
                 self.settle(&id, state);
             }
         }
     }
 
-    /// A `close_ask` call of this window's agent, with `arguments`: the
-    /// question it names closed as it says.
-    fn ask_closed(&mut self, arguments: &Value) {
-        let arguments = match arguments {
-            Value::String(text) => serde_json::from_str(text).unwrap_or_default(),
-            other => other.clone(),
+    /// A relation the agent's history took on: an answer to or a close
+    /// of one of its questions settles its card, the call at the
+    /// relation's node, or, for one heard live, whose node is not known,
+    /// the newest asked by that call.
+    fn related(&mut self, relation: &Value) {
+        let (Some(state), Some(node), Some(call)) = (
+            asks::state_of(relation),
+            relation["node"].as_i64(),
+            relation["call_id"].as_str(),
+        ) else {
+            return;
         };
-        if let Some((id, state)) = asks::closing(&arguments) {
+        let cards = self.cards.values().map(|(_, ask, _)| ask);
+        let of = (self.asks.iter().chain(&self.unpinned).chain(cards))
+            .filter(|ask| ask.task.is_none() && ask.node.is_none_or(|at| at == node))
+            .filter(|ask| asks::named(&ask.id).is_some_and(|(_, asked)| asked == call))
+            .max_by_key(|ask| (ask.node.is_some(), asks::turn_of(&ask.id)));
+        if let Some(id) = of.map(asks::Ask::key) {
             self.settle(&id, state);
+            self.settle_asks();
         }
     }
 
@@ -23352,7 +23368,6 @@ impl App {
     fn forget_asks(&mut self) {
         self.asks.clear();
         self.unpinned.clear();
-        self.sent_answers.clear();
         self.task_asks_read = None;
         self.cards.clear();
         self.settled.clear();
@@ -23480,11 +23495,6 @@ impl App {
     /// it: closed now, its card saying so, its answer kept until it lands
     /// so landing closes no other asked the same.
     fn close_ask(&mut self, ask: &asks::Ask, answer: &str) {
-        // A task's answer lands in the task's conversation, not this one,
-        // and [`App::answer_task`] keeps it.
-        if ask.task.is_none() {
-            self.sent_answers.push(ask.id.clone());
-        }
         let answer = asks::split(answer).map_or(answer, |(_, answer)| answer);
         self.settle(&ask.key(), asks::State::Answered(answer.trim().to_owned()));
         self.settle_asks();
@@ -23495,26 +23505,6 @@ impl App {
         if self.asks.is_empty() {
             self.chatting = false;
         }
-    }
-
-    /// The question a message answered, from this window or another,
-    /// closed. Words of the person's own that answer none close nothing:
-    /// a card stays open until a pick or its agent's close.
-    fn answered(&mut self, message: &str, from: Option<&str>) {
-        // An answer sent from here closed its question when it was sent.
-        if let Some(call) = asks::answer_of(message, from)
-            && let Some(at) = self.sent_answers.iter().position(|sent| sent == call)
-        {
-            self.sent_answers.remove(at);
-            return;
-        }
-        if let Some(id) = asks::answer_of(message, from)
-            && let Some((_, answer)) = asks::split(message)
-        {
-            let id = id.to_owned();
-            self.settle(&id, asks::State::Answered(answer.trim().to_owned()));
-        }
-        self.settle_asks();
     }
 
     /// This agent's own open questions out of the composer, as its being
@@ -29137,6 +29127,16 @@ fn responses(item: &Value) -> Vec<Value> {
     items
 }
 
+/// An entry of a bot's history as its items ([`responses`]), each with
+/// the relations the entry carries about it ([`asks::related_to`]).
+fn entry_items(entry: &Value) -> Vec<Value> {
+    let mut items = responses(&entry["item"]);
+    for item in &mut items {
+        asks::related_to(entry, item);
+    }
+    items
+}
+
 /// What the window says when zen starts or ends, however it was asked.
 fn zen_notice(on: bool) -> String {
     match on {
@@ -32705,7 +32705,7 @@ mod tests {
         app.submit().await;
         app.beside_done().await;
         // Its answer landing leaves the other question asked the same open.
-        app.answered("You asked (ask:1/c1): Keep the old API?\n\nDrop it", None);
+        app.related(&asks::answer_relation("c1", 9, "Drop it"));
         // After Esc, words are the person's own, sent as they wrote them:
         // no question is named over them, nor answered. A command or a
         // line for the shell answers nothing either.
@@ -32749,7 +32749,6 @@ mod tests {
         assert_eq!(app.asking().map(|a| a.id.as_str()), Some("ask:1/c2"));
         // The person's own words landing close nothing: both stay open,
         // pinned and counted, until a pick or the agent's close.
-        app.answered("how is it going?", None);
         assert_eq!(
             app.asks,
             [
@@ -32768,25 +32767,16 @@ mod tests {
         );
         assert_eq!(app.asks, [ask("ask:1/c3", "Keep the old API?")]);
         // The agent's close closes it.
-        app.ask_closed(&json!({"id": "ask:1/c3", "outcome": "withdrawn", "note": "moot"}));
+        app.related(&asks::closed_relation("c3", 10, "moot"));
         assert!(app.asks.is_empty());
         assert_eq!(
             app.card_state(&ask("ask:1/c3", "Keep the old API?")),
             asks::State::Withdrawn("moot".into())
         );
-        // Another agent's words, or a reaction, move nothing on.
+        // A relation of another call, or none an ask reads, moves nothing on.
         app.asks = vec![ask("ask:1/c4", "Ship it?")];
-        app.answered("Done: tests pass", Some("tally.halves"));
-        app.answered(&reactions::message("👍", None), None);
-        // Nor do an answer's words from anyone but the person close it.
-        app.answered(
-            "You asked (ask:1/c4): Ship it?\n\nKeep it",
-            Some("tally.halves"),
-        );
-        app.answered(
-            "You asked (ask:1/c4): Ship it?\n\nKeep it",
-            Some("automation"),
-        );
+        app.related(&asks::answer_relation("c9", 11, "Keep it"));
+        app.related(&json!({"kind": "reaction", "node": 3, "at": 12, "body": {"key": "👍"}}));
         assert_eq!(app.asks.len(), 1);
         // One before the question in focus closing, from another window
         // or its card, keeps the focus on the question being answered.
@@ -32796,7 +32786,7 @@ mod tests {
             ask("ask:1/c7", "Notes?"),
         ];
         app.focus = Some("ask:1/c6".into());
-        app.answered("You asked (ask:1/c5): Tag it?\n\nKeep it", None);
+        app.related(&asks::answer_relation("c5", 13, "Keep it"));
         assert_eq!(app.asking().map(|a| a.id.as_str()), Some("ask:1/c6"));
         app.press("answer/0/ask:1/c7").await;
         app.beside_done().await;
@@ -34825,9 +34815,12 @@ mod tests {
                 json!({"nodes": (1..=9).rev().map(|node| json!({"node": node, "turn": 1}))
                 .collect::<Vec<_>>(), "next_from": null})
             }
-            _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
-                .map(|node| json!({"node": node, "item": items[node.to_string()]}))
-                .collect::<Vec<_>>()}),
+            _ => {
+                let history: Vec<(i64, i64, Value)> = (1..=9)
+                    .map(|node| (node, 1, items[node.to_string()].clone()))
+                    .collect();
+                history_read(&history, asked).unwrap()
+            }
         })
         .await;
         let mut app = app(client);
@@ -34851,7 +34844,7 @@ mod tests {
             .expect("answered");
         assert_eq!(rows[at + 1], "┃ Answered · yes");
         // Its answer landing, sent from here or another window, closes it.
-        app.answered("You asked (ask:1/a1): Tag 0.4.1?\n\nYes", None);
+        app.related(&asks::answer_relation("a1", 9, "Yes"));
         assert!(app.asks.is_empty());
         // Live, a question is pinned once the daemon took the call.
         let arguments = json!({"question": "Merge?"}).to_string();
@@ -35310,9 +35303,8 @@ mod tests {
         assert!(app.answering_over(80).is_none());
         app.submit().await;
         app.beside_done().await;
-        // Landing, they leave it open, and the composer theirs, as words
-        // after Esc do.
-        app.answered("also rename the crate", None);
+        // They leave it open, and the composer theirs, as words after Esc
+        // do.
         assert_eq!(app.asks.len(), 1);
         assert!(app.asking().is_none());
         // With nothing typed, the next one asked is answered as ever.
@@ -35836,23 +35828,39 @@ mod tests {
         assert!(!app.in_line.contains(&6));
     }
 
-    /// A close heard live, its result read only on reconnecting: the
-    /// question it closed is closed, though the ledger never read its call.
+    /// A question its agent closed while the window was away is closed
+    /// once it reconnects, read again where it was asked, though the
+    /// pages read since never hold its call.
     #[tokio::test]
-    async fn a_close_heard_live_closes_its_question_once_its_result_is_read_again() {
-        let result = json!({"type": "function_call_output", "call_id": "k1",
-            "output": json!({"closed": "ask:1/c1", "outcome": "withdrawn"}).to_string()});
-        let client = daemon_with(json!({"5": result})).await;
+    async fn a_question_closed_while_the_window_was_away_settles_once_it_reconnects() {
+        let arguments = json!({"question": "Keep it?", "options": [{"label": "Yes"}]});
+        let asking = json!({"type": "function_call", "name": asks::TOOL, "call_id": "c1",
+            "arguments": arguments.to_string()});
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_items") if asked["nodes"] == json!([3]) => {
+                json!({"items": [{"node": 3, "item": asking,
+                    "relations": [asks::closed_relation("c1", 5, "moot")]}]})
+            }
+            // While away, the agent closed it: its call and result.
+            Some("history_nodes") => json!({"nodes": [{"node": 6, "turn": 2},
+                {"node": 5, "turn": 2}], "next_from": null}),
+            Some("history_items") => json!({"items": (asked["nodes"].as_array().unwrap().iter())
+                .map(|node| json!({"node": node, "item": {"role": "assistant",
+                    "content": [{"type": "output_text", "text": "Closed it."}]}}))
+                .collect::<Vec<_>>()}),
+            _ => json!({}),
+        })
+        .await;
         let mut app = app(client.clone());
-        let arguments = json!({"id": "ask:1/c1", "outcome": "withdrawn", "note": "moot"});
-        app.calls
-            .insert("k1".into(), (asks::CLOSE.to_owned(), arguments));
-        let page = read_gap(&client, &app.bot.clone(), &[5], &[]).await;
-        (app.draw_nodes(&[5], &HashMap::new(), false, Vec::new(), None, Some(page))).await;
+        app.asked_at("c1", Some(1), Some(3), &arguments);
+        assert_eq!(app.asks.len(), 1);
+        app.seen_node = 4;
+        app.history_after(4).await;
         assert_eq!(
             app.settled.get(&asks::id(1, "c1")),
             Some(&asks::State::Withdrawn("moot".into()))
         );
+        assert!(app.asks.is_empty());
     }
 
     /// A reconnect's long gap, read a chunk ahead beside the loop, draws
@@ -42476,9 +42484,6 @@ mod tests {
         app.pin_task_asks();
         assert_eq!(app.asks.len(), 1);
         app.pending.truncate(rows.len());
-        // The person's own words to the lead go past its questions, not
-        // the task's.
-        app.answered("Plan the release", None);
         assert_eq!(app.asks.len(), 1);
         app.input.set("2");
         app.submit().await;
@@ -42677,13 +42682,11 @@ mod tests {
         // Words of the person's own leave it open, in the composer, its
         // card as it was.
         let before = drawn(&mut app);
-        app.answered("how is it going?", None);
         assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("ask:1/c1"));
         assert_eq!(drawn(&mut app), before);
         assert!(!before.iter().any(|row| row.contains("Set aside")));
         // Its agent withdraws it: folded to its question and why.
-        app.ask_closed(&json!({"id": "ask:1/c1", "outcome": "withdrawn",
-            "note": "settled elsewhere"}));
+        app.related(&asks::closed_relation("c1", 5, "settled elsewhere"));
         assert!(app.asks.is_empty() && app.asking().is_none());
         let rows = drawn(&mut app);
         let at = (rows.iter())
@@ -42710,7 +42713,7 @@ mod tests {
         );
         assert_eq!(sent.lock().unwrap().len(), 1);
         // A close read after, from an older page, leaves their answer.
-        app.ask_closed(&json!({"id": "ask:1/c1", "outcome": "withdrawn", "note": "late"}));
+        app.related(&asks::closed_relation("c1", 6, "late"));
         assert!(drawn(&mut app).contains(&"┃ Answered · Drop it".to_owned()));
         // A card the screen let go of is let go here too. Where its
         // question stood is kept, cut to a line, as its answer or close
@@ -42767,14 +42770,60 @@ mod tests {
                 Some(json!({"nodes": nodes, "next_from": null}))
             }
             "history_items" => {
+                let related = fixture_relations(history);
                 let items: Vec<Value> = (asked["nodes"].as_array()?.iter())
                     .filter_map(|wanted| history.iter().find(|(node, ..)| wanted == node))
-                    .map(|(node, _, item)| json!({"node": node, "item": item}))
+                    .map(|(node, _, item)| {
+                        let mut entry = json!({"node": node, "item": item});
+                        if let Some(relations) = related.get(node) {
+                            entry["relations"] = json!(relations);
+                        }
+                        entry
+                    })
                     .collect();
                 Some(json!({"items": items}))
             }
             _ => None,
         }
+    }
+
+    /// The relations Sonny would have written on `history`, by the node
+    /// of the call each is about, as its answers and closes read
+    /// ([`asks::Backfill`]).
+    pub(crate) fn fixture_relations(history: &[(i64, i64, Value)]) -> HashMap<i64, Vec<Value>> {
+        let entries: Vec<(i64, i64, Value)> = (history.iter())
+            .map(|(node, turn, item)| {
+                (
+                    *node,
+                    *turn,
+                    json!({"node": node, "item": item, "from": item["from"]}),
+                )
+            })
+            .collect();
+        entry_relations(&entries)
+    }
+
+    /// [`fixture_relations`] of whole entries, each by node and turn, a
+    /// script's steps held in its `held_steps`.
+    pub(crate) fn entry_relations(entries: &[(i64, i64, Value)]) -> HashMap<i64, Vec<Value>> {
+        let mut newest: Vec<&(i64, i64, Value)> = entries.iter().collect();
+        newest.sort_by_key(|(node, ..)| std::cmp::Reverse(*node));
+        let mut backfill = asks::Backfill::default();
+        let mut on: HashMap<i64, Vec<Value>> = HashMap::new();
+        for (node, turn, entry) in newest {
+            let mut entry = entry.clone();
+            entry["node"] = json!(node);
+            let of = entry["stepped"][0].as_str().unwrap_or("").to_owned();
+            let steps: Vec<Value> = (entry["held_steps"].as_array().into_iter().flatten())
+                .flat_map(|step| needs::step_items(step, &of))
+                .collect();
+            for found in backfill.entry(*turn, &entry, &steps) {
+                (on.entry(found.node).or_default()).push(json!({"kind": found.kind,
+                    "node": found.node, "call_id": found.call_id, "at": found.at,
+                    "body": found.body}));
+            }
+        }
+        on
     }
 
     /// An agent's history, newest first: it asked "Ship it?" as call `c1`
@@ -43010,8 +43059,8 @@ mod tests {
                     "call_id": "c9", "arguments": asked.to_string()});
                 let taken = json!({"type": "function_call_output", "call_id": "k1",
                     "output": json!({"closed": "ask:4/c9"}).to_string()});
-                json!({"items": [{"node": 3, "item": taken}, {"node": 2, "item": close},
-                    {"node": 1, "item": ask}]})
+                let history = [(3, 5, taken), (2, 5, close), (1, 4, ask)];
+                history_read(&history, request).unwrap()
             }
             _ => json!({}),
         })
@@ -48349,11 +48398,9 @@ mod tests {
         app.send_now("Meanwhile, why so slow?".into(), (false, false))
             .await
             .unwrap();
-        app.answered("Meanwhile, why so slow?", None);
         app.send_now("And the tests?".into(), (false, false))
             .await
             .unwrap();
-        app.answered("And the tests?", None);
         // Each goes as the person wrote it, alone: nothing is attached.
         let sent = sent.lock().unwrap();
         let prompts: Vec<&str> = sent.iter().filter_map(|s| s["prompt"].as_str()).collect();

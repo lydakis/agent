@@ -27797,7 +27797,7 @@ fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
             "{}\n{}\n{}\n",
             row(1, node),
             row(2, node + 1000),
-            json!({"bot_id":99,"source":1,"node":node,"fork":true})
+            json!({"bot_id":99,"source":1,"node":node,"upto":2,"fork":true})
         ),
     )
     .unwrap();

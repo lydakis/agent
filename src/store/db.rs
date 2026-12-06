@@ -5140,7 +5140,8 @@ impl Database {
             CREATE UNIQUE INDEX IF NOT EXISTS relations_request ON relations(bot_id,request_id)
                 WHERE request_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,
-                node INTEGER NOT NULL, PRIMARY KEY(bot_id,source)) WITHOUT ROWID;
+                node INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(bot_id,source))
+                WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS bot_sequence(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 last_id INTEGER NOT NULL CHECK(last_id>=0));
             INSERT OR IGNORE INTO bot_sequence VALUES (1,0);
@@ -25499,9 +25500,23 @@ fn migrate_relations(conn: &Connection) -> Result<()> {
             kind TEXT NOT NULL, node INTEGER NOT NULL, call_id TEXT, at INTEGER, message INTEGER,
             body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,
-            node INTEGER NOT NULL, PRIMARY KEY(bot_id,source)) WITHOUT ROWID;
-         INSERT OR IGNORE INTO forks(bot_id,source,node)
-            SELECT json_extract(e.data,'$.bot_id'),s.id,json_extract(e.data,'$.checkpoint')
+            node INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(bot_id,source))
+            WITHOUT ROWID;",
+    )?;
+    // What an earlier way back kept beside the store comes back first.
+    if let Some(store) = conn.path().filter(|path| !path.is_empty()) {
+        match std::fs::read_to_string(format!("{store}.relations.jsonl")) {
+            Ok(kept) => relations_kept(conn, &kept)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::with("store_migration_relations", error.to_string())),
+        }
+    }
+    // Forks made before relations read every relation of their sources
+    // there is now.
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO forks(bot_id,source,node,upto)
+            SELECT json_extract(e.data,'$.bot_id'),s.id,json_extract(e.data,'$.checkpoint'),
+                (SELECT IFNULL(MAX(id),0) FROM relations)
             FROM events e JOIN bots s ON s.name=json_extract(e.data,'$.source')
             JOIN bots b ON b.id=json_extract(e.data,'$.bot_id')
             WHERE e.kind='forked' AND json_extract(e.data,'$.checkpoint') IS NOT NULL
@@ -25509,19 +25524,18 @@ fn migrate_relations(conn: &Connection) -> Result<()> {
     )?;
     // A fork of a fork reads its source's sources too.
     while conn.execute(
-        "INSERT OR IGNORE INTO forks(bot_id,source,node)
-         SELECT f.bot_id,g.source,MIN(f.node,g.node) FROM forks f JOIN forks g ON g.bot_id=f.source",
+        "INSERT OR IGNORE INTO forks(bot_id,source,node,upto)
+         SELECT f.bot_id,g.source,MIN(f.node,g.node),MIN(f.upto,g.upto)
+         FROM forks f JOIN forks g ON g.bot_id=f.source",
         [],
     )? > 0
     {}
-    let Some(store) = conn.path().filter(|path| !path.is_empty()) else {
-        return Ok(());
-    };
-    let kept = match std::fs::read_to_string(format!("{store}.relations.jsonl")) {
-        Ok(kept) => kept,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(Error::with("store_migration_relations", error.to_string())),
-    };
+    Ok(())
+}
+
+/// The relations and forks `kept`, a way back's file of them, put back:
+/// those whose entries the store still holds.
+fn relations_kept(conn: &Connection, kept: &str) -> Result<()> {
     let mut relation = conn.prepare(
         "INSERT OR IGNORE INTO relations(id,bot_id,kind,node,call_id,at,message,body,author,
             request_id,written_ms)
@@ -25531,8 +25545,8 @@ fn migrate_relations(conn: &Connection) -> Result<()> {
            AND (?7 IS NULL OR EXISTS(SELECT 1 FROM messages WHERE id=?7))",
     )?;
     let mut fork = conn.prepare(
-        "INSERT OR IGNORE INTO forks(bot_id,source,node)
-         SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM bots WHERE id=?1)",
+        "INSERT OR IGNORE INTO forks(bot_id,source,node,upto)
+         SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM bots WHERE id=?1)",
     )?;
     for line in kept.lines().filter(|line| !line.trim().is_empty()) {
         let row: Value = serde_json::from_str(line)
@@ -25543,7 +25557,8 @@ fn migrate_relations(conn: &Connection) -> Result<()> {
                 fork.execute(params![
                     row["bot_id"].as_i64(),
                     row["source"].as_i64(),
-                    row["node"].as_i64()
+                    row["node"].as_i64(),
+                    row["upto"].as_i64()
                 ])?;
             }
             _ => {
