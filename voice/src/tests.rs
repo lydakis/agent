@@ -125,6 +125,8 @@ async fn mock(refuse: Option<(u16, &'static str)>) -> Mock {
                         .unwrap();
                     let mut body = request.into_body();
                     let bad = Arc::clone(&bad);
+                    let (first_tx, first) = tokio::sync::oneshot::channel::<()>();
+                    let mut first_tx = Some(first_tx);
                     let end_response = say.clone();
                     tokio::spawn(async move {
                         let aws = Aws::fixed("us-east-1", "bedrock", keys());
@@ -168,12 +170,20 @@ async fn mock(refuse: Option<(u16, &'static str)>) -> Mock {
                                 let chunk: Value = serde_json::from_slice(&inner.payload).unwrap();
                                 let json = B64.decode(chunk["bytes"].as_str().unwrap()).unwrap();
                                 let _ = events_tx.send(serde_json::from_slice(&json).unwrap());
+                                if let Some(first_tx) = first_tx.take() {
+                                    let _ = first_tx.send(());
+                                }
                             }
                         }
                     });
-                    let response = http::Response::builder().status(200).body(()).unwrap();
-                    let mut send = respond.send_response(response, false).unwrap();
                     tokio::spawn(async move {
+                        // As Bedrock may: no answer until the session is
+                        // started.
+                        if first.await.is_err() {
+                            return;
+                        }
+                        let response = http::Response::builder().status(200).body(()).unwrap();
+                        let mut send = respond.send_response(response, false).unwrap();
                         while let Some(event) = said.recv().await {
                             let Some(event) = event else {
                                 let _ = send.send_data(Bytes::new(), true);
