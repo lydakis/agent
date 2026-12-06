@@ -1706,7 +1706,8 @@ class AnthropicRuntimeTests(unittest.TestCase):
         turn = client.request('submit', bot='Bob', request_id='d1', prompt=read)['result']['turn']
         model.requests.get(timeout=5)
         words = 'look at the logs instead, ' * 4
-        client.request('submit', bot='Bob', request_id='s1', prompt=words, delivery='steer', person='pat')
+        client.request('submit', bot='Bob', request_id='s1', prompt=words, delivery='steer', person='pat',
+                       spoken=True)
         self.assertEqual(client.finished(turn)['data']['error'], 'provider_refusal')
         declined = model.requests.get(timeout=5)
         self.assertEqual(declined['messages'][-1]['content'][0]['text'], words)
@@ -1717,8 +1718,10 @@ class AnthropicRuntimeTests(unittest.TestCase):
         again = model.requests.get(timeout=5)
         sent = [m['content'] for m in again['messages']]
         self.assertEqual(sent[-1][0]['text'], words)
-        # Back in line, it is a message of its own, with its own number.
-        self.assertRegex(sent[-1][1]['text'], r'^\[Message Bob/\d+, written by pat\.\]$')
+        # Back in line, it is a message of its own, with its own number,
+        # spoken still.
+        self.assertRegex(sent[-1][1]['text'], r'^\[Message Bob/\d+, spoken by pat: a transcript that may '
+                         r'be unpunctuated or contain recognition errors\.\]$')
         noted = [block.get('text', block.get('content', '')).rstrip() for blocks in sent[2:-1] for block in blocks]
         self.assertIn("[This tool result is left out: the provider's safety classifier "
                       "declined the request that carried it (category: cyber).]", noted)

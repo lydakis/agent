@@ -1325,6 +1325,9 @@ class PromptReadTests(ModelFixture):
                                         person='not a name')['error'], 'invalid_person')
         self.assertEqual(client.request('submit', bot='Bob', request_id='pf', prompt='hi', person='ana',
                                         origin='tasks')['error'], 'invalid_person')
+        # A bot's turn writes its words: none it wrote was spoken.
+        self.assertEqual(client.request('submit', bot='Bob', request_id='sf', prompt='hi', spoken=True,
+                                        **{'from': {'bot': 'Bob', 'turn': first}})['error'], 'invalid_spoken')
         self.assertEqual(client.request('submit', bot='Bob', request_id='q0', prompt='hi',
                                         quotes=[{'bot': 'Bob', 'message': 0}])['error'], 'invalid_quote')
         self.assertEqual(client.request('submit', bot='Bob', request_id='q1', prompt='hi',
