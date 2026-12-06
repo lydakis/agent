@@ -11,7 +11,7 @@
 //! carries its own reason for it, whatever started Sonny's tool host.
 use super::{
     ACK, Behind, Failed, LINE_BYTES, Machine, Out, behind, build, connect, encode_line, ended,
-    here, lines, machines, shown, ssh_client, this_machine, up, write_line,
+    here, in_turn, lines, machines, shown, ssh_client, this_machine, up, write_line,
 };
 use base64::Engine;
 use serde_json::{Value, json};
@@ -60,21 +60,35 @@ pub fn audio() -> Result<Value, String> {
 
 /// The machine of `machines` that lends its voice to a window whose SSH
 /// session comes from `client`, or why none does, this machine running
-/// `mine`.
+/// `mine`. As a dropped file is asked for: the machine whose link comes
+/// from where that session does, else another connected one, since a
+/// link may reach here by another way than the person's terminal (a
+/// proxy, a VPN) and come from another address.
 fn lender(
     machines: Vec<Machine>,
     client: &str,
     mine: &Value,
     up: impl Fn(&str) -> bool,
 ) -> Result<String, String> {
-    let theirs: Vec<Machine> = (machines.into_iter())
+    let lending = (machines.iter())
+        .filter(|machine| machine.voice && up(&machine.name))
+        .cloned();
+    if let Some(lends) = in_turn(lending.collect(), Some(client), true)
+        .into_iter()
+        .next()
+    {
+        return Ok(lends);
+    }
+    // Why none lends: the person's machine, else any linked here.
+    let theirs: Vec<&Machine> = (machines.iter())
         .filter(|machine| machine.from.as_deref() == Some(client))
         .collect();
-    if let Some(lends) = (theirs.iter()).find(|machine| machine.voice && up(&machine.name)) {
-        return Ok(lends.name.clone());
-    }
+    let asked = match theirs.is_empty() {
+        true => machines.iter().collect(),
+        false => theirs,
+    };
     // As the Rulebook's Voice page words a failure.
-    Err(match theirs.iter().find(|machine| up(&machine.name)) {
+    Err(match asked.iter().find(|machine| up(&machine.name)) {
         // A Sonny from before it lent its voice says nothing of a helper.
         Some(old) if behind(mine, &old.build) == Behind::There => format!(
             "✗ voice stopped: {} runs Sonny {}: upgrade it there to lend its mic",
@@ -82,7 +96,7 @@ fn lender(
             shown(&old.build)
         ),
         Some(old) => format!("✗ voice stopped: {} has no voice helper", old.name),
-        None => match theirs.first() {
+        None => match asked.first() {
             Some(away) => format!(
                 "✗ voice stopped: {} is linked here but not connected",
                 away.name
@@ -314,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn the_machine_typed_from_lends_its_voice_and_none_else_does() {
+    fn the_machine_typed_from_lends_its_voice_else_another_connected_one() {
         let mine = json!({"version": "0.12.3", "installed": "tarball"});
         let lender = |machines, client| lender(machines, client, &mine, |_: &str| true);
         let machines = vec![
@@ -322,18 +336,25 @@ mod tests {
             machine("laptop", "10.0.0.5", true),
         ];
         assert_eq!(lender(machines.clone(), "10.0.0.5"), Ok("laptop".into()));
-        // Another machine's mic is never the person's.
-        let none = lender(machines.clone(), "10.0.0.7").unwrap_err();
+        // A link through a proxy comes from another address than the
+        // person's terminal: a connected machine lends all the same.
+        let mac = vec![machine("mac", "172.16.120.36", true)];
+        assert_eq!(lender(mac.clone(), "172.16.109.129"), Ok("mac".into()));
+        assert_eq!(lender(machines.clone(), "10.0.0.7"), Ok("desk".into()));
+        let none = super::lender(mac, "172.16.109.129", &mine, |_| false).unwrap_err();
+        assert_eq!(
+            none,
+            "✗ voice stopped: mac is linked here but not connected"
+        );
+        let none = lender(Vec::new(), "10.0.0.7").unwrap_err();
         assert!(
             none.starts_with("✗ no microphone here: run sonny link "),
             "{none}"
         );
         assert!(none.ends_with(" on the machine you type from"), "{none}");
+        // The person's machine away, another lends.
         let away = super::lender(machines, "10.0.0.5", &mine, |name| name != "laptop");
-        assert_eq!(
-            away.unwrap_err(),
-            "✗ voice stopped: laptop is linked here but not connected"
-        );
+        assert_eq!(away, Ok("desk".into()));
         let mut old = machine("laptop", "10.0.0.5", false);
         old.build = json!({"version": "0.12.3", "installed": "tarball"});
         assert_eq!(
