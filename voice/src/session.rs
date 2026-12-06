@@ -71,6 +71,13 @@ struct Live {
     closed: bool,
 }
 
+/// A connection Sonic took, with the names its setup gave it.
+struct Opened {
+    conn: Connection,
+    prompt: String,
+    audio: String,
+}
+
 pub struct Session {
     start: Start,
     endpoint: Arc<Endpoint>,
@@ -186,40 +193,49 @@ impl Session {
     }
 
     /// Starts a connection: opened in the background, so the mic and the
-    /// window go on meanwhile.
-    fn open(&self) -> oneshot::Receiver<Result<Connection, Failure>> {
+    /// window go on meanwhile. Its setup goes up as it opens, ahead of
+    /// Sonic's answer, as the AWS SDKs' examples send `sessionStart`
+    /// before they await the output. The talk so far and the mic's block
+    /// go in only once it is the one in use ([`Self::switched`]), so a
+    /// connection opened ahead has the talk as it stands when it takes
+    /// over, the answer then being said included: Sonic takes history only
+    /// before audio starts.
+    fn open(&mut self) -> oneshot::Receiver<Result<Opened, Failure>> {
+        let prompt = self.name("prompt");
+        let audio = self.name("audio");
+        let system = self.name("system");
+        let mut setup = vec![
+            events::session_start(self.start.silence),
+            events::prompt_start(&prompt, &self.start.voice, &self.start.tools),
+        ];
+        setup.extend(events::text(
+            &prompt,
+            &system,
+            "SYSTEM",
+            false,
+            &self.start.instructions,
+        ));
         let (tx, rx) = oneshot::channel();
         let endpoint = Arc::clone(&self.endpoint);
         let model = self.start.model.clone();
         tokio::spawn(async move {
-            let _ = tx.send(endpoint.open(&model).await);
+            let opened = (endpoint.open(&model, &setup).await).map(|conn| Opened {
+                conn,
+                prompt,
+                audio,
+            });
+            let _ = tx.send(opened);
         });
         rx
     }
 
-    /// Readies an opened connection with the session's setup. The talk so
-    /// far and the mic's block go in only once it is the one in use
-    /// ([`Self::switched`]), so a connection opened ahead has the talk as it
-    /// stands when it takes over, the answer then being said included:
-    /// Sonic takes history only before audio starts.
-    fn ready(&mut self, conn: Connection) -> Live {
+    /// An opened connection, in use from now or next.
+    fn ready(&mut self, opened: Opened) -> Live {
         self.generations += 1;
-        let prompt = self.name("prompt");
-        let audio = self.name("audio");
-        conn.send(&events::session_start(self.start.silence));
-        conn.send(&events::prompt_start(
-            &prompt,
-            &self.start.voice,
-            &self.start.tools,
-        ));
-        let system = self.name("system");
-        for event in events::text(&prompt, &system, "SYSTEM", false, &self.start.instructions) {
-            conn.send(&event);
-        }
         Live {
-            conn,
-            prompt,
-            audio,
+            conn: opened.conn,
+            prompt: opened.prompt,
+            audio: opened.audio,
             opened: Instant::now(),
             generation: self.generations,
             blocks: HashMap::new(),
