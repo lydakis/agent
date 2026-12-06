@@ -2664,15 +2664,18 @@ pub(crate) fn kept_seen(
         else {
             continue;
         };
-        for (name, mut read) in kept.seen {
-            read_as_of(&mut read, since);
+        // The newest read of each, the latest begun of one turn.
+        for (name, read) in kept.seen {
             match seen.get(&name) {
-                Some((turn, _)) if *turn >= read.0 => {}
+                Some((turn, was)) if (*turn, was.began) >= (read.0, read.1.began) => {}
                 _ => {
                     seen.insert(name, read);
                 }
             }
         }
+    }
+    for read in seen.values_mut() {
+        read_as_of(read, since);
     }
     seen
 }
@@ -31560,6 +31563,9 @@ mod tests {
             ("a.new".to_owned(), read(u64::MAX)),
         ]);
         keep_seen(&store, ".sky", None, &reads);
+        // An older read of one, kept by another, is not the one taken.
+        let older = HashMap::from([("a.old".to_owned(), (4, Seen::default()))]);
+        keep_seen(&store, ".switch", None, &older);
         write_reads(
             &store,
             "a.lead",
@@ -31593,6 +31599,8 @@ mod tests {
         let as_of = vec![("a.new".to_owned(), 5), ("a.old".to_owned(), i64::MIN)];
         assert_eq!(turns(kept_seen(&store, None)), as_of);
         assert_eq!(turns(taken()), as_of);
+        // Read on from the newest of its reads.
+        assert_eq!(kept_seen(&store, None)["a.old"].1.turn, Some(5));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
