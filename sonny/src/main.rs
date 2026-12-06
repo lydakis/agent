@@ -7445,6 +7445,10 @@ struct App {
     /// Where the questions stand that were answered or closed, by key,
     /// drawn or not: a page read later draws a card answered after it.
     settled: HashMap<String, asks::State>,
+    /// Where this window's agent's asks stand by every item of its
+    /// history this window read, drawn or not: the one reader, kept for
+    /// the window's life, as the history only grows.
+    ledger: asks::Ledger,
     /// The tasks' questions that left this window's pins without an
     /// answer from here: where each stands is read from its task.
     unsettled: Vec<asks::Ask>,
@@ -9860,6 +9864,7 @@ impl App {
             drawn_after: HashMap::new(),
             cards_kept: 0,
             settled: HashMap::new(),
+            ledger: asks::Ledger::cut(),
             unsettled: Vec::new(),
             reopened: Default::default(),
             watched: HashMap::new(),
@@ -11861,7 +11866,9 @@ impl App {
                 // drawn as the view nears them, so none is skipped.
                 continue;
             }
-            // Only read: what its calls returned is all drawing it gives.
+            // Only read: what its calls returned is all drawing it gives,
+            // and where the asks before it stand, as drawing it would say.
+            self.read_asks(&ours, &paged.turns);
             self.unpaired = unpaired(ours.into_iter().chain(after));
             let (rows, items) = self.page_rows;
             blanks.push((id, paged.nodes.len() * rows.max(1) / items.max(1)));
@@ -15227,6 +15234,8 @@ impl App {
                     None => break,
                 },
             };
+            // Where the asks stand by these items, before any card is drawn.
+            self.read_asks(&items, turns);
             for (node, item) in items {
                 // A reaction leaves the words before it as they were.
                 let call = item["type"] == "function_call" && item["name"] != reactions::TOOL;
@@ -15288,18 +15297,10 @@ impl App {
                         // The bot's reactions to the message before, as they
                         // were drawn live.
                         self.draw_bot_reactions();
-                        match older {
-                            false => self.answered(&text(&item), item["from"].as_str()),
-                            // Answered on a page read later, its card says so.
-                            true => {
-                                let said = text(&item);
-                                if let Some(id) = asks::answer_of(&said, item["from"].as_str())
-                                    && let Some((_, answer)) = asks::split(&said)
-                                {
-                                    let id = id.to_owned();
-                                    self.settle(&id, asks::State::Answered(answer.trim().into()));
-                                }
-                            }
+                        // Answered on a page read later, the ledger read
+                        // it as the page was read.
+                        if !older {
+                            self.answered(&text(&item), item["from"].as_str());
                         }
                         self.dated(node, &item);
                         self.land(
@@ -15410,6 +15411,9 @@ impl App {
                                 self.commit_call(id, turn, &name, &arguments, &output, failed)
                             }
                         }
+                        // A close whose call was heard live, before the
+                        // window lost the daemon, is not in the ledger: its
+                        // result alone was read again.
                         if name == asks::CLOSE && !failed && !reactions::refused(&item) {
                             self.ask_closed(&arguments);
                         }
@@ -23040,7 +23044,8 @@ impl App {
 
     /// Where `ask` stands: answered or closed as last heard, else open.
     fn card_state(&self, ask: &asks::Ask) -> asks::State {
-        (self.settled.get(&ask.key()).cloned()).unwrap_or(asks::State::Open)
+        let key = ask.key();
+        (self.settled.get(&key).cloned()).unwrap_or_else(|| self.ledger.state(&key))
     }
 
     /// The question at `key` answered or closed, `state` saying how: let
@@ -23078,7 +23083,7 @@ impl App {
     /// first read is; unpinned while this agent is closed.
     fn pin_unless_settled(&mut self, id: &str) {
         let known = (self.asks.iter().chain(&self.unpinned)).any(|ask| ask.id == id);
-        if self.settled.contains_key(id) || known {
+        if self.settled.contains_key(id) || self.ledger.state(id).settled() || known {
             return;
         }
         let Some((_, ask, _)) = self.cards.get(id).cloned() else {
@@ -23093,6 +23098,21 @@ impl App {
             .position(|open| asks::turn_of(&open.id) > asks::turn_of(&ask.id))
             .unwrap_or(self.asks.len());
         self.asks.insert(to, ask);
+    }
+
+    /// What `items`, of the nodes `turns` names the turns of, say of the
+    /// asks of this window's agent, as every history it reads is read,
+    /// drawn or not: each answer and taken close goes into the ledger, and
+    /// settles its question, so a card drawn in any order knows where it
+    /// stands.
+    fn read_asks(&mut self, items: &[(i64, Value)], turns: &HashMap<i64, i64>) {
+        for (node, item) in items {
+            let turn = turns.get(node).copied();
+            if let Some(id) = self.ledger.read(*node, turn, item, item["from"].is_null()) {
+                let state = self.ledger.state(&id);
+                self.settle(&id, state);
+            }
+        }
     }
 
     /// A `close_ask` call of this window's agent, with `arguments`: the
@@ -23350,6 +23370,7 @@ impl App {
     fn asked(&mut self, id: &str, turn: Option<i64>, arguments: &Value) {
         if let Some(ask) = asks::call(&Self::ask_id(turn, id), arguments)
             && !(self.asks.iter().chain(&self.unpinned)).any(|open| open.id == ask.id)
+            && !self.card_state(&ask).settled()
         {
             let idle = self.chatting && !self.writing();
             self.keep_draft();
@@ -35791,6 +35812,25 @@ mod tests {
         assert!(!app.in_line.contains(&6));
     }
 
+    /// A close heard live, its result read only on reconnecting: the
+    /// question it closed is closed, though the ledger never read its call.
+    #[tokio::test]
+    async fn a_close_heard_live_closes_its_question_once_its_result_is_read_again() {
+        let result = json!({"type": "function_call_output", "call_id": "k1",
+            "output": json!({"closed": "ask:1/c1", "outcome": "withdrawn"}).to_string()});
+        let client = daemon_with(json!({"5": result})).await;
+        let mut app = app(client.clone());
+        let arguments = json!({"id": "ask:1/c1", "outcome": "withdrawn", "note": "moot"});
+        app.calls
+            .insert("k1".into(), (asks::CLOSE.to_owned(), arguments));
+        let page = read_gap(&client, &app.bot.clone(), &[5], &[]).await;
+        (app.draw_nodes(&[5], &HashMap::new(), false, Vec::new(), None, Some(page))).await;
+        assert_eq!(
+            app.settled.get(&asks::id(1, "c1")),
+            Some(&asks::State::Withdrawn("moot".into()))
+        );
+    }
+
     /// A reconnect's long gap, read a chunk ahead beside the loop, draws
     /// every item once and in order.
     #[tokio::test]
@@ -45366,6 +45406,110 @@ mod tests {
                 .as_deref()
                 .is_some_and(|notice| notice.contains("busy"))
         );
+    }
+
+    /// `Ship it?`, asked at node 1 and picked `Now` for at node 150 of 400:
+    /// Home draws the first turn's page before the pages between, which it
+    /// only reads: a question answered on one of those is drawn answered,
+    /// pinned nowhere, and stays so once the window is drawn again and its
+    /// page comes back before the answer's.
+    #[tokio::test]
+    async fn a_question_answered_on_a_page_home_walks_past_is_drawn_answered() {
+        let said = |text: String| {
+            json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": text}]})
+        };
+        let mut history: Vec<(i64, i64, Value)> = (3..=400)
+            .rev()
+            .map(|node| match node {
+                150 => (
+                    node,
+                    node,
+                    json!({"type": "message", "role": "user", "content": [{"type": "input_text",
+                        "text": "You asked (ask:1/c1): Ship it?\n\nNow\nand why, at length"}]}),
+                ),
+                node => (node, node, said(format!("worked on {node}"))),
+            })
+            .collect();
+        history.push((
+            2,
+            1,
+            json!({"type": "function_call_output", "call_id": "c1", "output": "{\"asked\": true}"}),
+        ));
+        history.push((
+            1,
+            1,
+            json!({"type": "function_call", "name": asks::TOOL, "call_id": "c1",
+                "arguments": two_options("Ship it?").to_string()}),
+        ));
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => {
+                let from = asked["from"].as_i64().unwrap_or(i64::MAX);
+                let limit = asked["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                let older: Vec<&(i64, i64, Value)> = (history.iter())
+                    .filter(|(node, ..)| *node <= from)
+                    .collect();
+                let nodes: Vec<Value> = (older.iter().take(limit))
+                    .map(|(node, turn, _)| json!({"node": node, "turn": turn}))
+                    .collect();
+                json!({"nodes": nodes, "next_from": older.get(limit).map(|(node, ..)| node)})
+            }
+            _ => history_read(&history, asked).unwrap_or_else(|| json!({})),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        app.history().await;
+        app.draw(&mut terminal).unwrap();
+        app.key(Event::Key(event::KeyEvent::new(
+            KeyCode::Home,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        for _ in 0..400 {
+            if !app.to_first && app.older_read.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.by_rows().await;
+            app.draw(&mut terminal).unwrap();
+        }
+        assert!(!app.to_first);
+        let rows = drawn(&mut app);
+        assert!(rows.iter().any(|row| row == "✓ Ship it?"), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row == "? Ship it?"));
+        assert!(app.asking().is_none());
+        // Drawn again, as /verbose does: the pages above come back blank
+        // and the first turn's is drawn again before the answer's.
+        app.repaint(&mut terminal).unwrap();
+        for _ in 0..200 {
+            if app.repaint_read.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.repaint_came().await;
+        }
+        let first = (app.pages.iter())
+            .find(|(_, paged)| paged.nodes.contains(&1))
+            .map(|(id, _)| *id)
+            .unwrap();
+        for _ in 0..400 {
+            if !app.screen.let_go_page(first) {
+                break;
+            }
+            if app.again.is_none() {
+                app.draw_again(first);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.again_came().await;
+        }
+        assert!(!app.screen.let_go_page(first));
+        assert!(app.asking().is_none());
+        // Kept cut to its line, as the page that said it was not drawn.
+        let card = app.cards[&asks::id(1, "c1")].1.clone();
+        assert_eq!(app.card_state(&card), asks::State::Answered("Now".into()));
     }
 
     /// The footer's `?` still opens `/status`, whoever needs you, this

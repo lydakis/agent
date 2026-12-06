@@ -14561,6 +14561,105 @@ This measures v0.12.1 (9bb2325) against v0.12.2 (d567898). Setup:
 0.12.1's: each opens on main, runs, goes down with `store_down.py` and
 opens on its release. It passes.
 
+## Release 0.12.3 against 0.12.2
+
+0.12.3 is a patch release. It holds every pull request since 0.12.2
+(#1570, #1574 to #1584, #1586 to #1591, #1593 to #1595, #1597 to #1604
+and #1607 to #1614). Protocol goes from 114 to 117 and the schema from 120
+to 123. Step 122 (#1581, long-context pricing) changes rows, so the daemon
+copies the store before migrating; 121 (#1570, tool sets) and 123 (#1578,
+a turn's end by an act) only add.
+
+This measures v0.12.2 (d567898) against v0.12.3 (3edcefd). Setup:
+
+- release builds (glibc) on one 4-core Linux container, each side built
+  with `cargo build --release --locked --bin agent`, then `-p sonny --bin
+  sonny`, in its own worktree and target folder; the binaries differ
+- each side its own daemon and Sonny, with its own 10,000-agent seed
+- base and head alternated, both sides' binaries copied fresh and the page
+  cache dropped before each run
+
+The wider pre-release review (main edd24c2 against v0.12.2, same method,
+the lookout and tool host counted as their own processes) is summarized
+under "Before the release" below; the commits after edd24c2 (#1607 to
+#1614) touch none of its measured paths except the ask reads of #1607 and
+#1613, which the low and high ends here cover.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.12.2 | 0.12.3 |
+| --- | ---: | ---: |
+| window start, s | 0.125 / 0.048 / 0.044 / 0.047 / 0.043 / 0.042 | 0.057 / 0.052 / 0.044 / 0.042 / 0.057 / 0.052 |
+| key p99, ms | 1.56 / 1.87 / 1.83 / 1.53 / 1.64 / 1.14 | 2.34 / 2.92 / 1.93 / 1.52 / 1.87 / 1.92 |
+| turn p50, ms | 48.04 / 48.03 / 48.03 / 47.98 / 48.01 / 48.03 | 47.97 / 47.99 / 48.01 / 47.88 / 47.99 / 47.94 |
+| turn p99, ms | 51.87 / 48.53 / 48.98 / 52.75 / 52.43 / 48.77 | 51.9 / 53.83 / 50.08 / 50.43 / 51.82 / 49.15 |
+| idle daemon PSS, MiB | 18.3 / 18.7 / 18.5 / 18.5 / 18.0 / 18.0 | 17.6 / 17.7 / 17.9 / 18.2 / 18.3 / 18.2 |
+| idle window PSS, MiB | 16.3 / 16.9 / 16.4 / 16.7 / 16.4 / 16.2 | 16.4 / 16.6 / 16.6 / 16.2 / 16.4 / 16.2 |
+| idle window wakeups, /s | 4.6 / 4.6 / 4.5 / 4.6 / 4.6 / 4.6 | 4.5 / 4.6 / 4.5 / 4.6 / 4.5 / 4.6 |
+
+- **Window start** is 45 and 52 ms at the median (+7 ms). The window draws
+  its composer before any daemon reply, so this is Sonny's own start work;
+  the pre-release review measured the same +3 to +6 ms on the composer's
+  first draw.
+- Key p99's medians are 1.6 and 1.9 ms, with overlapping ranges. Turns,
+  the idle daemon and the idle window are even.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.2 | 0.12.3 |
+| --- | ---: | ---: |
+| turns finished | 8808 / 9177 / 9355 / 9402 | 8780 / 8894 / 9214 / 9329 |
+| scripts finished | 1075 / 1121 / 1154 / 1175 | 1063 / 1092 / 1131 / 1159 |
+| windows CPU, % | 4.68 / 4.09 / 4.24 / 3.89 | 4.69 / 4.44 / 4.14 / 3.79 |
+| windows PSS, MiB | 172.9 / 171.9 / 172.6 / 172.5 | 154.8 / 154.5 / 154.2 / 155.1 |
+| daemon CPU, % | 139.32 / 140.21 / 139.76 / 140.24 | 139.06 / 137.86 / 139.44 / 141.67 |
+| daemon PSS, MiB | 37.2 / 36.9 / 37.0 / 37.0 | 36.4 / 37.5 / 36.1 / 38.4 |
+| key p50, ms | 1.17 / 0.95 / 0.9 / 0.97 | 1.31 / 1.08 / 0.89 / 0.97 |
+| key p99, ms | 8.63 / 9.42 / 7.64 / 7.77 | 9.77 / 8.52 / 7.21 / 9.79 |
+| window start p50, ms | 21.52 / 11.3 / 14.05 / 24.75 | 18.11 / 16.89 / 20.49 / 16.81 |
+| window start p99, ms | 48.88 / 48.14 / 49.03 / 49.97 | 51.31 / 53.92 / 49.31 / 52.04 |
+
+- **Windows PSS** is 172.55 and 154.65 MiB at the median: 32 windows use
+  18 MiB (10%) less.
+- Turns finished are 9,266 and 9,054 at the median (-2%), with overlapping
+  ranges; both sides rose round by round. Over eight rounds the pre-release
+  review found turns and scripts within 1%. Daemon CPU and PSS, key times
+  and window start are even.
+
+### Before the release
+
+From the pre-release review (main edd24c2 against v0.12.2), better past
+noise unless marked:
+
+- **Memory**: the tool host 80 to 42 MiB under load (-47%), all windows
+  -10 to -12% at 32, 100 and 200 windows; daemon PSS +0.4 to +1.7 MiB
+  (small); idle lookout +0.45 MiB (#1579 keeps agent events in memory).
+- **Daemon**: agent listing at 1,000 / 5,000 / 10,000 agents 11 / 55 / 107
+  to 6 / 26 / 55 ms (#1598); `ask` list page 184 to 117 ms at 5,000
+  agents; /switch and Projects cost the daemon 68 to 73% less CPU.
+- **Sonny at 10,000 agents**: conversation shown at start 123 to 72 ms,
+  Projects first open 213 to 132 ms (Projects open p99 -19 to -46% with
+  hub windows), tool host restart 9.9 to 7.7 s.
+- **Lookout** (watch): CPU under 200x49 load 5.82 to 6.30 s for the same
+  work (+8%), from #1579 and #1587 over several code paths; note delay p50
+  / p95 3.05 / 4.19 to 3.28 / 4.33 s with overlapping ranges; start and
+  restart 25% faster.
+- **Watch, small**: /usage first window CPU +14%, the sky's window CPU
+  +11% with overlapping ranges, composer first draw +3 to +6 ms.
+
+### Store test
+
+`tests/test_release_stores.py` with the 0.12.3 fixture
+(`tests/fixtures/store-v0.12.3.sql`, made from the published daemon) and
+0.12.2's: each opens on main, runs, goes down with `store_down.py` and
+opens on its release. It passes. A store already on tool sets (schema 121
+and later) keeps them, so the check that going back past sets turns each
+agent's choice into its own list now runs only for older fixtures.
+
 ## A faster tier falls back to standard on capacity errors
 
 Measured 2026-11-28 in a 4-CPU cloud container, as the Perf workflow runs

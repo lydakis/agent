@@ -10277,7 +10277,15 @@ mod tests {
         ask.send(("a".to_owned(), None, None, false)).unwrap();
         ask.send(("b".to_owned(), None, Some(was.clone()), false))
             .unwrap();
-        ask.send(("c".to_owned(), None, Some(was), false)).unwrap();
+        // `c` held a question open, which the person answers since.
+        let open = crate::needs::Seen {
+            asks: Vec::from_iter(crate::asks::call(
+                &crate::asks::id(1, "a1"),
+                &json!({"question": "Ship it?", "options": [{"label": "Yes"}]}),
+            )),
+            ..was.clone()
+        };
+        ask.send(("c".to_owned(), None, Some(open), false)).unwrap();
         drop(ask);
         tokio::spawn(scan_all(socket.clone(), scans, told));
         let mut seen = HashMap::new();
@@ -10290,8 +10298,10 @@ mod tests {
         assert_eq!(seen["b"].turn, Some(3));
         assert_eq!(seen["b"].through, Some(12));
         assert!(!seen["b"].itself);
-        // `c`'s person answered a question: read whole again.
-        assert_eq!(seen["c"].through, Some(4));
+        // `c`'s person answered its question: settled going on, with no
+        // read of the whole again.
+        assert_eq!(seen["c"].through, Some(12));
+        assert!(seen["c"].asks.is_empty());
         let ops = asked.lock().unwrap();
         assert_eq!(
             *ops,
@@ -10301,8 +10311,6 @@ mod tests {
                 "history_nodes b 11",
                 "history_items b null",
                 "history_nodes c 11",
-                "history_items c null",
-                "history_nodes c null",
                 "history_items c null",
             ]
         );
