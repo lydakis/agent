@@ -2927,7 +2927,7 @@ impl CompactionPlan {
         if unread {
             tail.push(b',');
             tail.extend(family.user_item(
-                "[not shown: the rest of this turn is larger than a summary request can take. Say in the summary that it was not read.]",
+                "[not shown: the rest of this turn, larger than a summary request can take]",
             )?);
         }
         tail.push(b',');
@@ -2990,12 +2990,14 @@ pub struct CatchUp {
     bounds: (i64, i64, i64, i64),
     /// Where the next piece starts, and the child it continues from.
     next: Option<(i64, Option<i64>, Option<i64>)>,
-    /// Rows inside the budget, in no particular order, and with
-    /// `stubbed` every prompt past it too.
+    /// Rows inside the budget, in no particular order.
     rows: Vec<CatchUpRow>,
     /// Whether every result is sized as its stub
     /// ([`Database::compaction_plan`]).
     stubbed: bool,
+    /// In a stubbed walk, the oldest prompt past the budget so far: where
+    /// a part left unread ends.
+    beyond: Option<CatchUpRow>,
 }
 impl CatchUp {
     pub fn done(&self) -> bool {
@@ -8781,6 +8783,7 @@ impl Database {
                 next: Some((head, None, None)),
                 rows: Vec::new(),
                 stubbed,
+                beyond: None,
             })));
         }
         // A source bot's turn records may be deleted while its nodes survive
@@ -8936,6 +8939,7 @@ impl Database {
                 next: Some((head, None, None)),
                 rows: Vec::new(),
                 stubbed,
+                beyond: None,
             })));
         }
         Ok(Some(Planning::Plan(plan)))
@@ -8967,7 +8971,7 @@ impl Database {
         // child needs no parent lookup: the span ends at this row. Only rows
         // inside the budget, the piece's oldest row, and, until the newest
         // prompt is found or throughout a stubbed walk, prompts leave
-        // SQLite. The budget holds bytes as the summarizer is sent them,
+        // SQLite; a stubbed walk keeps the oldest past the budget. The budget holds bytes as the summarizer is sent them,
         // without thinking.
         let mut statement = self.conn.prepare_cached(
             "WITH RECURSIVE chain(id,parent,depth,total_bytes,turn_seq,child,child_seq,k,total_thinking,pictured) AS (
@@ -9006,19 +9010,24 @@ impl Database {
             let (id, parent, depth, total, seq): (i64, Option<i64>, i64, i64, Option<i64>) =
                 (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
             let thinking: i64 = r.get(8)?;
-            if total - thinking <= max_total && depth <= max_depth || walk.stubbed && seq.is_some()
+            let row = (
+                id,
+                depth,
+                total,
+                seq,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                thinking,
+                r.get(9)?,
+            );
+            if total - thinking <= max_total && depth <= max_depth {
+                walk.rows.push(row);
+            } else if walk.stubbed
+                && seq.is_some()
+                && walk.beyond.as_ref().is_none_or(|oldest| depth < oldest.1)
             {
-                walk.rows.push((
-                    id,
-                    depth,
-                    total,
-                    seq,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    thinking,
-                    r.get(9)?,
-                ));
+                walk.beyond = Some(row);
             }
             if seq.is_some() && walk.newest_prompt.is_none_or(|newest| depth > newest) {
                 walk.newest_prompt = Some(depth);
@@ -9058,9 +9067,12 @@ impl Database {
             newest_prompt,
             bounds: (keep_bytes, keep_items, max_bytes, max_items),
             mut rows,
+            stubbed,
+            beyond,
             ..
         } = walk;
         // Oldest first.
+        rows.extend(beyond);
         rows.sort_unstable_by_key(|row| row.1);
         // The request carries the previous summary and the request to write
         // besides the span, and a comma between the span's items.
@@ -9143,11 +9155,17 @@ impl Database {
                 }
             }
         }
-        // A stubbed walk past every end: the part of the turn that fits goes
-        // whole, the rest unread, and the next prompt is the cut.
+        // A stubbed walk past every end: the person's messages that open the
+        // stretch go whole, as far as they fit, so no call is parted from
+        // its result; the rest of the turn goes unread, and the next prompt
+        // is the cut.
         let mut unread = None;
-        if end.is_none() && walk.stubbed {
-            let read = fit(room(true)?, span_items - 1);
+        if end.is_none() && stubbed {
+            let fits = fit(room(true)?, span_items - 1);
+            let mut read = 0;
+            while read < fits && kind(rows[read].0)? == Part::Message {
+                read += 1;
+            }
             let next = (read.max(1)..rows.len()).find(|&index| rows[index].3.is_some());
             if let Some(next) = next
                 && read > 0

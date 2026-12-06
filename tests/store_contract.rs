@@ -16184,12 +16184,13 @@ fn a_round_too_large_even_as_stubs_goes_unread_up_to_the_next_turn() {
     wide_turn(&mut db, 20);
     let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
     // Eight items: the prompt and five calls fit beside the note and the
-    // request; the rest of the round, its results and its reply do not.
+    // request, but a call goes only with its result, so only the prompt is
+    // read; the round, its results and its reply are not.
     let plan = compaction_plan(&db, "Bob", 1, i64::MAX, 8)
         .unwrap()
         .unwrap();
     assert!(plan.catch_up && plan.unread);
-    assert_eq!(plan.ids, window.ids[..6]);
+    assert_eq!(plan.ids, window.ids[..1]);
     assert_eq!(plan.cut, window.ids[14]);
     assert_eq!((plan.covered, plan.pinned), ((1, 1), None));
     let (_, tail) =
