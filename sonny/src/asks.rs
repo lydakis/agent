@@ -4363,7 +4363,10 @@ mod tests {
             op => panic!("unexpected {op:?}"),
         })
         .await;
-        let (_, state) = standing(&client, "shop.w.1", 4, "c1").await.unwrap().unwrap();
+        let (_, state) = standing(&client, "shop.w.1", 4, "c1")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(state, State::Answered("Yes".into()));
     }
 

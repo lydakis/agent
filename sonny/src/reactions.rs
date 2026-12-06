@@ -147,7 +147,10 @@ impl Reactions {
 pub async fn of_reply(client: &Client, bot: &str, node: i64) -> Result<Vec<Value>, String> {
     let read = (crate::history_items(client, json!({"bot": bot, "nodes": [node]})).await)
         .map_err(|e| e.to_string())?;
-    Ok(read["items"][0]["relations"].as_array().cloned().unwrap_or_default())
+    Ok(read["items"][0]["relations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default())
 }
 
 /// Every reaction `bot`'s history holds.

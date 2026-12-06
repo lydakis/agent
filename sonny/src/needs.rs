@@ -408,8 +408,7 @@ pub async fn read_items(
     while !rest.is_empty() {
         // The daemon reads at most `HISTORY_NODES` nodes a call.
         let ask = &rest[..rest.len().min(crate::HISTORY_NODES)];
-        let Ok(read) = crate::history_items(client, json!({"bot": bot, "nodes": ask})).await
-        else {
+        let Ok(read) = crate::history_items(client, json!({"bot": bot, "nodes": ask})).await else {
             return (items, true);
         };
         let Some(entries) = read["items"]
