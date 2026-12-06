@@ -2,7 +2,7 @@
 //! the documented client events and answers as a test scripts it, with
 //! synthetic audio for the mic.
 use crate::audio::{self, AudioEnd, AudioLink, FromAudio, MIC_FRAME, SPEAK_RATE, ToAudio};
-use crate::frames::{Ended, FromWindow, Silence, Start, State, ToWindow};
+use crate::frames::{Ended, FromWindow, Role, Said, Silence, Start, State, ToWindow};
 use crate::live::{self, Endpoint, Live};
 use crate::session::Outcome;
 use base64::Engine;
@@ -112,6 +112,16 @@ fn start() -> Start {
         instructions: "You are the voice of the agent in this window.".into(),
         tools: vec![],
         audio: json!("local"),
+        history: vec![
+            Said {
+                role: Role::User,
+                text: "Why is CI red?".into(),
+            },
+            Said {
+                role: Role::Assistant,
+                text: "[called shell] {\"cmd\":\"cargo test\"}\n\n[result] 1 failed\n\nOne test fails.".into(),
+            },
+        ],
     }
 }
 
@@ -225,6 +235,12 @@ async fn a_session_starts_as_openai_documents_and_streams_the_mic_at_24_khz() {
                 "instructions": "You are the voice of the agent in this window.",
                 "audio": {"format": {"type": "audio/pcm", "rate": 24000}, "output": {"voice": "marin"}},
                 "delegation": {"type": "client"},
+                "input": [
+                    {"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": "Why is CI red?"}]},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text",
+                        "text": "[called shell] {\"cmd\":\"cargo test\"}\n\n[result] 1 failed\n\nOne test fails."}]},
+                ],
             },
         })
     );
@@ -310,14 +326,44 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
         said.push_str(piece);
     }
     assert_eq!(said, reply);
-    // The window goes to another agent: GPT-Live is told so as Sonny's
-    // own word, and what the window says next answers no delegation the
-    // agent before was sent.
+    // The window goes to another agent: a fresh session starts from that
+    // agent's conversation, the old one closed; GPT-Live is told so as
+    // Sonny's own word, and what the window says next answers no
+    // delegation the agent before was sent.
     run.window
         .send(FromWindow::Name {
             name: "reviewer".into(),
+            history: vec![Said {
+                role: Role::User,
+                text: "Review the diff.".into(),
+            }],
         })
         .unwrap();
+    assert_eq!(session.next_not_audio().await["type"], "session.close");
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Connecting
+        }
+    );
+    run.mic(100).await;
+    let mut session = tokio::time::timeout(Duration::from_secs(5), taken.recv())
+        .await
+        .expect("a fresh session in time")
+        .unwrap();
+    let hello = session.next().await;
+    assert_eq!(
+        hello["session"]["input"],
+        json!([{"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "Review the diff."}]}])
+    );
+    session.say(json!({"type": "session.started", "session": {"id": "sess_2"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
     let told = session.next_not_audio().await;
     assert_eq!(told["type"], "session.instructions.append");
     assert_eq!(told["delegation_id"], Value::Null);

@@ -3,7 +3,7 @@
 //! answers as a test scripts it, with synthetic audio for the mic.
 use crate::audio::{AudioEnd, AudioLink, FromAudio, MIC_FRAME, ToAudio};
 use crate::eventstream::{self, Decoder, Value as Header};
-use crate::frames::{Ended, FromWindow, Silence, Start, State, ToWindow, Tool};
+use crate::frames::{Ended, FromWindow, Role, Said, Silence, Start, State, ToWindow, Tool};
 use crate::session::{Outcome, Session, Timing};
 use crate::sonic::{self, Endpoint};
 use agent_client::aws::{Aws, Keys};
@@ -237,6 +237,7 @@ fn start() -> Start {
             input_schema: json!({"type": "object", "properties": {}}),
         }],
         audio: json!("local"),
+        history: vec![],
     }
 }
 
@@ -272,6 +273,10 @@ impl Run {
 }
 
 fn run(mock: &Mock, timing: Timing) -> Run {
+    run_with(mock, timing, start())
+}
+
+fn run_with(mock: &Mock, timing: Timing, start: Start) -> Run {
     let endpoint = Endpoint {
         base: url::Url::parse(&format!("http://127.0.0.1:{}", mock.port)).unwrap(),
         http: sonic::client().unwrap(),
@@ -280,7 +285,7 @@ fn run(mock: &Mock, timing: Timing) -> Run {
     let (link, audio): (AudioLink, AudioEnd) = AudioLink::pair(64);
     let (seen_tx, seen) = mpsc::unbounded_channel();
     let (window, window_rx) = mpsc::unbounded_channel();
-    let session = Session::new(start(), Arc::new(endpoint), timing, seen_tx, link);
+    let session = Session::new(start, Arc::new(endpoint), timing, seen_tx, link);
     let done = tokio::spawn(session.run(window_rx));
     Run {
         window,
@@ -305,6 +310,71 @@ async fn setup(taken: &mut Taken) -> Vec<Value> {
             return events;
         }
     }
+}
+
+/// The history a connection's setup told, by role and text.
+fn told_history(events: &[Value]) -> Vec<(Value, Value)> {
+    events
+        .windows(2)
+        .filter(|pair| {
+            pair[0]["event"]["contentStart"]["interactive"] == false
+                && pair[0]["event"]["contentStart"]["role"] != "SYSTEM"
+                && pair[0]["event"]["contentStart"]["type"] == "TEXT"
+        })
+        .map(|pair| {
+            (
+                pair[0]["event"]["contentStart"]["role"].clone(),
+                pair[1]["event"]["textInput"]["content"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_session_starts_from_the_window_s_conversation_its_long_text_in_pieces() {
+    let mut mock = mock(None).await;
+    let long = "é".repeat(30 * 1024);
+    let start = Start {
+        history: vec![
+            Said {
+                role: Role::Assistant,
+                text: "Before the person.".into(),
+            },
+            Said {
+                role: Role::User,
+                text: "Why is CI red?".into(),
+            },
+            Said {
+                role: Role::Assistant,
+                text: long.clone(),
+            },
+        ],
+        ..start()
+    };
+    let run = run_with(&mock, Timing::default(), start);
+    run.mic(0).await;
+    let mut taken = mock.take().await;
+    let events = setup(&mut taken).await;
+    // Sonic's history starts with the person's message, each block's
+    // text in pieces of at most 50 KB.
+    let starts: Vec<&Value> = (events.iter())
+        .filter(|event| event["event"]["contentStart"]["interactive"] == false)
+        .filter(|event| event["event"]["contentStart"]["role"] != "SYSTEM")
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["event"]["contentStart"]["role"], "USER");
+    let pieces: Vec<&str> = (events.iter())
+        .filter_map(|event| event["event"]["textInput"]["content"].as_str())
+        .filter(|text| text.starts_with('é'))
+        .collect();
+    assert_eq!(pieces.len(), 2);
+    assert!(
+        pieces
+            .iter()
+            .all(|piece| piece.len() <= crate::events::TEXT_INPUT_BYTES)
+    );
+    assert_eq!(pieces.concat(), long);
+    run.window.send(FromWindow::Stop).unwrap();
 }
 
 fn user_final(taken: &Taken, id: &str) {
@@ -586,22 +656,8 @@ async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_s
     run.mic(5).await;
     let mut second = mock.take().await;
     let events = setup(&mut second).await;
-    let history: Vec<(Value, Value)> = events
-        .windows(2)
-        .filter(|pair| {
-            pair[0]["event"]["contentStart"]["interactive"] == false
-                && pair[0]["event"]["contentStart"]["role"] != "SYSTEM"
-                && pair[0]["event"]["contentStart"]["type"] == "TEXT"
-        })
-        .map(|pair| {
-            (
-                pair[0]["event"]["contentStart"]["role"].clone(),
-                pair[1]["event"]["textInput"]["content"].clone(),
-            )
-        })
-        .collect();
     assert_eq!(
-        history,
+        told_history(&events),
         [
             (json!("USER"), json!("what changed")),
             (json!("ASSISTANT"), json!("Two files."))
@@ -683,18 +739,44 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     first.say.send(None).unwrap();
     let mut second = mock.take().await;
     setup(&mut second).await;
-    // A window going to another agent: the voice model is told who it
-    // talks with now, as the window's text is told.
+    // A window going to another agent: a fresh connection takes over at
+    // once, starting from that agent's conversation, and the voice model
+    // is told who it talks with now, as the window's text is told.
     let name = FromWindow::Name {
         name: "reviewer".into(),
+        history: vec![
+            Said {
+                role: Role::User,
+                text: "Review the diff.".into(),
+            },
+            Said {
+                role: Role::Assistant,
+                text: "Two nits.".into(),
+            },
+        ],
     };
     run.window.send(name).unwrap();
-    let start = second.next_not_audio().await;
-    assert_eq!(start["event"]["contentStart"]["role"], "USER");
+    let mut third = mock.take().await;
     assert_eq!(
-        second.next_not_audio().await["event"]["textInput"]["content"],
+        told_history(&setup(&mut third).await),
+        [
+            (json!("USER"), json!("Review the diff.")),
+            (json!("ASSISTANT"), json!("Two nits."))
+        ]
+    );
+    let start = third.next_not_audio().await;
+    assert_eq!(start["event"]["contentStart"]["role"], "USER");
+    assert_eq!(start["event"]["contentStart"]["interactive"], true);
+    assert_eq!(
+        third.next_not_audio().await["event"]["textInput"]["content"],
         "[window] reviewer"
     );
+    // The connection before is closed.
+    let mut closing = Vec::new();
+    while closing.len() < 3 {
+        closing.push(kind(&second.next_not_audio().await).to_owned());
+    }
+    assert_eq!(closing, ["contentEnd", "promptEnd", "sessionEnd"]);
     // A frame this helper doesn't know changes nothing.
     run.window.send(FromWindow::Unknown).unwrap();
     run.audio

@@ -12,7 +12,7 @@
 //! the new connection.
 use crate::audio::{self, AudioLink, FromAudio, MIC_FRAME, ToAudio};
 use crate::events;
-use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
+use crate::frames::{Ended, FromWindow, Role, Said, Start, State, ToWindow};
 use crate::levels::Meter;
 use crate::sonic::{Connection, Down, Endpoint, Failure};
 use base64::Engine;
@@ -108,6 +108,9 @@ pub struct Session {
     last_said: Instant,
     /// The window's meter: what the mic heard and the speech as played.
     meter: Meter,
+    /// The window went to another agent: the next connection takes over
+    /// as soon as it opens, starting from that agent's conversation.
+    reseed: bool,
 }
 
 /// How a session ended.
@@ -127,7 +130,8 @@ impl Session {
         window: mpsc::UnboundedSender<ToWindow>,
         audio: AudioLink,
     ) -> Self {
-        Session {
+        let history = start.history.clone();
+        let mut session = Session {
             start,
             endpoint,
             timing,
@@ -147,6 +151,23 @@ impl Session {
             shown: None,
             last_said: Instant::now(),
             meter: Meter::default(),
+            reseed: false,
+        };
+        session.seed(&history);
+        session
+    }
+
+    /// The history a connection starts from: the window's conversation,
+    /// in place of the talk so far.
+    fn seed(&mut self, history: &[Said]) {
+        self.history.clear();
+        self.history_bytes = 0;
+        for said in history {
+            let role = match said.role {
+                Role::User => "USER",
+                Role::Assistant => "ASSISTANT",
+            };
+            self.remember(role, &said.text);
         }
     }
 
@@ -255,9 +276,11 @@ impl Session {
     /// Text from the window, as the person's: sent now on the connection
     /// in use, else kept for the next, and remembered for a handover.
     fn told(&mut self, current: Option<&Live>, handing_over: bool, text: String) {
-        self.remember("USER", &text);
-        match current.filter(|_| !handing_over) {
-            Some(live) => self.inject(live, &text),
+        match current.filter(|_| !handing_over && !self.reseed) {
+            Some(live) => {
+                self.remember("USER", &text);
+                self.inject(live, &text);
+            }
             None => self.queued.push(text),
         }
     }
@@ -332,9 +355,17 @@ impl Session {
                         Err(_) => return self.fail(Failure::new("network", "the connection was dropped")),
                     };
                     let live = self.ready(conn);
-                    if current.is_none() {
-                        // The first connection, or one after a loss, takes
-                        // over at once.
+                    if current.is_none() || self.reseed {
+                        // The first connection, one after a loss, or one
+                        // for the agent the window went to, takes over at
+                        // once.
+                        if let Some(mut old) = current.take() {
+                            Self::close(&old);
+                            old.closed = true;
+                            draining = Some(old);
+                            self.speaking = false;
+                        }
+                        self.reseed = false;
                         self.switched(&live);
                         current = Some(live);
                         self.show();
@@ -358,8 +389,31 @@ impl Session {
                     // The window went to another agent: the voice model is
                     // told who it talks with now, as it is told the window's
                     // text.
-                    FromWindow::Name { name } => {
-                        self.told(current.as_ref(), next.is_some(), crate::frames::window_line(&name))
+                    // The window went to another agent: a fresh connection
+                    // starts from that agent's conversation, told who it
+                    // talks with now, as it is told the window's text.
+                    FromWindow::Name { name, history } => {
+                        self.seed(&history);
+                        self.queued.push(crate::frames::window_line(&name));
+                        if current.is_some() {
+                            self.reseed = true;
+                            // One opened ahead is told the new history as it
+                            // takes over, so it is dropped for a fresh one
+                            // only if none is opening.
+                            if let Some(ready) = next.take() {
+                                self.reseed = false;
+                                let mut old = current.take().unwrap();
+                                Self::close(&old);
+                                old.closed = true;
+                                draining = Some(old);
+                                self.speaking = false;
+                                self.switched(&ready);
+                                current = Some(ready);
+                                self.show();
+                            } else if opening.is_none() {
+                                opening = Some(self.open());
+                            }
+                        }
                     }
                     FromWindow::ToolResult { id, content } => {
                         let Some(generation) = self.pending.remove(&id) else { continue };
@@ -516,6 +570,7 @@ impl Session {
         self.held.clear();
         self.pending.clear();
         for text in std::mem::take(&mut self.queued) {
+            self.remember("USER", &text);
             self.inject(live, &text);
         }
     }
