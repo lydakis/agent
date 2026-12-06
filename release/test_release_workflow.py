@@ -95,7 +95,7 @@ class LinuxBuildTest(unittest.TestCase):
         self.assertIn('target="${ARCH}-apple-darwin"', job)
         # install.sh and sonny upgrade find it by this name and layout.
         self.assertIn('name="sonny-${version}-darwin-${ARCH}"', job)
-        for laid in ('"$stage/bin/sonny"', '"$stage/libexec/agent"',
+        for laid in ('"$stage/bin/sonny"', '"$stage/bin/sonny-voice"', '"$stage/libexec/agent"',
                      'install -m 755 release/store_down.py release/store_lift_yields.py "$stage/libexec/"'):
             self.assertIn(laid, job)
         self.assertIn('shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"', job)
