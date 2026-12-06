@@ -15411,6 +15411,12 @@ impl App {
                                 self.commit_call(id, turn, &name, &arguments, &output, failed)
                             }
                         }
+                        // A close whose call was heard live, before the
+                        // window lost the daemon, is not in the ledger: its
+                        // result alone was read again.
+                        if name == asks::CLOSE && !failed && !reactions::refused(&item) {
+                            self.ask_closed(&arguments);
+                        }
                         // A card a page read later draws, unless answered or
                         // closed after it, is open, and pinned.
                         if older && name == asks::TOOL && !failed {
@@ -35804,6 +35810,25 @@ mod tests {
         assert!(app.staged.is_empty());
         // Nor waiting in line, so the row never says `Queued` for it.
         assert!(!app.in_line.contains(&6));
+    }
+
+    /// A close heard live, its result read only on reconnecting: the
+    /// question it closed is closed, though the ledger never read its call.
+    #[tokio::test]
+    async fn a_close_heard_live_closes_its_question_once_its_result_is_read_again() {
+        let result = json!({"type": "function_call_output", "call_id": "k1",
+            "output": json!({"closed": "ask:1/c1", "outcome": "withdrawn"}).to_string()});
+        let client = daemon_with(json!({"5": result})).await;
+        let mut app = app(client.clone());
+        let arguments = json!({"id": "ask:1/c1", "outcome": "withdrawn", "note": "moot"});
+        app.calls
+            .insert("k1".into(), (asks::CLOSE.to_owned(), arguments));
+        let page = read_gap(&client, &app.bot.clone(), &[5], &[]).await;
+        (app.draw_nodes(&[5], &HashMap::new(), false, Vec::new(), None, Some(page))).await;
+        assert_eq!(
+            app.settled.get(&asks::id(1, "c1")),
+            Some(&asks::State::Withdrawn("moot".into()))
+        );
     }
 
     /// A reconnect's long gap, read a chunk ahead beside the loop, draws
