@@ -7,6 +7,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import store_down
 
@@ -52,6 +53,25 @@ class BackFromRelations(unittest.TestCase):
             {"id": 2, "bot_id": 1, "kind": "answer", "node": 5, "call_id": "call-1", "at": None, "message": 9,
              "body": None, "author": None, "request_id": None, "written_ms": 11},
             {"bot_id": 2, "source": 1, "node": 5, "upto": 2, "fork": True}])
+
+    def test_a_failed_rename_keeps_the_relations_in_the_store(self):
+        record = self.store + ".sonny-migrated"
+        with open(record, "w") as f:
+            f.write("ask-relations\nreaction-relations\n")
+        with patch.object(os, "replace", side_effect=OSError("rename failed")):
+            with self.assertRaisesRegex(OSError, "rename failed"):
+                store_down.down(self.store, 123)
+        with open(record) as f:
+            self.assertEqual(f.read(), "ask-relations\nreaction-relations\n")
+        with sqlite3.connect(self.store) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (124,))
+            self.assertEqual(conn.execute("SELECT count(*) FROM relations").fetchone(), (2,))
+        self.assertFalse(os.path.exists(self.store + ".relations.jsonl.partial"))
+        # Tried again, every row leaves for the file.
+        store_down.down(self.store, 123)
+        with open(self.store + ".relations.jsonl") as f:
+            rows = [json.loads(line) for line in f]
+        self.assertEqual([r.get("kind", "fork") for r in rows], ["opened", "answer", "fork"])
 
     def test_sonny_writes_its_asks_relations_again_going_forward(self):
         record = self.store + ".sonny-migrated"
