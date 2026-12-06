@@ -16177,3 +16177,9 @@ until the turn's own commit. One with a relation writes it at once, so its
 reply waits for a group commit (about 0.9 ms more); only results that
 relate pay it. A message's relation joins the commits its submit and its
 take already make.
+
+Again with each fork reading its source's relations only up to the fork
+(`forks.upto`, one more bound in the page's join), the 5,000 store, same
+driver, main at c3fe4a2 (container, 12-06): all pages p50 18.44 against
+19.02 ms (+0.58), p99 28.91 against 29.32; daemon CPU over the reads 5.96
+against 6.06 s. Within what the first run showed (+0.53 ms p50).
