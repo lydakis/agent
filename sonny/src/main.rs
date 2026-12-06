@@ -6247,10 +6247,11 @@ const UNPIN: &str = "Unpin this agent";
 
 /// Every key Sonny takes and what it does, as `?` lists them; a tip in
 /// the empty composer names only these.
-const SHORTCUTS: [(&str, &str); 27] = [
+const SHORTCUTS: [(&str, &str); 28] = [
     ("enter", "send, or steer the running turn"),
     ("tab", "queue for after the running turn"),
     ("↑↓", "earlier prompts, past the first or last row"),
+    ("alt+↑", "back to the questions esc set aside"),
     ("ctrl+r", "find an earlier prompt"),
     ("shift+enter", "new line (alt+enter, ctrl+j)"),
     ("esc", "interrupt, or stop a ! command"),
@@ -20934,6 +20935,12 @@ impl App {
                     KeyCode::Right => self.input.right(),
                     KeyCode::Home => self.input.home(),
                     KeyCode::End => self.input.end(),
+                    // The questions Esc set aside come back, typed or not,
+                    // while a turn runs too, as Codex's alt+↑ opens its
+                    // questions: there Esc stops the turn.
+                    KeyCode::Up if alt && self.chatting && !self.asks.is_empty() => {
+                        self.chatting = false
+                    }
                     // With nothing typed, the open questions are a list.
                     KeyCode::Up | KeyCode::Down
                         if self.blank() && self.asking().is_some() && self.asks.len() > 1 =>
@@ -26785,7 +26792,17 @@ impl App {
                 _ if self.calls_waiting().1 > 0 && self.quotes.is_empty() => {
                     said("A message of your own", "enter approval")
                 }
-                _ if !self.asks.is_empty() => said("A message of your own", "esc answer"),
+                // Esc brings them back only once nothing runs to stop.
+                _ if !self.asks.is_empty() => said(
+                    "A message of your own",
+                    match () {
+                        _ if self.shell.is_some() || self.running.is_some() => {
+                            "alt+↑ answer · esc interrupt"
+                        }
+                        _ if self.options.embedded || self.options.side.is_some() => "alt+↑ answer",
+                        _ => "esc answer",
+                    },
+                ),
                 Some(_) => vec![Span::raw(format!("Steer {name}")).dim()],
                 None => vec![Span::raw(format!("Message {name}")).dim()],
             };
@@ -38548,6 +38565,61 @@ mod tests {
         app.key(esc()).await;
         app.beside_done().await;
         assert_eq!(*asked.lock().unwrap(), [json!("interrupt")]);
+    }
+
+    #[tokio::test]
+    async fn alt_up_brings_back_a_question_set_aside_while_the_turn_runs() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering(move |request| {
+            seen.lock().unwrap().push(request["op"].clone());
+            json!({})
+        })
+        .await;
+        let mut app = app(client);
+        app.asks = vec![
+            asks::call(
+                "c1",
+                &json!({"question": "Keep the old API?", "options": [
+                    {"label": "Keep it", "explanation": "e"},
+                    {"label": "Drop it", "explanation": "e"}]}),
+            )
+            .unwrap(),
+        ];
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Working".into(),
+            note: false,
+            effort: None,
+            acted: false,
+        });
+        let hint = |app: &App| {
+            let (lines, _) = app.composer(100);
+            lines.iter().map(ToString::to_string).collect::<String>()
+        };
+        let press = |code, modifiers| Event::Key(event::KeyEvent::new(code, modifiers));
+        app.key(press(KeyCode::Esc, KeyModifiers::NONE)).await;
+        assert!(app.chatting);
+        // Esc would stop the turn, and the hint says so.
+        assert!(hint(&app).ends_with("A message of your own · alt+↑ answer · esc interrupt"));
+        // Words typed are kept: they answer it now.
+        app.input.set("keep it for now");
+        app.key(press(KeyCode::Up, KeyModifiers::ALT)).await;
+        app.beside_done().await;
+        assert!(!app.chatting);
+        assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("c1"));
+        assert_eq!(app.input.trim(), "keep it for now");
+        assert!(asked.lock().unwrap().is_empty(), "the turn runs on");
+        // Idle, Esc brings them back itself, as the hint says.
+        app.input.set("");
+        app.key(press(KeyCode::Esc, KeyModifiers::NONE)).await;
+        app.running = None;
+        assert!(app.chatting);
+        assert!(hint(&app).ends_with("A message of your own · esc answer"));
+        app.key(press(KeyCode::Esc, KeyModifiers::NONE)).await;
+        assert!(!app.chatting);
+        assert!(asked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
