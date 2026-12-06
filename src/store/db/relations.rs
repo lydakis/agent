@@ -1,0 +1,505 @@
+//! Relations: what one entry of a bot's history says about another, such
+//! as "this message answers that call" or "this reaction is on that
+//! reply". A relation rides on what writes it (a message a turn takes in,
+//! a declared call's result, or a `relate` naming an entry already in the
+//! history), happens `at` that entry's node, and is about a `node` and,
+//! within it, maybe one `call_id`. The daemon reads no meaning into its
+//! `kind` or `body`: those are the client's.
+//!
+//! A bot sees a relation when its history holds the relation's `at`, so a
+//! fork sees what was related before it forked and nothing after, and a
+//! switch's copies see what their sources did. Relations are kept by the
+//! bot that wrote them; a fork reads its sources' too (`forks`).
+
+use super::{Database, epoch_ms, message_event, planned_calls};
+use crate::{Error, Result, fail, fail_with};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+/// The most relations one entry carries; past them it says
+/// `relations_more`, and `relations` lists the rest.
+pub(super) const PER_ENTRY: usize = 64;
+
+/// Each node's relations, and the nodes that carry more than were read.
+type Bundled = (HashMap<i64, Vec<Value>>, Vec<i64>);
+
+/// A relation as a client gives it: its `kind` and `body` (JSON text),
+/// and the entry it is about, `node` and maybe a call within it. A
+/// result's relation with no `node` is about the call it answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelatesTo {
+    pub kind: String,
+    pub node: Option<i64>,
+    pub call_id: Option<String>,
+    pub body: Option<String>,
+}
+
+/// The columns a relation is read by, in this order, for [`view`].
+const RELATION: &str = "id,kind,node,call_id,at,body,author,written_ms";
+
+/// A relation as reads, lists and the `related` event give it.
+fn view(r: &rusqlite::Row<'_>, from: usize) -> rusqlite::Result<Value> {
+    let mut relation = json!({
+        "id": r.get::<_, i64>(from)?,
+        "kind": r.get::<_, String>(from + 1)?,
+        "node": r.get::<_, i64>(from + 2)?,
+        "at": r.get::<_, i64>(from + 4)?,
+        "written_ms": r.get::<_, i64>(from + 7)?,
+    });
+    if let Some(call_id) = r.get::<_, Option<String>>(from + 3)? {
+        relation["call_id"] = json!(call_id);
+    }
+    for (key, column) in [("body", from + 5), ("by", from + 6)] {
+        if let Some(text) = r.get::<_, Option<String>>(column)? {
+            relation[key] = serde_json::from_str(&text).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+        }
+    }
+    Ok(relation)
+}
+
+/// Who wrote the entry at a node, as a relation's `by` names them: for a
+/// message, its sender as `submit` gave it (none for the daemon's own
+/// person); for the bot's own items, its turn, `:bot` and `:turn`.
+const AUTHOR: &str = "SELECT CASE
+    WHEN n.message IS NULL THEN json_object('from',json_object('bot',:bot,'turn',:turn))
+    WHEN m.from_bot IS NOT NULL THEN json_object('from',json_object('bot',m.from_bot,'turn',m.from_turn))
+    WHEN m.origin IS NOT NULL THEN json_object('origin',m.origin)
+    WHEN m.person IS NOT NULL THEN json_object('person',m.person) END
+ FROM nodes n LEFT JOIN messages m ON m.id=n.message WHERE n.id=:at";
+
+/// A message's relation, kept with it until a turn takes it in.
+pub(super) fn keep(conn: &Connection, bot_id: i64, message: i64, to: &RelatesTo) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO relations(bot_id,kind,node,call_id,message,body,written_ms)
+         VALUES (?,?,?,?,?,?,?)",
+    )?
+    .execute(params![
+        bot_id,
+        to.kind,
+        to.node,
+        to.call_id,
+        message,
+        to.body,
+        epoch_ms()
+    ])?;
+    Ok(())
+}
+
+/// The relation message `message` was sent with, if any.
+pub(super) fn kept(conn: &Connection, message: i64) -> Result<Option<RelatesTo>> {
+    Ok(conn
+        .prepare_cached("SELECT kind,node,call_id,body FROM relations WHERE message=?")?
+        .query_row([message], |r| {
+            Ok(RelatesTo {
+                kind: r.get(0)?,
+                node: r.get(1)?,
+                call_id: r.get(2)?,
+                body: r.get(3)?,
+            })
+        })
+        .optional()?)
+}
+
+/// A turn took message `message` in as `node`: the relation it was sent
+/// with happens there, and its bot's stream says so.
+pub(super) fn taken(
+    conn: &Connection,
+    bot: &str,
+    turn: i64,
+    message: i64,
+    node: i64,
+) -> Result<()> {
+    let taken: Vec<Value> = conn
+        .prepare_cached(&format!(
+            "UPDATE relations SET at=:at,author=({AUTHOR}) WHERE message=:message AND at IS NULL
+             RETURNING {RELATION}"
+        ))?
+        .query_map(
+            rusqlite::named_params! {":at": node, ":message": message, ":bot": bot, ":turn": turn},
+            |r| view(r, 0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    for relation in taken {
+        message_event(conn, bot, Some(turn), Some(message), "related", relation)?;
+    }
+    Ok(())
+}
+
+/// The node in a bot's history holding the call `call_id`, which a turn
+/// `turn` made: found walking back from `from`, the newest node the
+/// call's answer may follow, no further than the turn's first prompt.
+fn call_node(
+    conn: &Connection,
+    from: Option<i64>,
+    turn: i64,
+    call_id: &str,
+) -> Result<Option<i64>> {
+    let mut read = conn.prepare_cached(concat!(
+        "SELECT parent,message,",
+        unpacked!(),
+        " FROM nodes WHERE id=?"
+    ))?;
+    let mut at = from;
+    while let Some(node) = at {
+        let (parent, message, item): (Option<i64>, Option<i64>, Vec<u8>) =
+            read.query_row([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if planned_calls(&item)
+            .iter()
+            .any(|planned| planned == call_id)
+        {
+            return Ok(Some(node));
+        }
+        if message == Some(turn) {
+            break;
+        }
+        at = parent;
+    }
+    Ok(None)
+}
+
+/// The bots whose relations a bot reads, as a JSON array: its own, and
+/// those of every bot it was forked from.
+fn rooms(conn: &Connection, bot_id: i64) -> Result<String> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT json_insert(json_group_array(source),'$[#]',?1) FROM forks WHERE bot_id=?1",
+        )?
+        .query_row([bot_id], |r| r.get(0))?)
+}
+
+/// A fork `bot_id` of `source`, made at `node`: it reads the relations of
+/// its source, and of every bot its source reads.
+pub(super) fn forked(conn: &Connection, bot_id: i64, source: i64, node: i64) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO forks(bot_id,source,node)
+         SELECT ?1,?2,?3 UNION ALL SELECT ?1,source,MIN(node,?3) FROM forks WHERE bot_id=?2",
+    )?
+    .execute(params![bot_id, source, node])?;
+    Ok(())
+}
+
+/// A relation ready to be written: where it happens and who wrote it.
+pub struct Placed {
+    bot: String,
+    bot_id: i64,
+    turn: Option<i64>,
+    at: i64,
+    to: RelatesTo,
+    author: Option<String>,
+}
+
+impl Database {
+    /// A turn's call `call_id`, or its step `step`, is answered with
+    /// `to`: the relation, placed at the call's node, about the node `to`
+    /// names or, with none, about the call (or step) itself. Checked
+    /// before the answer is, so a refused relation answers nothing.
+    pub fn place_on_call(
+        &self,
+        name: &str,
+        turn: i64,
+        call_id: &str,
+        step: Option<&str>,
+        to: RelatesTo,
+    ) -> Result<Placed> {
+        let (bot_id, head): (i64, Option<i64>) = self
+            .conn
+            .prepare_cached("SELECT id,head FROM bots WHERE name=?")?
+            .query_row([name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or(Error::new("bot_not_found"))?;
+        // A command's call of a declared tool has no node of its own: it
+        // happens at the node of the call that launched the command.
+        let model_call = match self.command_parent(turn, call_id)? {
+            Some(parent) => parent.split('/').next().unwrap_or_default().to_owned(),
+            None => call_id.to_owned(),
+        };
+        let Some(at) = call_node(&self.conn, head, turn, &model_call)? else {
+            return fail("no_pending_call");
+        };
+        let to = match to.node {
+            Some(node) => {
+                self.must_hold(head, node)?;
+                to
+            }
+            None => RelatesTo {
+                node: Some(at),
+                call_id: Some(match step {
+                    Some(step) => format!("{call_id}/{step}"),
+                    None => call_id.to_owned(),
+                }),
+                ..to
+            },
+        };
+        Ok(Placed {
+            author: Some(json!({"from":{"bot":name,"turn":turn}}).to_string()),
+            bot: name.to_owned(),
+            bot_id,
+            turn: Some(turn),
+            at,
+            to,
+        })
+    }
+
+    /// Write a placed relation, and say so on its bot's stream.
+    pub fn relate_placed(&mut self, placed: Placed) -> Result<Value> {
+        let tx = self.conn.savepoint()?;
+        let relation = insert(&tx, &placed, None)?;
+        message_event(
+            &tx,
+            &placed.bot,
+            placed.turn,
+            None,
+            "related",
+            relation.clone(),
+        )?;
+        tx.commit()?;
+        Ok(relation)
+    }
+
+    /// A relation at node `at`, already in bot `name`'s history, about
+    /// another entry of it: for a client that annotates after the fact.
+    /// `request_id` makes it once: the same again gives the first,
+    /// anything else under it is refused.
+    pub fn relate(
+        &mut self,
+        name: &str,
+        at: i64,
+        to: RelatesTo,
+        request_id: &str,
+    ) -> Result<Value> {
+        let bot = self.inspect(name)?;
+        let prior: Option<(Value, RelatesTo, i64)> = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {RELATION} FROM relations WHERE bot_id=? AND request_id=?"
+            ))?
+            .query_row(params![bot.bot_id, request_id], |r| {
+                Ok((
+                    view(r, 0)?,
+                    RelatesTo {
+                        kind: r.get(1)?,
+                        node: r.get(2)?,
+                        call_id: r.get(3)?,
+                        body: r.get(5)?,
+                    },
+                    r.get(4)?,
+                ))
+            })
+            .optional()?;
+        if let Some((relation, kept, kept_at)) = prior {
+            if kept != to || kept_at != at {
+                return Err(Error::with(
+                    "idempotency_conflict",
+                    format!("request {request_id} related something else"),
+                )
+                .facts(json!({"relation":relation["id"]})));
+            }
+            return Ok(relation);
+        }
+        self.must_hold(bot.head, at)?;
+        if let Some(node) = to.node {
+            self.must_hold(bot.head, node)?;
+        }
+        let tx = self.conn.savepoint()?;
+        let turn: Option<i64> = tx
+            .prepare_cached("SELECT turn FROM nodes WHERE id=?")?
+            .query_row([at], |r| r.get(0))?;
+        let author: Option<String> = tx.prepare_cached(AUTHOR)?.query_row(
+            rusqlite::named_params! {":at": at, ":bot": name, ":turn": turn},
+            |r| r.get(0),
+        )?;
+        let placed = Placed {
+            bot: bot.name,
+            bot_id: bot.bot_id,
+            turn,
+            at,
+            to,
+            author,
+        };
+        let relation = insert(&tx, &placed, Some(request_id))?;
+        message_event(&tx, name, None, None, "related", relation.clone())?;
+        tx.commit()?;
+        Ok(relation)
+    }
+
+    /// Refused unless `head`'s history holds `node`.
+    pub(super) fn must_hold(&self, head: Option<i64>, node: i64) -> Result<()> {
+        match self.history_holds(head, node)? {
+            true => Ok(()),
+            false => fail("item_not_in_bot_history"),
+        }
+    }
+
+    /// The relations bot `bot_id`, at `head`, sees on each of `nodes`,
+    /// oldest first: those about the node, or about a switch's copy of
+    /// it or its source, whose `at` the history holds. Past `most` a
+    /// node's are cut, and it is named in the second.
+    pub(super) fn relations_on(
+        &self,
+        bot_id: i64,
+        head: Option<i64>,
+        nodes: &[i64],
+        most: usize,
+    ) -> Result<Bundled> {
+        let mut statement = self.conn.prepare_cached(
+            "WITH page(p) AS (SELECT value FROM json_each(?1)),
+             keys(p,k) AS (SELECT p,p FROM page
+                UNION ALL SELECT p,t.source FROM page JOIN translated t ON t.node=p
+                UNION ALL SELECT p,c.node FROM page JOIN translated t ON t.node=p
+                    JOIN translated c ON c.source=t.source AND c.node<>p
+                UNION ALL SELECT p,c.node FROM page JOIN translated c ON c.source=p)
+             SELECT keys.p,r.id,r.kind,r.node,r.call_id,r.at,r.body,r.author,r.written_ms
+             FROM keys JOIN relations r ON r.node=keys.k
+             WHERE r.at IS NOT NULL AND r.bot_id IN (SELECT value FROM json_each(?2))",
+        )?;
+        let rooms = rooms(&self.conn, bot_id)?;
+        let mut rows = statement.query(params![json!(nodes).to_string(), rooms])?;
+        let mut found: Vec<(i64, Value)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            found.push((row.get(0)?, view(row, 1)?));
+        }
+        found.sort_by_key(|(node, relation)| (*node, relation["id"].as_i64()));
+        let mut held = HashMap::new();
+        let mut on: HashMap<i64, Vec<Value>> = HashMap::new();
+        let mut more = Vec::new();
+        for (node, relation) in found {
+            let at = relation["at"].as_i64().unwrap_or_default();
+            let seen = match held.get(&at) {
+                Some(seen) => *seen,
+                None => *held
+                    .entry(at)
+                    .or_insert(nodes.contains(&at) || self.history_holds(head, at)?),
+            };
+            if !seen {
+                continue;
+            }
+            let kept = on.entry(node).or_default();
+            if kept.len() == most {
+                if more.last() != Some(&node) {
+                    more.push(node);
+                }
+                continue;
+            }
+            kept.push(relation);
+        }
+        Ok((on, more))
+    }
+
+    /// The relations the steps of call `call_id` carry, by step: those
+    /// about the call's node and one of its steps, up to [`PER_ENTRY`] a
+    /// step. `from` is the newest node the call's answer may follow,
+    /// `turn` the turn that made it.
+    pub(super) fn relations_on_steps(
+        &self,
+        bot_id: i64,
+        head: Option<i64>,
+        from: Option<i64>,
+        turn: i64,
+        call_id: &str,
+    ) -> Result<HashMap<String, Vec<Value>>> {
+        let Some(node) = call_node(&self.conn, from, turn, call_id)? else {
+            return Ok(HashMap::new());
+        };
+        let (mut on, _) = self.relations_on(bot_id, head, &[node], usize::MAX)?;
+        let mut by_step: HashMap<String, Vec<Value>> = HashMap::new();
+        let prefix = format!("{call_id}/");
+        for relation in on.remove(&node).unwrap_or_default() {
+            if let Some(step) = relation["call_id"]
+                .as_str()
+                .filter(|c| c.starts_with(&prefix))
+            {
+                let kept = by_step.entry(step.to_owned()).or_default();
+                if kept.len() < PER_ENTRY {
+                    kept.push(relation);
+                }
+            }
+        }
+        Ok(by_step)
+    }
+
+    /// A page of the relations of `kinds` bot `name`'s history holds,
+    /// newest first, below `before`. Up to `limit` are looked at; a page
+    /// that leaves some out is shorter, and `next_before` goes on.
+    pub fn relations(
+        &self,
+        name: &str,
+        kinds: &[String],
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Value> {
+        if kinds.is_empty() || kinds.len() > 16 || !(1..=256).contains(&limit) {
+            return fail_with(
+                "invalid_relation_page",
+                "kinds names 1 to 16 kinds and limit is 1 to 256",
+            );
+        }
+        let snapshot = self.conn.unchecked_transaction()?;
+        let bot = self.inspect(name)?;
+        let rooms: Vec<i64> = serde_json::from_str(&rooms(&self.conn, bot.bot_id)?)?;
+        let before = before.unwrap_or(i64::MAX);
+        // Each bot's newest of each kind, by its index, merged.
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT {RELATION} FROM relations WHERE bot_id=?1 AND kind=?2 AND id<?3
+                AND at IS NOT NULL ORDER BY id DESC LIMIT ?4"
+        ))?;
+        let mut found = Vec::new();
+        for room in &rooms {
+            for kind in kinds {
+                let rows = statement
+                    .query_map(params![room, kind, before, limit as i64], |r| view(r, 0))?;
+                for row in rows {
+                    found.push(row?);
+                }
+            }
+        }
+        found.sort_by_key(|relation| std::cmp::Reverse(relation["id"].as_i64()));
+        let more = found.len() > limit;
+        found.truncate(limit);
+        let next = more.then(|| found.last().map(|relation| relation["id"].clone()));
+        let mut held = HashMap::new();
+        let mut relations = Vec::new();
+        for relation in found {
+            let at = relation["at"].as_i64().unwrap_or_default();
+            let seen = match held.get(&at) {
+                Some(seen) => *seen,
+                None => *held.entry(at).or_insert(self.history_holds(bot.head, at)?),
+            };
+            if seen {
+                relations.push(relation);
+            }
+        }
+        snapshot.commit()?;
+        Ok(json!({"relations":relations,"next_before":next.flatten()}))
+    }
+}
+
+/// Write `placed`, under `request_id` when a client named one; the
+/// relation as reads give it.
+fn insert(conn: &Connection, placed: &Placed, request_id: Option<&str>) -> Result<Value> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "INSERT INTO relations(bot_id,kind,node,call_id,at,body,author,request_id,written_ms)
+             VALUES (?,?,?,?,?,?,?,?,?) RETURNING {RELATION}"
+        ))?
+        .query_row(
+            params![
+                placed.bot_id,
+                placed.to.kind,
+                placed.to.node,
+                placed.to.call_id,
+                placed.at,
+                placed.to.body,
+                placed.author,
+                request_id,
+                epoch_ms()
+            ],
+            |r| view(r, 0),
+        )?)
+}
