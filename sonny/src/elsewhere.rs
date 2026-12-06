@@ -62,8 +62,9 @@ use crate::standing;
 /// a wait on the person, a call lifted out of its turn and its end (a
 /// step of it held for the person waits past the turn), a fork made (it
 /// keeps any question open in its source's history), an agent made (who
-/// made it), and an agent's closing or deletion.
-pub const WIDE: [&str; 9] = [
+/// made it), an agent's closing or deletion, and what relates to one of
+/// its entries.
+pub const WIDE: [&str; 10] = [
     "approval_requested",
     "approval_asked",
     "tool_started",
@@ -73,6 +74,7 @@ pub const WIDE: [&str; 9] = [
     "created",
     "closed",
     "deleted",
+    "related",
 ];
 
 /// The kinds of event an agent that waits on the person is followed for as

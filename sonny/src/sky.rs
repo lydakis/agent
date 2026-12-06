@@ -58,6 +58,8 @@ const LIVE: &[&str] = &[
     "lifted_ended",
     "configured",
     "closed",
+    // An answer or close written apart from any message.
+    "related",
 ];
 /// How long a spark takes to cross.
 const FLIGHT: Duration = Duration::from_millis(1100);

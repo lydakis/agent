@@ -97,9 +97,20 @@ pub struct Seen {
     /// The node a later read goes on from ([`scan_since`]): the newest
     /// read, or the one before a close whose result is not written yet.
     pub through: Option<i64>,
+    /// Whether the store's asks were related ([`crate::asks::backfilled`])
+    /// when this read began: one from before may say an ask answered
+    /// before then is open, so once they are it is read again.
+    #[serde(default)]
+    pub related: bool,
 }
 
 impl Seen {
+    /// Whether this read still stands, `related` saying whether the
+    /// store's asks are related now.
+    pub fn stands(&self, related: bool) -> bool {
+        self.related || !related
+    }
+
     /// The questions still open, oldest first, as every surface reads
     /// them: none for an agent done, closed by its own call in the turn
     /// read, or `closed` as the daemon lists it while nothing `running`.
@@ -164,6 +175,7 @@ async fn scan_over(
     last: Option<i64>,
     was: Option<&Seen>,
 ) -> Option<Seen> {
+    let related = related(client);
     let page = client
         .request("history_nodes", json!({"bot": bot, "limit": SCANNED}))
         .await
@@ -212,7 +224,14 @@ async fn scan_over(
         itself: resolved_itself(&turn, bot),
         turn: last,
         through: read_through(&items, &at, last, nodes.iter().copied().max()),
+        related,
     })
+}
+
+/// Whether the asks of the store `client` reaches are related
+/// ([`crate::asks::backfilled`]).
+pub fn related(client: &Client) -> bool {
+    (client.store()).is_some_and(|store| crate::asks::backfilled(std::path::Path::new(store)))
 }
 
 /// `read`, the items of nodes asked for newest first, put newest first
@@ -327,6 +346,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
     let Some(through) = was.through else {
         return scan_over(client, bot, last, Some(was)).await;
     };
+    let related = related(client);
     let page = client
         .request(
             "history_nodes",
@@ -383,6 +403,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
         },
         turn: last,
         through: read_through(&since, &at, last, nodes.iter().copied().max()).or(Some(through)),
+        related,
     })
 }
 
@@ -938,7 +959,12 @@ impl Needs {
             // An answer or a close related to one of its questions, or the
             // person's words, which may answer one or be words of their own
             // that leave it open: their history says which, read at once.
-            "related" | "accepted" | "steered" if kind == "related" || from_person(data) => {
+            "related" | "accepted" | "steered"
+                if match kind {
+                    "related" => crate::asks::state_of(data).is_some(),
+                    _ => from_person(data),
+                } =>
+            {
                 if self.asks.contains_key(bot) {
                     self.due.push((bot.to_owned(), event["turn"].as_i64()));
                     self.stir(bot);
@@ -1706,6 +1732,27 @@ mod tests {
         // Closed, none is open.
         assert!(!needs.read("p.fix", &seen(&["Tag it?"]), true, false));
         assert!(!needs.waits("p.fix"));
+    }
+
+    #[test]
+    fn an_answer_related_apart_from_a_message_reads_its_question_again() {
+        let mut needs = Needs::default();
+        needs.asked("p.fix", vec![whole("Ship it?")]);
+        // As an upgrade relates what a history held: no turn, no message.
+        let related = |data: Value| json!({"bot": "p.fix", "event": "related", "data": data});
+        needs.event(&related(
+            json!({"kind": "reaction", "node": 4, "body": {"key": "+1"}}),
+        ));
+        assert!(needs.due().is_empty(), "a reaction says nothing of it");
+        needs.event(&related(
+            json!({"kind": "answer", "node": 3, "call_id": "a1",
+            "body": {"words": "Yes"}}),
+        ));
+        assert_eq!(needs.due(), vec![("p.fix".to_owned(), None)]);
+        // One with no question open reads nothing.
+        needs.event(&json!({"bot": "p.other", "event": "related",
+            "data": {"kind": "answer", "node": 3, "call_id": "a1", "body": {"words": "Yes"}}}));
+        assert!(needs.due().is_empty());
     }
 
     #[test]

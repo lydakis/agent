@@ -2340,6 +2340,26 @@ pub fn related_entries(entries: &[Value], turn: impl Fn(&Value) -> i64) -> Vec<V
 /// of their asks before Sonny wrote them ([`backfill`]), once a store.
 pub const RELATED: &str = "ask-relations";
 
+/// Whether the asks of `store` (its canonical path, or as a daemon names
+/// it) are related ([`backfill`]): until they are, a history read may
+/// find an ask answered before them open. Once true, true for good.
+pub fn backfilled(store: &std::path::Path) -> bool {
+    static DONE: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut done = DONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if done.iter().any(|at| at == store) {
+        return true;
+    }
+    let canonical = agent_client::socket::canonical_store(store).unwrap_or_else(|_| store.into());
+    let record = crate::lookout::beside(&canonical, ".sonny-migrated");
+    let now = crate::upgrade::done(&record, RELATED);
+    if now {
+        done.push(store.to_owned());
+    }
+    now
+}
+
 /// Writes on every agent of the store `client` reaches the relations its
 /// history said of its asks before Sonny wrote them ([`Backfill`]): each
 /// ask taken, each answer of the person's, each close taken. Whether every

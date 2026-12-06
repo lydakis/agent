@@ -2544,6 +2544,14 @@ async fn read_agent(
     let mut whole = true;
     let head = json!([bot.bot_id, bot.head]);
     let ended = (bot.last.as_ref()).filter(|_| bot.running_turn.is_none());
+    // A question read before the store's asks were related is read again.
+    let related = needs::related(client);
+    if asks_seen
+        .get(name)
+        .is_some_and(|(_, seen)| !seen.stands(related))
+    {
+        asks_seen.remove(name);
+    }
     let _reading = match readers {
         Some(readers) => loop {
             let landed = readers.landed.notified();
@@ -2557,8 +2565,8 @@ async fn read_agent(
                     status_read.insert(name.to_owned(), read.clone());
                 }
                 if let Some(last) = ended
-                    && let Some(seen) =
-                        (shared.seen.get(name)).filter(|(turn, _)| *turn == last.turn)
+                    && let Some(seen) = (shared.seen.get(name))
+                        .filter(|(turn, seen)| *turn == last.turn && seen.stands(related))
                 {
                     asks_seen.insert(name.to_owned(), seen.clone());
                 }
@@ -2647,6 +2655,7 @@ pub(crate) fn kept_seen(
     }
     let store = agent_client::socket::canonical_store(store).unwrap_or_else(|_| store.into());
     let stamp = seen_stamp(identity);
+    let related = asks::backfilled(&store);
     let mut seen: HashMap<String, (i64, Seen)> = HashMap::new();
     let files = std::fs::read_dir(reads_dir(&store)).into_iter().flatten();
     for file in files.flatten() {
@@ -2657,7 +2666,8 @@ pub(crate) fn kept_seen(
         else {
             continue;
         };
-        for (name, read) in kept.seen {
+        let standing = (kept.seen.into_iter()).filter(|(_, (_, read))| read.stands(related));
+        for (name, read) in standing {
             match seen.get(&name) {
                 Some((turn, _)) if *turn >= read.0 => {}
                 _ => {
@@ -2733,8 +2743,11 @@ fn take_reads(
         }
     }
     if kept.reads == seen_stamp(identity) {
+        let related = asks::backfilled(store);
         for (name, seen) in kept.seen {
-            asks_seen.entry(name).or_insert(seen);
+            if seen.1.stands(related) {
+                asks_seen.entry(name).or_insert(seen);
+            }
         }
     }
 }
@@ -8881,7 +8894,7 @@ impl Naming {
 
 /// The kinds of event a lead's layout acts on (`Fleet::event`, `taken`,
 /// `resolved::Own::event`).
-const FLEET_KINDS: [&str; 15] = [
+const FLEET_KINDS: [&str; 16] = [
     "created",
     "forked",
     "deleted",
@@ -8900,6 +8913,8 @@ const FLEET_KINDS: [&str; 15] = [
     // A call a message lifted out of its turn waits on past it.
     "call_lifted",
     "lifted_ended",
+    // An answer or close written apart from any message.
+    "related",
 ];
 
 /// A file as it was when read: when it was changed and its length, none
@@ -31500,6 +31515,56 @@ mod tests {
         std::fs::write(run.join("result.json"), "{}").unwrap();
         let (_, rows) = app.status_rows().await.unwrap();
         assert_eq!(rows.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn question_reads_from_before_asks_were_related_are_not_taken_once_they_are() {
+        let dir = std::env::temp_dir().join(format!("related-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        std::fs::write(&store, b"").unwrap();
+        let read = |related| {
+            let seen = Seen {
+                turn: Some(5),
+                related,
+                ..Seen::default()
+            };
+            (5, seen)
+        };
+        let reads = HashMap::from([
+            ("a.old".to_owned(), read(false)),
+            ("a.new".to_owned(), read(true)),
+        ]);
+        keep_seen(&store, ".sky", None, &reads);
+        write_reads(
+            &store,
+            "a.lead",
+            None,
+            &HashMap::new(),
+            reads.iter().collect(),
+        );
+        let taken = || {
+            let (mut latest, mut seen) = (HashMap::new(), HashMap::new());
+            take_reads(&store, "a.lead", None, &mut latest, &mut seen);
+            let mut names: Vec<String> = seen.into_keys().collect();
+            names.sort();
+            names
+        };
+        // Until the store's asks are related, every read stands.
+        assert_eq!(kept_seen(&store, None).len(), 2);
+        assert_eq!(taken(), ["a.new", "a.old"]);
+        // Once they are, one begun before may hold an answered ask open.
+        crate::upgrade::add(
+            &crate::lookout::beside(&store, ".sonny-migrated"),
+            &[asks::RELATED.to_owned()],
+        );
+        assert_eq!(
+            kept_seen(&store, None).into_keys().collect::<Vec<_>>(),
+            ["a.new"]
+        );
+        assert_eq!(taken(), ["a.new"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
