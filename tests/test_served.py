@@ -105,11 +105,13 @@ class ServedFixture(ModelFixture):
         self.assertTrue(done, [e['event'] for e in events if e['turn'] == turn])
         return node_item(self.daemon, bot, done[-1]['data']['node'])['result']['output']
 
-    def linked(self, approval_mode='auto', link='', rate=0, **extra):
+    def linked(self, approval_mode='auto', link='', rate=0, wait=True, **extra):
         """A laptop, its own daemon and tool host in a home of its own,
         linked to this machine, the box, by a stand-in for ssh that runs
-        the command it is given here, in the box's home. Its MCP server
-        `test` is there for the box's agents."""
+        the command it is given here, in the box's home, and refuses as an
+        expired sign-in does while the file `refuse` is there. Its MCP
+        server `test` is there for the box's agents. Returned once linked,
+        unless not to `wait`."""
         laptop = self.path / 'laptop'
         (laptop / '.agent').mkdir(parents=True, exist_ok=True)
         server = Path(__file__).with_name('mcp_server.py')
@@ -126,6 +128,9 @@ import os, subprocess, sys, time
 args = sys.argv[1:]
 host, command = args[args.index('--') + 1], args[-1]
 assert host == 'box', host
+if os.path.exists({json.dumps(str(self.path / 'refuse'))}):
+    sys.stderr.write('me@box: Permission denied (publickey).\\n')
+    sys.exit(255)
 env = {{**os.environ, 'HOME': {json.dumps(str(self.path))}}}
 rate = {rate}
 if not rate:
@@ -147,6 +152,8 @@ there.wait()
         self.addCleanup(lambda: (host.kill(), host.wait(timeout=5), host.stdout.close()))
         self.assertEqual(json.loads(host.stdout.readline())['event'], 'serving')
         lent = self.path / '.agent/links/laptop.json'
+        if not wait:
+            return laptop, host
         deadline = time.monotonic() + 20
         while not lent.exists():
             self.assertLess(time.monotonic(), deadline, 'the laptop never linked')
@@ -1874,6 +1881,58 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
                 break
             self.assertLess(time.monotonic(), deadline, said)
             time.sleep(.5)
+
+    def links_say(self, home, *words, wait=30):
+        """What `sonny link` says in `home` once it says all of `words`."""
+        deadline = time.monotonic() + wait
+        while True:
+            said = subprocess.run([str(self.sonny), 'link'], env={**clean_env(), 'HOME': str(home)},
+                                  check=True, capture_output=True, text=True, timeout=30).stdout
+            if all(word in said for word in words):
+                return said
+            self.assertLess(time.monotonic(), deadline, said)
+            time.sleep(.5)
+
+    def test_a_link_that_went_says_why_on_both_machines(self):
+        refuse = self.path / 'refuse'
+        refuse.touch()
+        laptop, host = self.linked(wait=False)
+        # The laptop's dials refused, as when its ssh sign-in has expired:
+        # it says why, and for how long.
+        self.links_say(laptop, 'box  this machine, linked to box as laptop · not connected for ',
+                       ': me@box: Permission denied (publickey).')
+        refuse.unlink()
+        # Back, it tells the box how long it was away and what its dials said.
+        said = self.links_say(self.path, 'laptop  linked here · connected', '\n    back just now after ')
+        self.assertIn("away; its last dial said: me@box: Permission denied (publickey).", said)
+        # Its tool host gone, its SSH session ends, and the box says so.
+        host.kill()
+        host.wait(timeout=5)
+        self.links_say(self.path, 'laptop  linked here · last connected just now: its SSH session ended')
+
+    def test_a_machine_linked_again_keeps_the_name_its_agents_know(self):
+        laptop = self.path / 'laptop'
+        (laptop / '.agent').mkdir(parents=True)
+        config = laptop / '.agent/config.toml'
+        config.write_text('[sonny]\nstart_at_boot = true\n\n'
+                          '[sonny.links.box]\nhost = "box"\nmachine = "laptop"\n')
+        (self.path / '.local/bin').mkdir(parents=True, exist_ok=True)
+        (self.path / '.local/bin/sonny').symlink_to(self.sonny)
+        tools = self.path / 'bin'
+        tools.mkdir()
+        (tools / 'ssh').write_text(f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+env = {{**os.environ, 'HOME': {json.dumps(str(self.path))}}}
+os.execvpe('sh', ['sh', '-c', args[-1]], env)
+""")
+        (tools / 'ssh').chmod(0o755)
+        env = {**clean_env(), 'HOME': str(laptop), 'PATH': f"{tools}:{os.environ['PATH']}"}
+        # Whatever this machine's hostname says now.
+        said = subprocess.run([str(self.sonny), 'link', 'box'], env=env, check=True,
+                              capture_output=True, text=True, timeout=60).stdout
+        self.assertIn('as the machine `laptop`', said)
+        self.assertIn('machine = "laptop"', config.read_text())
 
     @unittest.skipUnless(shutil.which('agent-browser') and os.environ.get('AGENT_BROWSER_EXECUTABLE_PATH'),
                          'agent-browser, or a Chrome named in AGENT_BROWSER_EXECUTABLE_PATH, is missing')
