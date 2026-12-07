@@ -1,6 +1,8 @@
 //! What the session and the audio half say to each other, whichever
 //! machine the audio half runs on: echo-cancelled mic frames up (16 kHz,
 //! 512 samples, 32 ms), speech down (24 kHz), and a few words of control.
+use crate::log::note;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Mic audio's rate and frame, as Sonic takes it.
@@ -233,13 +235,51 @@ pub mod pipe {
     }
 }
 
+/// The waits before each opening again of an audio command that ended
+/// after it carried the mic, as the link it goes through drops: five,
+/// about a minute in all, before the session is told the link failed.
+pub const REOPEN: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(30),
+];
+
 impl AudioLink {
     /// An audio half that is a process of its own, `argv`, speaking the
     /// audio pipe's frames on its stdin and stdout: `sonny-voice audio`, or
     /// a command that reaches one on another machine. What it opens with
-    /// goes to it in its environment ([`Opening::vars`]). Its exit ends the
-    /// link; what it said of why comes first.
+    /// goes to it in its environment ([`Opening::vars`]); what it writes to
+    /// stderr goes to the helper's log. Once it has carried the mic, its
+    /// end, or a `link` error, opens it again after each of [`REOPEN`]'s
+    /// waits, the speech meanwhile dropped; the session's mic goes quiet
+    /// till then. What else it says of why it ended ends the link.
     pub fn spawn(argv: &[String], opening: &Opening) -> Result<AudioLink, (&'static str, String)> {
+        Self::spawn_with(argv, opening, &REOPEN)
+    }
+
+    /// [`Self::spawn`], opening again after each of `waits`.
+    fn spawn_with(
+        argv: &[String],
+        opening: &Opening,
+        waits: &'static [Duration],
+    ) -> Result<AudioLink, (&'static str, String)> {
+        let leg = Leg::open(argv, opening)?;
+        let (link, end) = AudioLink::pair(256);
+        tokio::spawn(carry(argv.to_vec(), opening.clone(), waits, leg, end));
+        Ok(link)
+    }
+}
+
+/// One run of an audio command: what it says, read beside, and its stdin.
+struct Leg {
+    said: mpsc::Receiver<FromAudio>,
+    stdin: tokio::process::ChildStdin,
+}
+
+impl Leg {
+    fn open(argv: &[String], opening: &Opening) -> Result<Leg, (&'static str, String)> {
         let Some((program, args)) = argv.split_first() else {
             return Err(("protocol", "the audio command is empty".to_owned()));
         };
@@ -254,35 +294,93 @@ impl AudioLink {
         let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| ("device_lost", format!("{program}: {e}")))?;
-        let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(("device_lost", format!("{program}: no pipes")));
         };
-        let (link, mut end) = AudioLink::pair(256);
-        let to = end.to.clone();
+        let (tx, said) = mpsc::channel(256);
         tokio::spawn(async move {
-            // Held here, so the process is killed once the link is gone.
+            // Held here, so the process is killed once its leg is let go.
             let _child = child;
             while let Some(from) = pipe::read_from(&mut stdout).await {
-                if to.send(from).await.is_err() {
+                if tx.send(from).await.is_err() {
                     return;
                 }
             }
         });
-        tokio::spawn(async move {
-            while let Some(to) = end.from.recv().await {
-                if pipe::write(&mut stdin, &pipe::encode_to(&to))
-                    .await
-                    .is_err()
-                {
-                    return;
+        Ok(Leg { said, stdin })
+    }
+}
+
+/// Carries frames between the session's `end` and the audio command's
+/// legs, opening it again as [`AudioLink::spawn`] says.
+async fn carry(
+    argv: Vec<String>,
+    opening: Opening,
+    waits: &[Duration],
+    leg: Leg,
+    mut end: AudioEnd,
+) {
+    let mut carried = false;
+    let mut tries = 0;
+    // The leg running, or why it didn't start.
+    let mut leg: Result<Leg, String> = Ok(leg);
+    loop {
+        let lost = match &mut leg {
+            Err(why) => std::mem::take(why),
+            Ok(leg) => loop {
+                tokio::select! {
+                    said = leg.said.recv() => match said {
+                        Some(FromAudio::DeviceError("link", detail)) => break detail,
+                        Some(from) => {
+                            let last = matches!(from, FromAudio::DeviceError(..) | FromAudio::Moved(_));
+                            if matches!(from, FromAudio::Mic(_)) && tries > 0 {
+                                note!("the audio command carries the mic again");
+                                tries = 0;
+                            }
+                            carried |= matches!(from, FromAudio::Mic(_));
+                            if end.to.send(from).await.is_err() || last {
+                                return;
+                            }
+                        }
+                        None => break "the audio command ended without a word".to_owned(),
+                    },
+                    to = end.from.recv() => match to {
+                        // A write that fails is a leg that ended: its read says so.
+                        Some(to) => drop(pipe::write(&mut leg.stdin, &pipe::encode_to(&to)).await),
+                        None => return,
+                    }
                 }
+            },
+        };
+        note!("the audio command's leg ended: {lost}");
+        let Some(wait) = waits.get(tries).filter(|_| carried) else {
+            let detail = match tries {
+                0 => lost,
+                n => format!("{lost} (tried again {n} times)"),
+            };
+            let _ = end.to.send(FromAudio::DeviceError("link", detail)).await;
+            return;
+        };
+        tries += 1;
+        note!(
+            "opening it again in {} ({tries} of {})",
+            crate::log::took(*wait),
+            waits.len()
+        );
+        let waited = tokio::time::sleep(*wait);
+        tokio::pin!(waited);
+        loop {
+            tokio::select! {
+                () = &mut waited => break,
+                // Speech meanwhile has nowhere to play.
+                to = end.from.recv() => if to.is_none() { return },
             }
-        });
-        Ok(link)
+        }
+        leg = Leg::open(&argv, &opening).map_err(|(_, why)| format!("it didn't start: {why}"));
     }
 }
 
@@ -370,6 +468,96 @@ mod tests {
             pipe::read_from(&mut reader).await,
             Some(FromAudio::Answered)
         );
+    }
+
+    /// A command whose runs, counted in `dir`, each write the frames of
+    /// `runs` in turn, the run past the last writing nothing; a run
+    /// marked `true` stays until its stdin closes.
+    fn command(dir: &std::path::Path, runs: &[(Vec<FromAudio>, bool)]) -> Vec<String> {
+        std::fs::create_dir_all(dir).unwrap();
+        for (at, (said, stays)) in runs.iter().enumerate() {
+            let bytes: Vec<u8> = said.iter().flat_map(pipe::encode_from).collect();
+            std::fs::write(dir.join(format!("run{}", at + 1)), bytes).unwrap();
+            if *stays {
+                std::fs::write(dir.join(format!("stays{}", at + 1)), "").unwrap();
+            }
+        }
+        let script = "n=$(($(cat count 2>/dev/null || echo 0) + 1)); echo $n > count; \
+            [ -f run$n ] && cat run$n; [ -f stays$n ] && cat > /dev/null; exit 0";
+        ["sh", "-c", &format!("cd {} && {script}", dir.display())]
+            .map(str::to_owned)
+            .to_vec()
+    }
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sonny-voice-leg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    async fn next(link: &mut AudioLink) -> FromAudio {
+        tokio::time::timeout(std::time::Duration::from_secs(5), link.from.recv())
+            .await
+            .expect("audio in time")
+            .expect("the link still open")
+    }
+
+    const WAITS: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(10)];
+
+    #[tokio::test]
+    async fn a_leg_that_ends_after_carrying_the_mic_is_opened_again() {
+        let dir = dir("again");
+        let argv = command(
+            &dir,
+            &[
+                (vec![FromAudio::Mic(vec![1, 2])], false),
+                (
+                    vec![FromAudio::DeviceError("link", "mac's link closed".into())],
+                    false,
+                ),
+                (vec![FromAudio::Mic(vec![3, 4])], true),
+            ],
+        );
+        let mut link = AudioLink::spawn_with(&argv, &Opening::default(), &WAITS).unwrap();
+        assert_eq!(next(&mut link).await, FromAudio::Mic(vec![1, 2]));
+        // Ended without a word, then a link error: opened again each time.
+        assert_eq!(next(&mut link).await, FromAudio::Mic(vec![3, 4]));
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_leg_that_never_comes_back_fails_the_link_saying_how_often_it_was_tried() {
+        let dir = dir("gone");
+        let argv = command(&dir, &[(vec![FromAudio::Mic(vec![1])], false)]);
+        let mut link = AudioLink::spawn_with(&argv, &Opening::default(), &WAITS).unwrap();
+        assert_eq!(next(&mut link).await, FromAudio::Mic(vec![1]));
+        assert_eq!(
+            next(&mut link).await,
+            FromAudio::DeviceError(
+                "link",
+                "the audio command ended without a word (tried again 2 times)".into()
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_leg_that_fails_before_carrying_the_mic_fails_the_link_at_once() {
+        let dir = dir("never");
+        let said = FromAudio::DeviceError("link", "mac is not connected".into());
+        let argv = command(&dir, &[(vec![said], false)]);
+        let mut link = AudioLink::spawn_with(&argv, &Opening::default(), &WAITS).unwrap();
+        assert_eq!(
+            next(&mut link).await,
+            FromAudio::DeviceError("link", "mac is not connected".into())
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("count")).unwrap().trim(),
+            "1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

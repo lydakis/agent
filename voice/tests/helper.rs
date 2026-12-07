@@ -286,3 +286,64 @@ fn a_microphone_named_that_isn_t_there_stops_the_audio_half_saying_so() {
         "{detail}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_frame_the_helper_can_t_read_is_passed_over_and_each_voice_keeps_a_private_log() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    let home = alsa_home("log", "type null");
+    let mut start = start(1, json!("us-east-1"));
+    start["context"] = json!("User: the secret plan");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+        .arg("session")
+        .env_clear()
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&frame(&start)).unwrap();
+    let garbled = b"{not json";
+    stdin
+        .write_all(&(garbled.len() as u32).to_be_bytes())
+        .unwrap();
+    stdin.write_all(garbled).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(stdin);
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    child.wait().unwrap();
+    let skipped = json!({"type": "error", "code": "skipped",
+        "detail": "a message from this window sonny-voice can't read"});
+    assert!(frames(&out).contains(&skipped), "{:?}", frames(&out));
+    // The log: one for this voice, the person's alone, with what it was
+    // asked to start and the sizes of what it was told, not the words.
+    let dir = home.join(".agent/sonny/voice");
+    let logs: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+    assert_eq!(logs.len(), 1);
+    let name = logs[0].file_name().into_string().unwrap();
+    assert!(
+        name.contains("-session-") && name.ends_with(".log"),
+        "{name}"
+    );
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&logs[0].path()), 0o600);
+    let log = std::fs::read_to_string(logs[0].path()).unwrap();
+    assert!(
+        log.contains("model bedrock/amazon.nova-2-5-sonic, region us-east-1"),
+        "{log}"
+    );
+    assert!(log.contains("context 21 bytes"), "{log}");
+    assert!(!log.contains("secret plan"), "{log}");
+    assert!(
+        log.contains("a frame from the window could not be read"),
+        "{log}"
+    );
+    assert!(log.contains("told the window no_credentials: "), "{log}");
+    assert!(log.contains("ended: Error"), "{log}");
+}
