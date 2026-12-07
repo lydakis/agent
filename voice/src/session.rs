@@ -9,7 +9,8 @@
 //! starting with the person), and switches once nobody is talking, with
 //! the last three seconds of mic audio sent again so words said at the
 //! switch reach it. Text from the window that comes mid-switch waits for
-//! the new connection.
+//! the new connection, and text that comes while Sonic answers or hears
+//! the person waits until it is done, then goes in as one block.
 use crate::audio::{self, AudioLink, FromAudio, MIC_FRAME, ToAudio};
 use crate::events;
 use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
@@ -91,14 +92,18 @@ pub struct Session {
     history_bytes: usize,
     /// The last three seconds of mic audio.
     replay: VecDeque<Vec<i16>>,
-    /// Text from the window not yet sent: before the first connection, or
-    /// while one is being switched to.
+    /// Text from the window not yet sent: before the first connection,
+    /// while one is being switched to, or while Sonic answers or hears the
+    /// person ([`Self::flush`]).
     queued: Vec<String>,
     /// Tool calls waiting for the person's words that led to them.
     held: Vec<ToWindow>,
     /// A transcript of the person has begun and its final words have not
     /// yet come.
     hearing: bool,
+    /// Sonic is making an answer, from its first block until the answer
+    /// ends in a turn's end, a tool call or the person speaking over it.
+    answering: bool,
     /// Tool calls the window has not answered: id to the connection's
     /// generation.
     pending: HashMap<String, u64>,
@@ -141,6 +146,7 @@ impl Session {
             queued: Vec::new(),
             held: Vec::new(),
             hearing: false,
+            answering: false,
             pending: HashMap::new(),
             muted: false,
             speaking: false,
@@ -265,17 +271,27 @@ impl Session {
             .send(&events::audio_input(&live.prompt, &live.audio, &b64));
     }
 
-    /// Text from the window, as the person's: sent now on the connection
-    /// in use, else kept for the next, and remembered for a handover.
+    /// Text from the window, as the person's: sent on the connection in
+    /// use when it can be, else kept for the next.
     fn told(&mut self, current: Option<&Live>, handing_over: bool, text: String) {
-        // What waits for the next connection goes first.
-        match current.filter(|_| !handing_over && self.queued.is_empty()) {
-            Some(live) => {
-                self.remember("USER", &text);
-                self.inject(live, &text);
-            }
-            None => self.queued.push(text),
+        self.queued.push(text);
+        if let Some(live) = current.filter(|_| !handing_over) {
+            self.flush(live);
         }
+    }
+
+    /// What the window sent and is still kept, as one block, unless Sonic
+    /// is answering or hearing the person: Sonic takes text in as the
+    /// person speaking, so text sent then cuts its answer off. Codex holds
+    /// its own request for an answer the same way while one is under way
+    /// (`RealtimeResponseCreateQueue`).
+    fn flush(&mut self, live: &Live) {
+        if self.answering || self.hearing || self.queued.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.queued).join("\n");
+        self.remember("USER", &text);
+        self.inject(live, &text);
     }
 
     fn inject(&mut self, live: &Live, text: &str) {
@@ -478,6 +494,9 @@ impl Session {
                             {
                                 opening = Some(self.open());
                             }
+                            if next.is_none() {
+                                self.flush(live);
+                            }
                         }
                         // Lost again before a word from its replacement:
                         // ended, however it went.
@@ -564,12 +583,10 @@ impl Session {
             Self::send_mic(live, frame);
         }
         self.hearing = false;
+        self.answering = false;
         self.held.clear();
         self.pending.clear();
-        for text in std::mem::take(&mut self.queued) {
-            self.remember("USER", &text);
-            self.inject(live, &text);
-        }
+        self.flush(live);
     }
 
     fn fail(&mut self, failure: Failure) -> Outcome {
@@ -601,6 +618,11 @@ impl Session {
                     self.hearing = true;
                 }
                 let started = role == "ASSISTANT" && kind == "AUDIO";
+                // An answer's blocks: its planned words and its speech, not
+                // the transcript of what was said that follows them.
+                if role == "ASSISTANT" && (started || stage.as_deref() == Some("SPECULATIVE")) {
+                    self.answering = true;
+                }
                 live.blocks.insert(
                     id.to_owned(),
                     Block {
@@ -658,6 +680,9 @@ impl Session {
                 if stop == "INTERRUPTED" {
                     self.barge_in();
                 }
+                if stop == "TOOL_USE" || stop == "END_TURN" && str_of(body, "type") == "AUDIO" {
+                    self.answering = false;
+                }
                 let Some(block) = live.blocks.remove(id) else {
                     return Spoke::No;
                 };
@@ -689,7 +714,10 @@ impl Session {
                     _ => {}
                 }
             }
-            "completionEnd" => self.release(),
+            "completionEnd" => {
+                self.answering = false;
+                self.release();
+            }
             _ => {}
         }
         Spoke::No
@@ -704,6 +732,7 @@ impl Session {
     }
 
     fn barge_in(&mut self) {
+        self.answering = false;
         let _ = self.audio.to.send(ToAudio::Flush);
         self.meter.flush();
         if self.speaking {
