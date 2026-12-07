@@ -28177,3 +28177,194 @@ fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
     let _ = std::fs::remove_file(&kept);
     let _ = std::fs::remove_file(&path);
 }
+
+/// A lead's turn of notes and the replies it answered them with, no tool
+/// rounds: the prompt, then `count` times a reply of about `reply` bytes in
+/// `family`'s shape and a note steered in after it. The prompt, the notes.
+fn notes_and_replies_turn(
+    db: &mut Database,
+    family: Family,
+    count: usize,
+    reply: usize,
+) -> (i64, Vec<i64>) {
+    let turn = db
+        .begin(
+            "Bob",
+            "lead",
+            "watch the tasks",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let prompt = db.inspect("Bob").unwrap().head.unwrap();
+    let steer = TurnOptions {
+        delivery: Delivery::Steer,
+        ..TurnOptions::default()
+    };
+    let mut notes = Vec::new();
+    for n in 0..count {
+        let words = format!("noted {n} {}", "w".repeat(reply));
+        let item = match family {
+            Family::Responses => assistant(&words),
+            Family::Anthropic => serde_json::to_vec(
+                &json!({"role":"assistant","content":[{"type":"text","text":words}]}),
+            )
+            .unwrap()
+            .into(),
+        };
+        db.append(turn, vec![item], &[], None).unwrap();
+        db.begin(
+            "Bob",
+            &format!("note{n}"),
+            &format!("note {n} from a task"),
+            true,
+            &steer,
+            allow_provider,
+        )
+        .unwrap();
+        let absorbed = db
+            .absorb(
+                turn,
+                None,
+                8 << 20,
+                4096,
+                ContextUsage::default(),
+                false,
+                true,
+            )
+            .unwrap();
+        notes.push(absorbed.outcomes[0].1["node"].as_i64().unwrap());
+    }
+    db.append(turn, vec![assistant("done")], &[], None).unwrap();
+    db.finish(turn, None).unwrap();
+    (prompt, notes)
+}
+
+fn binding_for(family: Family) -> Binding<'static> {
+    Binding {
+        family,
+        compaction_instructions: Some("Summarize."),
+        ..binding()
+    }
+}
+
+#[test]
+fn a_turn_of_notes_and_replies_is_cut_before_a_note_that_follows_a_reply() {
+    // A lead answers each note in words and calls no tool: the turn has no
+    // round start and no two messages in a row, yet a cut may fall before
+    // any note, the prompt kept beside the tail, on either family.
+    for family in [Family::Responses, Family::Anthropic] {
+        let mut db = db();
+        db.create("Bob", Some("/synthetic"), binding_for(family))
+            .unwrap();
+        let (prompt, notes) = notes_and_replies_turn(&mut db, family, 8, 2000);
+        let plan = compaction_plan(&db, "Bob", 5000, 64 << 10, 256)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.pinned, Some(prompt), "{family:?}");
+        assert!(notes.contains(&plan.cut), "{family:?}");
+        let limit = ContextUsage {
+            bytes: 64 << 10,
+            items: 256,
+        };
+        db.compact("Bob", &plan, "summary", None, 0, limit, Value::Null)
+            .unwrap();
+        // The prompt, the notes kept beside it, then the tail from the cut.
+        let window = db.window("Bob", 64 << 10, 256).unwrap().unwrap();
+        assert_eq!(window.ids.first(), Some(&prompt));
+        let at = window.ids.iter().position(|id| *id == plan.cut).unwrap();
+        assert!(window.ids[1..at].iter().all(|id| notes.contains(id)));
+    }
+}
+
+#[test]
+fn catch_up_summarizes_a_long_turn_of_notes_and_replies_in_steps() {
+    // Dec 7: a small turn, then a turn of notes and replies larger than a
+    // step. With no cut inside the long turn, the only step was the small
+    // turn, smaller than the summary written for it, refused at every
+    // boundary. Each step now ends before a note inside the long turn and
+    // installs, with a summary as long as it may be, until the backlog is
+    // caught up.
+    for family in [Family::Responses, Family::Anthropic] {
+        let mut db = db();
+        db.create("Bob", Some("/synthetic"), binding_for(family))
+            .unwrap();
+        converse(&mut db, "Bob", 1);
+        let (_, notes) = notes_and_replies_turn(&mut db, family, 60, 3000);
+        converse(&mut db, "Bob", 2);
+        let limit = ContextUsage {
+            bytes: 256 << 10,
+            items: 4096,
+        };
+        let mut steps = 0;
+        while let Some(plan) = compaction_plan(&db, "Bob", 1, 48 << 10, 4096).unwrap() {
+            assert!(
+                !plan.unread,
+                "{family:?}: the long turn is read, not skipped"
+            );
+            let summary = "s".repeat(plan.summary_bytes);
+            db.compact("Bob", &plan, &summary, None, 48, limit, Value::Null)
+                .unwrap_or_else(|error| panic!("{family:?} step {steps}: {error:?}"));
+            steps += 1;
+            if !plan.catch_up {
+                break;
+            }
+            // A step a turn, as each turn's end takes one.
+            converse(&mut db, "Bob", 10 + steps);
+        }
+        assert!(steps > 2, "{family:?}: {steps}");
+        let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+        assert!(!window.ids.contains(&notes[0]), "{family:?}");
+    }
+}
+
+#[test]
+fn a_summary_is_bounded_by_what_it_replaces() {
+    // A first step over one small turn may write no more than the turn:
+    // any more would make the view bigger, and the install refuse it.
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding_for(Family::Responses))
+        .unwrap();
+    converse(&mut db, "Bob", 1);
+    notes_and_replies_turn(&mut db, Family::Responses, 60, 3000);
+    let plan = compaction_plan(&db, "Bob", 1, 48 << 10, 4096)
+        .unwrap()
+        .unwrap();
+    let span: usize = plan.sizes.iter().map(|size| *size as usize).sum();
+    assert!(
+        plan.summary_bytes <= span,
+        "{} > {span}",
+        plan.summary_bytes
+    );
+}
+
+#[test]
+fn a_summary_that_does_not_shrink_the_view_says_what_was_weighed() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding_for(Family::Responses))
+        .unwrap();
+    for n in 1..=3 {
+        converse(&mut db, "Bob", n);
+    }
+    let plan = compaction_plan(&db, "Bob", 1, 64 << 10, 256)
+        .unwrap()
+        .unwrap();
+    let limit = ContextUsage {
+        bytes: 64 << 10,
+        items: 256,
+    };
+    let error = db
+        .compact("Bob", &plan, &"s".repeat(4096), None, 0, limit, Value::Null)
+        .unwrap_err();
+    assert_eq!(error.code, "compaction_not_smaller");
+    let facts = error.facts.unwrap();
+    assert!(facts["after_bytes"].as_u64() >= facts["before_bytes"].as_u64());
+    assert_eq!(facts["summary_bytes"], 4096);
+    assert_eq!(facts["previous_summary_bytes"], 0);
+    assert_eq!(facts["span_items"], plan.ids.len());
+    for key in ["before_items", "after_items", "span_bytes", "pinned"] {
+        assert!(facts.contains_key(key), "{key}");
+    }
+}
