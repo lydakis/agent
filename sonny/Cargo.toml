@@ -90,7 +90,7 @@ minijinja = { version = "3.1", default-features = false, features = ["builtins",
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 # Checks a workflow agent's structured reply against its schema, as Claude
 # Code checks one; no remote $refs.
-jsonschema = { version = "0.63.2", default-features = false }
+jsonschema = { version = "0.64.1", default-features = false }
 # Checks a release tarball against the release workflow's GitHub build
 # attestation before auto update or `sonny upgrade` takes it, as `gh
 # attestation verify` does, with no GitHub CLI: Sigstore's own Rust verifier,
