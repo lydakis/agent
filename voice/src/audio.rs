@@ -326,6 +326,9 @@ async fn carry(
 ) {
     let mut carried = false;
     let mut tries = 0;
+    // Whether the mic is muted: a leg opened again is told before it
+    // opens the mic, so muted audio never leaves the machine lending it.
+    let mut muted = false;
     // The leg running, or why it didn't start.
     let mut leg: Result<Leg, String> = Ok(leg);
     loop {
@@ -350,7 +353,12 @@ async fn carry(
                     },
                     to = end.from.recv() => match to {
                         // A write that fails is a leg that ended: its read says so.
-                        Some(to) => drop(pipe::write(&mut leg.stdin, &pipe::encode_to(&to)).await),
+                        Some(to) => {
+                            if let ToAudio::Mute(on) = to {
+                                muted = on;
+                            }
+                            drop(pipe::write(&mut leg.stdin, &pipe::encode_to(&to)).await)
+                        }
                         None => return,
                     }
                 }
@@ -377,10 +385,19 @@ async fn carry(
             tokio::select! {
                 () = &mut waited => break,
                 // Speech meanwhile has nowhere to play.
-                to = end.from.recv() => if to.is_none() { return },
+                to = end.from.recv() => match to {
+                    Some(ToAudio::Mute(on)) => muted = on,
+                    Some(_) => {}
+                    None => return,
+                },
             }
         }
         leg = Leg::open(&argv, &opening).map_err(|(_, why)| format!("it didn't start: {why}"));
+        if let Ok(leg) = &mut leg
+            && muted
+        {
+            drop(pipe::write(&mut leg.stdin, &pipe::encode_to(&ToAudio::Mute(true))).await);
+        }
     }
 }
 
@@ -524,6 +541,40 @@ mod tests {
         // Ended without a word, then a link error: opened again each time.
         assert_eq!(next(&mut link).await, FromAudio::Mic(vec![3, 4]));
         drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_leg_opened_again_while_muted_is_told_so_first() {
+        let dir = dir("muted");
+        let mut argv = command(
+            &dir,
+            &[
+                (vec![FromAudio::Mic(vec![1])], false),
+                (vec![FromAudio::Mic(vec![2])], true),
+            ],
+        );
+        // Each run keeps what it was told.
+        argv[2] = argv[2].replace("cat > /dev/null", "cat > told$n");
+        let mut link = AudioLink::spawn_with(&argv, &Opening::default(), &WAITS).unwrap();
+        assert_eq!(next(&mut link).await, FromAudio::Mic(vec![1]));
+        link.to.send(ToAudio::Mute(true)).unwrap();
+        assert_eq!(next(&mut link).await, FromAudio::Mic(vec![2]));
+        drop(link);
+        let told = dir.join("told2");
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while std::fs::read(&told).map_or(true, |told| told.is_empty()) {
+            assert!(
+                std::time::Instant::now() < until,
+                "the new leg was told nothing"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let told = std::fs::read(&told).unwrap();
+        assert_eq!(
+            pipe::read_to(&mut told.as_slice()).await,
+            Some(ToAudio::Mute(true))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
