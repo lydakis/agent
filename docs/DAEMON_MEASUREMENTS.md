@@ -16350,3 +16350,74 @@ page cache dropped before each run.
 0.12.4's: each opens on main, runs, goes down with `store_down.py` and
 opens on its release. It passes. 0.12.3's fixture goes, keeping the last
 two releases'.
+
+## Release 0.12.6 against 0.12.5
+
+0.12.6 is a patch release. It holds every pull request since 0.12.5
+(#1631 to #1633). Neither the protocol (120) nor the schema (125) moves:
+the changes are in `/voice` (#1631, #1633) and in the release fixture and
+these measurements (#1632).
+
+This measures v0.12.5 (5d29652) against v0.12.6 (5726665), with the same
+setup as "Release 0.12.5 against 0.12.4": release builds (glibc) on one
+4-core Linux container, each side built with `cargo build --release
+--locked --bin agent`, then `-p sonny --bin sonny`, in its own worktree and
+target folder; each side its own daemon and Sonny, with its own
+10,000-agent seed; base and head alternated, binaries copied fresh and the
+page cache dropped before each run.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.12.5 | 0.12.6 |
+| --- | ---: | ---: |
+| window start, s | 0.081 / 0.061 / 0.069 / 0.083 / 0.083 / 0.093 | 0.076 / 0.068 / 0.113 / 0.073 / 0.075 / 0.075 |
+| key p99, ms | 1.83 / 1.61 / 1.79 / 1.78 / 1.67 / 1.82 | 1.7 / 1.69 / 1.74 / 1.93 / 1.77 / 3.77 |
+| turn p50, ms | 48.09 / 47.97 / 47.94 / 48.1 / 47.97 / 47.96 | 47.98 / 47.95 / 47.98 / 48.04 / 47.94 / 47.9 |
+| turn p99, ms | 53.08 / 48.79 / 51.34 / 51.62 / 52.46 / 52.95 | 52.62 / 52.41 / 49.07 / 52.35 / 52.15 / 53.36 |
+| idle daemon PSS, MiB | 18.3 / 18.2 / 19.0 / 18.0 / 18.1 / 18.7 | 18.4 / 18.6 / 18.5 / 18.4 / 18.6 / 18.4 |
+| idle window PSS, MiB | 16.5 / 16.3 / 16.2 / 16.0 / 16.3 / 15.8 | 16.3 / 16.3 / 16.4 / 16.3 / 16.5 / 16.3 |
+| idle window wakeups, /s | 4.6 / 4.5 / 4.6 / 4.6 / 4.5 / 4.6 | 4.5 / 4.5 / 4.5 / 4.6 / 4.6 / 4.6 |
+
+- Even. Window start is 82 and 75.5 ms at the median, with overlapping
+  ranges (61 to 93 and 68 to 113 ms). Key p99's medians are 1.8 and
+  1.76 ms (one 0.12.6 round at 3.8 ms). Turns are even.
+- Idle daemon PSS is 18.25 and 18.45 MiB at the median (+0.2 MiB, inside
+  0.12.5's range); idle window PSS 16.25 and 16.3 MiB.
+- Window start is slower on both sides than in 0.12.5's section (48 ms):
+  this container is another machine, so compare within the table only.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.5 | 0.12.6 |
+| --- | ---: | ---: |
+| turns finished | 8152 / 8206 / 8447 / 8401 | 8418 / 8573 / 8532 / 8336 |
+| scripts finished | 978 / 981 / 1022 / 998 | 1014 / 1030 / 1022 / 985 |
+| windows CPU, % | 4.33 / 4.7 / 4.29 / 4.64 | 4.49 / 4.19 / 4.53 / 4.54 |
+| windows PSS, MiB | 155.3 / 155.2 / 155.5 / 155.4 | 155.4 / 156.0 / 155.4 / 155.7 |
+| daemon CPU, % | 133.22 / 134.2 / 133.71 / 134.45 | 131.53 / 134.36 / 134.89 / 135.12 |
+| daemon PSS, MiB | 37.3 / 37.4 / 37.4 / 37.0 | 37.5 / 36.0 / 37.8 / 36.3 |
+| key p50, ms | 1.11 / 1.06 / 1.07 / 1.15 | 1.13 / 1.06 / 0.94 / 1.19 |
+| key p99, ms | 8.07 / 10.11 / 13.81 / 8.46 | 12.15 / 6.19 / 7.78 / 10.07 |
+| window start p50, ms | 17.66 / 18.49 / 15.5 / 16.28 | 17.03 / 18.87 / 16.98 / 16.26 |
+| window start p99, ms | 79.58 / 86.65 / 78.4 / 68.47 | 87.84 / 72.46 / 74.85 / 84.03 |
+
+- Even. Turns finished are 8,304 and 8,475 at the median (+2.1%), with
+  overlapping ranges (8,152 to 8,447 and 8,336 to 8,573); daemon CPU
+  134.0 and 134.6%, daemon PSS 37.35 and 36.9 MiB, windows PSS 155.35 and
+  155.55 MiB.
+- Window start and key times are within noise.
+- This bench opens no `/voice`, the only place 0.12.6 changes what runs.
+  Voice's context is now a short text (1,200 tokens at most) built beside
+  the window, where 0.12.5 built a history of up to 200 KB.
+
+### Store test
+
+`tests/test_release_stores.py` with the 0.12.6 fixture
+(`tests/fixtures/store-v0.12.6.sql`, made from the published daemon) and
+0.12.5's: each opens on main, runs, goes down with `store_down.py` and
+opens on its release. It passes. 0.12.4's fixture goes, keeping the last
+two releases'.
