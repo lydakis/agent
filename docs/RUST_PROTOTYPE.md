@@ -5583,7 +5583,9 @@ round larger than the whole budget cannot be summarized and answers `compaction_
 converges while a step covers more than one round adds. The complete
 summarizer input is byte-bounded including its previous summary and request
 marker and the item count, and the final marker gives the summarizer its
-maximum summary size in UTF-8 bytes. Oversized summaries are rejected above a third of the byte budget
+maximum summary size in characters: half its limit in bytes, since a model
+can aim at characters but not bytes, and Latin, Greek, Cyrillic, Hebrew
+and Arabic letters take at most two bytes. Oversized summaries are rejected above a third of the byte budget
 or 64 KiB, whichever is smaller, and above what the summary replaces: the
 previous summary and the span, less a prompt the view keeps ahead of a cut
 inside its turn, since a larger one would make the view bigger. A span that takes nothing off the view is
