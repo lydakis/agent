@@ -5571,21 +5571,23 @@ first. Each round boundary summarizes the longest run from the previous cut
 whose summarizer request fits the budget, including the previous summary
 and the request marker, and without the thinking blocks such a request
 leaves out: each node sums its lineage's thinking bytes, as it sums its
-bytes (schema 32; nodes stored before count none). The cut moves to the next prompt, or to a round
-inside a turn too large for one step (see [cuts inside a
-turn](#cuts-inside-a-turn)), and the window keeps omitting what is still
+bytes (schema 32; nodes stored before count none). The cut moves to the newest prompt or
+boundary inside a turn the step reaches (see [cuts inside a
+turn](#cuts-inside-a-turn)), whichever leaves the longer step, and the window keeps omitting what is still
 behind it until the steps reach the tail. The `compacted` event says `catch_up`. Finding the oldest
 turns means walking the lineage back from the head, since nodes only point
 to their parents and forks give a node several children. That walk reads
 metadata in pieces of 1,024 nodes, so other bots' reads interleave with it,
-and only rows inside the budget leave SQLite; the newest turn's prompt is
-the running turn's, or, with none running, the first the walk passes. A
+and only rows inside the budget leave SQLite. A
 round larger than the whole budget cannot be summarized and answers `compaction_span_limit`. Catch-up
 converges while a step covers more than one round adds. The complete
 summarizer input is byte-bounded including its previous summary and request
 marker and the item count, and the final marker gives the summarizer its
 maximum summary size in UTF-8 bytes. Oversized summaries are rejected above a third of the byte budget
-or 64 KiB, whichever is smaller; a rejected one is asked for again, in a request
+or 64 KiB, whichever is smaller, and above what the summary replaces: the
+previous summary and the span, less a prompt the view keeps ahead of a cut
+inside its turn, since a larger one would make the view bigger. A span that takes nothing off the view is
+not summarized. A rejected one is asked for again, in a request
 of its own, at half the size it was asked for, for as long as each comes back
 shorter than the one before (each a billed round). At installation, verbatim prompt copies are further bounded so
 they fit alongside the encoded summary within half the byte envelope. The oldest are
@@ -5595,7 +5597,10 @@ later summary covers that turn whole. Original prompts remain available through 
 prefixes are unchanged until the next compaction. A replacement must reduce encoded bytes,
 not increase items, and leave enough room for the active turn with its pinned
 prefix; otherwise `compaction_not_smaller` or `compaction_context_limit` leaves
-the old view intact. Such completed calls are still billed. `compacted` events
+the old view intact, and its `compaction_failed` event says what was weighed:
+`before_bytes`, `before_items`, `after_bytes`, `after_items`,
+`summary_bytes`, `previous_summary_bytes`, `span_bytes`, `span_items` and
+whether the cut was `pinned` inside a turn. Such completed calls are still billed. `compacted` events
 include `context_before`, `context_after`, `input_limit`, `reclaimed_bytes`,
 `reclaimed_items`, `headroom_bytes`, and `headroom_items`. These describe the
 complete logical view since the cut; headroom can be negative during catch-up,
@@ -5726,7 +5731,11 @@ still summarize the long one's rest at a round. A message sent to the turn
 that follows another, a steer or note after the prompt or after another
 such message, is a boundary too, so a turn of many messages and no rounds
 can be split (a lead sent a burst of notes it had not yet answered, Nov 30
-item 8). The newest
+item 8). So is a message that follows the model's reply, words or reasoning
+but not a tool call, so a lead's turn of notes and the replies it answered
+them with can be split too, as Pi cuts at any message but a tool result
+(Dec 7: with no boundary in such a turn, catch-up steps stopped short
+before it, too small for their summary). The newest
 boundary whose tail reaches the keep target wins, whether a prompt, a
 round or a message, so compaction leaves about `compact_keep` percent verbatim however
 the view is split into turns; a turn smaller than that is never cut. The
@@ -5784,11 +5793,10 @@ newest round that follows a result, and the round goes on. When elision
 cannot make room and the bot has no summarizer instructions, or when even
 the newest round cannot fit, the turn ends with `context_limit`. A span that big usually outgrows
 the summarizer's own budget, so the summary is a [catch-up](#compaction)
-step. Catch-up steps end at a prompt, or at a round start inside the newest
-turn, whichever leaves the longer step; a turn older than the newest that
-alone exceeds the budget, for example after the budget was lowered, is cut
-at its rounds too, keeping its prompt, rather than failing with
-`compaction_span_limit`. A step
+step. Catch-up steps end at a prompt, or at a boundary inside any turn,
+whichever leaves the longer step, keeping that turn's prompt, rather than
+stopping short before a turn too large for one step (Dec 7: such a step,
+smaller than its summary, was refused at every boundary). A step
 may leave the view over budget as long as the running turn's prompt and
 newest round still fit beside the new summary; the round then takes
 further steps at the same head until the view fits, a step is skipped, or

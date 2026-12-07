@@ -2843,28 +2843,35 @@ pub struct ElisionPlan {
 enum Part {
     Result,
     Message,
+    /// The model's output that calls a tool, whose result follows it.
+    Call,
+    /// The model's other output: a reply, or its reasoning.
     Output,
 }
 impl Part {
     fn of(item: &[u8]) -> Part {
         if super::context::is_tool_result(item) {
             Part::Result
-        } else if super::context::model_output(item) {
-            Part::Output
-        } else {
+        } else if !super::context::model_output(item) {
             Part::Message
+        } else if super::context::calls_tool(item) {
+            Part::Call
+        } else {
+            Part::Output
         }
     }
     /// Whether a cut may fall at `next`, the item after this one: the
     /// start of a round, after a tool result and not one, so no call is
     /// parted from its result; or a message someone sent the bot after
-    /// another (a steer or note after the prompt or another), so a turn
-    /// of many messages and no rounds can be split.
+    /// another message or after the model's reply (a steer or note after
+    /// the prompt, another note, or the words the model answered with), so
+    /// a turn of notes and replies with no rounds can be split, as Pi cuts
+    /// at any message but a tool result.
     fn starts(self, next: Part) -> bool {
         match self {
             Part::Result => next != Part::Result,
-            Part::Message => next == Part::Message,
-            Part::Output => false,
+            Part::Message | Part::Output => next == Part::Message,
+            Part::Call => false,
         }
     }
 }
@@ -2883,7 +2890,8 @@ pub struct CompactionPlan {
     /// Where the verbatim tail starts, the new context start: a turn's
     /// prompt, or inside a turn a round start, the first item after a tool
     /// result that is not one, a model output or an absorbed steer, or a
-    /// message someone sent the bot that follows another.
+    /// message someone sent the bot that follows another or the model's
+    /// reply.
     pub cut: i64,
     /// For a cut inside a turn, that turn's prompt, sent whole ahead of it.
     pub pinned: Option<i64>,
@@ -2900,6 +2908,8 @@ pub struct CompactionPlan {
     /// A bounded step through a backlog larger than the budget: the span
     /// ends where the next step starts, not at the verbatim tail.
     pub catch_up: bool,
+    /// The most the summary may take: the summarizer's share of its budget,
+    /// and no more than what it replaces ([`Self::replaces`]).
     pub summary_bytes: usize,
     /// The elision floor the span is read under: results through it go to
     /// the summarizer as their stubs, which `sizes` counts.
@@ -2943,6 +2953,20 @@ impl CompactionPlan {
             "[compaction request] Write the summary of the conversation above now, following your instructions. Keep the summary within {summary_bytes} UTF-8 bytes."
         ))?);
         Ok((head, tail))
+    }
+    /// Bound the summary by what it replaces: the previous summary and the
+    /// span, less a prompt the view keeps ahead of a cut inside its turn. A
+    /// summary any larger would make the view bigger, and the install
+    /// refuses it. False when the span takes nothing off the view.
+    fn replaces(&mut self) -> bool {
+        let kept = self
+            .pinned
+            .and_then(|prompt| self.ids.iter().position(|id| *id == prompt))
+            .map_or(0, |index| self.sizes[index] as usize);
+        let replaced = self.previous_summary.as_ref().map_or(0, String::len)
+            + self.sizes.iter().map(|size| *size as usize).sum::<usize>();
+        self.summary_bytes = self.summary_bytes.min(replaced.saturating_sub(kept));
+        self.summary_bytes > 0
     }
     /// The request that turns a copy of the bot's call into a summary
     /// request, with its leading comma: the client's instructions travel
@@ -2991,9 +3015,6 @@ pub struct CatchUp {
     elision: (i64, i64),
     /// A previous cut inside a turn: that turn's prompt and ordinal.
     partial: Option<(i64, i64)>,
-    /// The depth of the newest prompt on the lineage: the running turn's,
-    /// or the first the walk passes.
-    newest_prompt: Option<i64>,
     /// Verbatim tail byte/item targets, then input byte/item limits.
     bounds: (i64, i64, i64, i64),
     /// Where the next piece starts, and the child it continues from.
@@ -8686,7 +8707,8 @@ impl Database {
     /// span since the previous compaction, keep the newest whole turns that
     /// reach either the byte or item tail target, and summarize everything older,
     /// back to the previous cut. Returns nothing when no whole older turn
-    /// exists to summarize. A span larger than the budget is caught up
+    /// exists to summarize, or when the span takes nothing off the view
+    /// ([`CompactionPlan::replaces`]). A span larger than the budget is caught up
     /// oldest first instead: this returns the walk to take in pieces with
     /// `catch_up_piece`, and `catch_up_plan` chooses from it.
     ///
@@ -8782,7 +8804,6 @@ impl Database {
                 totals,
                 elision: (elided, saved),
                 partial,
-                newest_prompt: self.running_prompt_depth(&bot)?,
                 bounds: (keep_bytes, keep_items, max_bytes, max_items),
                 next: Some((head, None, None)),
                 rows: Vec::new(),
@@ -8840,9 +8861,10 @@ impl Database {
         // the first item after a tool result that is not one, a model output
         // or an absorbed steer, so no call is parted from its result and a
         // steer is kept whole; or a message someone sent the bot that
-        // follows another, so a turn of many messages and no rounds can be
-        // split. A turn that follows a long one can so still summarize the
-        // long one's rest. Only items near the boundary are read.
+        // follows another or the model's reply, so a turn of notes and
+        // replies with no rounds can be split. A turn that follows a long one
+        // can so still summarize the long one's rest. Only items near the
+        // boundary are read.
         let mut item =
             self.conn
                 .prepare_cached(concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"))?;
@@ -8938,7 +8960,6 @@ impl Database {
                 totals,
                 elision: (elided, saved),
                 partial,
-                newest_prompt: self.running_prompt_depth(&bot)?,
                 bounds: (keep_bytes, keep_items, max_bytes, max_items),
                 next: Some((head, None, None)),
                 rows: Vec::new(),
@@ -8946,19 +8967,7 @@ impl Database {
                 beyond: None,
             })));
         }
-        Ok(Some(Planning::Plan(plan)))
-    }
-    /// The depth of the running turn's prompt, which a catch-up walk would
-    /// otherwise find by passing every prompt back to it.
-    fn running_prompt_depth(&self, bot: &Bot) -> Result<Option<i64>> {
-        let Some(turn) = bot.running_turn else {
-            return Ok(None);
-        };
-        Ok(self
-            .conn
-            .prepare_cached("SELECT depth FROM nodes WHERE turn=?")?
-            .query_row([turn], |r| r.get(0))
-            .optional()?)
+        Ok(plan.replaces().then_some(Planning::Plan(plan)))
     }
     /// One piece of a catch-up walk: at most `limit` nodes further back
     /// along the head's lineage toward the previous cut, reading node
@@ -8973,10 +8982,10 @@ impl Database {
         let (elided, saved) = walk.elision;
         // Each row carries its child on the lineage, so cutting at a prompt
         // child needs no parent lookup: the span ends at this row. Only rows
-        // inside the budget, the piece's oldest row, and, until the newest
-        // prompt is found or throughout a stubbed walk, prompts leave
-        // SQLite; a stubbed walk keeps the oldest past the budget. The budget holds bytes as the summarizer is sent them,
-        // without thinking.
+        // inside the budget, the piece's oldest row, and, throughout a
+        // stubbed walk, prompts leave SQLite; a stubbed walk keeps the
+        // oldest past the budget. The budget holds bytes as the summarizer
+        // is sent them, without thinking.
         let mut statement = self.conn.prepare_cached(
             "WITH RECURSIVE chain(id,parent,depth,total_bytes,turn_seq,child,child_seq,k,total_thinking,pictured) AS (
                 SELECT id,parent,depth,total_bytes-MIN(total_elided,?9),turn_seq,?3,?4,1,total_thinking,
@@ -9006,7 +9015,7 @@ impl Database {
             max_total,
             max_depth,
             saved,
-            walk.newest_prompt.is_none() || walk.stubbed,
+            walk.stubbed,
             elided
         ])?;
         let mut last: Option<(i64, i64, Option<i64>, Option<i64>)> = None;
@@ -9033,9 +9042,6 @@ impl Database {
             {
                 walk.beyond = Some(row);
             }
-            if seq.is_some() && walk.newest_prompt.is_none_or(|newest| depth > newest) {
-                walk.newest_prompt = Some(depth);
-            }
             if last.is_none_or(|(_, oldest, _, _)| depth < oldest) {
                 last = Some((id, depth, parent, seq));
             }
@@ -9051,14 +9057,14 @@ impl Database {
     /// Choose a finished catch-up walk's step: the longest run from the
     /// previous cut whose summarizer request, previous summary included,
     /// fits the budget and leaves the tail targets verbatim, cut at the next
-    /// prompt or, inside the newest turn, at the next round that follows a
-    /// tool result or message that follows another. A turn older than the
-    /// newest that alone exceeds the budget is cut at one too. As in Pi, the
-    /// tail targets are aims, not limits: when no end leaves them, the
-    /// shortest run that fits is taken, which keeps the most. Refused with
-    /// `compaction_span_limit` when no end fits; the caller then plans a
-    /// stubbed walk, in which the part of a turn past the budget goes
-    /// unread, up to the next prompt.
+    /// prompt or, inside any turn, at the next round that follows a tool
+    /// result, or a message that follows another or the model's reply. As
+    /// in Pi, the tail targets are aims, not limits: when no end leaves
+    /// them, the shortest run that fits is taken, which keeps the most.
+    /// Refused with `compaction_span_limit` when no end fits; the caller
+    /// then plans a stubbed walk, in which the part of a turn past the
+    /// budget goes unread, up to the next prompt. Nothing when the step
+    /// takes nothing off the view ([`CompactionPlan::replaces`]).
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
         let bot = self.inspect(name)?;
         if walk.next.is_some() || bot.head != Some(walk.head) {
@@ -9068,7 +9074,6 @@ impl Database {
             totals: (head_total, before, depth_before, thinking_before),
             elision: (elided, _),
             partial,
-            newest_prompt,
             bounds: (keep_bytes, keep_items, max_bytes, max_items),
             mut rows,
             stubbed,
@@ -9101,9 +9106,6 @@ impl Database {
         // The rest of a turn a previous cut split may end a step alone.
         let first_prompt = rows.iter().position(|row| row.3.is_some());
         let prompted = |index: usize| partial.is_some() || first_prompt.is_some_and(|p| p <= index);
-        // The newest turn: after the newest prompt, or all of it when the
-        // previous cut split that turn and no later prompt followed.
-        let newest_depth = newest_prompt.unwrap_or(depth_before);
         let fit = |span_bytes: i64, span_items: i64| {
             rows.iter()
                 .take_while(|(_, depth, total, .., thinking, _)| {
@@ -9128,34 +9130,29 @@ impl Database {
             Ok(item.query_row([id], |r| Ok(Part::of(r.get_ref(0)?.as_blob()?)))?)
         };
         // The longest step that keeps the tail, newest end first, else the
-        // shortest that does not: a prompt child, or a round start or a
-        // message after another inside the newest turn; failing both, one
-        // inside the oldest turn, which alone exceeds the budget. Only items
-        // at candidate ends are read.
+        // shortest that does not: a prompt child, or, inside any turn, a
+        // round start or a message after another or after a reply. Only items at candidate ends are read.
         let mut end = None;
         'search: for (ends, newest_first) in [(kept, true), (fits - kept, false)] {
-            for any_turn in [false, true] {
-                for step in 0..ends {
-                    let index = if newest_first {
-                        kept - 1 - step
-                    } else {
-                        kept + step
-                    };
-                    let (id, depth, _, _, child, child_seq, ..) = rows[index];
-                    if !prompted(index) {
-                        continue;
-                    }
-                    if child_seq.is_some() {
-                        end = Some((index, false));
-                        break 'search;
-                    }
-                    if let Some(child) = child
-                        && (any_turn || depth > newest_depth)
-                        && kind(id)?.starts(kind(child)?)
-                    {
-                        end = Some((index, true));
-                        break 'search;
-                    }
+            for step in 0..ends {
+                let index = if newest_first {
+                    kept - 1 - step
+                } else {
+                    kept + step
+                };
+                let (id, _, _, _, child, child_seq, ..) = rows[index];
+                if !prompted(index) {
+                    continue;
+                }
+                if child_seq.is_some() {
+                    end = Some((index, false));
+                    break 'search;
+                }
+                if let Some(child) = child
+                    && kind(id)?.starts(kind(child)?)
+                {
+                    end = Some((index, true));
+                    break 'search;
                 }
             }
         }
@@ -9223,11 +9220,12 @@ impl Database {
             plan.pinned = Some(prompt);
             plan.covered = (plan.covered.0.min(turn), turn);
         }
-        Ok(Some(plan))
+        Ok(plan.replaces().then_some(plan))
     }
     /// The newest place a cut inside a turn may fall, walking back from
     /// `head` no further than `stop`: the start of a round that follows a
-    /// tool result, or a message that follows another ([`Part::starts`]).
+    /// tool result, or a message that follows another or the model's reply
+    /// ([`Part::starts`]).
     /// Rounds are short, so the walk reads a few items.
     fn newest_round(&self, head: i64, stop: i64) -> Result<Option<i64>> {
         let mut node = self.conn.prepare_cached(concat!(
@@ -9484,17 +9482,31 @@ impl Database {
             let fits = smaller
                 && self.active_turn_fits(&bot, plan, &pins, &candidate, after, input_limit)?;
             if fits || pins.is_empty() {
+                // What a refusal weighed, so its event shows why.
+                let sizes = || {
+                    json!({
+                        "before_bytes": before.bytes, "before_items": before.items,
+                        "after_bytes": after.bytes, "after_items": after.items,
+                        "summary_bytes": summary.len(),
+                        "previous_summary_bytes": plan.previous_summary.as_ref().map_or(0, String::len),
+                        "span_bytes": plan.sizes.iter().map(|size| *size as u64).sum::<u64>(),
+                        "span_items": plan.ids.len(),
+                        "pinned": plan.pinned.is_some(),
+                    })
+                };
                 if !smaller {
-                    return fail_with(
+                    return Err(Error::with(
                         "compaction_not_smaller",
                         "the summary, retained prompts and omission listing did not reduce the context view",
-                    );
+                    )
+                    .facts(sizes()));
                 }
                 if !fits {
-                    return fail_with(
+                    return Err(Error::with(
                         "compaction_context_limit",
                         "the new pinned prefix leaves insufficient room for the active turn",
-                    );
+                    )
+                    .facts(sizes()));
                 }
                 break after;
             }

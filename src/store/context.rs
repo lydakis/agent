@@ -727,6 +727,34 @@ pub fn is_message(item: &[u8]) -> bool {
     !model_output(item) && !is_tool_result(item)
 }
 
+/// Whether a stored item of the model's output calls a tool whose result
+/// follows it: a Responses call, or an assistant message with a `tool_use`
+/// block. A server tool's call carries its own result.
+pub fn calls_tool(item: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Item<'a> {
+        #[serde(borrow, rename = "type")]
+        kind: Option<std::borrow::Cow<'a, str>>,
+        #[serde(borrow)]
+        content: Option<&'a serde_json::value::RawValue>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Block<'a> {
+        #[serde(borrow, rename = "type")]
+        kind: std::borrow::Cow<'a, str>,
+    }
+    let Ok(item) = serde_json::from_slice::<Item<'_>>(item) else {
+        return false;
+    };
+    matches!(
+        item.kind.as_deref(),
+        Some("function_call" | "custom_tool_call")
+    ) || item
+        .content
+        .and_then(|c| serde_json::from_str::<Vec<Block<'_>>>(c.get()).ok())
+        .is_some_and(|blocks| blocks.iter().any(|b| b.kind == "tool_use"))
+}
+
 /// Whether a stored item is the model's own output, as opposed to a user
 /// message or a tool result.
 pub fn model_output(item: &[u8]) -> bool {
@@ -849,6 +877,27 @@ pub fn pinned_item(family: Family, text: &str, hour: bool) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::codec::Image;
+
+    #[test]
+    fn only_a_call_that_awaits_its_result_calls_a_tool() {
+        // Responses: a function or custom tool call; a reply, reasoning or
+        // a server tool's call carrying its own result does not.
+        assert!(calls_tool(
+            br#"{"type":"function_call","call_id":"c","name":"exec","arguments":"{}"}"#
+        ));
+        assert!(calls_tool(
+            br#"{"type":"custom_tool_call","call_id":"c","name":"apply_patch","input":""}"#
+        ));
+        assert!(!calls_tool(br#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}"#));
+        assert!(!calls_tool(br#"{"type":"reasoning","summary":[]}"#));
+        assert!(!calls_tool(
+            br#"{"type":"web_search_call","status":"completed"}"#
+        ));
+        // Messages: an assistant turn with a tool_use block, beside words
+        // or thinking; words alone do not.
+        assert!(calls_tool(br#"{"role":"assistant","content":[{"type":"text","text":"reading"},{"type":"tool_use","id":"t","name":"read","input":{}}]}"#));
+        assert!(!calls_tool(br#"{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":"s"},{"type":"text","text":"done"}]}"#));
+    }
 
     #[test]
     fn a_declined_request_s_additions_become_notes_of_their_own_length() {
