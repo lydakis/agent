@@ -286,6 +286,11 @@ impl Session {
         futures_util::future::join_all(waits).await;
     }
 
+    /// Closes a connection never used, beside the session.
+    fn let_go(live: Live) {
+        tokio::spawn(Self::finish([Some(live), None, None]));
+    }
+
     fn close(live: &Live) {
         for event in events::close(&live.prompt, &live.audio) {
             live.conn.send(&event);
@@ -313,6 +318,8 @@ impl Session {
         // Sonic is asked for nothing until the mic is heard from, so a
         // machine with no mic never opens a session there.
         let mut opening = None;
+        // The connection opening was told a background since replaced.
+        let mut stale_opening = false;
         let mut heard_mic = false;
         // The system asking the person for the mic: the voice waits on
         // their answer for as long as it takes, and the mic's first word
@@ -336,6 +343,11 @@ impl Session {
                         Err(_) => return self.fail(Failure::new("network", "the connection was dropped")),
                     };
                     let live = self.ready(conn);
+                    if std::mem::take(&mut stale_opening) {
+                        Self::let_go(live);
+                        opening = Some(self.open());
+                        continue;
+                    }
                     if current.is_none() {
                         // The first connection, one after a loss, or one
                         // for the agent the window went to, takes over at
@@ -367,12 +379,18 @@ impl Session {
                     // text. Sonic takes its system prompt only as a
                     // connection starts, so the next one is opened now and
                     // takes over as a continuation does, at the first quiet
-                    // moment.
+                    // moment. One opened or opening ahead was told the
+                    // background before, so it is let go.
                     FromWindow::Name { name, context } => {
                         self.start.context = context;
                         self.queued.push(crate::frames::window_line(&name));
-                        if current.is_some() && next.is_none() && opening.is_none() {
-                            opening = Some(self.open());
+                        if let Some(stale) = next.take() {
+                            Self::let_go(stale);
+                        }
+                        match opening.is_some() {
+                            true => stale_opening = true,
+                            false if current.is_some() => opening = Some(self.open()),
+                            false => {}
                         }
                     }
                     FromWindow::ToolResult { id, content } => {

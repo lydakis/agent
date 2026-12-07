@@ -50167,6 +50167,15 @@ mod tests {
         );
         assert!(context.len() <= 1_200 * 4 + 300);
         assert_eq!(voice::context(&entries[..1]), "");
+        // A worker's task, from the lead that started it, starts the
+        // first turn.
+        let context = voice::context(&[entries[2].clone(), entries[5].clone()]);
+        assert!(
+            context.ends_with(
+                "### Latest turn\nUser:\nMessage from shop.fix:\nDone.\n\nAssistant:\nDeployed.\n</startup_context>"
+            ),
+            "{context}"
+        );
     }
 
     #[tokio::test]

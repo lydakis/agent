@@ -521,9 +521,14 @@ pub fn context(entries: &[Value]) -> String {
                     turn.0.push(text);
                 }
                 // Another sender's words join the turn they come in, as
-                // Codex's messages from other agents do.
-                (Some("user"), Some(from)) if started => {
-                    turn.1.push(format!("Message from {from}:\n{text}"));
+                // Codex's messages from other agents do, or start the
+                // first, as the lead's task for a worker it started.
+                (Some("user"), Some(from)) => {
+                    let side = match started {
+                        true => &mut turn.1,
+                        false => &mut turn.0,
+                    };
+                    side.push(format!("Message from {from}:\n{text}"));
                 }
                 (Some("assistant"), _) if started => turn.1.push(text),
                 _ => {}

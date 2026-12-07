@@ -740,11 +740,31 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     // and that agent's conversation, its history the talk so far, and the
     // voice model is told who it talks with now, as the window's text is
     // told.
-    let name = FromWindow::Name {
-        name: "reviewer".into(),
-        context: "<startup_context>Review the diff.</startup_context>".into(),
+    // Gone on to another before that connection opened, it is let go
+    // unused, told the background before, and the next is told this one.
+    let name = |name: &str, context: &str| FromWindow::Name {
+        name: name.into(),
+        context: format!("<startup_context>{context}</startup_context>"),
     };
-    run.window.send(name).unwrap();
+    run.window.send(name("builder", "Build it.")).unwrap();
+    run.window
+        .send(name("reviewer", "Review the diff."))
+        .unwrap();
+    let mut stale = mock.take().await;
+    let mut events = Vec::new();
+    while events
+        .last()
+        .is_none_or(|event| kind(event) != "sessionEnd")
+    {
+        events.push(stale.next().await);
+    }
+    assert!(
+        events[3]["event"]["textInput"]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("<startup_context>Build it.</startup_context>")
+    );
+    assert!(events.iter().all(|event| kind(event) != "audioInput"));
     let mut third = mock.take().await;
     let events = setup(&mut third).await;
     assert_eq!(
@@ -761,6 +781,13 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     let start = third.next_not_audio().await;
     assert_eq!(start["event"]["contentStart"]["role"], "USER");
     assert_eq!(start["event"]["contentStart"]["interactive"], true);
+    assert_eq!(
+        third.next_not_audio().await["event"]["textInput"]["content"],
+        "[window] builder"
+    );
+    for _ in 0..2 {
+        third.next_not_audio().await;
+    }
     assert_eq!(
         third.next_not_audio().await["event"]["textInput"]["content"],
         "[window] reviewer"
