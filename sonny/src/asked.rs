@@ -466,6 +466,7 @@ fn stands(found: &Found) -> String {
     match &found.state {
         State::Open => "open".into(),
         State::Answered(answer) => format!("answered: {answer}"),
+        State::InLine(answer) => format!("answered, not read yet: {answer}"),
         State::Recorded { option, note } => {
             let going = option.and_then(label).map(|l| format!(", going with {l}"));
             format!(
@@ -544,6 +545,7 @@ fn to_json(found: &Found) -> Value {
     let (state, detail) = match &found.state {
         State::Open => ("open", json!({})),
         State::Answered(answer) => ("answered", json!({"answer": answer})),
+        State::InLine(answer) => ("answered", json!({"answer": answer, "unread": true})),
         State::Recorded { option, note } => (
             "answered",
             json!({"in_their_words": true, "option": option.map(|o| o + 1), "note": note}),

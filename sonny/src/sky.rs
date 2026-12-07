@@ -58,6 +58,8 @@ const LIVE: &[&str] = &[
     "lifted_ended",
     "configured",
     "closed",
+    // An answer waiting in line taken back: its question is open again.
+    "message_ended",
     // An answer or close the ask backfill writes apart from any message;
     // goes with `asks::RELATED`.
     "related",
@@ -3606,8 +3608,8 @@ impl View {
             && !self.agents[at].waits.unsure(name)
         {
             let running = self.agents[at].running.is_some();
-            let ask = seen.open(self.agents[at].closed, running);
-            self.agents[at].waits.asked(name, ask);
+            let closed = self.agents[at].closed;
+            self.agents[at].waits.seen(name, seen, closed, running);
         }
     }
 

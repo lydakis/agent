@@ -4629,7 +4629,11 @@ of the history, written one of three ways:
   when a turn takes it in (as its turn's prompt, a steer, or an attached
   message), not before: a message still in line relates nothing yet.
   Retrying the submit with a different `relates_to` is
-  `idempotency_conflict` with `field: "relates_to"`.
+  `idempotency_conflict` with `field: "relates_to"`. From protocol 121 the
+  message's own `relates_to`, as `submit` was given it, comes back with it:
+  in its `queued`, `attached`, `accepted` and `steered` events and in its
+  `messages` row. So a client reading the line sees what a message in it
+  will relate once a turn takes it, such as an answer still unread.
 - `tool_result` or `step_result` with `relates_to`: what the call (or
   step) says, at the node of the model's call it answers (a command's call
   of a declared tool, at the call that launched the command). With no

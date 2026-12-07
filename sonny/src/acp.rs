@@ -3470,6 +3470,14 @@ async fn read_open_asks(client: &Client, bot: &str, upto: i64, one: bool) -> Vec
     })
     .await;
     open.reverse();
+    // One whose answer waits in the agent's line is answered already. A
+    // task asked whether it has one has nothing in line.
+    if !one
+        && !open.is_empty()
+        && let Ok(in_line) = asks::in_line(client, bot).await
+    {
+        open.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
+    }
     open
 }
 
@@ -4729,6 +4737,10 @@ mod tests {
             let client = crate::tests::daemon_answering(move |request| {
                 if let Some(read) = crate::tests::history_read(&history, request) {
                     return read;
+                }
+                // Nothing waits in the agent's line.
+                if request["op"] == "messages" {
+                    return json!({"messages": [], "next_after": null});
                 }
                 let mut seen = seen.lock().unwrap();
                 let again =

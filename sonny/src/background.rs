@@ -848,6 +848,9 @@ pub struct View {
     /// The tasks as `/status` last read them, whose agents a follow's
     /// page lists.
     tasks: Arc<Vec<crate::status::Task>>,
+    /// The questions answered and not read yet, by agent and call, whose
+    /// reminders are not listed: answered, a question's reminder goes.
+    answered: Vec<(String, String)>,
     /// What the open follow's page says beyond its settings.
     follow: Follow,
     /// When the open automation's page says it runs next, in seconds.
@@ -1269,6 +1272,7 @@ impl View {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),
@@ -1456,6 +1460,7 @@ impl View {
             &self.turns,
             &self.scope,
         );
+        items.retain(|item| !self.answers(item));
         items.sort_by_key(|item| (item.failed.is_none(), item.kind != Kind::Trigger));
         self.items = items;
         let at = picked
@@ -1555,6 +1560,27 @@ impl View {
     /// The tasks as `/status` read them now.
     pub fn set_tasks(&mut self, tasks: &Arc<Vec<crate::status::Task>>) {
         self.tasks = tasks.clone();
+    }
+
+    /// The questions answered and not read yet, by agent and call, as
+    /// the window hears them now.
+    pub fn set_answered(&mut self, answered: Vec<(String, String)>) {
+        self.answered = answered;
+        let items = std::mem::take(&mut self.items);
+        self.items = items
+            .into_iter()
+            .filter(|item| !self.answers(item))
+            .collect();
+        self.selected = self.selected.min(self.rows().saturating_sub(1));
+    }
+
+    /// Whether `item` is the reminder of a question answered, not read
+    /// yet.
+    fn answers(&self, item: &Item) -> bool {
+        (item.reminder.as_ref()).is_some_and(|reminder| {
+            (self.answered.iter())
+                .any(|(bot, call)| *bot == reminder.asker && *call == reminder.call)
+        })
     }
 
     /// The follow whose page is open, and whom it is for.
@@ -3599,6 +3625,7 @@ pub(crate) mod tests {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),
@@ -4705,6 +4732,7 @@ pub(crate) mod tests {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),
@@ -4790,6 +4818,7 @@ pub(crate) mod tests {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),
@@ -4853,6 +4882,18 @@ pub(crate) mod tests {
         assert_eq!(
             view.page.as_ref().unwrap().links[0].3,
             Target::Agent("calc.halves".into())
+        );
+        // Answered, its answer not read yet: the reminder is not listed,
+        // as the question is open nowhere. Another agent's call is not it.
+        view.page = None;
+        view.set_answered(vec![("calc.other".into(), "toolu_a11".into())]);
+        assert_eq!(view.items.len(), 1);
+        view.set_answered(vec![("calc.halves".into(), "toolu_a11".into())]);
+        assert!(view.items.is_empty());
+        let lines: Vec<String> = (view.card(100).0.iter()).map(|l| l.to_string()).collect();
+        assert!(
+            !lines.iter().any(|l| l.contains("question from")),
+            "{lines:?}"
         );
     }
 
@@ -5188,6 +5229,7 @@ pub(crate) mod tests {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),
@@ -5402,6 +5444,7 @@ pub(crate) mod tests {
             notice: None,
             page: None,
             tasks: Arc::default(),
+            answered: Vec::new(),
             follow: Follow::default(),
             next_run: None,
             source: SourcePage::default(),

@@ -11214,6 +11214,10 @@ impl Database {
             );
             (if attach { "attached" } else { "queued" }, data)
         };
+        // Its event says what it relates to, as `submit` was given it.
+        if let Some(to) = &options.relates_to {
+            data["relates_to"] = to.echoed();
+        }
         // A steer that joins a running turn on another model, effort or
         // speed makes them the bot's own, as Codex keeps a turn's settings:
         // kept as a `configure` sent now would be, so the turn running
@@ -11376,6 +11380,7 @@ impl Database {
         let mut data = json!({"request_id":request_id,"workspace":workspace,"model":model,
             "effort":effort,"speed":turn_speed(speed, &bot)});
         let node = start_locked(&tx, &bot, turn, &prompt, &mut data, false)?;
+        relations::echo(&tx, turn, &mut data)?;
         let cursor = message_event(&tx, &name, Some(turn), Some(turn), "accepted", data.clone())?;
         if let Some(node) = node {
             relations::taken(&tx, &name, turn, turn, node)?;
@@ -11896,6 +11901,7 @@ impl Database {
             // `accepted` does for a turn's first.
             let mut data = json!({"message":steer,"node":id});
             keep_sender(&tx, steer, id, &mut data)?;
+            relations::echo(&tx, steer, &mut data)?;
             let cursor = message_event(
                 &tx,
                 &bot.name,
@@ -21016,8 +21022,9 @@ impl Database {
                     CASE WHEN r.id IS NULL THEN COALESCE(m.reasoning,b.reasoning)
                          ELSE COALESCE(r.reasoning,CASE WHEN r.bot_model IS NULL THEN b.reasoning
                             ELSE r.bot_reasoning END) END,
-                    COALESCE(r.workspace,m.workspace){text}
-             FROM {MESSAGE_FROM} LEFT JOIN turns r ON r.id=m.turn {PREVIEW_NODE}{text_node}
+                    COALESCE(r.workspace,m.workspace),rel.kind,rel.node,rel.call_id,rel.body{text}
+             FROM {MESSAGE_FROM} LEFT JOIN turns r ON r.id=m.turn {PREVIEW_NODE}
+                LEFT JOIN relations rel ON rel.message=m.id{text_node}
              WHERE {bots} AND m.id>?2 AND m.id<?3 {line}{kinds} ORDER BY m.id {order} LIMIT ?4"
         ))?;
         let mut rows = statement.query(params![bot, low, high, (limit + 1) as i64])?;
@@ -21045,9 +21052,19 @@ impl Database {
             message["effort"] = json!(r.get::<_, Option<String>>(at + 10)?);
             // The folder it runs in once taken in, else the one it named.
             message["workspace"] = json!(r.get::<_, Option<String>>(at + 11)?);
+            // What it relates to, as `submit` was given it.
+            if let Some(kind) = r.get::<_, Option<String>>(at + 12)? {
+                let to = RelatesTo {
+                    kind,
+                    node: r.get(at + 13)?,
+                    call_id: r.get(at + 14)?,
+                    body: r.get(at + 15)?,
+                };
+                message["relates_to"] = to.echoed();
+            }
             if words {
                 let budget = crate::output::MAX_EVENT / 2;
-                let mut text = r.get::<_, Option<String>>(at + 12)?.unwrap_or_default();
+                let mut text = r.get::<_, Option<String>>(at + 16)?.unwrap_or_default();
                 message["text"] = json!(text);
                 let mut size = crate::output::encoded_len(&message)? + 1;
                 // A message too large for any page on its own (its words

@@ -81,12 +81,14 @@ pub const WIDE: [&str; 10] = [
 /// The kinds of event an agent that waits on the person is followed for as
 /// well, which [`needs::Needs::event`] reads: its calls ending or decided,
 /// which let a held call go or take a question's answer, the person's
-/// words, and its turn's end.
-pub const NARROW: [&str; 5] = [
+/// words, an answer waiting in its line or taken back, and its turn's end.
+pub const NARROW: [&str; 7] = [
     "tool_completed",
     "step_decided",
     "accepted",
     "steered",
+    "queued",
+    "message_ended",
     "turn_finished",
 ];
 
@@ -848,7 +850,11 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
     // The agents followed narrowly, and whether each has waited since:
     // those that wait now, and those whose turn runs, to its end.
     let mut narrow: HashMap<String, bool> = HashMap::new();
-    let waiting: Vec<String> = needs.waiting().map(str::to_owned).collect();
+    // Those whose questions are answered in line wait on their line.
+    let waiting: Vec<String> = (needs.waiting())
+        .chain(needs.answered_in_line())
+        .map(str::to_owned)
+        .collect();
     for (bot, waited) in (waiting.into_iter().map(|bot| (bot, true)))
         .chain(running.into_iter().map(|bot| (bot, false)))
     {
@@ -1023,7 +1029,9 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
 /// when its turn ends (the person's words went past its question).
 fn done_with(narrow: &HashMap<String, bool>, needs: &needs::Needs) -> bool {
     !narrow.is_empty()
-        && (narrow.iter()).all(|(bot, waited)| *waited && !needs.waits(bot) && !needs.unsure(bot))
+        && (narrow.iter()).all(|(bot, waited)| {
+            *waited && !needs.waits(bot) && !needs.answering(bot) && !needs.unsure(bot)
+        })
 }
 
 /// A connection of its own following every agent for [`WIDE`], from

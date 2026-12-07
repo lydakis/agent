@@ -35,6 +35,34 @@ pub struct RelatesTo {
     pub body: Option<String>,
 }
 
+impl RelatesTo {
+    /// The relation as `submit` was given it, which a message's events
+    /// and its `messages` row give back as its `relates_to`.
+    pub(super) fn echoed(&self) -> Value {
+        let mut relation = json!({"kind": self.kind});
+        if let Some(node) = self.node {
+            relation["target"] = json!({"node": node});
+            if let Some(call_id) = &self.call_id {
+                relation["target"]["call_id"] = json!(call_id);
+            }
+        }
+        if let Some(body) = (self.body.as_deref()).and_then(|body| serde_json::from_str(body).ok())
+        {
+            relation["body"] = body;
+        }
+        relation
+    }
+}
+
+/// Gives `data`, an event of message `message`, the `relates_to` it was
+/// sent with, if any.
+pub(super) fn echo(conn: &Connection, message: i64, data: &mut Value) -> Result<()> {
+    if let Some(to) = kept(conn, message)? {
+        data["relates_to"] = to.echoed();
+    }
+    Ok(())
+}
+
 /// The columns a relation is read by, in this order, for [`view`].
 const RELATION: &str = "id,kind,node,call_id,at,body,author,written_ms";
 
