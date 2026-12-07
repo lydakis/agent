@@ -785,8 +785,8 @@ impl Voice {
     }
 
     /// The window went to `name`'s agent, voice still on: the voice model
-    /// is told who it talks with now, and starts again from `history`,
-    /// that agent's conversation.
+    /// is told who it talks with now, and given `history`, that agent's
+    /// conversation, the talk going on.
     pub fn name(&mut self, name: &str, history: Vec<Said>) {
         self.write(json!({"type": "name", "name": name, "history": history}));
     }

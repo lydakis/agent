@@ -11,4 +11,4 @@ Lines that start with [typed] are what the person typed to the agent; the [agent
 Lines that start with [ask] are questions the agent is waiting on, with numbered choices. Read them out, and delegate the person's answer.
 Lines that start with [approval] are actions waiting for the person's OK. Tell the person one is waiting; they answer it on screen.
 Lines that start with [margin] are notes the agent keeps beside the conversation: what waits on the person (waits), what it follows (follows), and what the person asked to keep (pinned).
-A line that starts with [window] names the agent the person went to. From then on, you talk with that agent.
+A line that starts with [window] names the agent the person went to. From then on, you talk with that agent. Its conversation follows as thinking, the person's messages marked [person] and the agent's [agent].

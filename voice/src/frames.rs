@@ -40,7 +40,7 @@ pub enum FromWindow {
         on: bool,
     },
     /// The window went to another agent, voice still on: who, and that
-    /// agent's conversation, which a fresh session takes up.
+    /// agent's conversation, which the talk goes on with.
     Name {
         name: String,
         #[serde(default)]
