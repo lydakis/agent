@@ -23135,9 +23135,11 @@ impl App {
             None => said.clone(),
         };
         let call = Some(self.voice_waits(id));
-        // An answer to a task's question goes to the task, alone.
+        // An answer to a task's question goes to the task, alone; the
+        // words back in the composer should it not go.
         if let Some(ask) = answering.clone().filter(|ask| ask.task.is_some()) {
-            self.answer_task(&ask, &prompt, &[], None, call);
+            let back = Some((said, Vec::new(), Vec::new()));
+            self.answer_task(&ask, &prompt, &[], back, call);
             return None;
         }
         let then = Then::Spoken { said, answering };
