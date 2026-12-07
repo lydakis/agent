@@ -47,11 +47,17 @@ fn keep(home: &Path, text: &str) {
 /// The signature-checking server on a free port, logging each request to
 /// `home/signed`: it, and its URL.
 fn server(home: &Path) -> (Child, String) {
+    serving(home, &[])
+}
+
+/// The server, with `env` beside.
+fn serving(home: &Path, env: &[(&str, &str)]) -> (Child, String) {
     let mut child = Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../tests/mcp_sigv4_server.py"
         ))
+        .envs(env.iter().copied())
         .env("MCP_SIGV4", "execute-api/us-east-1")
         .env("MCP_KEYS", KEYS)
         .env("MCP_SIGNED", home.join("signed"))
@@ -166,16 +172,14 @@ text((await tools.mcp__ledger__echo({text: 'three'})).content[0].text);"#;
     let _ = std::fs::remove_dir_all(&home);
 }
 
-#[test]
-fn events_are_listed_and_polled_signed() {
-    let home = home("events");
-    let (mut server, url) = server(&home);
-    configure(&home, &url, "us-east-1");
+/// `sonny mcp events ledger` following `deploy.done` until it prints the
+/// deploy, which comes on the poll after the first; then stopped.
+fn deploy(home: &Path) -> serde_json::Value {
     let source = home.join("source");
     std::fs::create_dir_all(&source).unwrap();
     let wants = home.join("wants.json");
     std::fs::write(&wants, r#"{"follows": [{"topics": ["deploy.done"]}]}"#).unwrap();
-    let mut child = sonny(&home, r#"[["AKIDONE", "secret-one", 3600]]"#)
+    let mut child = sonny(home, r#"[["AKIDONE", "secret-one", 3600]]"#)
         .args(["mcp", "events", "ledger"])
         .env("SONNY_SOURCE_DIR", &source)
         .env("SONNY_SOURCE_WANTS", &wants)
@@ -183,7 +187,6 @@ fn events_are_listed_and_polled_signed() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // The deploy comes on the poll after the first, a second later.
     let (lines, read) = std::sync::mpsc::channel();
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
@@ -205,7 +208,15 @@ fn events_are_listed_and_polled_signed() {
     };
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(event["topic"], "deploy.done");
+    event
+}
+
+#[test]
+fn events_are_listed_and_polled_signed() {
+    let home = home("events");
+    let (mut server, url) = server(&home);
+    configure(&home, &url, "us-east-1");
+    assert_eq!(deploy(&home)["topic"], "deploy.done");
     let signed = signed(&home);
     let methods: Vec<&str> = signed.iter().filter_map(|r| r["method"].as_str()).collect();
     assert!(methods.contains(&"events/list"), "{methods:?}");
@@ -219,6 +230,35 @@ fn events_are_listed_and_polled_signed() {
             .all(|request| request["verified"] == true && request["key"] == "AKIDONE"),
         "{signed:?}"
     );
+    // Its `initialize` answer named the extension: no discovery asked.
+    assert!(!methods.contains(&"server/discover"), "{methods:?}");
+    let _ = server.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A server whose `initialize` answer does not name the events extension,
+/// and whose `server/discover` answer does, as one on the Python MCP
+/// library 2.x answers: its events are asked as requests of protocol
+/// 2026-07-28, each naming its event in `Mcp-Name`, and signed.
+#[test]
+fn events_named_only_on_discover_are_polled_as_requests_of_that_protocol_naming_their_event() {
+    let home = home("discover");
+    let (mut server, url) = serving(&home, &[("MCP_DISCOVER", "1")]);
+    configure(&home, &url, "us-east-1");
+    assert_eq!(deploy(&home)["topic"], "deploy.done");
+    let signed = signed(&home);
+    let asked = |method: &'static str| signed.iter().filter(move |r| r["method"] == method);
+    assert_eq!(asked("server/discover").count(), 1, "{signed:?}");
+    assert!(asked("events/poll").count() >= 2, "{signed:?}");
+    assert!(
+        asked("events/poll").all(|r| r["name"] == "deploy.done" && r["version"] == "2026-07-28"),
+        "{signed:?}"
+    );
+    assert!(
+        asked("events/list").all(|r| r["name"].is_null() && r["version"] == "2026-07-28"),
+        "{signed:?}"
+    );
+    assert!(signed.iter().all(|r| r["verified"] == true), "{signed:?}");
     let _ = server.kill();
     let _ = std::fs::remove_dir_all(&home);
 }

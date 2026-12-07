@@ -9,9 +9,12 @@ that fails is refused 403 with a JSON body, as API Gateway refuses one.
 
 It offers one tool, `echo`, and `wait` (sleeps `ms`), and the MCP events
 extension: `deploy.done`, polled, whose one event comes on the poll after
-the first. Each request is appended to $MCP_SIGNED, when set, as a JSON
-line: the HTTP method, the JSON-RPC method, the key id that signed it and
-whether its signature held. It serves on a free port of 127.0.0.1 and
+the first. With $MCP_DISCOVER set its `initialize` answer does not name the
+extension, and its `server/discover` answer does, as a server on the
+Python MCP library 2.x answers. Each request is appended to $MCP_SIGNED,
+when set, as a JSON line: the HTTP method, the JSON-RPC method, the key id
+that signed it, whether its signature held, and its `Mcp-Name` and
+`MCP-Protocol-Version` headers. It serves on a free port of 127.0.0.1 and
 prints that port as its first line."""
 import datetime
 import hashlib
@@ -95,9 +98,13 @@ def verified(method, target, headers, body):
 def answer(message):
     method, params = message.get('method'), message.get('params') or {}
     if method == 'initialize':
+        extensions = {} if os.environ.get('MCP_DISCOVER') else {'extensions': {EXTENSION: {}}}
         return {'protocolVersion': params.get('protocolVersion', '2025-06-18'),
-                'capabilities': {'tools': {}, 'extensions': {EXTENSION: {}}},
+                'capabilities': {'tools': {}, **extensions},
                 'serverInfo': {'name': 'ledger', 'version': '0'}}
+    if method == 'server/discover' and os.environ.get('MCP_DISCOVER'):
+        return {'resultType': 'complete', 'supportedVersions': ['2026-07-28'],
+                'capabilities': {'tools': {}, 'extensions': {EXTENSION: {}}}, 'ttlMs': 0, 'cacheScope': 'private'}
     if method == 'tools/list':
         return {'tools': TOOLS}
     if method == 'tools/call':
@@ -141,7 +148,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if os.environ.get('MCP_SIGNED'):
             with LOCK, open(os.environ['MCP_SIGNED'], 'a') as f:
                 f.write(json.dumps({'http': self.command, 'method': (message or {}).get('method'),
-                                    'key': key, 'verified': good}) + '\n')
+                                    'key': key, 'verified': good, 'name': self.headers.get('Mcp-Name'),
+                                    'version': self.headers.get('MCP-Protocol-Version')}) + '\n')
         if not good:
             self.reply(403, {'message': 'The request signature we calculated does not match the signature you provided.'},
                        [('x-amzn-ErrorType', 'InvalidSignatureException')])

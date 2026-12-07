@@ -12,7 +12,12 @@ it read (each poll's params appended to $MCP_POLLS when set); and
 on it at once (`bad` is refused). A request of the extension that does not
 say the client takes it is refused, as the extension says. With
 $MCP_NO_TOOLS set too it offers events alone: no tools, and `tools/list`
-refused. With $MCP_HANG set it hangs once its stdin closes, SIGTERM
+refused. With $MCP_DISCOVER set its `initialize` answer does not name the
+extension, as a server on the Python MCP library 2.x answers; its
+`server/discover` answer does, to a request of protocol 2026-07-28, and it
+takes the extension's requests only as such. With $MCP_POLL_ERROR set its
+first poll fails with that code, once for every file of events. With
+$MCP_HANG set it hangs once its stdin closes, SIGTERM
 ignored, as a server that never ends unless killed."""
 import json
 import os
@@ -42,6 +47,7 @@ TOOLS = [
 
 
 EVENTS = os.environ.get('MCP_EVENTS')
+DISCOVER = os.environ.get('MCP_DISCOVER')
 EXTENSION = 'io.modelcontextprotocol/events'
 OFFERED = [
     {'name': 'ci.failed', 'description': 'A CI run failed.', 'delivery': ['poll'],
@@ -60,6 +66,11 @@ def send(message):
     with WRITING:
         sys.stdout.write(json.dumps(message) + '\n')
         sys.stdout.flush()
+
+
+def modern(params):
+    """Whether a request's params say it is of protocol 2026-07-28."""
+    return params.get('_meta', {}).get('io.modelcontextprotocol/protocolVersion') == '2026-07-28'
 
 
 def result(name, arguments):
@@ -83,17 +94,25 @@ for line in sys.stdin:
         continue
     if method == 'initialize':
         capabilities = {} if os.environ.get('MCP_NO_TOOLS') else {'tools': {}}
-        if EVENTS:
+        if EVENTS and not DISCOVER:
             capabilities['extensions'] = {EXTENSION: {}}
         send({'jsonrpc': '2.0', 'id': request, 'result': {
             'protocolVersion': message['params'].get('protocolVersion', '2025-06-18'),
             'capabilities': capabilities, 'serverInfo': {'name': 'test', 'version': '0'},
             'instructions': 'A test server.'}})
+    elif method == 'server/discover' and DISCOVER and modern(message.get('params') or {}):
+        send({'jsonrpc': '2.0', 'id': request, 'result': {
+            'resultType': 'complete', 'supportedVersions': ['2026-07-28'],
+            'capabilities': {'tools': {}, 'extensions': {EXTENSION: {}}}, 'ttlMs': 0, 'cacheScope': 'private'}})
     elif EVENTS and method.startswith('events/'):
         params = message.get('params') or {}
         meta = params.get('_meta', {}).get('io.modelcontextprotocol/clientCapabilities', {})
-        if EXTENSION not in meta.get('extensions', {}):
+        if EXTENSION not in meta.get('extensions', {}) or (DISCOVER and not modern(params)):
             send({'jsonrpc': '2.0', 'id': request, 'error': {'code': -32601, 'message': 'Method not found'}})
+        elif method == 'events/poll' and os.environ.get('MCP_POLL_ERROR') and not os.path.exists(EVENTS + '.erred'):
+            open(EVENTS + '.erred', 'w').close()
+            code = int(os.environ['MCP_POLL_ERROR'])
+            send({'jsonrpc': '2.0', 'id': request, 'error': {'code': code, 'message': 'it failed'}})
         elif method == 'events/list':
             send({'jsonrpc': '2.0', 'id': request, 'result': {'events': OFFERED}})
         elif method == 'events/poll':

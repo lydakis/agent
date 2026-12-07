@@ -30,10 +30,11 @@
 //! saying so. A follow the `follows` tool can tell is wrong is refused
 //! there (`check_follow`). A subscription the server refuses is a line on
 //! its topic saying why; one that says it skipped events is a line saying so.
-//! A connection that breaks or a subscription the server ends stops the
-//! command with why, and the lookout runs it again, from where it stood.
+//! A connection that breaks, a request that fails by any code but a
+//! refusal's, or a subscription the server ends stops the command with
+//! why, and the lookout runs it again, from where it stood.
 use crate::mcp::SOURCE;
-use rmcp::model::{ClientRequest, CustomNotification, CustomRequest};
+use rmcp::model::CustomNotification;
 use rmcp::service::{NotificationContext, PeerRequestOptions, RoleClient};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -460,14 +461,20 @@ fn unasked(server: &str, (name, why): &Refusal) -> Value {
     }
 }
 
-/// Why a request failed: the server's refusal of it, which ends only that
-/// subscription, or a failure, its own internal error or the
-/// connection's, which ends the run for the lookout to run again.
+/// The codes a server refuses a subscription with, as the events extension
+/// says: no such method, arguments that do not fit, and the extension's
+/// own, from no such event (-32023) to a callback that failed (-32027).
+fn refusal(code: i32) -> bool {
+    matches!(code, -32601 | -32602 | -32027..=-32023)
+}
+
+/// Why a request failed: the server's refusal of it, by a code that says
+/// so, which ends only that subscription, or anything else, the server's
+/// own failure or the connection's, which ends the run for the lookout to
+/// run again.
 fn failed(error: rmcp::ServiceError) -> Result<String, String> {
     match error {
-        rmcp::ServiceError::McpError(error)
-            if error.code != rmcp::model::ErrorCode::INTERNAL_ERROR =>
-        {
+        rmcp::ServiceError::McpError(error) if refusal(error.code.0) => {
             Ok(error.message.to_string())
         }
         other => Err(other.to_string()),
@@ -537,13 +544,13 @@ async fn run(server: &str, named: Option<&str>) -> Result<(), String> {
     let started = async {
         let (client, group, stderr) = crate::mcp::open(config, Listener { said }, false).await?;
         let peer = client.peer().clone();
-        if !crate::mcp::offers_events(&peer) {
+        let Some(how) = crate::mcp::offers_events(&peer).await else {
             return Err(format!("{server} offers no events"));
-        }
-        let offered = crate::mcp::list_events(&peer).await?;
-        Ok(((client, group, stderr), peer, offered))
+        };
+        let offered = crate::mcp::list_events(&peer, how).await?;
+        Ok(((client, group, stderr), peer, how, offered))
     };
-    let ((client, _group, _stderr), peer, offered) = tokio::time::timeout(timeout, started)
+    let ((client, _group, _stderr), peer, how, offered) = tokio::time::timeout(timeout, started)
         .await
         .map_err(|_| format!("{server} did not start in {}s", timeout.as_secs()))??;
     let (asked, refusals) = asked(&wants, &offered);
@@ -575,12 +582,9 @@ async fn run(server: &str, named: Option<&str>) -> Result<(), String> {
         if modes.iter().any(|mode| mode == "push") {
             let params = json!({"name": one.name, "arguments": one.arguments,
                 "cursor": cursors.of(&one)});
-            let request = CustomRequest::new("events/stream", Some(crate::mcp::with_meta(params)));
+            let request = crate::mcp::request(how, "events/stream", params);
             let handle = peer
-                .send_cancellable_request(
-                    ClientRequest::CustomRequest(request),
-                    PeerRequestOptions::no_options(),
-                )
+                .send_cancellable_request(request, PeerRequestOptions::no_options())
                 .await
                 .map_err(|e| format!("events/stream: {e}"))?;
             let id = handle.id.to_string();
@@ -596,7 +600,13 @@ async fn run(server: &str, named: Option<&str>) -> Result<(), String> {
             );
         } else {
             // `asked` took only what is pushed or polled.
-            polls.spawn(poll(server.to_owned(), peer.clone(), one, cursors.clone()));
+            polls.spawn(poll(
+                server.to_owned(),
+                peer.clone(),
+                how,
+                one,
+                cursors.clone(),
+            ));
         }
     }
     if streams.is_empty() && polls.is_empty() {
@@ -709,13 +719,14 @@ fn hear(
 async fn poll(
     server: String,
     peer: rmcp::Peer<RoleClient>,
+    how: crate::mcp::Offered,
     asked: Asked,
     cursors: Cursors,
 ) -> Result<(), String> {
     loop {
         let params = json!({"name": asked.name, "arguments": asked.arguments,
             "cursor": cursors.of(&asked)});
-        let polled = match crate::mcp::ask(&peer, "events/poll", params).await {
+        let polled = match crate::mcp::ask(&peer, how, "events/poll", params).await {
             Ok(polled) => polled,
             Err(error) => {
                 let why = failed(error).map_err(|why| format!("events/poll: {why}"))?;
@@ -875,6 +886,18 @@ mod tests {
                 .unwrap_err()
                 .contains("several values for a and b")
         );
+    }
+
+    #[test]
+    fn only_a_code_the_extension_refuses_with_ends_a_subscription() {
+        for code in [-32601, -32602, -32023, -32024, -32025, -32026, -32027] {
+            assert!(refusal(code), "{code}");
+        }
+        // A server's own failure, as -32603 or the 0 the Python MCP library
+        // sends, and a header that did not match, which asks a retry.
+        for code in [-32603, 0, -32600, -32020, -32022, -32028, 1] {
+            assert!(!refusal(code), "{code}");
+        }
     }
 
     #[test]

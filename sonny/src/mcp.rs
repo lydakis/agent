@@ -9,7 +9,8 @@
 use agent_client::config::McpServer;
 use rmcp::ServiceExt;
 use rmcp::model::{
-    CallToolRequestParams, ClientConfig, ClientRequest, CustomRequest, ServerResult,
+    CallToolRequestParams, ClientConfig, ClientRequest, CustomRequest, DiscoverRequest,
+    DiscoverRequestParams, ProtocolVersion, RequestMetaObject, ServerCapabilities, ServerResult,
 };
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -364,20 +365,25 @@ impl Hub {
             let mut started = tokio::time::timeout(timeout, connect(&slot.config, self.0.grouped))
                 .await
                 .unwrap_or_else(|_| Err(format!("did not start in {}s", timeout.as_secs())));
-            // Its events, when it offers them, listed in a time of their
-            // own: a listing that fails or stalls leaves its tools working,
-            // and its events as last listed on this config.
-            if let Ok(live) = &mut started
-                && offers_events(live.client.peer())
-            {
-                live.events =
-                    match tokio::time::timeout(timeout, list_events(live.client.peer())).await {
-                        Ok(Ok(events)) => events.into(),
-                        _ => self
-                            .cached(slot)
-                            .map(|kept| kept.events)
-                            .unwrap_or_default(),
-                    };
+            // Its events, when it offers them (`offers_events`), listed in
+            // a time of their own: a listing that fails or stalls leaves its
+            // tools working, and its events as last listed on this config.
+            if let Ok(live) = &mut started {
+                let peer = live.client.peer();
+                let listed = tokio::time::timeout(timeout, async {
+                    match offers_events(peer).await {
+                        Some(offered) => list_events(peer, offered).await.map(Some),
+                        None => Ok(None),
+                    }
+                });
+                live.events = match listed.await {
+                    Ok(Ok(Some(events))) => events.into(),
+                    Ok(Ok(None)) => Arc::default(),
+                    _ => self
+                        .cached(slot)
+                        .map(|kept| kept.events)
+                        .unwrap_or_default(),
+                };
             }
             match started {
                 Ok(started) => {
@@ -662,18 +668,9 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
                 let value = value.parse().map_err(|_| "bad header value".to_owned())?;
                 transport.custom_headers.insert(name, value);
             }
-            let client = match &config.sigv4 {
-                Some(sigv4) => {
-                    let signed = crate::sigv4::Signed::new(sigv4)?;
-                    let transport = StreamableHttpClientTransport::with_client(signed, transport);
-                    handler.serve(transport).await
-                }
-                None => {
-                    let transport = StreamableHttpClientTransport::from_config(transport);
-                    handler.serve(transport).await
-                }
-            };
-            let client = client.map_err(|e| e.to_string())?;
+            let http = crate::sigv4::Http::new(config.sigv4.as_ref())?;
+            let transport = StreamableHttpClientTransport::with_client(http, transport);
+            let client = handler.serve(transport).await.map_err(|e| e.to_string())?;
             Ok((client, Group(None), Arc::default()))
         }
         (None, None) => Err("no command or url".into()),
@@ -718,26 +715,74 @@ async fn connect(config: &McpServer, grouped: bool) -> Result<Live, String> {
     })
 }
 
-/// Whether the server says it offers the events extension.
-pub(crate) fn offers_events(peer: &rmcp::Peer<RoleClient>) -> bool {
-    (peer.peer_info())
-        .and_then(|info| info.capabilities.extensions.clone())
-        .is_some_and(|extensions| extensions.contains_key(EVENTS))
+/// How a server takes the events extension's requests, when it offers it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Offered {
+    /// As its `initialize` answer named it: on the connection as it is.
+    Initialized,
+    /// As only its `server/discover` answer named it: each a request of
+    /// protocol 2026-07-28, which the extension is defined for.
+    Discovered,
 }
 
-/// Ask the server `method` of the events extension with `params`, which
-/// say that Sonny takes the extension, as each request of it does: its
+/// Whether the server offers the events extension, and how: as its
+/// `initialize` answer says, or, when that names none, as its answer to
+/// `server/discover` (protocol 2026-07-28) on the same connection says.
+/// A server that answers that with an error, or with no discovery, offers
+/// none.
+pub(crate) async fn offers_events(peer: &rmcp::Peer<RoleClient>) -> Option<Offered> {
+    let named = |capabilities: &ServerCapabilities| {
+        (capabilities.extensions.as_ref()).is_some_and(|extensions| extensions.contains_key(EVENTS))
+    };
+    if (peer.peer_info()).is_some_and(|info| named(&info.capabilities)) {
+        return Some(Offered::Initialized);
+    }
+    let mut discover = DiscoverRequest::new(DiscoverRequestParams {});
+    discover.extensions.insert(discovered());
+    match peer
+        .send_request(ClientRequest::DiscoverRequest(discover))
+        .await
+    {
+        Ok(ServerResult::DiscoverResult(found)) if named(&found.capabilities) => {
+            Some(Offered::Discovered)
+        }
+        _ => None,
+    }
+}
+
+/// What a request of protocol 2026-07-28 says of itself: its protocol, and
+/// who Sonny is and what it takes, as that protocol has every request say.
+fn discovered() -> RequestMetaObject {
+    let info = client_info();
+    RequestMetaObject::with_client_context(
+        ProtocolVersion::V_2026_07_28,
+        info.client_info,
+        info.capabilities,
+    )
+}
+
+/// The events extension's request `method` with `params`, saying that
+/// Sonny takes the extension, as each of its requests does, and as the
+/// server takes them (`offered`).
+pub(crate) fn request(offered: Offered, method: &str, mut params: Value) -> ClientRequest {
+    params["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+        json!({"extensions": {EVENTS: {}}});
+    let mut request = CustomRequest::new(method, Some(params));
+    if offered == Offered::Discovered {
+        request.extensions.insert(discovered());
+    }
+    ClientRequest::CustomRequest(request)
+}
+
+/// Ask the server `method` of the events extension with `params`: its
 /// result as JSON.
 pub(crate) async fn ask(
     peer: &rmcp::Peer<RoleClient>,
+    offered: Offered,
     method: &str,
     params: Value,
 ) -> Result<Value, rmcp::ServiceError> {
-    let request = CustomRequest::new(method, Some(with_meta(params)));
-    result(
-        peer.send_request(ClientRequest::CustomRequest(request))
-            .await?,
-    )
+    result(peer.send_request(request(offered, method, params)).await?)
 }
 
 /// A result of the events extension's as JSON: one read as another kind
@@ -749,15 +794,11 @@ pub(crate) fn result(result: ServerResult) -> Result<Value, rmcp::ServiceError> 
     }
 }
 
-/// `params` with the `_meta` that says Sonny takes the events extension.
-pub(crate) fn with_meta(mut params: Value) -> Value {
-    params["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
-        json!({"extensions": {EVENTS: {}}});
-    params
-}
-
 /// Every event the server offers, page by page.
-pub(crate) async fn list_events(peer: &rmcp::Peer<RoleClient>) -> Result<Vec<Value>, String> {
+pub(crate) async fn list_events(
+    peer: &rmcp::Peer<RoleClient>,
+    offered: Offered,
+) -> Result<Vec<Value>, String> {
     let mut events = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -765,7 +806,7 @@ pub(crate) async fn list_events(peer: &rmcp::Peer<RoleClient>) -> Result<Vec<Val
             Some(cursor) => json!({"cursor": cursor}),
             None => json!({}),
         };
-        let page = (ask(peer, "events/list", params).await)
+        let page = (ask(peer, offered, "events/list", params).await)
             .map_err(|error| format!("events/list: {error}"))?;
         events.extend(page["events"].as_array().cloned().unwrap_or_default());
         match page["nextCursor"].as_str() {
