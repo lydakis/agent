@@ -16995,17 +16995,17 @@ impl App {
                     } else if data["stopped"] == true {
                         // The daemon stopped; its next start continues it.
                         "Stopped".into()
-                    } else if data["blocked"].is_object() {
+                    } else if let Some(code) =
+                        (data["blocked"]["code"].as_str()).filter(|code| status::persons(code))
+                    {
                         // Held on a cause the person can fix; /status says how.
-                        let blocked = &data["blocked"];
-                        let (what, _) = status::held_cause(
-                            blocked["code"].as_str().unwrap_or(""),
-                            blocked["detail"].as_str(),
-                        );
+                        let (what, _) =
+                            status::held_cause(code, data["blocked"]["detail"].as_str());
                         format!("Held: {what}")
                     } else {
-                        // A failed call's backoff says what failed: a
-                        // dropped connection is not a rate limit.
+                        // A failed call's backoff, or a hold the daemon
+                        // tries again, says what failed: a dropped
+                        // connection is not a rate limit.
                         crate::task::capitalized(&status::waits_out(data))
                     };
                 }

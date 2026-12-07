@@ -293,7 +293,8 @@ pub struct State {
 // The States table's words, each written here and nowhere else.
 /// A question is open, or a call waits on the person's approval.
 pub const NEEDS_YOU: &str = "needs you";
-/// Its turn waits on something the person can fix, before the cause.
+/// Its turn waits on something only the person can fix ([`persons`]),
+/// before the cause.
 pub const HELD: &str = "held: ";
 /// Its turn ended in an error.
 pub const FAILED: &str = "failed";
@@ -397,8 +398,7 @@ fn word(turn: &Turn, beside: &Beside) -> String {
     }
     let on = turn.waiting_on;
     let blocked = &on["blocked"];
-    if blocked.is_object() {
-        let code = blocked["code"].as_str().unwrap_or("");
+    if let Some(code) = blocked["code"].as_str().filter(|code| persons(code)) {
         let (what, _) = held_cause(code, blocked["detail"].as_str());
         return format!("{HELD}{what}");
     }
@@ -461,11 +461,12 @@ pub fn paced(on: &serde_json::Value, now: u64) -> String {
     }
 }
 
-/// What a paced turn waits out (`waiting_on`): a failed call's backoff
-/// says what failed, so a dropped connection never reads as a rate limit;
-/// else its provider's pool, closed by a rate limit.
+/// What a paced turn waits out (`waiting_on`): a failed call's backoff,
+/// or a hold the daemon tries again on its own, says what failed, so a
+/// dropped connection never reads as a rate limit; else its provider's
+/// pool, closed by a rate limit.
 pub fn waits_out(on: &serde_json::Value) -> String {
-    match on["retrying"].as_str() {
+    match on["retrying"].as_str().or(on["blocked"]["code"].as_str()) {
         Some(code) => backs_off(code),
         None => RATE_LIMITED.into(),
     }
@@ -1494,6 +1495,27 @@ pub fn cause(code: &str) -> String {
     what.to_owned()
 }
 
+/// Whether a turn held on `code` waits on the person: a sign-in, a key or
+/// an account to fix, a provider or a folder to give. Every other hold, an
+/// outage that outlasted its retries or a usage limit that resets, the
+/// daemon tries again on its own, so the turn reads as paced. The one list
+/// for every route: each provider says these causes in these codes.
+pub fn persons(code: &str) -> bool {
+    matches!(
+        code,
+        "provider_login_rejected"
+            | "provider_login_expired"
+            | "provider_login_unavailable"
+            | "provider_aws_credentials_expired"
+            | "provider_aws_credentials_unavailable"
+            | "provider_key_unavailable"
+            | "provider_http_401"
+            | "provider_http_403"
+            | "provider_unavailable"
+            | "workspace_required"
+    )
+}
+
 /// What holds a turn, in the person's words ([`cause`]), and how to set it
 /// right, from the daemon's cause (`code`) and what the provider said
 /// (`detail`).
@@ -2213,13 +2235,50 @@ mod tests {
             word(running("paced", stopped), false, false),
             "parked by a restart"
         );
-        // Held on a cause the person can fix: theirs to set right.
-        let held = json!({"blocked": {"code": "provider_http_401"}});
-        let held = said(running("waiting", held), false, false, true);
-        assert_eq!(
-            (held.word.as_str(), held.group),
-            ("held: API key refused", Group::NeedsYou)
-        );
+        // Held on a cause only the person can fix: theirs to set right,
+        // whichever route said it.
+        for (code, what) in [
+            ("provider_login_expired", "ChatGPT sign-in"),
+            ("provider_aws_credentials_expired", "AWS sign-in"),
+            ("provider_aws_credentials_unavailable", "AWS sign-in"),
+            ("provider_key_unavailable", "API key not set"),
+            ("provider_http_401", "API key refused"),
+            ("provider_http_403", "access refused"),
+            ("provider_unavailable", "provider not set up"),
+            ("workspace_required", "no folder to work in"),
+        ] {
+            let held = json!({"resume_at_ms": 9_000_000, "blocked": {"code": code}});
+            let held = said(running("paced", held), false, false, true);
+            assert_eq!(
+                (held.word, held.mark, held.group),
+                (format!("held: {what}"), "?", Group::NeedsYou)
+            );
+        }
+        // A hold the daemon tries again on its own, an outage that outlasted
+        // its retries or a usage limit, is paced: nothing for the person.
+        for (code, what) in [
+            ("provider_stream_stalled", "retrying: provider unreachable"),
+            (
+                "provider_connection_reset",
+                "retrying: provider unreachable",
+            ),
+            ("provider_http_503", "retrying: HTTP 503"),
+            ("provider_overloaded", "retrying: provider overloaded"),
+            ("provider_quota_exhausted", "retrying: usage limit reached"),
+            ("provider_rate_limited", "rate limited"),
+        ] {
+            let paced = |at: u64| {
+                let on = json!({"resume_at_ms": at, "blocked": {"code": code}});
+                said(running("paced", on), false, false, true)
+            };
+            let soon = paced(1_060_000);
+            assert_eq!(
+                (soon.word.as_str(), soon.mark, soon.group),
+                (what, "◌", Group::Working)
+            );
+            let later = paced(1_000_000 + 22 * 60_000).word;
+            assert!(later.starts_with(&format!("{what} until ")), "{later}");
+        }
         // An agent that never ran is starting, and works.
         let never = said(
             json!({"running_turn": null, "last": null}),
