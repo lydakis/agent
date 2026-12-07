@@ -638,6 +638,14 @@ async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_s
     );
     first.say(json!({"textOutput": {"contentId": "f", "content": "Two files."}}));
     first.say(json!({"contentEnd": {"contentId": "f", "type": "TEXT"}}));
+    // Sonic's next block in the same answer joins it: the sides take turns.
+    first.say(
+        json!({"contentStart": {"contentId": "g", "type": "TEXT", "role": "ASSISTANT",
+        "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
+    );
+    first.say(json!({"textOutput": {"contentId": "g", "content": "Both tests."}}));
+    first.say(json!({"contentEnd": {"contentId": "g", "type": "TEXT"}}));
+    run.seen().await;
     run.seen().await;
     run.seen().await;
     run.mic(5).await;
@@ -647,7 +655,7 @@ async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_s
         told_history(&events),
         [
             (json!("USER"), json!("what changed")),
-            (json!("ASSISTANT"), json!("Two files."))
+            (json!("ASSISTANT"), json!("Two files. Both tests."))
         ]
     );
     // The first is closed once the second has the talk.

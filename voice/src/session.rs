@@ -177,8 +177,20 @@ impl Session {
 
     /// What was said in the talk, kept for the next connection.
     fn remember(&mut self, role: &'static str, text: &str) {
-        self.history_bytes += text.len();
-        self.history.push_back((role, text.to_owned()));
+        // One entry a turn, the person's and Sonic's taking turns, as AWS
+        // asks of chat history: words in a row from one side join, as in
+        // AWS's own session continuation example.
+        match self.history.back_mut() {
+            Some((last, said)) if *last == role => {
+                said.push(' ');
+                said.push_str(text);
+                self.history_bytes += 1 + text.len();
+            }
+            _ => {
+                self.history_bytes += text.len();
+                self.history.push_back((role, text.to_owned()));
+            }
+        }
         // Within the cap, and starting with the person, as Sonic takes it.
         while self.history_bytes > HISTORY_BYTES
             || self
