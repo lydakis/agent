@@ -206,7 +206,9 @@ fn line(found: &Found, now: i64) -> Value {
 }
 
 /// `bot`'s record and those of its makers, each the agent that made the
-/// one before, up to the first `last` takes or the top of its line.
+/// one before, up to the first `last` takes or the top of its line. A
+/// maker is followed by the identity it made with, not another of its
+/// name: the line ends at one the daemon gave that name since.
 pub async fn makers(
     client: &Client,
     bot: &str,
@@ -220,7 +222,12 @@ pub async fn makers(
         && let Some(at) = makers.last()
         && !last(at)
         && let Some(maker) = at["created_by"].as_str().map(str::to_owned)
-        && let Ok(mut made_it) = client.request("inspect", json!({"bot": maker})).await
+        && let Ok(mut made_it) = client
+            .request(
+                "inspect",
+                json!({"bot": maker, "bot_id": at["created_by_id"]}),
+            )
+            .await
     {
         made_it["name"] = json!(maker);
         makers.push(made_it);
@@ -767,7 +774,16 @@ mod tests {
                 return json!({"error": bot["refuses"], "detail": request["bot"]});
             }
             match request["op"].as_str() {
-                Some("inspect") => held.map(|(bot, _)| bot.clone()).unwrap_or_default(),
+                // One that holds another identity than asked is not found.
+                Some("inspect") => match held {
+                    Some((bot, _))
+                        if request["bot_id"].is_null() || request["bot_id"] == bot["bot_id"] =>
+                    {
+                        bot.clone()
+                    }
+                    Some(_) => json!({"error": "bot_not_found", "detail": request["bot"]}),
+                    None => json!({}),
+                },
                 // The agents one made, when asked for those.
                 Some("bots") => {
                     let made = |bot: &Value| {
@@ -1305,6 +1321,31 @@ mod tests {
             own.unwrap()["target"],
             json!({"node": 10, "call_id": "old"})
         );
+    }
+
+    /// A task whose maker was deleted, its name since taken by another
+    /// lead, is no agent of that lead's: it neither reads nor withdraws
+    /// the task's questions.
+    #[tokio::test]
+    async fn a_maker_s_name_taken_since_leads_nowhere() {
+        let (client, relates) = daemon_relating(vec![
+            (
+                json!({"name": "calc.lead", "bot_id": 7, "head": 5}),
+                Vec::new(),
+            ),
+            (
+                json!({"name": "calc.fix", "bot_id": 2, "head": 11, "created_by": "calc.lead",
+                    "created_by_id": 1}),
+                asking(10, 10, "old"),
+            ),
+        ])
+        .await;
+        let read = served(&client, "calc.lead", &json!({"read": "ask:10/old"})).await;
+        assert!(read.is_err(), "{read:?}");
+        let withdraw = json!({"id": "ask:10/old", "outcome": "withdrawn", "note": "moot"});
+        let (_, refused) = crate::asks::close(&client, &withdraw, "calc.lead").await;
+        assert!(refused.unwrap_err().starts_with("ask_not_found"));
+        assert!(relates.lock().unwrap().is_empty());
     }
 
     fn text_of_none() -> String {

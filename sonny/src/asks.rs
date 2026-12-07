@@ -1441,7 +1441,7 @@ async fn call_entry(client: &agent_client::Client, bot: &str, asked: &str) -> Op
             .filter_map(|n| n["node"].as_i64())
             .collect();
         for chunk in nodes.chunks(100) {
-            let read = (client.request("history_items", json!({"bot": bot, "nodes": chunk})))
+            let read = (crate::history_items(client, json!({"bot": bot, "nodes": chunk})))
                 .await
                 .ok()?;
             if let Some(entry) = (read["items"].as_array().into_iter().flatten()).find(|e| holds(e))
