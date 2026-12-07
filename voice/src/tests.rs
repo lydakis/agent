@@ -739,9 +739,19 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     first.say.send(None).unwrap();
     let mut second = mock.take().await;
     setup(&mut second).await;
-    // A window going to another agent: a fresh connection takes over at
-    // once, starting from that agent's conversation, and the voice model
-    // is told who it talks with now, as the window's text is told.
+    // Talk with the agent the window shows.
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Done.".into(),
+        })
+        .unwrap();
+    for _ in 0..3 {
+        second.next_not_audio().await;
+    }
+    // A window going to another agent: the talk goes on, on a connection
+    // that takes over as a continuation does, its history the talk so far
+    // and then that agent's conversation, and the voice model is told who
+    // it talks with now, as the window's text is told.
     let name = FromWindow::Name {
         name: "reviewer".into(),
         history: vec![
@@ -756,17 +766,11 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
         ],
     };
     run.window.send(name).unwrap();
-    // The connection before is closed at once, as what it says or calls
-    // from now on was meant for the agent before.
-    let mut closing = Vec::new();
-    while closing.len() < 3 {
-        closing.push(kind(&second.next_not_audio().await).to_owned());
-    }
-    assert_eq!(closing, ["contentEnd", "promptEnd", "sessionEnd"]);
     let mut third = mock.take().await;
     assert_eq!(
         told_history(&setup(&mut third).await),
         [
+            (json!("USER"), json!("[agent] Done.")),
             (json!("USER"), json!("Review the diff.")),
             (json!("ASSISTANT"), json!("Two nits."))
         ]
@@ -778,6 +782,12 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
         third.next_not_audio().await["event"]["textInput"]["content"],
         "[window] reviewer"
     );
+    // The connection before is closed as it hands over.
+    let mut closing = Vec::new();
+    while closing.len() < 3 {
+        closing.push(kind(&second.next_not_audio().await).to_owned());
+    }
+    assert_eq!(closing, ["contentEnd", "promptEnd", "sessionEnd"]);
     // A frame this helper doesn't know changes nothing.
     run.window.send(FromWindow::Unknown).unwrap();
     run.audio

@@ -86,8 +86,10 @@ pub struct Session {
     audio: AudioLink,
     names: u64,
     generations: u64,
-    /// The conversation as text, oldest first: what a new connection is told.
-    history: VecDeque<(&'static str, String)>,
+    /// The conversation as text, oldest first: what a new connection is
+    /// told. The window's agent's conversation is marked: it gives way
+    /// before the talk does, and goes for the next agent's on a switch.
+    history: VecDeque<Told>,
     history_bytes: usize,
     /// The last three seconds of mic audio.
     replay: VecDeque<Vec<i16>>,
@@ -108,6 +110,14 @@ pub struct Session {
     last_said: Instant,
     /// The window's meter: what the mic heard and the speech as played.
     meter: Meter,
+}
+
+/// A message of the history.
+struct Told {
+    role: &'static str,
+    text: String,
+    /// Of the window's agent's conversation, not of the talk.
+    agent: bool,
 }
 
 /// How a session ended.
@@ -153,17 +163,17 @@ impl Session {
         session
     }
 
-    /// The history a connection starts from: the window's conversation,
-    /// in place of the talk so far.
+    /// The window's agent's conversation, after the talk so far, in place of
+    /// the agent's before.
     fn seed(&mut self, history: &[Said]) {
-        self.history.clear();
-        self.history_bytes = 0;
+        self.history.retain(|told| !told.agent);
+        self.history_bytes = self.history.iter().map(|told| told.text.len()).sum();
         for said in history {
             let role = match said.role {
                 Role::User => "USER",
                 Role::Assistant => "ASSISTANT",
             };
-            self.remember(role, &said.text);
+            self.keep(role, &said.text, true);
         }
     }
 
@@ -192,20 +202,27 @@ impl Session {
         }
     }
 
+    /// What was said in the talk, kept for the next connection.
     fn remember(&mut self, role: &'static str, text: &str) {
+        self.keep(role, text, false);
+    }
+
+    fn keep(&mut self, role: &'static str, text: &str, agent: bool) {
         self.history_bytes += text.len();
-        self.history.push_back((role, text.to_owned()));
-        // Within the cap, and starting with the person, as Sonic takes it.
-        while self.history_bytes > HISTORY_BYTES
-            || self
-                .history
-                .front()
-                .is_some_and(|(role, _)| *role != "USER")
-        {
-            let Some((_, text)) = self.history.pop_front() else {
+        let text = text.to_owned();
+        self.history.push_back(Told { role, text, agent });
+        // Within the cap, the agent's conversation giving way first, and
+        // starting with the person, as Sonic takes it.
+        while self.history_bytes > HISTORY_BYTES {
+            let at = self.history.iter().position(|told| told.agent).unwrap_or(0);
+            let Some(told) = self.history.remove(at) else {
                 break;
             };
-            self.history_bytes -= text.len();
+            self.history_bytes -= told.text.len();
+        }
+        while self.history.front().is_some_and(|told| told.role != "USER") {
+            let told = self.history.pop_front().unwrap();
+            self.history_bytes -= told.text.len();
         }
     }
 
@@ -272,7 +289,8 @@ impl Session {
     /// Text from the window, as the person's: sent now on the connection
     /// in use, else kept for the next, and remembered for a handover.
     fn told(&mut self, current: Option<&Live>, handing_over: bool, text: String) {
-        match current.filter(|_| !handing_over) {
+        // What waits for the next connection goes first.
+        match current.filter(|_| !handing_over && self.queued.is_empty()) {
             Some(live) => {
                 self.remember("USER", &text);
                 self.inject(live, &text);
@@ -375,32 +393,18 @@ impl Session {
                         }
                     }
                     FromWindow::Inject { text } => self.told(current.as_ref(), next.is_some(), text),
-                    // The window went to another agent: a fresh connection
-                    // starts from that agent's conversation, told who it
-                    // talks with now, as it is told the window's text. The
-                    // old one is let go at once: what it says or calls from
-                    // now on was meant for the agent before.
+                    // The window went to another agent: the talk goes on,
+                    // with that agent's conversation in place of the one
+                    // before, and the voice model is told who it talks with
+                    // now, as it is told the window's text. Sonic takes
+                    // history only as a connection starts, so the next
+                    // one is opened now and takes over as a continuation
+                    // does, at the first quiet moment.
                     FromWindow::Name { name, history } => {
                         self.seed(&history);
                         self.queued.push(crate::frames::window_line(&name));
-                        if let Some(mut old) = current.take() {
-                            Self::close(&old);
-                            old.closed = true;
-                            draining = Some(old);
-                            let _ = self.audio.to.send(ToAudio::Flush);
-                            self.meter.flush();
-                            self.speaking = false;
-                            // One opened ahead is told the new history as
-                            // it takes over.
-                            match next.take() {
-                                Some(ready) => {
-                                    self.switched(&ready);
-                                    current = Some(ready);
-                                    self.show();
-                                }
-                                None if opening.is_none() => opening = Some(self.open()),
-                                None => {}
-                            }
+                        if current.is_some() && next.is_none() && opening.is_none() {
+                            opening = Some(self.open());
                         }
                     }
                     FromWindow::ToolResult { id, content } => {
@@ -542,7 +546,9 @@ impl Session {
     /// meanwhile. What waited on the connection before it is let go: its
     /// tool calls are not this one's.
     fn switched(&mut self, live: &Live) {
-        let history: Vec<(&'static str, String)> = self.history.iter().cloned().collect();
+        let history: Vec<(&'static str, String)> = (self.history.iter())
+            .map(|told| (told.role, told.text.clone()))
+            .collect();
         for (role, text) in history {
             let content = self.name("history");
             for event in events::text(&live.prompt, &content, role, false, &text) {

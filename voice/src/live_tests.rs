@@ -326,48 +326,36 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
         said.push_str(piece);
     }
     assert_eq!(said, reply);
-    // The window goes to another agent: a fresh session starts from that
-    // agent's conversation, the old one closed; GPT-Live is told so as
-    // Sonny's own word, and what the window says next answers no
-    // delegation the agent before was sent.
+    // The window goes to another agent: the session goes on, told so as
+    // Sonny's own word and that agent's conversation as thinking, not said,
+    // and what the window says next answers no delegation the agent before
+    // was sent.
     run.window
         .send(FromWindow::Name {
             name: "reviewer".into(),
-            history: vec![Said {
-                role: Role::User,
-                text: "Review the diff.".into(),
-            }],
+            history: vec![
+                Said {
+                    role: Role::User,
+                    text: "Review the diff.".into(),
+                },
+                Said {
+                    role: Role::Assistant,
+                    text: "Two nits.".into(),
+                },
+            ],
         })
         .unwrap();
-    assert_eq!(session.next_not_audio().await["type"], "session.close");
-    assert_eq!(
-        run.seen().await,
-        ToWindow::State {
-            state: State::Connecting
-        }
-    );
-    run.mic(100).await;
-    let mut session = tokio::time::timeout(Duration::from_secs(5), taken.recv())
-        .await
-        .expect("a fresh session in time")
-        .unwrap();
-    let hello = session.next().await;
-    assert_eq!(
-        hello["session"]["input"],
-        json!([{"type": "message", "role": "user",
-            "content": [{"type": "input_text", "text": "Review the diff."}]}])
-    );
-    session.say(json!({"type": "session.started", "session": {"id": "sess_2"}}));
-    assert_eq!(
-        run.seen().await,
-        ToWindow::State {
-            state: State::Listening
-        }
-    );
     let told = session.next_not_audio().await;
     assert_eq!(told["type"], "session.instructions.append");
     assert_eq!(told["delegation_id"], Value::Null);
     assert_eq!(told["content"], "[window] reviewer");
+    let thinking = session.next_not_audio().await;
+    assert_eq!(thinking["type"], "session.thinking.append");
+    assert_eq!(thinking["delegation_id"], Value::Null);
+    assert_eq!(
+        thinking["content"],
+        "[person] Review the diff.\n[agent] Two nits."
+    );
     run.window
         .send(FromWindow::Inject {
             text: "[agent] Looking.".into(),
@@ -376,10 +364,10 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     let said = session.next_not_audio().await;
     assert_eq!(said["type"], "session.commentary.append");
     assert_eq!(said["delegation_id"], Value::Null);
-    // The words heard after the last delegation go with the new session's
-    // first, though its clock started again.
+    // The words after the delegation wait for the next one, in the same
+    // session.
     session.say(
-        json!({"type": "session.delegation.created", "offset_ms": 500,
+        json!({"type": "session.delegation.created", "offset_ms": 3000,
         "delegation": {"id": "del_2", "target": "client"}}),
     );
     assert_eq!(
