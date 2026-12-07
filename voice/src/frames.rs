@@ -40,11 +40,11 @@ pub enum FromWindow {
         on: bool,
     },
     /// The window went to another agent, voice still on: who, and that
-    /// agent's conversation, which the talk goes on with.
+    /// agent's conversation as background, in place of the one before.
     Name {
         name: String,
         #[serde(default)]
-        history: Vec<Said>,
+        context: String,
     },
     Stop,
     #[serde(other)]
@@ -74,26 +74,22 @@ pub struct Start {
     pub tools: Vec<Tool>,
     /// Where the mic and speaker are: `"local"` on this machine.
     pub audio: Value,
-    /// The window's conversation so far, oldest first: what the voice
-    /// model starts from, as history it does not answer.
+    /// The window's agent's recent conversation as background, told after
+    /// the instructions, as Codex tells its voice model its startup
+    /// context; empty when there is none.
     #[serde(default)]
-    pub history: Vec<Said>,
+    pub context: String,
 }
 
-/// One message of a conversation as the voice model's history holds it:
-/// the person's (`user`) or the agent's (`assistant`), whose voice the
-/// voice model is.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Said {
-    pub role: Role,
-    pub text: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    User,
-    Assistant,
+impl Start {
+    /// What the voice model is told before the talk: the instructions,
+    /// then the background, as Codex joins them.
+    pub fn told(&self) -> String {
+        match self.context.is_empty() {
+            true => self.instructions.clone(),
+            false => format!("{}\n\n{}", self.instructions, self.context),
+        }
+    }
 }
 
 /// How long a pause ends what the person says: Sonic's endpointing
@@ -284,7 +280,7 @@ mod tests {
         assert_eq!(start.silence.sensitivity(), "HIGH");
         assert_eq!(start.name.as_deref(), Some("lead"));
         assert_eq!(start.tools[0].name, "send");
-        assert!(start.history.is_empty());
+        assert!(start.context.is_empty());
     }
 
     #[tokio::test]

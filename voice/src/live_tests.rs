@@ -2,7 +2,7 @@
 //! the documented client events and answers as a test scripts it, with
 //! synthetic audio for the mic.
 use crate::audio::{self, AudioEnd, AudioLink, FromAudio, MIC_FRAME, SPEAK_RATE, ToAudio};
-use crate::frames::{Ended, FromWindow, Role, Said, Silence, Start, State, ToWindow};
+use crate::frames::{Ended, FromWindow, Silence, Start, State, ToWindow};
 use crate::live::{self, Endpoint, Live};
 use crate::session::Outcome;
 use base64::Engine;
@@ -112,16 +112,7 @@ fn start() -> Start {
         instructions: "You are the voice of the agent in this window.".into(),
         tools: vec![],
         audio: json!("local"),
-        history: vec![
-            Said {
-                role: Role::User,
-                text: "Why is CI red?".into(),
-            },
-            Said {
-                role: Role::Assistant,
-                text: "[called shell] {\"cmd\":\"cargo test\"}\n\n[result] 1 failed\n\nOne test fails.".into(),
-            },
-        ],
+        context: "<startup_context>\nUser:\nWhy is CI red?\n</startup_context>".into(),
     }
 }
 
@@ -232,15 +223,9 @@ async fn a_session_starts_as_openai_documents_and_streams_the_mic_at_24_khz() {
             "event_id": "start",
             "session": {
                 "model": "gpt-live-1.1",
-                "instructions": "You are the voice of the agent in this window.",
+                "instructions": "You are the voice of the agent in this window.\n\n<startup_context>\nUser:\nWhy is CI red?\n</startup_context>",
                 "audio": {"format": {"type": "audio/pcm", "rate": 24000}, "output": {"voice": "marin"}},
                 "delegation": {"type": "client"},
-                "input": [
-                    {"type": "message", "role": "user",
-                        "content": [{"type": "input_text", "text": "Why is CI red?"}]},
-                    {"type": "message", "role": "assistant", "content": [{"type": "output_text",
-                        "text": "[called shell] {\"cmd\":\"cargo test\"}\n\n[result] 1 failed\n\nOne test fails."}]},
-                ],
             },
         })
     );
@@ -327,34 +312,21 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     }
     assert_eq!(said, reply);
     // The window goes to another agent: the session goes on, told so as
-    // Sonny's own word and that agent's conversation as thinking, not said,
+    // Sonny's own word with that agent's conversation as the background,
     // and what the window says next answers no delegation the agent before
     // was sent.
     run.window
         .send(FromWindow::Name {
             name: "reviewer".into(),
-            history: vec![
-                Said {
-                    role: Role::User,
-                    text: "Review the diff.".into(),
-                },
-                Said {
-                    role: Role::Assistant,
-                    text: "Two nits.".into(),
-                },
-            ],
+            context: "<startup_context>Two nits.</startup_context>".into(),
         })
         .unwrap();
     let told = session.next_not_audio().await;
     assert_eq!(told["type"], "session.instructions.append");
     assert_eq!(told["delegation_id"], Value::Null);
-    assert_eq!(told["content"], "[window] reviewer");
-    let thinking = session.next_not_audio().await;
-    assert_eq!(thinking["type"], "session.thinking.append");
-    assert_eq!(thinking["delegation_id"], Value::Null);
     assert_eq!(
-        thinking["content"],
-        "[person] Review the diff.\n[agent] Two nits."
+        told["content"],
+        "[window] reviewer\n\n<startup_context>Two nits.</startup_context>"
     );
     run.window
         .send(FromWindow::Inject {
@@ -548,15 +520,12 @@ async fn a_switch_while_the_session_starts_is_told_once_it_has() {
         .expect("a session in time")
         .unwrap();
     // Asked for with the conversation before: the one switched to is told
-    // as thinking once the session has started.
+    // once the session has started.
     session.next().await;
     run.window
         .send(FromWindow::Name {
             name: "reviewer".into(),
-            history: vec![Said {
-                role: Role::User,
-                text: "Review the diff.".into(),
-            }],
+            context: "<startup_context>Review the diff.</startup_context>".into(),
         })
         .unwrap();
     session.say(json!({"type": "session.started", "session": {"id": "sess_1"}}));
@@ -568,9 +537,8 @@ async fn a_switch_while_the_session_starts_is_told_once_it_has() {
     );
     let told = session.next_not_audio().await;
     assert_eq!(told["type"], "session.instructions.append");
-    assert_eq!(told["content"], "[window] reviewer");
-    let thinking = session.next_not_audio().await;
-    assert_eq!(thinking["type"], "session.thinking.append");
-    assert_eq!(thinking["delegation_id"], Value::Null);
-    assert_eq!(thinking["content"], "[person] Review the diff.");
+    assert_eq!(
+        told["content"],
+        "[window] reviewer\n\n<startup_context>Review the diff.</startup_context>"
+    );
 }

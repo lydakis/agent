@@ -16,7 +16,7 @@
 //! engine as its context fills.
 use crate::audio::{self, AudioLink, FromAudio, SPEAK_RATE, ToAudio};
 use crate::devices::Rate;
-use crate::frames::{Ended, FromWindow, Role, Said, Start, State, ToWindow};
+use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
 use crate::levels::Meter;
 use crate::session::{Outcome, open};
 use crate::sonic::Failure;
@@ -140,80 +140,23 @@ fn tls() -> Result<rustls::ClientConfig, String> {
     Ok(config)
 }
 
-/// The most history `session.start` takes: 128 messages.
-pub const INPUT_MESSAGES: usize = 128;
-/// And 8,192 tokens of them, counted as Codex estimates its own initial
-/// items for GPT-Live: four bytes a token.
-pub const INPUT_BYTES: usize = 8_192 * 4;
-
 /// `session.start` for `start`: GPT-Live `model`, the profile, 24 kHz PCM
-/// both ways, the voice, client delegation as Codex starts it, and the
-/// window's conversation as the session's history.
+/// both ways, the voice, and client delegation as Codex starts it, the
+/// window's conversation told after the profile as Codex tells it.
 pub fn session_start(start: &Start, model: &str) -> Value {
     json!({
         "type": "session.start",
         "event_id": "start",
         "session": {
             "model": model,
-            "instructions": start.instructions,
+            "instructions": start.told(),
             "audio": {
                 "format": {"type": "audio/pcm", "rate": SPEAK_RATE},
                 "output": {"voice": start.voice},
             },
             "delegation": {"type": "client"},
-            "input": input(&start.history),
         },
     })
-}
-
-/// `history` as `session.start` takes it: the newest messages that fit
-/// GPT-Live's limits, the oldest of them cut to its end when it does not
-/// fit whole.
-pub fn input(history: &[Said]) -> Vec<Value> {
-    let items = fitted(history).into_iter().map(|(role, text)| {
-        let (role, kind) = match role {
-            Role::User => ("user", "input_text"),
-            Role::Assistant => ("assistant", "output_text"),
-        };
-        json!({
-            "type": "message",
-            "role": role,
-            "content": [{"type": kind, "text": text}],
-        })
-    });
-    items.collect()
-}
-
-/// The same newest messages as [`input`] takes, as lines of text: what a
-/// session under way is told of the conversation of an agent the window
-/// went to.
-pub fn conversation(history: &[Said]) -> String {
-    let lines = fitted(history).into_iter().map(|(role, text)| match role {
-        Role::User => format!("[person] {text}"),
-        Role::Assistant => format!("[agent] {text}"),
-    });
-    lines.collect::<Vec<_>>().join("\n")
-}
-
-/// The newest of `history` that fit GPT-Live's history, oldest first, the
-/// oldest of them cut to its end.
-fn fitted(history: &[Said]) -> Vec<(Role, &str)> {
-    let mut room = INPUT_BYTES;
-    let mut kept = Vec::new();
-    for said in history.iter().rev().take(INPUT_MESSAGES) {
-        if room == 0 {
-            break;
-        }
-        let mut from = said.text.len().saturating_sub(room);
-        while !said.text.is_char_boundary(from) {
-            from += 1;
-        }
-        let text = &said.text[from..];
-        room -= text.len();
-        kept.push((said.role, text));
-    }
-    kept.reverse();
-    kept
 }
 
 /// `text` in pieces of at most [`APPEND_BYTES`], cut at a character.
@@ -433,25 +376,17 @@ impl Live {
                         // on, what the window says from now on answering no
                         // delegation made before. GPT-Live is told who it
                         // talks with, as Sonny's own word rather than the
-                        // agent's, and that agent's conversation as thinking,
-                        // not said; a session started again starts from it.
-                        FromWindow::Name { name, history } => {
+                        // agent's, with that agent's conversation as the
+                        // background; a session not asked for yet takes it
+                        // in its instructions as it starts.
+                        FromWindow::Name { name, context } => {
                             self.delegation = None;
-                            let told = json!({
-                                "type": "session.instructions.append",
-                                "event_id": self.event_id(),
-                                "delegation_id": null,
-                                "content": crate::frames::window_line(&name),
-                            });
-                            let mut sends = vec![told];
-                            // A session not asked for yet takes it as history;
-                            // one asked for already is told it once started.
-                            if socket.is_some() {
-                                let text = conversation(&history);
-                                sends.extend(self.appends("thinking", None, &text));
+                            let mut told = crate::frames::window_line(&name);
+                            if socket.is_some() && !context.is_empty() {
+                                told = format!("{told}\n\n{context}");
                             }
-                            self.start.history = history;
-                            sends
+                            self.start.context = context;
+                            self.appends("instructions", None, &told)
                         }
                         FromWindow::Unknown => vec![],
                     };
