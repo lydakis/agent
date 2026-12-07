@@ -16280,3 +16280,73 @@ workflow runs it (`bench.perf_gate`; the Sonny screen not run here).
 - Store work per turn is the same on both. Nothing passes the gate's 15%
   line; the moves either way are within run-to-run noise on one runner
   (the benches send no spoken messages, so the head writes a NULL more).
+
+## Release 0.12.5 against 0.12.4
+
+0.12.5 is a patch release. It holds every pull request since 0.12.4
+(#1624 and #1626 to #1630). Protocol goes from 118 to 120 (#1626, #1629)
+and the schema from 124 to 125 (#1629, spoken marks), which only adds, so
+the daemon takes no store copy before migrating.
+
+This measures v0.12.4 (ac6aeb5) against v0.12.5 (5d29652), with the same
+setup as "Release 0.12.4 against 0.12.3": release builds (glibc) on one
+4-core Linux container, each side built with `cargo build --release
+--locked --bin agent`, then `-p sonny --bin sonny`, in its own worktree and
+target folder; each side its own daemon and Sonny, with its own
+10,000-agent seed; base and head alternated, binaries copied fresh and the
+page cache dropped before each run.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.12.4 | 0.12.5 |
+| --- | ---: | ---: |
+| window start, s | 0.052 / 0.047 / 0.045 / 0.06 / 0.042 / 0.05 | 0.053 / 0.05 / 0.045 / 0.042 / 0.049 / 0.048 |
+| key p99, ms | 1.21 / 3.39 / 2.01 / 1.42 / 1.68 / 1.56 | 1.29 / 1.34 / 1.45 / 1.15 / 1.33 / 1.56 |
+| turn p50, ms | 47.77 / 47.92 / 47.97 / 47.8 / 47.94 / 44.35 | 47.98 / 48.02 / 47.95 / 47.9 / 48.01 / 48.15 |
+| turn p99, ms | 53.33 / 51.84 / 51.98 / 52.02 / 53.64 / 48.43 | 49.99 / 56.36 / 52.33 / 51.96 / 52.5 / 52.38 |
+| idle daemon PSS, MiB | 18.4 / 18.4 / 18.4 / 17.7 / 18.2 / 18.1 | 18.5 / 18.5 / 18.6 / 18.6 / 18.1 / 18.5 |
+| idle window PSS, MiB | 16.2 / 16.1 / 16.1 / 16.2 / 16.2 / 16.2 | 16.3 / 16.3 / 16.8 / 16.2 / 16.2 / 16.1 |
+| idle window wakeups, /s | 4.6 / 4.6 / 4.5 / 4.5 / 4.6 / 4.6 | 4.5 / 4.5 / 4.6 / 4.6 / 4.6 / 4.7 |
+
+- Even. Window start is 48.5 ms at the median on both. Key p99's medians
+  are 1.6 and 1.3 ms (one 0.12.4 round at 3.4 ms). Turns are even.
+- Idle daemon PSS is 18.3 and 18.5 MiB at the median (+0.2 MiB); idle
+  window PSS 16.2 and 16.25 MiB.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.4 | 0.12.5 |
+| --- | ---: | ---: |
+| turns finished | 8444 / 8925 / 8896 / 8640 | 8730 / 8635 / 8406 / 8965 |
+| scripts finished | 1026 / 1107 / 1104 / 1053 | 1072 / 1063 / 1024 / 1118 |
+| windows CPU, % | 5.63 / 4.94 / 4.75 / 4.95 | 5.03 / 4.99 / 5.14 / 4.59 |
+| windows PSS, MiB | 155.4 / 155.6 / 155.3 / 155.2 | 154.8 / 154.9 / 155.1 / 155.0 |
+| daemon CPU, % | 140.54 / 137.69 / 136.82 / 138.79 | 138.23 / 137.81 / 139.5 / 137.72 |
+| daemon PSS, MiB | 36.8 / 37.0 / 37.3 / 37.7 | 35.2 / 37.2 / 37.5 / 37.8 |
+| key p50, ms | 1.83 / 1.49 / 1.21 / 1.57 | 1.56 / 1.73 / 1.44 / 1.19 |
+| key p99, ms | 15.28 / 15.11 / 13.25 / 9.99 | 8.65 / 19.11 / 12.76 / 9.57 |
+| window start p50, ms | 15.78 / 15.4 / 18.67 / 15.53 | 13.74 / 19.77 / 18.48 / 18.06 |
+| window start p99, ms | 54.18 / 56.75 / 56.21 / 47.64 | 59.63 / 49.1 / 53.5 / 49.12 |
+
+- Even. Turns finished are 8,768 and 8,683 at the median (-1.0%), with
+  overlapping ranges (8,444 to 8,925 and 8,406 to 8,965); daemon CPU
+  138.2 and 138.0%, daemon PSS 37.2 and 37.4 MiB, windows PSS 155.4 and
+  155.0 MiB.
+- Window start p50 is 15.7 and 18.3 ms at the median, with overlapping
+  ranges (15.4 to 18.7 and 13.7 to 19.8); its p99 is 55.2 and 51.3 ms.
+  Key times are within noise.
+- This bench sends no spoken messages and opens no `/voice`. The spoken
+  mark's own cost is in #1629's section above, and `/voice`'s start from
+  the conversation is read beside the window (#1628).
+
+### Store test
+
+`tests/test_release_stores.py` with the 0.12.5 fixture
+(`tests/fixtures/store-v0.12.5.sql`, made from the published daemon) and
+0.12.4's: each opens on main, runs, goes down with `store_down.py` and
+opens on its release. It passes. 0.12.3's fixture goes, keeping the last
+two releases'.
