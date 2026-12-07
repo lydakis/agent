@@ -16480,6 +16480,13 @@ impl App {
                 }
             }
             "steered" => {
+                // A reply that called nothing would have ended the turn but
+                // for this steer: it is the answer, told now, not once the
+                // turn the steer keeps going ends.
+                if (self.voice.as_ref()).is_some_and(|voice| voice.reply.is_some() && !voice.called)
+                {
+                    self.voice_reply(turn, data["message"].as_i64());
+                }
                 // A reaction was drawn when it was sent.
                 if let Some(node) = data["node"].as_i64()
                     && let Some(item) = read.items.first()
@@ -16634,6 +16641,7 @@ impl App {
                     if !reply.is_empty() {
                         if let Some(voice) = &mut self.voice {
                             voice.reply = Some(reply.clone());
+                            voice.called = false;
                         }
                         self.last_reply = reply;
                     }
@@ -16813,6 +16821,9 @@ impl App {
                 }
             }
             "tool_started" => {
+                if let Some(voice) = &mut self.voice {
+                    voice.called = true;
+                }
                 self.said.clear();
                 self.unseen.clear();
                 self.thought.clear();
@@ -17173,21 +17184,7 @@ impl App {
                     }
                     _ => {}
                 }
-                // The turn's reply, for the voice to say the gist of, after
-                // what the person typed that it answers.
-                if let Some(voice) = &mut self.voice {
-                    let (answered, typed) = std::mem::take(&mut voice.typed)
-                        .into_iter()
-                        .partition(|(answers, _)| Some(*answers) == turn);
-                    voice.typed = typed;
-                    if let Some(reply) = voice.reply.take() {
-                        let mut text = String::new();
-                        for (_, typed) in answered {
-                            text.push_str(&format!("[typed] {typed}\n"));
-                        }
-                        voice.inject(format!("{text}[agent] {reply}"));
-                    }
-                }
+                self.voice_reply(turn, None);
             }
             "related" => self.related(data),
             "deleted" => {
@@ -22065,7 +22062,7 @@ impl App {
                         (&then, &mut self.voice, self.yours)
                         && !typed.trim().is_empty()
                     {
-                        voice.typed.push((answers, typed.clone()));
+                        voice.typed.push((answers, turn, typed.clone()));
                     }
                 }
                 match at {
@@ -22955,6 +22952,29 @@ impl App {
             // window it goes to gives it.
             voice.begin(String::new());
             voice.leave();
+        }
+    }
+
+    /// The turn's reply not yet told, for the voice to say the gist of,
+    /// after what the person typed that it answers: their messages before
+    /// `steer`, the one joining now, when one is.
+    fn voice_reply(&mut self, turn: Option<i64>, steer: Option<i64>) {
+        let Some(voice) = &mut self.voice else {
+            return;
+        };
+        let (answered, typed) =
+            std::mem::take(&mut voice.typed)
+                .into_iter()
+                .partition(|(answers, message, _)| {
+                    Some(*answers) == turn && steer.is_none_or(|steer| *message < steer)
+                });
+        voice.typed = typed;
+        if let Some(reply) = voice.reply.take() {
+            let mut text = String::new();
+            for (_, _, typed) in answered {
+                text.push_str(&format!("[typed] {typed}\n"));
+            }
+            voice.inject(format!("{text}[agent] {reply}"));
         }
     }
 
@@ -50231,7 +50251,7 @@ mod tests {
         // What the person typed is told with the reply of the turn that
         // takes it; what waits for a later turn waits on.
         app.voice.as_mut().unwrap().typed =
-            vec![(1, "Run the tests".into()), (2, "Then deploy".into())];
+            vec![(1, 1, "Run the tests".into()), (2, 2, "Then deploy".into())];
         app.daemon(turn_event("accepted", 1, json!({}))).await;
         app.daemon(turn_event("message", 1, json!({"node": 4})))
             .await;
@@ -50247,8 +50267,70 @@ mod tests {
         );
         assert_eq!(
             app.voice.as_ref().unwrap().typed,
-            [(2, "Then deploy".into())]
+            [(2, 2, "Then deploy".into())]
         );
+    }
+
+    #[tokio::test]
+    async fn a_reply_a_steer_keeps_from_ending_the_turn_is_told_as_the_steer_joins() {
+        let client = daemon_answering(|asked| {
+            let reply = json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "All 40 tests pass."}]});
+            json!({"items": asked["nodes"].as_array().into_iter().flatten()
+                .filter(|node| matches!(node.as_i64(), Some(4 | 6)))
+                .map(|node| json!({"node": node, "item": reply}))
+                .collect::<Vec<_>>()})
+        })
+        .await;
+        let mut app = app(client);
+        app.width = 80;
+        let (voice, mut hears, _says) = mock_voice();
+        app.voice = Some(voice);
+        app.voice.as_mut().unwrap().typed = vec![
+            (1, 1, "Run the tests".into()),
+            (1, 5, "And lint".into()),
+            (1, 8, "Ship it".into()),
+        ];
+        app.daemon(turn_event("accepted", 1, json!({}))).await;
+        // One that joins before any reply tells nothing and keeps what was
+        // typed for the reply.
+        app.daemon(turn_event("steered", 1, json!({"message": 3})))
+            .await;
+        assert_eq!(app.voice.as_ref().unwrap().typed.len(), 3);
+        app.daemon(turn_event("message", 1, json!({"node": 4})))
+            .await;
+        // A steer joins after a reply that called nothing: the reply is
+        // the answer, told now with what the person typed before it.
+        app.daemon(turn_event("steered", 1, json!({"message": 5})))
+            .await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "inject", "text": "[typed] Run the tests\n[agent] All 40 tests pass."})
+        );
+        // One that joins after a call is told nothing: the turn went on
+        // anyway, and its reply comes at its end.
+        app.daemon(turn_event("message", 1, json!({"node": 6})))
+            .await;
+        app.daemon(turn_event(
+            "tool_started",
+            1,
+            json!({"call_id": "c1", "name": "shell"}),
+        ))
+        .await;
+        app.daemon(turn_event("steered", 1, json!({"message": 8})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "inject",
+                "text": "[typed] And lint\n[typed] Ship it\n[agent] All 40 tests pass."})
+        );
+        assert!(app.voice.as_ref().unwrap().typed.is_empty());
     }
 
     #[tokio::test]
@@ -50264,7 +50346,7 @@ mod tests {
         app.beside_done().await;
         assert_eq!(
             app.voice.as_ref().unwrap().typed,
-            [(7, "Run the tests".into())]
+            [(7, 7, "Run the tests".into())]
         );
     }
 

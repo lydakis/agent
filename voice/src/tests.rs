@@ -616,6 +616,74 @@ async fn text_from_the_window_goes_in_as_the_person_s_and_mute_sends_silence() {
 }
 
 #[tokio::test]
+async fn text_waits_while_sonic_answers_or_hears_the_person_then_goes_as_one_block() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut taken = mock.take().await;
+    setup(&mut taken).await;
+    run.seen().await;
+    run.seen().await;
+    let inject = |text: &str| FromWindow::Inject { text: text.into() };
+    // Sonic answering: what the window sends waits, so it never cuts the
+    // answer off.
+    taken.say(
+        json!({"contentStart": {"contentId": "s", "type": "TEXT", "role": "ASSISTANT",
+        "additionalModelFields": "{\"generationStage\":\"SPECULATIVE\"}"}}),
+    );
+    taken.say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    run.window.send(inject("[agent] First.")).unwrap();
+    run.window.send(inject("[agent] Second.")).unwrap();
+    // A part of the answer ending is not its end.
+    taken.say(
+        json!({"contentEnd": {"contentId": "a", "type": "AUDIO", "stopReason": "PARTIAL_TURN"}}),
+    );
+    taken.say(json!({"contentStart": {"contentId": "b", "type": "AUDIO", "role": "ASSISTANT"}}));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(event) = taken.events.try_recv() {
+        assert!(event["event"].get("audioInput").is_some());
+    }
+    taken.say(json!({"contentEnd": {"contentId": "b", "type": "AUDIO", "stopReason": "END_TURN"}}));
+    let start = taken.next_not_audio().await;
+    assert_eq!(start["event"]["contentStart"]["interactive"], true);
+    assert_eq!(
+        taken.next_not_audio().await["event"]["textInput"]["content"],
+        "[agent] First.\n[agent] Second."
+    );
+    taken.next_not_audio().await;
+    // The person speaking: it waits for their words to end.
+    user_final(&taken, "u");
+    taken.say(json!({"textOutput": {"contentId": "u", "content": "and the docs"}}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    run.window.send(inject("[agent] Third.")).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(event) = taken.events.try_recv() {
+        assert!(event["event"].get("audioInput").is_some());
+    }
+    taken.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT"}}));
+    taken.next_not_audio().await;
+    assert_eq!(
+        taken.next_not_audio().await["event"]["textInput"]["content"],
+        "[agent] Third."
+    );
+    taken.next_not_audio().await;
+    // An answer that is only a tool call ends with it.
+    taken.say(
+        json!({"contentStart": {"contentId": "t", "type": "TEXT", "role": "ASSISTANT",
+        "additionalModelFields": "{\"generationStage\":\"SPECULATIVE\"}"}}),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    run.window.send(inject("[agent] Fourth.")).unwrap();
+    taken.say(json!({"contentEnd": {"contentId": "c", "type": "TOOL", "stopReason": "TOOL_USE"}}));
+    taken.next_not_audio().await;
+    assert_eq!(
+        taken.next_not_audio().await["event"]["textInput"]["content"],
+        "[agent] Fourth."
+    );
+}
+
+#[tokio::test]
 async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_so_far() {
     let mut mock = mock(None).await;
     let timing = Timing {
@@ -789,17 +857,13 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     let start = third.next_not_audio().await;
     assert_eq!(start["event"]["contentStart"]["role"], "USER");
     assert_eq!(start["event"]["contentStart"]["interactive"], true);
+    // What waited goes in as one block, so the second never cuts off
+    // Sonic's answer to the first.
     assert_eq!(
         third.next_not_audio().await["event"]["textInput"]["content"],
-        "[window] builder"
+        "[window] builder\n[window] reviewer"
     );
-    for _ in 0..2 {
-        third.next_not_audio().await;
-    }
-    assert_eq!(
-        third.next_not_audio().await["event"]["textInput"]["content"],
-        "[window] reviewer"
-    );
+    third.next_not_audio().await;
     // The connection before is closed as it hands over.
     let mut closing = Vec::new();
     while closing.len() < 3 {

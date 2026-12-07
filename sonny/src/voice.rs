@@ -677,17 +677,21 @@ pub struct Voice {
     told_asks: HashSet<usize>,
     /// The calls told as waiting, by bot, turn and call.
     told: HashSet<(String, i64, String)>,
-    /// The running turn's latest reply, told as the turn ends.
+    /// The running turn's latest reply, not yet told: told as the turn
+    /// ends, or as a steer joins it with no call since ([`Voice::called`]).
     pub reply: Option<String>,
+    /// A call started since that reply, so a steer joining now joins a
+    /// turn going on anyway, not one that reply was ending.
+    pub called: bool,
     /// The calls that sent something not yet known to have gone.
     waiting: Vec<String>,
     /// The calls to send what was heard, made while the window was going
     /// to another agent, each with what it is to send: kept, as what is
     /// typed meanwhile is, for the agent the window lands on.
     held: Vec<(String, String)>,
-    /// What the person typed to the agent, by the turn that takes it in,
-    /// told with that turn's reply.
-    pub typed: Vec<(i64, String)>,
+    /// What the person typed to the agent, by the turn that takes it in
+    /// and its message, told with that turn's reply.
+    pub typed: Vec<(i64, i64, String)>,
     /// The `start` frame, until the window's conversation is read for it
     /// ([`Voice::begin`]), and the frames written meanwhile, which go
     /// after it.
@@ -822,6 +826,7 @@ impl Voice {
             told_asks: HashSet::new(),
             told: HashSet::new(),
             reply: None,
+            called: false,
             waiting: Vec::new(),
             held: Vec::new(),
             typed: Vec::new(),
