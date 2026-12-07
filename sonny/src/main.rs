@@ -2146,10 +2146,14 @@ async fn read_status_of(
                 needs_you: needs.waits(name) || asking == Some(true) || ask.is_some(),
                 listed: held.is_ok(),
                 done: resolved,
-                now,
                 name: &|bot: &str| short(bot, &project, &lead),
             },
         );
+        // A paced row says why and when under it, as one that needs you
+        // says what for.
+        if state == status::PACED {
+            step = status::pacing(&bot.waiting_on, now);
+        }
         let place = match view.places.get(name) {
             Some((tab, Some((side, other)))) => {
                 format!("tab {tab}, {side} {}", short(other, &project, &lead))
@@ -5408,7 +5412,6 @@ fn rested_word(ended: &Value) -> String {
         needs_you: false,
         listed: true,
         done: false,
-        now: 0,
         name: &|bot: &str| bot.to_owned(),
     };
     let turn = status::Turn {
@@ -6267,6 +6270,10 @@ struct Running {
     /// The agent called a tool or wrote since the person's last words
     /// reached the turn, drawn or not.
     acted: bool,
+    /// What its paced turn waits on (`turn_paced`'s data), while it waits
+    /// on something Sonny tries again by itself: the status row says why
+    /// and when in place of the phase.
+    paced: Option<Value>,
 }
 
 /// The lists of a setting's values `/permissions` opens over the composer.
@@ -6534,16 +6541,13 @@ impl TasksAsked {
             project,
             lead,
         } = self;
-        // A task's state as every surface says it, from its record, at
-        // the time of this pass.
-        let now = home::now_ms() as u64;
+        // A task's state as every surface says it, from its record.
         let waited_on = |bot: &str| short(bot, &project, &lead);
         let say = |read: &(Value, Value), needs_you: bool, listed: bool, done: bool| {
             let beside = status::Beside {
                 needs_you,
                 listed,
                 done,
-                now,
                 name: &waited_on,
             };
             status::state(&task_turn(read), &beside).word
@@ -10000,6 +10004,7 @@ impl App {
                 note: false,
                 effort: None,
                 acted: true,
+                paced: None,
             }),
             calls: HashMap::new(),
             approvals: Vec::new(),
@@ -12320,6 +12325,7 @@ impl App {
                 note: false,
                 effort: None,
                 acted: true,
+                paced: None,
             });
             if let Some(page) = began {
                 self.turn_began_at(&page);
@@ -16427,6 +16433,7 @@ impl App {
                     note: from_lookout(data),
                     effort: data["effort"].as_str().map(str::to_owned),
                     acted: false,
+                    paced: None,
                 });
                 // New work reopens a done task: its `✓ done` stays above.
                 self.kept.showing = false;
@@ -16776,11 +16783,10 @@ impl App {
                 if !said.is_empty() {
                     self.replay = Some((said, 0));
                 }
-                // Says why, as /status does: `Rate limited` when the
-                // provider said slow down, else `Retrying: CAUSE`.
+                // Says why, in the words /status uses: `Retrying: CAUSE`.
                 if let Some(running) = &mut self.running {
                     running.phase = match data["error"].as_str() {
-                        Some(code) => crate::task::capitalized(&status::backs_off(code)),
+                        Some(code) => format!("Retrying: {}", status::cause(code)),
                         None => "Retrying".into(),
                     };
                 }
@@ -16990,6 +16996,7 @@ impl App {
             }
             "turn_paced" => {
                 if let Some(running) = &mut self.running {
+                    running.paced = None;
                     running.phase = if data["paused"] == true {
                         "Paused".into()
                     } else if data["stopped"] == true {
@@ -17003,16 +17010,21 @@ impl App {
                             status::held_cause(code, data["blocked"]["detail"].as_str());
                         format!("Held: {what}")
                     } else {
-                        // A failed call's backoff, or a hold the daemon
-                        // tries again, says what failed: a dropped
-                        // connection is not a rate limit.
-                        crate::task::capitalized(&status::waits_out(data))
+                        // Something Sonny tries again by itself: the row
+                        // says why and when.
+                        running.paced = Some(data.clone());
+                        "Paced".into()
                     };
                 }
             }
             "turn_resumed" => {
+                // The try a pace waited for starts: retrying until the
+                // model's next event says what it does.
                 if let Some(running) = &mut self.running {
-                    running.phase = "Working".into();
+                    running.phase = match running.paced.take() {
+                        Some(_) => "Retrying".into(),
+                        None => "Working".into(),
+                    };
                 }
             }
             "usage" => {
@@ -25804,7 +25816,6 @@ impl App {
                 needs_you,
                 listed: true,
                 done: false,
-                now: 0,
                 name: &|bot: &str| bot.to_owned(),
             };
             let turn = status::Turn {
@@ -27341,6 +27352,12 @@ impl App {
             ],
         };
         if let Some(running) = self.running.as_ref().filter(|_| !self.zen_hides()) {
+            if let Some(on) = &running.paced {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                return self.paced_row(on, now, aside, width);
+            }
             // In zen, what it runs or calls stays out of view, as its calls do.
             let said = match running.phase.split_once(' ') {
                 Some(("Running" | "Calling", _)) if self.zen.is_some() => "Working",
@@ -27428,6 +27445,61 @@ impl App {
         if let Some(notice) = notice {
             spans.push(Span::raw(" · ").dim());
             spans.extend(notice_spans(&notice));
+        }
+        Line::from(spans)
+    }
+
+    /// The status row while the turn is paced (`on`, what it waits on) at
+    /// `now` in milliseconds: `◌ Paced · stream stalled · retries 16:23
+    /// (esc to interrupt)`, all muted but the time, with no sweep and no
+    /// turn time. Too long, the keys go first, then why, whole; the state
+    /// and the time stay.
+    fn paced_row(
+        &self,
+        on: &Value,
+        now: u64,
+        aside: Vec<Span<'static>>,
+        width: usize,
+    ) -> Line<'static> {
+        let mut why = Some(format!(" · {}", status::why(on)));
+        let mut keys = Some(match self.input.trim().is_empty() {
+            true => " (esc to interrupt)",
+            false => " (esc to interrupt • tab to queue)",
+        });
+        // `retries in 12s`: the words muted, the time alone at the text's
+        // own weight.
+        let when = status::retries(on, now).map(|when| {
+            let time = when
+                .trim_start_matches("retries ")
+                .trim_start_matches("in ");
+            let words = &when[..when.len() - time.len()];
+            vec![
+                Span::raw(format!(" · {words}")).dim(),
+                Span::raw(time.to_owned()),
+            ]
+        });
+        let fixed = "◌ Paced".width()
+            + when.iter().flatten().map(Span::width).sum::<usize>()
+            + match aside.is_empty() {
+                true => 0,
+                false => 3 + aside.iter().map(Span::width).sum::<usize>(),
+            };
+        let room = |why: &Option<String>, keys: Option<&str>| {
+            fixed + why.as_ref().map_or(0, |why| why.width()) + keys.map_or(0, str::width)
+        };
+        if room(&why, keys) > width {
+            keys = None;
+        }
+        if room(&why, keys) > width {
+            why = None;
+        }
+        let mut spans = vec![Span::raw("◌ Paced").dim()];
+        spans.extend(why.map(|why| Span::raw(why).dim()));
+        spans.extend(when.into_iter().flatten());
+        spans.extend(keys.map(|keys| Span::raw(keys).dim()));
+        if !aside.is_empty() {
+            spans.push(Span::raw(" · ").dim());
+            spans.extend(aside);
         }
         Line::from(spans)
     }
@@ -31132,6 +31204,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         assert_eq!(
             shown(&app),
@@ -32157,6 +32230,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         // An older lifted call asks for a step while turn 7 waits.
         let step = json!({"call_id": "c1/1", "step_of": "c1", "request": 1, "gates": ["manual"]});
@@ -38033,6 +38107,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         app.input.set("also the docs");
         app.notice = Some("the model retried; its reply may repeat".into());
@@ -38086,6 +38161,7 @@ mod tests {
                 note: false,
                 effort: None,
                 acted: false,
+                paced: None,
             });
             for width in [100, 60, 44] {
                 assert!(fits(&app, width).ends_with("… (0s • esc to interrupt)"));
@@ -39160,6 +39236,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         let esc = || Event::Key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         // The question asks first: Esc sets it aside, the turn runs on.
@@ -39198,6 +39275,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         let hint = |app: &App| {
             let (lines, _) = app.composer(100);
@@ -39264,6 +39342,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         app.yours = Some(1);
         assert!(!app.status_line().to_string().contains("tab to queue"));
@@ -40325,7 +40404,7 @@ mod tests {
         let words = [
             "waiting on fix",
             "waiting on its reviewer",
-            "rate limited",
+            "paced",
             "paused",
             "parked by a restart",
             "starting",
@@ -40374,7 +40453,6 @@ mod tests {
                     needs_you: false,
                     listed: true,
                     done: false,
-                    now: home::now_ms() as u64,
                     name: &name,
                 };
                 status::state(&status::Turn::of(row).0, &beside)
@@ -41602,22 +41680,93 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_connection_backing_off_never_reads_as_a_rate_limit() {
+    async fn a_turn_sonny_retries_reads_paced_until_the_try_starts() {
         let client = daemon_answering(|_| json!({})).await;
         let mut app = app(client);
         app.daemon(turn_event("accepted", 1, json!({}))).await;
         let paced = |data: Value| turn_event("turn_paced", 1, data);
-        app.daemon(paced(
+        let phase = |app: &App| app.running.as_ref().unwrap().phase.clone();
+        // A backoff, a closed pool, a hold Sonny tries again: all paced,
+        // the row saying why and when.
+        for on in [
             json!({"resume_at_ms": 9, "retrying": "provider_stream_failed"}),
-        ))
-        .await;
+            json!({"resume_at_ms": 9}),
+            json!({"resume_at_ms": 9, "blocked": {"code": "provider_stream_stalled"}}),
+            json!({"resume_at_ms": 9, "blocked": {"code": "provider_quota_exhausted"}}),
+        ] {
+            app.daemon(paced(on.clone())).await;
+            assert_eq!(phase(&app), "Paced", "{on}");
+            assert_eq!(app.running.as_ref().unwrap().paced, Some(on));
+        }
+        // The try starts: retrying, until the model's next event.
+        app.daemon(turn_event("turn_resumed", 1, json!({}))).await;
+        assert_eq!(phase(&app), "Retrying");
+        assert!(app.running.as_ref().unwrap().paced.is_none());
+        app.daemon(json!({"event": "text_delta", "bot": "b", "turn": 1, "item": 0, "text": "Hi"}))
+            .await;
+        assert_eq!(phase(&app), "Working");
+        // What only the person can fix is held, and the pause and a stop
+        // keep their own words: none of them paced.
+        for (on, said) in [
+            (
+                json!({"blocked": {"code": "provider_http_401"}}),
+                "Held: API key refused",
+            ),
+            (json!({"resume_at_ms": null, "paused": true}), "Paused"),
+            (json!({"resume_at_ms": null, "stopped": true}), "Stopped"),
+        ] {
+            app.daemon(paced(on)).await;
+            assert_eq!(phase(&app), said);
+            assert!(app.running.as_ref().unwrap().paced.is_none());
+        }
+        app.daemon(turn_event("turn_resumed", 1, json!({}))).await;
+        assert_eq!(phase(&app), "Working");
+    }
+
+    #[tokio::test]
+    async fn the_paced_row_says_why_and_when_and_gives_way_keys_first() {
+        let client = daemon_answering(|_| json!({})).await;
+        let app = app(client);
+        let now = 1_800_000_000_000;
+        let at = now + 22 * 60_000;
+        let time = asks::clock((at / 1000) as i64, (now / 1000) as i64);
+        let on = json!({"resume_at_ms": at, "retrying": "provider_stream_stalled"});
+        let row = |on: &Value, width: usize| app.paced_row(on, now, Vec::new(), width);
+        let text = |line: &Line| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        let full = format!("◌ Paced · stream stalled · retries {time} (esc to interrupt)");
+        assert_eq!(text(&row(&on, 100)), full);
+        // Too narrow: the keys go first, then why, whole; the state and
+        // the time stay.
+        let bare = format!("◌ Paced · stream stalled · retries {time}");
+        assert_eq!(text(&row(&on, full.width() - 1)), bare);
         assert_eq!(
-            app.running.as_ref().unwrap().phase,
-            "Retrying: provider unreachable"
+            text(&row(&on, bare.width() - 1)),
+            format!("◌ Paced · retries {time}")
         );
-        // A pool a rate limit closed says so.
-        app.daemon(paced(json!({"resume_at_ms": 9}))).await;
-        assert_eq!(app.running.as_ref().unwrap().phase, "Rate limited");
+        assert_eq!(text(&row(&on, 10)), format!("◌ Paced · retries {time}"));
+        // All muted but the time, which stands at the text's own weight.
+        let line = row(&on, 100);
+        for span in &line.spans {
+            let dim = span.style.add_modifier.contains(Modifier::DIM);
+            assert_eq!(dim, span.content != time, "{:?}", span.content);
+        }
+        // Under a minute off it counts down.
+        let soon = json!({"resume_at_ms": now + 12_000, "retrying": "provider_http_429"});
+        let line = row(&soon, 100);
+        assert_eq!(
+            text(&line),
+            "◌ Paced · rate limited · retries in 12s (esc to interrupt)"
+        );
+        assert!(
+            line.spans
+                .iter()
+                .any(|s| s.content == "12s" && s.style.add_modifier.is_empty())
+        );
     }
 
     #[tokio::test]
@@ -41626,18 +41775,15 @@ mod tests {
         let mut app = app(client);
         app.daemon(turn_event("accepted", 1, json!({}))).await;
         for (error, phase) in [
-            (json!("provider_http_429"), "Rate limited"),
-            (json!("provider_rate_limited"), "Rate limited"),
+            (json!("provider_http_429"), "Retrying: rate limited"),
+            (json!("provider_rate_limited"), "Retrying: rate limited"),
             (json!("provider_http_529"), "Retrying: provider overloaded"),
+            (json!("provider_stream_stalled"), "Retrying: stream stalled"),
             (
                 json!("provider_stream_failed"),
                 "Retrying: provider unreachable",
             ),
             (json!("provider_http_502"), "Retrying: HTTP 502"),
-            (
-                json!("process_interrupted"),
-                "Retrying: process_interrupted",
-            ),
             (Value::Null, "Retrying"),
         ] {
             let mut data = json!({"attempt": 1, "delay_ms": 500});
@@ -41647,18 +41793,6 @@ mod tests {
             app.daemon(turn_event("retry", 1, data)).await;
             assert_eq!(app.running.as_ref().unwrap().phase, phase);
         }
-        // A backoff parked after a 429 reads the same, as does /status.
-        app.daemon(turn_event(
-            "turn_paced",
-            1,
-            json!({"resume_at_ms": 9, "retrying": "provider_http_429"}),
-        ))
-        .await;
-        assert_eq!(app.running.as_ref().unwrap().phase, "Rate limited");
-        assert_eq!(
-            status::paced(&json!({"retrying": "provider_http_429"}), 0),
-            "rate limited"
-        );
     }
 
     #[tokio::test]
@@ -41713,6 +41847,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         app.tell_status();
         assert_eq!(app.told, Some(("working", "working".into())));
@@ -44209,6 +44344,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         app.key(Event::FocusLost).await;
         assert!(!app.kept.closing && !app.kept.showing);

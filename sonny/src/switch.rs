@@ -40,15 +40,13 @@ impl Agent {
 
 /// What a `bots` row says its agent is doing, as every surface says it
 /// ([`crate::status::state`]): needs you while it `waits` on the person,
-/// done once closed, and an agent it waits on named as `name` names it,
-/// at `now` in milliseconds.
-fn state(bot: &Value, waits: bool, now: u64, name: &dyn Fn(&str) -> String) -> String {
+/// done once closed, and an agent it waits on named as `name` names it.
+fn state(bot: &Value, waits: bool, name: &dyn Fn(&str) -> String) -> String {
     let (turn, closed) = crate::status::Turn::of(bot);
     let beside = crate::status::Beside {
         needs_you: waits,
         listed: true,
         done: closed,
-        now,
         name,
     };
     crate::status::state(&turn, &beside).word
@@ -107,7 +105,6 @@ pub fn listed(
         None => (String::new(), current.to_owned()),
     };
     let named = |bot: &str| crate::short(bot, &here, &lead);
-    let now = crate::home::now_ms() as u64;
     let mut rows: Vec<(u8, bool, &str, &Value)> = (bots.iter())
         // Side chats go once idle; they are never switched to, nor
         // Sonny's own bots, nor a workflow's workers.
@@ -123,7 +120,7 @@ pub fn listed(
     let agents: Vec<Agent> = rows
         .into_iter()
         .map(|(rank, _, name, bot)| {
-            let state = state(bot, waits(name), now, &named);
+            let state = state(bot, waits(name), &named);
             // Another project's folder tells it apart; this project's
             // are this folder or its copies, which say nothing more.
             let folder = (bot["workspace"].as_str())

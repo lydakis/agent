@@ -79,7 +79,7 @@ pub enum Group {
     NeedsYou,
     /// Its last turn failed: it asks nothing, but it stopped short.
     Failed,
-    /// A turn running, queued, rate limited, or waiting on other tasks;
+    /// A turn running, queued, paced, or waiting on other tasks;
     /// or one made and not run yet.
     Working,
     /// Its turn ended, or was stopped, with nothing open; a pull request
@@ -265,8 +265,6 @@ pub struct Beside<'a> {
     pub listed: bool,
     /// Closed, done, by itself, its lead or the person.
     pub done: bool,
-    /// Now, in milliseconds, which a paced turn's time is said against.
-    pub now: u64,
     /// How an agent it waits on is named where it is shown.
     pub name: &'a dyn Fn(&str) -> String,
 }
@@ -306,8 +304,10 @@ pub const WAITING_ON: &str = "waiting on ";
 pub const REVIEWER: &str = "its reviewer";
 /// Its turn waits in line.
 pub const QUEUED: &str = "queued";
-/// Its provider said slow down.
-pub const RATE_LIMITED: &str = "rate limited";
+/// Its turn waits on something Sonny tries again by itself: a backoff, a
+/// rate limit, a usage limit, a stalled stream. Why and when are said
+/// beside it ([`pacing`]).
+pub const PACED: &str = "paced";
 /// It was made and has not run yet.
 pub const STARTING: &str = "starting";
 /// Its turn ended and nothing is open: it rests, until it or the person
@@ -328,9 +328,6 @@ pub const DONE: &str = "done";
 pub const PARKED: &str = "parked by a restart";
 /// A turn the pull cord parked until work resumes.
 pub const PAUSED: &str = "paused";
-/// A paced turn's state while it backs off from a failed call, before
-/// what failed.
-pub const RETRYING: &str = "retrying: ";
 /// An agent that is gone.
 pub const REMOVED: &str = "removed";
 
@@ -345,14 +342,8 @@ impl State {
             held if held.starts_with(HELD) => (Group::NeedsYou, "?", Hue::NeedsYou),
             FAILED => (Group::Failed, "✗", Hue::Failed),
             WORKING => (Group::Working, "●", Hue::Live),
-            QUEUED | STARTING | PARKED | PAUSED => (Group::Working, "◌", Hue::Muted),
-            waits
-                if waits.starts_with(WAITING_ON)
-                    || waits.starts_with(RATE_LIMITED)
-                    || waits.starts_with(RETRYING) =>
-            {
-                (Group::Working, "◌", Hue::Muted)
-            }
+            QUEUED | STARTING | PARKED | PAUSED | PACED => (Group::Working, "◌", Hue::Muted),
+            waits if waits.starts_with(WAITING_ON) => (Group::Working, "◌", Hue::Muted),
             INTERRUPTED | REMOVED => (Group::Idle, "■", Hue::Muted),
             DONE => (Group::Done, "✓", Hue::Muted),
             _ => (Group::Idle, "○", Hue::Muted),
@@ -422,7 +413,9 @@ fn word(turn: &Turn, beside: &Beside) -> String {
                     false => format!("{WAITING_ON}{}", named.join(", ")),
                 }
             }
-            Some("paced") => paced(on, beside.now),
+            Some("paced") if on["stopped"] == true => PARKED.into(),
+            Some("paced") if on["paused"] == true => PAUSED.into(),
+            Some("paced") => PACED.into(),
             _ => WORKING.into(),
         };
     }
@@ -436,51 +429,39 @@ fn word(turn: &Turn, beside: &Beside) -> String {
     .into()
 }
 
-/// How long a turn's wait for its pool goes unsaid: past it, the state
-/// says when it is tried again.
-const PACED_SAID_MS: u64 = 5 * 60_000;
+/// Why a paced turn waits and when it tries again, from what it waits
+/// on (`waiting_on`) at `now` in milliseconds: `stream stalled · retries
+/// 16:23`, the time left out where the daemon gives none.
+pub fn pacing(on: &serde_json::Value, now: u64) -> String {
+    let why = why(on);
+    match retries(on, now) {
+        Some(when) => format!("{why} · {when}"),
+        None => why,
+    }
+}
 
-/// A paced turn's state, as what it waits on says (`waiting_on`), at
-/// `now` in milliseconds: parked by a stop or the pause, or waiting out a
-/// rate limit or a failed call's backoff, with the time it is tried again
-/// once that is more than five minutes off.
-pub fn paced(on: &serde_json::Value, now: u64) -> String {
-    if on["stopped"] == true {
-        return PARKED.into();
-    }
-    if on["paused"] == true {
-        return PAUSED.into();
-    }
-    let what = waits_out(on);
-    match on["resume_at_ms"].as_u64() {
-        Some(at) if at > now + PACED_SAID_MS => format!(
-            "{what} until {}",
+/// Why a paced turn waits (`waiting_on`), in [`cause`]'s words: what
+/// failed, for a backoff or a hold Sonny tries again by itself; else its
+/// provider's pool, closed by a rate limit.
+pub fn why(on: &serde_json::Value) -> String {
+    let code = on["retrying"].as_str().or(on["blocked"]["code"].as_str());
+    cause(code.unwrap_or("provider_rate_limited"))
+}
+
+/// When a paced turn (`waiting_on`) tries again, at `now` in
+/// milliseconds: `retries 16:23`, under a minute off `retries in 12s`,
+/// on another day as a question's card says a time. None where the
+/// daemon gives no time.
+pub fn retries(on: &serde_json::Value, now: u64) -> Option<String> {
+    let at = on["resume_at_ms"].as_u64()?;
+    Some(match at.saturating_sub(now) {
+        0 => "retries now".to_owned(),
+        left if left < 60_000 => format!("retries in {}s", left.div_ceil(1000)),
+        _ => format!(
+            "retries {}",
             crate::asks::clock((at / 1000) as i64, (now / 1000) as i64)
         ),
-        _ => what,
-    }
-}
-
-/// What a paced turn waits out (`waiting_on`): a failed call's backoff,
-/// or a hold the daemon tries again on its own, says what failed, so a
-/// dropped connection never reads as a rate limit; else its provider's
-/// pool, closed by a rate limit.
-pub fn waits_out(on: &serde_json::Value) -> String {
-    match on["retrying"].as_str().or(on["blocked"]["code"].as_str()) {
-        Some(code) => backs_off(code),
-        None => RATE_LIMITED.into(),
-    }
-}
-
-/// What a failed call waits out before it is tried again, from what
-/// failed (`code`): a provider that said slow down is rate limited, the
-/// state's own word; anything else is retrying, with what failed in
-/// [`cause`]'s words.
-pub fn backs_off(code: &str) -> String {
-    match code {
-        "provider_rate_limited" | "provider_http_429" => RATE_LIMITED.into(),
-        _ => format!("{RETRYING}{}", cause(code)),
-    }
+    })
 }
 
 /// A state word's mark, alone, in its hue, as [`State::of`] draws it.
@@ -1480,8 +1461,17 @@ pub fn cause(code: &str) -> String {
         "workspace_required" => "no folder to work in",
         "provider_overloaded" | "provider_http_529" => "provider overloaded",
         "provider_response_failed" => "provider failed",
-        "provider_rate_limited" | "provider_http_429" => RATE_LIMITED,
+        "provider_rate_limited" | "provider_http_429" => "rate limited",
         "provider_models_limit" | "provider_response_limit" => "reply too large",
+        "provider_stream_stalled" => "stream stalled",
+        "provider_server_error" => "provider error",
+        "provider_plan_unavailable" => "plan unavailable",
+        "provider_login_throttled" => "sign-in rate limited",
+        "provider_login_refreshed" => "sign-in refreshed",
+        "provider_signature_expired" => "request signature expired",
+        "provider_socket_expired" => "connection expired",
+        "provider_admission_timeout" => "connections full",
+        "truncated_sse_frame" => "reply cut off",
         _ if code.starts_with("provider_connection_") || code.starts_with("provider_stream_") => {
             "provider unreachable"
         }
@@ -1542,9 +1532,6 @@ pub fn held_cause(code: &str, detail: Option<&str>) -> (String, String) {
                 None => "run aws sso login, then agent retry".to_owned(),
             }
         }
-        "provider_quota_exhausted" => {
-            "they go on when the limit resets, tried again each hour at most".to_owned()
-        }
         "provider_key_unavailable" => {
             "set the key in ~/.agent/keys/env and restart the daemon".to_owned()
         }
@@ -1560,14 +1547,19 @@ pub fn held_cause(code: &str, detail: Option<&str>) -> (String, String) {
     (cause(code), fix)
 }
 
-/// The turns held on a cause (`held`'s answer: its counts by cause and
-/// its first page), one alert per cause: what holds them, how many agents,
-/// those the page names, and how to set it right.
+/// The turns held on a cause the person must fix ([`persons`]; `held`'s
+/// answer: its counts by cause and its first page), one alert per cause:
+/// what holds them, how many agents, those the page names, and how to set
+/// it right. A cause Sonny tries again by itself is no alert: each of its
+/// agents' rows says it is paced.
 pub fn held_alerts(listed: &serde_json::Value) -> Vec<Alert> {
     // What, its fix, how many agents, and the names the page holds.
     let mut causes: Vec<(String, String, u64, Vec<String>)> = Vec::new();
     for cause in listed["causes"].as_array().into_iter().flatten() {
         let code = cause["code"].as_str().unwrap_or("");
+        if !persons(code) {
+            continue;
+        }
         let (what, fix) = held_cause(code, cause["detail"].as_str());
         // Codes that read the same are one alert; an agent held on two of
         // them counts in each.
@@ -1790,7 +1782,7 @@ fn agent_lines(
 
 /// A row's `spans` ended: what it tracks at its right edge, then under
 /// it, as asked, its model and profile, and what one that needs the
-/// person waits for.
+/// person waits for, or why a paced one waits.
 fn row_end(
     row: &Row,
     mut spans: Vec<Span<'static>>,
@@ -1849,7 +1841,8 @@ fn row_end(
             ));
         }
     }
-    let says = matches!(row.group, Group::NeedsYou | Group::Failed);
+    // What it waits for, or why it is paced and when it tries again.
+    let says = matches!(row.group, Group::NeedsYou | Group::Failed) || row.state == PACED;
     if !row.latest.is_empty() && (details || says) {
         // The agent's words, read as the Markdown they are.
         let line = Line::from(crate::transcript::inline(&row.latest, Default::default())).dim();
@@ -1987,55 +1980,76 @@ mod tests {
     }
 
     #[test]
-    fn a_paced_turn_says_what_holds_it() {
+    fn a_paced_turn_says_why_and_when_it_retries() {
         use serde_json::json;
         let now = 1_800_000_000_000;
-        assert_eq!(
-            paced(&json!({"resume_at_ms": null, "stopped": true}), now),
-            PARKED
-        );
-        assert_eq!(
-            paced(&json!({"resume_at_ms": null, "paused": true}), now),
-            PAUSED
-        );
-        assert_eq!(
-            paced(&json!({"resume_at_ms": now + 30_000}), now),
-            "rate limited"
-        );
+        let clock = |at: u64| crate::asks::clock((at / 1000) as i64, (now / 1000) as i64);
         let later = now + 2 * 3_600_000;
-        assert_eq!(
-            paced(&json!({"resume_at_ms": later}), now),
-            format!(
-                "rate limited until {}",
-                crate::asks::clock((later / 1000) as i64, (now / 1000) as i64)
-            )
-        );
-        // A dropped connection's backoff says so, not a rate limit.
-        assert_eq!(
-            paced(
-                &json!({"resume_at_ms": now + 4_000, "retrying": "provider_stream_failed"}),
-                now
+        // Each reason from the one cause table, whichever way the daemon
+        // paced it: a backoff, a hold it tries again, a closed pool.
+        for (on, why) in [
+            (
+                json!({"retrying": "provider_stream_stalled"}),
+                "stream stalled",
             ),
-            "retrying: provider unreachable"
-        );
-        assert_eq!(
-            paced(
-                &json!({"resume_at_ms": later, "retrying": "provider_http_529"}),
-                now
+            (
+                json!({"blocked": {"code": "provider_stream_stalled"}}),
+                "stream stalled",
             ),
-            format!(
-                "retrying: provider overloaded until {}",
-                crate::asks::clock((later / 1000) as i64, (now / 1000) as i64)
-            )
-        );
-        for state in [
-            PARKED,
-            PAUSED,
-            "rate limited until 14:05",
-            "retrying: provider unreachable",
+            (
+                json!({"retrying": "provider_connection_reset"}),
+                "provider unreachable",
+            ),
+            (
+                json!({"retrying": "provider_http_529"}),
+                "provider overloaded",
+            ),
+            (json!({"retrying": "provider_http_503"}), "HTTP 503"),
+            (
+                json!({"retrying": "provider_server_error"}),
+                "provider error",
+            ),
+            (json!({"retrying": "truncated_sse_frame"}), "reply cut off"),
+            (json!({"retrying": "provider_http_429"}), "rate limited"),
+            (
+                json!({"blocked": {"code": "provider_quota_exhausted"}}),
+                "usage limit reached",
+            ),
+            (json!({}), "rate limited"),
         ] {
-            assert_eq!(mark(state).content, "◌ ", "{state}");
+            let mut on = on;
+            on["resume_at_ms"] = json!(later);
+            assert_eq!(
+                pacing(&on, now),
+                format!("{why} · retries {}", clock(later))
+            );
         }
+        // When: under a minute off it counts down, at its time it is now,
+        // with no time from the daemon it says why alone.
+        let at = |ms: u64| json!({"resume_at_ms": ms, "retrying": "provider_stream_stalled"});
+        assert_eq!(
+            pacing(&at(now + 11_200), now),
+            "stream stalled · retries in 12s"
+        );
+        assert_eq!(
+            pacing(&at(now + 59_000), now),
+            "stream stalled · retries in 59s"
+        );
+        assert_eq!(pacing(&at(now), now), "stream stalled · retries now");
+        let minutes = now + 3 * 60_000;
+        assert_eq!(
+            retries(&at(minutes), now),
+            Some(format!("retries {}", clock(minutes)))
+        );
+        let unsaid = json!({"resume_at_ms": null, "retrying": "provider_stream_stalled"});
+        assert_eq!(pacing(&unsaid, now), "stream stalled");
+        // Another day says it as a question's card does.
+        let days = now + 3 * 86_400_000;
+        assert_eq!(
+            retries(&at(days), now),
+            Some(format!("retries {}", clock(days)))
+        );
+        assert!(clock(days).contains('-'), "{}", clock(days));
     }
 
     #[test]
@@ -2148,12 +2162,19 @@ mod tests {
         );
         // Counted in all, named as far as the page goes.
         let many = serde_json::json!({"held": [
-            {"bot": "api", "blocked": {"code": "provider_quota_exhausted", "since_ms": 1}},
-        ], "causes": [{"code": "provider_quota_exhausted", "turns": 7000, "bots": 6000}]});
+            {"bot": "api", "blocked": {"code": "provider_http_401", "since_ms": 1}},
+        ], "causes": [{"code": "provider_http_401", "turns": 7000, "bots": 6000}]});
         assert_eq!(
             held_alerts(&many)[0].said,
-            "usage limit reached · 6000 agents waiting: api and 5999 more"
+            "API key refused · 6000 agents waiting: api and 5999 more"
         );
+        // What Sonny tries again by itself is no alert: its rows say paced.
+        let paced = serde_json::json!({"held": [
+            {"bot": "api", "blocked": {"code": "provider_quota_exhausted", "since_ms": 1}},
+            {"bot": "web", "blocked": {"code": "provider_stream_stalled", "since_ms": 1}},
+        ], "causes": [{"code": "provider_quota_exhausted", "turns": 1, "bots": 1},
+                      {"code": "provider_stream_stalled", "turns": 1, "bots": 1}]});
+        assert!(held_alerts(&paced).is_empty());
         assert_eq!(State::of("held: ChatGPT sign-in").group, Group::NeedsYou);
         // Expired AWS keys and keys the AWS CLI cannot give read as one
         // sign-in, with how to sign in again.
@@ -2181,7 +2202,6 @@ mod tests {
             needs_you,
             listed,
             done,
-            now: 1_000_000,
             name: &name,
         };
         state(&Turn::of(&row).0, &beside)
@@ -2216,16 +2236,11 @@ mod tests {
         // A call that waits on no agent is the turn at work.
         let answer = json!({"call_id": "c1", "answer": "ask"});
         assert_eq!(word(running("waiting", answer), false, false), "working");
-        // Paced: rate limited, retrying, paused or parked by a restart.
-        assert_eq!(
-            word(running("paced", json!({})), false, false),
-            "rate limited"
-        );
+        // Paced, whatever it waits out; paused and parked by a restart
+        // are not paced, though the daemon's word is.
+        assert_eq!(word(running("paced", json!({})), false, false), "paced");
         let retry = json!({"retrying": "provider_connection_reset"});
-        assert_eq!(
-            word(running("paced", retry), false, false),
-            "retrying: provider unreachable"
-        );
+        assert_eq!(word(running("paced", retry), false, false), "paced");
         assert_eq!(
             word(running("paced", json!({"paused": true})), false, false),
             "paused"
@@ -2256,28 +2271,21 @@ mod tests {
         }
         // A hold the daemon tries again on its own, an outage that outlasted
         // its retries or a usage limit, is paced: nothing for the person.
-        for (code, what) in [
-            ("provider_stream_stalled", "retrying: provider unreachable"),
-            (
-                "provider_connection_reset",
-                "retrying: provider unreachable",
-            ),
-            ("provider_http_503", "retrying: HTTP 503"),
-            ("provider_overloaded", "retrying: provider overloaded"),
-            ("provider_quota_exhausted", "retrying: usage limit reached"),
-            ("provider_rate_limited", "rate limited"),
+        for code in [
+            "provider_stream_stalled",
+            "provider_connection_reset",
+            "provider_http_503",
+            "provider_overloaded",
+            "provider_quota_exhausted",
+            "provider_rate_limited",
         ] {
-            let paced = |at: u64| {
-                let on = json!({"resume_at_ms": at, "blocked": {"code": code}});
-                said(running("paced", on), false, false, true)
-            };
-            let soon = paced(1_060_000);
+            let on = json!({"resume_at_ms": 9_000_000, "blocked": {"code": code}});
+            let paced = said(running("paced", on), false, false, true);
             assert_eq!(
-                (soon.word.as_str(), soon.mark, soon.group),
-                (what, "◌", Group::Working)
+                (paced.word.as_str(), paced.mark, paced.group),
+                ("paced", "◌", Group::Working),
+                "{code}"
             );
-            let later = paced(1_000_000 + 22 * 60_000).word;
-            assert!(later.starts_with(&format!("{what} until ")), "{later}");
         }
         // An agent that never ran is starting, and works.
         let never = said(
@@ -2328,7 +2336,9 @@ mod tests {
             ("working", Group::Working),
             ("waiting on fix", Group::Working),
             ("queued", Group::Working),
-            ("rate limited until 14:02", Group::Working),
+            ("paced", Group::Working),
+            ("paused", Group::Working),
+            ("parked by a restart", Group::Working),
             ("starting", Group::Working),
             ("idle", Group::Idle),
             ("no reply", Group::Idle),
@@ -2354,8 +2364,7 @@ mod tests {
             ("waiting on fix, docs", "◌", None),
             ("waiting on its reviewer", "◌", None),
             ("queued", "◌", None),
-            ("rate limited", "◌", None),
-            ("retrying: provider unreachable", "◌", None),
+            ("paced", "◌", None),
             ("starting", "◌", None),
             ("idle", "○", None),
             ("no reply", "○", None),
