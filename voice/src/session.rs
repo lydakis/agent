@@ -505,7 +505,14 @@ impl Session {
                     match down {
                         // Nothing is asked of it yet; it only says it is there.
                         Some(Down::Event(_)) => {}
-                        _ => next = None,
+                        // Lost: one for the agent the window went to is
+                        // opened again at once.
+                        _ => {
+                            next = None;
+                            if !self.queued.is_empty() && opening.is_none() {
+                                opening = Some(self.open());
+                            }
+                        }
                     }
                 }
                 down = async { draining.as_mut().unwrap().conn.down.recv().await }, if draining.is_some() => {

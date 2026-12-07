@@ -444,8 +444,9 @@ impl Live {
                                 "content": crate::frames::window_line(&name),
                             });
                             let mut sends = vec![told];
-                            // A session not started yet takes it as history.
-                            if socket.is_some() && started {
+                            // A session not asked for yet takes it as history;
+                            // one asked for already is told it once started.
+                            if socket.is_some() {
                                 let text = conversation(&history);
                                 sends.extend(self.appends("thinking", None, &text));
                             }

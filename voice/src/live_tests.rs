@@ -531,3 +531,46 @@ async fn the_meter_hears_the_mic_and_the_speech_and_is_quiet_while_muted() {
         }
     ));
 }
+
+#[tokio::test]
+async fn a_switch_while_the_session_starts_is_told_once_it_has() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Connecting
+        }
+    );
+    run.mic(100).await;
+    let mut session = tokio::time::timeout(Duration::from_secs(5), taken.recv())
+        .await
+        .expect("a session in time")
+        .unwrap();
+    // Asked for with the conversation before: the one switched to is told
+    // as thinking once the session has started.
+    session.next().await;
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+            history: vec![Said {
+                role: Role::User,
+                text: "Review the diff.".into(),
+            }],
+        })
+        .unwrap();
+    session.say(json!({"type": "session.started", "session": {"id": "sess_1"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    let told = session.next_not_audio().await;
+    assert_eq!(told["type"], "session.instructions.append");
+    assert_eq!(told["content"], "[window] reviewer");
+    let thinking = session.next_not_audio().await;
+    assert_eq!(thinking["type"], "session.thinking.append");
+    assert_eq!(thinking["delegation_id"], Value::Null);
+    assert_eq!(thinking["content"], "[person] Review the diff.");
+}
