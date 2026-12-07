@@ -22998,7 +22998,7 @@ impl App {
         match voice.begun() {
             false => {
                 voice.begin(context);
-                self.voice_new(&mut voice);
+                self.voice_new(&mut voice, &self.asks);
             }
             true => voice.name(&name, context),
         }
@@ -23165,17 +23165,20 @@ impl App {
         let Some(mut voice) = self.voice.take() else {
             return;
         };
-        for text in self.voice_new(&mut voice) {
+        // Only the question in focus, which what is said answers, as
+        // typed words do; the next once it is in focus.
+        let asking: Vec<asks::Ask> = self.asking().into_iter().cloned().collect();
+        for text in self.voice_new(&mut voice, &asking) {
             voice.inject(text);
         }
         self.voice = Some(voice);
     }
 
-    /// The questions and approvals waiting here that `voice` was not told
-    /// of, each taken as told.
-    fn voice_new(&self, voice: &mut voice::Voice) -> Vec<String> {
+    /// The questions of `asks` and the approvals waiting here that `voice`
+    /// was not told of, each taken as told.
+    fn voice_new(&self, voice: &mut voice::Voice, asks: &[asks::Ask]) -> Vec<String> {
         let mut texts = Vec::new();
-        for ask in &self.asks {
+        for ask in asks {
             if let Some(text) = voice.ask(&self.bot, ask) {
                 texts.push(text);
             }
@@ -50120,9 +50123,12 @@ mod tests {
             "<startup_context>\nStartup context from Sonny.\nThis is background context about the conversation so far. It may be incomplete or stale. Use it to inform responses, and do not repeat it back unless relevant.\n\n## Current Thread\nMost recent user/assistant turns from this exact thread. Use them for continuity when responding.\n\n### Latest turn\nUser:\nRun the tests\n\nAssistant:\nAll 40 tests pass.\n</startup_context>"
         );
         // What waited then is taken as told without being said; a question
-        // after it is told live.
+        // after it is told live once it is the one in focus, which what is
+        // said answers.
         app.voice_tell();
         app.asks.push(ask("ask:2/c2", "Ship it?"));
+        app.voice_tell();
+        app.asks.remove(0);
         app.voice_tell();
         assert_eq!(told(&mut hears).await["text"], "[ask] #2 Ship it?");
         // Going on with an agent the window lands on, it is given that
