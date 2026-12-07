@@ -16421,3 +16421,75 @@ page cache dropped before each run.
 0.12.5's: each opens on main, runs, goes down with `store_down.py` and
 opens on its release. It passes. 0.12.4's fixture goes, keeping the last
 two releases'.
+
+## Release 0.12.7 against 0.12.6
+
+0.12.7 is a patch release. It holds every pull request since 0.12.6
+(#1634 to #1636). Neither the protocol (120) nor the schema (125) moves:
+the changes are in `/voice` (#1635), in compaction's catch-up (#1636) and
+in the release fixture and these measurements (#1634).
+
+This measures v0.12.6 (5726665) against v0.12.7 (ba85ee8), with the same
+setup as "Release 0.12.6 against 0.12.5": release builds (glibc) on one
+4-core Linux container, each side built with `cargo build --release
+--locked --bin agent`, then `-p sonny --bin sonny`, in its own worktree and
+target folder; each side its own daemon and Sonny, with its own
+10,000-agent seed; base and head alternated, binaries copied fresh and the
+page cache dropped before each run.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.12.6 | 0.12.7 |
+| --- | ---: | ---: |
+| window start, s | 0.052 / 0.053 / 0.066 / 0.051 / 0.054 / 0.048 | 0.05 / 0.048 / 0.053 / 0.05 / 0.059 / 0.057 |
+| key p99, ms | 1.65 / 2.0 / 1.36 / 3.79 / 1.5 / 1.48 | 1.23 / 1.59 / 1.2 / 1.39 / 6.73 / 1.44 |
+| turn p50, ms | 47.88 / 47.92 / 47.96 / 47.88 / 48.06 / 47.96 | 47.91 / 47.99 / 47.9 / 47.77 / 47.97 / 48.02 |
+| turn p99, ms | 56.45 / 51.89 / 52.46 / 52.27 / 53.86 / 48.71 | 48.52 / 52.79 / 48.66 / 48.64 / 50.0 / 51.25 |
+| idle daemon PSS, MiB | 18.2 / 18.4 / 18.4 / 18.4 / 18.1 / 17.7 | 18.4 / 18.6 / 18.6 / 18.3 / 17.6 / 18.7 |
+| idle window PSS, MiB | 16.4 / 16.3 / 16.4 / 16.3 / 16.2 / 16.3 | 16.1 / 16.4 / 16.3 / 16.3 / 16.2 / 16.2 |
+| idle window wakeups, /s | 4.5 / 4.6 / 4.5 / 4.6 / 4.6 / 4.6 | 4.6 / 4.5 / 4.6 / 4.5 / 4.5 / 4.6 |
+
+- Even. Window start is 52.5 and 51.5 ms at the median; key p99's medians
+  are 1.58 and 1.42 ms (one round a side above 3 ms). Turn p50 is 47.94 ms
+  on both sides; turn p99's medians are 52.4 and 49.3 ms, with overlapping
+  ranges.
+- Idle daemon PSS is 18.3 and 18.5 MiB at the median (+0.2 MiB, inside
+  0.12.6's range); idle window PSS 16.3 and 16.25 MiB.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.6 | 0.12.7 |
+| --- | ---: | ---: |
+| turns finished | 9150 / 8664 / 8904 / 8872 | 8490 / 8919 / 9007 / 8852 |
+| scripts finished | 1123 / 1065 / 1103 / 1082 | 1038 / 1101 / 1122 / 1101 |
+| windows CPU, % | 4.73 / 4.98 / 5.03 / 4.93 | 5.73 / 4.68 / 4.59 / 5.34 |
+| windows PSS, MiB | 154.4 / 154.4 / 154.7 / 155.4 | 154.5 / 154.6 / 154.7 / 155.3 |
+| daemon CPU, % | 135.68 / 137.47 / 134.87 / 137.43 | 137.95 / 136.84 / 136.58 / 135.43 |
+| daemon PSS, MiB | 36.7 / 36.1 / 37.0 / 36.1 | 36.1 / 38.9 / 36.7 / 38.1 |
+| key p50, ms | 1.31 / 1.58 / 1.38 / 1.52 | 2.15 / 1.36 / 1.42 / 1.38 |
+| key p99, ms | 11.53 / 9.97 / 8.64 / 13.15 | 26.78 / 10.94 / 8.34 / 10.34 |
+| window start p50, ms | 22.68 / 25.89 / 17.64 / 17.28 | 24.26 / 17.94 / 14.53 / 18.59 |
+| window start p99, ms | 49.71 / 51.2 / 62.94 / 50.15 | 50.91 / 49.32 / 48.97 / 52.62 |
+
+- Even. Turns finished are 8,888 and 8,886 at the median, scripts 1,093
+  and 1,101; daemon CPU 136.6 and 136.7%, windows PSS 154.55 and
+  154.65 MiB.
+- Daemon PSS is 36.4 and 37.4 MiB at the median, with overlapping ranges
+  (36.1 to 37.0 and 36.1 to 38.9); 0.12.6's own section moved as much
+  between rounds.
+- Key and window start times are within noise. 0.12.7's first round, the
+  one that made its seed, has the one key p99 above 14 ms (26.8 ms).
+- This bench opens no `/voice` and its synthetic agents never reach a
+  compaction boundary, the two places 0.12.7 changes what runs.
+
+### Store test
+
+`tests/test_release_stores.py` with the 0.12.7 fixture
+(`tests/fixtures/store-v0.12.7.sql`, made from the published daemon) and
+0.12.6's: each opens on main, runs, goes down with `store_down.py` and
+opens on its release. It passes. 0.12.5's fixture goes, keeping the last
+two releases'.
