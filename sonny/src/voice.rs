@@ -53,9 +53,55 @@ pub const PROFILES: [(&str, &str); 2] = [
 const FOLDER: &str = "voice";
 
 /// The profile `name`'s text for a window in `dir`: the folder's file,
-/// else the person's, else Sonny's own `voice`; its front matter left out.
+/// else the person's, else Sonny's own `voice`; its front matter left out,
+/// and the person's first name in place of `{{ user_first_name }}`, as
+/// Codex fills its own.
 pub fn instructions(dir: &Path, name: &str) -> Result<String, String> {
-    instructions_in(dir, agent_client::config::home().as_deref(), name)
+    let text = instructions_in(dir, agent_client::config::home().as_deref(), name)?;
+    Ok(text.replace("{{ user_first_name }}", &first_name()))
+}
+
+/// The person's first name as Codex finds it: the first word of their
+/// account's full name, else of its user name, else "there".
+fn first_name() -> String {
+    let (full, user) = account_names();
+    [full, user]
+        .into_iter()
+        .flatten()
+        .find_map(|name| name.split_whitespace().next().map(str::to_owned))
+        .unwrap_or_else(|| "there".into())
+}
+
+/// This account's full name (its GECOS field up to the first comma) and
+/// user name, as the system's user database has them.
+fn account_names() -> (Option<String>, Option<String>) {
+    // SAFETY: `passwd` is plain data, all zeros a valid empty entry.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: every pointer is to memory this call owns, sized as passed.
+    let code = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if code != 0 || found.is_null() {
+        return (None, None);
+    }
+    let text = |field: *const libc::c_char| {
+        (!field.is_null()).then(|| {
+            // SAFETY: the entry's fields point into `buffer`, NUL-ended.
+            unsafe { std::ffi::CStr::from_ptr(field) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    };
+    let full = text(entry.pw_gecos).map(|gecos| gecos.split(',').next().unwrap_or("").to_owned());
+    (full, text(entry.pw_name))
 }
 
 fn instructions_in(dir: &Path, home: Option<&Path>, name: &str) -> Result<String, String> {
@@ -146,9 +192,12 @@ fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
     agent_client::files::replace_mode(&record, noted.as_bytes(), 0o644).ok()
 }
 
-/// The voice model's tools: Nova Sonic's three, and none for GPT-Live,
-/// which takes no tools and delegates instead, as Codex runs it. There is
-/// no stop: Esc still stops a turn.
+/// The voice model's tools: Nova Sonic's two, Codex's own
+/// (codex-rs/codex-api/src/endpoint/realtime_websocket/methods_v2.rs) in
+/// its words, and none for GPT-Live, which takes no tools and delegates
+/// instead, as Codex runs it. `send` takes no words: the window gives
+/// the agent the person's own, as heard since the last call. There is no
+/// stop: Esc still stops a turn.
 pub fn tools(config: &agent_client::config::Voice) -> Value {
     if config.live() {
         return json!([]);
@@ -156,31 +205,18 @@ pub fn tools(config: &agent_client::config::Voice) -> Value {
     json!([
         {
             "name": SEND,
-            "description": "Give the agent what the person said since your last call, in their own words.",
-            "input_schema": {"type": "object", "properties": {}},
-        },
-        {
-            "name": ANSWER,
-            "description": "Answer a question the agent is waiting on, with the person's choice.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "ask": {"type": "integer", "description": "The number after # on the [ask] line."},
-                    "choice": {"type": "string", "description": "The number of the choice the person picked, or their answer in their words."},
-                },
-                "required": ["ask", "choice"],
-            },
+            "description": "Send a user request to the agent. Use this as the default action. It passes along the user's own words, as heard since your last call. If the agent is idle, this starts a new task and returns the final result to the user. If the agent is already working on a task, this sends the request as guidance to steer that previous task. If the user asks to do something next, later, after this, or once current work finishes, call this tool so the work is actually queued instead of merely promising to do it later.",
+            "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
         },
         {
             "name": SILENT,
-            "description": "Say nothing: the person isn't talking to you.",
-            "input_schema": {"type": "object", "properties": {}},
+            "description": "Call this when the best response is to say nothing. Use it instead of speaking after hidden system/control messages, or whenever acknowledging aloud would be distracting. This tool has no user-visible effect.",
+            "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
         },
     ])
 }
 
 pub const SEND: &str = "send";
-pub const ANSWER: &str = "answer";
 pub const SILENT: &str = "stay_silent";
 
 /// What the helper says its voice is doing.
@@ -376,7 +412,6 @@ pub enum Came {
     Tool {
         id: String,
         name: String,
-        input: Value,
     },
     Error {
         code: String,
@@ -405,7 +440,6 @@ fn came(frame: &Value) -> Option<Came> {
         "tool" => Came::Tool {
             id: field("id"),
             name: field("name"),
-            input: frame["input"].clone(),
         },
         "error" => Came::Error {
             code: field("code"),
@@ -447,118 +481,139 @@ pub fn read_frame(from: &mut impl Read) -> Option<Value> {
         .filter(Value::is_object)
 }
 
-/// The most of the window's conversation the voice model is given:
-/// Nova Sonic's chat history limit, the larger of the two models' (the
-/// helper keeps to GPT-Live's own).
+/// The most of the window's history read for the voice model: enough for
+/// its newest turns, past long tool output.
 pub const HISTORY_BYTES: usize = 200 * 1024;
 
-/// One message of the conversation as the voice model's history holds
-/// it: the person's (`user`) or the agent's (`assistant`), whose voice
-/// the voice model is.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct Said {
-    pub role: &'static str,
-    pub text: String,
-}
+/// The voice model's background, as Codex builds its startup context
+/// (codex-rs/core/src/realtime_context.rs): the current thread's newest
+/// turns in at most 1,200 tokens, each turn at most 300, counted at four
+/// bytes a token and cut in the middle.
+const THREAD_TOKENS: usize = 1_200;
+const TURN_TOKENS: usize = 300;
+const BYTES_PER_TOKEN: usize = 4;
 
 /// The conversation in history `entries`, oldest first, as the voice
-/// model is given it: the person's messages (another sender's named),
-/// and the agent's replies, the tools it called and what they returned,
-/// one message for each run of either.
-pub fn history(entries: &[Value]) -> Vec<Said> {
-    let mut said: Vec<Said> = Vec::new();
+/// model's background, told after its instructions: the person's
+/// messages and the agent's replies only, no tool calls or results, as
+/// Codex gives its voice model; empty when there are none.
+pub fn context(entries: &[Value]) -> String {
+    let mut turns: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut turn: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for entry in entries.iter().filter(|entry| entry["stop_note"] != true) {
         for item in crate::responses(&entry["item"]) {
-            let (role, text) = match (item["type"].as_str(), item["role"].as_str()) {
-                (Some("function_call"), _) => (
-                    "assistant",
-                    format!(
-                        "[called {}] {}",
-                        item["name"].as_str().unwrap_or_default(),
-                        item["arguments"].as_str().unwrap_or_default()
-                    ),
-                ),
-                (Some("function_call_output"), _) => (
-                    "assistant",
-                    format!("[result] {}", crate::joined(&item["output"])),
-                ),
-                (_, Some("user")) => {
-                    let words = crate::text(&item);
-                    let from = crate::transcript::sender(
-                        entry["from"]["bot"].as_str(),
-                        entry["origin"].as_str(),
-                        entry["person"].as_str(),
-                    );
-                    match from {
-                        Some(from) => ("user", format!("[from {from}] {words}")),
-                        None => ("user", words),
-                    }
-                }
-                (_, Some("assistant")) => ("assistant", crate::text(&item)),
-                _ => continue,
-            };
-            if text.trim().is_empty() {
+            let text = crate::text(&item).trim().to_owned();
+            if item["type"].as_str().is_some_and(|kind| kind != "message") || text.is_empty() {
                 continue;
             }
-            add(&mut said, role, text);
+            let from = crate::transcript::sender(
+                entry["from"]["bot"].as_str(),
+                entry["origin"].as_str(),
+                entry["person"].as_str(),
+            );
+            let started = !turn.0.is_empty() || !turn.1.is_empty();
+            match (item["role"].as_str(), from) {
+                // Each of the person's messages starts a turn.
+                (Some("user"), None) => {
+                    if started {
+                        turns.push(std::mem::take(&mut turn));
+                    }
+                    turn.0.push(text);
+                }
+                // Another sender's words join the turn they come in, as
+                // Codex's messages from other agents do.
+                (Some("user"), Some(from)) if started => {
+                    turn.1.push(format!("Message from {from}:\n{text}"));
+                }
+                (Some("assistant"), _) if started => turn.1.push(text),
+                _ => {}
+            }
         }
     }
-    said
-}
-
-/// `text` as `role`'s, joined to the message before when that is
-/// `role`'s too.
-pub fn add(said: &mut Vec<Said>, role: &'static str, text: String) {
-    match said.last_mut() {
-        Some(last) if last.role == role => {
-            last.text.push_str("\n\n");
-            last.text.push_str(&text);
-        }
-        _ => said.push(Said { role, text }),
+    if !turn.0.is_empty() || !turn.1.is_empty() {
+        turns.push(turn);
     }
-}
-
-/// The newest of `said` that fit in `room` bytes, the oldest of them cut
-/// to its end when it does not fit whole, starting with the person's.
-pub fn fit(said: Vec<Said>, mut room: usize) -> Vec<Said> {
-    let mut older = said.into_iter().rev();
-    let mut kept = Vec::new();
-    while room > 0 {
-        let Some(mut message) = older.next() else {
+    if turns.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![
+        "Most recent user/assistant turns from this exact thread. Use them for continuity when responding."
+            .to_owned(),
+    ];
+    let mut left = THREAD_TOKENS.saturating_sub(tokens(&lines[0]));
+    for (index, (user, assistant)) in turns.into_iter().rev().enumerate() {
+        if left == 0 {
             break;
-        };
-        let over = message.text.len().saturating_sub(room);
-        cut_head(&mut message.text, over);
-        room -= message.text.len();
-        kept.push(message);
-    }
-    // Sonic takes history from the person's words on: the person's message
-    // the oldest reply kept answers comes too, in room taken from that
-    // reply's start, or the reply goes if that room is too little.
-    if kept
-        .last()
-        .is_some_and(|message| message.role == "assistant")
-        && let Some(asked) = older.find(|message| message.role == "user")
-    {
-        let reply = kept.last_mut().unwrap();
-        if asked.text.len() < reply.text.len() {
-            cut_head(&mut reply.text, asked.text.len());
-            kept.push(asked);
-        } else {
-            kept.pop();
         }
+        let mut told = vec![match index {
+            0 => "### Latest turn".to_owned(),
+            n => format!("### Previous turn {n}"),
+        }];
+        if !user.is_empty() {
+            told.push("User:".to_owned());
+            told.push(user.join("\n\n"));
+        }
+        if !assistant.is_empty() {
+            told.push(String::new());
+            told.push("Assistant:".to_owned());
+            told.push(assistant.join("\n\n"));
+        }
+        let told = within(&told.join("\n"), TURN_TOKENS.min(left));
+        if told.is_empty() {
+            continue;
+        }
+        left = left.saturating_sub(tokens(&told));
+        lines.push(String::new());
+        lines.push(told);
     }
-    kept.reverse();
-    kept
+    let heading = "## Current Thread\n";
+    let body = within(
+        &lines.join("\n"),
+        THREAD_TOKENS.saturating_sub(tokens(heading)),
+    );
+    format!(
+        "<startup_context>\nStartup context from Sonny.\nThis is background context about the conversation so far. It may be incomplete or stale. Use it to inform responses, and do not repeat it back unless relevant.\n\n{heading}{body}\n</startup_context>"
+    )
 }
 
-/// `text` without its first `bytes`, or the few more that end a character.
-fn cut_head(text: &mut String, bytes: usize) {
-    let mut from = bytes;
-    while !text.is_char_boundary(from) {
-        from += 1;
+/// `text`'s tokens as Codex counts them: four bytes each.
+fn tokens(text: &str) -> usize {
+    text.len().div_ceil(BYTES_PER_TOKEN)
+}
+
+/// `text` in at most `budget` tokens, its middle taken out and a note
+/// of how much in its place, the note counted too, as Codex cuts each
+/// turn.
+fn within(text: &str, budget: usize) -> String {
+    let mut keep = budget;
+    loop {
+        let cut = cut_middle(text, keep);
+        if tokens(&cut) <= budget {
+            return cut;
+        }
+        let over = tokens(&cut) - budget;
+        if keep == 0 {
+            return String::new();
+        }
+        keep = keep.saturating_sub(over.max(1));
     }
-    text.drain(..from);
+}
+
+/// `text` with its middle taken out so that its ends keep `tokens`, and a
+/// note of the tokens taken in its place.
+fn cut_middle(text: &str, tokens: usize) -> String {
+    let most = tokens * BYTES_PER_TOKEN;
+    if text.len() <= most {
+        return text.to_owned();
+    }
+    let head = text.floor_char_boundary(most / 2);
+    let tail = text.ceil_char_boundary(text.len() - (most - most / 2));
+    let taken = (text.len() - most).div_ceil(BYTES_PER_TOKEN);
+    format!(
+        "{}…{taken} tokens truncated…{}",
+        &text[..head],
+        &text[tail..]
+    )
 }
 
 /// What `/voice` starts with, from `[sonny.voice]`: the voice model told
@@ -695,17 +750,26 @@ impl Voice {
         Ok(voice)
     }
 
-    /// The helper told to start, from `history`, the window's
-    /// conversation; then what was written for it meanwhile.
-    pub fn begin(&mut self, history: Vec<Said>) {
+    /// The helper told to start, with `context`, the window's
+    /// conversation as background; then what was written for it
+    /// meanwhile.
+    pub fn begin(&mut self, context: String) {
         let Some((mut start, early)) = self.starting.take() else {
             return;
         };
-        start["history"] = json!(history);
+        start["context"] = json!(context);
         self.write(start);
         for value in early {
             self.write(value);
         }
+    }
+
+    /// `self`, told to start with `start` once [`Self::begin`] gives it
+    /// the background.
+    #[cfg(test)]
+    pub fn starting_with(mut self, start: Value) -> Self {
+        self.starting = Some((start, Vec::new()));
+        self
     }
 
     /// Whether the helper has been told to start.
@@ -785,10 +849,10 @@ impl Voice {
     }
 
     /// The window went to `name`'s agent, voice still on: the voice model
-    /// is told who it talks with now, and given `history`, that agent's
-    /// conversation, the talk going on.
-    pub fn name(&mut self, name: &str, history: Vec<Said>) {
-        self.write(json!({"type": "name", "name": name, "history": history}));
+    /// is told who it talks with now, with `context`, that agent's
+    /// conversation as background, the talk going on.
+    pub fn name(&mut self, name: &str, context: String) {
+        self.write(json!({"type": "name", "name": name, "context": context}));
     }
 
     /// Text for the voice model, mid-session.
@@ -886,7 +950,7 @@ impl Voice {
     }
 
     /// The text that tells the voice model of question `ask` in `bot`'s
-    /// window, numbered for `answer`: none when its session was told it
+    /// window, numbered: none when its session was told it
     /// there already. A question keeps its number across sessions.
     pub fn ask(&mut self, bot: &str, ask: &crate::asks::Ask) -> Option<String> {
         let told = (bot.to_owned(), ask.key());
@@ -898,20 +962,6 @@ impl Voice {
             }
         };
         self.told_asks.insert(number).then(|| ask_text(number, ask))
-    }
-
-    /// A new session of the voice model, which knows of nothing that
-    /// waits: each question and call is told it again.
-    pub fn anew(&mut self) {
-        self.told_asks.clear();
-        self.told.clear();
-    }
-
-    /// The question the voice model numbered `number`: the agent whose
-    /// window told it, and its key.
-    pub fn asked(&self, number: i64) -> Option<(&str, &str)> {
-        let at = usize::try_from(number).ok()?.checked_sub(1)?;
-        (self.asked.get(at)).map(|(bot, key)| (bot.as_str(), key.as_str()))
     }
 
     /// Whether the call by `key` is new to the voice model, which it now
@@ -1250,11 +1300,11 @@ mod tests {
         assert_eq!(start["silence"], "medium");
         assert_eq!(start["name"], "shop.lead");
         assert_eq!(start["audio"], "local");
-        assert_eq!(start["instructions"].as_str().unwrap().lines().count(), 10);
+        assert_eq!(start["instructions"].as_str().unwrap().lines().count(), 71);
         let names: Vec<&str> = (start["tools"].as_array().unwrap().iter())
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, [SEND, ANSWER, SILENT]);
+        assert_eq!(names, [SEND, SILENT]);
         // The system's own mic and speaker unless the config names them.
         assert_eq!(
             (&start["microphone"], &start["speaker"]),
@@ -1270,8 +1320,9 @@ mod tests {
             (&start["microphone"], &start["speaker"]),
             (&json!("USB Mic"), &json!("Desk Speakers"))
         );
-        // GPT-Live takes no tools, speaks in its own voice and is told its
-        // own profile, which names none.
+        // GPT-Live takes no tools and speaks in its own voice; its own
+        // profile says the same as Nova Sonic's, as Codex tells both its
+        // voice models the same.
         let live = agent_client::config::Voice {
             model: "openai/gpt-live-1.1".into(),
             ..agent_client::config::Voice::default()
@@ -1281,8 +1332,10 @@ mod tests {
         assert_eq!(start["model"], "openai/gpt-live-1.1");
         assert_eq!(start["voice"], "marin");
         assert_eq!(start["tools"], json!([]));
-        assert!(!lines.contains("call "), "{lines}");
-        assert_eq!(lines.lines().count(), 9);
+        assert_eq!(
+            lines,
+            instructions_in(&temp("live"), None, "voice").unwrap()
+        );
     }
 
     #[test]
@@ -1317,9 +1370,6 @@ mod tests {
             )
         );
         assert_eq!(voice.ask("shop.lead", &ask), None);
-        assert_eq!(voice.asked(1), Some(("shop.lead", "ask:4/c1")));
-        assert_eq!(voice.asked(2), None);
-        assert_eq!(voice.asked(0), None);
         // A fork keeps the ID and takes its own answer: told anew, under
         // a number of its own.
         assert!(
@@ -1328,7 +1378,6 @@ mod tests {
                 .unwrap()
                 .starts_with("[ask] #2 ")
         );
-        assert_eq!(voice.asked(2), Some(("shop.fork", "ask:4/c1")));
     }
 
     #[test]
@@ -1378,7 +1427,7 @@ mod tests {
             .1
             .trim()
             .to_owned();
-        assert_eq!(shipped.lines().count(), 10);
+        assert_eq!(shipped.lines().count(), 71);
         assert_eq!(
             instructions_in(folder, Some(home), "voice").unwrap(),
             shipped

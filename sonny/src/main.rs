@@ -21918,6 +21918,10 @@ impl App {
             | Then::Composed {
                 answering: Some(ask),
                 ..
+            }
+            | Then::Spoken {
+                answering: Some(ask),
+                ..
             } => Some(Pick {
                 held: self.held_open(ask),
                 ask: ask.clone(),
@@ -21929,7 +21933,7 @@ impl App {
             "model": model, "workspace": workspace, "effort": effort, "origin": origin,
             "images": attach::submitted(pictures)});
         // Kept with the message: the agent reads the words as a transcript.
-        if matches!(then, Then::Spoken) {
+        if matches!(then, Then::Spoken { .. }) {
             submitted["spoken"] = json!(true);
         }
         // Shown where it will land while it goes, under a number of its own.
@@ -22101,7 +22105,7 @@ impl App {
     /// What follows a message the daemon took.
     fn landed(&mut self, prompt: String, then: Then) {
         match then {
-            Then::Composed { answering, .. } => {
+            Then::Composed { answering, .. } | Then::Spoken { answering, .. } => {
                 if let Some(ask) = answering {
                     self.close_ask(&ask, &prompt);
                 }
@@ -22136,7 +22140,6 @@ impl App {
             Then::Retried(_) => {
                 self.notice = Some("allowed one retry; the retry is still reviewed".into());
             }
-            Then::Spoken => {}
         }
     }
 
@@ -22167,7 +22170,7 @@ impl App {
             Then::Retried(kept) => self.denials = kept,
             Then::Held => hold(&mut self.unsent, prompt),
             Then::Closes(_) => {}
-            Then::Spoken => self.give_back(&prompt, Vec::new()),
+            Then::Spoken { said, .. } => self.give_back(&said, Vec::new()),
         }
     }
 
@@ -22948,9 +22951,9 @@ impl App {
             job.abort();
         }
         if let Some(mut voice) = self.voice.take() {
-            // Not started yet: it starts with no history, which the window
-            // it goes to gives it.
-            voice.begin(Vec::new());
+            // Not started yet: it starts with no background, which the
+            // window it goes to gives it.
+            voice.begin(String::new());
             voice.leave();
         }
     }
@@ -22978,27 +22981,28 @@ impl App {
         }));
     }
 
-    /// [`App::voice_seed`]'s read, once in: the conversation, with what
-    /// waits on the person here last, is what the voice starts from, or
-    /// starts again from for this window's agent.
+    /// [`App::voice_seed`]'s read, once in: the conversation is the
+    /// voice's background as it starts, or as it goes on with this
+    /// window's agent. Starting, what waits on the person here is taken
+    /// as told without being said, so the voice waits for the person, as
+    /// Codex's does.
     async fn voice_seeded(&mut self) {
         let Some(job) = self.voice_seed.take_if(|job| job.is_finished()) else {
             return;
         };
-        let entries = job.await.unwrap_or_default();
-        let mut said = voice::history(&entries);
-        for text in self.voice_waiting() {
-            voice::add(&mut said, "assistant", text);
-        }
-        let said = voice::fit(said, voice::HISTORY_BYTES);
+        let context = voice::context(&job.await.unwrap_or_default());
         let name = spoken(&self.bot);
-        let Some(voice) = &mut self.voice else {
+        let Some(mut voice) = self.voice.take() else {
             return;
         };
         match voice.begun() {
-            false => voice.begin(said),
-            true => voice.name(&name, said),
+            false => {
+                voice.begin(context);
+                self.voice_new(&mut voice);
+            }
+            true => voice.name(&name, context),
         }
+        self.voice = Some(voice);
     }
 
     /// The microphone shut while voice is on, or opened again: the
@@ -23041,10 +23045,10 @@ impl App {
                     voice.hold(&id);
                 }
             }
-            voice::Came::Tool { id, name, input } => {
+            voice::Came::Tool { id, name, .. } => {
                 // A call that sends is told how it went once the daemon
                 // says ([`App::sent`]); any other is told now.
-                if let Some(content) = self.voice_tool(&id, &name, &input)
+                if let Some(content) = self.voice_tool(&id, &name)
                     && let Some(voice) = &mut self.voice
                 {
                     voice.result(&id, &content);
@@ -23074,53 +23078,12 @@ impl App {
 
     /// The voice model's call `id` to `name`, done: what it is told back,
     /// or none when what it sent is yet to go.
-    fn voice_tool(&mut self, id: &str, name: &str, input: &Value) -> Option<String> {
+    fn voice_tool(&mut self, id: &str, name: &str) -> Option<String> {
         let voice = self.voice.as_mut()?;
         // Each call is about what the person said since the last one.
         let said = voice.take_heard();
-        let number = input["ask"].as_i64().unwrap_or(0);
-        let asked = (voice.asked(number)).map(|(bot, key)| (bot.to_owned(), key.to_owned()));
         let told = match name {
             voice::SEND => return self.voice_send(id, said),
-            voice::ANSWER => {
-                let choice = match &input["choice"] {
-                    Value::String(choice) => choice.clone(),
-                    Value::Number(number) => number.to_string(),
-                    _ => return Some("answer needs a choice".into()),
-                };
-                let Some((bot, key)) = asked else {
-                    return Some(format!("there is no question #{number}"));
-                };
-                // The same ID in a fork is another question: a number
-                // answers only where it was asked.
-                if bot != self.bot {
-                    return Some(format!("question #{number} was {}'s", spoken(&bot)));
-                }
-                let Some(ask) = (self.asks.iter().chain(&self.unpinned))
-                    .find(|ask| ask.key() == key)
-                    .or_else(|| {
-                        (self.cards.get(&key))
-                            .filter(|(_, ask, _)| self.card_state(ask).takes_a_pick())
-                            .map(|(_, ask, _)| ask)
-                    })
-                    .cloned()
-                else {
-                    return Some(format!("question #{number} was answered already"));
-                };
-                let answer = asks::answer(&ask, choice.trim());
-                self.screen.latest();
-                let call = Some(self.voice_waits(id));
-                match &ask.task {
-                    Some(_) => self.answer_task(&ask, &answer, &[], None, call),
-                    None => {
-                        let mut sent =
-                            self.message(answer, None, (false, false), &[], Then::Closes(ask));
-                        sent.voice = call;
-                        self.send_all(vec![sent]);
-                    }
-                }
-                return None;
-            }
             voice::SILENT => "ok".into(),
             _ => format!("there is no tool {name}"),
         };
@@ -23159,14 +23122,27 @@ impl App {
 
     /// The voice model's call `id` to send `said`, the person's own
     /// words, as Enter sends what is typed: a steer of the running turn,
-    /// or a turn of its own. Told how it went once it went.
+    /// or a turn of its own, answering the question in focus as typed
+    /// words do. Told how it went once it went.
     fn voice_send(&mut self, id: &str, said: String) -> Option<String> {
         if said.is_empty() {
             return Some("nothing new was heard to send".into());
         }
         self.screen.latest();
-        let mut sent = self.message(said, None, (false, false), &[], Then::Spoken);
-        sent.voice = Some(self.voice_waits(id));
+        let answering = self.answers(&said).cloned();
+        let prompt = match &answering {
+            Some(ask) => asks::answer(ask, &said),
+            None => said.clone(),
+        };
+        let call = Some(self.voice_waits(id));
+        // An answer to a task's question goes to the task, alone.
+        if let Some(ask) = answering.clone().filter(|ask| ask.task.is_some()) {
+            self.answer_task(&ask, &prompt, &[], None, call);
+            return None;
+        }
+        let then = Then::Spoken { said, answering };
+        let mut sent = self.message(prompt, None, (false, false), &[], then);
+        sent.voice = call;
         self.send_all(vec![sent]);
         None
     }
@@ -23193,24 +23169,6 @@ impl App {
             voice.inject(text);
         }
         self.voice = Some(voice);
-    }
-
-    /// What waits on the person here as a new session of the voice model
-    /// is given the conversation: every question and approval, each taken
-    /// as told, and the margin's notes.
-    fn voice_waiting(&mut self) -> Vec<String> {
-        let Some(mut voice) = self.voice.take() else {
-            return Vec::new();
-        };
-        voice.anew();
-        let mut texts = self.voice_new(&mut voice);
-        for note in self.margin.notes() {
-            if let Some(quoted) = self.margin.quoted(&note.id) {
-                texts.push(format!("[margin] {}: {quoted}", note.kind.name()));
-            }
-        }
-        self.voice = Some(voice);
-        texts
     }
 
     /// The questions and approvals waiting here that `voice` was not told
@@ -28873,8 +28831,12 @@ enum Then {
     /// `/retry`'s approval: the denials as they were should it not go.
     Retried(Vec<Denial>),
     /// What the person said out loud, which `/voice` sent as spoken; in
-    /// the composer should it not go.
-    Spoken,
+    /// the composer should it not go; the question it answers closed once
+    /// it lands.
+    Spoken {
+        said: String,
+        answering: Option<asks::Ask>,
+    },
 }
 
 /// `message` sent: once, when it answers a question ([`answer_once`]),
@@ -50041,7 +50003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_is_told_each_question_once_and_answers_it_as_a_pick_does() {
+    async fn voice_is_told_each_question_once_and_words_said_answer_it_as_typed_ones_do() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
         let client = daemon_answering(move |request| {
@@ -50080,21 +50042,25 @@ mod tests {
             &mut says,
             &[
                 json!({"type": "heard", "text": "Postgres, please."}),
-                json!({"type": "tool", "id": "t1", "name": "answer",
-                    "input": {"ask": 1, "choice": "2"}}),
-                json!({"type": "tool", "id": "t2", "name": "answer",
-                    "input": {"ask": 2, "choice": "1"}}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
             ],
         )
         .await;
         app.beside_done().await;
+        // The question in focus is answered by what was said, as typed
+        // words answer it, and closed once the answer lands.
+        let sent: Vec<Value> = (asked.lock().unwrap().iter())
+            .filter(|asked| asked["op"] == "submit")
+            .cloned()
+            .collect();
         assert_eq!(
-            submits(&asked)[0].0,
-            "You asked (ask:4/c1): Which store?\n\nPostgres"
+            sent[0]["prompt"],
+            "You asked (ask:4/c1): Which store?\n\nPostgres, please."
         );
-        // Told once: the next frame is about the calls, not the question
-        // again. A call that sends is told how it went once it went.
-        assert_eq!(told(&mut hears).await["content"], "there is no question #2");
+        assert_eq!(sent[0]["spoken"], true);
+        assert!(app.asks.is_empty());
+        // Told once: the next frame is how the send went, not the
+        // question again.
         assert_eq!(told(&mut hears).await["content"], "answered");
     }
 
@@ -50137,7 +50103,7 @@ mod tests {
             "arguments": {"path": "src/lib.rs"}}),
         ];
         let (voice, mut hears, _says) = mock_voice();
-        app.voice = Some(voice);
+        app.voice = Some(voice.starting_with(json!({"type": "start"})));
         app.voice_seed();
         // While the conversation is read, what waits is not told live.
         app.voice_tell();
@@ -50145,87 +50111,62 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         app.voice_seeded().await;
-        let name = told(&mut hears).await;
-        assert_eq!(name["type"], "name");
+        // The conversation is the background, as Codex gives it: the
+        // person's words and the agent's replies, no tool results.
+        let start = told(&mut hears).await;
+        assert_eq!(start["type"], "start");
         assert_eq!(
-            name["history"],
-            json!([
-                {"role": "user", "text": "Run the tests"},
-                {"role": "assistant", "text": "[result] test result: ok. 40 passed\n\nAll 40 tests pass.\n\n[ask] #1 Which store?\n\n[approval] Wrote src/lib.rs"},
-            ])
+            start["context"],
+            "<startup_context>\nStartup context from Sonny.\nThis is background context about the conversation so far. It may be incomplete or stale. Use it to inform responses, and do not repeat it back unless relevant.\n\n## Current Thread\nMost recent user/assistant turns from this exact thread. Use them for continuity when responding.\n\n### Latest turn\nUser:\nRun the tests\n\nAssistant:\nAll 40 tests pass.\n</startup_context>"
         );
-        // Told then, so not again; a question after it is told live.
+        // What waited then is taken as told without being said; a question
+        // after it is told live.
         app.voice_tell();
         app.asks.push(ask("ask:2/c2", "Ship it?"));
         app.voice_tell();
         assert_eq!(told(&mut hears).await["text"], "[ask] #2 Ship it?");
-        // A new session, as after going to another agent and back, is told
-        // all that waits again, each question by the number it had.
+        // Going on with an agent the window lands on, it is given that
+        // agent's conversation the same way.
         app.voice_seed();
         while !app.voice_seed.as_ref().unwrap().is_finished() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         app.voice_seeded().await;
         let name = told(&mut hears).await;
-        assert_eq!(
-            name["history"][1]["text"],
-            "[result] test result: ok. 40 passed\n\nAll 40 tests pass.\n\n[ask] #1 Which store?\n\n[ask] #2 Ship it?\n\n[approval] Wrote src/lib.rs"
-        );
+        assert_eq!(name["type"], "name");
+        assert_eq!(name["context"], start["context"]);
     }
 
     #[test]
-    fn voice_history_names_other_senders_and_keeps_the_newest_that_fit() {
+    fn voice_context_is_the_newest_turns_as_codex_gives_them() {
+        let text = |role: &str, text: &str| json!({"item": {"role": role, "content": [{"type": "input_text", "text": text}]}});
         let entries = [
-            json!({"item": {"role": "user", "content": [{"type": "input_text", "text": "Deploy?"}]}}),
+            text("assistant", "Before anyone asked."),
+            text("user", "Deploy?"),
             json!({"from": {"bot": "shop.fix"},
                 "item": {"role": "user", "content": [{"type": "input_text", "text": "Done."}]}}),
             json!({"item": {"type": "function_call", "name": "shell", "arguments": "{\"cmd\":\"ls\"}"}}),
             json!({"item": {"type": "reasoning", "summary": []}}),
+            text("assistant", "Deployed."),
             json!({"stop_note": true, "item": {"role": "user",
                 "content": [{"type": "input_text", "text": "stopped"}]}}),
+            text("user", "Ship?"),
+            text("assistant", &"x".repeat(2000)),
         ];
-        let said = voice::history(&entries);
-        let texts: Vec<(&str, &str)> = (said.iter()).map(|s| (s.role, s.text.as_str())).collect();
-        assert_eq!(
-            texts,
-            [
-                ("user", "Deploy?\n\n[from shop.fix] Done."),
-                ("assistant", "[called shell] {\"cmd\":\"ls\"}"),
-            ]
+        let context = voice::context(&entries);
+        // Newest first, each turn at most 300 tokens, cut in the middle.
+        let latest = format!(
+            "### Latest turn\nUser:\nShip?\n\nAssistant:\n{}…217 tokens truncated…{}",
+            "x".repeat(546),
+            "x".repeat(586)
         );
-        // The newest that fit, the oldest of them cut to its end.
-        let kept = voice::fit(said.clone(), 45);
-        let texts: Vec<&str> = (kept.iter()).map(|s| s.text.as_str()).collect();
-        assert_eq!(
-            texts,
-            ["om shop.fix] Done.", "[called shell] {\"cmd\":\"ls\"}"]
+        let previous = "### Previous turn 1\nUser:\nDeploy?\n\nAssistant:\nMessage from shop.fix:\nDone.\n\nDeployed.";
+        assert!(
+            context.ends_with(&format!("\n\n{latest}\n\n{previous}\n</startup_context>")),
+            "{context}"
         );
-        // A reply cut keeps the person's message it answers before it, in
-        // room taken from the reply; with too little room, the reply goes.
-        let said = vec![
-            voice::Said {
-                role: "user",
-                text: "Hi".into(),
-            },
-            voice::Said {
-                role: "assistant",
-                text: "0123456789".repeat(3),
-            },
-        ];
-        let kept = voice::fit(said, 20);
-        let texts: Vec<(&str, &str)> = (kept.iter()).map(|s| (s.role, s.text.as_str())).collect();
-        assert_eq!(texts, [("user", "Hi"), ("assistant", "234567890123456789")]);
-        let said = vec![
-            voice::Said {
-                role: "user",
-                text: "x".repeat(30),
-            },
-            voice::Said {
-                role: "assistant",
-                text: "0123456789".repeat(3),
-            },
-        ];
-        assert!(voice::fit(said, 20).is_empty());
+        assert!(context.len() <= 1_200 * 4 + 300);
+        assert_eq!(voice::context(&entries[..1]), "");
     }
 
     #[tokio::test]
@@ -50465,11 +50406,11 @@ mod tests {
         next.voice_seeded().await;
         assert_eq!(
             told(&mut hears).await,
-            json!({"type": "name", "name": spoken("shop.fix"), "history": []})
+            json!({"type": "name", "name": spoken("shop.fix"), "context": ""})
         );
         // A fork keeps its source's question IDs and takes its own
-        // answers: its question is told anew, and the old number answers
-        // nothing here.
+        // answers: its question is told anew, and the words held for it
+        // answer it, as words typed here would.
         next.asks = vec![ask];
         next.voice_tell();
         assert!(
@@ -50478,13 +50419,6 @@ mod tests {
                 .unwrap()
                 .starts_with("[ask] #2 ")
         );
-        helper_says(
-            &mut next,
-            &mut says,
-            &[json!({"type": "tool", "id": "t8", "name": "answer",
-                    "input": {"ask": 1, "choice": "1"}})],
-        )
-        .await;
         next.voice_send_landed();
         next.beside_done().await;
         let sent: Vec<Value> = (asked.lock().unwrap().iter())
@@ -50494,13 +50428,12 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(
             (sent[0]["bot"].as_str(), sent[0]["prompt"].as_str()),
-            (Some("shop.fix"), Some("Rename the flag."))
+            (
+                Some("shop.fix"),
+                Some("You asked (ask:4/c1): Which store?\n\nRename the flag.")
+            )
         );
-        assert_eq!(
-            told(&mut hears).await["content"],
-            "question #1 was shop lead's"
-        );
-        assert_eq!(told(&mut hears).await["content"], "sent");
+        assert_eq!(told(&mut hears).await["content"], "answered");
     }
 
     #[tokio::test]

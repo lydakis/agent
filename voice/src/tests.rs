@@ -3,7 +3,7 @@
 //! answers as a test scripts it, with synthetic audio for the mic.
 use crate::audio::{AudioEnd, AudioLink, FromAudio, MIC_FRAME, ToAudio};
 use crate::eventstream::{self, Decoder, Value as Header};
-use crate::frames::{Ended, FromWindow, Role, Said, Silence, Start, State, ToWindow, Tool};
+use crate::frames::{Ended, FromWindow, Silence, Start, State, ToWindow, Tool};
 use crate::session::{Outcome, Session, Timing};
 use crate::sonic::{self, Endpoint};
 use agent_client::aws::{Aws, Keys};
@@ -237,7 +237,7 @@ fn start() -> Start {
             input_schema: json!({"type": "object", "properties": {}}),
         }],
         audio: json!("local"),
-        history: vec![],
+        context: String::new(),
     }
 }
 
@@ -331,41 +331,24 @@ fn told_history(events: &[Value]) -> Vec<(Value, Value)> {
 }
 
 #[tokio::test]
-async fn a_session_starts_from_the_window_s_conversation_its_long_text_in_pieces() {
+async fn a_session_is_told_the_window_s_conversation_after_its_instructions_in_pieces() {
     let mut mock = mock(None).await;
-    let long = "é".repeat(30 * 1024);
-    let start = Start {
-        history: vec![
-            Said {
-                role: Role::Assistant,
-                text: "Before the person.".into(),
-            },
-            Said {
-                role: Role::User,
-                text: "Why is CI red?".into(),
-            },
-            Said {
-                role: Role::Assistant,
-                text: long.clone(),
-            },
-        ],
+    let context = format!(
+        "<startup_context>\n{}\n</startup_context>",
+        "é".repeat(30 * 1024)
+    );
+    let told = Start {
+        context: context.clone(),
         ..start()
     };
-    let run = run_with(&mock, Timing::default(), start);
+    let run = run_with(&mock, Timing::default(), told);
     run.mic(0).await;
     let mut taken = mock.take().await;
     let events = setup(&mut taken).await;
-    // Sonic's history starts with the person's message, each block's
-    // text in pieces of at most 50 KB.
-    let starts: Vec<&Value> = (events.iter())
-        .filter(|event| event["event"]["contentStart"]["interactive"] == false)
-        .filter(|event| event["event"]["contentStart"]["role"] != "SYSTEM")
-        .collect();
-    assert_eq!(starts.len(), 2);
-    assert_eq!(starts[0]["event"]["contentStart"]["role"], "USER");
+    // The system prompt is the profile and then the background, as Codex
+    // tells it, in pieces of at most 50 KB; there is no history yet.
     let pieces: Vec<&str> = (events.iter())
         .filter_map(|event| event["event"]["textInput"]["content"].as_str())
-        .filter(|text| text.starts_with('é'))
         .collect();
     assert_eq!(pieces.len(), 2);
     assert!(
@@ -373,7 +356,11 @@ async fn a_session_starts_from_the_window_s_conversation_its_long_text_in_pieces
             .iter()
             .all(|piece| piece.len() <= crate::events::TEXT_INPUT_BYTES)
     );
-    assert_eq!(pieces.concat(), long);
+    assert_eq!(
+        pieces.concat(),
+        format!("{}\n\n{context}", start().instructions)
+    );
+    assert!(told_history(&events).is_empty());
     run.window.send(FromWindow::Stop).unwrap();
 }
 
@@ -749,31 +736,27 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
         second.next_not_audio().await;
     }
     // A window going to another agent: the talk goes on, on a connection
-    // that takes over as a continuation does, its history the talk so far
-    // and then that agent's conversation, and the voice model is told who
-    // it talks with now, as the window's text is told.
+    // that takes over as a continuation does, its system prompt the profile
+    // and that agent's conversation, its history the talk so far, and the
+    // voice model is told who it talks with now, as the window's text is
+    // told.
     let name = FromWindow::Name {
         name: "reviewer".into(),
-        history: vec![
-            Said {
-                role: Role::User,
-                text: "Review the diff.".into(),
-            },
-            Said {
-                role: Role::Assistant,
-                text: "Two nits.".into(),
-            },
-        ],
+        context: "<startup_context>Review the diff.</startup_context>".into(),
     };
     run.window.send(name).unwrap();
     let mut third = mock.take().await;
+    let events = setup(&mut third).await;
     assert_eq!(
-        told_history(&setup(&mut third).await),
-        [
-            (json!("USER"), json!("[agent] Done.")),
-            (json!("USER"), json!("Review the diff.")),
-            (json!("ASSISTANT"), json!("Two nits."))
-        ]
+        events[3]["event"]["textInput"]["content"],
+        format!(
+            "{}\n\n<startup_context>Review the diff.</startup_context>",
+            start().instructions
+        )
+    );
+    assert_eq!(
+        told_history(&events),
+        [(json!("USER"), json!("[agent] Done."))]
     );
     let start = third.next_not_audio().await;
     assert_eq!(start["event"]["contentStart"]["role"], "USER");
