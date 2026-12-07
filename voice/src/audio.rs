@@ -272,10 +272,11 @@ impl AudioLink {
     }
 }
 
-/// One run of an audio command: what it says, read beside, and its stdin.
+/// One run of an audio command: what it says and what it is told, each
+/// carried beside, so a full pipe one way never holds up the other.
 struct Leg {
     said: mpsc::Receiver<FromAudio>,
-    stdin: tokio::process::ChildStdin,
+    tell: mpsc::UnboundedSender<ToAudio>,
 }
 
 impl Leg {
@@ -298,7 +299,7 @@ impl Leg {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| ("device_lost", format!("{program}: {e}")))?;
-        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(("device_lost", format!("{program}: no pipes")));
         };
         let (tx, said) = mpsc::channel(256);
@@ -311,7 +312,19 @@ impl Leg {
                 }
             }
         });
-        Ok(Leg { said, stdin })
+        let (tell, mut told) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            // A write that fails is a leg that ended: its read says so.
+            while let Some(to) = told.recv().await {
+                if pipe::write(&mut stdin, &pipe::encode_to(&to))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Ok(Leg { said, tell })
     }
 }
 
@@ -352,12 +365,11 @@ async fn carry(
                         None => break "the audio command ended without a word".to_owned(),
                     },
                     to = end.from.recv() => match to {
-                        // A write that fails is a leg that ended: its read says so.
                         Some(to) => {
                             if let ToAudio::Mute(on) = to {
                                 muted = on;
                             }
-                            drop(pipe::write(&mut leg.stdin, &pipe::encode_to(&to)).await)
+                            let _ = leg.tell.send(to);
                         }
                         None => return,
                     }
@@ -393,10 +405,10 @@ async fn carry(
             }
         }
         leg = Leg::open(&argv, &opening).map_err(|(_, why)| format!("it didn't start: {why}"));
-        if let Ok(leg) = &mut leg
+        if let Ok(leg) = &leg
             && muted
         {
-            drop(pipe::write(&mut leg.stdin, &pipe::encode_to(&ToAudio::Mute(true))).await);
+            let _ = leg.tell.send(ToAudio::Mute(true));
         }
     }
 }
@@ -541,6 +553,28 @@ mod tests {
         // Ended without a word, then a link error: opened again each time.
         assert_eq!(next(&mut link).await, FromAudio::Mic(vec![3, 4]));
         drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_leg_that_reads_nothing_still_carries_the_mic() {
+        let dir = dir("full");
+        command(
+            &dir,
+            &[
+                (vec![FromAudio::Mic(vec![1])], false),
+                (vec![FromAudio::Mic(vec![2])], false),
+            ],
+        );
+        // Never reads what it is told, so its stdin fills.
+        let script = "cat run1; sleep 0.3; cat run2; sleep 10";
+        let argv = ["sh", "-c", &format!("cd {} && {script}", dir.display())].map(str::to_owned);
+        let mut link = AudioLink::spawn_with(&argv, &Opening::default(), &WAITS).unwrap();
+        assert_eq!(next(&mut link).await, FromAudio::Mic(vec![1]));
+        for _ in 0..64 {
+            link.to.send(ToAudio::Speak(vec![0; 16_000])).unwrap();
+        }
+        assert_eq!(next(&mut link).await, FromAudio::Mic(vec![2]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
