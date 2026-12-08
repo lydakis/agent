@@ -11211,13 +11211,20 @@ impl App {
                         Err(error) => self.notice = Some(error),
                     }
                 }
-                // Taken away once its relation is written; kept to close
-                // again when it could not be.
-                Wrote::NoteClosed(id, None) => {
-                    self.margin.remove(&id);
-                    self.closing.insert(id);
+                // Taken away once its relation is written, unless the
+                // margin read past it already; kept to close again when
+                // it could not be.
+                Wrote::NoteClosed(id, relation, failed) => {
+                    if let Some(relation) = relation
+                        && self.margin.cursor().is_none_or(|cursor| cursor < relation)
+                    {
+                        self.margin.remove(&id);
+                        self.closing.insert(id);
+                    }
+                    if let Some(error) = failed {
+                        self.notice = Some(error);
+                    }
                 }
-                Wrote::NoteClosed(_, Some(error)) => self.notice = Some(error),
                 Wrote::Compacted(Ok(_)) => self.compact_next = true,
                 Wrote::Compacted(Err(error)) => self.notice = Some(format!("compact: {error}")),
                 Wrote::Answered(answering, answered, rest) => {
@@ -19958,11 +19965,14 @@ impl App {
                     "delivery": "attach", "origin": "margin"});
                 let (client, id) = (self.client.clone(), id.to_owned());
                 self.write(async move {
-                    let failed = async {
-                        client.request("relate", relate).await?;
-                        client.request("submit", asked).await
+                    let related = client.request("relate", relate).await;
+                    let relation = (related.as_ref().ok())
+                        .and_then(|related| related["relation"]["id"].as_i64());
+                    let failed = match related {
+                        Ok(_) => client.request("submit", asked).await.err(),
+                        Err(error) => Some(error),
                     };
-                    Wrote::NoteClosed(id, failed.await.err().map(|error| error.to_string()))
+                    Wrote::NoteClosed(id, relation, failed.map(|error| error.to_string()))
                 });
             }
             // The footer's voice: what f9 does.
@@ -28703,9 +28713,9 @@ enum Wrote {
     /// A message read to quote where the person writes, or why it could
     /// not be read.
     Quoted(Result<String, String>),
-    /// A margin note the agent was told was taken away, and why the
-    /// daemon refused to tell it.
-    NoteClosed(String, Option<String>),
+    /// A margin note taken away: the relation that says so once written,
+    /// and why the daemon refused to write it or tell the agent.
+    NoteClosed(String, Option<i64>, Option<String>),
     /// An emoji put on the reply at a node or taken off, by the number
     /// [`reactions::Reactions::want`] gave: the relations written, and
     /// why the daemon refused it.
@@ -47898,7 +47908,8 @@ mod tests {
                             "body": asked["body"], "request_id": asked["request_id"]});
                         kept.push(relation);
                     }
-                    json!({})
+                    let relation = (kept.iter()).find(|r| r["request_id"] == asked["request_id"]);
+                    json!({"relation": relation})
                 }
                 _ => rest(asked),
             }
@@ -47996,25 +48007,29 @@ mod tests {
             json!({"item": ran("m|3", "In the margin.")}),
             told("agent"),
         ];
-        let (kept, ops) = (Related::default(), Arc::default());
-        let client = relations_daemon(kept.clone(), ops, move |asked| match asked["op"].as_str() {
-            Some("history_nodes") => {
-                let from = asked["min_node"].as_i64().unwrap() as usize;
-                json!({"nodes": (from..=history.len()).map(|node| json!({"node": node}))
+        let daemon = |kept: Related| {
+            let history = history.to_vec();
+            relations_daemon(kept, Arc::default(), move |asked| {
+                match asked["op"].as_str() {
+                    Some("history_nodes") => {
+                        let from = asked["min_node"].as_i64().unwrap() as usize;
+                        json!({"nodes": (from..=history.len()).map(|node| json!({"node": node}))
+                        .collect::<Vec<_>>()})
+                    }
+                    Some("history_items") => {
+                        json!({"items": (asked["nodes"].as_array().unwrap().iter())
+                    .map(|node| {
+                        let mut entry = history[node.as_u64().unwrap() as usize - 1].clone();
+                        entry["node"] = node.clone();
+                        entry
+                    })
                     .collect::<Vec<_>>()})
-            }
-            Some("history_items") => json!({"items": (asked["nodes"].as_array().unwrap().iter())
-                .map(|node| {
-                    let mut entry = history[node.as_u64().unwrap() as usize - 1].clone();
-                    entry["node"] = node.clone();
-                    entry
-                })
-                .collect::<Vec<_>>()}),
-            _ => json!({}),
-        })
-        .await;
-        assert!(margin::backfill_bot(&client, "calc.add").await);
-        let written = || -> Vec<(String, Value, Value)> {
+                    }
+                    _ => json!({}),
+                }
+            })
+        };
+        let written = |kept: &Related| -> Vec<(String, Value, Value)> {
             (kept.lock().unwrap().iter())
                 .map(|r| {
                     (
@@ -48025,25 +48040,53 @@ mod tests {
                 })
                 .collect()
         };
-        let all = written();
+        let store = std::env::temp_dir().join(unique("margin-backfill"));
+        std::fs::create_dir_all(&store).unwrap();
+        let kept = Related::default();
+        let client = daemon(kept.clone()).await;
+        let lead = json!({"name": "calc.add", "bot_id": 10});
+        assert!(margin::backfill_bot(&client, &store, &lead).await);
+        let all = written(&kept);
+        // Ready at its first entry, which a fork made at any point holds.
         assert_eq!(
             all,
             [
                 (margin::RELATED.to_owned(), json!(1), json!("kept")),
                 (margin::CLOSED_KIND.to_owned(), json!(1), json!("kept")),
                 (margin::RELATED.to_owned(), json!(6), json!("kept")),
-                (margin::READY.to_owned(), json!(8), json!(null)),
+                (margin::READY.to_owned(), json!(1), json!(null)),
             ]
         );
         // Written already: nothing twice.
-        assert!(margin::backfill_bot(&client, "calc.add").await);
-        assert_eq!(written(), all);
+        assert!(margin::backfill_bot(&client, &store, &lead).await);
+        assert_eq!(written(&kept), all);
         let mut window = margin::Margin::default();
         let read = margin::relations(&client, "calc.add", None).await.unwrap();
         assert_eq!(window.bring(read), Some(Some("kept".into())));
         let note = window.note("kept").unwrap();
         assert_eq!(note.body, margin::Body::Markdown("back".into()));
         assert!(window.note("never").is_none());
+        // A side chat made before relations starts where the host kept
+        // its margin starting, at its copy: none of its source's notes.
+        let side = json!({"name": "calc.add.side-1a", "bot_id": 11, "created_by": "calc.add",
+            "expire_ms": 900_000});
+        let key = reactions::key(&std::fs::canonicalize(&store).unwrap(), 11);
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".agent/sonny/margin");
+        std::fs::create_dir_all(&home).unwrap();
+        let answered = home.join(format!("{key}.answered.json"));
+        std::fs::write(&answered, json!({"through": 4}).to_string()).unwrap();
+        let kept = Related::default();
+        let client = daemon(kept.clone()).await;
+        assert!(margin::backfill_bot(&client, &store, &side).await);
+        let _ = std::fs::remove_file(answered);
+        assert_eq!(
+            written(&kept),
+            [
+                (margin::RELATED.to_owned(), json!(6), json!("kept")),
+                (margin::READY.to_owned(), json!(4), json!(null)),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&store);
     }
 
     #[tokio::test]
@@ -49002,6 +49045,45 @@ mod tests {
         assert_eq!(app.margin.cursor(), None);
     }
 
+    /// A note a script put up, too long for its relation, is read from
+    /// the steps its call ran, as the agent that ran them; while that
+    /// read fails, the margin stays where it was.
+    #[tokio::test]
+    async fn a_long_note_a_script_put_up_is_read_from_its_step() {
+        let (kept, ops) = (Related::default(), Arc::default());
+        put(&kept, margin::READY, 1, "", json!(null));
+        put(&kept, margin::RELATED, 4, "e1/s2", json!({"cut": true}));
+        kept.lock().unwrap()[1]["by"] = json!({"from": {"bot": "calc", "turn": 7}});
+        let long = json!({"kind": "pinned", "id": "long", "markdown": "x".repeat(3000)});
+        let reachable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reach = reachable.clone();
+        let client = relations_daemon(kept, ops, move |asked| {
+            if !reach.load(std::sync::atomic::Ordering::SeqCst) {
+                return json!({"error": "turn_not_found"});
+            }
+            assert_eq!((&asked["bot"], &asked["turn"], &asked["call_id"]),
+                (&json!("calc"), &json!(7), &json!("e1")));
+            json!({"steps": [
+                {"id": 1, "call_id": "e1/s1", "name": margin::TOOL, "arguments": pinned("other").to_string()},
+                {"id": 2, "call_id": "e1/s2", "name": margin::TOOL, "arguments": long.to_string()}]})
+        })
+        .await;
+        assert!(
+            margin::relations(&client, "calc.side-1a", None)
+                .await
+                .is_none()
+        );
+        reachable.store(true, std::sync::atomic::Ordering::SeqCst);
+        let read = margin::relations(&client, "calc.side-1a", None)
+            .await
+            .unwrap();
+        let mut margin = margin::Margin::default();
+        assert_eq!(margin.bring(read), Some(Some("long".into())));
+        assert!(matches!(&margin.note("long").unwrap().body,
+            margin::Body::Markdown(text) if text.starts_with("xxx")));
+        assert!(margin.note("other").is_none());
+    }
+
     /// The person's close is the margin's own relation, written at once;
     /// the agent is told with its next call.
     #[tokio::test]
@@ -49049,6 +49131,16 @@ mod tests {
         app.margin_bring();
         margin_landed(&mut app).await;
         assert!(app.margin.note("repro").is_some());
+        // Its close read back, and the note put back, before its write
+        // answers: the answer keeps nothing away.
+        put(&kept, margin::CLOSED_KIND, 9, "m9", json!({"id": "repro"}));
+        let close = kept.lock().unwrap().last().unwrap()["id"].as_i64();
+        put(&kept, margin::RELATED, 10, "m10", pinned("repro"));
+        app.margin_bring();
+        margin_landed(&mut app).await;
+        app.write(async move { Wrote::NoteClosed("repro".into(), close, None) });
+        app.beside_done().await;
+        assert!(app.margin.note("repro").is_some() && app.closing.is_empty());
     }
 
     /// A question drawn from a page read later, answered or closed on no

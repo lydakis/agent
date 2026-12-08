@@ -215,10 +215,13 @@ pub async fn answer(
         .request("bots", json!({"name": bot, "limit": 1}))
         .await)
         .map_err(|e| unread(e.to_string()))?;
-    let record = (page["bots"].get(0)).filter(|record| record["name"] == bot);
-    let id = (record.and_then(|record| record["bot_id"].as_i64()))
+    let record = (page["bots"].get(0))
+        .filter(|record| record["name"] == bot)
         .ok_or(unread(format!("{bot} is gone")))?;
-    let workspace = (record.and_then(|record| record["workspace"].as_str()))
+    let id = record["bot_id"]
+        .as_i64()
+        .ok_or(unread(format!("{bot} is gone")))?;
+    let workspace = (record["workspace"].as_str())
         .map(PathBuf::from)
         .unwrap_or_default();
     let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_owned());
@@ -231,7 +234,7 @@ pub async fn answer(
     // Its notes from before Sonny wrote them as relations: written now,
     // once. Goes with [`BACKFILLED`].
     if !brought.ready {
-        if !backfill_bot(client, bot).await {
+        if !backfill_bot(client, &store, record).await {
             return Err(short());
         }
         brought = relations(client, bot, margin.cursor())
@@ -397,38 +400,74 @@ pub async fn relations(
         }
     }
     read.relations.reverse();
-    let cut: Vec<i64> = (read.relations.iter())
-        .filter(|relation| relation["body"]["cut"] == true)
+    // A call too long to carry is read from the history: one of the
+    // agent's own from its node, a script's step from the steps its call
+    // ran, which its turn keeps.
+    let cut = |relation: &&mut Value| relation["body"]["cut"] == true;
+    let nodes: Vec<i64> = (read.relations.iter_mut().filter(cut))
+        .filter(|relation| {
+            !relation["call_id"]
+                .as_str()
+                .is_some_and(|call| call.contains('/'))
+        })
         .filter_map(|relation| relation["node"].as_i64())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    if !cut.is_empty() {
-        let (items, short) = crate::needs::items(client, bot, &cut).await;
+    let mut arguments: HashMap<(i64, String), Value> = HashMap::new();
+    if !nodes.is_empty() {
+        let (items, short) = crate::needs::items(client, bot, &nodes).await;
         if short {
             return None;
         }
-        let arguments: HashMap<(i64, &str), Value> = (items.iter())
-            .filter(|(_, item)| item["type"] == "function_call")
-            .filter_map(|(node, item)| {
-                let arguments = match &item["arguments"] {
-                    Value::String(text) => serde_json::from_str(text).ok()?,
-                    arguments => arguments.clone(),
-                };
-                Some(((*node, item["call_id"].as_str()?), arguments))
-            })
-            .collect();
-        for relation in &mut read.relations {
-            if relation["body"]["cut"] == true {
-                let call = (
-                    relation["node"].as_i64().unwrap_or_default(),
-                    relation["call_id"].as_str().unwrap_or_default(),
-                );
-                relation["body"] = arguments.get(&call).cloned().unwrap_or(Value::Null);
+        arguments.extend(
+            (items.iter())
+                .filter(|(_, item)| item["type"] == "function_call")
+                .filter_map(|(node, item)| {
+                    Some((
+                        (*node, item["call_id"].as_str()?.to_owned()),
+                        arguments_of(item),
+                    ))
+                }),
+        );
+    }
+    for relation in read.relations.iter_mut().filter(cut) {
+        let node = relation["node"].as_i64().unwrap_or_default();
+        let call = relation["call_id"].as_str().unwrap_or_default().to_owned();
+        if let Some((script, _)) = call.split_once('/')
+            && !arguments.contains_key(&(node, call.clone()))
+        {
+            // Read as the agent that ran it: a fork's source, for one
+            // the fork was copied with.
+            let from = &relation["by"]["from"];
+            let asked = json!({"bot": from["bot"].as_str().unwrap_or(bot),
+                "turn": from["turn"], "call_id": script, "names": [TOOL]});
+            let mut steps = Vec::new();
+            if !crate::needs::read_steps(client, asked, script, &mut steps).await {
+                return None;
             }
+            arguments.extend(
+                (steps.iter())
+                    .filter(|item| item["type"] == "function_call")
+                    .filter_map(|item| {
+                        Some((
+                            (node, item["call_id"].as_str()?.to_owned()),
+                            arguments_of(item),
+                        ))
+                    }),
+            );
         }
+        relation["body"] = arguments.get(&(node, call)).cloned().unwrap_or(Value::Null);
     }
     Some(read)
+}
+
+/// A call's arguments, as its item keeps them.
+fn arguments_of(item: &Value) -> Value {
+    match &item["arguments"] {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_default(),
+        arguments => arguments.clone(),
+    }
 }
 
 /// The one-time step writing, as relations, what each agent's margin
@@ -439,22 +478,24 @@ pub const BACKFILLED: &str = "margin-relations";
 /// what its history did to its margin before Sonny wrote them
 /// ([`backfill_bot`]). Whether every one was written: run again, it
 /// writes nothing twice.
-pub async fn backfill(client: &agent_client::Client) -> bool {
+pub async fn backfill(client: &agent_client::Client, store: &Path) -> bool {
     let (bots, mut whole) = crate::lookout::listed(client).await;
-    for bot in bots {
-        if let Some(name) = bot["name"].as_str() {
-            whole &= backfill_bot(client, name).await;
-        }
+    for record in bots {
+        whole &= backfill_bot(client, store, &record).await;
     }
     whole
 }
 
-/// [`backfill`] of `bot`, unless its relations say it is done: its
-/// history read oldest first, each `margin` call taken and each close
-/// the person sent written as the relation Sonny writes now, in the
-/// order they happened, then [`READY`] at its newest entry. Whether it
-/// is done.
-pub async fn backfill_bot(client: &agent_client::Client, bot: &str) -> bool {
+/// [`backfill`] of the bot `record` lists, unless its relations say it
+/// is done: its history read oldest first, each `margin` call taken and
+/// each close the person sent written as the relation Sonny writes now,
+/// in the order they happened, then [`READY`] at its first entry, which
+/// every fork of it holds. A side chat's from where its margin started,
+/// as the host kept it in `store` before relations. Whether it is done.
+pub async fn backfill_bot(client: &agent_client::Client, store: &Path, record: &Value) -> bool {
+    let Some(bot) = record["name"].as_str() else {
+        return true;
+    };
     let done = json!({"bot": bot, "kinds": [READY, START], "limit": 1});
     match client.request("relations", done).await {
         Ok(page)
@@ -471,7 +512,16 @@ pub async fn backfill_bot(client: &agent_client::Client, bot: &str) -> bool {
     // Where each note was first put, by id: its close is about that call.
     let mut first: HashMap<String, (i64, String)> = HashMap::new();
     let mut calls: HashMap<String, (i64, Value)> = HashMap::new();
-    let (mut after, mut newest) = (0, None);
+    // Read up to there for its source's notes, the host's answers kept
+    // where they started.
+    let started = crate::side_copy(record).and_then(|_| {
+        let store = std::fs::canonicalize(store).ok()?;
+        let key = crate::reactions::key(&store, record["bot_id"].as_i64()?);
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let file = home.join(format!(".agent/sonny/margin/{}.json", answers(&key)));
+        serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok()?["through"].as_i64()
+    });
+    let (mut after, mut oldest) = (started.unwrap_or(0), started);
     loop {
         let asked = json!({"bot": bot, "limit": 400, "min_node": after + 1, "oldest_first": true});
         let Ok(page) = client.request("history_nodes", asked).await else {
@@ -518,13 +568,7 @@ pub async fn backfill_bot(client: &agent_client::Client, bot: &str) -> bool {
                                 "body": {"id": id}})
                         }
                         (Some("function_call"), _) if item["name"] == TOOL => {
-                            let arguments = match &item["arguments"] {
-                                Value::String(text) => {
-                                    serde_json::from_str(text).unwrap_or_default()
-                                }
-                                arguments => arguments.clone(),
-                            };
-                            calls.insert(call, (node, arguments));
+                            calls.insert(call, (node, arguments_of(&item)));
                             continue;
                         }
                         (Some("function_call_output"), _) => {
@@ -558,14 +602,15 @@ pub async fn backfill_bot(client: &agent_client::Client, bot: &str) -> bool {
                 }
             }
         }
-        (after, newest) = (last, Some(last));
+        oldest = oldest.or(nodes.first().copied());
+        after = last;
     }
     // An agent with no history has nothing to say, and nowhere to say it.
-    let Some(newest) = newest else {
+    let Some(oldest) = oldest else {
         return true;
     };
-    let ready = json!({"at": newest, "request_id": "margin-ready", "kind": READY,
-        "target": {"node": newest}});
+    let ready = json!({"at": oldest, "request_id": "margin-ready", "kind": READY,
+        "target": {"node": oldest}});
     related(client, bot, ready).await
 }
 

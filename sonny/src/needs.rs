@@ -577,18 +577,29 @@ pub async fn steps_of(
 
 /// The items of the steps `asked` reads of call `call`, page by page; as
 /// far as it read when a read fails.
-async fn kept_steps(client: &Client, mut asked: Value, call: &str) -> Vec<Value> {
+async fn kept_steps(client: &Client, asked: Value, call: &str) -> Vec<Value> {
     let mut items = Vec::new();
+    read_steps(client, asked, call, &mut items).await;
+    items
+}
+
+/// [`kept_steps`] into `items`: whether every page was read.
+pub async fn read_steps(
+    client: &Client,
+    mut asked: Value,
+    call: &str,
+    items: &mut Vec<Value>,
+) -> bool {
     loop {
         let Ok(page) = client.request("step_calls", asked.clone()).await else {
-            return items;
+            return false;
         };
         for step in page["steps"].as_array().into_iter().flatten() {
             items.extend(step_items(step, call));
         }
         match page["next_after"].as_i64() {
             Some(after) => asked["after"] = json!(after),
-            None => return items,
+            None => return true,
         }
     }
 }
