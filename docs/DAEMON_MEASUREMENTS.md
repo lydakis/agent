@@ -16536,3 +16536,80 @@ Observations:
   - Window CPU, daemon CPU and the window's memory fall inside main's own spread across the four rounds. At 5,000 the daemon took 3.5 to 4.5 s on both sides; at 10,000, 7.6 to 8.1 here against 7.7 to 8.7.
   - It makes 32 more `messages` reads than main at every size, each indexed and a few hundred bytes. Thirty read the line of each busy agent with a question open, as its history is read. Two read a whole project's lines for `/status`, one per pass. Nobody else's line is read.
 - **Memory.** A heap profile (`valgrind --tool=massif`) of the window at 10,000 agents right after it opens comes to 12.466 MB here against 12.462 MB on main, with a peak of 13.04 against 13.03 MB. An earlier version of this branch held 24 bytes more for every agent it had read (+0.39 MB at 10,000). The answers waiting in a line now travel beside a read and are never kept.
+
+
+## Release 0.12.8 against 0.12.7
+
+0.12.8 is a patch release. It holds every pull request since 0.12.7
+(#1637 to #1659). The protocol moves from 120 to 121 (#1653, a waiting
+message says what it relates to); the schema stays 125.
+
+This measures v0.12.7 (ba85ee8) against main at 45d493f, one commit
+before the v0.12.8 tag (bdf6c19): #1659 after it only changes how a
+window keeps a card's waiting answer, and the daemon is the same,
+with the same setup as "Release 0.12.7 against 0.12.6": release builds
+(glibc) on one 4-core Linux container, each side built with `cargo build
+--release --locked --bin agent`, then `-p sonny --bin sonny`, in its own
+worktree and target folder; each side its own daemon and Sonny, with its
+own 10,000-agent seed; base and head alternated, binaries copied fresh and
+the page cache dropped before each run.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.12.7 | 0.12.8 |
+| --- | ---: | ---: |
+| window start, s | 0.055 / 0.047 / 0.043 / 0.049 / 0.042 / 0.051 | 0.051 / 0.043 / 0.049 / 0.039 / 0.05 / 0.043 |
+| key p99, ms | 1.35 / 4.42 / 1.64 / 1.33 / 1.62 / 1.12 | 1.44 / 1.07 / 1.26 / 1.23 / 1.61 / 1.04 |
+| turn p50, ms | 48.02 / 44.47 / 45.77 / 44.81 / 44.29 / 44.44 | 47.9 / 44.09 / 48.09 / 44.04 / 47.89 / 44.77 |
+| turn p99, ms | 51.72 / 49.87 / 51.34 / 48.67 / 49.99 / 49.21 | 52.2 / 47.8 / 52.14 / 107.84 / 51.96 / 58.75 |
+| idle daemon PSS, MiB | 18.3 / 17.7 / 18.3 / 18.5 / 18.3 / 18.3 | 18.4 / 18.7 / 18.4 / 18.7 / 18.4 / 18.5 |
+| idle window PSS, MiB | 16.1 / 16.2 / 16.3 / 16.2 / 16.5 / 16.2 | 16.7 / 16.6 / 16.8 / 16.7 / 16.4 / 16.6 |
+| idle window wakeups, /s | 4.6 / 4.6 / 4.5 / 4.6 / 4.6 / 4.6 | 4.6 / 4.5 / 4.5 / 4.6 / 4.5 / 4.6 |
+
+- Even on speed. Window start is 48 and 46 ms at the median, key p99
+  1.49 and 1.25 ms, turn p50 44.6 and 46.3 ms (both sides land on 44 or
+  48 ms by round). Turn p99's medians are 49.9 and 52.2 ms; 0.12.8's one
+  round at 107.8 ms is a single slow turn of 30.
+- Idle window PSS reads 16.2 and 16.65 MiB at the median. Split by
+  `smaps_rollup` over three more rounds a side, the window's anonymous
+  memory is even (4.62 and 4.61 MiB at the median) and the difference is
+  in file pages of the binary, which move by as much between rounds.
+  Idle daemon PSS is 18.3 and 18.45 MiB.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.7 | 0.12.8 |
+| --- | ---: | ---: |
+| turns finished | 8495 / 8742 / 8594 / 8817 | 8975 / 8605 / 8556 / 8347 |
+| scripts finished | 1024 / 1071 / 1047 / 1089 | 1106 / 1042 / 1031 / 1004 |
+| windows CPU, % | 5.03 / 5.38 / 5.14 / 4.58 | 4.79 / 4.89 / 5.18 / 5.33 |
+| windows PSS, MiB | 154.9 / 154.4 / 155.6 / 154.7 | 155.9 / 156.6 / 156.1 / 156.7 |
+| daemon CPU, % | 142.34 / 140.83 / 142.18 / 140.76 | 139.68 / 143.02 / 141.56 / 143.03 |
+| daemon PSS, MiB | 35.9 / 37.4 / 37.9 / 36.6 | 37.2 / 38.2 / 37.4 / 37.6 |
+| key p50, ms | 1.73 / 1.57 / 1.53 / 1.48 | 1.17 / 1.42 / 1.6 / 1.63 |
+| key p99, ms | 15.47 / 11.87 / 14.54 / 12.16 | 12.1 / 16.81 / 12.71 / 15.07 |
+| window start p50, ms | 19.6 / 18.39 / 27.77 / 18.88 | 16.83 / 13.23 / 17.5 / 18.42 |
+| window start p99, ms | 47.28 / 51.88 / 51.08 / 49.26 | 49.77 / 60.07 / 51.72 / 63.01 |
+
+- Even. Turns finished are 8,668 and 8,581 at the median with
+  overlapping ranges (8,495 to 8,817 and 8,347 to 8,975), scripts 1,059
+  and 1,037 (also overlapping); daemon CPU 141.5 and 142.3%, windows CPU
+  5.08 and 5.04%.
+- Windows PSS over 32 windows is 154.8 and 156.35 MiB (+0.05 MiB a
+  window, smaller than the low end's file-page difference for one
+  window); it was not split by `smaps_rollup` here. Daemon PSS is 37.0 and 37.5 MiB, inside
+  0.12.7's own range.
+- Key times are within noise. Window start p99 is 50.2 and 55.9 ms at the
+  median, from two rounds at 60 and 63 ms; p50 is 19.2 and 17.2 ms.
+
+### Store test
+
+`tests/test_release_stores.py` with the 0.12.8 fixture
+(`tests/fixtures/store-v0.12.8.sql`, made from the published daemon) and
+0.12.7's: each opens on main, runs, goes down with `store_down.py` and
+opens on its release. It passes. 0.12.6's fixture goes, keeping the last
+two releases'.
