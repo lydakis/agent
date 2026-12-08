@@ -274,9 +274,10 @@ fn a_server_of_protocol_2026_07_28_has_its_events_polled_naming_their_event() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// Two servers at one origin, of the older protocols: the first opened
-/// with `server/discover`, refused, then `initialize`; the second with
-/// `initialize` straight, as the first found.
+/// Two servers at one origin, of the older protocols, their tools kept
+/// from a listing, so a script starts each as it calls it: the first
+/// opened with `server/discover`, refused, then `initialize`; the second
+/// with `initialize` straight, as the first found.
 #[test]
 fn an_origin_found_to_speak_the_older_protocols_is_not_asked_to_discover_again() {
     let home = home("origin");
@@ -288,9 +289,13 @@ fn an_origin_found_to_speak_the_older_protocols_is_not_asked_to_discover_again()
     };
     let config = server_at("ledger") + &server_at("books");
     std::fs::write(home.join(".agent/config.toml"), config).unwrap();
+    let keys = r#"[["AKIDONE", "secret-one", 3600]]"#;
+    let listed = sonny(&home, keys).args(["mcp", "list"]).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    std::fs::remove_file(home.join("signed")).unwrap();
     let ran = exec(
         &home,
-        r#"[["AKIDONE", "secret-one", 3600]]"#,
+        keys,
         "await tools.mcp__ledger__echo({text: 'one'}); await tools.mcp__books__echo({text: 'two'});",
     );
     assert!(ran.status.success(), "{ran:?}");
