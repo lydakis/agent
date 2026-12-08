@@ -216,6 +216,16 @@ impl Covers {
     }
 }
 
+impl From<Covers> for agent_client::approver::Covers {
+    fn from(covers: Covers) -> Self {
+        Self {
+            action: covers.action,
+            target: covers.target,
+            revision: covers.revision,
+        }
+    }
+}
+
 /// What an agent does while the person has not answered, as Sonny took
 /// its ask: what `one_way` said, with the person's wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -808,11 +818,7 @@ pub fn decisions(items: &[(i64, Value)]) -> Vec<agent_client::approver::Decision
         decisions.push(agent_client::approver::Decision {
             id: asked,
             question: ask.question,
-            covers: ask.covers.map(|covers| agent_client::approver::Covers {
-                action: covers.action,
-                target: covers.target,
-                revision: covers.revision,
-            }),
+            covers: ask.covers.map(Into::into),
             answered,
         });
     }
