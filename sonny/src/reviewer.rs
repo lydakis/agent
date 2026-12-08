@@ -1983,6 +1983,8 @@ async fn answered_above(
             Err(error) if error.code == "bot_not_found" => continue,
             Err(error) => return Err(error.into()),
         };
+        // Answers past the page may hold an ask's first.
+        let more = !read["next_before"].is_null();
         // In the order the answers came, so an ask's first answer is the
         // one kept: node IDs grow along a history, while relation IDs were
         // written in another order by the backfill.
@@ -2000,7 +2002,8 @@ async fn answered_above(
             }
         }
         let entries = entries(client, bot, nodes).await?;
-        let mut answers = Vec::new();
+        // The asks this bot's answers were counted for, and those messages.
+        let (mut taken, mut answers) = (Vec::new(), Vec::new());
         // Asks an answer can't be read for: a later answer isn't their first.
         let mut unread = Vec::new();
         for relation in relations {
@@ -2031,7 +2034,7 @@ async fn answered_above(
             else {
                 continue;
             };
-            if decisions.iter().any(|d: &policy::Decision| d.id == id) {
+            if taken.iter().any(|taken: &String| taken == id) {
                 continue;
             }
             let Some((_, pick)) = crate::asks::split(&text) else {
@@ -2065,13 +2068,22 @@ async fn answered_above(
             let Some(turn) = turn_at(client, bot, at).await? else {
                 continue;
             };
+            if more && !first_answer(client, bot, node, call, at).await? {
+                unread.push((node, call));
+                continue;
+            }
+            taken.push(id.to_owned());
+            // A fork shares its source's answers: each bot's words still
+            // follow its own.
             answers.push(number);
-            decisions.push(policy::Decision {
-                id: id.to_owned(),
-                question: ask.question,
-                covers: Some(covers.into()),
-                answered: Some((turn, pick.trim().to_owned())),
-            });
+            if !decisions.iter().any(|d: &policy::Decision| d.id == id) {
+                decisions.push(policy::Decision {
+                    id: id.to_owned(),
+                    question: ask.question,
+                    covers: Some(covers.into()),
+                    answered: Some((turn, pick.trim().to_owned())),
+                });
+            }
         }
         let Some(&first) = answers.iter().min() else {
             continue;
@@ -2106,6 +2118,26 @@ async fn answered_above(
         persons.add(Some(bot), &json!({"persons":later,"persons_more":more}));
     }
     Ok(decisions)
+}
+
+/// Whether the answer at `at` is the first `bot` holds to call `call` at
+/// `node`: no earlier answer, and all of them read.
+async fn first_answer(
+    client: &Client,
+    bot: &str,
+    node: i64,
+    call: &str,
+    at: i64,
+) -> std::result::Result<bool, Unjudged> {
+    let read = client
+        .request(
+            "relations",
+            json!({"bot":bot,"kinds":[crate::asks::ANSWERED],"node":node,"limit":256}),
+        )
+        .await?;
+    Ok(read["next_before"].is_null()
+        && !(read["relations"].as_array().into_iter().flatten())
+            .any(|relation| relation["call_id"] == call && relation["at"].as_i64() < Some(at)))
 }
 
 /// `bot`'s history entries at `nodes`, by node. An entry its history no
@@ -2745,6 +2777,7 @@ mod tests {
             json!({"action": "delete", "target": "prod"}),
         );
         let switched = asking("a4", "Tag it?", json!({"action": "tag", "target": "v1"}));
+        let older = asking("a6", "Ship it?", json!({"action": "ship", "target": "app"}));
         let gone = asking(
             "a5",
             "Send it?",
@@ -2790,22 +2823,39 @@ mod tests {
             // An answer whose message went with a deleted fork source.
             (111, json!({"node": 111, "item": gone.clone()})),
             (112, json!({"node": 112, "item": answered(10, "a5", &gone)})),
+            // An ask whose first answer is older than the page of answers.
+            (113, json!({"node": 113, "item": older.clone()})),
+            (
+                114,
+                json!({"node": 114, "message": 19, "item": answered(10, "a6", &older)}),
+            ),
         ]);
         let relation = |node: i64, call: &str, at: i64| json!({"kind": "answer", "node": node, "call_id": call, "at": at});
         let client = crate::tests::daemon_answering(move |asked| {
             let bot = asked["bot"].as_str().unwrap_or_default();
             match (asked["op"].as_str(), bot) {
-                (Some("relations"), "shop.lead") => {
+                (Some("relations"), "shop.lead") if asked["node"].is_null() => {
                     assert_eq!(asked["kinds"], json!(["answer"]));
                     // Newest relation first, and not in the order the
                     // answers came: a backfill writes the newest answer first.
                     json!({"relations": [relation(105, "a3", 106), relation(103, "a2", 104),
                         relation(101, "a1", 102), relation(107, "a1", 102),
                         relation(109, "a4", 110), relation(109, "a4", 50),
-                        relation(111, "a5", 112), relation(101, "a1", 108)], "next_before": null})
+                        relation(111, "a5", 112), relation(113, "a6", 114),
+                        relation(101, "a1", 108)], "next_before": 1})
                 }
-                (Some("relations"), "shop.fix") => json!({"relations": [], "next_before": null}),
-                (Some("history_items"), "shop.lead") => {
+                (Some("relations"), "shop.fork") if asked["node"].is_null() => {
+                    json!({"relations": [relation(101, "a1", 102)], "next_before": null})
+                }
+                // One ask's answers, past the page too.
+                (Some("relations"), "shop.lead") => match asked["node"].as_i64() {
+                    Some(101) => json!({"relations": [relation(101, "a1", 108),
+                        relation(101, "a1", 102)], "next_before": null}),
+                    Some(113) => json!({"relations": [relation(113, "a6", 114),
+                        relation(113, "a6", 60)], "next_before": null}),
+                    node => panic!("unexpected {node:?}"),
+                },
+                (Some("history_items"), _) => {
                     let items: Option<Vec<Value>> = (asked["nodes"].as_array().unwrap().iter())
                         .map(|node| entries.get(&node.as_i64().unwrap()).cloned())
                         .collect();
@@ -2816,7 +2866,7 @@ mod tests {
                         }
                     }
                 }
-                (Some("history_nodes"), "shop.lead") => {
+                (Some("history_nodes"), _) => {
                     let node = asked["from"].as_i64().unwrap();
                     let turn = HashMap::from([
                         (101, 10),
@@ -2826,6 +2876,8 @@ mod tests {
                         (110, 12),
                         (111, 10),
                         (112, 13),
+                        (113, 10),
+                        (114, 14),
                     ])[&node];
                     json!({"nodes": [{"node": node, "turn": turn}], "next_from": 99})
                 }
@@ -2839,6 +2891,11 @@ mod tests {
                         {"message": 14, "text": "a named person's", "person": "Dana"},
                     ], "next_before": null})
                 }
+                (Some("messages"), "shop.fork") => {
+                    assert_eq!(asked["after"], json!(12));
+                    json!({"messages": [{"message": 18, "text": "Fine by me."}],
+                        "next_before": null})
+                }
                 op => panic!("unexpected {op:?}"),
             }
         })
@@ -2849,14 +2906,16 @@ mod tests {
             spent: PERSONS_BYTES,
             ..Persons::default()
         };
-        let chain = ["shop.fix".to_owned(), "shop.lead".to_owned()];
+        // A fork of the lead that holds the lead's answer, nearer the turn.
+        let chain = ["shop.fork".to_owned(), "shop.lead".to_owned()];
         let Ok(decisions) = answered_above(&client, &chain, &mut persons).await else {
             panic!("the read failed")
         };
         // Only the person's first answer to an ask whose yes covers one
         // action, with exactly what that covers: the answer to turn 10's
         // call is not lent to turn 20's call with the same ID, and an ask
-        // whose first answer can't be read, or followed, counts for none.
+        // whose first answer can't be read, followed, or found within the
+        // ask's answers counts for none.
         assert_eq!(
             decisions,
             [policy::Decision {
@@ -2870,16 +2929,24 @@ mod tests {
                 answered: Some((11, "Publish it".into())),
             }]
         );
-        // The person's later words to the lead come with it, as theirs to
-        // the lead, so a later "hold off" reads as the later word.
+        // The person's later words to each agent that holds the answer
+        // come with it, as theirs to that agent: the lead's "hold off" too,
+        // though its fork brought the answer first.
         assert!(!persons.more);
         assert_eq!(
             persons.finish(),
-            [policy::PersonsWords {
-                agent: Some("shop.lead".into()),
-                message: 15,
-                text: "Hold off on the notes.".into(),
-            }]
+            [
+                policy::PersonsWords {
+                    agent: Some("shop.fork".into()),
+                    message: 18,
+                    text: "Fine by me.".into(),
+                },
+                policy::PersonsWords {
+                    agent: Some("shop.lead".into()),
+                    message: 15,
+                    text: "Hold off on the notes.".into(),
+                },
+            ]
         );
     }
 }
