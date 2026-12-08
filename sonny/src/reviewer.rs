@@ -2074,8 +2074,12 @@ async fn answered_above(
             }
             taken.push(id.to_owned());
             // A fork shares its source's answers: each bot's words still
-            // follow its own.
-            answers.push(number);
+            // follow its own, and an answer its source took in is followed
+            // by the person's words to the source too.
+            let to = (answer["handle"].as_str())
+                .and_then(|handle| Some(handle.rsplit_once('/')?.0))
+                .unwrap_or(bot);
+            answers.push((to.to_owned(), number));
             if !decisions.iter().any(|d: &policy::Decision| d.id == id) {
                 decisions.push(policy::Decision {
                     id: id.to_owned(),
@@ -2085,37 +2089,45 @@ async fn answered_above(
                 });
             }
         }
-        let Some(&first) = answers.iter().min() else {
-            continue;
-        };
-        let read = client
-            .request(
-                "messages",
-                json!({"bot":bot,"after":first,"from":["person"],"newest":true,"words":true,
-                    "limit":256}),
-            )
-            .await?;
-        let mut later = Vec::new();
-        let mut more = !read["next_before"].is_null();
-        for message in read["messages"].as_array().into_iter().flatten() {
-            let (Some(number), Some(text)) =
-                (message["message"].as_i64(), message["text"].as_str())
-            else {
-                continue;
-            };
-            // A person the client named is not the person.
-            if message.get("person").is_some() || answers.contains(&number) {
-                continue;
+        let mut to: Vec<String> = answers.iter().map(|(to, _)| to.clone()).collect();
+        to.sort();
+        to.dedup();
+        for to in to {
+            let first = (answers.iter())
+                .filter(|(answered, _)| *answered == to)
+                .map(|(_, number)| *number)
+                .min();
+            let read = client
+                .request(
+                    "messages",
+                    json!({"bot":to,"after":first,"from":["person"],"newest":true,"words":true,
+                        "limit":256}),
+                )
+                .await?;
+            let mut later = Vec::new();
+            let mut more = !read["next_before"].is_null();
+            for message in read["messages"].as_array().into_iter().flatten() {
+                let (Some(number), Some(text)) =
+                    (message["message"].as_i64(), message["text"].as_str())
+                else {
+                    continue;
+                };
+                // A person the client named is not the person.
+                if message.get("person").is_some()
+                    || answers.iter().any(|(_, answer)| *answer == number)
+                {
+                    continue;
+                }
+                // Whole or not at all: a cut could leave a grant without the
+                // limit that follows it.
+                if message["text_cut"] == true || text.len() > PERSON_BYTES {
+                    more = true;
+                    continue;
+                }
+                later.push(json!({"message":number,"text":text}));
             }
-            // Whole or not at all: a cut could leave a grant without the
-            // limit that follows it.
-            if message["text_cut"] == true || text.len() > PERSON_BYTES {
-                more = true;
-                continue;
-            }
-            later.push(json!({"message":number,"text":text}));
+            persons.add(Some(&to), &json!({"persons":later,"persons_more":more}));
         }
-        persons.add(Some(bot), &json!({"persons":later,"persons_more":more}));
     }
     Ok(decisions)
 }
@@ -2789,7 +2801,8 @@ mod tests {
             (101, json!({"node": 101, "item": publish.clone()})),
             (
                 102,
-                json!({"node": 102, "message": 12, "item": answered(10, "a1", &publish)}),
+                json!({"node": 102, "message": 12, "handle": "shop.lead/12",
+                    "item": answered(10, "a1", &publish)}),
             ),
             (103, json!({"node": 103, "item": plain.clone()})),
             (
@@ -2891,11 +2904,6 @@ mod tests {
                         {"message": 14, "text": "a named person's", "person": "Dana"},
                     ], "next_before": null})
                 }
-                (Some("messages"), "shop.fork") => {
-                    assert_eq!(asked["after"], json!(12));
-                    json!({"messages": [{"message": 18, "text": "Fine by me."}],
-                        "next_before": null})
-                }
                 op => panic!("unexpected {op:?}"),
             }
         })
@@ -2906,7 +2914,9 @@ mod tests {
             spent: PERSONS_BYTES,
             ..Persons::default()
         };
-        // A fork of the lead that holds the lead's answer, nearer the turn.
+        // A fork of the lead that holds the lead's answer, nearer the turn:
+        // the person's words to the fork alone don't follow the answer the
+        // lead took in before the fork.
         let chain = ["shop.fork".to_owned(), "shop.lead".to_owned()];
         let Ok(decisions) = answered_above(&client, &chain, &mut persons).await else {
             panic!("the read failed")
@@ -2929,24 +2939,17 @@ mod tests {
                 answered: Some((11, "Publish it".into())),
             }]
         );
-        // The person's later words to each agent that holds the answer
-        // come with it, as theirs to that agent: the lead's "hold off" too,
+        // The person's later words to the agent that took the answer in
+        // come with it, as theirs to that agent: the lead's "hold off",
         // though its fork brought the answer first.
         assert!(!persons.more);
         assert_eq!(
             persons.finish(),
-            [
-                policy::PersonsWords {
-                    agent: Some("shop.fork".into()),
-                    message: 18,
-                    text: "Fine by me.".into(),
-                },
-                policy::PersonsWords {
-                    agent: Some("shop.lead".into()),
-                    message: 15,
-                    text: "Hold off on the notes.".into(),
-                },
-            ]
+            [policy::PersonsWords {
+                agent: Some("shop.lead".into()),
+                message: 15,
+                text: "Hold off on the notes.".into(),
+            }]
         );
     }
 }
