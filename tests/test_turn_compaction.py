@@ -14,10 +14,10 @@ from bench.runtime_client import Client, node_item
 from bench.targets import clean_env
 
 
-def asked_bytes(request):
-    """The size a summary request asks for."""
+def asked(request):
+    """The characters a summary request asks for."""
     items = request.get('input') or request.get('messages')
-    return int(re.search(r'within ([0-9]+) UTF-8 bytes', items[-1]['content'][-1]['text']).group(1))
+    return int(re.search(r'within ([0-9]+) characters', items[-1]['content'][-1]['text']).group(1))
 
 
 def all_events(client, bot):
@@ -535,10 +535,11 @@ class TurnCompactionTests(ModelFixture):
 
 
     def test_a_summary_longer_than_asked_is_asked_again_smaller(self):
-        # A summarizer that writes half again what it is asked for: refused
-        # at the 32 KiB limit, it is asked for 16 KiB and writes 24 KiB,
-        # which the limit takes, so the turn is compacted, not left as it is.
-        self.model.compaction_text = lambda request: 's' * (asked_bytes(request) * 3 // 2)
+        # A summarizer that writes half again the bytes it may: refused at
+        # the 32 KiB limit, it is asked for 8,192 characters and writes
+        # 24 KiB, which the limit takes, so the turn is compacted, not left
+        # as it is.
+        self.model.compaction_text = lambda request: 's' * (asked(request) * 3)
         client = self.client(tools='shell', settings={'context_bytes': 98304})
         client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'],
                        compaction_instructions='Summarize.')
@@ -547,30 +548,31 @@ class TurnCompactionTests(ModelFixture):
         compacted = [e['data'] for e in all_events(client, 'Bob') if e['event'] == 'compacted']
         self.assertTrue(compacted)
         self.assertTrue(all(c['summary_bytes'] == 24576 for c in compacted), compacted)
-        asks = [asked_bytes(r) for r in drain(self.model) if is_summary(r)]
-        self.assertEqual(asks[:2], [32768, 16384])
-        self.assertEqual(asks.count(16384), len(compacted))
+        asks = [asked(r) for r in drain(self.model) if is_summary(r)]
+        self.assertEqual(asks[:2], [16384, 8192])
+        self.assertEqual(asks.count(8192), len(compacted))
         # One that comes back no shorter is not asked again.
         self.model.compaction_text = 's' * 40000
         client.request('create', bot='Ann', workspace=str(self.path), tools=['shell'],
                        compaction_instructions='Summarize.')
         turn = client.request('submit', bot='Ann', request_id='1', prompt='long:12')['result']['message']
         client.finished(turn, timeout=60)
-        asks = [asked_bytes(r) for r in drain(self.model) if is_summary(r)]
-        self.assertEqual(asks[:2], [32768, 16384])
-        self.assertNotIn(8192, asks)
+        asks = [asked(r) for r in drain(self.model) if is_summary(r)]
+        self.assertEqual(asks[:2], [16384, 8192])
+        self.assertNotIn(4096, asks)
         self.assertFalse([e for e in all_events(client, 'Ann') if e['event'] == 'compacted'])
 
     def drive(self, window, per_token, overhead, lines, compactions=20):
         """A lead's many turns at a `window`-token context, `per_token` bytes a
         token, with `overhead` bytes of instructions, each turn four rounds
         of `lines` lines, until it has compacted `compactions` times; each
-        summary as long as it is asked for, the least room it can leave.
+        summary as long as it may be in bytes, the least room it can
+        leave.
         The person reads each reply before writing again, so a summary
         started as a turn ends lands before the next turn.
         The compacted events, oldest first."""
         self.model.bytes_per_token = per_token
-        self.model.compaction_text = lambda request: 's' * asked_bytes(request)
+        self.model.compaction_text = lambda request: 's' * (asked(request) * 2)
         client = self.client(tools='shell', settings={'context_windows': {'openai/*': window}})
         client.request('create', bot='Lead', workspace=str(self.path), tools=['shell'],
                        instructions='i' * overhead, compaction_instructions='Summarize.')

@@ -2880,7 +2880,12 @@ impl Turn {
             } else if summary.len() > limit {
                 Error::with(
                     "compaction_summary_limit",
-                    format!("{} bytes, asked for {}", summary.len(), plan.summary_bytes),
+                    format!(
+                        "{} bytes, asked for {} characters ({} bytes)",
+                        summary.len(),
+                        agent_runtime::store::CompactionPlan::characters(plan.summary_bytes),
+                        plan.summary_bytes
+                    ),
                 )
             } else if summary.trim().is_empty() {
                 Error::new("empty_summary")

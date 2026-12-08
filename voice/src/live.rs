@@ -18,6 +18,7 @@ use crate::audio::{self, AudioLink, FromAudio, SPEAK_RATE, ToAudio};
 use crate::devices::Rate;
 use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
 use crate::levels::Meter;
+use crate::log::{note, took};
 use crate::session::{Outcome, open};
 use crate::sonic::Failure;
 use base64::Engine;
@@ -319,6 +320,8 @@ impl Live {
         let mut connecting: Option<Connecting> = None;
         let mut socket: Option<Socket> = None;
         let mut started = false;
+        // When connecting began, as the log counts.
+        let mut since = Instant::now();
         let starting = tokio::time::sleep(Duration::MAX);
         tokio::pin!(starting);
         let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -328,9 +331,17 @@ impl Live {
                     connecting = None;
                     let mut ws = match connected {
                         Ok(ws) => ws,
-                        Err(failure) => return self.fail(failure),
+                        Err(failure) => {
+                            note!("not connected after {}: {}: {}", took(since.elapsed()), failure.code, failure.detail);
+                            return self.fail(failure);
+                        }
                     };
                     let hello = session_start(&self.start, &self.model);
+                    note!(
+                        "connected after {}; session.start: instructions {} bytes",
+                        took(since.elapsed()),
+                        self.start.told().len()
+                    );
                     if ws.send(Message::text(hello.to_string())).await.is_err() {
                         return self.fail(Failure::new("network", "the connection closed"));
                     }
@@ -338,6 +349,7 @@ impl Live {
                     socket = Some(ws);
                 }
                 _ = &mut starting, if socket.is_some() && !started => {
+                    note!("no session.started within {}", took(CONNECT));
                     return self.fail(Failure::new("network", "the session didn't start"));
                 }
                 Some(frame) = window.recv() => {
@@ -369,7 +381,8 @@ impl Live {
                             self.appends("thinking", Some(id), &content)
                         }
                         FromWindow::Start(_) => {
-                            self.tell(ToWindow::error("protocol", "start was sent twice"));
+                            note!("the window sent start again");
+                            self.tell(ToWindow::error("skipped", "a second start from this window"));
                             vec![]
                         }
                         // The window went to another agent: the talk goes
@@ -407,6 +420,8 @@ impl Live {
                     Some(FromAudio::Mic(frame)) => {
                         if !heard_mic {
                             heard_mic = true;
+                            since = Instant::now();
+                            note!("connecting to {}", self.endpoint.url);
                             connecting = Some(self.connect());
                         }
                         // The meter's levels, told only while the mic is
@@ -466,14 +481,21 @@ impl Live {
                     let text = match down {
                         Some(Ok(Message::Text(text))) => text,
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                            note!("the connection closed after {}: {down:?}", took(since.elapsed()));
                             return self.fail(Failure::new("network", "the connection closed"));
                         }
                         Some(Ok(_)) => continue,
                     };
-                    let Ok(event) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                    // Passed over: the talk goes on.
+                    let Ok(event) = serde_json::from_str::<Value>(text.as_str()) else {
+                        note!("GPT-Live sent an event that can't be read: {text}");
+                        self.tell(ToWindow::error("skipped", "a GPT-Live event sonny-voice can't read"));
+                        continue;
+                    };
                     match self.output(&event) {
                         Next::Go => {}
                         Next::Started => {
+                            note!("session started after {}", took(since.elapsed()));
                             started = true;
                             let ws = socket.as_mut().unwrap();
                             let mut sends: Vec<Value> = self.opening.drain(..).map(|s| mic_event(&s)).collect();
@@ -568,6 +590,7 @@ impl Live {
             }
             "session.closed" => {
                 let reason = event["reason"].as_str().unwrap_or("closed");
+                note!("GPT-Live closed the session: {event}");
                 return Next::Failed(Failure::new(
                     "network",
                     format!("GPT-Live ended the session: {reason}"),
@@ -575,21 +598,20 @@ impl Live {
             }
             "error" => {
                 let error = &event["error"];
-                let code = (error["code"].as_str())
-                    .or(event["code"].as_str())
-                    .unwrap_or("error");
-                let message = (error["message"].as_str())
-                    .or(event["message"].as_str())
-                    .unwrap_or_default();
+                let text = |key: &str| error[key].as_str().or(event[key].as_str());
+                let code = text("code").unwrap_or("error");
+                let message = text("message").unwrap_or(code).to_owned();
+                note!("GPT-Live: {event}");
                 // One command refused: the session goes on. Anything
                 // else ends it.
-                if event["client_event_id"].is_string() {
-                    eprintln!("sonny-voice: GPT-Live refused a command: {code} {message}");
+                if text("client_event_id").is_some() {
+                    let detail = format!("a message GPT-Live refused: {message}");
+                    self.tell(ToWindow::error("skipped", detail));
                     return Next::Go;
                 }
                 return Next::Failed(Failure::new(
-                    failure_code(code),
-                    format!("{code}: {message}"),
+                    failure_code(code, text("type").unwrap_or_default()),
+                    message,
                 ));
             }
             _ => {}
@@ -598,13 +620,16 @@ impl Live {
     }
 }
 
-/// What the window is told of an error GPT-Live ended the session with.
-fn failure_code(code: &str) -> &'static str {
-    match code {
-        "invalid_api_key" | "unauthorized" | "permission_denied" => "access_denied",
-        "model_not_found" => "model_unavailable",
-        "rate_limit_exceeded" | "session_limit_reached" => "throttled",
-        _ => "network",
+/// What the window is told of an error GPT-Live ended the session with,
+/// by its code, else its type: what it was sent refused, or its own
+/// failure.
+fn failure_code(code: &str, kind: &str) -> &'static str {
+    match (code, kind) {
+        ("invalid_api_key" | "unauthorized" | "permission_denied", _) => "access_denied",
+        ("model_not_found", _) => "model_unavailable",
+        ("rate_limit_exceeded" | "session_limit_reached", _) => "throttled",
+        (_, "invalid_request_error") => "refused",
+        _ => "failed",
     }
 }
 

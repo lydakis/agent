@@ -44,6 +44,16 @@ impl Taken {
             .expect("the stream still open")
     }
 
+    /// The samples of the next mic audio that goes in, as sent.
+    async fn next_audio(&mut self) -> Vec<u8> {
+        loop {
+            let event = self.next().await;
+            if let Some(audio) = event["event"]["audioInput"]["content"].as_str() {
+                return B64.decode(audio).unwrap();
+            }
+        }
+    }
+
     /// The next event that is not mic audio.
     async fn next_not_audio(&mut self) -> Value {
         loop {
@@ -56,6 +66,17 @@ impl Taken {
 
     fn say(&self, event: Value) {
         self.say.send(Some(json!({"event": event}))).unwrap();
+    }
+
+    /// Ends the stream with Sonic's exception `kind` and its `message`.
+    fn refuse(&self, kind: &str, message: &str) {
+        let said = json!({"exception": kind, "message": message});
+        self.say.send(Some(said)).unwrap();
+    }
+
+    /// A chunk whose event can't be read.
+    fn garble(&self) {
+        self.say.send(Some(json!({"garbled": true}))).unwrap();
     }
 }
 
@@ -99,7 +120,9 @@ async fn mock(refuse: Option<(u16, &'static str)>) -> Mock {
                             )
                             .body(())
                             .unwrap();
-                        respond.send_response(response, true).unwrap();
+                        let mut send = respond.send_response(response, false).unwrap();
+                        let said = json!({"message": format!("{kind} in Bedrock's words")});
+                        let _ = send.send_data(Bytes::from(said.to_string()), true);
                         continue;
                     }
                     let path = request.uri().path().to_owned();
@@ -189,17 +212,38 @@ async fn mock(refuse: Option<(u16, &'static str)>) -> Mock {
                                 let _ = send.send_data(Bytes::new(), true);
                                 return;
                             };
-                            let bytes = B64.encode(event.to_string());
-                            let message = eventstream::Message {
-                                headers: vec![
-                                    (":message-type".into(), Header::String("event".into())),
-                                    (":event-type".into(), Header::String("chunk".into())),
+                            let json = |kind: &str, name: &str| {
+                                vec![
+                                    (":message-type".into(), Header::String(kind.into())),
+                                    (name.into(), Header::String(String::new())),
                                     (
                                         ":content-type".into(),
                                         Header::String("application/json".into()),
                                     ),
-                                ],
-                                payload: json!({"bytes": bytes}).to_string().into_bytes(),
+                                ]
+                            };
+                            let message = match event["exception"].as_str() {
+                                Some(exception) => {
+                                    let mut headers = json("exception", ":exception-type");
+                                    headers[1].1 = Header::String(exception.into());
+                                    let said = json!({"message": event["message"]});
+                                    eventstream::Message {
+                                        headers,
+                                        payload: said.to_string().into_bytes(),
+                                    }
+                                }
+                                None => {
+                                    let bytes = match event["garbled"] == true {
+                                        true => "not base64".to_owned(),
+                                        false => B64.encode(event.to_string()),
+                                    };
+                                    let mut headers = json("event", ":event-type");
+                                    headers[1].1 = Header::String("chunk".into());
+                                    eventstream::Message {
+                                        headers,
+                                        payload: json!({"bytes": bytes}).to_string().into_bytes(),
+                                    }
+                                }
                             };
                             if send
                                 .send_data(Bytes::from(message.encode()), false)
@@ -765,7 +809,7 @@ async fn a_refused_connection_ends_the_session_with_bedrock_s_error_type() {
     for (status, kind, code) in [
         (403, "AccessDeniedException", "access_denied"),
         (429, "ThrottlingException", "throttled"),
-        (400, "ValidationException", "model_unavailable"),
+        (400, "ValidationException", "refused"),
     ] {
         let mock = mock(Some((status, kind))).await;
         let mut run = run(&mock, Timing::default());
@@ -776,10 +820,10 @@ async fn a_refused_connection_ends_the_session_with_bedrock_s_error_type() {
                 state: State::Connecting
             }
         );
-        let ToWindow::Error { code: got, .. } = run.seen().await else {
-            panic!("not an error")
-        };
-        assert_eq!(got, code);
+        assert_eq!(
+            run.seen().await,
+            ToWindow::error(code, format!("{kind} in Bedrock's words"))
+        );
         assert_eq!(
             run.seen().await,
             ToWindow::Ended {
@@ -1185,4 +1229,130 @@ async fn the_meter_is_told_two_levels_as_they_change_only_while_the_mic_is_open(
     assert_eq!(run.seen().await, ToWindow::Levels { mic: 0, voice: 0 });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(run.seen.try_recv().is_err());
+}
+
+/// A session whose first connection opened, the window told it listens.
+async fn listening(mock: &mut Mock, timing: Timing) -> (Run, Taken) {
+    let mut run = run(mock, timing);
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    (run, first)
+}
+
+#[tokio::test]
+async fn sonic_refusing_what_it_was_sent_ends_the_session_in_its_own_words() {
+    let mut mock = mock(None).await;
+    let (mut run, first) = listening(&mut mock, Timing::default()).await;
+    // Refused, a connection is opened again once, with the talk so far.
+    let said = "Timed out waiting for audio bytes or interactive content";
+    first.refuse("validationException", said);
+    let mut second = mock.take().await;
+    setup(&mut second).await;
+    second.refuse("validationException", said);
+    assert_eq!(run.seen().await, ToWindow::error("refused", said));
+    assert_eq!(run.done.await.unwrap(), Outcome::Failed("refused".into()));
+}
+
+#[tokio::test]
+async fn sonic_failing_on_its_side_ends_the_session_in_its_own_words() {
+    let mut mock = mock(None).await;
+    let (mut run, first) = listening(&mut mock, Timing::default()).await;
+    let said = "An internal error occurred.";
+    first.refuse("internalServerException", said);
+    let mut second = mock.take().await;
+    setup(&mut second).await;
+    second.refuse("modelStreamErrorException", said);
+    assert_eq!(run.seen().await, ToWindow::error("failed", said));
+}
+
+#[tokio::test]
+async fn an_answer_that_can_t_be_read_ends_the_session_as_unreadable() {
+    let mut mock = mock(None).await;
+    let (mut run, first) = listening(&mut mock, Timing::default()).await;
+    first.garble();
+    let mut second = mock.take().await;
+    setup(&mut second).await;
+    second.garble();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::error("unreadable", "an event that can't be read")
+    );
+    assert_eq!(
+        run.done.await.unwrap(),
+        Outcome::Failed("unreadable".into())
+    );
+}
+
+#[tokio::test]
+async fn a_second_start_is_passed_over_and_the_talk_goes_on() {
+    let mut mock = mock(None).await;
+    let (mut run, mut first) = listening(&mut mock, Timing::default()).await;
+    run.window
+        .send(FromWindow::Start(Box::new(start())))
+        .unwrap();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::error("skipped", "a second start from this window")
+    );
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Done.".into(),
+        })
+        .unwrap();
+    first.next_not_audio().await;
+    assert_eq!(
+        first.next_not_audio().await["event"]["textInput"]["content"],
+        "[agent] Done."
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn silence_goes_in_while_the_mic_sends_nothing() {
+    const FRAME: Duration = Duration::from_millis(32);
+    const TICK: Duration = Duration::from_millis(250);
+    const STEP: Duration = Duration::from_secs(1);
+    let mut mock = mock(None).await;
+    let (run, mut first) = listening(&mut mock, Timing::default()).await;
+    // The mic's last frame; what went in before it is not counted.
+    let sent = tokio::time::Instant::now();
+    run.mic(1).await;
+    while first.next_audio().await[..2] != 1i16.to_le_bytes() {}
+    let seen = tokio::time::Instant::now();
+    // Nothing from the mic for a minute, then the mic back.
+    for _ in 0..60 {
+        tokio::time::advance(STEP).await;
+        tokio::task::yield_now().await;
+    }
+    let back = tokio::time::Instant::now();
+    run.mic(7).await;
+    let mut silent = 0u32;
+    let audio = loop {
+        let audio = first.next_audio().await;
+        if audio.iter().any(|byte| *byte != 0) {
+            break audio;
+        }
+        silent += 1;
+    };
+    let last = tokio::time::Instant::now();
+    assert_eq!(&audio[..2], &7i16.to_le_bytes());
+    // Silence stands in for the mic from its last frame, a frame at a
+    // time: never ahead of the clock, and never behind it by more than
+    // the session's tick and a frame, once it has had the test's step to
+    // catch up.
+    let covered = FRAME * silent;
+    assert!(covered <= last - sent, "{covered:?} of {:?}", last - sent);
+    assert!(
+        covered + STEP + TICK + FRAME >= back - seen,
+        "{covered:?} of {:?}",
+        back - seen
+    );
+    // Only what the mic sends goes in once it is back.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), first.events.recv())
+            .await
+            .is_err()
+    );
 }

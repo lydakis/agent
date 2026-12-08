@@ -6,8 +6,9 @@ anchor turn. `shell:` prompts return one shell tool call and then a reply; `wait
 return one wait tool call on the given handles and then a reply; `call:NAME`
 prompts call the tool NAME with no arguments and then reply; `ask:QUESTION`
 prompts put QUESTION with Sonny's `ask` tool (`ask:{...}`, those arguments) and
-then reply; `steps:N`
-prompts call the shell N times, a round each, and then reply; `delay:N`
+then reply; `margin:ID WORDS` keeps a margin note; `steps:N`
+prompts call the shell N times, a round each, and then reply; `fan:N` the
+same, 200 calls a round; `delay:N`
 prompts reply after N milliseconds so many turns overlap (and a summary
 after the server's `summary_delay` seconds); `limited:` prompts
 are refused with 429 and a one-second Retry-After every time. A reviewer's
@@ -18,6 +19,7 @@ import http.server
 import json
 import threading
 import time
+import zlib
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -95,6 +97,20 @@ class Model(http.server.BaseHTTPRequestHandler):
                 arguments = json.loads(user[4:])
             text, output = '', [{'type': 'function_call', 'name': 'ask', 'call_id': 'ask-1',
                                  'arguments': json.dumps(arguments)}]
+        elif user.startswith('fan:') and this_turn(request['input']) < int(user[4:].split()[0]):
+            # `fan:N` calls the shell N times, 200 calls a round, then
+            # replies: a turn of tens of thousands of items in few rounds.
+            n = this_turn(request['input'])
+            text, output = '', [{'type': 'function_call', 'name': 'shell', 'call_id': f'fan-{k}',
+                                 'arguments': json.dumps({'command': f'echo {k}', 'timeout_ms': 5000})}
+                                for k in range(n, min(n + 200, int(user[4:].split()[0])))]
+        elif user.startswith('margin:') and last.get('type') != 'function_call_output':
+            # `margin:ID WORDS` keeps a pinned note ID showing WORDS.
+            note, _, words = user[7:].partition(' ')
+            # Each prompt's call its own id, as a provider's are.
+            call = f'mg-{zlib.crc32(user.encode())}'
+            text, output = '', [{'type': 'function_call', 'name': 'margin', 'call_id': call,
+                                 'arguments': json.dumps({'kind': 'pinned', 'id': note, 'markdown': words})}]
         elif user.startswith('call:') and last.get('type') != 'function_call_output':
             # A client's declared tool, called with no arguments.
             text, output = '', [{'type': 'function_call', 'name': user[5:], 'call_id': 'c-1', 'arguments': '{}'}]

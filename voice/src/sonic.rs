@@ -5,6 +5,7 @@
 //! event going up is signed in turn, chained to the request's signature.
 //! Each connection lasts at most eight minutes; the session opens the next.
 use crate::eventstream::{self, Decoder, Signer};
+use crate::log::note;
 use agent_client::aws::{Aws, Keys};
 use base64::Engine;
 use bytes::Bytes;
@@ -122,7 +123,7 @@ impl Endpoint {
             .await
             .map_err(|e| Failure::new("network", e.to_string()))?;
         if !response.status().is_success() {
-            return Err(refused(&response));
+            return Err(refused(response).await);
         }
         let (down_tx, down_rx) = mpsc::unbounded_channel();
         let down = tokio::spawn(read_down(response, down_tx));
@@ -150,8 +151,9 @@ fn path_label(model: &str) -> String {
 }
 
 /// Why Bedrock refused the request, by the error type it names
-/// (`x-amzn-errortype`), never by its words.
-fn refused(response: &reqwest::Response) -> Failure {
+/// (`x-amzn-errortype`), never by its words; its words, its `message`,
+/// are the detail.
+async fn refused(response: reqwest::Response) -> Failure {
     let status = response.status();
     let kind = (response.headers().get("x-amzn-errortype"))
         .and_then(|value| value.to_str().ok())
@@ -162,9 +164,8 @@ fn refused(response: &reqwest::Response) -> Failure {
         | "UnrecognizedClientException"
         | "InvalidSignatureException"
         | "ExpiredTokenException" => "access_denied",
-        "ResourceNotFoundException" | "ModelNotReadyException" | "ValidationException" => {
-            "model_unavailable"
-        }
+        "ValidationException" => "refused",
+        "ResourceNotFoundException" | "ModelNotReadyException" => "model_unavailable",
         "ThrottlingException" | "ServiceQuotaExceededException" => "throttled",
         _ => match status.as_u16() {
             401 | 403 => "access_denied",
@@ -173,11 +174,21 @@ fn refused(response: &reqwest::Response) -> Failure {
             _ => "network",
         },
     };
-    let detail = match kind.is_empty() {
-        true => format!("Bedrock answered {status}"),
-        false => format!("Bedrock answered {status} ({kind})"),
+    let body = response.bytes().await.unwrap_or_default();
+    let detail = match (message(&body), kind.is_empty()) {
+        (Some(message), _) => message,
+        (None, true) => format!("Bedrock answered {status}"),
+        (None, false) => format!("Bedrock answered {status} ({kind})"),
     };
+    note!("Bedrock refused the connection: {status} {kind}: {detail}");
     Failure::new(code, detail)
+}
+
+/// The `message` an AWS error's JSON body or exception carries.
+fn message(body: &[u8]) -> Option<String> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let message = (body.get("message").or_else(|| body.get("Message")))?.as_str()?;
+    Some(message.trim().to_owned()).filter(|message| !message.is_empty())
 }
 
 /// What goes up a connection.
@@ -226,8 +237,8 @@ async fn read_down(response: reqwest::Response, tx: mpsc::UnboundedSender<Down>)
                 Ok(Some(message)) => message,
                 Ok(None) => break,
                 Err(broken) => {
-                    let failure =
-                        Failure::new("protocol", format!("{broken:?} event-stream message"));
+                    note!("Sonic sent a {broken:?} event-stream message");
+                    let failure = Failure::new("unreadable", format!("a {broken:?} message"));
                     let _ = tx.send(Down::Failed(failure));
                     return;
                 }
@@ -236,7 +247,11 @@ async fn read_down(response: reqwest::Response, tx: mpsc::UnboundedSender<Down>)
                 Some("event") if message.text(":event-type") == Some("chunk") => {
                     match event_of(&message.payload) {
                         Some(event) => Down::Event(event),
-                        None => Down::Failed(Failure::new("protocol", "an unreadable event")),
+                        None => {
+                            let event = String::from_utf8_lossy(&message.payload);
+                            note!("Sonic sent an event that can't be read: {event}");
+                            Down::Failed(Failure::new("unreadable", "an event that can't be read"))
+                        }
                     }
                 }
                 Some("event") => continue,
@@ -260,18 +275,22 @@ fn event_of(payload: &[u8]) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// A failure the stream named, by its exception type.
+/// A failure the stream named, by its exception type; its `message`,
+/// Sonic's own words, is the detail. Sonic refuses what it was sent with
+/// `validationException`, as when no audio reached it for 55 seconds.
 fn exception(message: &eventstream::Message) -> Failure {
     let kind = (message.text(":exception-type"))
         .or_else(|| message.text(":error-code"))
         .unwrap_or("unknown");
     let code = match kind {
         "throttlingException" | "serviceQuotaExceededException" => "throttled",
-        "validationException" => "protocol",
+        "validationException" => "refused",
         "accessDeniedException" => "access_denied",
-        _ => "network",
+        _ => "failed",
     };
-    Failure::new(code, format!("Sonic ended the stream ({kind})"))
+    let said = self::message(&message.payload).unwrap_or_else(|| kind.to_owned());
+    note!("Sonic ended the stream: {kind}: {said}");
+    Failure::new(code, said)
 }
 
 /// An open connection.

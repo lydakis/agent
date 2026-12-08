@@ -105,11 +105,13 @@ class ServedFixture(ModelFixture):
         self.assertTrue(done, [e['event'] for e in events if e['turn'] == turn])
         return node_item(self.daemon, bot, done[-1]['data']['node'])['result']['output']
 
-    def linked(self, approval_mode='auto', link='', rate=0, **extra):
+    def linked(self, approval_mode='auto', link='', rate=0, wait=True, **extra):
         """A laptop, its own daemon and tool host in a home of its own,
         linked to this machine, the box, by a stand-in for ssh that runs
-        the command it is given here, in the box's home. Its MCP server
-        `test` is there for the box's agents."""
+        the command it is given here, in the box's home, and refuses as an
+        expired sign-in does while the file `refuse` is there. Its MCP
+        server `test` is there for the box's agents. Returned once linked,
+        unless not to `wait`."""
         laptop = self.path / 'laptop'
         (laptop / '.agent').mkdir(parents=True, exist_ok=True)
         server = Path(__file__).with_name('mcp_server.py')
@@ -126,6 +128,9 @@ import os, subprocess, sys, time
 args = sys.argv[1:]
 host, command = args[args.index('--') + 1], args[-1]
 assert host == 'box', host
+if os.path.exists({json.dumps(str(self.path / 'refuse'))}):
+    sys.stderr.write('me@box: Permission denied (publickey).\\n')
+    sys.exit(255)
 env = {{**os.environ, 'HOME': {json.dumps(str(self.path))}}}
 rate = {rate}
 if not rate:
@@ -147,6 +152,8 @@ there.wait()
         self.addCleanup(lambda: (host.kill(), host.wait(timeout=5), host.stdout.close()))
         self.assertEqual(json.loads(host.stdout.readline())['event'], 'serving')
         lent = self.path / '.agent/links/laptop.json'
+        if not wait:
+            return laptop, host
         deadline = time.monotonic() + 20
         while not lent.exists():
             self.assertLess(time.monotonic(), deadline, 'the laptop never linked')
@@ -546,16 +553,18 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(len(echoed), 2)
         self.assertTrue(all(r['call_id'].startswith(parent + '/c') for r in echoed), echoed)
 
-    def events_server(self, tools=True):
+    def events_server(self, tools=True, **env):
         """The test server, offering events, and its tools unless not
-        `tools`, as the person's server `test`."""
+        `tools`, as the person's server `test`, with `env` beside."""
         server = Path(__file__).with_name('mcp_server.py')
         (self.path / '.agent').mkdir(exist_ok=True)
-        alone = '' if tools else ', MCP_NO_TOOLS = "1"'
+        if not tools:
+            env['MCP_NO_TOOLS'] = '1'
+        more = ''.join(f', {name} = {json.dumps(value)}' for name, value in env.items())
         (self.path / '.agent/config.toml').write_text(
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
             f'env = {{ MCP_EVENTS = {json.dumps(str(self.path / "events"))}, '
-            f'MCP_POLLS = {json.dumps(str(self.path / "polls"))}{alone} }}\n')
+            f'MCP_POLLS = {json.dumps(str(self.path / "polls"))}{more} }}\n')
 
     def events_command(self, follows):
         """`sonny mcp events test` as the lookout runs it for the source
@@ -678,6 +687,75 @@ class ServedToolTests(ServedFixture):
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env=env,
                                            check=True, capture_output=True, text=True).stdout)
         self.assertIn(': ci.failed, comment.created.', script['description'])
+
+    def polled_event(self, lines):
+        """Once the server was polled, an event written for it, as the line
+        the source prints."""
+        deadline = time.monotonic() + 10
+        while not (self.path / 'polls').exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
+        with open(self.path / 'events', 'a') as f:
+            f.write(json.dumps({'eventId': 'e1', 'data': {'run': 7}}) + '\n')
+        return lines.get(timeout=10)
+
+    def listed(self, **env):
+        """`sonny mcp list` on the events server with `env`, and what it was
+        asked, method by method: its tool's description, and those."""
+        said = self.path / 'said'
+        said.unlink(missing_ok=True)
+        self.events_server(MCP_SAID=str(said), **env)
+        home = {**clean_env(), 'HOME': str(self.path)}
+        listing = subprocess.run([str(self.sonny), 'mcp', 'list'], env=home, capture_output=True, text=True)
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env=home,
+                                           check=True, capture_output=True, text=True).stdout)
+        return listing, script['description'], said.read_text().split()
+
+    def test_a_server_of_protocol_2026_07_28_is_opened_with_discover_and_asked_in_that_protocol(self):
+        # It refuses any request not of that protocol: tools/list, the
+        # events extension's, all.
+        listing, description, said = self.listed(MCP_ERA='newer')
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn(': ci.failed, comment.created.', description)
+        self.assertEqual(said[0], 'server/discover')
+        self.assertNotIn('initialize', said)
+        run, lines, stop = self.events_command([{'topics': ['ci.failed'], 'filter': None}])
+        self.assertEqual(self.polled_event(lines)['id'], 'e1 ci.failed')
+
+    def test_a_server_of_the_older_protocols_is_opened_with_initialize_after_discover(self):
+        # One that answers discover with an empty result, as with any
+        # method it does not know; one with an error; and one not at all,
+        # waited on 10 seconds.
+        for era in ['', 'erring', 'silent']:
+            with self.subTest(era=era):
+                listing, description, said = self.listed(MCP_ERA=era)
+                self.assertEqual(listing.returncode, 0, listing.stderr)
+                self.assertIn(': ci.failed, comment.created.', description)
+                self.assertEqual(said[:2], ['server/discover', 'initialize'])
+
+    def test_a_server_that_speaks_no_protocol_sonny_does_is_not_asked_to_initialize(self):
+        listing, description, said = self.listed(MCP_ERA='later')
+        self.assertIn('2099-01-01', listing.stdout + listing.stderr)
+        self.assertEqual(said, ['server/discover'])
+
+    def test_a_poll_that_fails_by_a_code_no_refusal_has_is_polled_again_on_the_next_run(self):
+        # As the Python MCP library answers a server's own failure: code 0.
+        self.events_server(MCP_POLL_ERROR='0')
+        follows = [{'topics': ['ci.failed'], 'filter': None}]
+        run, lines, stop = self.events_command(follows)
+        self.assertNotEqual(run.wait(timeout=10), 0)
+        self.assertIn('events/poll', run.stderr.read())
+        self.assertTrue(lines.empty(), 'no refusal line')
+        run, lines, stop = self.events_command(follows)
+        self.assertEqual(self.polled_event(lines)['id'], 'e1 ci.failed')
+
+    def test_a_poll_refused_by_the_extension_s_own_code_ends_that_subscription_alone(self):
+        # Not found (-32023), as the extension refuses an event it has not.
+        self.events_server(MCP_POLL_ERROR='-32023')
+        run, lines, stop = self.events_command([{'topics': ['ci.failed'], 'filter': None}])
+        self.assertIn('refused to subscribe to ci.failed: it failed', lines.get(timeout=10)['text'])
+        time.sleep(.5)
+        self.assertIsNone(run.poll())
 
     def test_in_code_mode_an_agent_s_script_runs_its_shell_as_steps_of_the_call(self):
         # The tool as Sonny gives it in code mode, its default: no servers
@@ -1874,6 +1952,58 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
                 break
             self.assertLess(time.monotonic(), deadline, said)
             time.sleep(.5)
+
+    def links_say(self, home, *words, wait=30):
+        """What `sonny link` says in `home` once it says all of `words`."""
+        deadline = time.monotonic() + wait
+        while True:
+            said = subprocess.run([str(self.sonny), 'link'], env={**clean_env(), 'HOME': str(home)},
+                                  check=True, capture_output=True, text=True, timeout=30).stdout
+            if all(word in said for word in words):
+                return said
+            self.assertLess(time.monotonic(), deadline, said)
+            time.sleep(.5)
+
+    def test_a_link_that_went_says_why_on_both_machines(self):
+        refuse = self.path / 'refuse'
+        refuse.touch()
+        laptop, host = self.linked(wait=False)
+        # The laptop's dials refused, as when its ssh sign-in has expired:
+        # it says why, and for how long.
+        self.links_say(laptop, 'box  this machine, linked to box as laptop · not connected for ',
+                       ': me@box: Permission denied (publickey).')
+        refuse.unlink()
+        # Back, it tells the box how long it was away and what its dials said.
+        said = self.links_say(self.path, 'laptop  linked here · connected', '\n    back just now after ')
+        self.assertIn("away; its last dial said: me@box: Permission denied (publickey).", said)
+        # Its tool host gone, its SSH session ends, and the box says so.
+        host.kill()
+        host.wait(timeout=5)
+        self.links_say(self.path, 'laptop  linked here · last connected just now: its SSH session ended')
+
+    def test_a_machine_linked_again_keeps_the_name_its_agents_know(self):
+        laptop = self.path / 'laptop'
+        (laptop / '.agent').mkdir(parents=True)
+        config = laptop / '.agent/config.toml'
+        config.write_text('[sonny]\nstart_at_boot = true\n\n'
+                          '[sonny.links.box]\nhost = "box"\nmachine = "laptop"\n')
+        (self.path / '.local/bin').mkdir(parents=True, exist_ok=True)
+        (self.path / '.local/bin/sonny').symlink_to(self.sonny)
+        tools = self.path / 'bin'
+        tools.mkdir()
+        (tools / 'ssh').write_text(f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+env = {{**os.environ, 'HOME': {json.dumps(str(self.path))}}}
+os.execvpe('sh', ['sh', '-c', args[-1]], env)
+""")
+        (tools / 'ssh').chmod(0o755)
+        env = {**clean_env(), 'HOME': str(laptop), 'PATH': f"{tools}:{os.environ['PATH']}"}
+        # Whatever this machine's hostname says now.
+        said = subprocess.run([str(self.sonny), 'link', 'box'], env=env, check=True,
+                              capture_output=True, text=True, timeout=60).stdout
+        self.assertIn('as the machine `laptop`', said)
+        self.assertIn('machine = "laptop"', config.read_text())
 
     @unittest.skipUnless(shutil.which('agent-browser') and os.environ.get('AGENT_BROWSER_EXECUTABLE_PATH'),
                          'agent-browser, or a Chrome named in AGENT_BROWSER_EXECUTABLE_PATH, is missing')

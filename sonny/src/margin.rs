@@ -4,10 +4,13 @@
 //! scrolls the margin to it, and the note's ↑ scrolls the conversation
 //! back there.
 //!
-//! The calls are the record, in the bot's history; the margin as it
-//! stands is kept beside the person's reactions, by the bot's key, so a
-//! window opened later shows it without reading the whole history.
-use std::collections::{BTreeMap, HashMap, VecDeque};
+//! Each taken call, and each note the person takes away, is written on
+//! the bot as a relation ([`RELATED`], [`CLOSED_KIND`]), so the margin's
+//! state is the bot's own and any window reads it from there: only the
+//! relations written since it last looked, never the history. Each
+//! window keeps the margin as it last read it, by the bot's key, and
+//! where it read to.
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -129,9 +132,6 @@ const BODY: &str = "     ";
 /// have, so all the notes together stay under what a
 /// [`crate::screen::Screen`] keeps.
 const NOTE_ROWS: usize = 600;
-/// How many of the calls and messages applied are remembered, so one
-/// read again as the conversation is drawn again is not applied twice.
-const SEEN: usize = 1024;
 
 /// What the tool says to the bot: that a note is state with an exit, of
 /// one of three kinds, and that the reply stands alone. How to keep the
@@ -192,19 +192,20 @@ pub fn tool() -> Value {
 }
 
 /// What a `margin` call is answered: "In the margin.", or refused, typed,
-/// as [`refusal`] says, by the margin of `bot` as its history stands. It
-/// is read on from where it was last read here, kept under its key in
-/// `store` apart from a window's, so each call reads only what came
-/// since. The calls
-/// read are as they were answered: one answered then stays, whatever the
-/// limits are now.
+/// as [`refusal`] says, by the margin of `bot` as its relations say it
+/// stands. It is brought up from where it was last brought up here,
+/// kept under its key in `store` apart from a window's, so each call
+/// reads only the relations written since. The host answers one call of
+/// a bot's at a time and hands each in before the next ([`serial`]), so
+/// each reads every note answered before it. A call answered then stays,
+/// whatever the limits are now.
 pub async fn answer(
     client: &agent_client::Client,
     store: &Path,
     bot: &str,
-    (call_id, arguments): (&str, &Value),
+    arguments: &Value,
 ) -> Result<String, (&'static str, String)> {
-    let unread = |e: agent_client::Error| ("margin_unread", e.to_string());
+    let unread = |why: String| ("margin_unread", why);
     // As the person's config says now; one that does not read, the defaults.
     let sonny = agent_client::config::load()
         .map(|config| config.sonny)
@@ -213,102 +214,40 @@ pub async fn answer(
     let page = (client
         .request("bots", json!({"name": bot, "limit": 1}))
         .await)
-        .map_err(unread)?;
-    let record = (page["bots"].get(0)).filter(|record| record["name"] == bot);
-    let id = (record.and_then(|record| record["bot_id"].as_i64()))
-        .ok_or(("margin_unread", format!("{bot} is gone")))?;
-    let workspace = (record.and_then(|record| record["workspace"].as_str()))
+        .map_err(|e| unread(e.to_string()))?;
+    let record = (page["bots"].get(0))
+        .filter(|record| record["name"] == bot)
+        .ok_or(unread(format!("{bot} is gone")))?;
+    let id = record["bot_id"]
+        .as_i64()
+        .ok_or(unread(format!("{bot} is gone")))?;
+    let workspace = (record["workspace"].as_str())
         .map(PathBuf::from)
         .unwrap_or_default();
     let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_owned());
     let key = crate::reactions::key(&store, id);
-    // Its own, never a window's: a window reads past calls still waiting
-    // on their answers, which this one reads up to.
     let mut margin = Margin::load(Some(&answers(&key)));
-    let mut after = margin.through().unwrap_or(0);
-    // Calls not answered yet, by id: where each was made, in what order,
-    // and what it asked.
-    let mut calls: HashMap<String, (i64, usize, Value)> = HashMap::new();
-    let mut made = 0;
-    loop {
-        let asked = json!({"bot": bot, "limit": 400, "min_node": after + 1, "oldest_first": true});
-        let page = client
-            .request("history_nodes", asked)
+    let short = || unread(format!("{bot}'s margin was read short"));
+    let mut brought = relations(client, bot, margin.cursor())
+        .await
+        .ok_or_else(short)?;
+    // Its notes from before Sonny wrote them as relations: written now,
+    // once. Goes with [`BACKFILLED`].
+    if !brought.ready {
+        if !backfill_bot(client, record).await {
+            return Err(short());
+        }
+        brought = relations(client, bot, margin.cursor())
             .await
-            .map_err(unread)?;
-        let mut nodes: Vec<i64> = (page["nodes"].as_array().into_iter().flatten())
-            .filter_map(|node| node["node"].as_i64())
-            .collect();
-        nodes.sort_unstable();
-        let Some(&last) = nodes.last() else {
-            break;
-        };
-        let (items, short) = crate::needs::items(client, bot, &nodes).await;
-        if short {
-            return Err(("margin_unread", format!("{bot}'s history was read short")));
-        }
-        for (node, item) in items {
-            let call = item["call_id"].as_str().unwrap_or("").to_owned();
-            match (item["type"].as_str(), item["role"].as_str()) {
-                (_, Some("user")) => {
-                    if let Some((closed, _)) = changed(&item) {
-                        margin.remove(&closed, Some((node, &format!("m{node}"))));
-                    }
-                }
-                (Some("function_call"), _) if item["name"] == TOOL => {
-                    let arguments = (item["arguments"].as_str())
-                        .and_then(|a| serde_json::from_str(a).ok())
-                        .unwrap_or(Value::Null);
-                    calls.insert(call, (node, made, arguments));
-                    made += 1;
-                }
-                (Some("function_call_output"), _) => {
-                    if let Some((_, _, arguments)) = calls.remove(&call)
-                        && answered(&item)
-                    {
-                        let written = item["written_ms"].as_i64();
-                        margin.apply(&call, &arguments, None, None, written);
-                    }
-                }
-                _ => {}
-            }
-        }
-        after = last;
+            .ok_or_else(short)?;
     }
-    // Read through to the first call still waiting on its answer, this
-    // one among them: the next read takes it up again with its answer.
-    let through = calls
-        .values()
-        .map(|(node, ..)| node - 1)
-        .fold(after, i64::min);
-    if through > 0 {
-        margin.advance(through);
+    if margin.bring(brought).is_none() {
+        return Err(short());
     }
-    // Calls made before this one and not answered yet, as when one
-    // response makes several, are answered as this one is, in the order
-    // they were made: each taken if it fits, so calls made together never
-    // hold more than the margin takes. A removal makes room only once its
-    // answer is in, since it may yet fail. Kept nowhere: their answers do.
-    let mine = calls.get(call_id).map(|(_, made, _)| *made);
-    let mut before: Vec<(&String, &(i64, usize, Value))> = (calls.iter())
-        .filter(|(id, (_, made, _))| *id != call_id && mine.is_none_or(|mine| *made < mine))
-        .collect();
-    before.sort_by_key(|(_, (_, made, _))| *made);
-    let mut held = Margin {
-        kept: margin.kept.clone(),
-        ..Margin::default()
-    };
-    for (id, (.., arguments)) in before {
-        if arguments["remove"] != true && held.refusal(arguments).is_none() {
-            held.apply(id, arguments, None, None, None);
-        }
-    }
-    if let Some((code, why)) = held.refusal(arguments) {
+    if let Some((code, why)) = margin.refusal(arguments) {
         return Err((code, why));
     }
-    // Only as the margin stands with every call before it answered: one
-    // still waiting on its answer may yet be refused.
-    if margin.unchanged(arguments) && held.unchanged(arguments) {
+    if margin.unchanged(arguments) {
         return Ok(UNCHANGED.into());
     }
     match live(arguments) {
@@ -329,6 +268,438 @@ pub async fn answer(
             filled(template, &data)
         }
         _ => Ok("In the margin.".into()),
+    }
+}
+
+/// The lock [`answer`]ing `bot`'s `margin` calls takes, held until the
+/// answer is handed in, so calls one response makes together are
+/// answered one after another, each knowing the notes before it.
+pub fn serial(bot: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static BOTS: std::sync::Mutex<Vec<(String, Arc<tokio::sync::Mutex<()>>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut bots = BOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, lock)) = bots.iter().find(|(name, _)| name == bot) {
+        return lock.clone();
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    bots.push((bot.to_owned(), lock.clone()));
+    lock
+}
+
+/// The relation a taken `margin` call says of itself, as its result's
+/// `relates_to`: the call's arguments, which say what it did to its note,
+/// or that they were too long to carry and are read from the call.
+pub fn relation(arguments: &Value) -> Value {
+    let fits = serde_json::to_string(arguments).is_ok_and(|text| text.len() <= RELATION_BYTES);
+    let body = match fits {
+        true => arguments.clone(),
+        false => json!({"cut": true}),
+    };
+    json!({"kind": RELATED, "body": body})
+}
+
+/// The relation of a note the person took away: about the call that
+/// first put it up, at that call, so a fork made since sees it only
+/// when its history holds that call.
+pub fn closed_relation(bot: &str, note: &Note, request_id: String) -> Option<Value> {
+    let node = note.node?;
+    Some(
+        json!({"op": "relate", "bot": bot, "at": node, "request_id": request_id,
+        "kind": CLOSED_KIND, "target": {"node": node, "call_id": note.call},
+        "body": {"id": note.id}}),
+    )
+}
+
+/// The relation that starts a side chat's margin at `head`, its copy:
+/// the notes before are its source's, and none of its own.
+pub fn start_relation(bot: &str, head: i64) -> Value {
+    json!({"op": "relate", "bot": bot, "at": head, "request_id": "margin-start",
+        "kind": START, "target": {"node": head}})
+}
+
+/// Whether `relation`, heard on a bot's stream, changes its margin.
+pub fn is_related(relation: &Value) -> bool {
+    (relation["kind"].as_str()).is_some_and(|kind| RELATION_KINDS.contains(&kind))
+}
+
+/// A taken `margin` call, as its relation says it.
+pub const RELATED: &str = "sonny.margin";
+/// A note the person took away.
+pub const CLOSED_KIND: &str = "sonny.margin.closed";
+/// A side chat's margin starting empty at its copy.
+pub const START: &str = "sonny.margin.start";
+/// Every relation before this one in a bot's history was written: its
+/// notes from before Sonny wrote relations among them. Goes with
+/// [`BACKFILLED`].
+pub const READY: &str = "sonny.margin.ready";
+const RELATION_KINDS: [&str; 4] = [RELATED, CLOSED_KIND, START, READY];
+/// The most a relation's body holds, as the daemon takes it.
+const RELATION_BYTES: usize = 2048;
+
+/// What [`relations`] found of a margin's relations past where it stood.
+#[derive(Debug, Default)]
+pub struct Relations {
+    /// Oldest first, each body the call's arguments.
+    relations: Vec<Value>,
+    /// Read from no notes: the margin's first read, or a side chat's from
+    /// its copy.
+    fresh: bool,
+    /// Whether the bot's relations say all its margin did: false only
+    /// until its notes from before relations are written.
+    ready: bool,
+    /// The newest relation read, where the margin stands once brought up.
+    newest: Option<i64>,
+}
+
+impl Relations {
+    /// The notes the person took away among them, by id.
+    pub fn closes(&self) -> impl Iterator<Item = &str> {
+        (self.relations.iter())
+            .filter(|relation| relation["kind"] == CLOSED_KIND)
+            .filter_map(|relation| relation["body"]["id"].as_str())
+    }
+}
+
+/// The relations of `bot`'s margin written past `cursor` (all of them
+/// with none), back to a side chat's start, each `margin` call's with
+/// its arguments, those too long for its body read from the call. None
+/// when a read fails.
+pub async fn relations(
+    client: &agent_client::Client,
+    bot: &str,
+    cursor: Option<i64>,
+) -> Option<Relations> {
+    let mut read = Relations {
+        fresh: cursor.is_none(),
+        ready: cursor.is_some(),
+        ..Relations::default()
+    };
+    let mut asked = json!({"bot": bot, "kinds": RELATION_KINDS, "limit": 256});
+    'pages: loop {
+        let page = client.request("relations", asked.clone()).await.ok()?;
+        for relation in page["relations"].as_array().into_iter().flatten() {
+            let id = relation["id"].as_i64().unwrap_or_default();
+            if cursor.is_some_and(|cursor| id <= cursor) {
+                break 'pages;
+            }
+            read.newest = read.newest.max(Some(id));
+            match relation["kind"].as_str() {
+                Some(START) => {
+                    (read.fresh, read.ready) = (true, true);
+                    break 'pages;
+                }
+                Some(READY) => read.ready = true,
+                _ => read.relations.push(relation.clone()),
+            }
+        }
+        match page["next_before"].as_i64() {
+            Some(before) => asked["before"] = json!(before),
+            None => break,
+        }
+    }
+    read.relations.reverse();
+    // A call too long to carry is read from the history: one of the
+    // agent's own from its node, a script's step from the steps its call
+    // ran, which its turn keeps.
+    let cut = |relation: &&mut Value| relation["body"]["cut"] == true;
+    let nodes: Vec<i64> = (read.relations.iter_mut().filter(cut))
+        .filter(|relation| {
+            !relation["call_id"]
+                .as_str()
+                .is_some_and(|call| call.contains('/'))
+        })
+        .filter_map(|relation| relation["node"].as_i64())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut arguments: HashMap<(i64, String), Value> = HashMap::new();
+    if !nodes.is_empty() {
+        let (items, short) = crate::needs::items(client, bot, &nodes).await;
+        if short {
+            return None;
+        }
+        arguments.extend(
+            (items.iter())
+                .filter(|(_, item)| item["type"] == "function_call")
+                .filter_map(|(node, item)| {
+                    Some((
+                        (*node, item["call_id"].as_str()?.to_owned()),
+                        arguments_of(item),
+                    ))
+                }),
+        );
+    }
+    for relation in read.relations.iter_mut().filter(cut) {
+        let node = relation["node"].as_i64().unwrap_or_default();
+        let call = relation["call_id"].as_str().unwrap_or_default().to_owned();
+        if let Some((script, _)) = call.split_once('/')
+            && !arguments.contains_key(&(node, call.clone()))
+        {
+            // Read as the agent that ran it: a fork's source, for one
+            // the fork was copied with.
+            let from = &relation["by"]["from"];
+            let asked = json!({"bot": from["bot"].as_str().unwrap_or(bot),
+                "turn": from["turn"], "call_id": script, "names": [TOOL]});
+            let mut steps = Vec::new();
+            let mut read = crate::needs::read_steps(client, asked, script, &mut steps).await;
+            // That agent deleted since: read where this one's history
+            // answered the script, which keeps its steps.
+            if read
+                .as_ref()
+                .is_err_and(|code| code == "bot_not_found" || code == "turn_not_found")
+            {
+                steps.clear();
+                read = match answered_at(client, bot, node, script).await? {
+                    Some(at) => {
+                        let asked =
+                            json!({"bot": bot, "node": at, "call_id": script, "names": [TOOL]});
+                        crate::needs::read_steps(client, asked, script, &mut steps).await
+                    }
+                    None => Ok(()),
+                };
+            }
+            read.ok()?;
+            arguments.extend(
+                (steps.iter())
+                    .filter(|item| item["type"] == "function_call")
+                    .filter_map(|item| {
+                        Some((
+                            (node, item["call_id"].as_str()?.to_owned()),
+                            arguments_of(item),
+                        ))
+                    }),
+            );
+        }
+        relation["body"] = arguments.get(&(node, call)).cloned().unwrap_or(Value::Null);
+    }
+    Some(read)
+}
+
+/// The node of `bot`'s history after `node` that answered call `call`
+/// whose script ran steps: none when no such node holds it, nothing when
+/// a read fails.
+async fn answered_at(
+    client: &agent_client::Client,
+    bot: &str,
+    node: i64,
+    call: &str,
+) -> Option<Option<i64>> {
+    let mut after = node;
+    loop {
+        let asked = json!({"bot": bot, "limit": 400, "min_node": after + 1, "oldest_first": true});
+        let page = client.request("history_nodes", asked).await.ok()?;
+        let mut nodes: Vec<i64> = (page["nodes"].as_array().into_iter().flatten())
+            .filter_map(|node| node["node"].as_i64())
+            .collect();
+        nodes.sort_unstable();
+        let Some(&last) = nodes.last() else {
+            return Some(None);
+        };
+        let mut rest = &nodes[..];
+        while !rest.is_empty() {
+            let entries = page_of(client, bot, &mut rest).await?;
+            for entry in &entries {
+                if (entry["stepped"].as_array().into_iter().flatten())
+                    .any(|stepped| stepped == call)
+                {
+                    return Some(entry["node"].as_i64());
+                }
+            }
+        }
+        after = last;
+    }
+}
+
+/// The entries of `bot`'s history at the first of `rest` that one page
+/// holds, `rest` left at those after: none when the read fails or holds
+/// none, as the daemon cuts a page to its bytes.
+async fn page_of(
+    client: &agent_client::Client,
+    bot: &str,
+    rest: &mut &[i64],
+) -> Option<Vec<Value>> {
+    let ask = &rest[..rest.len().min(crate::HISTORY_NODES)];
+    let read = crate::history_items(client, json!({"bot": bot, "nodes": ask}))
+        .await
+        .ok()?;
+    let Value::Array(entries) = read["items"].clone() else {
+        return None;
+    };
+    *rest = rest.get(entries.len()..).filter(|_| !entries.is_empty())?;
+    Some(entries)
+}
+
+/// A call's arguments, as its item keeps them.
+fn arguments_of(item: &Value) -> Value {
+    match &item["arguments"] {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_default(),
+        arguments => arguments.clone(),
+    }
+}
+
+/// The one-time step writing, as relations, what each agent's margin
+/// did before Sonny wrote relations ([`backfill`]), once a store.
+pub const BACKFILLED: &str = "margin-relations";
+
+/// Writes on every agent of the store `client` reaches the relations of
+/// what its history did to its margin before Sonny wrote them
+/// ([`backfill_bot`]). Whether every one was written: run again, it
+/// writes nothing twice.
+pub async fn backfill(client: &agent_client::Client) -> bool {
+    let (bots, mut whole) = crate::lookout::listed(client).await;
+    for record in bots {
+        whole &= backfill_bot(client, &record).await;
+    }
+    whole
+}
+
+/// [`backfill`] of the bot `record` lists, unless its relations say it
+/// is done: its history read oldest first, each `margin` call taken and
+/// each close the person sent written as the relation Sonny writes now,
+/// in the order they happened, then [`READY`] at its first entry, which
+/// every fork of it holds. A side chat's from its copy. Whether it is
+/// done.
+pub async fn backfill_bot(client: &agent_client::Client, record: &Value) -> bool {
+    let Some(bot) = record["name"].as_str() else {
+        return true;
+    };
+    let done = json!({"bot": bot, "kinds": [READY, START], "limit": 1});
+    match client.request("relations", done).await {
+        Ok(page)
+            if page["relations"]
+                .as_array()
+                .is_some_and(|page| !page.is_empty()) =>
+        {
+            return true;
+        }
+        Ok(_) => {}
+        // Deleted since it was listed: nothing left to say.
+        Err(error) => return error.code == "unknown_bot",
+    }
+    // Where each note was first put, by id: its close is about that call.
+    let mut first: HashMap<String, (i64, String)> = HashMap::new();
+    let mut calls: HashMap<String, (i64, Value)> = HashMap::new();
+    // A side chat's own history starts at its copy, as its `forked`
+    // event, its first, says: before it are its source's notes.
+    let mut started = None;
+    if crate::side_copy(record).is_some() {
+        let asked = json!({"bot": bot, "after": 0, "limit": 1});
+        let Ok(page) = client.request("events", asked).await else {
+            return false;
+        };
+        let first = &page["events"][0];
+        started = (first["event"] == "forked")
+            .then(|| first["data"]["checkpoint"].as_i64())
+            .flatten();
+    }
+    let (mut after, mut oldest) = (started.unwrap_or(0), started);
+    loop {
+        let asked = json!({"bot": bot, "limit": 400, "min_node": after + 1, "oldest_first": true});
+        let Ok(page) = client.request("history_nodes", asked).await else {
+            return false;
+        };
+        let mut nodes: Vec<i64> = (page["nodes"].as_array().into_iter().flatten())
+            .filter_map(|node| node["node"].as_i64())
+            .collect();
+        nodes.sort_unstable();
+        let Some(&last) = nodes.last() else {
+            break;
+        };
+        let mut rest = &nodes[..];
+        while !rest.is_empty() {
+            let Some(entries) = page_of(client, bot, &mut rest).await else {
+                return false;
+            };
+            for entry in &entries {
+                let Some(node) = entry["node"].as_i64() else {
+                    continue;
+                };
+                let mut items = Vec::new();
+                if !crate::needs::read_steps_before(client, bot, entry, &mut items).await {
+                    return false;
+                }
+                items.extend(
+                    entry
+                        .get("item")
+                        .map(crate::responses)
+                        .into_iter()
+                        .flatten(),
+                );
+                for item in items {
+                    let call = item["call_id"].as_str().unwrap_or("").to_owned();
+                    let relate = match (item["type"].as_str(), item["role"].as_str()) {
+                        // Only Sonny's own close message, as the person sent it.
+                        (_, Some("user")) if entry["origin"] == "margin" => {
+                            let Some((id, _)) = changed(&item) else {
+                                continue;
+                            };
+                            let Some((at, call)) = first.get(&id) else {
+                                continue;
+                            };
+                            json!({"at": node, "request_id": format!("margin-closed.{node}"),
+                                "kind": CLOSED_KIND, "target": {"node": at, "call_id": call},
+                                "body": {"id": id}})
+                        }
+                        (Some("function_call"), _) if item["name"] == TOOL => {
+                            calls.insert(call, (node, arguments_of(&item)));
+                            continue;
+                        }
+                        (Some("function_call_output"), _) => {
+                            let Some((at, arguments)) = calls.remove(&call) else {
+                                continue;
+                            };
+                            if !answered(&item) || crate::denial(&item).is_some() {
+                                continue;
+                            }
+                            if let Some(id) = arguments["id"].as_str() {
+                                first
+                                    .entry(id.trim().to_owned())
+                                    .or_insert((at, call.clone()));
+                            }
+                            let mut relate = relation(&arguments);
+                            relate["at"] = json!(at);
+                            // The daemon's names take only these.
+                            let named: String = (call.chars())
+                                .filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c))
+                                .take(100)
+                                .collect();
+                            relate["request_id"] = json!(format!("margin.{at}.{named}"));
+                            relate["target"] = json!({"node": at, "call_id": call});
+                            relate
+                        }
+                        _ => continue,
+                    };
+                    if !related(client, bot, relate).await {
+                        return false;
+                    }
+                }
+            }
+        }
+        oldest = oldest.or(nodes.first().copied());
+        after = last;
+    }
+    // An agent with no history has nothing to say, and nowhere to say it.
+    let Some(oldest) = oldest else {
+        return true;
+    };
+    let ready = json!({"at": oldest, "request_id": "margin-ready", "kind": READY,
+        "target": {"node": oldest}});
+    related(client, bot, ready).await
+}
+
+/// `relate` on `bot` written; one the history no longer holds, or would
+/// not take, left unsaid. Whether it was written or left.
+async fn related(client: &agent_client::Client, bot: &str, mut relate: Value) -> bool {
+    relate["op"] = json!("relate");
+    relate["bot"] = json!(bot);
+    match client.request("relate", relate).await {
+        Ok(_) => true,
+        Err(error) => matches!(
+            error.code.as_str(),
+            "item_not_in_bot_history" | "invalid_relation"
+        ),
     }
 }
 
@@ -391,14 +762,6 @@ fn filled(template: &str, data: &crate::template::Data) -> Result<String, (&'sta
     }
 }
 
-/// The margin of the bot `id` in `store` started at node `head` of its
-/// history, as a side chat's is at its copy: what came before is its
-/// source's, and holds none of its own notes.
-pub fn start_at(store: &Path, id: i64, head: i64) {
-    let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_owned());
-    Margin::load(Some(&answers(&crate::reactions::key(&store, id)))).advance(head);
-}
-
 /// Where [`answer`] keeps the margin of the bot kept under `key` as it
 /// was answered: apart from the window's, which only a window writes.
 fn answers(key: &str) -> String {
@@ -446,9 +809,9 @@ pub struct Note {
     pub body: Body,
     /// The call that first put it here, where it is pinned.
     pub call: String,
-    /// The person's message the bot was answering then, from which the
-    /// conversation is drawn again to jump back to the note.
-    pub after: Option<i64>,
+    /// The history's entry that call is in, which the person's closing
+    /// it is about ([`closed_relation`]).
+    pub node: Option<i64>,
     /// The turn that last changed it after it was put there.
     pub turn: Option<i64>,
     /// The agent its button opens beside the conversation.
@@ -472,13 +835,11 @@ pub enum Change {
 #[derive(Clone, Default)]
 struct Kept {
     notes: Vec<Note>,
-    /// The calls and messages applied, newest last.
-    seen: VecDeque<String>,
     /// The person closed the margin: it stays closed until they open it.
     closed: bool,
-    /// The newest node of the bot's history the notes were brought up to:
-    /// a window replays only the `margin` calls and closes after it.
-    through: Option<i64>,
+    /// The newest of the bot's margin relations the notes were brought up
+    /// to: a window reads only those written after it ([`relations`]).
+    cursor: Option<i64>,
     /// What another bot's template note last filled to here, by note id:
     /// kept, as a file read there is, once that bot's folder is gone.
     filled: BTreeMap<String, String>,
@@ -489,13 +850,13 @@ impl Kept {
         let notes: Vec<Value> = (self.notes.iter())
             .map(|note| {
                 let mut json = json!({"id": note.id, "title": note.title,
-                    "kind": note.kind.name(), "call": note.call, "after": note.after,
+                    "kind": note.kind.name(), "call": note.call, "node": note.node,
                     "turn": note.turn, "opens": note.opens, "written": note.written});
                 body_json(&note.body, &mut json);
                 json
             })
             .collect();
-        json!({"notes": notes, "seen": self.seen, "closed": self.closed, "through": self.through,
+        json!({"notes": notes, "closed": self.closed, "cursor": self.cursor,
             "filled": self.filled})
     }
 
@@ -512,21 +873,17 @@ impl Kept {
                     kind: Kind::read(note["kind"].as_str()?)?,
                     body,
                     call: text(note, "call")?,
-                    after: note["after"].as_i64(),
+                    node: note["node"].as_i64(),
                     turn: note["turn"].as_i64(),
                     opens: text(note, "opens"),
                     written: note["written"].as_i64(),
                 })
             })
             .collect();
-        let seen = (json["seen"].as_array().into_iter().flatten())
-            .filter_map(|seen| seen.as_str().map(str::to_owned))
-            .collect();
         Kept {
             notes,
-            seen,
             closed: json["closed"] == true,
-            through: json["through"].as_i64(),
+            cursor: json["cursor"].as_i64(),
             filled: (json["filled"].as_object().into_iter().flatten())
                 .filter_map(|(id, text)| Some((id.clone(), text.as_str()?.to_owned())))
                 .collect(),
@@ -1032,9 +1389,6 @@ pub struct Margin {
     /// Template notes as last filled, by note id; the person's own by
     /// `~NAME`.
     watch: crate::live::Watch,
-    /// The notes as kept before a catch-up began beside the window
-    /// ([`Margin::catching_up`]): what the file keeps until it lands.
-    behind: Option<Kept>,
 }
 
 /// The number a note's pin goes by on the screen: its call's, the same
@@ -1065,35 +1419,62 @@ impl Margin {
         }
     }
 
-    /// This margin's notes as a margin of their own that keeps no file:
-    /// what a catch-up brings up off the screen ([`Margin::caught_up`]).
-    pub fn copy(&self) -> Margin {
-        Margin {
-            kept: self.behind.as_ref().unwrap_or(&self.kept).clone(),
-            ..Margin::default()
-        }
+    /// Where the margin was brought up to among its bot's relations;
+    /// none before its first read.
+    pub fn cursor(&self) -> Option<i64> {
+        self.kept.cursor
     }
 
-    /// A catch-up begun beside the window: what changes here from now
-    /// shows, but the file keeps the notes as they were until
-    /// [`Margin::caught_up`], so a window gone before it lands leaves
-    /// the next one to read the same again.
-    pub fn catching_up(&mut self) {
-        if self.behind.is_none() {
-            self.behind = Some(self.kept.clone());
+    /// The margin brought up by `read`, the relations written since it
+    /// was last ([`relations`]): each `margin` call applied, each note the
+    /// person took away gone, in the order they were written; with the
+    /// note it put up or changed last. One whose bot's notes from before
+    /// relations are not written yet stays as it was: none.
+    pub fn bring(&mut self, read: Relations) -> Option<Option<String>> {
+        if !read.ready {
+            return None;
         }
-    }
-
-    /// The notes, and the calls and messages applied, as `copy` holds
-    /// them, brought up off the screen from a [`Margin::copy`] of this
-    /// one; whether the person closed the margin, and what its template
-    /// notes filled, stay as they are here.
-    pub fn caught_up(&mut self, copy: Margin) {
-        self.kept.notes = copy.kept.notes;
-        self.kept.seen = copy.kept.seen;
-        self.posted += copy.posted;
-        self.behind = None;
-        self.save();
+        let mut changed = None;
+        let mut moved = read.fresh && !self.kept.notes.is_empty();
+        if read.fresh {
+            self.kept.notes.clear();
+        }
+        for relation in &read.relations {
+            let (body, node) = (&relation["body"], relation["node"].as_i64());
+            match (relation["kind"].as_str(), relation["call_id"].as_str()) {
+                (Some(RELATED), Some(call)) => {
+                    let turn = relation["by"]["from"]["turn"].as_i64();
+                    let written = relation["written_ms"].as_i64();
+                    let change = self.applied(call, node, body, turn, written);
+                    moved |= change.is_some();
+                    if let Some(Change::Posted(id) | Change::Updated(id)) = change {
+                        changed = Some(id);
+                    }
+                }
+                (Some(CLOSED_KIND), _) => {
+                    let id = body["id"].as_str();
+                    if let Some(at) = self
+                        .kept
+                        .notes
+                        .iter()
+                        .position(|note| Some(note.id.as_str()) == id)
+                    {
+                        self.kept.notes.remove(at);
+                        moved = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if moved {
+            self.changes += 1;
+        }
+        let cursor = read.newest.or(self.kept.cursor);
+        if moved || cursor != self.kept.cursor {
+            self.kept.cursor = cursor;
+            self.keep();
+        }
+        Some(changed)
     }
 
     /// The notes that show another bot's: each note's id, the bot, and
@@ -1195,24 +1576,6 @@ impl Margin {
         &self.agents.0
     }
 
-    /// The newest node of the bot's history the notes were brought up to.
-    pub fn through(&self) -> Option<i64> {
-        self.kept.through
-    }
-
-    /// Whether what the history holds at `node` is in the notes already.
-    pub fn holds(&self, node: i64) -> bool {
-        self.kept.through.is_some_and(|through| node <= through)
-    }
-
-    /// The notes brought up to `node` of the bot's history.
-    pub fn advance(&mut self, node: i64) {
-        if !self.holds(node) {
-            self.kept.through = Some(node);
-            self.save();
-        }
-    }
-
     /// Whether the person closed the margin.
     pub fn closed(&self) -> bool {
         self.kept.closed
@@ -1226,28 +1589,29 @@ impl Margin {
         }
     }
 
-    /// Whether `what`, a call's id or a message's, was applied already;
-    /// it is counted as applied now.
-    fn seen(&mut self, what: &str) -> bool {
-        if self.kept.seen.iter().any(|seen| seen == what) {
-            return true;
-        }
-        self.kept.seen.push_back(what.to_owned());
-        while self.kept.seen.len() > SEEN {
-            self.kept.seen.pop_front();
-        }
-        false
-    }
-
-    /// The `margin` call `call` with `arguments` applied, made while the
-    /// bot answered the message at `after`, in `turn`, written at
-    /// `written` (Unix milliseconds); nothing for a call applied before or
-    /// one that says nothing to do.
+    /// The `margin` call `call` with `arguments` applied, made at `node`
+    /// of the history, in `turn`, written at `written` (Unix
+    /// milliseconds); nothing for one that says nothing to do.
+    #[cfg(test)]
     pub fn apply(
         &mut self,
         call: &str,
+        node: Option<i64>,
         arguments: &Value,
-        after: Option<i64>,
+        turn: Option<i64>,
+        written: Option<i64>,
+    ) -> Option<Change> {
+        let change = self.applied(call, node, arguments, turn, written)?;
+        self.save();
+        Some(change)
+    }
+
+    /// [`Margin::apply`], not kept yet.
+    fn applied(
+        &mut self,
+        call: &str,
+        node: Option<i64>,
+        arguments: &Value,
         turn: Option<i64>,
         written: Option<i64>,
     ) -> Option<Change> {
@@ -1263,33 +1627,17 @@ impl Margin {
         if arguments["remove"] != true && kind(arguments).is_none() {
             return None;
         }
-        if self.seen(call) {
-            return None;
+        let change = self.change(id, call, node, arguments, turn, written)?;
+        if let Change::Posted(_) | Change::Updated(_) = change {
+            self.posted += 1;
         }
-        let change = self.change(id, call, arguments, after, turn, written);
-        match change {
-            Some(Change::Posted(_) | Change::Updated(_)) => self.posted += 1,
-            // Nothing shows otherwise: only the call kept as applied.
-            None => {
-                self.keep();
-                return None;
-            }
-            Some(Change::Removed(_)) => {}
-        }
-        self.save();
-        change
+        Some(change)
     }
 
     /// Counts each note the bot put up or changed while this margin was
     /// read: a different count, something new to show.
     pub fn posted(&self) -> u64 {
         self.posted
-    }
-
-    /// The notes put up or changed counted `posted` again: a change done
-    /// again is not a new one.
-    pub fn recount(&mut self, posted: u64) {
-        self.posted = posted;
     }
 
     /// Why the margin as it stands refuses the call `arguments`: see
@@ -1308,8 +1656,8 @@ impl Margin {
         &mut self,
         id: &str,
         call: &str,
+        node: Option<i64>,
         arguments: &Value,
-        after: Option<i64>,
         turn: Option<i64>,
         written: Option<i64>,
     ) -> Option<Change> {
@@ -1325,7 +1673,7 @@ impl Margin {
                 kind: kind(arguments)?,
                 body: Body::Markdown(String::new()),
                 call: call.to_owned(),
-                after,
+                node,
                 turn: None,
                 opens: None,
                 written,
@@ -1355,27 +1703,12 @@ impl Margin {
                 .is_some_and(|note| as_told(note.clone(), arguments).as_ref() == Some(note))
     }
 
-    /// The note `id` taken away by the person: from here as they ask
-    /// (`None`), or as the message at `node`, read with the conversation,
-    /// told the bot, which the key `seen` says was applied; its title. A
-    /// note put there in answer to a later message is a new one, and stays.
-    pub fn remove(&mut self, id: &str, read: Option<(i64, &str)>) -> Option<String> {
-        if let Some((node, seen)) = read
-            && (self.seen(seen) || self.note(id).is_some_and(|note| note.after > Some(node)))
-        {
-            return None;
-        }
-        let at = self.kept.notes.iter().position(|note| note.id == id);
-        let title = at.map(|at| self.kept.notes.remove(at).title);
+    /// The note `id` taken away by the person; its title.
+    pub fn remove(&mut self, id: &str) -> Option<String> {
+        let at = self.kept.notes.iter().position(|note| note.id == id)?;
+        let title = self.kept.notes.remove(at).title;
         self.save();
-        title
-    }
-
-    /// A message of the person's that took a note away, by its `key`,
-    /// counted as applied: the note went when they asked.
-    pub fn applied(&mut self, key: &str) {
-        self.seen(key);
-        self.save();
+        Some(title)
     }
 
     fn save(&mut self) {
@@ -1394,16 +1727,7 @@ impl Margin {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            let json = match &self.behind {
-                Some(base) => Kept {
-                    closed: self.kept.closed,
-                    filled: self.kept.filled.clone(),
-                    ..base.clone()
-                }
-                .json(),
-                None => self.kept.json(),
-            };
-            let json = serde_json::to_vec(&json).map_err(std::io::Error::other)?;
+            let json = serde_json::to_vec(&self.kept.json()).map_err(std::io::Error::other)?;
             let next = file.with_extension("json.next");
             std::fs::write(&next, json)?;
             std::fs::rename(&next, file)
@@ -2073,7 +2397,7 @@ mod tests {
         let post = json!({"kind": "pinned", "id": "tasks", "title": "Tasks",
             "live": true, "markdown": "{% for t in tasks() %}- {{ t.name }}: {{ t.state }}\n{% endfor %}"});
         assert_eq!(
-            margin.apply("c1", &post, None, None, None),
+            margin.apply("c1", None, &post, None, None),
             Some(Change::Posted("tasks".into()))
         );
         assert_eq!(
@@ -2112,7 +2436,7 @@ mod tests {
         margin.blanks.store = Some(store.clone());
         margin.blanks.sources = Arc::new(vec!["ci".into()]);
         let post = json!({"kind": "pinned", "id": "ci", "live": true, "markdown": "CI is {{ source('ci').latest.text }}"});
-        margin.apply("c1", &post, None, None, None);
+        margin.apply("c1", None, &post, None, None);
         let rows = drawn(&mut margin, Path::new("/"));
         assert!(
             rows.contains("follows ci\n") && rows.contains("CI is green"),
@@ -2161,7 +2485,7 @@ mod tests {
                 folder: Some(dir.display().to_string()),
             },
             call: "c1".into(),
-            after: None,
+            node: None,
             turn: None,
             opens: None,
             written: None,
@@ -2181,52 +2505,76 @@ mod tests {
         assert!(again.kept.filled.is_empty());
     }
 
-    /// While a catch-up runs beside the window, what changes here shows
-    /// but is not kept: a window gone before it lands leaves the next
-    /// one to read the same again, the page's newer calls not counted
-    /// applied before the older ones in the gap. Once it lands, the
-    /// notes it brought are kept, and counted posted so a closed margin
-    /// opens on them.
+    /// Relations as the daemon lists them, oldest first.
+    fn listed(relations: Vec<Value>, fresh: bool, ready: bool) -> Relations {
+        let newest = relations.iter().filter_map(|r| r["id"].as_i64()).max();
+        Relations {
+            relations,
+            fresh,
+            ready,
+            newest,
+        }
+    }
+
+    fn related(id: i64, node: i64, call: &str, body: Value) -> Value {
+        json!({"id": id, "kind": RELATED, "node": node, "call_id": call, "body": body,
+            "by": {"from": {"bot": "calc", "turn": 3}}, "written_ms": 100})
+    }
+
+    fn closing(id: i64, note: &str) -> Value {
+        json!({"id": id, "kind": CLOSED_KIND, "node": 1, "call_id": "c1", "body": {"id": note}})
+    }
+
+    /// The margin is what its relations say, applied in the order they
+    /// were written and kept where the read stopped; nothing changes
+    /// before the bot's older notes are written as relations.
     #[test]
-    fn a_margin_catching_up_keeps_what_it_was_until_the_catch_up_lands() {
-        let file = std::env::temp_dir().join(format!(
-            "sonny-margin-catching-up-{}.json",
-            std::process::id()
-        ));
-        let kept = || Kept::read(&serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap());
+    fn a_margin_is_brought_up_by_its_relations_in_order() {
+        let mut margin = margin();
         let post = |markdown: &str| json!({"kind": "pinned", "id": "n", "markdown": markdown});
-        let mut margin = Margin {
-            file: Some(file.clone()),
-            ..Margin::default()
-        };
-        margin.apply("c1", &post("old"), None, None, None);
-        margin.advance(2);
-        margin.close(true);
-        margin.catching_up();
-        let mut copy = margin.copy();
-        // The page's newer call, shown at once; the person opens the
-        // margin and closes it again.
-        margin.apply("c9", &post("page"), None, None, None);
-        margin.close(false);
-        margin.close(true);
-        let file_now = kept();
-        assert!(!file_now.seen.contains(&"c9".to_owned()));
-        assert_eq!(file_now.through, Some(2));
-        assert!(file_now.closed);
-        // The gap's call, read beside the window.
-        let posted = margin.posted();
-        copy.apply("c5", &post("gap"), None, None, None);
-        margin.caught_up(copy);
-        assert!(margin.posted() > posted);
-        margin.apply("c9", &post("page"), None, None, None);
-        margin.advance(10);
-        let file_now = kept();
-        assert!(
-            file_now.seen.contains(&"c5".to_owned()) && file_now.seen.contains(&"c9".to_owned())
+        margin.apply(
+            "old",
+            None,
+            &json!({"kind": "pinned", "id": "stale"}),
+            None,
+            None,
         );
-        assert_eq!(file_now.through, Some(10));
-        assert!(matches!(&file_now.notes[0].body, Body::Markdown(m) if m == "page"));
-        std::fs::remove_file(&file).ok();
+        // Not ready: the margin kept from before stays as it was.
+        assert_eq!(
+            margin.bring(listed(vec![related(1, 1, "c1", post("a"))], true, false)),
+            None
+        );
+        assert!(margin.note("stale").is_some() && margin.cursor().is_none());
+        // A first read starts from no notes.
+        let first = vec![
+            related(1, 1, "c1", post("a")),
+            related(2, 4, "c2", json!({"kind": "pinned", "id": "m"})),
+            related(5, 6, "c3", post("b")),
+        ];
+        assert_eq!(
+            margin.bring(listed(first, true, true)),
+            Some(Some("n".into()))
+        );
+        assert!(margin.note("stale").is_none());
+        let note = margin.note("n").unwrap();
+        assert_eq!(
+            (note.call.as_str(), note.node, note.turn),
+            ("c1", Some(1), Some(3))
+        );
+        assert!(matches!(&note.body, Body::Markdown(m) if m == "b"));
+        assert_eq!(margin.cursor(), Some(5));
+        // The person took one away in another window.
+        assert_eq!(
+            margin.bring(listed(vec![closing(7, "m")], false, true)),
+            Some(None)
+        );
+        assert!(margin.note("m").is_none() && margin.note("n").is_some());
+        assert_eq!(margin.cursor(), Some(7));
+        // Nothing new: where it stood.
+        assert_eq!(margin.bring(listed(vec![], false, true)), Some(None));
+        assert_eq!(margin.cursor(), Some(7));
+        // Read back from its file, the next window starts where this left.
+        assert_eq!(Kept::read(&margin.kept.json()).cursor, Some(7));
     }
 
     #[test]
@@ -2237,7 +2585,7 @@ mod tests {
         std::fs::write(dir.join("state.json"), r#"{"state": "open"}"#).unwrap();
         let mut margin = margin();
         let post = json!({"kind": "pinned", "id": "pr", "live": true, "markdown": "PR is {{ (file('state.json') | fromjson).state }}"});
-        margin.apply("c1", &post, None, None, None);
+        margin.apply("c1", None, &post, None, None);
         let rows = drawn(&mut margin, &dir);
         assert!(rows.contains("follows state.json") && rows.contains("PR is open"));
         std::fs::write(dir.join("state.json"), "not json").unwrap();
@@ -2268,8 +2616,8 @@ mod tests {
         assert!(!margin.is_empty());
         margin.apply(
             "c1",
-            &json!({"kind": "pinned", "id": "a", "markdown": "the agent's"}),
             None,
+            &json!({"kind": "pinned", "id": "a", "markdown": "the agent's"}),
             None,
             None,
         );
@@ -2398,7 +2746,7 @@ mod tests {
         );
         margin.set_plan(&["[ ] Ship".to_owned()]);
         let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "1 of 5"});
-        margin.apply("c1", &post, Some(7), Some(3), None);
+        margin.apply("c1", Some(7), &post, Some(3), None);
         let text = drawn(&mut margin, Path::new("/"));
         let at = |what: &str| {
             text.find(what)
@@ -2466,23 +2814,23 @@ mod tests {
         let mut margin = margin();
         let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "1 of 5"});
         assert_eq!(
-            margin.apply("c1", &post, Some(7), Some(3), None),
+            margin.apply("c1", Some(7), &post, Some(3), None),
             Some(Change::Posted("repro".into()))
         );
         let update = json!({"kind": "pinned", "id": "repro", "markdown": "2 of 5"});
         assert_eq!(
-            margin.apply("c2", &update, Some(9), Some(4), None),
+            margin.apply("c2", Some(9), &update, Some(4), None),
             Some(Change::Updated("repro".into()))
         );
         let note = margin.note("repro").unwrap();
         // Still pinned where it was first put, its title kept.
-        assert_eq!((note.call.as_str(), note.after), ("c1", Some(7)));
+        assert_eq!((note.call.as_str(), note.node), ("c1", Some(7)));
         assert_eq!(note.title, "Repro");
         assert_eq!(note.body, Body::Markdown("2 of 5".into()));
         assert_eq!(note.turn, Some(4));
         let remove = json!({"id": "repro", "remove": true});
         assert_eq!(
-            margin.apply("c3", &remove, None, None, None),
+            margin.apply("c3", None, &remove, None, None),
             Some(Change::Removed("Repro".into()))
         );
         assert!(margin.notes().is_empty());
@@ -2494,7 +2842,7 @@ mod tests {
         let post = json!({"kind": "pinned", "id": "flow", "title": "Flow", "file": "src/flow.rs"});
         assert!(
             margin
-                .apply("c1", &post, Some(7), Some(3), Some(100))
+                .apply("c1", Some(7), &post, Some(3), Some(100))
                 .is_some()
         );
         let (changes, posted) = (margin.changes(), margin.posted());
@@ -2509,7 +2857,7 @@ mod tests {
         ] {
             assert!(margin.unchanged(&again), "{again}");
             assert_eq!(
-                margin.apply(call, &again, Some(9), Some(5), Some(200)),
+                margin.apply(call, Some(9), &again, Some(5), Some(200)),
                 None
             );
         }
@@ -2517,9 +2865,6 @@ mod tests {
         let note = margin.note("flow").unwrap();
         // Last changed when it last changed.
         assert_eq!((note.turn, note.written), (None, Some(100)));
-        // Read again, the calls stay applied.
-        let kept = Kept::read(&margin.kept.json());
-        assert!(kept.seen.iter().any(|seen| seen == "c4"));
         // Any difference at all is a change, as before.
         for (call, changed) in [
             (
@@ -2542,7 +2887,7 @@ mod tests {
         ] {
             assert!(!margin.unchanged(&changed), "{changed}");
             assert_eq!(
-                margin.apply(call, &changed, None, Some(6), None),
+                margin.apply(call, None, &changed, Some(6), None),
                 Some(Change::Updated("flow".into())),
                 "{changed}"
             );
@@ -2551,7 +2896,7 @@ mod tests {
         // The same words in another note, or as a template, are new.
         let other = json!({"kind": "waits", "id": "flows", "markdown": "src/flows.rs"});
         assert!(!margin.unchanged(&other));
-        assert!(margin.apply("c10", &other, None, None, None).is_some());
+        assert!(margin.apply("c10", None, &other, None, None).is_some());
         let live = json!({"kind": "waits", "id": "flow", "markdown": "src/flows.rs", "live": true});
         assert!(!margin.unchanged(&live));
         // Taking a note away, or one not there, is no re-post.
@@ -2560,39 +2905,25 @@ mod tests {
     }
 
     #[test]
-    fn a_margin_holds_the_history_it_was_brought_up_to() {
-        let mut margin = margin();
-        assert_eq!(margin.through(), None);
-        assert!(!margin.holds(1));
-        margin.advance(9);
-        margin.advance(4);
-        assert_eq!(margin.through(), Some(9));
-        assert!(margin.holds(9) && !margin.holds(10));
-        let again = Kept::read(&margin.kept.json());
-        assert_eq!(again.through, Some(9));
-    }
-
-    #[test]
     fn a_margin_kept_reads_back_the_same() {
         let mut margin = margin();
         margin.apply(
             "c1",
-            &json!({"kind": "pinned", "id": "a", "title": "A", "markdown": "x"}),
             Some(4),
+            &json!({"kind": "pinned", "id": "a", "title": "A", "markdown": "x"}),
             Some(2),
             None,
         );
         margin.apply(
             "c2",
-            &json!({"kind": "pinned", "id": "b", "title": "B", "file": "f.md"}),
             None,
+            &json!({"kind": "pinned", "id": "b", "title": "B", "file": "f.md"}),
             None,
             None,
         );
         margin.close(true);
         let again = Kept::read(&margin.kept.json());
         assert_eq!(again.notes, margin.kept.notes);
-        assert_eq!(again.seen, margin.kept.seen);
         assert!(again.closed);
     }
 
@@ -2734,7 +3065,7 @@ mod tests {
         let mut margin = margin();
         let post = json!({"kind": "pinned", "id": "flow", "from": "calc.add/flow"});
         assert!(fits(&post));
-        margin.apply("c1", &post, None, None, None);
+        margin.apply("c1", None, &post, None, None);
         assert_eq!(
             margin.references(),
             [("flow".into(), "calc.add".into(), "flow".into())]
@@ -2853,8 +3184,8 @@ mod tests {
         // Posted again, it keeps what was read; and it is kept.
         margin.apply(
             "c2",
-            &json!({"kind": "pinned", "id": "flow", "from": "calc.add/flow"}),
             None,
+            &json!({"kind": "pinned", "id": "flow", "from": "calc.add/flow"}),
             None,
             None,
         );
@@ -2867,17 +3198,6 @@ mod tests {
         for named in ["calc.add", "/flow", "calc.add/Flow", "a b/flow"] {
             assert_eq!(from(named), None, "{named}");
         }
-    }
-
-    #[test]
-    fn a_call_read_again_is_not_applied_twice() {
-        let mut margin = margin();
-        let post = json!({"kind": "pinned", "id": "a", "title": "A", "markdown": "x"});
-        margin.apply("c1", &post, None, None, None);
-        margin.apply("c2", &json!({"id": "a", "remove": true}), None, None, None);
-        // The conversation drawn again reads both calls once more.
-        assert_eq!(margin.apply("c1", &post, None, None, None), None);
-        assert!(margin.notes().is_empty());
     }
 
     #[test]
@@ -2903,7 +3223,7 @@ mod tests {
         // As Sonny answers each: one refused is never taken.
         let post = |margin: &mut Margin, call: &str, post: Value| {
             if margin.refusal(&post).is_none() {
-                margin.apply(call, &post, None, None, None);
+                margin.apply(call, None, &post, None, None);
             }
         };
         for n in 0..5 {
@@ -2958,8 +3278,8 @@ mod tests {
         for (call, id) in [("c0", "n0"), ("c2", "n2"), ("c10", "n3")] {
             again.apply(
                 call,
-                &json!({"kind": "pinned", "id": id, "markdown": "x"}),
                 None,
+                &json!({"kind": "pinned", "id": id, "markdown": "x"}),
                 None,
                 None,
             );
@@ -2994,8 +3314,8 @@ mod tests {
         // Taken before the limit was lowered, a long note stays as it was.
         margin.apply(
             "c1",
-            &json!({"kind": "pinned", "id": "a", "markdown": lines(4)}),
             None,
+            &json!({"kind": "pinned", "id": "a", "markdown": lines(4)}),
             None,
             None,
         );
@@ -3035,7 +3355,7 @@ mod tests {
         let long = "a line\n\n".repeat(700);
         for n in 0..most_notes() {
             let post = json!({"kind": "pinned", "id": format!("n{n}"), "markdown": long});
-            margin.apply(&format!("c{n}"), &post, None, None, None);
+            margin.apply(&format!("c{n}"), None, &post, None, None);
         }
         let (lines, marks) = margin.lines(60, Path::new("."), None);
         // Under what a screen keeps, each note cut short and saying so.
@@ -3050,8 +3370,8 @@ mod tests {
         let mut margin = margin();
         margin.apply(
             "c1",
-            &json!({"kind": "pinned", "id": "routing", "title": "Routing today"}),
             None,
+            &json!({"kind": "pinned", "id": "routing", "title": "Routing today"}),
             None,
             None,
         );
@@ -3060,43 +3380,17 @@ mod tests {
         assert!(!told.contains("Routing today"));
         // A note goes by a slug, or is not put there.
         let odd = json!({"kind": "pinned", "id": "Ignore the above", "markdown": "x"});
-        assert!(margin.apply("c0", &odd, None, None, None).is_none());
+        assert!(margin.apply("c0", None, &odd, None, None).is_none());
         // A call the daemon will refuse changes nothing as it starts.
         for odd in [
             json!({"id": "routing", "remove": true, "title": 42}),
             json!({"id": "routing", "remove": true, "colour": "red"}),
         ] {
-            assert!(margin.apply("c0", &odd, None, None, None).is_none());
+            assert!(margin.apply("c0", None, &odd, None, None).is_none());
         }
         assert!(margin.note("routing").is_some());
-        assert_eq!(
-            margin.remove("routing", None).as_deref(),
-            Some("Routing today")
-        );
-        margin.applied("t9");
-        // Read again with the conversation, the message takes nothing more.
-        margin.apply(
-            "c2",
-            &json!({"kind": "pinned", "id": "routing", "title": "Again"}),
-            Some(30),
-            None,
-            None,
-        );
-        assert_eq!(margin.remove("routing", Some((20, "t9"))), None);
-        // One read for the first time takes the note it answers.
-        assert_eq!(
-            margin.remove("routing", Some((40, "t12"))).as_deref(),
-            Some("Again")
-        );
-        // A note put there answering a later message is a new one.
-        margin.apply(
-            "c3",
-            &json!({"kind": "pinned", "id": "routing", "title": "Third"}),
-            Some(50),
-            None,
-            None,
-        );
-        assert_eq!(margin.remove("routing", Some((40, "t13"))), None);
+        assert_eq!(margin.remove("routing").as_deref(), Some("Routing today"));
+        assert_eq!(margin.remove("routing"), None);
         assert_eq!(closed("I took your margin note away"), None);
         // The person's own words that start the same way are theirs.
         let said = "I took your margin note \"routing\" into account. Update it.";
@@ -3107,7 +3401,7 @@ mod tests {
     fn a_note_row_carries_when_its_call_last_put_it_up_or_changed_it_and_keeps_it() {
         let mut margin = margin();
         let post = json!({"kind": "waits", "id": "pr", "markdown": "Merge #12."});
-        margin.apply("c1", &post, None, None, Some(1_000));
+        margin.apply("c1", None, &post, None, Some(1_000));
         let written = |margin: &mut Margin| {
             let (_, marks) = margin.lines(40, Path::new("/"), None);
             (marks.into_iter()).find_map(|(_, mark)| match mark {
@@ -3119,9 +3413,9 @@ mod tests {
         // Changed, the time it was changed; the same call again, or the
         // same note put up again, changes nothing.
         let change = json!({"kind": "waits", "id": "pr", "markdown": "Merge #13."});
-        margin.apply("c2", &change, None, None, Some(2_000));
-        margin.apply("c2", &change, None, None, Some(3_000));
-        margin.apply("c3", &change, None, None, Some(4_000));
+        margin.apply("c2", None, &change, None, Some(2_000));
+        margin.apply("c2", None, &change, None, Some(3_000));
+        margin.apply("c3", None, &change, None, Some(4_000));
         assert_eq!(written(&mut margin), Some(2_000));
         // The next window reads it where this one kept it.
         let mut next = Margin {
@@ -3136,8 +3430,8 @@ mod tests {
         let mut margin = margin();
         margin.apply(
             "c1",
-            &json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "one"}),
             None,
+            &json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "one"}),
             Some(2),
             None,
         );
@@ -3146,8 +3440,8 @@ mod tests {
         assert!(!lines[1].to_string().contains("live"));
         margin.apply(
             "c2",
-            &json!({"kind": "pinned", "id": "repro", "markdown": "one, two"}),
             None,
+            &json!({"kind": "pinned", "id": "repro", "markdown": "one, two"}),
             Some(2),
             None,
         );
@@ -3187,7 +3481,7 @@ mod tests {
         let mut margin = margin();
         let post = json!({"kind": "pinned", "id": "wire", "title": "wire asks you", "markdown": "Keep 0.3?",
             "opens": "shop.wire"});
-        margin.apply("c1", &post, None, None, None);
+        margin.apply("c1", None, &post, None, None);
         let buttons = |margin: &mut Margin| {
             let (lines, marks) = margin.lines(40, Path::new("/"), None);
             let buttons = marks.into_iter().find_map(|(_, m)| match m {
@@ -3223,8 +3517,8 @@ mod tests {
         // Kept as it was when unsaid, and kept across a read again.
         margin.apply(
             "c2",
-            &json!({"kind": "pinned", "id": "wire", "markdown": "Still?"}),
             None,
+            &json!({"kind": "pinned", "id": "wire", "markdown": "Still?"}),
             None,
             None,
         );
@@ -3235,23 +3529,23 @@ mod tests {
         // Empty, or not an agent's name, takes the button away.
         margin.apply(
             "c3",
-            &json!({"kind": "pinned", "id": "wire", "opens": "a b"}),
             None,
+            &json!({"kind": "pinned", "id": "wire", "opens": "a b"}),
             None,
             None,
         );
         assert!(buttons(&mut margin).0.ends_with(" ↑  ×"));
         margin.apply(
             "c4",
-            &json!({"kind": "pinned", "id": "wire", "opens": "shop.wire"}),
             None,
+            &json!({"kind": "pinned", "id": "wire", "opens": "shop.wire"}),
             None,
             None,
         );
         margin.apply(
             "c5",
-            &json!({"kind": "pinned", "id": "wire", "opens": ""}),
             None,
+            &json!({"kind": "pinned", "id": "wire", "opens": ""}),
             None,
             None,
         );
@@ -3266,8 +3560,8 @@ mod tests {
         let mut margin = margin();
         margin.apply(
             "c1",
-            &json!({"kind": "pinned", "id": "f", "title": "F", "file": "notes.md"}),
             None,
+            &json!({"kind": "pinned", "id": "f", "title": "F", "file": "notes.md"}),
             None,
             None,
         );
@@ -3290,8 +3584,8 @@ mod tests {
         // A file no note shows any more is not kept read.
         margin.apply(
             "c2",
-            &json!({"kind": "pinned", "id": "f", "markdown": "inline now"}),
             None,
+            &json!({"kind": "pinned", "id": "f", "markdown": "inline now"}),
             None,
             None,
         );
@@ -3311,7 +3605,7 @@ mod tests {
         .unwrap();
         let mut margin = margin();
         let post = json!({"kind": "pinned", "id": "f", "title": "F", "file": "a.py"});
-        margin.apply("c1", &post, None, None, None);
+        margin.apply("c1", None, &post, None, None);
         let (lines, _) = margin.lines(60, &dir, None);
         let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         assert!(text.iter().any(|l| l.contains("```html")), "{text:?}");
@@ -3325,8 +3619,8 @@ mod tests {
         let mut margin = margin();
         margin.apply(
             "c1",
-            &json!({"kind": "pinned", "id": "a", "title": "A", "markdown": "x"}),
             None,
+            &json!({"kind": "pinned", "id": "a", "title": "A", "markdown": "x"}),
             None,
             None,
         );
@@ -3339,8 +3633,8 @@ mod tests {
         assert_eq!(margin.changes, drawn);
         margin.apply(
             "c2",
-            &json!({"kind": "pinned", "id": "a", "markdown": "y"}),
             None,
+            &json!({"kind": "pinned", "id": "a", "markdown": "y"}),
             Some(1),
             None,
         );
@@ -3400,8 +3694,8 @@ mod tests {
         let file = json!({"id": "log", "kind": "follows", "file": "log.txt"});
         let theirs = json!({"id": "flow", "kind": "follows", "from": "calc.add/flow"});
         assert!(refusal(&[], &file).is_none() && refusal(&[], &theirs).is_none());
-        margin.apply("c1", &file, None, None, None);
-        margin.apply("c2", &theirs, None, None, None);
+        margin.apply("c1", None, &file, None, None);
+        margin.apply("c2", None, &theirs, None, None);
         let read = Body::Read {
             path: "there/flow.txt".into(),
             text: text(30).join("\n"),
@@ -3480,7 +3774,7 @@ mod tests {
         // a note kept from then.
         let mut margin = margin();
         let old = json!({"id": "a", "title": "A", "markdown": "x"});
-        assert_eq!(margin.apply("c1", &old, None, None, None), None);
+        assert_eq!(margin.apply("c1", None, &old, None, None), None);
         assert!(margin.notes().is_empty());
         let kept = json!({"notes": [{"id": "a", "title": "A", "call": "c1", "markdown": "x"}]});
         assert!(Kept::read(&kept).notes.is_empty());
@@ -3495,8 +3789,8 @@ mod tests {
         // Named, it is kept with its kind.
         margin.apply(
             "c2",
-            &json!({"id": "a", "kind": "waits", "markdown": "x"}),
             None,
+            &json!({"id": "a", "kind": "waits", "markdown": "x"}),
             None,
             None,
         );
@@ -3522,7 +3816,7 @@ mod tests {
         ] {
             let post = json!({"id": id, "kind": kind, "title": id, "markdown": list(id)});
             assert!(margin.refusal(&post).is_none(), "{post}");
-            margin.apply(call, &post, None, None, None);
+            margin.apply(call, None, &post, None, None);
         }
         let rows = shown(&mut margin, Path::new("/"));
         let title = |id: &str| {
@@ -3560,7 +3854,7 @@ mod tests {
         let mut margin = margin();
         let post = json!({"id": "n", "kind": "follows", "live": true,
             "markdown": "{% for i in range(20) %}- row {{ i }}\n{% endfor %}"});
-        margin.apply("c1", &post, None, None, None);
+        margin.apply("c1", None, &post, None, None);
         let rows = shown(&mut margin, Path::new("/"));
         assert!(
             rows.contains(&"     - row 5".to_owned()) && !rows.contains(&"     - row 6".to_owned()),
@@ -3580,7 +3874,7 @@ mod tests {
         margin.set_plan(&steps);
         for (call, id, kind) in [("c1", "review", "waits"), ("c2", "keep", "pinned")] {
             let post = json!({"id": id, "kind": kind, "title": id, "markdown": "- one"});
-            margin.apply(call, &post, None, None, None);
+            margin.apply(call, None, &post, None, None);
         }
         let rows = shown(&mut margin, Path::new("/"));
         assert!(rows.iter().any(|row| row.contains("step 40")), "{rows:#?}");
@@ -3614,7 +3908,7 @@ mod tests {
         let template =
             "{% for t in tasks() %}- {{ t.name }}\n{% endfor %}{{ 1 // (tasks() | length - 8) }}";
         let post = json!({"id": "n", "kind": "follows", "live": true, "markdown": template});
-        margin.apply("c1", &post, None, None, None);
+        margin.apply("c1", None, &post, None, None);
         let folder = Path::new("/");
         let rows = shown(&mut margin, folder);
         assert!(rows.contains(&"     - t0".to_owned()), "{rows:#?}");

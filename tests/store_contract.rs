@@ -16355,6 +16355,22 @@ fn a_round_larger_than_a_catch_up_step_goes_to_the_summarizer_as_stubs() {
 }
 
 #[test]
+fn summary_requests_ask_for_characters() {
+    // Both families, in both a request of its own and a copy's request.
+    for family in [Family::Responses, Family::Anthropic] {
+        let (_, tail) = CompactionPlan::frame(family, None, 65_536, false).unwrap();
+        let request = CompactionPlan::request(family, "Summarize.", 65_536).unwrap();
+        for bytes in [tail, request] {
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(
+                text.contains("Keep the summary within 32768 characters."),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_round_too_large_even_as_stubs_goes_unread_up_to_the_next_turn() {
     let mut db = db();
     wide_turn(&mut db, 20);

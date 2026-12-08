@@ -83,7 +83,12 @@ async fn mock(refuse: Option<u16>) -> (u16, mpsc::UnboundedReceiver<Taken>) {
                     .unwrap();
                 tokio::spawn(async move {
                     while let Some(event) = said.recv().await {
-                        if up.send(Message::text(event.to_string())).await.is_err() {
+                        // A string is sent as it is, read or not.
+                        let text = match event {
+                            Value::String(text) => text,
+                            event => event.to_string(),
+                        };
+                        if up.send(Message::text(text)).await.is_err() {
                             return;
                         }
                     }
@@ -418,20 +423,61 @@ async fn a_refused_key_ends_the_session_as_access_denied() {
 }
 
 #[tokio::test]
-async fn a_refused_command_goes_on_and_a_session_error_ends_it() {
+async fn a_refused_command_or_an_unreadable_event_is_passed_over_and_the_talk_goes_on() {
     let (port, mut taken) = mock(None).await;
     let mut run = run(port);
     let (session, _) = started(&mut run, &mut taken).await;
     session.say(json!({"type": "error", "client_event_id": "e1",
-        "error": {"code": "invalid_value", "message": "no"}}));
+        "error": {"type": "invalid_request_error", "code": "invalid_value", "message": "Content is too long."}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::error(
+            "skipped",
+            "a message GPT-Live refused: Content is too long."
+        )
+    );
+    session.say(json!("{not json"));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::error("skipped", "a GPT-Live event sonny-voice can't read")
+    );
+    session.say(json!({"type": "session.output_transcript.delta", "delta": "Still here."}));
     session.say(json!({"type": "error",
-        "error": {"code": "rate_limit_exceeded", "message": "too many"}}));
+        "error": {"type": "invalid_request_error", "code": "rate_limit_exceeded", "message": "Too many sessions."}}));
     let (frames, outcome) = run.ended().await;
     assert_eq!(outcome, Outcome::Failed("throttled".into()));
-    assert!(frames.contains(&ToWindow::error(
-        "throttled",
-        "rate_limit_exceeded: too many"
-    )));
+    assert!(frames.contains(&ToWindow::error("throttled", "Too many sessions.")));
+}
+
+#[tokio::test]
+async fn a_session_error_ends_it_as_refused_or_failed_in_gpt_live_s_words() {
+    for (kind, code) in [
+        ("invalid_request_error", "refused"),
+        ("server_error", "failed"),
+    ] {
+        let (port, mut taken) = mock(None).await;
+        let mut run = run(port);
+        let (session, _) = started(&mut run, &mut taken).await;
+        session.say(json!({"type": "error",
+            "error": {"type": kind, "code": "x", "message": "The instructions are too long."}}));
+        let (frames, outcome) = run.ended().await;
+        assert_eq!(outcome, Outcome::Failed(code.into()));
+        assert!(frames.contains(&ToWindow::error(code, "The instructions are too long.")));
+    }
+}
+
+#[tokio::test]
+async fn a_second_start_is_passed_over() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    started(&mut run, &mut taken).await;
+    run.window
+        .send(FromWindow::Start(Box::new(start())))
+        .unwrap();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::error("skipped", "a second start from this window")
+    );
 }
 
 #[test]

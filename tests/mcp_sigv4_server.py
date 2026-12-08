@@ -9,9 +9,14 @@ that fails is refused 403 with a JSON body, as API Gateway refuses one.
 
 It offers one tool, `echo`, and `wait` (sleeps `ms`), and the MCP events
 extension: `deploy.done`, polled, whose one event comes on the poll after
-the first. Each request is appended to $MCP_SIGNED, when set, as a JSON
-line: the HTTP method, the JSON-RPC method, the key id that signed it and
-whether its signature held. It serves on a free port of 127.0.0.1 and
+the first. It speaks the protocols that open with `initialize`, and refuses
+any other request without a session with 400, as such servers do. With
+$MCP_ERA=newer it speaks protocol 2026-07-28 alone: it answers
+`server/discover`, refuses `initialize`, and takes requests of that
+protocol without a session. Each request is appended to $MCP_SIGNED,
+when set, as a JSON line: the HTTP method, the JSON-RPC method, the key id
+that signed it, whether its signature held, and its `Mcp-Name` and
+`MCP-Protocol-Version` headers. It serves on a free port of 127.0.0.1 and
 prints that port as its first line."""
 import datetime
 import hashlib
@@ -94,10 +99,13 @@ def verified(method, target, headers, body):
 
 def answer(message):
     method, params = message.get('method'), message.get('params') or {}
+    capabilities = {'tools': {}, 'extensions': {EXTENSION: {}}}
     if method == 'initialize':
         return {'protocolVersion': params.get('protocolVersion', '2025-06-18'),
-                'capabilities': {'tools': {}, 'extensions': {EXTENSION: {}}},
-                'serverInfo': {'name': 'ledger', 'version': '0'}}
+                'capabilities': capabilities, 'serverInfo': {'name': 'ledger', 'version': '0'}}
+    if method == 'server/discover':
+        return {'resultType': 'complete', 'supportedVersions': ['2026-07-28'], 'capabilities': capabilities,
+                'serverInfo': {'name': 'ledger', 'version': '0'}, 'ttlMs': 0, 'cacheScope': 'private'}
     if method == 'tools/list':
         return {'tools': TOOLS}
     if method == 'tools/call':
@@ -141,7 +149,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if os.environ.get('MCP_SIGNED'):
             with LOCK, open(os.environ['MCP_SIGNED'], 'a') as f:
                 f.write(json.dumps({'http': self.command, 'method': (message or {}).get('method'),
-                                    'key': key, 'verified': good}) + '\n')
+                                    'key': key, 'verified': good, 'name': self.headers.get('Mcp-Name'),
+                                    'version': self.headers.get('MCP-Protocol-Version')}) + '\n')
         if not good:
             self.reply(403, {'message': 'The request signature we calculated does not match the signature you provided.'},
                        [('x-amzn-ErrorType', 'InvalidSignatureException')])
@@ -163,11 +172,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.checked(body, message):
             return
         session, headers = self.headers.get('Mcp-Session-Id'), []
-        if message.get('method') == 'initialize':
+        newer = os.environ.get('MCP_ERA') == 'newer'
+        if newer and (message.get('method') == 'initialize'
+                      or self.headers.get('MCP-Protocol-Version') != '2026-07-28'):
+            self.reply(400, {'jsonrpc': '2.0', 'id': message.get('id'), 'error': {
+                'code': -32022, 'message': 'Unsupported protocol version', 'data': {'supported': ['2026-07-28']}}})
+            return
+        if newer:
+            pass  # Each request whole, no session.
+        elif message.get('method') == 'initialize':
             session = uuid.uuid4().hex
             with LOCK:
                 SESSIONS.add(session)
             headers.append(('Mcp-Session-Id', session))
+        elif session is None:
+            self.reply(400, {'jsonrpc': '2.0', 'id': None,
+                             'error': {'code': -32000, 'message': 'Bad Request: No valid session ID provided'}})
+            return
         elif session not in SESSIONS:
             self.reply(404, {'jsonrpc': '2.0', 'id': None,
                              'error': {'code': -32001, 'message': 'Session not found'}})

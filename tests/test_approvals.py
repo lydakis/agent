@@ -2000,6 +2000,55 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual(request, [{'by': 'person', 'text': 'delete the build directory'},
                                    {'by': 'model', 'text': 'shell:printf DANGER'}])
 
+    def test_the_persons_answer_to_a_leads_ask_counts_down_the_chain_for_what_it_covers(self):
+        daemon = self.daemon()
+        ask = {'name': 'ask', 'description': 'Ask the person.', 'parameters': {'type': 'object'},
+               'answered_by': 'sonny'}
+        daemon.request('create', bot='Lead', workspace=str(self.path), declare=[ask])
+        daemon.request('create', bot='Task', workspace=str(self.path))
+        daemon.request('create', bot='Sub', workspace=str(self.path), approve=['shell'], approver='auto',
+                       approve_expire_ms=15000)
+        self.approver(daemon)
+        # The lead asks, its yes covering one publish, and the person picks it.
+        covers = {'action': 'publish', 'target': 'notes', 'revision': 'A'}
+        self.model.call_script = [('ask', {'question': 'Publish the notes?', 'why': 'w', 'one_way': True,
+                                           'options': [{'label': 'Publish it', 'explanation': 'e'},
+                                                       {'label': 'Not yet', 'explanation': 'e'}],
+                                           'covers': covers})]
+        asked = daemon.request('submit', bot='Lead', request_id='a', prompt='script')['result']['message']
+        deadline = time.monotonic() + 5
+        while 'error' in (result := daemon.request('tool_result', bot='Lead', turn=asked, call_id='script-0',
+                                                   output='asked')):
+            self.assertLess(time.monotonic(), deadline, result)
+            time.sleep(.02)
+        daemon.finished(asked)
+        nodes = daemon.request('history_nodes', bot='Lead', limit=400)['result']['nodes']
+        entries = daemon.request('history_items', bot='Lead', nodes=[n['node'] for n in nodes])['result']['items']
+        call = next(e for e in entries if e['item'].get('call_id') == 'script-0'
+                    and e['item'].get('type') == 'function_call')
+        # The lead hands the work down two levels before the person picks,
+        # so the pick reaches neither in its words; then the person writes
+        # to the lead again.
+        task = daemon.request('submit', bot='Task', request_id='b', prompt='publish the notes once picked',
+                              **{'from': {'bot': 'Lead', 'turn': asked}})['result']['message']
+        daemon.finished(task)
+        words = f'You asked (ask:{asked}/script-0): Publish the notes?\nCovers: publish · notes · at A\n\nPublish it'
+        answered = daemon.request('submit', bot='Lead', request_id='c', prompt=words, delivery='queue',
+                                  relates_to={'kind': 'answer', 'body': {'words': 'Publish it'},
+                                              'target': {'node': call['node'], 'call_id': 'script-0'}})
+        answered = answered['result']['message']
+        daemon.finished(answered)
+        later = daemon.request('submit', bot='Lead', request_id='d', prompt='Only the notes.')['result']['message']
+        daemon.finished(later)
+        sub = daemon.request('submit', bot='Sub', request_id='e', prompt='shell:printf published',
+                             **{'from': {'bot': 'Task', 'turn': task}})['result']['message']
+        daemon.finished(sub)
+        state = self.judge.requests.get(timeout=5)['state']
+        self.assertEqual(state['decisions'], [{'id': f'ask:{asked}/script-0', 'question': 'Publish the notes?',
+                                               'covers': covers,
+                                               'answered': {'turn': answered, 'pick': 'Publish it'}}])
+        self.assertIn({'agent': 'Lead', 'text': 'Only the notes.'}, state['persons_words'])
+
     def test_a_risky_or_unreviewed_call_is_denied_at_once_even_when_its_gate_does_not_lapse(self):
         daemon = self.daemon()
         daemon.request('create', bot='Carol', workspace=str(self.path), approve=['shell'], approver='auto')

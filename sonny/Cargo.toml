@@ -90,12 +90,12 @@ minijinja = { version = "3.1", default-features = false, features = ["builtins",
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 # Checks a workflow agent's structured reply against its schema, as Claude
 # Code checks one; no remote $refs.
-jsonschema = { version = "0.63.2", default-features = false }
+jsonschema = { version = "0.64.1", default-features = false }
 # Checks a release tarball against the release workflow's GitHub build
 # attestation before auto update or `sonny upgrade` takes it, as `gh
 # attestation verify` does, with no GitHub CLI: Sigstore's own Rust verifier,
 # offline against its public root built in. No HTTP or TUF client.
-sigstore-verify = { version = "0.17.0", default-features = false, features = ["aws-lc-rs"] }
+sigstore-verify = { version = "0.18.0", default-features = false, features = ["aws-lc-rs"] }
 
 # jemalloc in the static Linux builds, as Codex ships them (codex-rs/cli,
 # codex-rs/app-server): musl's own allocator serializes every thread on one

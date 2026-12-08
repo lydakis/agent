@@ -11,10 +11,15 @@
 //! switch reach it. Text from the window that comes mid-switch waits for
 //! the new connection, and text that comes while Sonic answers or hears
 //! the person waits until it is done, then goes in as one block.
+//!
+//! Sonic ends a connection that hears no audio for 55 seconds, so while
+//! the mic sends nothing, as when the link lending it drops, silence goes
+//! in its place.
 use crate::audio::{self, AudioLink, FromAudio, MIC_FRAME, ToAudio};
 use crate::events;
 use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
 use crate::levels::Meter;
+use crate::log::{note, took};
 use crate::sonic::{Connection, Down, Endpoint, Failure};
 use base64::Engine;
 use serde_json::Value;
@@ -46,6 +51,10 @@ impl Default for Timing {
 
 /// How long the mic has to send its first audio.
 const FIRST_MIC: Duration = Duration::from_secs(5);
+/// How long the mic may send nothing before silence goes in its place.
+const STALL: Duration = Duration::from_secs(1);
+/// How long one frame of mic audio lasts: 32 ms.
+const FRAME: Duration = Duration::from_millis(MIC_FRAME as u64 * 1000 / audio::MIC_RATE as u64);
 
 /// The text history a new connection is given, at most.
 pub const HISTORY_BYTES: usize = 200 * 1024;
@@ -66,7 +75,10 @@ struct Live {
     prompt: String,
     audio: String,
     opened: Instant,
-    generation: u64,
+    /// Its number in the session, from 1, as the log names it.
+    number: u64,
+    /// The sizes of what it was told, for the log.
+    told: String,
     blocks: HashMap<String, Block>,
     /// Closed already: draining what is left.
     closed: bool,
@@ -75,6 +87,8 @@ struct Live {
 /// A connection Sonic took, with the names its setup gave it.
 struct Opened {
     conn: Connection,
+    number: u64,
+    told: String,
     prompt: String,
     audio: String,
 }
@@ -86,7 +100,7 @@ pub struct Session {
     window: mpsc::UnboundedSender<ToWindow>,
     audio: AudioLink,
     names: u64,
-    generations: u64,
+    connections: u64,
     /// The conversation as text, oldest first: what a new connection is told.
     history: VecDeque<(&'static str, String)>,
     history_bytes: usize,
@@ -105,7 +119,7 @@ pub struct Session {
     /// ends in a turn's end, a tool call or the person speaking over it.
     answering: bool,
     /// Tool calls the window has not answered: id to the connection's
-    /// generation.
+    /// number.
     pending: HashMap<String, u64>,
     muted: bool,
     speaking: bool,
@@ -113,6 +127,10 @@ pub struct Session {
     last_said: Instant,
     /// The window's meter: what the mic heard and the speech as played.
     meter: Meter,
+    /// When the mic last sent audio, and, while it sends none, the time up
+    /// to which silence has gone in its place.
+    mic_at: Instant,
+    silent_to: Option<Instant>,
 }
 
 /// How a session ended.
@@ -139,7 +157,7 @@ impl Session {
             window,
             audio,
             names: 0,
-            generations: 0,
+            connections: 0,
             history: VecDeque::new(),
             history_bytes: 0,
             replay: VecDeque::new(),
@@ -153,6 +171,8 @@ impl Session {
             shown: None,
             last_said: Instant::now(),
             meter: Meter::default(),
+            mic_at: Instant::now(),
+            silent_to: None,
         }
     }
 
@@ -234,32 +254,52 @@ impl Session {
             false,
             &self.start.told(),
         ));
+        self.connections += 1;
+        let number = self.connections;
+        let told = format!(
+            "system {} bytes, {} tools ({} bytes)",
+            self.start.told().len(),
+            self.start.tools.len(),
+            serde_json::to_vec(&self.start.tools).map_or(0, |tools| tools.len()),
+        );
+        note!("connection {number} opening: {told}");
         let (tx, rx) = oneshot::channel();
         let endpoint = Arc::clone(&self.endpoint);
         let model = self.start.model.clone();
         tokio::spawn(async move {
+            let since = Instant::now();
             let opened = tokio::time::timeout(crate::live::CONNECT, endpoint.open(&model, &setup));
             let opened = (opened.await)
-                .unwrap_or_else(|_| Err(Failure::new("network", "connecting timed out")))
-                .map(|conn| Opened {
-                    conn,
-                    prompt,
-                    audio,
-                });
-            let _ = tx.send(opened);
+                .unwrap_or_else(|_| Err(Failure::new("network", "connecting timed out")));
+            match &opened {
+                Ok(_) => note!("connection {number} open after {}", took(since.elapsed())),
+                Err(failure) => note!(
+                    "connection {number} not opened after {}: {}: {}; it was told {told}",
+                    took(since.elapsed()),
+                    failure.code,
+                    failure.detail
+                ),
+            }
+            let _ = tx.send(opened.map(|conn| Opened {
+                conn,
+                number,
+                told,
+                prompt,
+                audio,
+            }));
         });
         rx
     }
 
     /// An opened connection, in use from now or next.
     fn ready(&mut self, opened: Opened) -> Live {
-        self.generations += 1;
         Live {
             conn: opened.conn,
             prompt: opened.prompt,
             audio: opened.audio,
             opened: Instant::now(),
-            generation: self.generations,
+            number: opened.number,
+            told: opened.told,
             blocks: HashMap::new(),
             closed: false,
         }
@@ -370,7 +410,7 @@ impl Session {
                         Ok(Err(failure)) => return self.fail(failure),
                         Err(_) => return self.fail(Failure::new("network", "the connection was dropped")),
                     };
-                    let live = self.ready(conn);
+                    let mut live = self.ready(conn);
                     if std::mem::take(&mut stale_opening) {
                         Self::let_go(live);
                         opening = Some(self.open());
@@ -380,7 +420,7 @@ impl Session {
                         // The first connection, one after a loss, or one
                         // for the agent the window went to, takes over at
                         // once.
-                        self.switched(&live);
+                        self.switched(&mut live);
                         current = Some(live);
                         self.show();
                     } else {
@@ -422,10 +462,10 @@ impl Session {
                         }
                     }
                     FromWindow::ToolResult { id, content } => {
-                        let Some(generation) = self.pending.remove(&id) else { continue };
+                        let Some(number) = self.pending.remove(&id) else { continue };
                         // A result for a connection since replaced is dropped:
                         // the new one never made that call.
-                        if let Some(live) = current.as_ref().filter(|live| live.generation == generation) {
+                        if let Some(live) = current.as_ref().filter(|live| live.number == number) {
                             let name = self.name("result");
                             for event in events::tool_result(&live.prompt, &name, &id, &events::result_json(&content)) {
                                 live.conn.send(&event);
@@ -433,13 +473,18 @@ impl Session {
                         }
                     }
                     FromWindow::Start(_) => {
-                        self.tell(ToWindow::error("protocol", "start was sent twice"));
+                        note!("the window sent start again");
+                        self.tell(ToWindow::error("skipped", "a second start from this window"));
                     }
                     // Frames this helper doesn't know are ignored.
                     FromWindow::Unknown => {}
                 },
                 heard = self.audio.from.recv() => match heard {
                     Some(FromAudio::Mic(frame)) => {
+                        self.mic_at = Instant::now();
+                        if self.silent_to.take().is_some() {
+                            note!("the mic sends again");
+                        }
                         if !heard_mic {
                             heard_mic = true;
                             opening = Some(self.open());
@@ -498,20 +543,35 @@ impl Session {
                                 self.flush(live);
                             }
                         }
-                        // Lost again before a word from its replacement:
-                        // ended, however it went.
-                        Some(Down::Failed(failure)) if lost_again => return self.fail(failure),
-                        Some(Down::Closed) | None if lost_again => {
-                            return self.fail(Failure::new("network", "the connection closed again"));
-                        }
-                        Some(Down::Failed(_)) | Some(Down::Closed) | None => {
+                        lost => {
+                            let live = current.as_ref().unwrap();
+                            let failure = match lost {
+                                Some(Down::Failed(failure)) => failure,
+                                _ => Failure::new("network", "Sonic closed the connection"),
+                            };
+                            note!(
+                                "connection {} ended after {}: {}: {}; it was told {}",
+                                live.number,
+                                took(live.opened.elapsed()),
+                                failure.code,
+                                failure.detail,
+                                live.told
+                            );
+                            // Lost again before a word from its
+                            // replacement: ended, however it went.
+                            if lost_again {
+                                return self.fail(failure);
+                            }
                             // Lost: the next connection if one is ready, else
                             // a new one, once.
                             lost_again = true;
                             self.speaking = false;
                             current = next.take();
-                            match &current {
-                                Some(live) => self.switched(live),
+                            match &mut current {
+                                Some(live) => {
+                                    note!("connection {} takes over", live.number);
+                                    self.switched(live);
+                                }
                                 None if opening.is_none() => opening = Some(self.open()),
                                 None => {}
                             }
@@ -525,6 +585,7 @@ impl Session {
                         // Lost: one for the agent the window went to is
                         // opened again at once.
                         _ => {
+                            note!("connection {} ended before it took over", next.as_ref().unwrap().number);
                             next = None;
                             if !self.queued.is_empty() && opening.is_none() {
                                 opening = Some(self.open());
@@ -542,6 +603,7 @@ impl Session {
                 }
                 _ = tick.tick() => {
                     let Some(live) = &current else { continue };
+                    self.fill_silence(live);
                     let age = live.opened.elapsed();
                     let quiet = !self.speaking && !self.hearing && self.pending.is_empty()
                         && self.last_said.elapsed() >= self.timing.quiet;
@@ -552,12 +614,14 @@ impl Session {
                     }
                     if next.is_some() && (quiet || age >= self.timing.switch_by) {
                         let mut old = current.take().unwrap();
+                        let from = old.number;
                         Self::close(&old);
                         old.closed = true;
                         draining = Some(old);
                         current = next.take();
                         self.speaking = false;
-                        self.switched(current.as_ref().unwrap());
+                        note!("connection {} takes over from {} after {}", current.as_ref().unwrap().number, from, took(age));
+                        self.switched(current.as_mut().unwrap());
                         self.show();
                     }
                 }
@@ -569,7 +633,13 @@ impl Session {
     /// block with its last seconds of audio, and what the window sent
     /// meanwhile. What waited on the connection before it is let go: its
     /// tool calls are not this one's.
-    fn switched(&mut self, live: &Live) {
+    fn switched(&mut self, live: &mut Live) {
+        live.told.push_str(&format!(
+            ", history {} turns ({} bytes), mic replay {} frames",
+            self.history.len(),
+            self.history_bytes,
+            self.replay.len()
+        ));
         let history: Vec<(&'static str, String)> = self.history.iter().cloned().collect();
         for (role, text) in history {
             let content = self.name("history");
@@ -587,6 +657,27 @@ impl Session {
         self.held.clear();
         self.pending.clear();
         self.flush(live);
+    }
+
+    /// While the mic sends nothing, silence in its place, up to now, so
+    /// Sonic never goes without audio long enough to end the connection.
+    fn fill_silence(&mut self, live: &Live) {
+        let now = Instant::now();
+        if now.duration_since(self.mic_at) < STALL {
+            return;
+        }
+        let from = *self.silent_to.get_or_insert_with(|| {
+            note!(
+                "the mic sent nothing for {}: silence goes in its place",
+                took(STALL)
+            );
+            self.mic_at
+        });
+        let frames = now.duration_since(from).as_millis() / FRAME.as_millis();
+        for _ in 0..frames {
+            Self::send_mic(live, &[0; MIC_FRAME]);
+        }
+        self.silent_to = Some(from + FRAME * frames as u32);
     }
 
     fn fail(&mut self, failure: Failure) -> Outcome {
@@ -668,8 +759,7 @@ impl Session {
                     name: str_of(body, "toolName"),
                     input,
                 };
-                self.pending
-                    .insert(str_of(body, "toolUseId"), live.generation);
+                self.pending.insert(str_of(body, "toolUseId"), live.number);
                 match self.hearing {
                     true => self.held.push(tool),
                     false => self.tell(tool),

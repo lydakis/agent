@@ -7,7 +7,8 @@
 //! (devices.rs). `sonny-voice audio` is the audio half alone, serving the
 //! audio pipe's frames on stdin and stdout (audio.rs), for a session that
 //! reaches it through another command, such as one on a linked machine.
-//! Neither writes to the terminal: every failure goes as a typed frame.
+//! Neither writes to the terminal: every failure goes as a typed frame,
+//! and each keeps a log (log.rs).
 mod audio;
 mod devices;
 mod events;
@@ -16,6 +17,7 @@ mod frames;
 mod levels;
 mod live;
 mod lock;
+mod log;
 mod session;
 mod sonic;
 
@@ -24,6 +26,7 @@ mod tests;
 
 use agent_client::aws::{self, Aws};
 use frames::{Ended, FromWindow, ReadError, Start, ToWindow};
+use log::note;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -58,6 +61,7 @@ fn main() {
 }
 
 async fn serve() -> i32 {
+    log::open("session");
     let (out_tx, out_rx) = mpsc::unbounded_channel::<ToWindow>();
     let writer = tokio::spawn(write_frames(out_rx));
     let mut stdin = tokio::io::stdin();
@@ -80,6 +84,25 @@ async fn serve() -> i32 {
             return finish(out_tx, writer, 1).await;
         }
     };
+    // Every setting, and the sizes of what the voice model is told, never
+    // the words.
+    note!(
+        "started: sonny-voice {}, protocol {}, model {}, region {}, voice {}, silence {:?}, window {}, mic {}, speaker {}, audio {}, instructions {} bytes, context {} bytes, {} tools ({} bytes)",
+        env!("CARGO_PKG_VERSION"),
+        start.protocol,
+        start.model,
+        start.region.as_deref().unwrap_or("(the AWS chain's)"),
+        start.voice,
+        start.silence,
+        start.name.as_deref().unwrap_or("-"),
+        start.microphone.as_deref().unwrap_or("(the system's)"),
+        start.speaker.as_deref().unwrap_or("(the system's)"),
+        start.audio,
+        start.instructions.len(),
+        start.context.len(),
+        start.tools.len(),
+        serde_json::to_vec(&start.tools).map_or(0, |tools| tools.len()),
+    );
     if start.protocol != frames::PROTOCOL {
         let detail = format!(
             "the window speaks protocol {} and this helper {}",
@@ -135,8 +158,11 @@ async fn serve() -> i32 {
                     let _ = in_tx.send(FromWindow::Stop);
                     return;
                 }
+                // Passed over: the talk goes on.
                 Err(e) => {
-                    let _ = errors.send(ToWindow::error("protocol", e.to_string()));
+                    note!("a frame from the window could not be read: {e}");
+                    let detail = "a message from this window sonny-voice can't read";
+                    let _ = errors.send(ToWindow::error("skipped", detail));
                 }
             }
         }
@@ -171,13 +197,18 @@ async fn serve() -> i32 {
 /// The audio half alone: this machine's mic and speaker, served over stdin
 /// and stdout until the session's side closes.
 async fn serve_audio() -> i32 {
+    log::open("audio");
     let mut stdout = tokio::io::stdout();
-    match devices::open(&audio::Opening::from_env()) {
+    let opening = audio::Opening::from_env();
+    note!("the audio half started: {opening:?}");
+    match devices::open(&opening) {
         Ok(link) => {
             audio::serve(link, tokio::io::stdin(), stdout).await;
+            note!("the audio half ended");
             0
         }
         Err((code, detail)) => {
+            note!("the audio half failed: {code}: {detail}");
             let failed = audio::FromAudio::DeviceError(code, detail);
             let _ = audio::pipe::write(&mut stdout, &audio::pipe::encode_from(&failed)).await;
             1
@@ -198,6 +229,14 @@ async fn finish(
 async fn write_frames(mut rx: mpsc::UnboundedReceiver<ToWindow>) {
     let mut stdout = tokio::io::stdout();
     while let Some(frame) = rx.recv().await {
+        match &frame {
+            ToWindow::Error { code, detail } => note!("told the window {code}: {detail}"),
+            ToWindow::Ended { reason, to } => match to {
+                Some(to) => note!("ended: {reason:?}, to {to}"),
+                None => note!("ended: {reason:?}"),
+            },
+            _ => {}
+        }
         let last = matches!(frame, ToWindow::Ended { .. });
         if frames::write(&mut stdout, &frame).await.is_err() || last {
             return;

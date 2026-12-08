@@ -12,8 +12,20 @@ it read (each poll's params appended to $MCP_POLLS when set); and
 on it at once (`bad` is refused). A request of the extension that does not
 say the client takes it is refused, as the extension says. With
 $MCP_NO_TOOLS set too it offers events alone: no tools, and `tools/list`
-refused. With $MCP_HANG set it hangs once its stdin closes, SIGTERM
-ignored, as a server that never ends unless killed."""
+refused. With $MCP_POLL_ERROR set its first poll fails with that code, once
+for every file of events. With $MCP_HANG set it hangs once its stdin
+closes, SIGTERM ignored, as a server that never ends unless killed. Each
+request's method is appended to $MCP_SAID when that is set.
+
+It speaks the protocols that open with `initialize`, and answers a method
+it does not know, `server/discover` among them, with an empty result, as
+some such servers do. $MCP_ERA makes it another kind of server:
+`erring`, one that answers `server/discover` with an error; `silent`, one
+that never answers it; `newer`, one of protocol 2026-07-28 alone, which
+answers it with a discovery, refuses `initialize`, and refuses any request
+not of that protocol with the error that says which it speaks; `later`, one
+that answers `server/discover` with that error, naming only a protocol
+Sonny does not speak."""
 import json
 import os
 import signal
@@ -42,6 +54,7 @@ TOOLS = [
 
 
 EVENTS = os.environ.get('MCP_EVENTS')
+ERA = os.environ.get('MCP_ERA')
 EXTENSION = 'io.modelcontextprotocol/events'
 OFFERED = [
     {'name': 'ci.failed', 'description': 'A CI run failed.', 'delivery': ['poll'],
@@ -60,6 +73,11 @@ def send(message):
     with WRITING:
         sys.stdout.write(json.dumps(message) + '\n')
         sys.stdout.flush()
+
+
+def modern(params):
+    """Whether a request's params say it is of protocol 2026-07-28."""
+    return params.get('_meta', {}).get('io.modelcontextprotocol/protocolVersion') == '2026-07-28'
 
 
 def result(name, arguments):
@@ -81,10 +99,30 @@ for line in sys.stdin:
     method, request = message.get('method'), message.get('id')
     if request is None:
         continue
-    if method == 'initialize':
-        capabilities = {} if os.environ.get('MCP_NO_TOOLS') else {'tools': {}}
-        if EVENTS:
-            capabilities['extensions'] = {EXTENSION: {}}
+    if os.environ.get('MCP_SAID'):
+        with open(os.environ['MCP_SAID'], 'a') as f:
+            f.write(f'{method}\n')
+    capabilities = {} if os.environ.get('MCP_NO_TOOLS') else {'tools': {}}
+    if EVENTS:
+        capabilities['extensions'] = {EXTENSION: {}}
+    unsupported = {'code': -32022, 'message': 'Unsupported protocol version',
+                   'data': {'supported': ['2099-01-01' if ERA == 'later' else '2026-07-28']}}
+    if method == 'server/discover' and ERA == 'silent':
+        continue
+    if method == 'server/discover' and ERA == 'erring':
+        send({'jsonrpc': '2.0', 'id': request, 'error': {'code': -32601, 'message': 'Method not found'}})
+    elif method == 'server/discover' and ERA == 'later':
+        send({'jsonrpc': '2.0', 'id': request, 'error': unsupported})
+    elif ERA == 'newer' and method == 'initialize':
+        send({'jsonrpc': '2.0', 'id': request, 'error': {'code': -32601, 'message': 'Method not found'}})
+    elif ERA == 'newer' and not modern(message.get('params') or {}):
+        send({'jsonrpc': '2.0', 'id': request, 'error': unsupported})
+    elif method == 'server/discover' and ERA == 'newer':
+        send({'jsonrpc': '2.0', 'id': request, 'result': {
+            'resultType': 'complete', 'supportedVersions': ['2026-07-28'], 'capabilities': capabilities,
+            'serverInfo': {'name': 'test', 'version': '0'}, 'instructions': 'A test server.',
+            'ttlMs': 0, 'cacheScope': 'private'}})
+    elif method == 'initialize':
         send({'jsonrpc': '2.0', 'id': request, 'result': {
             'protocolVersion': message['params'].get('protocolVersion', '2025-06-18'),
             'capabilities': capabilities, 'serverInfo': {'name': 'test', 'version': '0'},
@@ -94,6 +132,10 @@ for line in sys.stdin:
         meta = params.get('_meta', {}).get('io.modelcontextprotocol/clientCapabilities', {})
         if EXTENSION not in meta.get('extensions', {}):
             send({'jsonrpc': '2.0', 'id': request, 'error': {'code': -32601, 'message': 'Method not found'}})
+        elif method == 'events/poll' and os.environ.get('MCP_POLL_ERROR') and not os.path.exists(EVENTS + '.erred'):
+            open(EVENTS + '.erred', 'w').close()
+            code = int(os.environ['MCP_POLL_ERROR'])
+            send({'jsonrpc': '2.0', 'id': request, 'error': {'code': code, 'message': 'it failed'}})
         elif method == 'events/list':
             send({'jsonrpc': '2.0', 'id': request, 'result': {'events': OFFERED}})
         elif method == 'events/poll':

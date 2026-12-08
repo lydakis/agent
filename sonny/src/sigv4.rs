@@ -1,6 +1,9 @@
-//! MCP servers behind AWS IAM (`sigv4` and `region` in a server's config):
-//! rmcp's own streamable-HTTP client over reqwest, each request signed with
-//! AWS Signature Version 4 just before it goes, as AWS's MCP proxy
+//! MCP servers over HTTP: rmcp's own streamable-HTTP client over reqwest,
+//! with what Sonny adds to a request just before it goes. A request of the
+//! events extension names its event in the `Mcp-Name` header, as the
+//! extension asks, which rmcp does only for methods of its own. For servers
+//! behind AWS IAM (`sigv4` and `region` in a server's config), each request
+//! is signed with AWS Signature Version 4, as AWS's MCP proxy
 //! (mcp-proxy-for-aws) signs its own. The body's SHA-256 is signed, which
 //! API Gateway's IAM auth requires and every service takes. Keys come from
 //! the AWS chain through the runtime's own signer ([`agent_client::aws`]),
@@ -10,7 +13,7 @@
 use agent_client::aws::{self, Aws};
 use agent_client::config::Sigv4;
 use reqwest::header::{HeaderName, HeaderValue};
-use rmcp::model::ClientJsonRpcMessage;
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
     StreamableHttpResponseLimits,
@@ -21,30 +24,35 @@ use std::time::SystemTime;
 
 type Failed = StreamableHttpError<reqwest::Error>;
 
-/// rmcp's reqwest client with a signer before it.
+/// rmcp's reqwest client, naming each event request's event, with a
+/// signer before it for a server behind AWS IAM.
 #[derive(Clone)]
-pub struct Signed {
+pub struct Http {
     http: reqwest::Client,
-    aws: Arc<Aws>,
+    aws: Option<Arc<Aws>>,
 }
 
-impl Signed {
-    pub fn new(sigv4: &Sigv4) -> Result<Signed, String> {
-        // rmcp's default client, but for redirects: a signature is for one
-        // host and path, and its session token goes nowhere else.
+impl Http {
+    pub fn new(sigv4: Option<&Sigv4>) -> Result<Http, String> {
+        // rmcp's default client, but for redirects when signed: a signature
+        // is for one host and path, and its session token goes nowhere else.
+        let redirect = match sigv4 {
+            Some(_) => reqwest::redirect::Policy::none(),
+            None => same_origin(),
+        };
         let http = reqwest::Client::builder()
             .pool_max_idle_per_host(0)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(redirect)
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Signed {
+        Ok(Http {
             http,
-            aws: signer(sigv4),
+            aws: sigv4.map(signer),
         })
     }
 
-    /// Sign a request of `method` to `uri` whose body is `body`, adding the
-    /// headers that carry the signature to `headers`.
+    /// Sign a request of `method` to `uri` whose body is `body`, when it is
+    /// signed, adding the headers that carry the signature to `headers`.
     async fn sign(
         &self,
         method: &str,
@@ -52,18 +60,14 @@ impl Signed {
         body: &[u8],
         headers: &mut HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), Failed> {
+        let Some(aws) = &self.aws else {
+            return Ok(());
+        };
         let refused = |why: String| StreamableHttpError::Io(std::io::Error::other(why));
         let url = url::Url::parse(uri).map_err(|e| refused(format!("{uri}: {e}")))?;
-        let keys = self
-            .aws
-            .current()
-            .await
-            .map_err(|e| refused(e.to_string()))?;
+        let keys = aws.current().await.map_err(|e| refused(e.to_string()))?;
         let payload = aws::digest(body);
-        for (name, value) in self
-            .aws
-            .sign(&keys, method, &url, SystemTime::now(), &payload)
-        {
+        for (name, value) in aws.sign(&keys, method, &url, SystemTime::now(), &payload) {
             let mut value = HeaderValue::from_str(&value)
                 .map_err(|_| refused(format!("{name} is not a header value")))?;
             // Kept out of any debug print of the request.
@@ -72,6 +76,49 @@ impl Signed {
         }
         Ok(())
     }
+}
+
+/// The redirects rmcp's own client follows: a 307 or 308 to the same
+/// origin, which keep the body, ten at most.
+fn same_origin() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let kept = matches!(attempt.status().as_u16(), 307 | 308);
+        let same = (attempt.previous().first())
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        match (kept && same, attempt.previous().len() > 10) {
+            (false, _) => attempt.stop(),
+            (true, true) => attempt.error("more than 10 redirects"),
+            (true, false) => attempt.follow(),
+        }
+    })
+}
+
+/// The `Mcp-Name` header a request of the events extension carries: the
+/// name of its event, in the extension's Base64 form when it is not plain
+/// ASCII a header holds as it is.
+fn named(message: &ClientJsonRpcMessage) -> Option<HeaderValue> {
+    let ClientJsonRpcMessage::Request(request) = message else {
+        return None;
+    };
+    let ClientRequest::CustomRequest(custom) = &request.request else {
+        return None;
+    };
+    if !custom.method.starts_with("events/") {
+        return None;
+    }
+    let name = custom.params.as_ref()?["name"].as_str()?;
+    let plain = name.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        && name.trim_matches([' ', '\t']) == name
+        && !name.starts_with("=?base64?");
+    let value = match plain {
+        true => name.to_owned(),
+        false => {
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(name);
+            format!("=?base64?{encoded}?=")
+        }
+    };
+    HeaderValue::from_str(&value).ok()
 }
 
 /// One signer for each service, region and kept AWS variables in this
@@ -98,7 +145,7 @@ fn signer(sigv4: &Sigv4) -> Arc<Aws> {
     Arc::clone(signer)
 }
 
-impl StreamableHttpClient for Signed {
+impl StreamableHttpClient for Http {
     type Error = reqwest::Error;
 
     async fn post_message(
@@ -151,6 +198,9 @@ impl StreamableHttpClient for Signed {
         mut custom_headers: HashMap<HeaderName, HeaderValue>,
         limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, Failed> {
+        if let Some(name) = named(&message) {
+            custom_headers.insert(HeaderName::from_static("mcp-name"), name);
+        }
         // The bytes reqwest sends for it: its `json` is serde_json's to_vec.
         let body = serde_json::to_vec(&message)?;
         self.sign("POST", &uri, &body, &mut custom_headers).await?;
@@ -220,5 +270,36 @@ impl StreamableHttpClient for Signed {
                 max_sse_event_size,
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::{CustomRequest, RequestId};
+    use serde_json::json;
+
+    fn asking(method: &str, params: serde_json::Value) -> ClientJsonRpcMessage {
+        let request = CustomRequest::new(method, Some(params));
+        ClientJsonRpcMessage::request(ClientRequest::CustomRequest(request), RequestId::Number(1))
+    }
+
+    #[test]
+    fn an_event_request_names_its_event_in_base64_when_a_header_cannot_hold_it() {
+        let name = |method, params| named(&asking(method, params));
+        assert_eq!(
+            name("events/poll", json!({"name": "ci.failed"})).unwrap(),
+            "ci.failed"
+        );
+        assert_eq!(
+            name("events/stream", json!({"name": "café"})).unwrap(),
+            "=?base64?Y2Fmw6k=?="
+        );
+        assert_eq!(
+            name("events/poll", json!({"name": " padded"})).unwrap(),
+            "=?base64?IHBhZGRlZA==?="
+        );
+        assert!(name("events/list", json!({})).is_none());
+        assert!(name("tools/call", json!({"name": "echo"})).is_none());
     }
 }

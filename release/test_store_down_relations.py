@@ -54,6 +54,18 @@ class BackFromRelations(unittest.TestCase):
              "body": None, "author": None, "request_id": None, "written_ms": 11},
             {"bot_id": 2, "source": 1, "node": 5, "upto": 2, "fork": True}])
 
+    def test_sonny_s_margin_is_not_ready_going_forward(self):
+        conn = sqlite3.connect(self.store)
+        conn.executescript(
+            "INSERT INTO relations VALUES (3,1,'sonny.margin',5,'call-2',5,NULL,'{}',NULL,'m.5',12);"
+            "INSERT INTO relations VALUES (4,1,'sonny.margin.ready',1,NULL,1,NULL,NULL,NULL,'margin-ready',13);")
+        conn.close()
+        store_down.down(self.store, 123)
+        with open(self.store + ".relations.jsonl") as f:
+            rows = [json.loads(line) for line in f]
+        self.assertEqual([r.get("kind", "fork") for r in rows],
+                         ["opened", "answer", "sonny.margin", "fork"])
+
     def test_a_failed_rename_keeps_the_relations_in_the_store(self):
         record = self.store + ".sonny-migrated"
         with open(record, "w") as f:

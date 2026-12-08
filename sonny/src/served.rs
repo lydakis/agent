@@ -1248,8 +1248,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // The margin is the conversation's whose turn called it, a side
             // chat's its own.
             let bot = invocation.call_bot.clone();
-            let call = invocation.call.clone();
-            crate::margin::answer(&client, &store, &bot, (&call, arguments)).await
+            crate::margin::answer(&client, &store, &bot, arguments).await
         }
         MEMORY if arguments["said"] == true => crate::said::read(arguments["since_ms"].as_i64())
             .await
@@ -2329,6 +2328,16 @@ fn take<Run, Ran>(
             // then is the next look woken: locals drop in reverse.
             let _freed = freed;
             let ran = ran;
+            // A bot's margin calls are answered one at a time, each handed
+            // in before the next reads the margin.
+            let _serial = match call["name"] == crate::margin::TOOL {
+                true => Some(
+                    crate::margin::serial(&str_of(&call["bot"]))
+                        .lock_owned()
+                        .await,
+                ),
+                false => None,
+            };
             // Taken before it runs, so it runs at most once: a call another
             // host took, or this one before it restarted, may have done its
             // work already, and is answered that its outcome is unknown.
@@ -2384,10 +2393,15 @@ fn take<Run, Ran>(
                 Ok(output) => {
                     asked["output"] = cut_parts(output);
                     let (bot, name) = (str_of(&call["bot"]), str_of(&call["name"]));
-                    // A refusal says nothing of the ask.
+                    // A refusal says nothing of the ask, or the margin.
                     if !crate::reactions::refused(&asked)
-                        && let Some(relation) =
-                            crate::asks::relation(&client, &bot, &name, &call["arguments"]).await
+                        && let Some(relation) = match name == crate::margin::TOOL {
+                            true => Some(crate::margin::relation(&call["arguments"])),
+                            false => {
+                                crate::asks::relation(&client, &bot, &name, &call["arguments"])
+                                    .await
+                            }
+                        }
                     {
                         asked["relates_to"] = relation;
                     }

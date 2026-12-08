@@ -2924,6 +2924,14 @@ pub struct CompactionPlan {
     pub unread: bool,
 }
 impl CompactionPlan {
+    /// The characters a request asks for in a summary of at most `bytes`:
+    /// a model can aim at a count of characters but not of bytes. Half, so
+    /// a summary that keeps to it fits when written in Latin, Greek,
+    /// Cyrillic, Hebrew or Arabic letters, which take at most two bytes
+    /// each; English and code take one.
+    pub fn characters(bytes: usize) -> usize {
+        bytes / 2
+    }
     /// The summarizer request around the span's items: the previous summary
     /// to merge, if any, with its separating comma, and the request to
     /// write, with its leading comma, after a note on the part left unread
@@ -2950,7 +2958,8 @@ impl CompactionPlan {
         }
         tail.push(b',');
         tail.extend(family.user_item(&format!(
-            "[compaction request] Write the summary of the conversation above now, following your instructions. Keep the summary within {summary_bytes} UTF-8 bytes."
+            "[compaction request] Write the summary of the conversation above now, following your instructions. Keep the summary within {} characters.",
+            Self::characters(summary_bytes)
         ))?);
         Ok((head, tail))
     }
@@ -2973,7 +2982,8 @@ impl CompactionPlan {
     /// in it, since the copy keeps the bot's own.
     pub fn request(family: Family, instructions: &str, summary_bytes: usize) -> Result<Vec<u8>> {
         let mut request = family.user_item(&format!(
-            "[compaction request] Write the summary of the conversation above now, following these instructions, without calling tools. Keep the summary within {summary_bytes} UTF-8 bytes.\n\n{instructions}"
+            "[compaction request] Write the summary of the conversation above now, following these instructions, without calling tools. Keep the summary within {} characters.\n\n{instructions}",
+            Self::characters(summary_bytes)
         ))?;
         request.insert(0, b',');
         Ok(request)

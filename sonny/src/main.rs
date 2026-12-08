@@ -2159,10 +2159,14 @@ async fn read_status_of(
                 needs_you: needs.waits(name) || asking == Some(true) || ask.is_some(),
                 listed: held.is_ok(),
                 done: resolved,
-                now,
                 name: &|bot: &str| short(bot, &project, &lead),
             },
         );
+        // A paced row says why and when under it, as one that needs you
+        // says what for.
+        if state == status::PACED {
+            step = status::pacing(&bot.waiting_on, now);
+        }
         let place = match view.places.get(name) {
             Some((tab, Some((side, other)))) => {
                 format!("tab {tab}, {side} {}", short(other, &project, &lead))
@@ -5429,7 +5433,6 @@ fn rested_word(ended: &Value) -> String {
         needs_you: false,
         listed: true,
         done: false,
-        now: 0,
         name: &|bot: &str| bot.to_owned(),
     };
     let turn = status::Turn {
@@ -5565,113 +5568,20 @@ async fn tell_upgrades(
     notices
 }
 
-/// A `margin` call as [`App::note_call`] takes it: its id, arguments,
-/// the message it answered, its turn and when it was written.
-type NoteCall = (String, Value, Option<i64>, Option<i64>, Option<i64>);
-
-/// What changed the margin while [`App::margin_beside`] read what came
-/// before it: done at once, and done again, in order, on the margin as
-/// the read brings it up ([`App::margin_in`]).
-enum Held {
-    Call(NoteCall),
-    /// The person's message at a node, taking a note away.
-    Closed(i64, String),
-    /// A note the person took away here.
-    Removed(String),
-    /// The output of a call the read may have seen start, done only then.
-    Ended(NoteCall),
-}
-
-/// The margin's catch-up, read beside the window ([`App::margin_beside`]).
-struct MarginBehind {
-    job: tokio::task::JoinHandle<Option<MarginRead>>,
-    held: Vec<Held>,
-    /// The page's newest node, which the margin is brought up to then.
-    through: Option<i64>,
-    /// The page's oldest node: the read covers what came before it.
-    first: i64,
+/// The margin's relations read beside the window ([`App::margin_bring`]).
+struct MarginReading {
+    job: tokio::task::JoinHandle<Option<margin::Relations>>,
+    /// The margin changed again while it was read: read again once in.
+    again: bool,
+    /// Which read it is, counted from the window's first.
+    started: u64,
 }
 
 /// The read stops with the window that began it.
-impl Drop for MarginBehind {
+impl Drop for MarginReading {
     fn drop(&mut self) {
         self.job.abort();
     }
-}
-
-/// The margin brought up off the screen ([`margin_read`]).
-struct MarginRead {
-    margin: margin::Margin,
-    /// The `margin` calls whose outputs it did not reach, by call id.
-    calls: HashMap<String, Value>,
-    /// The newest node read.
-    last: Option<i64>,
-}
-
-/// `margin`, a copy of the window's ([`margin::Margin::copy`]), brought up
-/// from node `through` of `bot`'s history to the page that starts before
-/// `from`: only its `margin` calls that ran and the person's closes are
-/// read, oldest first, whatever the conversation shows. Read short, none.
-async fn margin_read(
-    client: &Client,
-    bot: &str,
-    mut margin: margin::Margin,
-    through: i64,
-    mut from: Option<i64>,
-) -> Option<MarginRead> {
-    let mut nodes: Vec<i64> = Vec::new();
-    while let Some(at) = from {
-        let asked = json!({"bot": bot, "limit": HISTORY_ITEMS,
-            "min_node": through + 1, "from": at});
-        let page = client.request("history_nodes", asked).await.ok()?;
-        nodes.extend(
-            (page["nodes"].as_array().into_iter().flatten())
-                .filter_map(|n| n["node"].as_i64())
-                .filter(|node| *node > through),
-        );
-        from = page["next_from"].as_i64();
-    }
-    nodes.sort_unstable();
-    nodes.dedup();
-    let mut calls = HashMap::new();
-    for chunk in nodes.chunks(100) {
-        let (items, short) = needs::items(client, bot, chunk).await;
-        if short {
-            return None;
-        }
-        for (node, item) in items {
-            let id = item["call_id"].as_str().unwrap_or("").to_owned();
-            match (item["type"].as_str(), item["role"].as_str()) {
-                (_, Some("user")) => {
-                    if let Some(closed) = margin::closed(&text(&item)) {
-                        margin.remove(closed, Some((node, &format!("m{node}"))));
-                    }
-                }
-                (Some("function_call"), _) if item["name"] == margin::TOOL => {
-                    let arguments = (item["arguments"].as_str())
-                        .and_then(|a| serde_json::from_str(a).ok())
-                        .unwrap_or(Value::Null);
-                    calls.insert(id, arguments);
-                }
-                (Some("function_call_output"), _) => {
-                    if let Some(arguments) = calls.remove(&id)
-                        && !output(&item).1
-                        && denial(&item).is_none()
-                        && !reactions::refused(&item)
-                    {
-                        let written = item["written_ms"].as_i64();
-                        margin.apply(&id, &arguments, None, None, written);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Some(MarginRead {
-        margin,
-        calls,
-        last: nodes.last().copied(),
-    })
 }
 
 /// What [`App::open_beside`] read beside a window that drew without it.
@@ -6288,6 +6198,36 @@ struct Running {
     /// The agent called a tool or wrote since the person's last words
     /// reached the turn, drawn or not.
     acted: bool,
+    /// What its paced turn waits on (`turn_paced`'s data), while it waits
+    /// on something Sonny tries again by itself: the status row says why
+    /// and when in place of the phase.
+    paced: Option<Value>,
+}
+
+impl Running {
+    /// The phase of a turn paced on `on` (`turn_paced`'s data, or a
+    /// record's `waiting_on`): paused, stopped, held on what the person
+    /// must fix, or paced on something Sonny tries again by itself.
+    fn pace(&mut self, on: &Value) {
+        self.paced = None;
+        self.phase = if on["paused"] == true {
+            "Paused".into()
+        } else if on["stopped"] == true {
+            // The daemon stopped; its next start continues it.
+            "Stopped".into()
+        } else if let Some(code) =
+            (on["blocked"]["code"].as_str()).filter(|code| status::persons(code))
+        {
+            // Held on a cause the person can fix; /status says how.
+            let (what, _) = status::held_cause(code, on["blocked"]["detail"].as_str());
+            format!("Held: {what}")
+        } else {
+            // Something Sonny tries again by itself: the row says why
+            // and when.
+            self.paced = Some(on.clone());
+            "Paced".into()
+        };
+    }
 }
 
 /// The lists of a setting's values `/permissions` opens over the composer.
@@ -6555,16 +6495,13 @@ impl TasksAsked {
             project,
             lead,
         } = self;
-        // A task's state as every surface says it, from its record, at
-        // the time of this pass.
-        let now = home::now_ms() as u64;
+        // A task's state as every surface says it, from its record.
         let waited_on = |bot: &str| short(bot, &project, &lead);
         let say = |read: &(Value, Value), needs_you: bool, listed: bool, done: bool| {
             let beside = status::Beside {
                 needs_you,
                 listed,
                 done,
-                now,
                 name: &waited_on,
             };
             status::state(&task_turn(read), &beside).word
@@ -7975,15 +7912,17 @@ struct App {
     /// something opened is laid over it; a note to scroll the margin to
     /// once it is drawn, one just put there or clicked in the conversation.
     margin: margin::Margin,
-    /// The margin's catch-up, while it is read beside the window.
-    margin_behind: Option<MarginBehind>,
+    /// The margin's relations, while they are read beside the window;
+    /// and how many reads began.
+    margin_reading: Option<MarginReading>,
+    margin_reads: u64,
     under: Option<pane::Pane>,
     /// The keys were on the margin when what is over it opened: `esc`
     /// gives them back there, and otherwise to the conversation.
     under_keys: bool,
     margin_focus: Option<u64>,
-    /// Notes the person took away here whose message has not landed yet:
-    /// it takes away nothing more once it does.
+    /// Notes the person took away here whose relation has not been read
+    /// yet: a read that comes meanwhile leaves them away.
     closing: std::collections::HashSet<String>,
     /// Notes drawn in the conversation where they were put, while the
     /// margin is closed or the window has no room for it: by pin, each
@@ -7994,6 +7933,10 @@ struct App {
     /// The title each note's marker says, by pin: drawn again when the
     /// note's changes, as a task's note read for the first time does.
     marked: HashMap<u64, String>,
+    /// Markers drawn from their call before the margin read it, by pin:
+    /// the title and how many reads had begun. A read begun after one
+    /// holds its call, and it joins [`App::marked`] then.
+    unread_marks: Vec<(u64, String, u64)>,
     /// Other bots' notes the margin shows, by bot and note, as read from
     /// them; and when they were last read.
     references: HashMap<(String, String), margin::Reference>,
@@ -10042,6 +9985,7 @@ impl App {
                 note: false,
                 effort: None,
                 acted: true,
+                paced: None,
             }),
             calls: HashMap::new(),
             approvals: Vec::new(),
@@ -10206,13 +10150,15 @@ impl App {
             composing: None,
             composer_click: None,
             margin: margin::Margin::default(),
-            margin_behind: None,
+            margin_reading: None,
+            margin_reads: 0,
             under: None,
             under_keys: false,
             margin_focus: None,
             closing: std::collections::HashSet::new(),
             inline: HashMap::new(),
             marked: HashMap::new(),
+            unread_marks: Vec::new(),
             references: HashMap::new(),
             references_read: None,
             referencing: None,
@@ -11350,16 +11296,20 @@ impl App {
                         Err(error) => self.notice = Some(error),
                     }
                 }
-                // Taken away once the agent will hear of it; kept to close
-                // again when it could not be told.
-                Wrote::NoteClosed(id, None) => {
-                    self.margin.remove(&id, None);
-                    if let Some(behind) = &mut self.margin_behind {
-                        behind.held.push(Held::Removed(id.clone()));
+                // Taken away once its relation is written, unless the
+                // margin read past it already; kept to close again when
+                // it could not be.
+                Wrote::NoteClosed(id, relation, failed) => {
+                    if let Some(relation) = relation
+                        && self.margin.cursor().is_none_or(|cursor| cursor < relation)
+                    {
+                        self.margin.remove(&id);
+                        self.closing.insert(id);
                     }
-                    self.closing.insert(id);
+                    if let Some(error) = failed {
+                        self.notice = Some(error);
+                    }
                 }
-                Wrote::NoteClosed(_, Some(error)) => self.notice = Some(error),
                 Wrote::Compacted(Ok(_)) => self.compact_next = true,
                 Wrote::Compacted(Err(error)) => self.notice = Some(format!("compact: {error}")),
                 Wrote::Answered(answering, answered, rest) => {
@@ -12364,9 +12314,19 @@ impl App {
                 note: false,
                 effort: None,
                 acted: true,
+                paced: None,
             });
             if let Some(page) = began {
                 self.turn_began_at(&page);
+            }
+        }
+        // Paced or not as the record says now: a pace that lifted while
+        // away, its events not replayed, is not kept.
+        if let Some(running) = &mut self.running {
+            match record["status"].as_str() {
+                Some("paced") => running.pace(&record["waiting_on"]),
+                _ if running.paced.take().is_some() => running.phase = "Working".into(),
+                _ => {}
             }
         }
         self.approvals_read(self.running.as_ref().map(|r| r.turn), approvals);
@@ -12419,9 +12379,6 @@ impl App {
                     reactions::apply(&mut self.bot_reactions, &emoji, remove);
                 }
                 continue;
-            }
-            if name == margin::TOOL && !failed && !refused {
-                self.note_call(&step, &arguments, turn, item["written_ms"].as_i64());
             }
             self.commit_call(&step, turn, &name, &arguments, &output, failed);
             if name == asks::TOOL && !failed {
@@ -13633,26 +13590,38 @@ impl App {
         let Some(id) = arguments["id"].as_str() else {
             return;
         };
-        let note = self
-            .margin
-            .note(id)
-            .filter(|note| note.call == call)
-            .cloned();
+        let held = self.margin.note(id);
+        let note = held.filter(|note| note.call == call).cloned();
+        // Put up by this call, its relation read a moment after: as the
+        // call says it until then.
+        let new = !failed && held.is_none() && arguments["remove"] != true;
         let what = match (&note, arguments["remove"] == true) {
             (Some(note), _) if !failed => note.title.clone(),
+            _ if new => arguments["title"].as_str().unwrap_or(id).trim().to_owned(),
             _ if !self.verbose => return,
             (_, true) => format!("took {id} away"),
             _ => format!("changed {id}"),
         };
-        self.commit_quiet(vec![note_marker(what, true)]);
+        self.commit_quiet(vec![note_marker(what.clone(), true)]);
         // Drawn out where it was put, when the margin cannot show it.
         self.refold = true;
-        if let Some(note) = note {
-            let pin = margin::anchor(&note.call);
+        if note.is_some() || new {
+            let pin = margin::anchor(call);
             let link = format!("{}note/{id}", screen::BUTTON);
             self.mark_last(screen::Mark::Tag(screen::Tag::Note(pin)));
             self.mark_last(screen::Mark::Link(link));
-            self.marked.insert(pin, note.title);
+        }
+        // Once the margin holds it, [`App::fold_notes`] says it as it is.
+        match note {
+            Some(note) => {
+                self.marked.insert(margin::anchor(call), note.title);
+            }
+            None if new => {
+                let pin = margin::anchor(call);
+                self.unread_marks.push((pin, what, self.margin_reads));
+                self.margin_bring();
+            }
+            None => {}
         }
     }
 
@@ -13878,76 +13847,6 @@ impl App {
         self.plans.insert(at, steps);
         self.plan_told = Some(at);
         self.refold = true;
-    }
-
-    /// A `margin` call applied as it starts, so a note shows while the
-    /// agent works, and the margin scrolled to it: written at `written`,
-    /// as the history dates its output, or now, heard live.
-    fn note_call(
-        &mut self,
-        call: &str,
-        arguments: &Value,
-        turn: Option<i64>,
-        written: Option<i64>,
-    ) {
-        let applied = self.note_taken(call, arguments.clone(), turn, written);
-        if let Some(behind) = &mut self.margin_behind {
-            behind.held.push(Held::Call(applied.clone()));
-        }
-        self.note_applied(applied);
-    }
-
-    /// A `margin` call as it is taken now: after the message being
-    /// answered, written at `written`, or now, heard live.
-    fn note_taken(
-        &self,
-        call: &str,
-        arguments: Value,
-        turn: Option<i64>,
-        written: Option<i64>,
-    ) -> NoteCall {
-        let after = self.answering.as_ref().map(|(.., node)| *node);
-        let written = written.unwrap_or_else(|| {
-            (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
-                .map_or(0, |since| since.as_millis() as i64)
-        });
-        (call.to_owned(), arguments, after, turn, Some(written))
-    }
-
-    /// A `margin` call [`App::note_call`] took, applied.
-    fn note_applied(&mut self, (call, arguments, after, turn, written): NoteCall) {
-        if let Some(margin::Change::Posted(id) | margin::Change::Updated(id)) =
-            self.margin.apply(&call, &arguments, after, turn, written)
-        {
-            self.margin_focus = self.margin.note(&id).map(|note| margin::anchor(&note.call));
-        }
-    }
-
-    /// Whether the person's message `said` at `node` took a note away,
-    /// from this window or another: the margin shows it, once, keyed by
-    /// the node it landed at whichever turn took it in. One this window
-    /// took away when the person asked takes nothing more away.
-    fn note_closed(&mut self, node: i64, said: &str) -> bool {
-        let Some(id) = margin::closed(said) else {
-            return false;
-        };
-        let key = format!("m{node}");
-        if self.margin.holds(node) {
-            return true;
-        }
-        // One the read covers is the read's to take away.
-        if let Some(behind) = &mut self.margin_behind
-            && node >= behind.first
-        {
-            behind.held.push(Held::Closed(node, id.to_owned()));
-        }
-        match self.closing.remove(id) {
-            true => self.margin.applied(&key),
-            false => {
-                self.margin.remove(id, Some((node, &key)));
-            }
-        }
-        true
     }
 
     /// Commit a denied call, in either view.
@@ -15200,15 +15099,9 @@ impl App {
         if !every {
             self.older = older;
         }
-        // What changed the margin while no window drew it: the calls and
-        // closes between where it was brought up to and this page, read
-        // beside the window, which draws the page without waiting on it.
-        if !every
-            && let (Some(through), Some(&first)) = (self.margin.through(), nodes.first())
-            && first > through + 1
-        {
-            self.margin_beside(through, first);
-        }
+        // What changed the margin while no window heard it, read beside
+        // the window, which draws the page without waiting on it.
+        self.margin_bring();
         // Drawn from the start (attaching, or a repaint), the bot's
         // reactions are read again with the rest; after a gap, those it
         // made before the gap are still held.
@@ -15288,71 +15181,70 @@ impl App {
         self.read_asks(&items, &turns);
     }
 
-    /// The margin brought up from node `through` to the page of history
-    /// drawn, off the screen and beside the window, which draws without
-    /// waiting on it; what changes the margin meanwhile is held to be done
-    /// again on the margin it brings ([`App::margin_in`]).
-    fn margin_beside(&mut self, through: i64, first: i64) {
+    /// The margin brought up to its relations, read beside the window,
+    /// which draws without waiting on them ([`App::margin_in`]); read
+    /// again once in when one is already being read, as the relation that
+    /// asked may have come after that read.
+    fn margin_bring(&mut self) {
+        if let Some(reading) = &mut self.margin_reading {
+            reading.again = true;
+            return;
+        }
         let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
-        let (margin, from) = (self.margin.copy(), self.older);
+        let cursor = self.margin.cursor();
         let job = tokio::spawn(async move {
-            let read = margin_read(&client, &bot, margin, through, from).await;
+            let read = margin::relations(&client, &bot, cursor).await;
             woken.notify_one();
             read
         });
-        self.margin.catching_up();
-        self.margin_behind = Some(MarginBehind {
+        self.margin_reads += 1;
+        let started = self.margin_reads;
+        self.margin_reading = Some(MarginReading {
             job,
-            held: Vec::new(),
-            through: None,
-            first,
+            again: false,
+            started,
         });
     }
 
-    /// [`App::margin_beside`]'s read, once in: the margin it brought up
-    /// taken, what was held done again on it in order, and the margin
-    /// brought up to the page drawn. Read short, the margin stays as it
-    /// was drawn, and the next window reads it again. Whether it came.
+    /// [`App::margin_bring`]'s read, once in: the margin brought up by it,
+    /// the notes the person took away here meanwhile still away, and the
+    /// margin scrolled to the note it changed last. Read short, the margin
+    /// stays as it was, and the next window reads it again. Whether it
+    /// came.
     async fn margin_in(&mut self) -> bool {
-        let Some(mut behind) = self
-            .margin_behind
-            .take_if(|behind| behind.job.is_finished())
+        let Some(mut reading) = (self.margin_reading).take_if(|reading| reading.job.is_finished())
         else {
             return false;
         };
-        let Ok(Some(MarginRead {
-            margin,
-            mut calls,
-            last,
-        })) = (&mut behind.job).await
-        else {
-            return true;
-        };
-        self.margin.caught_up(margin);
-        for held in std::mem::take(&mut behind.held) {
-            match held {
-                // Counted posted when it was done the first time.
-                Held::Call(applied) => {
-                    let posted = self.margin.posted();
-                    self.note_applied(applied);
-                    self.margin.recount(posted);
+        let again = reading.again;
+        let first = self.margin.cursor().is_none();
+        if let Ok(Some(read)) = (&mut reading.job).await {
+            let closed: Vec<String> = read.closes().map(str::to_owned).collect();
+            if let Some(changed) = self.margin.bring(read) {
+                // Read since their calls: each says its note as the margin
+                // holds it, or goes with it.
+                let (read, unread) = std::mem::take(&mut self.unread_marks)
+                    .into_iter()
+                    .partition(|(.., before)| *before < reading.started);
+                self.unread_marks = unread;
+                for (pin, title, _) in read {
+                    self.marked.insert(pin, title);
+                    self.refold = true;
                 }
-                Held::Closed(node, id) => {
-                    self.margin.remove(&id, Some((node, &format!("m{node}"))));
+                self.closing.retain(|id| !closed.contains(id));
+                for id in &self.closing {
+                    self.margin.remove(id);
                 }
-                Held::Removed(id) => {
-                    self.margin.remove(&id, None);
-                }
-                // A note the read saw start ends on the page.
-                Held::Ended((call, _, after, turn, written)) => {
-                    if let Some(arguments) = calls.remove(&call) {
-                        self.note_applied((call, arguments, after, turn, written));
-                    }
+                // One just put up or changed, not those a first read
+                // brings back.
+                if let Some(id) = changed.filter(|_| !first) {
+                    self.margin_focus =
+                        self.margin.note(&id).map(|note| margin::anchor(&note.call));
                 }
             }
         }
-        if let Some(last) = behind.through.or(last) {
-            self.margin.advance(last);
+        if again {
+            self.margin_bring();
         }
         true
     }
@@ -15362,8 +15254,6 @@ impl App {
     /// returned from calls before them is given back. Those `older` than
     /// any drawn change nothing but what is drawn: the questions, replies
     /// to react to and calls still running are the newer items' to say.
-    /// The margin is brought up to them unless they read short, once its
-    /// catch-up is in when one is read ([`App::margin_beside`]).
     async fn draw_nodes(
         &mut self,
         nodes: &[i64],
@@ -15540,9 +15430,7 @@ impl App {
                     // A reaction is drawn under the reply it answers.
                     (_, Some("user")) if reactions::is_reaction(&text(&item)) => {}
                     // The person took a note away: the margin shows it.
-                    (_, Some("user")) if margin::closed(&text(&item)).is_some() => {
-                        self.note_closed(node, &text(&item));
-                    }
+                    (_, Some("user")) if margin::closed(&text(&item)).is_some() => {}
                     (_, Some("user")) => {
                         let turn = turns.get(&node).copied();
                         let (said, from) = (text(&item), item["from"].as_str());
@@ -15640,38 +15528,10 @@ impl App {
                             false => calls.remove(id).or_else(|| self.calls.remove(id)),
                         };
                         let Some((name, arguments)) = call else {
-                            // A note the catch-up may have seen start ends
-                            // here, once it is read.
-                            if !older
-                                && !self.margin.holds(node)
-                                && !output(&item).1
-                                && denial(&item).is_none()
-                                && !reactions::refused(&item)
-                                && self.margin_behind.is_some()
-                            {
-                                let (turn, written) =
-                                    (turns.get(&node).copied(), item["written_ms"].as_i64());
-                                let ended = self.note_taken(id, Value::Null, turn, written);
-                                if let Some(behind) = &mut self.margin_behind {
-                                    behind.held.push(Held::Ended(ended));
-                                }
-                            }
                             unpaired.push((node, item));
                             continue;
                         };
                         let (output, mut failed) = output(&item);
-                        // A note as the call that ran left it; an older
-                        // page's calls are in the margin kept already.
-                        if name == margin::TOOL
-                            && !older
-                            && !self.margin.holds(node)
-                            && !failed
-                            && denial(&item).is_none()
-                            && !reactions::refused(&item)
-                        {
-                            let written = item["written_ms"].as_i64();
-                            self.note_call(id, &arguments, turns.get(&node).copied(), written);
-                        }
                         match denial(&item) {
                             Some(reason) => {
                                 // It never ran: nothing it would have done follows.
@@ -15743,16 +15603,6 @@ impl App {
         if older {
             self.draw_bot_reactions();
             return unpaired;
-        }
-        // The margin holds what these nodes did to it, once what came
-        // before them is read.
-        if let Some(&last) = nodes.iter().max()
-            && !cut
-        {
-            match &mut self.margin_behind {
-                Some(behind) => behind.through = Some(last),
-                None => self.margin.advance(last),
-            }
         }
         // A running turn's reactions are drawn when it ends.
         if self.running.is_none() {
@@ -16488,6 +16338,7 @@ impl App {
                     note: from_lookout(data),
                     effort: data["effort"].as_str().map(str::to_owned),
                     acted: false,
+                    paced: None,
                 });
                 // New work reopens a done task: its `✓ done` stays above.
                 self.kept.showing = false;
@@ -16523,7 +16374,6 @@ impl App {
                 }
                 if let Some(node) = data["node"].as_i64()
                     && let Some(item) = &woke
-                    && !self.note_closed(node, &text(item))
                     && !quiet_message(&text(item))
                 {
                     self.elsewhere |= transcript::relays(&text(item), item["from"].as_str());
@@ -16551,7 +16401,6 @@ impl App {
                 // A reaction was drawn when it was sent.
                 if let Some(node) = data["node"].as_i64()
                     && let Some(item) = read.items.first()
-                    && !self.note_closed(node, &text(item))
                     && !quiet_message(&text(item))
                 {
                     // The turn goes on: what it said so far is not its reply.
@@ -16837,11 +16686,10 @@ impl App {
                 if !said.is_empty() {
                     self.replay = Some((said, 0));
                 }
-                // Says why, as /status does: `Rate limited` when the
-                // provider said slow down, else `Retrying: CAUSE`.
+                // Says why, in the words /status uses: `Retrying: CAUSE`.
                 if let Some(running) = &mut self.running {
                     running.phase = match data["error"].as_str() {
-                        Some(code) => crate::task::capitalized(&status::backs_off(code)),
+                        Some(code) => format!("Retrying: {}", status::cause(code)),
                         None => "Retrying".into(),
                     };
                 }
@@ -16975,10 +16823,6 @@ impl App {
                     if data["node"].is_i64() && data["stepped"] == true {
                         self.draw_steps(id, turn, &read.items);
                     }
-                    // Taken: the margin shows it, once.
-                    if name == margin::TOOL && !shown.1 {
-                        self.note_call(id, &arguments, turn, None);
-                    }
                     self.commit_call(id, turn, &name, &arguments, &shown.0, shown.1);
                 }
                 if name == asks::TOOL && !shown.1 {
@@ -17051,29 +16895,17 @@ impl App {
             }
             "turn_paced" => {
                 if let Some(running) = &mut self.running {
-                    running.phase = if data["paused"] == true {
-                        "Paused".into()
-                    } else if data["stopped"] == true {
-                        // The daemon stopped; its next start continues it.
-                        "Stopped".into()
-                    } else if data["blocked"].is_object() {
-                        // Held on a cause the person can fix; /status says how.
-                        let blocked = &data["blocked"];
-                        let (what, _) = status::held_cause(
-                            blocked["code"].as_str().unwrap_or(""),
-                            blocked["detail"].as_str(),
-                        );
-                        format!("Held: {what}")
-                    } else {
-                        // A failed call's backoff says what failed: a
-                        // dropped connection is not a rate limit.
-                        crate::task::capitalized(&status::waits_out(data))
-                    };
+                    running.pace(data);
                 }
             }
             "turn_resumed" => {
+                // The try a pace waited for starts: retrying until the
+                // model's next event says what it does.
                 if let Some(running) = &mut self.running {
-                    running.phase = "Working".into();
+                    running.phase = match running.paced.take() {
+                        Some(_) => "Retrying".into(),
+                        None => "Working".into(),
+                    };
                 }
             }
             "usage" => {
@@ -17247,7 +17079,12 @@ impl App {
                 }
                 self.voice_reply(turn, None);
             }
-            "related" => self.related(data),
+            "related" => {
+                if margin::is_related(data) {
+                    self.margin_bring();
+                }
+                self.related(data)
+            }
             "deleted" => {
                 self.notice = Some(format!("{} was deleted", self.bot));
                 self.running = None;
@@ -20238,9 +20075,16 @@ impl App {
                 });
             }
             "close" => {
-                if self.margin.note(id).is_none() {
+                let Some(note) = self.margin.note(id) else {
                     return;
-                }
+                };
+                // Kept as the margin's own relation at once, whatever the
+                // agent is doing; read before relations, it waits for them.
+                let Some(relate) = margin::closed_relation(&self.bot, note, unique("tui")) else {
+                    self.notice =
+                        Some("the margin is still being read: close it again in a moment".into());
+                    return;
+                };
                 // The person's click, said in Sonny's words: nothing the
                 // agent wrote, and asking for nothing.
                 let told = margin::closed_message(id);
@@ -20248,8 +20092,14 @@ impl App {
                     "delivery": "attach", "origin": "margin"});
                 let (client, id) = (self.client.clone(), id.to_owned());
                 self.write(async move {
-                    let sent = client.request("submit", asked).await;
-                    Wrote::NoteClosed(id, sent.err().map(|error| error.to_string()))
+                    let related = client.request("relate", relate).await;
+                    let relation = (related.as_ref().ok())
+                        .and_then(|related| related["relation"]["id"].as_i64());
+                    let failed = match related {
+                        Ok(_) => client.request("submit", asked).await.err(),
+                        Err(error) => Some(error),
+                    };
+                    Wrote::NoteClosed(id, relation, failed.map(|error| error.to_string()))
                 });
             }
             // The footer's voice: what f9 does.
@@ -24650,7 +24500,7 @@ impl App {
             .as_millis();
         let name = format!("{}.side-{:x}", self.bot, stamp % 0x100_0000);
         let (client, woken, bot) = (self.client.clone(), self.woken.clone(), self.bot.clone());
-        let (store, model) = (self.options.store.clone(), self.turn_model.clone());
+        let model = self.turn_model.clone();
         let images = attach::submitted(pictures);
         let (send, receive) = tokio::sync::oneshot::channel();
         // Made and asked beside the window, which answers meanwhile; its
@@ -24678,9 +24528,9 @@ impl App {
                 // copied with are its source's, and count for none of its
                 // own when Sonny answers its margin calls, as its window
                 // shows none of them.
-                if let (Some(id), Some(head)) = (forked["bot_id"].as_i64(), forked["head"].as_i64())
-                {
-                    let _ = tokio::task::spawn_blocking(move || margin::start_at(&store, id, head))
+                if let Some(head) = forked["head"].as_i64() {
+                    let _ = client
+                        .request("relate", margin::start_relation(&name, head))
                         .await;
                 }
                 // The question is the person's words, stamped. On the model
@@ -25964,7 +25814,6 @@ impl App {
                 needs_you,
                 listed: true,
                 done: false,
-                now: 0,
                 name: &|bot: &str| bot.to_owned(),
             };
             let turn = status::Turn {
@@ -27501,6 +27350,12 @@ impl App {
             ],
         };
         if let Some(running) = self.running.as_ref().filter(|_| !self.zen_hides()) {
+            if let Some(on) = running.paced.as_ref().filter(|_| running.phase == "Paced") {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                return self.paced_row(on, now, aside, width);
+            }
             // In zen, what it runs or calls stays out of view, as its calls do.
             let said = match running.phase.split_once(' ') {
                 Some(("Running" | "Calling", _)) if self.zen.is_some() => "Working",
@@ -27588,6 +27443,61 @@ impl App {
         if let Some(notice) = notice {
             spans.push(Span::raw(" · ").dim());
             spans.extend(notice_spans(&notice));
+        }
+        Line::from(spans)
+    }
+
+    /// The status row while the turn is paced (`on`, what it waits on) at
+    /// `now` in milliseconds: `◌ Paced · stream stalled · retries 16:23
+    /// (esc to interrupt)`, all muted but the time, with no sweep and no
+    /// turn time. Too long, the keys go first, then why, whole; the state
+    /// and the time stay.
+    fn paced_row(
+        &self,
+        on: &Value,
+        now: u64,
+        aside: Vec<Span<'static>>,
+        width: usize,
+    ) -> Line<'static> {
+        let mut why = Some(format!(" · {}", status::why(on)));
+        let mut keys = Some(match self.input.trim().is_empty() {
+            true => " (esc to interrupt)",
+            false => " (esc to interrupt • tab to queue)",
+        });
+        // `retries in 12s`: the words muted, the time alone at the text's
+        // own weight.
+        let when = status::retries(on, now).map(|when| {
+            let time = when
+                .trim_start_matches("retries ")
+                .trim_start_matches("in ");
+            let words = &when[..when.len() - time.len()];
+            vec![
+                Span::raw(format!(" · {words}")).dim(),
+                Span::raw(time.to_owned()),
+            ]
+        });
+        let fixed = "◌ Paced".width()
+            + when.iter().flatten().map(Span::width).sum::<usize>()
+            + match aside.is_empty() {
+                true => 0,
+                false => 3 + aside.iter().map(Span::width).sum::<usize>(),
+            };
+        let room = |why: &Option<String>, keys: Option<&str>| {
+            fixed + why.as_ref().map_or(0, |why| why.width()) + keys.map_or(0, str::width)
+        };
+        if room(&why, keys) > width {
+            keys = None;
+        }
+        if room(&why, keys) > width {
+            why = None;
+        }
+        let mut spans = vec![Span::raw("◌ Paced").dim()];
+        spans.extend(why.map(|why| Span::raw(why).dim()));
+        spans.extend(when.into_iter().flatten());
+        spans.extend(keys.map(|keys| Span::raw(keys).dim()));
+        if !aside.is_empty() {
+            spans.push(Span::raw(" · ").dim());
+            spans.extend(aside);
         }
         Line::from(spans)
     }
@@ -29086,9 +28996,9 @@ enum Wrote {
     /// A message read to quote where the person writes, or why it could
     /// not be read.
     Quoted(Result<String, String>),
-    /// A margin note the agent was told was taken away, and why the
-    /// daemon refused to tell it.
-    NoteClosed(String, Option<String>),
+    /// A margin note taken away: the relation that says so once written,
+    /// and why the daemon refused to write it or tell the agent.
+    NoteClosed(String, Option<i64>, Option<String>),
     /// An emoji put on the reply at a node or taken off, by the number
     /// [`reactions::Reactions::want`] gave: the relations written, and
     /// why the daemon refused it.
@@ -30458,7 +30368,7 @@ mod tests {
         app.read_sources_from(none);
         let post = json!({"kind": "follows", "id": "ci", "live": true,
             "markdown": "CI is {{ source('ci').latest.text }}"});
-        app.margin.apply("c1", &post, None, None, None);
+        app.margin.apply("c1", None, &post, None, None);
         let shown = |app: &mut App| {
             app.margin.set_blanks(app.blanks.clone());
             let (lines, _) = app.margin.lines(60, Path::new("/"), None);
@@ -31292,6 +31202,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         assert_eq!(
             shown(&app),
@@ -32386,6 +32297,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         // An older lifted call asks for a step while turn 7 waits.
         let step = json!({"call_id": "c1/1", "step_of": "c1", "request": 1, "gates": ["manual"]});
@@ -38262,6 +38174,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         app.input.set("also the docs");
         app.notice = Some("the model retried; its reply may repeat".into());
@@ -38315,6 +38228,7 @@ mod tests {
                 note: false,
                 effort: None,
                 acted: false,
+                paced: None,
             });
             for width in [100, 60, 44] {
                 assert!(fits(&app, width).ends_with("… (0s • esc to interrupt)"));
@@ -39389,6 +39303,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         let esc = || Event::Key(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         // The question asks first: Esc sets it aside, the turn runs on.
@@ -39427,6 +39342,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         let hint = |app: &App| {
             let (lines, _) = app.composer(100);
@@ -39493,6 +39409,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         app.yours = Some(1);
         assert!(!app.status_line().to_string().contains("tab to queue"));
@@ -40554,7 +40471,7 @@ mod tests {
         let words = [
             "waiting on fix",
             "waiting on its reviewer",
-            "rate limited",
+            "paced",
             "paused",
             "parked by a restart",
             "starting",
@@ -40603,7 +40520,6 @@ mod tests {
                     needs_you: false,
                     listed: true,
                     done: false,
-                    now: home::now_ms() as u64,
                     name: &name,
                 };
                 status::state(&status::Turn::of(row).0, &beside)
@@ -40770,8 +40686,9 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.note_call(
+        app.margin.apply(
             "c1",
+            None,
             &json!({"kind": "pinned", "id": "flow", "from": "calc.add/flow"}),
             None,
             None,
@@ -40848,8 +40765,9 @@ mod tests {
         for then in [1, 2] {
             phase.store(0, SeqCst);
             let mut app = app(client.clone());
-            app.note_call(
+            app.margin.apply(
                 "c1",
+                None,
                 &json!({"kind": "pinned", "id": "flow", "from": "calc.add/flow"}),
                 None,
                 None,
@@ -40893,8 +40811,9 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.note_call(
+        app.margin.apply(
             "c1",
+            None,
             &json!({"kind": "pinned", "id": "flow", "from": "calc.add/flow"}),
             None,
             None,
@@ -40961,8 +40880,9 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        app.note_call(
+        app.margin.apply(
             "c1",
+            None,
             &json!({"kind": "pinned", "id": "flow", "from": "calc.add/flow"}),
             None,
             None,
@@ -40991,7 +40911,7 @@ mod tests {
         // Given its own title here, it keeps it.
         let titled =
             json!({"kind": "pinned", "id": "flow", "title": "Mine", "from": "calc.add/flow"});
-        app.note_call("c2", &titled, None, None);
+        app.margin.apply("c2", None, &titled, None, None);
         app.references_read = None;
         app.read_references_through().await;
         assert_eq!(shown(&app), Some(margin::Body::Markdown("d".into())));
@@ -41831,22 +41751,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_connection_backing_off_never_reads_as_a_rate_limit() {
+    async fn a_turn_sonny_retries_reads_paced_until_the_try_starts() {
         let client = daemon_answering(|_| json!({})).await;
         let mut app = app(client);
         app.daemon(turn_event("accepted", 1, json!({}))).await;
         let paced = |data: Value| turn_event("turn_paced", 1, data);
-        app.daemon(paced(
+        let phase = |app: &App| app.running.as_ref().unwrap().phase.clone();
+        // A backoff, a closed pool, a hold Sonny tries again: all paced,
+        // the row saying why and when.
+        for on in [
             json!({"resume_at_ms": 9, "retrying": "provider_stream_failed"}),
-        ))
-        .await;
+            json!({"resume_at_ms": 9}),
+            json!({"resume_at_ms": 9, "blocked": {"code": "provider_stream_stalled"}}),
+            json!({"resume_at_ms": 9, "blocked": {"code": "provider_quota_exhausted"}}),
+        ] {
+            app.daemon(paced(on.clone())).await;
+            assert_eq!(phase(&app), "Paced", "{on}");
+            assert_eq!(app.running.as_ref().unwrap().paced, Some(on));
+        }
+        let row = |app: &App| {
+            let line = app.status_row(100);
+            line.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        assert!(row(&app).starts_with("◌ Paced · usage limit reached · retries"));
+        // A phase set by anything after it, as an event the pace missed
+        // (a reconnect that did not replay its end), is drawn, not the pace.
+        app.running.as_mut().unwrap().phase = "Running cargo test".into();
+        assert!(row(&app).contains("Running cargo test"), "{}", row(&app));
+        app.running.as_mut().unwrap().phase = "Paced".into();
+        // The try starts: retrying, until the model's next event.
+        app.daemon(turn_event("turn_resumed", 1, json!({}))).await;
+        assert_eq!(phase(&app), "Retrying");
+        assert!(app.running.as_ref().unwrap().paced.is_none());
+        app.daemon(json!({"event": "text_delta", "bot": "b", "turn": 1, "item": 0, "text": "Hi"}))
+            .await;
+        assert_eq!(phase(&app), "Working");
+        // What only the person can fix is held, and the pause and a stop
+        // keep their own words: none of them paced.
+        for (on, said) in [
+            (
+                json!({"blocked": {"code": "provider_http_401"}}),
+                "Held: API key refused",
+            ),
+            (json!({"resume_at_ms": null, "paused": true}), "Paused"),
+            (json!({"resume_at_ms": null, "stopped": true}), "Stopped"),
+        ] {
+            app.daemon(paced(on)).await;
+            assert_eq!(phase(&app), said);
+            assert!(app.running.as_ref().unwrap().paced.is_none());
+        }
+        app.daemon(turn_event("turn_resumed", 1, json!({}))).await;
+        assert_eq!(phase(&app), "Working");
+    }
+
+    #[tokio::test]
+    async fn the_paced_row_says_why_and_when_and_gives_way_keys_first() {
+        let client = daemon_answering(|_| json!({})).await;
+        let app = app(client);
+        let now = 1_800_000_000_000;
+        let at = now + 22 * 60_000;
+        let time = asks::clock((at / 1000) as i64, (now / 1000) as i64);
+        let on = json!({"resume_at_ms": at, "retrying": "provider_stream_stalled"});
+        let row = |on: &Value, width: usize| app.paced_row(on, now, Vec::new(), width);
+        let text = |line: &Line| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        let full = format!("◌ Paced · stream stalled · retries {time} (esc to interrupt)");
+        assert_eq!(text(&row(&on, 100)), full);
+        // Too narrow: the keys go first, then why, whole; the state and
+        // the time stay.
+        let bare = format!("◌ Paced · stream stalled · retries {time}");
+        assert_eq!(text(&row(&on, full.width() - 1)), bare);
         assert_eq!(
-            app.running.as_ref().unwrap().phase,
-            "Retrying: provider unreachable"
+            text(&row(&on, bare.width() - 1)),
+            format!("◌ Paced · retries {time}")
         );
-        // A pool a rate limit closed says so.
-        app.daemon(paced(json!({"resume_at_ms": 9}))).await;
-        assert_eq!(app.running.as_ref().unwrap().phase, "Rate limited");
+        assert_eq!(text(&row(&on, 10)), format!("◌ Paced · retries {time}"));
+        // All muted but the time, which stands at the text's own weight.
+        let line = row(&on, 100);
+        for span in &line.spans {
+            let dim = span.style.add_modifier.contains(Modifier::DIM);
+            assert_eq!(dim, span.content != time, "{:?}", span.content);
+        }
+        // Under a minute off it counts down.
+        let soon = json!({"resume_at_ms": now + 12_000, "retrying": "provider_http_429"});
+        let line = row(&soon, 100);
+        assert_eq!(
+            text(&line),
+            "◌ Paced · rate limited · retries in 12s (esc to interrupt)"
+        );
+        assert!(
+            line.spans
+                .iter()
+                .any(|s| s.content == "12s" && s.style.add_modifier.is_empty())
+        );
     }
 
     #[tokio::test]
@@ -41855,18 +41859,15 @@ mod tests {
         let mut app = app(client);
         app.daemon(turn_event("accepted", 1, json!({}))).await;
         for (error, phase) in [
-            (json!("provider_http_429"), "Rate limited"),
-            (json!("provider_rate_limited"), "Rate limited"),
+            (json!("provider_http_429"), "Retrying: rate limited"),
+            (json!("provider_rate_limited"), "Retrying: rate limited"),
             (json!("provider_http_529"), "Retrying: provider overloaded"),
+            (json!("provider_stream_stalled"), "Retrying: stream stalled"),
             (
                 json!("provider_stream_failed"),
                 "Retrying: provider unreachable",
             ),
             (json!("provider_http_502"), "Retrying: HTTP 502"),
-            (
-                json!("process_interrupted"),
-                "Retrying: process_interrupted",
-            ),
             (Value::Null, "Retrying"),
         ] {
             let mut data = json!({"attempt": 1, "delay_ms": 500});
@@ -41876,18 +41877,6 @@ mod tests {
             app.daemon(turn_event("retry", 1, data)).await;
             assert_eq!(app.running.as_ref().unwrap().phase, phase);
         }
-        // A backoff parked after a 429 reads the same, as does /status.
-        app.daemon(turn_event(
-            "turn_paced",
-            1,
-            json!({"resume_at_ms": 9, "retrying": "provider_http_429"}),
-        ))
-        .await;
-        assert_eq!(app.running.as_ref().unwrap().phase, "Rate limited");
-        assert_eq!(
-            status::paced(&json!({"retrying": "provider_http_429"}), 0),
-            "rate limited"
-        );
     }
 
     #[tokio::test]
@@ -41942,6 +41931,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         app.tell_status();
         assert_eq!(app.told, Some(("working", "working".into())));
@@ -44613,6 +44603,7 @@ mod tests {
             note: false,
             effort: None,
             acted: false,
+            paced: None,
         });
         app.key(Event::FocusLost).await;
         assert!(!app.kept.closing && !app.kept.showing);
@@ -45435,7 +45426,7 @@ mod tests {
         app.failed = 1;
         for id in ["findings", "repro"] {
             let post = json!({"kind": "pinned", "id": id, "title": id, "markdown": "x"});
-            app.margin.apply(id, &post, None, None, None);
+            app.margin.apply(id, None, &post, None, None);
         }
         app.context = Some(126_000);
         app.window = Some(200_000);
@@ -48420,18 +48411,45 @@ mod tests {
         assert_eq!(output(&ended), ("Traceback\n".into(), true));
     }
 
+    /// A marker drawn from its call before the margin read it says its
+    /// note as the read finds it: gone with a note taken away since, and
+    /// gone for a call that changed a note another call put up.
+    #[tokio::test]
+    async fn a_marker_drawn_before_the_margin_is_read_follows_the_read() {
+        let kept = Related::default();
+        put(&kept, margin::READY, 1, "", json!(null));
+        put(&kept, margin::RELATED, 2, "m1", pinned("gone"));
+        put(&kept, margin::CLOSED_KIND, 2, "m1", json!({"id": "gone"}));
+        put(&kept, margin::RELATED, 3, "m2", pinned("kept"));
+        put(&kept, margin::RELATED, 4, "m3", pinned("kept"));
+        let mut app = app(relations_daemon(kept, Arc::default(), |_| json!({})).await);
+        app.any_history = true;
+        app.commit_note("m1", &pinned("gone"), false);
+        app.commit_note("m3", &pinned("kept"), false);
+        app.flush();
+        let drawn = |app: &App, call: &str| app.screen.has(screen::Tag::Note(margin::anchor(call)));
+        assert!(drawn(&app, "m1") && drawn(&app, "m3"));
+        margin_landed(&mut app).await;
+        app.fold_notes(true);
+        assert!(app.margin.note("kept").is_some() && app.margin.note("gone").is_none());
+        assert!(!drawn(&app, "m1") && !drawn(&app, "m3"));
+        assert!(app.unread_marks.is_empty() && app.marked.is_empty());
+    }
+
     #[tokio::test]
     async fn a_note_shows_in_the_margin_once_taken_and_a_marker_pins_where() {
-        let mut app = app(daemon_with(json!([])).await);
+        let kept = Related::default();
+        let mut app = relations_app(&kept).await;
         app.any_history = true;
         let call = |id: &str, arguments: Value| json!({"call_id": id, "name": "margin", "arguments": arguments.to_string()});
         let post = json!({"kind": "pinned", "id": "routing", "title": "Routing today", "markdown": "a → b"});
-        app.daemon(turn_event("tool_started", 3, call("m1", post)))
+        app.daemon(turn_event("tool_started", 3, call("m1", post.clone())))
             .await;
         // Not in the margin until Sonny takes it.
         assert!(app.margin.note("routing").is_none());
         app.daemon(turn_event("tool_completed", 3, json!({"call_id": "m1"})))
             .await;
+        heard(&mut app, &kept, 3, "m1", &post).await;
         assert_eq!(app.margin.note("routing").unwrap().title, "Routing today");
         let rows: Vec<String> = app.pending.iter().map(|l| l.to_string()).collect();
         assert!(
@@ -48446,10 +48464,11 @@ mod tests {
         // Changed in place: the margin shows it, the conversation does not.
         let drawn = app.pending.len();
         let update = json!({"kind": "pinned", "id": "routing", "markdown": "a → c"});
-        app.daemon(turn_event("tool_started", 3, call("m2", update)))
+        app.daemon(turn_event("tool_started", 3, call("m2", update.clone())))
             .await;
         app.daemon(turn_event("tool_completed", 3, json!({"call_id": "m2"})))
             .await;
+        heard(&mut app, &kept, 3, "m2", &update).await;
         assert_eq!(app.pending.len(), drawn);
         let note = app.margin.note("routing").unwrap();
         assert_eq!(
@@ -48472,156 +48491,257 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_margin_call_is_answered_from_where_it_was_last_read_and_a_side_chat_s_from_its_copy()
-    {
-        use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
-        // The source's six notes, copied with the side chat, then its own
-        // calls, each read before its answer is in.
-        let call = |n: i64, arguments: Value| {
-            json!({"type": "function_call", "call_id": format!("c{n}"), "name": margin::TOOL,
-                "arguments": arguments.to_string()})
-        };
-        let item = move |node: i64| match node {
-            1..=12 if node % 2 == 1 => call(
-                node,
-                json!({"kind": "pinned", "id": format!("s{node}"), "markdown": "-"}),
-            ),
-            _ if node % 2 == 0 => json!({"type": "function_call_output",
-                "call_id": format!("c{}", node - 1), "output": "In the margin."}),
-            _ => call(
-                node,
-                json!({"kind": "pinned", "id": format!("n{node}"), "markdown": "-"}),
-            ),
-        };
-        let last = Arc::new(AtomicI64::new(13));
-        let read_from = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (newest, asked_from) = (last.clone(), read_from.clone());
-        let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("bots") => json!({"bots": [{"name": "calc.add.side-1", "bot_id": 9}]}),
-            Some("history_nodes") => {
-                let from = asked["min_node"].as_i64().unwrap();
-                asked_from.lock().unwrap().push(from);
-                json!({"nodes": (from..=newest.load(SeqCst)).map(|node| json!({"node": node}))
-                    .collect::<Vec<_>>()})
+    /// Relations kept as the daemon keeps them, each with its id.
+    type Related = Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// A stand-in daemon listing `kept` as the daemon lists relations,
+    /// newest first, and writing each `relate` once by its request id;
+    /// anything else `rest` answers. Every op asked goes in `ops`.
+    async fn relations_daemon(
+        kept: Related,
+        ops: Arc<std::sync::Mutex<Vec<String>>>,
+        rest: impl Fn(&Value) -> Value + Send + 'static,
+    ) -> Arc<Client> {
+        daemon_answering(move |asked| {
+            ops.lock()
+                .unwrap()
+                .push(asked["op"].as_str().unwrap_or_default().to_owned());
+            let mut kept = kept.lock().unwrap();
+            match asked["op"].as_str() {
+                Some("bots") => json!({"bots": [{"name": asked["name"], "bot_id": 10}]}),
+                Some("relations") => {
+                    let kinds = asked["kinds"].as_array().unwrap();
+                    let before = asked["before"].as_i64().unwrap_or(i64::MAX);
+                    let limit = asked["limit"].as_u64().unwrap() as usize;
+                    let listed: Vec<Value> = (kept.iter().rev())
+                        .filter(|r| {
+                            kinds.contains(&r["kind"]) && r["id"].as_i64().unwrap() < before
+                        })
+                        .cloned()
+                        .collect();
+                    let next = (listed.len() > limit).then(|| listed[limit - 1]["id"].clone());
+                    json!({"relations": listed.iter().take(limit).collect::<Vec<_>>(),
+                        "next_before": next})
+                }
+                Some("relate") => {
+                    let named = asked["request_id"].as_str().unwrap();
+                    if !named
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                    {
+                        return json!({"error": "invalid_name"});
+                    }
+                    if !kept.iter().any(|r| r["request_id"] == asked["request_id"]) {
+                        let relation = json!({"id": kept.len() + 1, "kind": asked["kind"],
+                            "node": asked["target"]["node"], "call_id": asked["target"]["call_id"],
+                            "body": asked["body"], "request_id": asked["request_id"]});
+                        kept.push(relation);
+                    }
+                    let relation = (kept.iter()).find(|r| r["request_id"] == asked["request_id"]);
+                    json!({"relation": relation})
+                }
+                _ => rest(asked),
             }
-            Some("history_items") => json!({"items": (asked["nodes"].as_array().unwrap().iter())
-                .map(|node| json!({"node": node, "item": item(node.as_i64().unwrap())}))
-                .collect::<Vec<_>>()}),
-            _ => json!({}),
         })
-        .await;
-        let store = std::env::temp_dir().join(unique("side-store"));
-        std::fs::create_dir_all(&store).unwrap();
-        let canonical = std::fs::canonicalize(&store).unwrap();
-        let key = reactions::key(&canonical, 9);
-        let note = json!({"kind": "pinned", "id": "n15", "markdown": "+"});
-        let answer = || margin::answer(&client, &store, "calc.add.side-1", ("c99", &note));
-        // Copied at node 12: none of its source's notes count for its own.
-        margin::start_at(&store, 9, 12);
-        // A window read past the call waiting on its answer: its margin
-        // is its own, and the call still counts once answered.
-        margin::Margin::load(Some(&key)).advance(13);
-        assert_eq!(answer().await, Ok("In the margin.".into()));
-        // Each call reads on from the first one still waiting on its answer.
-        last.store(15, SeqCst);
-        assert_eq!(answer().await, Ok("In the margin.".into()));
-        last.store(17, SeqCst);
-        assert_eq!(answer().await, Ok("In the margin.".into()));
-        let firsts: Vec<i64> = {
-            let from = read_from.lock().unwrap();
-            // Each answer's first read, and the empty one that ends it.
-            from.iter().step_by(2).copied().collect()
-        };
-        assert_eq!(firsts, [13, 13, 15]);
-        // A note put up again just as it stands is answered so.
-        let same = json!({"kind": "pinned", "id": "n13", "markdown": "-"});
-        let again = margin::answer(&client, &store, "calc.add.side-1", ("c98", &same));
-        assert_eq!(again.await, Ok(margin::UNCHANGED.into()));
-        // Not as a call still waiting on its answer left it: that one may
-        // yet be refused.
-        let waiting = json!({"kind": "pinned", "id": "n17", "markdown": "-"});
-        let again = margin::answer(&client, &store, "calc.add.side-1", ("c97", &waiting));
-        assert_eq!(again.await, Ok("In the margin.".into()));
+        .await
+    }
+
+    /// A relation of `kind` about `call` at `node` put in `kept`.
+    fn put(kept: &Related, kind: &str, node: i64, call: &str, body: Value) {
+        let mut kept = kept.lock().unwrap();
+        let id = kept.len() + 1;
+        kept.push(json!({"id": id, "kind": kind, "node": node, "call_id": call, "body": body}));
+    }
+
+    fn pinned(id: &str) -> Value {
+        json!({"kind": "pinned", "id": id, "markdown": "-"})
+    }
+
+    /// The tool host's margin files for `store`'s bot 10 gone.
+    fn forget_margin(store: &Path) {
+        let key = reactions::key(&std::fs::canonicalize(store).unwrap(), 10);
         let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".agent/sonny/margin");
-        let kept: Value = serde_json::from_slice(
-            &std::fs::read(home.join(format!("{key}.answered.json"))).unwrap(),
-        )
-        .unwrap();
-        let ids: Vec<&str> = (kept["notes"].as_array().unwrap().iter())
-            .filter_map(|note| note["id"].as_str())
-            .collect();
-        assert_eq!(ids, ["n13", "n15"]);
         for file in [format!("{key}.json"), format!("{key}.answered.json")] {
             let _ = std::fs::remove_file(home.join(file));
         }
-        let _ = std::fs::remove_dir_all(&store);
+        let _ = std::fs::remove_dir_all(store);
     }
 
+    /// The host answers a `margin` call from the relations written since
+    /// it last read them, never the history: a side chat from its start,
+    /// and each call knowing the notes answered before it.
     #[tokio::test]
-    async fn margin_calls_made_together_take_no_more_than_the_margin_holds() {
-        // Five notes taken, then one response's two new ones, neither
-        // answered yet; then one taking the first five's away, and another
-        // new one, before that one is answered.
-        let item = |node: i64| match node {
-            1..=10 if node % 2 == 0 => json!({"type": "function_call_output",
-                "call_id": format!("c{}", node - 1), "output": "In the margin."}),
-            13 => json!({"type": "function_call", "call_id": "c13", "name": margin::TOOL,
-                "arguments": json!({"id": "n1", "remove": true}).to_string()}),
-            _ => json!({"type": "function_call", "call_id": format!("c{node}"),
-                "name": margin::TOOL,
-                "arguments": json!({"kind": "pinned", "id": format!("n{node}"), "markdown": "-"}).to_string()}),
+    async fn a_margin_call_is_answered_from_its_relations_and_a_side_chat_s_from_its_start() {
+        let (kept, ops) = (Related::default(), Arc::default());
+        put(&kept, margin::READY, 1, "", json!(null));
+        for n in 1..=margin::most_notes() {
+            put(
+                &kept,
+                margin::RELATED,
+                2,
+                &format!("s{n}"),
+                pinned(&format!("s{n}")),
+            );
+        }
+        let client = relations_daemon(kept.clone(), Arc::clone(&ops), |_| json!({})).await;
+        let store = std::env::temp_dir().join(unique("margin-host"));
+        std::fs::create_dir_all(&store).unwrap();
+        let answer = |note: Value| {
+            let (client, store) = (client.clone(), store.clone());
+            async move { margin::answer(&client, &store, "calc.add", &note).await }
         };
-        let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("bots") => json!({"bots": [{"name": "calc.add", "bot_id": 10}]}),
-            Some("history_nodes") => {
-                let from = asked["min_node"].as_i64().unwrap();
-                json!({"nodes": (from..=14).map(|node| json!({"node": node}))
+        let full = |answered: Result<String, (&str, String)>| {
+            answered.is_err_and(|(code, _)| code == "margin_full")
+        };
+        assert!(full(answer(pinned("n1")).await));
+        // Put up again just as it stands: answered so.
+        assert_eq!(answer(pinned("s1")).await, Ok(margin::UNCHANGED.into()));
+        // The side chat's start: its source's notes are not its own.
+        put(&kept, margin::START, 3, "", json!(null));
+        assert_eq!(answer(pinned("n1")).await, Ok("In the margin.".into()));
+        put(&kept, margin::RELATED, 4, "c1", pinned("n1"));
+        assert_eq!(answer(pinned("n1")).await, Ok(margin::UNCHANGED.into()));
+        // Taken away by the person: what was there is not.
+        put(&kept, margin::CLOSED_KIND, 4, "c1", json!({"id": "n1"}));
+        assert_eq!(answer(pinned("n1")).await, Ok("In the margin.".into()));
+        let ops = ops.lock().unwrap();
+        assert!(ops.iter().all(|op| !op.starts_with("history")), "{ops:?}");
+        forget_margin(&store);
+    }
+
+    /// An agent's margin from before relations is written as relations
+    /// once, from its history in order: each call taken, each note the
+    /// person took away; a call refused, or another's words that read as
+    /// a close, change nothing.
+    #[tokio::test]
+    async fn a_margin_from_before_relations_is_written_once_in_order() {
+        let call = |id: &str, arguments: Value| {
+            json!({"type": "function_call", "call_id": id, "name": margin::TOOL,
+                "arguments": arguments.to_string()})
+        };
+        let ran = |id: &str, output: &str| json!({"type": "function_call_output", "call_id": id, "output": output});
+        let told = |origin: &str| {
+            json!({"origin": origin, "item": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": margin::closed_message("kept")}]}})
+        };
+        let denied = r#"{"error":"approval_denied","detail":"no"}"#;
+        let history = [
+            json!({"item": call("m1", pinned("kept"))}),
+            json!({"item": ran("m1", "In the margin.")}),
+            json!({"item": call("m2", pinned("never"))}),
+            json!({"item": ran("m2", denied)}),
+            told("margin"),
+            // A provider's id the daemon's names do not take as it is.
+            json!({"item": call("m|3", json!({"kind": "pinned", "id": "kept", "markdown": "back"}))}),
+            json!({"item": ran("m|3", "In the margin.")}),
+            told("agent"),
+        ];
+        let daemon = |kept: Related| {
+            let history = history.to_vec();
+            relations_daemon(kept, Arc::default(), move |asked| {
+                match asked["op"].as_str() {
+                    Some("history_nodes") => {
+                        let from = asked["min_node"].as_i64().unwrap() as usize;
+                        json!({"nodes": (from..=history.len()).map(|node| json!({"node": node}))
+                        .collect::<Vec<_>>()})
+                    }
+                    // Two a page, as the daemon cuts a page to its bytes.
+                    Some("history_items") => {
+                        json!({"items": (asked["nodes"].as_array().unwrap().iter().take(2))
+                    .map(|node| {
+                        let mut entry = history[node.as_u64().unwrap() as usize - 1].clone();
+                        entry["node"] = node.clone();
+                        entry
+                    })
                     .collect::<Vec<_>>()})
+                    }
+                    // A side chat copied at node 4.
+                    Some("events") => {
+                        json!({"events": [{"event": "forked", "data": {"checkpoint": 4}}]})
+                    }
+                    _ => json!({}),
+                }
+            })
+        };
+        let written = |kept: &Related| -> Vec<(String, Value, Value)> {
+            (kept.lock().unwrap().iter())
+                .map(|r| {
+                    (
+                        r["kind"].as_str().unwrap().to_owned(),
+                        r["node"].clone(),
+                        r["body"]["id"].clone(),
+                    )
+                })
+                .collect()
+        };
+        let kept = Related::default();
+        let client = daemon(kept.clone()).await;
+        let lead = json!({"name": "calc.add", "bot_id": 10});
+        assert!(margin::backfill_bot(&client, &lead).await);
+        let all = written(&kept);
+        // Ready at its first entry, which a fork made at any point holds.
+        assert_eq!(
+            all,
+            [
+                (margin::RELATED.to_owned(), json!(1), json!("kept")),
+                (margin::CLOSED_KIND.to_owned(), json!(1), json!("kept")),
+                (margin::RELATED.to_owned(), json!(6), json!("kept")),
+                (margin::READY.to_owned(), json!(1), json!(null)),
+            ]
+        );
+        // Written already: nothing twice.
+        assert!(margin::backfill_bot(&client, &lead).await);
+        assert_eq!(written(&kept), all);
+        let mut window = margin::Margin::default();
+        let read = margin::relations(&client, "calc.add", None).await.unwrap();
+        assert_eq!(window.bring(read), Some(Some("kept".into())));
+        let note = window.note("kept").unwrap();
+        assert_eq!(note.body, margin::Body::Markdown("back".into()));
+        assert!(window.note("never").is_none());
+        // A side chat made before relations starts at its copy: none of
+        // its source's notes.
+        let side = json!({"name": "calc.add.side-1a", "bot_id": 11, "created_by": "calc.add",
+            "expire_ms": 900_000});
+        let kept = Related::default();
+        let client = daemon(kept.clone()).await;
+        assert!(margin::backfill_bot(&client, &side).await);
+        assert_eq!(
+            written(&kept),
+            [
+                (margin::RELATED.to_owned(), json!(6), json!("kept")),
+                (margin::READY.to_owned(), json!(4), json!(null)),
+            ]
+        );
+    }
+
+    /// A script's steps the upgrade could not read leave the agent not
+    /// ready, to be written again, rather than ready without them.
+    #[tokio::test]
+    async fn a_margin_upgrade_that_cannot_read_a_script_s_steps_is_not_done() {
+        let kept = Related::default();
+        let client = relations_daemon(kept.clone(), Arc::default(), |asked| {
+            match asked["op"].as_str() {
+                Some("history_nodes") if asked["min_node"] == 1 => json!({"nodes": [{"node": 1}]}),
+                Some("history_nodes") => json!({"nodes": []}),
+                Some("history_items") => json!({"items": [{"node": 1, "stepped": ["e1"],
+                "item": {"type": "function_call_output", "call_id": "e1", "output": "ok"}}]}),
+                Some("step_calls") => json!({"error": "daemon_unavailable"}),
+                _ => json!({}),
             }
-            Some("history_items") => json!({"items": (asked["nodes"].as_array().unwrap().iter())
-                .map(|node| json!({"node": node, "item": item(node.as_i64().unwrap())}))
-                .collect::<Vec<_>>()}),
-            _ => json!({}),
         })
         .await;
-        let store = std::env::temp_dir().join(unique("together-store"));
-        std::fs::create_dir_all(&store).unwrap();
-        let key = reactions::key(&std::fs::canonicalize(&store).unwrap(), 10);
-        let answer = |call: &'static str, id: &'static str| {
-            let note = json!({"kind": "pinned", "id": id, "markdown": "-"});
-            let (client, store) = (client.clone(), store.clone());
-            async move { margin::answer(&client, &store, "calc.add", (call, &note)).await }
-        };
-        // The first made takes the sixth place, whichever is answered first.
-        assert!(
-            answer("c12", "n12")
-                .await
-                .is_err_and(|(code, _)| code == "margin_full")
-        );
-        assert_eq!(answer("c11", "n11").await, Ok("In the margin.".into()));
-        assert!(
-            answer("c12", "n12")
-                .await
-                .is_err_and(|(code, _)| code == "margin_full")
-        );
-        // A removal not answered yet makes no room: it may yet fail.
-        assert!(
-            answer("c14", "n14")
-                .await
-                .is_err_and(|(code, _)| code == "margin_full")
-        );
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".agent/sonny/margin");
-        let _ = std::fs::remove_file(home.join(format!("{key}.answered.json")));
-        let _ = std::fs::remove_dir_all(&store);
+        let lead = json!({"name": "calc.add", "bot_id": 10});
+        assert!(!margin::backfill_bot(&client, &lead).await);
+        assert!(kept.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_note_put_up_again_as_it_stands_neither_opens_nor_scrolls_the_margin() {
-        let mut app = app(daemon_with(json!([])).await);
+        let kept = Related::default();
+        let mut app = relations_app(&kept).await;
         let margin = |app: &App| app.pane.as_ref().is_some_and(pane::Pane::is_margin);
         let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
-        app.note_call("m1", &post, Some(1), Some(100));
+        heard(&mut app, &kept, 1, "m1", &post).await;
         app.margin_back();
         assert!(margin(&app) && app.margin_focus.is_some());
         app.margin_focus = None;
@@ -48629,14 +48749,12 @@ mod tests {
         // where any change opens it again.
         app.close_pane(true);
         let changes = app.margin.changes();
-        app.note_call("m2", &post, Some(2), Some(200));
+        heard(&mut app, &kept, 2, "m2", &post).await;
         app.margin_back();
         assert!(!margin(&app) && app.margin.closed());
         assert_eq!((app.margin_focus, app.margin.changes()), (None, changes));
-        let note = app.margin.note("repro").unwrap();
-        assert_eq!((note.turn, note.written), (None, Some(100)));
         let changed = json!({"kind": "pinned", "id": "repro", "markdown": "x."});
-        app.note_call("m3", &changed, Some(3), Some(300));
+        heard(&mut app, &kept, 3, "m3", &changed).await;
         app.margin_back();
         assert!(margin(&app) && app.margin_focus.is_some());
     }
@@ -48649,14 +48767,14 @@ mod tests {
         app.margin_back();
         assert!(!margin(&app));
         let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
-        app.margin.apply("m1", &post, None, None, None);
+        app.margin.apply("m1", None, &post, None, None);
         app.margin_back();
         assert!(margin(&app));
         // Its last note taken away, it stays, as one opened empty does.
         app.margin.apply(
             "m2",
-            &json!({"id": "repro", "remove": true}),
             None,
+            &json!({"id": "repro", "remove": true}),
             None,
             None,
         );
@@ -48666,7 +48784,7 @@ mod tests {
         app.close_pane(true);
         app.margin_back();
         assert!(!margin(&app) && app.margin.closed());
-        app.margin.apply("m3", &post, None, None, None);
+        app.margin.apply("m3", None, &post, None, None);
         app.margin_back();
         assert!(margin(&app) && !app.margin.closed());
         // Under what is open, to go back to; emptied there, it is still
@@ -48676,13 +48794,13 @@ mod tests {
         app.close_pane(true);
         app.open_pane(pane::Pane::card("status", STATUS_KEYS));
         let change = json!({"kind": "pinned", "id": "repro", "markdown": "y"});
-        app.margin.apply("m4", &change, None, None, None);
+        app.margin.apply("m4", None, &change, None, None);
         app.margin_back();
         assert!(app.under.is_some() && app.pane.as_ref().unwrap().over);
         app.margin.apply(
             "m5",
-            &json!({"id": "repro", "remove": true}),
             None,
+            &json!({"id": "repro", "remove": true}),
             None,
             None,
         );
@@ -48692,7 +48810,7 @@ mod tests {
         // Unless closed: a note leaves it closed until /margin.
         app.margin_opens = MarginOpens::UnlessClosed;
         app.close_pane(true);
-        app.margin.apply("m6", &post, None, None, None);
+        app.margin.apply("m6", None, &post, None, None);
         app.margin_back();
         assert!(!margin(&app) && app.margin.closed());
         app.toggle_margin();
@@ -48701,13 +48819,13 @@ mod tests {
         app.margin_opens = MarginOpens::Never;
         app.pane = None;
         app.pane_keys = false;
-        app.margin.apply("m7", &change, None, None, None);
+        app.margin.apply("m7", None, &change, None, None);
         app.margin_back();
         assert!(!margin(&app) && !app.margin.closed());
         app.toggle_margin();
         assert!(margin(&app) && app.pane_keys);
         app.pane_keys = false;
-        app.margin.apply("m8", &post, None, None, None);
+        app.margin.apply("m8", None, &post, None, None);
         app.margin_back();
         assert!(margin(&app));
     }
@@ -48716,7 +48834,7 @@ mod tests {
     async fn what_opens_lays_over_the_margin_and_esc_steps_back_to_it() {
         let mut app = app(daemon_with(json!([])).await);
         let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
-        app.margin.apply("m1", &post, None, None, None);
+        app.margin.apply("m1", None, &post, None, None);
         app.margin_back();
         assert!(app.pane.as_ref().is_some_and(pane::Pane::is_margin));
         app.open_pane(pane::Pane::card("status", STATUS_KEYS));
@@ -48808,7 +48926,7 @@ mod tests {
     async fn back_from_what_is_over_the_margin_is_the_margin_and_forward_lays_it_over_again() {
         let mut app = app(daemon_with(json!([])).await);
         let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
-        app.margin.apply("m1", &post, None, None, None);
+        app.margin.apply("m1", None, &post, None, None);
         app.margin_back();
         app.open_pane(pane::Pane::card("status", STATUS_KEYS));
         assert!(app.step_pane(true));
@@ -48827,7 +48945,7 @@ mod tests {
         std::fs::write(dir.join("a.md"), "# A\n").unwrap();
         let mut app = app(daemon_with(json!([])).await);
         let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
-        app.margin.apply("m1", &post, None, None, None);
+        app.margin.apply("m1", None, &post, None, None);
         app.margin_back();
         app.follow(&format!("file://{}", dir.join("a.md").display()));
         assert!(app.pane.as_ref().is_some_and(|p| !p.is_margin() && p.over));
@@ -48838,14 +48956,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_note_the_margin_cannot_show_is_drawn_where_it_was_put() {
-        let mut app = app(daemon_with(json!([])).await);
+        let kept = Related::default();
+        let mut app = relations_app(&kept).await;
         app.any_history = true;
         let call = |id: &str, arguments: Value| json!({"call_id": id, "name": "margin", "arguments": arguments.to_string()});
         let post = json!({"kind": "pinned", "id": "routing", "title": "Routing today", "markdown": "a to b"});
-        app.daemon(turn_event("tool_started", 3, call("m1", post)))
+        app.daemon(turn_event("tool_started", 3, call("m1", post.clone())))
             .await;
         app.daemon(turn_event("tool_completed", 3, json!({"call_id": "m1"})))
             .await;
+        heard(&mut app, &kept, 3, "m1", &post).await;
         app.flush();
         app.commit(vec![Line::from("after")]);
         app.flush();
@@ -48860,10 +48980,11 @@ mod tests {
         assert_eq!(texts(&app)[..], ["✎ Routing today", "a to b", "after"]);
         // Changed, it changes there.
         let update = json!({"kind": "pinned", "id": "routing", "markdown": "a to c"});
-        app.daemon(turn_event("tool_started", 3, call("m2", update)))
+        app.daemon(turn_event("tool_started", 3, call("m2", update.clone())))
             .await;
         app.daemon(turn_event("tool_completed", 3, json!({"call_id": "m2"})))
             .await;
+        heard(&mut app, &kept, 3, "m2", &update).await;
         app.fold_notes(false);
         assert_eq!(texts(&app)[..], ["✎ Routing today", "a to c", "after"]);
         // With room for the margin, its marker alone again.
@@ -48875,10 +48996,11 @@ mod tests {
         // Retitled, as a task's note read for the first time is, its
         // marker says so.
         let retitle = json!({"kind": "pinned", "id": "routing", "title": "Routing now", "markdown": "a to c"});
-        app.daemon(turn_event("tool_started", 3, call("m3", retitle)))
+        app.daemon(turn_event("tool_started", 3, call("m3", retitle.clone())))
             .await;
         app.daemon(turn_event("tool_completed", 3, json!({"call_id": "m3"})))
             .await;
+        heard(&mut app, &kept, 3, "m3", &retitle).await;
         app.fold_notes(true);
         assert_eq!(texts(&app)[..], ["✎ Routing now · in the margin", "after"]);
         // Closed, out again; taken away, by a × or the agent, gone from
@@ -48887,7 +49009,7 @@ mod tests {
         assert_eq!(texts(&app).len(), 3);
         let link = Some("sonny:note/routing".to_owned());
         assert!(app.screen.links().contains(&link));
-        app.margin.remove("routing", None);
+        app.margin.remove("routing");
         app.fold_notes(false);
         assert_eq!(texts(&app)[..], ["after"]);
         app.fold_notes(true);
@@ -49394,7 +49516,7 @@ mod tests {
     async fn the_margin_shows_by_itself_only_where_the_conversation_keeps_its_width() {
         let mut app = app(daemon_with(json!([])).await);
         let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
-        app.margin.apply("m1", &post, None, None, None);
+        app.margin.apply("m1", None, &post, None, None);
         app.margin_back();
         let (chat, margin) = app.split(Rect::new(0, 0, 170, 40));
         // The conversation's 100 two columns in, a gutter each side of the
@@ -49441,372 +49563,252 @@ mod tests {
         assert_eq!(chat.width, 126);
     }
 
-    #[tokio::test]
-    async fn a_note_taken_away_in_another_window_goes_from_this_one() {
-        let told = margin::closed_message("repro");
-        let client = daemon_answering(move |_| {
-            json!({"items": [{"node": 7, "item": {"type": "message", "role": "user",
-                "content": [{"type": "input_text", "text": told}]}}]})
-        })
-        .await;
-        let mut app = app(client);
-        let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
-        app.margin.apply("m1", &post, None, None, None);
-        app.daemon(turn_event("steered", 4, json!({"node": 7})))
-            .await;
-        assert!(app.margin.note("repro").is_none());
-        // Not drawn as the person's words.
-        assert!(
-            app.pending
-                .iter()
-                .all(|l| !l.to_string().contains("margin note"))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_replayed_note_call_that_never_ran_leaves_the_margin_as_it_was() {
-        let call = |id: &str, arguments: Value| {
-            json!({"type": "function_call", "call_id": id, "name": "margin",
-                   "arguments": arguments.to_string()})
-        };
-        let denied = r#"{"error":"approval_denied","detail":"no"}"#;
-        let items = json!({
-            "1": call("m1", json!({"kind": "pinned", "id": "kept", "title": "Kept", "markdown": "x"})),
-            "2": {"type": "function_call_output", "call_id": "m1", "output": "In the margin."},
-            "3": call("m2", json!({"id": "kept", "remove": true})),
-            "4": {"type": "function_call_output", "call_id": "m2", "output": denied},
-            "5": call("m3", json!({"kind": "pinned", "id": "never", "title": "Never", "markdown": "y"})),
-            "6": {"type": "function_call_output", "call_id": "m3", "output": denied},
-        });
-        let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("history_nodes") => json!({
-                "nodes": (1..=6).rev().map(|node| json!({"node": node})).collect::<Vec<_>>(),
-                "next_from": null,
-            }),
-            _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
-                .map(|node| json!({"node": node, "item": items[node.to_string()]}))
-                .collect::<Vec<_>>()}),
-        })
-        .await;
-        let mut app = app(client);
-        app.history().await;
-        assert!(app.margin.note("kept").is_some());
-        assert!(app.margin.note("never").is_none());
-    }
-
-    /// The margin's catch-up, read beside the window, landed.
+    /// The window's margin read beside it, landed.
     async fn margin_landed(app: &mut App) {
-        while app.margin_behind.is_some() {
+        while app.margin_reading.is_some() {
             tokio::time::sleep(Duration::from_millis(2)).await;
             app.margin_in().await;
         }
     }
 
-    /// George 12-06: going to a lead whose history grew a lot since a
-    /// window last showed it froze the screen while the margin caught up.
-    /// The newest page draws without waiting on that read, its notes put
-    /// up as it draws; once the read is in they are done again after it,
-    /// so the page's own change to a note, newer than the catch-up's, is
-    /// the one that stays.
+    /// A window on a stand-in daemon keeping `kept`, its margin read once.
+    async fn relations_app(kept: &Related) -> App {
+        put(kept, margin::READY, 1, "", json!(null));
+        let mut app = app(relations_daemon(kept.clone(), Arc::default(), |_| json!({})).await);
+        app.margin_bring();
+        margin_landed(&mut app).await;
+        app
+    }
+
+    /// The `margin` call `call` at `node` taken, as its relation tells
+    /// `app`'s window.
+    async fn heard(app: &mut App, kept: &Related, node: i64, call: &str, arguments: &Value) {
+        put(kept, margin::RELATED, node, call, arguments.clone());
+        let relation = kept.lock().unwrap().last().unwrap().clone();
+        app.daemon(json!({"event": "related", "bot": "b", "data": relation}))
+            .await;
+        margin_landed(app).await;
+    }
+
+    /// George 12-07: the margin keeps its own state as relations, so a
+    /// window opening a lead reads only what changed since it last
+    /// looked, never the history, however long the lead ran since.
     #[tokio::test]
-    async fn the_page_draws_before_the_margin_catches_up_and_its_notes_stay_newest() {
-        let call = |id: &str, markdown: &str| {
-            json!({"type": "function_call", "call_id": id, "name": "margin",
-                "arguments": json!({"kind": "pinned", "id": "kept", "markdown": markdown}).to_string()})
+    async fn the_margin_is_brought_up_from_its_relations_beside_the_window() {
+        let (kept, ops) = (Related::default(), Arc::default());
+        put(&kept, margin::READY, 1, "", json!(null));
+        put(&kept, margin::RELATED, 2, "c1", pinned("kept"));
+        put(&kept, margin::RELATED, 2, "c2", pinned("gone"));
+        let history = |_: &Value| {
+            json!({"nodes": [{"node": 9}], "items": [{"node": 9,
+            "item": {"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Done."}]}}]})
         };
-        let ran = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "In the margin."});
-        let told = margin::closed_message("gone");
-        let items = json!({
-            "3": call("c3", "before the page"),
-            "4": ran("c3"),
-            "5": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": told}]},
-            "9": call("c9", "on the page"),
-            "10": ran("c9"),
-        });
-        let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("history_nodes") if asked["min_node"].is_null() => json!({
-                "nodes": [{"node": 10}, {"node": 9}], "next_from": 8,
-            }),
-            Some("history_nodes") => {
-                json!({"nodes": (3..=8).rev().map(|node| json!({"node": node})).collect::<Vec<_>>(),
-                    "next_from": null})
-            }
-            _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
-                .map(|node| json!({"node": node, "item": items.get(node.to_string())
-                    .cloned().unwrap_or(json!({"type": "reasoning"}))}))
-                .collect::<Vec<_>>()}),
-        })
-        .await;
+        let client = relations_daemon(kept.clone(), Arc::clone(&ops), history).await;
         let mut app = app(client);
-        let post = |id: &str| json!({"kind": "pinned", "id": id, "title": id, "markdown": "old"});
-        app.margin.apply("c1", &post("kept"), None, None, None);
-        app.margin.apply("c2", &post("gone"), None, None, None);
-        app.margin.advance(2);
-        // The newest page read with the agent, as a window opens.
-        let page = read_conversation(&app.client, "b", 0, false).await.unwrap();
-        app.draw_since(page).await;
-        // Drawn, with the page's note, before the read is in.
-        assert!(app.margin_behind.is_some());
-        let body = |app: &App| app.margin.note("kept").map(|note| note.body.clone());
-        assert_eq!(
-            body(&app),
-            Some(margin::Body::Markdown("on the page".into()))
-        );
-        assert!(app.margin.note("gone").is_some());
-        assert_eq!(app.margin.through(), Some(2));
+        app.history().await;
         margin_landed(&mut app).await;
-        assert_eq!(
-            body(&app),
-            Some(margin::Body::Markdown("on the page".into()))
+        assert!(app.margin.note("kept").is_some() && app.margin.note("gone").is_some());
+        // Changed, and one taken away, while no window showed it.
+        put(
+            &kept,
+            margin::RELATED,
+            5,
+            "c5",
+            json!({"kind": "pinned", "id": "kept", "markdown": "new"}),
         );
+        put(&kept, margin::CLOSED_KIND, 2, "c2", json!({"id": "gone"}));
+        ops.lock().unwrap().clear();
+        app.history().await;
+        margin_landed(&mut app).await;
+        let note = app.margin.note("kept").unwrap();
+        assert_eq!(note.body, margin::Body::Markdown("new".into()));
         assert!(app.margin.note("gone").is_none());
-        assert_eq!(app.margin.through(), Some(10));
+        assert_eq!(app.margin.cursor(), Some(5));
+        // The page drawn is the only history read.
+        let ops = ops.lock().unwrap();
+        assert_eq!(
+            ops.iter()
+                .filter(|op| op.starts_with("history_nodes"))
+                .count(),
+            1,
+            "{ops:?}"
+        );
     }
 
-    /// A note the person takes away while the margin catches up stays
-    /// away, though the catch-up read an older change to it.
+    /// An empty margin costs a window one short read and no history.
     #[tokio::test]
-    async fn a_note_taken_away_while_the_margin_catches_up_stays_away() {
-        let items = json!({
-            "3": {"type": "function_call", "call_id": "c3", "name": "margin",
-                "arguments": json!({"kind": "pinned", "id": "kept", "markdown": "before the page"}).to_string()},
-            "4": {"type": "function_call_output", "call_id": "c3", "output": "In the margin."},
-            "9": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
-        });
-        let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("history_nodes") if asked["min_node"].is_null() => {
-                json!({"nodes": [{"node": 9}], "next_from": 8})
-            }
-            Some("history_nodes") => {
-                json!({"nodes": (3..=8).rev().map(|node| json!({"node": node})).collect::<Vec<_>>(),
-                    "next_from": null})
-            }
-            _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
-                .map(|node| json!({"node": node, "item": items.get(node.to_string())
-                    .cloned().unwrap_or(json!({"type": "reasoning"}))}))
-                .collect::<Vec<_>>()}),
-        })
-        .await;
+    async fn an_empty_margin_reads_no_history() {
+        let (kept, ops) = (Related::default(), Arc::default());
+        put(&kept, margin::READY, 1, "", json!(null));
+        let client = relations_daemon(kept, Arc::clone(&ops), |_| json!({})).await;
         let mut app = app(client);
-        let post = json!({"kind": "pinned", "id": "kept", "title": "kept", "markdown": "old"});
-        app.margin.apply("c1", &post, None, None, None);
-        app.margin.advance(2);
-        let page = read_conversation(&app.client, "b", 0, false).await.unwrap();
-        app.draw_since(page).await;
-        assert!(app.margin_behind.is_some());
-        // Taken away here, the agent told, before the read is in.
-        let (sent, closed) = tokio::sync::oneshot::channel();
-        sent.send(Wrote::NoteClosed("kept".into(), None)).ok();
-        app.writes.push_back(closed);
-        app.wrote();
-        assert!(app.margin.note("kept").is_none());
+        app.margin_bring();
         margin_landed(&mut app).await;
-        assert!(app.margin.note("kept").is_none());
-        assert_eq!(app.margin.through(), Some(9));
+        assert!(app.margin.notes().is_empty());
+        assert_eq!(*ops.lock().unwrap(), ["relations"]);
     }
 
-    /// A note the page put up counts once: done again when the catch-up
-    /// lands, with nothing changed in the gap, a closed margin stays closed.
+    /// A note put up, changed or taken away while this window is open,
+    /// by the agent or the person in another window, shows here as its
+    /// relation is written; another agent sending the words a close
+    /// sends takes nothing away.
     #[tokio::test]
-    async fn a_page_note_done_again_after_the_catch_up_is_not_counted_new() {
-        let items = json!({
-            "9": {"type": "function_call", "call_id": "c9", "name": "margin",
-                "arguments": json!({"kind": "pinned", "id": "kept", "markdown": "on the page"}).to_string()},
-            "10": {"type": "function_call_output", "call_id": "c9", "output": "In the margin."},
-        });
-        let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("history_nodes") if asked["min_node"].is_null() => json!({
-                "nodes": [{"node": 10}, {"node": 9}], "next_from": 8,
-            }),
-            Some("history_nodes") => {
-                json!({"nodes": (3..=8).rev().map(|node| json!({"node": node})).collect::<Vec<_>>(),
-                    "next_from": null})
-            }
-            _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
-                .map(|node| json!({"node": node, "item": items.get(node.to_string())
-                    .cloned().unwrap_or(json!({"type": "reasoning"}))}))
-                .collect::<Vec<_>>()}),
-        })
-        .await;
+    async fn a_note_changed_or_taken_away_elsewhere_shows_here_and_words_take_nothing() {
+        let (kept, ops) = (Related::default(), Arc::default());
+        put(&kept, margin::READY, 1, "", json!(null));
+        let client = relations_daemon(kept.clone(), ops, |_| json!({})).await;
         let mut app = app(client);
-        app.margin.advance(2);
-        let page = read_conversation(&app.client, "b", 0, false).await.unwrap();
-        app.draw_since(page).await;
-        assert!(app.margin_behind.is_some());
-        let posted = app.margin.posted();
-        margin_landed(&mut app).await;
-        assert_eq!(app.margin.posted(), posted);
-        assert!(app.margin.note("kept").is_some());
-    }
-
-    /// Scrolled into older history while the margin catches up, a close
-    /// the catch-up reads, or one the margin held already, is not done
-    /// again once it lands: the note put up again after it would go.
-    #[tokio::test]
-    async fn an_older_close_drawn_while_the_margin_catches_up_is_not_done_again() {
-        let client =
-            daemon_answering(|_| json!({"nodes": [], "items": [], "next_from": null})).await;
-        let mut app = app(client);
-        app.margin.advance(2);
-        app.margin_beside(2, 9);
-        for node in [1, 5] {
-            assert!(app.note_closed(node, &margin::closed_message("n")));
-        }
-        assert!(app.margin_behind.as_ref().unwrap().held.is_empty());
-        // One on the page, or newer, is done again.
-        assert!(app.note_closed(9, &margin::closed_message("n")));
-        assert_eq!(app.margin_behind.as_ref().unwrap().held.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn the_margin_catches_up_on_what_changed_past_the_page_drawn() {
-        let call = |id: &str, arguments: Value| {
-            json!({"type": "function_call", "call_id": id, "name": "margin",
-                   "arguments": arguments.to_string()})
+        let related = |kept: &Related| {
+            let relation = kept.lock().unwrap().last().unwrap().clone();
+            json!({"event": "related", "bot": "b", "data": relation})
         };
-        let told = margin::closed_message("gone");
-        let items = json!({
-            "3": call("c5", json!({"kind": "pinned", "id": "kept", "markdown": "new"})),
-            "4": {"type": "function_call_output", "call_id": "c5", "output": "In the margin."},
-            "5": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": told}]},
-            "9": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
-            "10": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Still done."}]},
-        });
-        let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            // The newest page; then, asked from where it starts, the rest
-            // since the margin was brought up to node 2.
-            Some("history_nodes") if asked["min_node"].is_null() => json!({
-                "nodes": [{"node": 10}, {"node": 9}], "next_from": 8,
-            }),
-            Some("history_nodes") => {
-                assert_eq!(asked["min_node"], 3);
-                assert_eq!(asked["from"], 8);
-                json!({"nodes": (3..=8).rev().map(|node| json!({"node": node})).collect::<Vec<_>>(),
-                    "next_from": null})
-            }
-            _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
-                .map(|node| json!({"node": node, "item": items.get(node.to_string())
-                    .cloned().unwrap_or(json!({"type": "reasoning"}))}))
-                .collect::<Vec<_>>()}),
-        })
-        .await;
-        let mut app = app(client);
-        let post = |id: &str| json!({"kind": "pinned", "id": id, "title": id, "markdown": "old"});
-        app.margin.apply("c1", &post("kept"), None, None, None);
-        app.margin.apply("c2", &post("gone"), None, None, None);
-        app.margin.advance(2);
-        app.history().await;
+        put(&kept, margin::RELATED, 2, "c1", pinned("repro"));
+        app.daemon(related(&kept)).await;
         margin_landed(&mut app).await;
-        let kept = app.margin.note("kept").expect("kept");
-        assert_eq!(kept.body, margin::Body::Markdown("new".into()));
-        assert!(app.margin.note("gone").is_none());
-        assert_eq!(app.margin.through(), Some(10));
-    }
-
-    #[tokio::test]
-    async fn a_note_whose_call_is_past_the_page_and_its_output_on_it_is_kept() {
-        let call = json!({"type": "function_call", "call_id": "c8", "name": "margin",
-            "arguments": json!({"kind": "pinned", "id": "plan", "title": "Plan", "markdown": "x"}).to_string()});
-        let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("history_nodes") if asked["min_node"].is_null() => json!({
-                "nodes": [{"node": 9}], "next_from": 8,
-            }),
-            Some("history_nodes") => json!({"nodes": [{"node": 8}], "next_from": null}),
-            _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
-                .map(|node| json!({"node": node, "item": match node.as_i64() {
-                    Some(8) => call.clone(),
-                    _ => json!({"type": "function_call_output", "call_id": "c8", "output": "In the margin."}),
-                }}))
-                .collect::<Vec<_>>()}),
-        })
-        .await;
-        let mut app = app(client);
-        app.margin.advance(2);
-        app.history().await;
-        margin_landed(&mut app).await;
-        assert!(app.margin.note("plan").is_some());
-        assert_eq!(app.margin.through(), Some(9));
-    }
-
-    #[tokio::test]
-    async fn a_margin_whose_catch_up_fell_short_stays_where_it_was() {
-        let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("history_nodes") if asked["min_node"].is_null() => json!({
-                "nodes": [{"node": 9}], "next_from": 8,
-            }),
-            Some("history_nodes") => json!({"error": "bot_busy", "detail": "busy"}),
-            _ => json!({"items": [{"node": 9, "item": {"type": "message", "role": "assistant",
-                "content": [{"type": "output_text", "text": "Done."}]}}]}),
-        })
-        .await;
-        let mut app = app(client);
-        app.margin.advance(2);
-        app.history().await;
-        margin_landed(&mut app).await;
-        // What it missed is read again next time.
-        assert_eq!(app.margin.through(), Some(2));
-    }
-
-    #[tokio::test]
-    async fn a_note_taken_away_here_and_put_back_stays_on_a_repaint() {
-        let told = margin::closed_message("repro");
-        let landed = told.clone();
-        let call = json!({"type": "function_call", "call_id": "c9", "name": "margin",
-            "arguments": json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "again"}).to_string()});
-        let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("history_nodes") => json!({
-                "nodes": [{"node": 9}, {"node": 8}, {"node": 7}], "next_from": null,
-            }),
-            _ => json!({"items": asked["nodes"].as_array().into_iter().flatten()
-                .map(|node| json!({"node": node, "item": match node.as_i64() {
-                    Some(7) => json!({"type": "message", "role": "user",
-                        "content": [{"type": "input_text", "text": landed}]}),
-                    Some(8) => call.clone(),
-                    _ => json!({"type": "function_call_output", "call_id": "c9", "output": "In the margin."}),
-                }}))
-                .collect::<Vec<_>>()}),
-        })
-        .await;
-        let mut app = app(client);
-        let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
-        app.margin.apply("c1", &post, None, None, None);
-        // Taken away here; its message lands in a turn already running,
-        // after which the agent puts the note back.
-        app.margin.remove("repro", None);
-        app.closing.insert("repro".into());
-        assert!(app.note_closed(7, &told));
-        let again = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "again"});
-        app.margin.apply("c9", &again, None, None, None);
-        app.history().await;
         assert!(app.margin.note("repro").is_some());
+        // Words that read as a close, from someone other than Sonny.
+        let told = margin::closed_message("repro");
+        app.daemon(turn_event("steered", 4, json!({"node": 7, "text": told})))
+            .await;
+        margin_landed(&mut app).await;
+        assert!(app.margin.note("repro").is_some());
+        // Taken away in another window.
+        put(&kept, margin::CLOSED_KIND, 2, "c1", json!({"id": "repro"}));
+        app.daemon(related(&kept)).await;
+        margin_landed(&mut app).await;
+        assert!(app.margin.note("repro").is_none());
     }
 
     #[tokio::test]
-    async fn taking_a_note_away_tells_the_agent_which_with_its_next_call() {
+    async fn a_margin_read_short_stays_where_it_was() {
+        let client = daemon_answering(|_| json!({"error": "bot_busy", "detail": "busy"})).await;
+        let mut app = app(client);
+        app.margin.apply("c1", Some(1), &pinned("kept"), None, None);
+        app.margin_bring();
+        margin_landed(&mut app).await;
+        assert!(app.margin.note("kept").is_some());
+        assert_eq!(app.margin.cursor(), None);
+    }
+
+    /// A note a script put up, too long for its relation, is read from
+    /// the steps its call ran, as the agent that ran them, or, that agent
+    /// deleted, where this one's history answered the script; while the
+    /// read fails, the margin stays where it was.
+    #[tokio::test]
+    async fn a_long_note_a_script_put_up_is_read_from_its_step() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let (kept, ops) = (Related::default(), Arc::default());
+        put(&kept, margin::READY, 1, "", json!(null));
+        put(&kept, margin::RELATED, 4, "e1/s2", json!({"cut": true}));
+        kept.lock().unwrap()[1]["by"] = json!({"from": {"bot": "calc", "turn": 7}});
+        let long = json!({"kind": "pinned", "id": "long", "markdown": "x".repeat(3000)});
+        // Unreachable, read as the agent that ran it, or that agent gone.
+        let (unreachable, ran, gone) = (0, 1, 2);
+        let state = Arc::new(AtomicU8::new(unreachable));
+        let now = state.clone();
+        let client = relations_daemon(kept, ops, move |asked| {
+            let now = now.load(Ordering::SeqCst);
+            let steps = json!({"steps": [
+                {"id": 1, "call_id": "e1/s1", "name": margin::TOOL, "arguments": pinned("other").to_string()},
+                {"id": 2, "call_id": "e1/s2", "name": margin::TOOL, "arguments": long.to_string()}]});
+            match asked["op"].as_str() {
+                _ if now == unreachable => json!({"error": "daemon_unavailable"}),
+                Some("step_calls") if now == ran => {
+                    assert_eq!((&asked["bot"], &asked["turn"], &asked["call_id"]),
+                        (&json!("calc"), &json!(7), &json!("e1")));
+                    steps
+                }
+                Some("step_calls") if asked["turn"] == 7 => json!({"error": "bot_not_found"}),
+                Some("step_calls") => {
+                    // Where this agent's history answered the script.
+                    assert_eq!((&asked["bot"], &asked["node"]), (&json!("calc.fork"), &json!(6)));
+                    steps
+                }
+                Some("history_nodes") => {
+                    assert_eq!(asked["min_node"], 5);
+                    json!({"nodes": [{"node": 6}, {"node": 5}]})
+                }
+                Some("history_items") => json!({"items": [
+                    {"node": 5, "item": {"type": "message", "role": "user", "content": []}},
+                    {"node": 6, "stepped": ["e1"], "item": {"type": "function_call_output", "call_id": "e1", "output": "ok"}}]}),
+                _ => json!({}),
+            }
+        })
+        .await;
+        assert!(
+            margin::relations(&client, "calc.fork", None)
+                .await
+                .is_none()
+        );
+        for way in [ran, gone] {
+            state.store(way, Ordering::SeqCst);
+            let read = margin::relations(&client, "calc.fork", None).await.unwrap();
+            let mut margin = margin::Margin::default();
+            assert_eq!(margin.bring(read), Some(Some("long".into())));
+            assert!(matches!(&margin.note("long").unwrap().body,
+                margin::Body::Markdown(text) if text.starts_with("xxx")));
+            assert!(margin.note("other").is_none());
+        }
+    }
+
+    /// The person's close is the margin's own relation, written at once;
+    /// the agent is told with its next call.
+    #[tokio::test]
+    async fn taking_a_note_away_writes_it_at_once_and_tells_the_agent_which() {
+        let (kept, ops) = (Related::default(), Arc::default());
+        put(&kept, margin::READY, 1, "", json!(null));
+        put(&kept, margin::RELATED, 2, "m1", pinned("repro"));
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
-        let client = daemon_answering(move |asked| {
-            if asked["op"] == "submit" {
-                seen.lock().unwrap().push(asked.clone());
-            }
+        let client = relations_daemon(kept.clone(), ops, move |asked| {
+            seen.lock().unwrap().push(asked.clone());
             json!({"message": 12, "turn": 12})
         })
         .await;
         let mut app = app(client);
-        let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
-        app.margin.apply("m1", &post, None, None, None);
+        app.margin_bring();
+        margin_landed(&mut app).await;
         app.follow("sonny:close/repro");
         for what in std::mem::take(&mut app.pressed) {
             app.press(&what).await;
         }
         app.beside_done().await;
         assert!(app.margin.note("repro").is_none());
-        let sent = sent.lock().unwrap();
-        assert_eq!(sent[0]["delivery"], "attach");
-        let told = sent[0]["prompt"].as_str().unwrap();
+        let close = kept.lock().unwrap().last().unwrap().clone();
+        assert_eq!(close["kind"], margin::CLOSED_KIND);
+        assert_eq!(
+            (close["node"].as_i64(), close["call_id"].as_str()),
+            (Some(2), Some("m1"))
+        );
+        let submit = sent.lock().unwrap()[0].clone();
+        assert_eq!(submit["delivery"], "attach");
+        let told = submit["prompt"].as_str().unwrap();
         assert_eq!(margin::closed(told), Some("repro"));
-        assert_eq!(sent[0]["origin"], "margin");
+        assert_eq!(submit["origin"], "margin");
         assert!(quiet_message(told));
+        // Kept away until the window reads its close back.
+        app.margin
+            .apply("m1", Some(2), &pinned("repro"), None, None);
+        app.closing.insert("repro".into());
+        app.margin_bring();
+        margin_landed(&mut app).await;
+        assert!(app.margin.note("repro").is_none() && app.closing.is_empty());
+        // Put back by the agent after, it shows.
+        put(&kept, margin::RELATED, 9, "m9", pinned("repro"));
+        app.margin_bring();
+        margin_landed(&mut app).await;
+        assert!(app.margin.note("repro").is_some());
+        // Its close read back, and the note put back, before its write
+        // answers: the answer keeps nothing away.
+        put(&kept, margin::CLOSED_KIND, 9, "m9", json!({"id": "repro"}));
+        let close = kept.lock().unwrap().last().unwrap()["id"].as_i64();
+        put(&kept, margin::RELATED, 10, "m10", pinned("repro"));
+        app.margin_bring();
+        margin_landed(&mut app).await;
+        app.write(async move { Wrote::NoteClosed("repro".into(), close, None) });
+        app.beside_done().await;
+        assert!(app.margin.note("repro").is_some() && app.closing.is_empty());
     }
 
     /// A question drawn from a page read later, answered or closed on no
@@ -49915,7 +49917,7 @@ mod tests {
         let client = daemon_answering(|_| json!({"error": "bot_busy", "detail": "busy"})).await;
         let mut app = app(client);
         let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
-        app.margin.apply("m1", &post, None, None, None);
+        app.margin.apply("m1", None, &post, None, None);
         app.follow("sonny:close/repro");
         for what in std::mem::take(&mut app.pressed) {
             app.press(&what).await;
