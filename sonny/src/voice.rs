@@ -413,6 +413,9 @@ pub enum Came {
         id: String,
         name: String,
     },
+    /// Nova Sonic's next connection is opening to continue the talk: it
+    /// wants the agent's conversation as it stands.
+    Background,
     Error {
         code: String,
         detail: String,
@@ -441,6 +444,7 @@ fn came(frame: &Value) -> Option<Came> {
             id: field("id"),
             name: field("name"),
         },
+        "background" => Came::Background,
         "error" => Came::Error {
             code: field("code"),
             detail: field("detail"),
@@ -688,6 +692,9 @@ pub struct Voice {
     /// What the person typed to the agent, by the turn that takes it in
     /// and its message, told with that turn's reply.
     pub typed: Vec<(i64, i64, String)>,
+    /// The conversation is being read for the helper's next connection,
+    /// which asked for it as it stands.
+    pub renewing: bool,
     /// The `start` frame, until the window's conversation is read for it
     /// ([`Voice::begin`]), and the frames written meanwhile, which go
     /// after it.
@@ -826,6 +833,7 @@ impl Voice {
             waiting: Vec::new(),
             held: Vec::new(),
             typed: Vec::new(),
+            renewing: false,
             starting: None,
         }
     }
@@ -859,6 +867,12 @@ impl Voice {
     /// conversation as background, the talk going on.
     pub fn name(&mut self, name: &str, context: String) {
         self.write(json!({"type": "name", "name": name, "context": context}));
+    }
+
+    /// The agent's conversation as it stands, for the helper's next
+    /// connection, which asked for it.
+    pub fn background(&mut self, context: String) {
+        self.write(json!({"type": "background", "context": context}));
     }
 
     /// Text for the voice model, mid-session.

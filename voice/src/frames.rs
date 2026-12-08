@@ -46,6 +46,11 @@ pub enum FromWindow {
         #[serde(default)]
         context: String,
     },
+    /// The window's agent's conversation as it stands, asked for with
+    /// [`ToWindow::Background`].
+    Background {
+        context: String,
+    },
     Stop,
     #[serde(other)]
     Unknown,
@@ -159,6 +164,9 @@ pub enum ToWindow {
         name: String,
         input: Value,
     },
+    /// The next connection is opening to continue the talk: the window
+    /// sends its agent's conversation as it stands.
+    Background,
     Error {
         code: String,
         detail: String,
