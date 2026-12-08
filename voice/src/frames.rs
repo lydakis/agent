@@ -74,16 +74,16 @@ pub struct Start {
     pub tools: Vec<Tool>,
     /// Where the mic and speaker are: `"local"` on this machine.
     pub audio: Value,
-    /// The window's agent's recent conversation as background, told after
-    /// the instructions, as Codex tells its voice model its startup
-    /// context; empty when there is none.
+    /// The window's agent's recent conversation as background, Codex's
+    /// startup context: GPT-Live is told it after the instructions, as
+    /// Codex tells it, and Sonic as history; empty when there is none.
     #[serde(default)]
     pub context: String,
 }
 
 impl Start {
-    /// What the voice model is told before the talk: the instructions,
-    /// then the background, as Codex joins them.
+    /// GPT-Live's instructions: the instructions, then the background, as
+    /// Codex joins them.
     pub fn told(&self) -> String {
         match self.context.is_empty() {
             true => self.instructions.clone(),
