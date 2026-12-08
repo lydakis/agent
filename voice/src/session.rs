@@ -15,7 +15,9 @@
 //! it sends and never sending. Only what was said since the voice last
 //! sent goes with the background, as a transcript. A connection lost is
 //! replaced the same way: the window is asked again, and the replacement
-//! takes over once it has answered.
+//! takes over once it has answered. A call's result that comes in before
+//! a replacement takes over has the window asked again, so what the call
+//! sent is in what it is told.
 //!
 //! Text from the window that comes mid-switch waits for the new
 //! connection, and text that comes while Sonic answers, while its speech
@@ -123,6 +125,10 @@ pub struct Session {
     /// The window was asked for its agent's conversation as it stands, for
     /// the next connection, and has not yet answered.
     background_due: bool,
+    /// A call's result came in while the window read its agent's
+    /// conversation, which may then not hold what the call sent: it is
+    /// asked again once it answers.
+    background_stale: bool,
     /// The last three seconds of mic audio.
     replay: VecDeque<Vec<i16>>,
     /// Text from the window not yet sent: before the first connection,
@@ -184,6 +190,7 @@ impl Session {
             talk_bytes: 0,
             sent: false,
             background_due: false,
+            background_stale: false,
             replay: VecDeque::new(),
             queued: Vec::new(),
             held: Vec::new(),
@@ -277,9 +284,25 @@ impl Session {
     /// asked for its agent's conversation as it stands, which it takes
     /// over with.
     fn renew(&mut self) -> oneshot::Receiver<Result<Opened, Failure>> {
+        self.ask_background();
+        self.open()
+    }
+
+    /// The window asked for its agent's conversation as it stands.
+    fn ask_background(&mut self) {
         self.background_due = true;
         self.tell(ToWindow::Background);
-        self.open()
+    }
+
+    /// The window's answer, its agent's conversation, the next connection's
+    /// background; asked for again if a call's result came in meanwhile.
+    fn background(&mut self, context: String) {
+        self.start.context = context;
+        self.background_due = false;
+        self.trim();
+        if std::mem::take(&mut self.background_stale) {
+            self.ask_background();
+        }
     }
 
     /// Starts a connection: opened in the background, so the mic and the
@@ -498,9 +521,7 @@ impl Session {
                         // opening ahead, is opened now and takes over as a
                         // continuation does, at the first quiet moment.
                         FromWindow::Name { name, context } => {
-                            self.start.context = context;
-                            self.background_due = false;
-                            self.trim();
+                            self.background(context);
                             self.queued.push(crate::frames::window_line(&name));
                             if current.is_some() && next.is_none() && opening.is_none() {
                                 opening = Some(self.open());
@@ -508,13 +529,18 @@ impl Session {
                         }
                         // The agent's conversation as it stands, asked for as
                         // the next connection opened.
-                        FromWindow::Background { context } => {
-                            self.start.context = context;
-                            self.background_due = false;
-                            self.trim();
-                        }
+                        FromWindow::Background { context } => self.background(context),
                         FromWindow::ToolResult { id, content } => {
                             let Some(number) = self.pending.remove(&id) else { continue };
+                            // What the call sent is in the agent's
+                            // conversation now: a connection still to take
+                            // over is told it as it stands.
+                            if next.is_some() || opening.is_some() || current.is_none() {
+                                match self.background_due {
+                                    true => self.background_stale = true,
+                                    false => self.ask_background(),
+                                }
+                            }
                             // A result for a connection since replaced is dropped:
                             // the new one never made that call.
                             if let Some(live) = current.as_ref().filter(|live| live.number == number) {
@@ -634,8 +660,7 @@ impl Session {
                             self.speaking = false;
                             current = None;
                             if !self.background_due {
-                                self.background_due = true;
-                                self.tell(ToWindow::Background);
+                                self.ask_background();
                             }
                             if next.is_none() && opening.is_none() {
                                 opening = Some(self.open());

@@ -1216,6 +1216,57 @@ async fn a_connection_opened_as_the_answer_starts_takes_over_with_that_answer() 
 }
 
 #[tokio::test]
+async fn a_send_made_as_the_next_connection_waits_is_in_the_conversation_it_is_told() {
+    let mut mock = mock(None).await;
+    let timing = Timing {
+        switch_after: Duration::from_millis(200),
+        switch_by: Duration::from_secs(10),
+        quiet: Duration::from_millis(50),
+    };
+    let mut run = run(&mock, timing);
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    // The answer starts: the next connection opens, and the window answers
+    // with its agent's conversation as it stands.
+    first.say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+    let mut second = mock.take().await;
+    answer_background(&mut run, "<startup_context>Before.</startup_context>").await;
+    // Then the person asks and the voice sends, before it takes over.
+    first.say(json!({"contentEnd": {"contentId": "a", "type": "AUDIO"}}));
+    user_final(&first, "u");
+    first.say(json!({"textOutput": {"contentId": "u", "content": "run the tests"}}));
+    first.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT"}}));
+    first.say(json!({"toolUse": {"toolName": "send", "toolUseId": "t1", "content": "{}"}}));
+    first.say(json!({"completionEnd": {}}));
+    while !matches!(run.seen().await, ToWindow::Tool { .. }) {}
+    run.window
+        .send(FromWindow::ToolResult {
+            id: "t1".into(),
+            content: "sent".into(),
+        })
+        .unwrap();
+    // The window is asked again, as what it said holds nothing of that.
+    answer_background(
+        &mut run,
+        "<startup_context>User:\nrun the tests</startup_context>",
+    )
+    .await;
+    let events = setup(&mut second).await;
+    assert_eq!(
+        told_blocks(&events)[1],
+        (
+            "USER".into(),
+            false,
+            "<startup_context>User:\nrun the tests</startup_context>".into()
+        )
+    );
+}
+
+#[tokio::test]
 async fn a_replacement_closed_before_a_word_ends_the_session() {
     let mut mock = mock(None).await;
     let mut run = run(&mock, Timing::default());
