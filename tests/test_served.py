@@ -553,16 +553,18 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(len(echoed), 2)
         self.assertTrue(all(r['call_id'].startswith(parent + '/c') for r in echoed), echoed)
 
-    def events_server(self, tools=True):
+    def events_server(self, tools=True, **env):
         """The test server, offering events, and its tools unless not
-        `tools`, as the person's server `test`."""
+        `tools`, as the person's server `test`, with `env` beside."""
         server = Path(__file__).with_name('mcp_server.py')
         (self.path / '.agent').mkdir(exist_ok=True)
-        alone = '' if tools else ', MCP_NO_TOOLS = "1"'
+        if not tools:
+            env['MCP_NO_TOOLS'] = '1'
+        more = ''.join(f', {name} = {json.dumps(value)}' for name, value in env.items())
         (self.path / '.agent/config.toml').write_text(
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
             f'env = {{ MCP_EVENTS = {json.dumps(str(self.path / "events"))}, '
-            f'MCP_POLLS = {json.dumps(str(self.path / "polls"))}{alone} }}\n')
+            f'MCP_POLLS = {json.dumps(str(self.path / "polls"))}{more} }}\n')
 
     def events_command(self, follows):
         """`sonny mcp events test` as the lookout runs it for the source
@@ -685,6 +687,75 @@ class ServedToolTests(ServedFixture):
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env=env,
                                            check=True, capture_output=True, text=True).stdout)
         self.assertIn(': ci.failed, comment.created.', script['description'])
+
+    def polled_event(self, lines):
+        """Once the server was polled, an event written for it, as the line
+        the source prints."""
+        deadline = time.monotonic() + 10
+        while not (self.path / 'polls').exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
+        with open(self.path / 'events', 'a') as f:
+            f.write(json.dumps({'eventId': 'e1', 'data': {'run': 7}}) + '\n')
+        return lines.get(timeout=10)
+
+    def listed(self, **env):
+        """`sonny mcp list` on the events server with `env`, and what it was
+        asked, method by method: its tool's description, and those."""
+        said = self.path / 'said'
+        said.unlink(missing_ok=True)
+        self.events_server(MCP_SAID=str(said), **env)
+        home = {**clean_env(), 'HOME': str(self.path)}
+        listing = subprocess.run([str(self.sonny), 'mcp', 'list'], env=home, capture_output=True, text=True)
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env=home,
+                                           check=True, capture_output=True, text=True).stdout)
+        return listing, script['description'], said.read_text().split()
+
+    def test_a_server_of_protocol_2026_07_28_is_opened_with_discover_and_asked_in_that_protocol(self):
+        # It refuses any request not of that protocol: tools/list, the
+        # events extension's, all.
+        listing, description, said = self.listed(MCP_ERA='newer')
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn(': ci.failed, comment.created.', description)
+        self.assertEqual(said[0], 'server/discover')
+        self.assertNotIn('initialize', said)
+        run, lines, stop = self.events_command([{'topics': ['ci.failed'], 'filter': None}])
+        self.assertEqual(self.polled_event(lines)['id'], 'e1 ci.failed')
+
+    def test_a_server_of_the_older_protocols_is_opened_with_initialize_after_discover(self):
+        # One that answers discover with an empty result, as with any
+        # method it does not know; one with an error; and one not at all,
+        # waited on 10 seconds.
+        for era in ['', 'erring', 'silent']:
+            with self.subTest(era=era):
+                listing, description, said = self.listed(MCP_ERA=era)
+                self.assertEqual(listing.returncode, 0, listing.stderr)
+                self.assertIn(': ci.failed, comment.created.', description)
+                self.assertEqual(said[:2], ['server/discover', 'initialize'])
+
+    def test_a_server_that_speaks_no_protocol_sonny_does_is_not_asked_to_initialize(self):
+        listing, description, said = self.listed(MCP_ERA='later')
+        self.assertIn('2099-01-01', listing.stdout + listing.stderr)
+        self.assertEqual(said, ['server/discover'])
+
+    def test_a_poll_that_fails_by_a_code_no_refusal_has_is_polled_again_on_the_next_run(self):
+        # As the Python MCP library answers a server's own failure: code 0.
+        self.events_server(MCP_POLL_ERROR='0')
+        follows = [{'topics': ['ci.failed'], 'filter': None}]
+        run, lines, stop = self.events_command(follows)
+        self.assertNotEqual(run.wait(timeout=10), 0)
+        self.assertIn('events/poll', run.stderr.read())
+        self.assertTrue(lines.empty(), 'no refusal line')
+        run, lines, stop = self.events_command(follows)
+        self.assertEqual(self.polled_event(lines)['id'], 'e1 ci.failed')
+
+    def test_a_poll_refused_by_the_extension_s_own_code_ends_that_subscription_alone(self):
+        # Not found (-32023), as the extension refuses an event it has not.
+        self.events_server(MCP_POLL_ERROR='-32023')
+        run, lines, stop = self.events_command([{'topics': ['ci.failed'], 'filter': None}])
+        self.assertIn('refused to subscribe to ci.failed: it failed', lines.get(timeout=10)['text'])
+        time.sleep(.5)
+        self.assertIsNone(run.poll())
 
     def test_in_code_mode_an_agent_s_script_runs_its_shell_as_steps_of_the_call(self):
         # The tool as Sonny gives it in code mode, its default: no servers
