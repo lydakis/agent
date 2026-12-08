@@ -51,9 +51,13 @@ const OPTIONS: usize = 9;
 /// The mark a decision starts with, and the bar down its left side.
 const GLYPH: &str = "? ";
 const BAR: &str = "┃ ";
-/// The marks an answered question and a withdrawn one start with.
+/// The marks an answered question, one whose answer waits unread, and a
+/// withdrawn one start with.
 const TICK: &str = "✓ ";
+const WAITS: &str = "⋯ ";
 const DASH: &str = "– ";
+/// What a card whose answer waits in the agent's line says before it.
+const UNREAD: &str = "Answered, not read yet · ";
 /// The longest wait a question may have: a week.
 const MAX_MINUTES: u64 = 7 * 24 * 60;
 /// How much of the question a fire's message quotes, in characters.
@@ -116,6 +120,10 @@ pub enum State {
     Open,
     /// The person answered it: the option they picked, or their words.
     Answered(String),
+    /// The person answered it with these words, which wait in line for
+    /// its agent: answered, not read yet. Once a turn takes them in they
+    /// are its answer; taken back unread, it is open again.
+    InLine(String),
     /// The agent recorded that the person's words answered it, going with
     /// an option (from 0) or none, and its note of what they said. Its
     /// record, never their answer: a pick still answers it.
@@ -132,9 +140,9 @@ impl State {
     }
 
     /// Whether a pick on its card still answers it: anything but the
-    /// person's own answer, which the daemon takes once.
+    /// person's own answer, which the daemon takes once, in line or read.
     pub fn takes_a_pick(&self) -> bool {
-        !matches!(self, Self::Answered(_))
+        !matches!(self, Self::Answered(_) | Self::InLine(_))
     }
 
     /// The same state with its words cut to a line, as kept for a card
@@ -144,6 +152,7 @@ impl State {
         let cut = |text: String| crate::transcript::cut(text.lines().next().unwrap_or(""), QUOTED);
         match self {
             Self::Answered(text) => Self::Answered(cut(text)),
+            Self::InLine(text) => Self::InLine(cut(text)),
             Self::Recorded { option, note } => Self::Recorded {
                 option,
                 note: cut(note),
@@ -696,6 +705,99 @@ impl Ledger {
     }
 }
 
+/// The person's answer to an ask that waits in its agent's line, as the
+/// message's `relates_to` says it: the message, the node of the ask's call
+/// and the call, and the answer's words. Its ask reads as
+/// [`State::InLine`] to every surface until a turn takes it in, when its
+/// relation says the same, or it is taken back unread, when the ask is
+/// open again. Nothing about it is kept: the line is the daemon's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InLine {
+    pub message: i64,
+    pub node: i64,
+    pub call: String,
+    pub words: String,
+}
+
+impl InLine {
+    /// The answer message `message` is, by the `relates_to` its event or
+    /// row gives back; none for any other message.
+    pub fn of(message: i64, relates_to: &Value) -> Option<Self> {
+        if relates_to["kind"] != ANSWERED {
+            return None;
+        }
+        let target = &relates_to["target"];
+        Some(Self {
+            message,
+            node: target["node"].as_i64()?,
+            call: target["call_id"].as_str()?.to_owned(),
+            words: relates_to["body"]["words"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+        })
+    }
+
+    /// Whether it answers `ask`: the same call, at the call's node. A
+    /// script step's answer relates to the script's call, read at the
+    /// script's result after it.
+    pub fn answers(&self, ask: &Ask) -> bool {
+        named(&ask.id).is_some_and(|(_, call)| call == self.call)
+            && ask.node.is_none_or(|at| match self.call.contains('/') {
+                true => at >= self.node,
+                false => at == self.node,
+            })
+    }
+
+    /// Where its ask stands meanwhile.
+    pub fn state(&self) -> State {
+        State::InLine(self.words.clone())
+    }
+}
+
+/// The person's answers in `bot`'s line, read from the daemon: one read of
+/// the bot's own line, as only a surface holding one of its asks open
+/// asks it.
+pub async fn in_line(
+    client: &agent_client::Client,
+    bot: &str,
+) -> agent_client::Result<Vec<InLine>> {
+    Ok(in_lines(client, bot)
+        .await?
+        .into_iter()
+        .map(|(_, answer)| answer)
+        .collect())
+}
+
+/// The person's answers in the lines of every bot `pattern` matches, each
+/// with the bot whose line holds it: one read for a whole project.
+pub async fn in_lines(
+    client: &agent_client::Client,
+    pattern: &str,
+) -> agent_client::Result<Vec<(String, InLine)>> {
+    let mut found = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = (client.request(
+            "messages",
+            json!({"bot": pattern, "waiting": true, "after": after, "limit": 256}),
+        ))
+        .await?;
+        for row in page["messages"].as_array().into_iter().flatten() {
+            let bot = row["bot"].as_str().unwrap_or_default();
+            found.extend(
+                (row["message"].as_i64())
+                    .and_then(|message| InLine::of(message, &row["relates_to"]))
+                    .map(|answer| (bot.to_owned(), answer)),
+            );
+        }
+        match page["next_after"].as_i64() {
+            Some(next) => after = next,
+            None => return Ok(found),
+        }
+    }
+}
+
 /// The oldest question still open among `bot`'s `items`, newest first,
 /// whole, as its card shows it, under the ID [`id`] gives it from the
 /// `turn` each call is marked with: an `ask` call that was
@@ -963,7 +1065,7 @@ pub fn card(ask: &Ask, state: &State, folded: bool, width: usize) -> Card {
         let rows = crate::transcript::markdown(&mut markdown, text, width, (first, rest));
         rows.into_iter().map(move |mut row| {
             for span in (row.spans.iter_mut())
-                .filter(|span| ![BAR, GLYPH, TICK, DASH].contains(&&*span.content))
+                .filter(|span| ![BAR, GLYPH, TICK, WAITS, DASH].contains(&&*span.content))
             {
                 span.style = style.patch(span.style);
             }
@@ -983,6 +1085,7 @@ pub fn card(ask: &Ask, state: &State, folded: bool, width: usize) -> Card {
         State::Answered(_) | State::Recorded { .. } => {
             (Span::raw(TICK).fg(Color::Green), Style::new())
         }
+        State::InLine(_) => (Span::raw(WAITS).dim(), Style::new()),
         State::Withdrawn(_) => (Span::raw(DASH).dim(), Style::new()),
     };
     rows.extend(markdown(
@@ -995,6 +1098,18 @@ pub fn card(ask: &Ask, state: &State, folded: bool, width: usize) -> Card {
     // Where it stands, under the rest, muted, what was answered at the
     // text's own weight.
     let stands = |rows: &mut Vec<(Line<'static>, Line<'static>)>| {
+        // An answer that waits is one row: the label whole, the answer's
+        // first line cut at a word to the rest.
+        if let State::InLine(answer) = state {
+            let room = width.saturating_sub(BAR.width() + UNREAD.width());
+            let row = vec![
+                indent(),
+                Span::raw(UNREAD).dim(),
+                Span::raw(unread(answer, room)),
+            ];
+            rows.push((Line::from(row), Line::from(indent())));
+            return;
+        }
         if let Some(spans) = stands(ask, state) {
             let wrapped = crate::transcript::wrap_lines(
                 Line::from(spans),
@@ -1092,6 +1207,7 @@ fn stands(ask: &Ask, state: &State) -> Option<Vec<Span<'static>>> {
     Some(match state {
         State::Open => return None,
         State::Answered(answer) => vec![muted("Answered · "), plain(answer)],
+        State::InLine(answer) => vec![muted(UNREAD), plain(answer)],
         State::Recorded { option, note } => {
             let label = "Answered in your words";
             match option.and_then(|at| ask.options.get(at)) {
@@ -1110,6 +1226,33 @@ fn stands(ask: &Ask, state: &State) -> Option<Vec<Span<'static>>> {
         }
         State::Withdrawn(note) => noted("Withdrawn", note),
     })
+}
+
+/// The first line of the answer `text` that waits unread, cut at a word
+/// to `room` columns, and `…` after it when more follow.
+fn unread(text: &str, room: usize) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let more = lines.next().is_some();
+    if first.width() + usize::from(more) <= room {
+        return match more {
+            true => format!("{first}…"),
+            false => first.to_owned(),
+        };
+    }
+    // As many whole words as leave room for the `…`; none, the `…` alone.
+    let mut kept = String::new();
+    for word in first.split(' ') {
+        let next = match kept.is_empty() {
+            true => word.to_owned(),
+            false => format!("{kept} {word}"),
+        };
+        if next.width() + 1 > room {
+            break;
+        }
+        kept = next;
+    }
+    format!("{}…", kept.trim_end_matches([',', ';', ':', '·', '-', ' ']))
 }
 
 /// The first line of `text` with words, trimmed, and `…` after it when
@@ -1491,9 +1634,31 @@ pub async fn asker(
 /// Ask `asked`, which `bot` put, and where it stands, read where it was
 /// put whatever its age: at its call's own entry, or for a script's step,
 /// among the steps kept with that call; with the call's node and when it
-/// was written. None when that call put no question: a taken one says it
+/// was written. Open by its history, an answer may wait in `bot`'s line
+/// for it. None when that call put no question: a taken one says it
 /// opened one.
 pub async fn put(
+    client: &agent_client::Client,
+    bot: &str,
+    asked: &str,
+) -> agent_client::Result<Option<(Ask, State, i64, Option<i64>)>> {
+    let Some((ask, mut state, node, written_ms)) = put_as_written(client, bot, asked).await else {
+        return Ok(None);
+    };
+    if state == State::Open {
+        let at = Ask {
+            node: Some(node),
+            ..ask.clone()
+        };
+        if let Some(answer) = (in_line(client, bot).await?.iter()).find(|a| a.answers(&at)) {
+            state = answer.state();
+        }
+    }
+    Ok(Some((ask, state, node, written_ms)))
+}
+
+/// [`put`] as its history has it, with no line read.
+async fn put_as_written(
     client: &agent_client::Client,
     bot: &str,
     asked: &str,
@@ -1684,6 +1849,8 @@ const WAIT_WAITS: &str = "\" still has no answer, and you said it waits for the"
 pub struct Reminder {
     /// The agent that asked.
     pub asker: String,
+    /// The call that asked it.
+    pub call: String,
     /// The question's first line, as the fire quotes it.
     pub question: String,
     pub plan: Unanswered,
@@ -1707,7 +1874,7 @@ impl Reminder {
 /// (`gate`) is `'SONNY' ask open 'BOT' TURN 'CALL'`, it runs once `when`
 /// (`at YYYY-MM-DD HH:MM`), and its message is a [`fire`].
 pub fn reminder(gate: &str, when: &str, message: &str) -> Option<Reminder> {
-    let asker = {
+    let (asker, call) = {
         let (_, rest) = gate.split_once("' ask open '")?;
         let mut asker = String::new();
         let mut chars = rest.chars().peekable();
@@ -1726,7 +1893,10 @@ pub fn reminder(gate: &str, when: &str, message: &str) -> Option<Reminder> {
                 c => asker.push(c),
             }
         }
-        asker
+        // Then the turn, and the call, quoted.
+        let rest: String = chars.collect();
+        let (_, call) = rest.trim().split_once(' ')?;
+        (asker, call.trim_matches('\'').to_owned())
     };
     let at = {
         let at = when.strip_prefix("at ")?;
@@ -1758,6 +1928,7 @@ pub fn reminder(gate: &str, when: &str, message: &str) -> Option<Reminder> {
     };
     Some(Reminder {
         asker,
+        call,
         question,
         plan,
         pick,
@@ -1922,7 +2093,15 @@ pub async fn standing(
             }
         }
     }
-    Ok(found.flatten())
+    let mut found = found.flatten();
+    // Open by its history, an answer may wait in line for it.
+    if let Some((ask, state @ State::Open)) = &mut found
+        && let Some(answer) =
+            (in_line(client, bot).await?.iter()).find(|answer| answer.answers(ask))
+    {
+        *state = answer.state();
+    }
+    Ok(found)
 }
 
 /// Sonny's answer to a `close_ask` call by `bot` ([`close`]), with the
@@ -1977,9 +2156,8 @@ pub(crate) async fn close(
         return (None, Err(refusal));
     }
     let found = match &under {
-        Some(asker) => Ok(
-            (put(client, asker, &asked).await).map(|(ask, now, node, _)| (ask, now, Some(node)))
-        ),
+        Some(asker) => (put(client, asker, &asked).await)
+            .map(|found| found.map(|(ask, now, node, _)| (ask, now, Some(node)))),
         None => (standing(client, bot, turn, &call).await)
             .map(|found| found.map(|(ask, now)| (ask, now, None))),
     };
@@ -1999,9 +2177,15 @@ pub(crate) async fn close(
     ));
     // Settled before this close, it has nothing left to remind of either:
     // its deadline goes as it would with the close.
+    let waits = matches!(now, State::InLine(_));
     let refusal = match now {
         State::Answered(answer) => Some(format!(
             "answered: the person answered it themselves (\"{}\"), and their answer stands",
+            crate::transcript::cut(answer.lines().next().unwrap_or(""), QUOTED)
+        )),
+        State::InLine(answer) => Some(format!(
+            "answered: the person answered it themselves (\"{}\"), and their answer waits in your \
+             line",
             crate::transcript::cut(answer.lines().next().unwrap_or(""), QUOTED)
         )),
         State::Recorded { .. } | State::Withdrawn(_) => {
@@ -2010,7 +2194,9 @@ pub(crate) async fn close(
         State::Open => None,
     };
     if let Some(refusal) = refusal {
-        return (settled, Err(refusal));
+        // An answer that waits may yet be taken back: its deadline stays
+        // for the gate, which says no while it waits.
+        return (settled.filter(|_| !waits), Err(refusal));
     }
     if let State::Recorded {
         option: Some(at), ..
@@ -3767,6 +3953,78 @@ mod tests {
         assert!(withdrawn.takes_a_pick() && !answered.takes_a_pick());
     }
 
+    /// An answer that waits in the agent's line folds the card to two
+    /// rows: a muted `⋯`, the question at the text's own weight, then the
+    /// label, muted and whole, and the answer's first line cut at a word.
+    /// No clock: what happens meanwhile is said only while it is open.
+    #[test]
+    fn an_answer_not_read_yet_folds_the_card_to_two_rows() {
+        use ratatui::style::Modifier;
+        let ask = call(&id(1, "c1"), &asked(true)).unwrap();
+        let unread = State::InLine("Half to even, as the bank does\nand more".into());
+        let shown = |width: usize| -> Vec<String> {
+            let card = card(&ask, &unread, true, width);
+            card.rows.iter().map(|row| row.to_string()).collect()
+        };
+        assert_eq!(
+            shown(80),
+            [
+                "⋯ Keep the old API?",
+                "┃ Answered, not read yet · Half to even, as the bank does…"
+            ]
+        );
+        // Narrow, the answer is cut at a word; the label never is.
+        assert_eq!(
+            shown(44),
+            [
+                "⋯ Keep the old API?",
+                "┃ Answered, not read yet · Half to even, as…"
+            ]
+        );
+        assert_eq!(shown(40)[1], "┃ Answered, not read yet · Half to…");
+        assert_eq!(shown(30)[1], "┃ Answered, not read yet · …");
+        let folded = card(&ask, &unread, true, 80);
+        let style = |row: &Line, text: &str| {
+            let span = row.spans.iter().find(|span| span.content == text).unwrap();
+            row.style.patch(span.style)
+        };
+        assert!(
+            style(&folded.rows[0], WAITS)
+                .add_modifier
+                .contains(Modifier::DIM)
+        );
+        let question = style(&folded.rows[0], "Keep the old API?");
+        assert!(
+            !question
+                .add_modifier
+                .intersects(Modifier::DIM | Modifier::BOLD)
+        );
+        assert!(
+            style(&folded.rows[1], UNREAD)
+                .add_modifier
+                .contains(Modifier::DIM)
+        );
+        let answer = &folded.rows[1].spans[2];
+        assert!(!answer.style.add_modifier.contains(Modifier::DIM));
+        // Opened whole, it says no clock: nothing fires over it.
+        let whole: Vec<String> = (card(&ask, &unread, false, 80).rows.iter())
+            .map(|row| row.to_string())
+            .collect();
+        assert!(
+            !whole
+                .iter()
+                .any(|row| row.contains("Waits for") || row.contains("Goes with"))
+        );
+        assert!(
+            whole
+                .last()
+                .unwrap()
+                .starts_with("┃ Answered, not read yet · ")
+        );
+        // Not a question to pick: the composer and every count leave it.
+        assert!(!unread.takes_a_pick() && unread.settled());
+    }
+
     #[test]
     fn the_tool_is_answered_by_sonny_and_asks_what_happens_meanwhile() {
         let tool = tool();
@@ -4168,6 +4426,7 @@ mod tests {
             read,
             Reminder {
                 asker: "tally.halves".into(),
+                call: "toolu_01".into(),
                 question: question.into(),
                 plan: Unanswered::Later,
                 pick: Some(0),
@@ -4210,7 +4469,7 @@ mod tests {
         assert_eq!(reminder(gate, when, &old), Some(wait.clone()));
         // A name with a quote in it, as the gate writes it.
         let quoted = reminder("'/s' ask open 'it'\\''s' 3 'c'", when, &later).unwrap();
-        assert_eq!(quoted.asker, "it's");
+        assert_eq!((quoted.asker.as_str(), quoted.call.as_str()), ("it's", "c"));
         // Not a question's: another `--if`, another time, another message.
         assert!(reminder("'/s' changed", when, &later).is_none());
         assert!(reminder(gate, "every 30m", &later).is_none());

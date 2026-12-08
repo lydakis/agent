@@ -4,8 +4,9 @@ Replies to any prompt with a short message. `hold:` prompts block until the
 server's `release` event is set, which lets a screen park many bots on one
 anchor turn. `shell:` prompts return one shell tool call and then a reply; `wait:` prompts
 return one wait tool call on the given handles and then a reply; `call:NAME`
-prompts call the tool NAME with no arguments and then reply; `margin:ID WORDS`
-keeps a margin note; `steps:N`
+prompts call the tool NAME with no arguments and then reply; `ask:QUESTION`
+prompts put QUESTION with Sonny's `ask` tool (`ask:{...}`, those arguments) and
+then reply; `margin:ID WORDS` keeps a margin note; `steps:N`
 prompts call the shell N times, a round each, and then reply; `fan:N` the
 same, 200 calls a round; `delay:N`
 prompts reply after N milliseconds so many turns overlap (and a summary
@@ -87,6 +88,15 @@ class Model(http.server.BaseHTTPRequestHandler):
             n = this_turn(request['input'])
             text, output = '', [{'type': 'function_call', 'name': 'shell', 'call_id': f'st-{n}',
                                  'arguments': json.dumps({'command': f'echo {n}', 'timeout_ms': 5000})}]
+        elif user.startswith('ask:') and last.get('type') != 'function_call_output':
+            # `ask:QUESTION` puts QUESTION to the person with Sonny's `ask`
+            # tool, two options, then replies once it is answered.
+            # A JSON object after `ask:` is the call's arguments whole.
+            arguments = {'question': user[4:], 'why': 'w', 'options': [{'label': 'Now'}, {'label': 'Later'}]}
+            if user[4:].startswith('{'):
+                arguments = json.loads(user[4:])
+            text, output = '', [{'type': 'function_call', 'name': 'ask', 'call_id': 'ask-1',
+                                 'arguments': json.dumps(arguments)}]
         elif user.startswith('fan:') and this_turn(request['input']) < int(user[4:].split()[0]):
             # `fan:N` calls the shell N times, 200 calls a round, then
             # replies: a turn of tens of thousands of items in few rounds.

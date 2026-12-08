@@ -58,6 +58,8 @@ const LIVE: &[&str] = &[
     "lifted_ended",
     "configured",
     "closed",
+    // An answer waiting in line taken back: its question is open again.
+    "message_ended",
     // An answer or close the ask backfill writes apart from any message;
     // goes with `asks::RELATED`.
     "related",
@@ -408,7 +410,7 @@ enum Feed {
     Scans(Scans),
     /// An agent's history read for its questions: none when it could not
     /// be; and whether its turn ran as the read was asked for.
-    Asked(String, Option<Box<crate::needs::Seen>>, bool),
+    Asked(String, Option<Box<crate::needs::Read>>, bool),
     /// What windows and skies before read of each agent's questions, as
     /// of the turn it last ended, and the daemon they were read from.
     Kept(Option<String>, HashMap<String, (i64, crate::needs::Seen)>),
@@ -753,6 +755,10 @@ pub struct View {
     /// Whose question was read while their turn ran, to be read on once
     /// it ends: an answer the turn took after the read is in none.
     reread: HashSet<String>,
+    /// Each agent's [`crate::needs::Needs::stirred`] as the oldest read of
+    /// it still to come was asked for: a read older than an event since is
+    /// read again.
+    asked_stirred: HashMap<String, u64>,
     /// Whose questions the opening asked for that were never read, as on
     /// a store's first sky: the sky does not wait for them, each `?`
     /// showing as its read lands, the footer counting what is left
@@ -1229,6 +1235,7 @@ impl View {
             ready: false,
             unread: HashSet::new(),
             reread: HashSet::new(),
+            asked_stirred: HashMap::new(),
             filling: HashSet::new(),
             kept_at: None,
             kept: HashMap::new(),
@@ -1496,8 +1503,14 @@ impl View {
                                 // Idle and never read, as every agent on a
                                 // store's first sky: the sky shows without
                                 // it. One at work is waited for, as before.
-                                None if !ran => never.push((name, turn)),
+                                None if !ran => {
+                                    (self.asked_stirred.entry(name.clone()))
+                                        .or_insert(agent.waits.stirred(&name));
+                                    never.push((name, turn));
+                                }
                                 was => {
+                                    (self.asked_stirred.entry(name.clone()))
+                                        .or_insert(agent.waits.stirred(&name));
                                     if scans.send((name.clone(), turn, was, ran)).is_ok() {
                                         self.unread.insert(name);
                                     }
@@ -1513,13 +1526,30 @@ impl View {
                         }
                     }
                     for (name, seen) in known {
-                        self.answered(&name, seen);
+                        self.answered(&name, seen.into());
                     }
                 }
                 Feed::Scans(scans) => self.scans = Some(scans),
                 // Read as of when it was asked: what an event since left
                 // unsure is read again when its turn ends.
                 Feed::Asked(name, Some(seen), ran) => {
+                    // An answer came or went in its line since the read was
+                    // asked for: what was read is older, and read again.
+                    let asked = self.asked_stirred.remove(&name);
+                    if let Some(at) = self.agent(&name)
+                        && let agent = &self.agents[at]
+                        && let stirred = agent.waits.stirred(&name)
+                        && asked.is_some_and(|was| was != stirred)
+                        && let Some(scans) = &self.scans
+                    {
+                        let ran = agent.running.is_some();
+                        let turn = agent.ended.filter(|_| !ran);
+                        let was = self.kept.get(&name).map(|(_, seen)| seen.clone());
+                        if scans.send((name.clone(), turn, was, ran)).is_ok() {
+                            self.asked_stirred.insert(name, stirred);
+                            continue;
+                        }
+                    }
                     // Read while its turn ran, it holds that turn only so
                     // far: what came after, an answer taken in, is unread.
                     // Ended since, it is read on from there now, and shown
@@ -1530,9 +1560,11 @@ impl View {
                             self.reread.insert(name.clone());
                         } else if let Some(scans) = &self.scans
                             && scans
-                                .send((name.clone(), agent.ended, Some(*seen.clone()), false))
+                                .send((name.clone(), agent.ended, Some(seen.seen.clone()), false))
                                 .is_ok()
                         {
+                            let stirred = agent.waits.stirred(&name);
+                            self.asked_stirred.insert(name, stirred);
                             continue;
                         }
                     }
@@ -1545,7 +1577,7 @@ impl View {
                         && agent.running.is_none()
                         && let Some(turn) = seen.turn.filter(|turn| agent.ended == Some(*turn))
                     {
-                        self.kept.insert(name.clone(), (turn, (*seen).clone()));
+                        self.kept.insert(name.clone(), (turn, seen.seen.clone()));
                         self.kept_changed = true;
                     }
                     self.answered(&name, *seen);
@@ -1564,6 +1596,7 @@ impl View {
                     }
                 }
                 Feed::Asked(name, None, _) => {
+                    self.asked_stirred.remove(&name);
                     self.unread.remove(&name);
                     self.filling.remove(&name);
                 }
@@ -1585,7 +1618,9 @@ impl View {
                         let ran = self.agents[at].running.is_some();
                         for (name, turn) in due {
                             let was = self.kept.get(&name).map(|(_, seen)| seen.clone());
+                            let stirred = self.agents[at].waits.stirred(&name);
                             if let Some(scans) = &self.scans {
+                                self.asked_stirred.entry(name.clone()).or_insert(stirred);
                                 let _ = scans.send((name, turn, was, ran));
                             }
                         }
@@ -3601,13 +3636,13 @@ impl View {
 
     /// `name`'s question as its history says, unless an event since left
     /// it unsure: that is read again once its turn ends.
-    fn answered(&mut self, name: &str, seen: crate::needs::Seen) {
+    fn answered(&mut self, name: &str, seen: crate::needs::Read) {
         if let Some(at) = self.agent(name)
             && !self.agents[at].waits.unsure(name)
         {
             let running = self.agents[at].running.is_some();
-            let ask = seen.open(self.agents[at].closed, running);
-            self.agents[at].waits.asked(name, ask);
+            let closed = self.agents[at].closed;
+            self.agents[at].waits.seen(name, seen, closed, running);
         }
     }
 
@@ -10028,6 +10063,68 @@ mod tests {
         );
     }
 
+    /// A read asked for before an answer came into the agent's line is
+    /// older than it: not shown, the agent is read again.
+    #[tokio::test]
+    async fn a_read_older_than_an_answer_in_line_is_read_again() {
+        let (mut view, send) = view();
+        let (scans, mut asked) = scans();
+        send.send(Feed::Scans(scans)).unwrap();
+        send.send(Feed::Roll(vec![
+            json!({"name": "busy", "running_turn": 8, "last": {"turn": 7}}),
+        ]))
+        .unwrap();
+        send.send(Feed::Held(Vec::new())).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        assert_eq!(asked.try_recv().unwrap().0, "busy");
+        let mut ask =
+            crate::asks::call(&crate::asks::id(8, "q1"), &json!({"question": "Ship it?"})).unwrap();
+        ask.node = Some(8);
+        let read = crate::needs::Read {
+            seen: crate::needs::Seen {
+                asks: vec![ask],
+                ..Default::default()
+            },
+            in_line: Some(Vec::new()),
+        };
+        // The person answers while that read is under way.
+        send.send(Feed::Live(
+            json!({"event": "queued", "bot": "busy", "message": 30,
+            "data": {"status": "queued", "relates_to": {"kind": "answer",
+                "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}}),
+        ))
+        .unwrap();
+        send.send(Feed::Asked(
+            "busy".into(),
+            Some(Box::new(read.clone())),
+            true,
+        ))
+        .unwrap();
+        view.drain();
+        let at = view.agent("busy").unwrap();
+        assert!(!view.agents[at].waits.waits("busy"), "not shown");
+        assert_eq!(asked.try_recv().unwrap().0, "busy", "read again");
+        // The read after it, with the answer in line, is shown.
+        let answered = crate::needs::Read {
+            in_line: Some(
+                crate::asks::InLine::of(
+                    30,
+                    &json!({"kind": "answer", "target": {"node": 8, "call_id": "q1"},
+                        "body": {"words": "Now"}}),
+                )
+                .into_iter()
+                .collect(),
+            ),
+            ..read
+        };
+        send.send(Feed::Asked("busy".into(), Some(Box::new(answered)), true))
+            .unwrap();
+        view.drain();
+        assert!(!view.agents[at].waits.waits("busy"));
+        assert!(view.agents[at].waits.answering("busy"));
+    }
+
     #[tokio::test]
     async fn an_agent_that_ran_no_turn_since_its_question_was_read_is_not_read_again() {
         let dir = std::env::temp_dir().join(format!("sky-kept-{}", std::process::id()));
@@ -10069,12 +10166,20 @@ mod tests {
         sent.sort();
         assert_eq!(sent, ["busy", "new", "ran"]);
         assert!(view.opening());
-        send.send(Feed::Asked("ran".into(), Some(Box::new(read(4).1)), false))
-            .unwrap();
+        send.send(Feed::Asked(
+            "ran".into(),
+            Some(Box::new(read(4).1.into())),
+            false,
+        ))
+        .unwrap();
         send.send(Feed::Asked("new".into(), Some(Box::default()), false))
             .unwrap();
-        send.send(Feed::Asked("busy".into(), Some(Box::new(read(8).1)), true))
-            .unwrap();
+        send.send(Feed::Asked(
+            "busy".into(),
+            Some(Box::new(read(8).1.into())),
+            true,
+        ))
+        .unwrap();
         view.drain();
         assert!(!view.opening());
         // Kept as of the turn each ended: not a running turn's read, nor
@@ -10151,7 +10256,7 @@ mod tests {
         send.send(finished("shop.lead", 4)).unwrap();
         send.send(Feed::Asked(
             "shop.lead".into(),
-            Some(Box::new(read(4, 10, &ask))),
+            Some(Box::new(read(4, 10, &ask).into())),
             true,
         ))
         .unwrap();
@@ -10165,7 +10270,7 @@ mod tests {
         assert!(view.opening());
         send.send(Feed::Asked(
             "shop.lead".into(),
-            Some(Box::new(read(4, 12, &None))),
+            Some(Box::new(read(4, 12, &None).into())),
             false,
         ))
         .unwrap();
@@ -10177,7 +10282,7 @@ mod tests {
         // none, and read on once the turn ends.
         send.send(Feed::Asked(
             "cafe.lead".into(),
-            Some(Box::new(read(7, 20, &ask))),
+            Some(Box::new(read(7, 20, &ask).into())),
             true,
         ))
         .unwrap();
@@ -10192,7 +10297,7 @@ mod tests {
         assert_eq!((name.as_str(), turn, ran), ("cafe.lead", Some(7), false));
         send.send(Feed::Asked(
             "cafe.lead".into(),
-            Some(Box::new(read(7, 22, &None))),
+            Some(Box::new(read(7, 22, &None).into())),
             false,
         ))
         .unwrap();
@@ -10480,13 +10585,13 @@ mod tests {
         // still asks, as does the cart once a later turn opens it again.
         send.send(Feed::Asked(
             "shop.cart".into(),
-            Some(Box::new(seen(4))),
+            Some(Box::new(seen(4).into())),
             false,
         ))
         .unwrap();
         send.send(Feed::Asked(
             "shop.login".into(),
-            Some(Box::new(seen(4))),
+            Some(Box::new(seen(4).into())),
             false,
         ))
         .unwrap();
@@ -10502,7 +10607,7 @@ mod tests {
         .unwrap();
         send.send(Feed::Asked(
             "shop.cart".into(),
-            Some(Box::new(seen(6))),
+            Some(Box::new(seen(6).into())),
             false,
         ))
         .unwrap();

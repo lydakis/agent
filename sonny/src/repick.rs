@@ -21,8 +21,9 @@ pub enum Verdict {
     /// Goes, as this ask names its question whole: open or closed by its
     /// agent, whose options still answer it.
     Send(Box<asks::Ask>),
-    /// The person answered it already, with these words: nothing goes.
-    Answered(String),
+    /// The person answered it already, as this says: read, or still in
+    /// its agent's line. Nothing goes.
+    Answered(asks::State),
     /// Named by its call alone, it is no question its agent has open
     /// now, or where it stands could not be read: nothing goes, since an
     /// answer naming no turn answers nothing.
@@ -60,7 +61,9 @@ pub async fn check(client: &Client, bot: &str, ask: &asks::Ask) -> Verdict {
         None => by_call(client, bot, ask).await,
     };
     match (read, named.is_some()) {
-        (Ok(Some((_, asks::State::Answered(answer)))), _) => Verdict::Answered(answer),
+        (Ok(Some((_, state @ (asks::State::Answered(_) | asks::State::InLine(_))))), _) => {
+            Verdict::Answered(state)
+        }
         (Ok(Some((mut found, _))), _) => {
             found.task = ask.task.clone();
             Verdict::Send(Box::new(found))
@@ -178,7 +181,7 @@ mod tests {
         };
         assert_eq!(
             check(&client, "shop.lead", &card("Ship it?")).await,
-            Verdict::Answered("Now".into())
+            Verdict::Answered(asks::State::Answered("Now".into()))
         );
         match check(&client, "shop.lead", &card("Tag it?")).await {
             Verdict::Send(ask) => assert_eq!(ask.id, "ask:6/c1"),
@@ -188,6 +191,32 @@ mod tests {
             check(&client, "shop.lead", &card("Merge it?")).await,
             Verdict::Unknown(_)
         ));
+    }
+
+    /// A pick on a question whose answer, sent from another window, waits
+    /// in its agent's line goes nowhere: answered, not read yet.
+    #[tokio::test]
+    async fn a_pick_on_a_question_answered_in_line_goes_nowhere() {
+        let history = crate::tests::asked_history(false, false);
+        let client = crate::tests::daemon_answering(move |request| {
+            if request["op"] == "messages" {
+                assert_eq!(
+                    (&request["bot"], &request["waiting"]),
+                    (&json!("shop.lead"), &json!(true))
+                );
+                return json!({"messages": [
+                    {"message": 30, "status": "queued"},
+                    {"message": 31, "status": "queued", "relates_to": {"kind": "answer",
+                        "target": {"node": 16, "call_id": "c1"}, "body": {"words": "Later"}}}],
+                    "next_after": null});
+            }
+            crate::tests::history_read(&history, request).unwrap_or_default()
+        })
+        .await;
+        assert_eq!(
+            check(&client, "shop.lead", &ask("ask:4/c1")).await,
+            Verdict::Answered(asks::State::InLine("Later".into()))
+        );
     }
 
     #[test]

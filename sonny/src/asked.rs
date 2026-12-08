@@ -180,7 +180,8 @@ async fn read(client: &Client, caller: &str, id: &str) -> Result<Option<Found>, 
     if line.last().is_none_or(|at| at["bot_id"] != root["bot_id"]) {
         return Ok(None);
     }
-    let Some((ask, state, node, written_ms)) = crate::asks::put(client, &asker, id).await else {
+    let put = crate::asks::put(client, &asker, id).await.map_err(failed)?;
+    let Some((ask, state, node, written_ms)) = put else {
         return Ok(None);
     };
     Ok(Some(Found {
@@ -334,6 +335,22 @@ async fn newest(
             keep(&mut kept, found);
         }
         more |= trim(&mut kept, kept_as);
+    }
+    // Open by its history, a question may have an answer waiting in its
+    // agent's line: every line is read once, when any is open.
+    if kept.iter().any(|found| found.state == State::Open) {
+        let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
+        let lines = crate::asks::in_lines(client, "*").await.map_err(failed)?;
+        for found in kept.iter_mut().filter(|found| found.state == State::Open) {
+            let at = crate::asks::Ask {
+                node: Some(found.node),
+                ..found.ask.clone()
+            };
+            let mut waits = lines.iter().filter(|(bot, _)| *bot == found.bot);
+            if let Some((_, answer)) = waits.find(|(_, answer)| answer.answers(&at)) {
+                found.state = answer.state();
+            }
+        }
     }
     // Only once each shared question is its first agent's, as answered
     // there: a fork may hold it open still.
@@ -518,6 +535,7 @@ fn stands(found: &Found) -> String {
     match &found.state {
         State::Open => "open".into(),
         State::Answered(answer) => format!("answered: {answer}"),
+        State::InLine(answer) => format!("answered, not read yet: {answer}"),
         State::Recorded { option, note } => {
             let going = option.and_then(label).map(|l| format!(", going with {l}"));
             format!(
@@ -596,6 +614,7 @@ fn to_json(found: &Found) -> Value {
     let (state, detail) = match &found.state {
         State::Open => ("open", json!({})),
         State::Answered(answer) => ("answered", json!({"answer": answer})),
+        State::InLine(answer) => ("answered", json!({"answer": answer, "unread": true})),
         State::Recorded { option, note } => (
             "answered",
             json!({"in_their_words": true, "option": option.map(|o| o + 1), "note": note}),
@@ -814,6 +833,13 @@ mod tests {
                 }
                 // The message that opened turn `after` + 1, as its first
                 // node holds it: of one agent, or of any (`*`).
+                Some("messages") if request["waiting"] == true => {
+                    let waiting: Vec<Value> = (histories.iter())
+                        .filter(|(bot, _)| request["bot"] == "*" || bot["name"] == request["bot"])
+                        .flat_map(|(bot, _)| bot["waiting"].as_array().cloned().unwrap_or_default())
+                        .collect();
+                    json!({"messages": waiting, "next_after": null})
+                }
                 Some("messages") => {
                     let turn = request["after"].as_i64().unwrap_or(0) + 1;
                     let opened = (histories.iter())
@@ -1185,6 +1211,11 @@ mod tests {
     /// ago, still open, another it asked lately the person answered, and
     /// one today, open.
     async fn two_leads() -> (std::sync::Arc<Client>, Relates) {
+        two_leads_waiting(json!([])).await
+    }
+
+    /// [`two_leads`], with `waiting` the messages in `calc.fix`'s line.
+    async fn two_leads_waiting(waiting: Value) -> (std::sync::Arc<Client>, Relates) {
         let month = now_ms() - 40 * 24 * 3_600_000;
         let mut old = asking(10, 10, "old");
         for (.., entry) in &mut old {
@@ -1195,7 +1226,7 @@ mod tests {
         task.extend(asking(30, 30, "q"));
         task.extend(old);
         let made_by = |lead: &str, id: i64| json!({"created_by": lead, "created_by_id": id});
-        let mut fix = json!({"name": "calc.fix", "bot_id": 2, "head": 41});
+        let mut fix = json!({"name": "calc.fix", "bot_id": 2, "head": 41, "waiting": waiting});
         let mut sell = json!({"name": "shop.sell", "bot_id": 4, "head": 61});
         fix.as_object_mut()
             .unwrap()
@@ -1321,6 +1352,65 @@ mod tests {
             own.unwrap()["target"],
             json!({"node": 10, "call_id": "old"})
         );
+    }
+
+    /// A question whose answer waits in its agent's line reads answered,
+    /// not read yet, in the list and read whole, and an open list leaves
+    /// it out.
+    #[tokio::test]
+    async fn a_question_whose_answer_waits_in_line_reads_answered_not_read_yet() {
+        let answer = json!({"message": 50, "bot": "calc.fix", "status": "ready",
+            "relates_to": {"kind": crate::asks::ANSWERED,
+                "target": {"node": 40, "call_id": "new"}, "body": {"words": "go ahead"}}});
+        let (client, _) = two_leads_waiting(json!([answer])).await;
+        let listed = served(&client, "calc.lead", &json!({})).await.unwrap();
+        let stands: Vec<&Value> = (listed["asks"].as_array().unwrap().iter())
+            .map(|ask| &ask["stands"])
+            .collect();
+        assert_eq!(stands[0], &json!("answered, not read yet: go ahead"));
+        let open = served(&client, "calc.lead", &json!({"open": true}))
+            .await
+            .unwrap();
+        let ids: Vec<&Value> = (open["asks"].as_array().unwrap().iter())
+            .map(|ask| &ask["id"])
+            .collect();
+        assert!(!ids.contains(&&json!("ask:40/new")), "{ids:?}");
+        let read = served(&client, "calc.lead", &json!({"read": "ask:40/new"}))
+            .await
+            .unwrap();
+        assert_eq!(read["unread"], true, "{read}");
+        assert_eq!(read["answer"], "go ahead");
+    }
+
+    /// A lead's withdrawal of a question whose answer waits in the
+    /// asker's line is refused, as the asker's own would be: the answer
+    /// may yet be read, and nothing is related meanwhile.
+    #[tokio::test]
+    async fn a_lead_cannot_withdraw_a_question_whose_answer_waits_in_line() {
+        let answer = json!({"message": 50, "bot": "calc.fix", "status": "queued",
+            "relates_to": {"kind": crate::asks::ANSWERED,
+                "target": {"node": 10, "call_id": "old"}, "body": {"words": "go ahead"}}});
+        let (client, relates) = daemon_relating(vec![
+            (
+                json!({"name": "calc.lead", "bot_id": 1, "head": 5}),
+                Vec::new(),
+            ),
+            (
+                json!({"name": "calc.fix", "bot_id": 2, "head": 11, "created_by": "calc.lead",
+                    "created_by_id": 1, "waiting": [answer]}),
+                asking(10, 10, "old"),
+            ),
+        ])
+        .await;
+        let withdraw = json!({"id": "ask:10/old", "outcome": "withdrawn", "note": "moot"});
+        let (settled, refused) = crate::asks::close(&client, &withdraw, "calc.lead").await;
+        assert_eq!(
+            refused.unwrap_err(),
+            "answered: the person answered it themselves (\"go ahead\"), and their answer \
+             waits in your line"
+        );
+        assert_eq!(settled, None);
+        assert!(relates.lock().unwrap().is_empty());
     }
 
     /// A task whose maker was deleted, its name since taken by another

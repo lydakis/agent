@@ -209,6 +209,53 @@ class RelationTests(ModelFixture):
                           client.request('relations', bot='Lead', kinds=['reaction'])['result']['relations']],
                          ['reaction'])
 
+    def test_a_message_in_line_says_what_it_will_relate_once_taken(self):
+        client = self.client('echo')
+        client.request('create', bot='Lead', workspace=str(self.path), declare=[START])
+        self.model.call_script = [('start_task', {'name': 'fix'})]
+        turn = client.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
+        call = call_entry(client, 'Lead', 'script-0')
+        relation = {'kind': 'answer', 'target': {'node': call['node'], 'call_id': 'script-0'},
+                    'body': {'words': 'Ship it'}}
+
+        def send(request_id):
+            sent = client.request('submit', bot='Lead', request_id=request_id, prompt='Ship it',
+                                  delivery='queue', person='George', relates_to=relation)['result']
+            return sent['message']
+
+        def waiting():
+            page = client.request('messages', bot='Lead', waiting=True)['result']['messages']
+            return [(m['message'], m.get('relates_to')) for m in page]
+
+        # In line behind the running turn: its event and its row say what
+        # it will relate, though it relates nothing yet.
+        first = send('a1')
+        queued = client.receive(lambda m: m.get('event') == 'queued' and m.get('message') == first)
+        self.assertEqual(queued['data']['relates_to'], relation)
+        self.assertEqual(waiting(), [(first, relation)])
+        self.assertEqual(client.request('relations', bot='Lead', kinds=['answer'])['result']['relations'], [])
+        # Taken back, it leaves the line; one sent again waits in its place.
+        client.request('interrupt', bot='Lead', turn=first)
+        client.receive(lambda m: m.get('event') == 'message_ended' and m.get('message') == first)
+        second = send('a2')
+        self.assertEqual(waiting(), [(second, relation)])
+        # Taken in once the turn ends: the turn it opens says so, and the
+        # relation happens then.
+        client.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='asked')
+        accepted = client.receive(lambda m: m.get('event') == 'accepted' and m.get('turn') == second)
+        self.assertEqual(accepted['data']['relates_to'], relation)
+        self.assertEqual(client.finished(second)['data']['status'], 'completed')
+        self.assertEqual(waiting(), [])
+        [row] = [m for m in client.request('messages', bot='Lead')['result']['messages'] if m['message'] == second]
+        self.assertEqual(row['relates_to'], relation)
+        self.assertEqual(said(call_entry(client, 'Lead', 'script-0')), [('answer', 'script-0', {'words': 'Ship it'})])
+        # A message sent with none says none.
+        plain = client.request('submit', bot='Lead', request_id='p', prompt='hi')['result']['message']
+        self.assertNotIn('relates_to', client.finished(plain)['data'])
+        [row] = [m for m in client.request('messages', bot='Lead')['result']['messages'] if m['message'] == plain]
+        self.assertNotIn('relates_to', row)
+
     def test_what_a_relation_may_say_and_be_about(self):
         client, turn, call = self.asked()
         bad = [({'kind': ''}, 'invalid_relation'),
