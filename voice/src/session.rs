@@ -9,8 +9,9 @@
 //! starting with the person), and switches once nobody is talking, with
 //! the last three seconds of mic audio sent again so words said at the
 //! switch reach it. Text from the window that comes mid-switch waits for
-//! the new connection, and text that comes while Sonic answers or hears
-//! the person waits until it is done, then goes in as one block.
+//! the new connection, and text that comes while Sonic answers, while its
+//! speech still plays or while it hears the person waits until it is
+//! done, then goes in as one block.
 //!
 //! Sonic ends a connection that hears no audio for 55 seconds, so while
 //! the mic sends nothing, as when the link lending it drops, silence goes
@@ -118,6 +119,9 @@ pub struct Session {
     /// Sonic is making an answer, from its first block until the answer
     /// ends in a turn's end, a tool call or the person speaking over it.
     answering: bool,
+    /// When the speech received so far ends playing: Sonic makes speech
+    /// faster than it plays, so its answer ends well before it is heard.
+    playing_until: Instant,
     /// Tool calls the window has not answered: id to the connection's
     /// number.
     pending: HashMap<String, u64>,
@@ -165,6 +169,7 @@ impl Session {
             held: Vec::new(),
             hearing: false,
             answering: false,
+            playing_until: Instant::now(),
             pending: HashMap::new(),
             muted: false,
             speaking: false,
@@ -321,12 +326,16 @@ impl Session {
     }
 
     /// What the window sent and is still kept, as one block, unless Sonic
-    /// is answering or hearing the person: Sonic takes text in as the
-    /// person speaking, so text sent then cuts its answer off. Codex holds
-    /// its own request for an answer the same way while one is under way
-    /// (`RealtimeResponseCreateQueue`).
+    /// is answering, its speech is still playing, or it hears the person:
+    /// Sonic takes text in as the person speaking, so text sent then cuts
+    /// its answer off. Codex holds its own request for an answer the same
+    /// way while one is under way (`RealtimeResponseCreateQueue`).
     fn flush(&mut self, live: &Live) {
-        if self.answering || self.hearing || self.queued.is_empty() {
+        if self.answering
+            || self.hearing
+            || self.queued.is_empty()
+            || Instant::now() < self.playing_until
+        {
             return;
         }
         let text = std::mem::take(&mut self.queued).join("\n");
@@ -604,6 +613,10 @@ impl Session {
                 _ = tick.tick() => {
                     let Some(live) = &current else { continue };
                     self.fill_silence(live);
+                    // Speech that ended playing lets what waited go.
+                    if next.is_none() {
+                        self.flush(live);
+                    }
                     let age = live.opened.elapsed();
                     let quiet = !self.speaking && !self.hearing && self.pending.is_empty()
                         && self.last_said.elapsed() >= self.timing.quiet;
@@ -742,6 +755,10 @@ impl Session {
                     .unwrap_or_default();
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(content) {
                     let samples = audio::from_bytes(&bytes);
+                    let lasts = Duration::from_secs_f64(
+                        samples.len() as f64 / f64::from(audio::SPEAK_RATE),
+                    );
+                    self.playing_until = self.playing_until.max(Instant::now()) + lasts;
                     self.meter.speak(&samples);
                     let _ = self.audio.to.send(ToAudio::Speak(samples));
                 }
@@ -823,6 +840,7 @@ impl Session {
 
     fn barge_in(&mut self) {
         self.answering = false;
+        self.playing_until = Instant::now();
         let _ = self.audio.to.send(ToAudio::Flush);
         self.meter.flush();
         if self.speaking {
