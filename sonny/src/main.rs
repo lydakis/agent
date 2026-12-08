@@ -50190,21 +50190,18 @@ mod tests {
             "x".repeat(546),
             "x".repeat(586)
         );
-        let previous = "### Previous turn 1\nUser:\nDeploy?\n\nAssistant:\nMessage from shop.fix:\nDone.\n\nDeployed.";
+        let previous = "### Previous turn 1\nUser:\nDeploy?\n\nAssistant:\nAgent message from shop.fix:\nDone.\n\nDeployed.";
         assert!(
             context.ends_with(&format!("\n\n{latest}\n\n{previous}\n</startup_context>")),
             "{context}"
         );
         assert!(context.len() <= 1_200 * 4 + 300);
         assert_eq!(voice::context(&entries[..1]), "");
-        // A worker's task, from the lead that started it, starts the
-        // first turn.
-        let context = voice::context(&[entries[2].clone(), entries[5].clone()]);
-        assert!(
-            context.ends_with(
-                "### Latest turn\nUser:\nMessage from shop.fix:\nDone.\n\nAssistant:\nDeployed.\n</startup_context>"
-            ),
-            "{context}"
+        // Another agent's message before the person's first, as a lead's
+        // task for a worker it started, is left out, as Codex leaves it.
+        assert_eq!(
+            voice::context(&[entries[2].clone(), entries[5].clone()]),
+            ""
         );
     }
 
