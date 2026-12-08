@@ -115,24 +115,25 @@ def seed(agent, store, work, env, agents, askers):
             turn = need(control.request('submit', bot=name, request_id=f'{name}-ask',
                                         prompt=f'ask:Ship {n}?'), 'submit')['message']
             handles.append((name, turn))
-        for name, turn in handles:
-            while True:
-                listed = need(control.request('tool_calls', bot=name), 'tool_calls')
-                calls = [c for c in listed.get('calls', []) if c.get('turn') == turn]
-                if calls:
-                    break
-                time.sleep(.02)
-            need(control.request('tool_result', bot=name, turn=turn, call_id=calls[0]['call_id'],
-                                 output=json.dumps({'asked': True})), 'tool_result')
+        waiting = dict(handles)
+        while waiting:
+            listed = need(control.request('tool_calls', tag='bench', limit=256), 'tool_calls')
+            for call in listed.get('calls', []):
+                if waiting.get(call['bot']) == call['turn']:
+                    need(control.request('tool_result', bot=call['bot'], turn=call['turn'],
+                                         call_id=call['call_id'], output='{"asked":true}'), 'tool_result')
+                    del waiting[call['bot']]
+            time.sleep(.02)
         wait_all(control, [f'{name}/{turn}' for name, turn in handles])
         rest = agents - askers - 1
         projects = max(1, rest // 100)
-        turns = [need(control.request('submit', bot='p0.lead', request_id='lead-1', prompt='hi'),
-                      'submit')['message']]
-        turns = ['p0.lead/%d' % turns[0]]
+        sent = need(control.request('submit', bot='p0.lead', request_id='lead-1', prompt='hi'), 'submit')
+        turns = [f'p0.lead/{sent["message"]}']
         for k in range(rest):
             name = f'p{1 + k % projects}.t{k // projects}'
-            need(control.request('create', bot=name, workspace=str(work / f'p{1 + k % projects}')), 'create')
+            folder = work / f'p{1 + k % projects}'
+            folder.mkdir(exist_ok=True)
+            need(control.request('create', bot=name, workspace=str(folder)), 'create')
             sent = need(control.request('submit', bot=name, request_id=f'{name}-1', prompt='hi'), 'submit')
             turns.append(f'{name}/{sent["message"]}')
             if len(turns) >= 256:
@@ -182,7 +183,9 @@ def run(side, agent, sonny, seeded, work, env, askers, answered):
         began = time.monotonic()
         window = Screen([sonny, '--store', str(store), '--socket', str(tapped), '--agent', 'p0.lead',
                          '--no-sound', '--no-layout'], env, str(work / 'p0'), columns=150, rows=40)
+        window.wait('composer', lambda line: 'Message' in line, 120)
         counted = until_count(window, askers, 300)
+        counted = counted is not None and round(time.monotonic() - began, 2) or None
         quiet(pids())
         ops, _, read = tap.counts()
         result['start'] = {'counted_s': counted, 'settled_s': round(time.monotonic() - began, 2),

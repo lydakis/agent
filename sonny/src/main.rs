@@ -2120,7 +2120,6 @@ async fn read_status_of(
         // an answer waiting in its line: read once, for it alone.
         if asking.is_none()
             && running
-            && name != view.bot
             && !open.is_empty()
             && let Ok(in_line) = asks::in_line(client, name).await
         {
@@ -7157,8 +7156,9 @@ async fn standing(client: &Client, rows: u64, local: Local) -> (u64, Option<Vec<
     (mark.finish(), held)
 }
 
-/// A window's own question and calls.
-type Local = (usize, usize);
+/// A window's own question and calls, and a mark of the answers it hears
+/// of that wait in line: one that comes or goes counts the agents again.
+type Local = (usize, usize, u64);
 
 /// A mark of where the agents `listed` stand as their rows say it: the
 /// sum of each row's [`row_mark`], so a row that changes changes it by its
@@ -14913,6 +14913,14 @@ impl App {
         let here = (
             asks.iter().filter(|ask| ask.task.is_none()).count(),
             approvals.len(),
+            {
+                use std::hash::{Hash, Hasher};
+                let mut answered = self.answered_in_line();
+                answered.sort();
+                let mut mark = std::collections::hash_map::DefaultHasher::new();
+                answered.hash(&mut mark);
+                mark.finish()
+            },
         );
         let local: Local = here;
         let whole = changes.snapshot.is_some();
