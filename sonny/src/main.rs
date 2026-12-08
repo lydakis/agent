@@ -48089,6 +48089,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store);
     }
 
+    /// A script's steps the upgrade could not read leave the agent not
+    /// ready, to be written again, rather than ready without them.
+    #[tokio::test]
+    async fn a_margin_upgrade_that_cannot_read_a_script_s_steps_is_not_done() {
+        let kept = Related::default();
+        let client = relations_daemon(kept.clone(), Arc::default(), |asked| {
+            match asked["op"].as_str() {
+                Some("history_nodes") if asked["min_node"] == 1 => json!({"nodes": [{"node": 1}]}),
+                Some("history_nodes") => json!({"nodes": []}),
+                Some("history_items") => json!({"items": [{"node": 1, "stepped": ["e1"],
+                "item": {"type": "function_call_output", "call_id": "e1", "output": "ok"}}]}),
+                Some("step_calls") => json!({"error": "daemon_unavailable"}),
+                _ => json!({}),
+            }
+        })
+        .await;
+        let store = std::env::temp_dir().join(unique("margin-steps"));
+        let lead = json!({"name": "calc.add", "bot_id": 10});
+        assert!(!margin::backfill_bot(&client, &store, &lead).await);
+        assert!(kept.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn a_note_put_up_again_as_it_stands_neither_opens_nor_scrolls_the_margin() {
         let kept = Related::default();
@@ -49046,42 +49068,64 @@ mod tests {
     }
 
     /// A note a script put up, too long for its relation, is read from
-    /// the steps its call ran, as the agent that ran them; while that
+    /// the steps its call ran, as the agent that ran them, or, that agent
+    /// deleted, where this one's history answered the script; while the
     /// read fails, the margin stays where it was.
     #[tokio::test]
     async fn a_long_note_a_script_put_up_is_read_from_its_step() {
+        use std::sync::atomic::{AtomicU8, Ordering};
         let (kept, ops) = (Related::default(), Arc::default());
         put(&kept, margin::READY, 1, "", json!(null));
         put(&kept, margin::RELATED, 4, "e1/s2", json!({"cut": true}));
         kept.lock().unwrap()[1]["by"] = json!({"from": {"bot": "calc", "turn": 7}});
         let long = json!({"kind": "pinned", "id": "long", "markdown": "x".repeat(3000)});
-        let reachable = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reach = reachable.clone();
+        // Unreachable, read as the agent that ran it, or that agent gone.
+        let (unreachable, ran, gone) = (0, 1, 2);
+        let state = Arc::new(AtomicU8::new(unreachable));
+        let now = state.clone();
         let client = relations_daemon(kept, ops, move |asked| {
-            if !reach.load(std::sync::atomic::Ordering::SeqCst) {
-                return json!({"error": "turn_not_found"});
-            }
-            assert_eq!((&asked["bot"], &asked["turn"], &asked["call_id"]),
-                (&json!("calc"), &json!(7), &json!("e1")));
-            json!({"steps": [
+            let now = now.load(Ordering::SeqCst);
+            let steps = json!({"steps": [
                 {"id": 1, "call_id": "e1/s1", "name": margin::TOOL, "arguments": pinned("other").to_string()},
-                {"id": 2, "call_id": "e1/s2", "name": margin::TOOL, "arguments": long.to_string()}]})
+                {"id": 2, "call_id": "e1/s2", "name": margin::TOOL, "arguments": long.to_string()}]});
+            match asked["op"].as_str() {
+                _ if now == unreachable => json!({"error": "daemon_unavailable"}),
+                Some("step_calls") if now == ran => {
+                    assert_eq!((&asked["bot"], &asked["turn"], &asked["call_id"]),
+                        (&json!("calc"), &json!(7), &json!("e1")));
+                    steps
+                }
+                Some("step_calls") if asked["turn"] == 7 => json!({"error": "bot_not_found"}),
+                Some("step_calls") => {
+                    // Where this agent's history answered the script.
+                    assert_eq!((&asked["bot"], &asked["node"]), (&json!("calc.fork"), &json!(6)));
+                    steps
+                }
+                Some("history_nodes") => {
+                    assert_eq!(asked["min_node"], 5);
+                    json!({"nodes": [{"node": 6}, {"node": 5}]})
+                }
+                Some("history_items") => json!({"items": [
+                    {"node": 5, "item": {"type": "message", "role": "user", "content": []}},
+                    {"node": 6, "stepped": ["e1"], "item": {"type": "function_call_output", "call_id": "e1", "output": "ok"}}]}),
+                _ => json!({}),
+            }
         })
         .await;
         assert!(
-            margin::relations(&client, "calc.side-1a", None)
+            margin::relations(&client, "calc.fork", None)
                 .await
                 .is_none()
         );
-        reachable.store(true, std::sync::atomic::Ordering::SeqCst);
-        let read = margin::relations(&client, "calc.side-1a", None)
-            .await
-            .unwrap();
-        let mut margin = margin::Margin::default();
-        assert_eq!(margin.bring(read), Some(Some("long".into())));
-        assert!(matches!(&margin.note("long").unwrap().body,
-            margin::Body::Markdown(text) if text.starts_with("xxx")));
-        assert!(margin.note("other").is_none());
+        for way in [ran, gone] {
+            state.store(way, Ordering::SeqCst);
+            let read = margin::relations(&client, "calc.fork", None).await.unwrap();
+            let mut margin = margin::Margin::default();
+            assert_eq!(margin.bring(read), Some(Some("long".into())));
+            assert!(matches!(&margin.note("long").unwrap().body,
+                margin::Body::Markdown(text) if text.starts_with("xxx")));
+            assert!(margin.note("other").is_none());
+        }
     }
 
     /// The person's close is the margin's own relation, written at once;

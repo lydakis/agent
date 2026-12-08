@@ -443,9 +443,24 @@ pub async fn relations(
             let asked = json!({"bot": from["bot"].as_str().unwrap_or(bot),
                 "turn": from["turn"], "call_id": script, "names": [TOOL]});
             let mut steps = Vec::new();
-            if !crate::needs::read_steps(client, asked, script, &mut steps).await {
-                return None;
+            let mut read = crate::needs::read_steps(client, asked, script, &mut steps).await;
+            // That agent deleted since: read where this one's history
+            // answered the script, which keeps its steps.
+            if read
+                .as_ref()
+                .is_err_and(|code| code == "bot_not_found" || code == "turn_not_found")
+            {
+                steps.clear();
+                read = match answered_at(client, bot, node, script).await? {
+                    Some(at) => {
+                        let asked =
+                            json!({"bot": bot, "node": at, "call_id": script, "names": [TOOL]});
+                        crate::needs::read_steps(client, asked, script, &mut steps).await
+                    }
+                    None => Ok(()),
+                };
             }
+            read.ok()?;
             arguments.extend(
                 (steps.iter())
                     .filter(|item| item["type"] == "function_call")
@@ -460,6 +475,40 @@ pub async fn relations(
         relation["body"] = arguments.get(&(node, call)).cloned().unwrap_or(Value::Null);
     }
     Some(read)
+}
+
+/// The node of `bot`'s history after `node` that answered call `call`
+/// whose script ran steps: none when no such node holds it, nothing when
+/// a read fails.
+async fn answered_at(
+    client: &agent_client::Client,
+    bot: &str,
+    node: i64,
+    call: &str,
+) -> Option<Option<i64>> {
+    let mut after = node;
+    loop {
+        let asked = json!({"bot": bot, "limit": 400, "min_node": after + 1, "oldest_first": true});
+        let page = client.request("history_nodes", asked).await.ok()?;
+        let mut nodes: Vec<i64> = (page["nodes"].as_array().into_iter().flatten())
+            .filter_map(|node| node["node"].as_i64())
+            .collect();
+        nodes.sort_unstable();
+        let Some(&last) = nodes.last() else {
+            return Some(None);
+        };
+        for chunk in nodes.chunks(crate::HISTORY_NODES) {
+            let read = crate::history_items(client, json!({"bot": bot, "nodes": chunk}));
+            for entry in read.await.ok()?["items"].as_array().into_iter().flatten() {
+                if (entry["stepped"].as_array().into_iter().flatten())
+                    .any(|stepped| stepped == call)
+                {
+                    return Some(entry["node"].as_i64());
+                }
+            }
+        }
+        after = last;
+    }
 }
 
 /// A call's arguments, as its item keeps them.
@@ -544,7 +593,10 @@ pub async fn backfill_bot(client: &agent_client::Client, store: &Path, record: &
                 let Some(node) = entry["node"].as_i64() else {
                     continue;
                 };
-                let mut items = crate::needs::steps_before(client, bot, entry).await;
+                let mut items = Vec::new();
+                if !crate::needs::read_steps_before(client, bot, entry, &mut items).await {
+                    return false;
+                }
                 items.extend(
                     entry
                         .get("item")

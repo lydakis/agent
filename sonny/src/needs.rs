@@ -544,15 +544,28 @@ pub const DRAWN_STEPS: [&str; 12] = [
 /// them with the call. None for an entry answering no call that ran
 /// steps, or when a read fails.
 pub async fn steps_before(client: &Client, bot: &str, entry: &Value) -> Vec<Value> {
-    let (Some(node), Some(calls)) = (entry["node"].as_i64(), entry["stepped"].as_array()) else {
-        return Vec::new();
-    };
     let mut items = Vec::new();
+    let _ = read_steps_before(client, bot, entry, &mut items).await;
+    items
+}
+
+/// [`steps_before`] into `items`: whether every page was read.
+pub async fn read_steps_before(
+    client: &Client,
+    bot: &str,
+    entry: &Value,
+    items: &mut Vec<Value>,
+) -> bool {
+    let (Some(node), Some(calls)) = (entry["node"].as_i64(), entry["stepped"].as_array()) else {
+        return true;
+    };
     for call in calls.iter().filter_map(Value::as_str) {
         let asked = json!({"bot": bot, "node": node, "call_id": call, "names": DRAWN_STEPS});
-        items.extend(kept_steps(client, asked, call).await);
+        if read_steps(client, asked, call, items).await.is_err() {
+            return false;
+        }
     }
-    items
+    true
 }
 
 /// The items of the steps call `call` of `turn` ran, as [`steps_before`]
@@ -579,27 +592,27 @@ pub async fn steps_of(
 /// far as it read when a read fails.
 async fn kept_steps(client: &Client, asked: Value, call: &str) -> Vec<Value> {
     let mut items = Vec::new();
-    read_steps(client, asked, call, &mut items).await;
+    let _ = read_steps(client, asked, call, &mut items).await;
     items
 }
 
-/// [`kept_steps`] into `items`: whether every page was read.
+/// [`kept_steps`] into `items`, every page or the code of the read that
+/// failed.
 pub async fn read_steps(
     client: &Client,
     mut asked: Value,
     call: &str,
     items: &mut Vec<Value>,
-) -> bool {
+) -> Result<(), String> {
     loop {
-        let Ok(page) = client.request("step_calls", asked.clone()).await else {
-            return false;
-        };
+        let page =
+            (client.request("step_calls", asked.clone()).await).map_err(|error| error.code)?;
         for step in page["steps"].as_array().into_iter().flatten() {
             items.extend(step_items(step, call));
         }
         match page["next_after"].as_i64() {
             Some(after) => asked["after"] = json!(after),
-            None => return true,
+            None => return Ok(()),
         }
     }
 }

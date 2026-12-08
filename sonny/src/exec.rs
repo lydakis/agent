@@ -1039,6 +1039,14 @@ impl Steps {
             .flatten()
     }
 
+    /// The agent whose call ran these steps, on this machine's daemon.
+    fn bot(&self) -> Option<&str> {
+        match &self.via {
+            Via::Daemon { bot, .. } => Some(bot),
+            Via::Link(_) => None,
+        }
+    }
+
     /// The steps of a call made over a link, put to its agent's gate there.
     pub fn over(asker: crate::link::Asker) -> Self {
         Self::via(Via::Link(asker))
@@ -3661,6 +3669,12 @@ impl Caller {
         *self.calls.lock().unwrap().entry(id.clone()).or_default() += 1;
         *counted = Some(id.clone());
         let waiting = self.clock.wait();
+        // A bot's margin calls are answered one at a time, each kept
+        // before the next reads the margin, as its direct calls are.
+        let serial = match (id == crate::margin::TOOL).then(|| steps.bot()).flatten() {
+            Some(bot) => Some(crate::margin::serial(bot).lock_owned().await),
+            None => None,
+        };
         let (running, ran) = (Arc::clone(&steps), step.clone());
         let call = Abort(
             self.host
@@ -3671,7 +3685,7 @@ impl Caller {
             .map_err(|e| e.to_string())
             .and_then(|called| called);
         self.told(steps, step, &result, called).await;
-        drop(waiting);
+        drop((serial, waiting));
         result
     }
 
@@ -4826,6 +4840,56 @@ text(r.content.map(c => c.type === "image" ? `${c.type} ${c.mimeType} ${c.data}`
         while let Ok(step) = steps.try_recv() {
             assert_ne!(step["op"], "approve_step", "{step}");
         }
+        hub.stop().await;
+    }
+
+    /// Margin calls a script makes at once are answered one at a time,
+    /// each told before the next reads the margin, as direct ones are.
+    #[tokio::test]
+    async fn a_script_s_margin_calls_are_answered_one_at_a_time() {
+        let dir = scratch("sonny-margin");
+        let hub = hub(&dir).await;
+        let (client, _steps) = gate(&dir, Duration::ZERO, None).await;
+        let (ran, _runs) = tokio::sync::mpsc::unbounded_channel();
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (now, highest) = (Arc::clone(&running), Arc::clone(&most));
+        let mut own = sonny_own(ran);
+        own.tools = vec![
+            json!({"name": crate::margin::TOOL, "description": "The margin.",
+            "parameters": {"type": "object"}, "answered_by": crate::served::TAG}),
+        ]
+        .into();
+        own.run = Arc::new(move |_call: Value| {
+            let (now, highest) = (Arc::clone(&now), Arc::clone(&highest));
+            Box::pin(async move {
+                let at = now.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                highest.fetch_max(at, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                now.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Value::String("In the margin.".into()))
+            })
+        });
+        let asker = Steps::new(client, "shop.lead".into(), 7, "c1".into()).with_own(own);
+        let script = r#"const notes = ["a", "b", "c"].map(id => tools.margin({kind: "pinned", id, markdown: id}));
+text((await Promise.all(notes)).map(said => said.content[0].text).join(","));"#;
+        let said = run(
+            &hub,
+            Some(&dir),
+            "shop.lead",
+            script,
+            Duration::from_secs(30),
+            Some(asker),
+        )
+        .await
+        .unwrap();
+        assert!(
+            said.as_str()
+                .unwrap()
+                .contains("In the margin.,In the margin.,In the margin."),
+            "{said}"
+        );
+        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
         hub.stop().await;
     }
 
