@@ -2002,8 +2002,7 @@ async fn answered_above(
             }
         }
         let entries = entries(client, bot, nodes).await?;
-        // The asks this bot's answers were counted for, and those messages.
-        let (mut taken, mut answers) = (Vec::new(), Vec::new());
+        let mut answers = Vec::new();
         // Asks an answer can't be read for: a later answer isn't their first.
         let mut unread = Vec::new();
         for relation in relations {
@@ -2034,18 +2033,28 @@ async fn answered_above(
             else {
                 continue;
             };
-            if taken.iter().any(|taken: &String| taken == id) {
+            if decisions.iter().any(|d: &policy::Decision| d.id == id) {
                 continue;
             }
             let Some((_, pick)) = crate::asks::split(&text) else {
                 continue;
             };
-            // The person's later words are read after the answer: one whose
-            // message is gone (a fork's source deleted) can't be followed.
-            let Some(number) = answer["message"].as_i64() else {
+            // The person's later words to this agent are read after the
+            // answer, so it counts only as an answer this agent took in: not
+            // one a fork holds from its source, or whose message is gone.
+            let (Some(number), Some(to)) = (
+                answer["message"].as_i64(),
+                answer["handle"]
+                    .as_str()
+                    .and_then(|handle| handle.rsplit_once('/')),
+            ) else {
                 unread.push((node, call));
                 continue;
             };
+            if to.0 != bot {
+                unread.push((node, call));
+                continue;
+            }
             let Some(ask) = (crate::responses(&asking["item"]).iter())
                 .find(|item| {
                     item["type"] == "function_call"
@@ -2072,62 +2081,45 @@ async fn answered_above(
                 unread.push((node, call));
                 continue;
             }
-            taken.push(id.to_owned());
-            // A fork shares its source's answers: each bot's words still
-            // follow its own, and an answer its source took in is followed
-            // by the person's words to the source too.
-            let to = (answer["handle"].as_str())
-                .and_then(|handle| Some(handle.rsplit_once('/')?.0))
-                .unwrap_or(bot);
-            answers.push((to.to_owned(), number));
-            if !decisions.iter().any(|d: &policy::Decision| d.id == id) {
-                decisions.push(policy::Decision {
-                    id: id.to_owned(),
-                    question: ask.question,
-                    covers: Some(covers.into()),
-                    answered: Some((turn, pick.trim().to_owned())),
-                });
-            }
+            answers.push(number);
+            decisions.push(policy::Decision {
+                id: id.to_owned(),
+                question: ask.question,
+                covers: Some(covers.into()),
+                answered: Some((turn, pick.trim().to_owned())),
+            });
         }
-        let mut to: Vec<String> = answers.iter().map(|(to, _)| to.clone()).collect();
-        to.sort();
-        to.dedup();
-        for to in to {
-            let first = (answers.iter())
-                .filter(|(answered, _)| *answered == to)
-                .map(|(_, number)| *number)
-                .min();
-            let read = client
-                .request(
-                    "messages",
-                    json!({"bot":to,"after":first,"from":["person"],"newest":true,"words":true,
-                        "limit":256}),
-                )
-                .await?;
-            let mut later = Vec::new();
-            let mut more = !read["next_before"].is_null();
-            for message in read["messages"].as_array().into_iter().flatten() {
-                let (Some(number), Some(text)) =
-                    (message["message"].as_i64(), message["text"].as_str())
-                else {
-                    continue;
-                };
-                // A person the client named is not the person.
-                if message.get("person").is_some()
-                    || answers.iter().any(|(_, answer)| *answer == number)
-                {
-                    continue;
-                }
-                // Whole or not at all: a cut could leave a grant without the
-                // limit that follows it.
-                if message["text_cut"] == true || text.len() > PERSON_BYTES {
-                    more = true;
-                    continue;
-                }
-                later.push(json!({"message":number,"text":text}));
+        let Some(&first) = answers.iter().min() else {
+            continue;
+        };
+        let read = client
+            .request(
+                "messages",
+                json!({"bot":bot,"after":first,"from":["person"],"newest":true,"words":true,
+                    "limit":256}),
+            )
+            .await?;
+        let mut later = Vec::new();
+        let mut more = !read["next_before"].is_null();
+        for message in read["messages"].as_array().into_iter().flatten() {
+            let (Some(number), Some(text)) =
+                (message["message"].as_i64(), message["text"].as_str())
+            else {
+                continue;
+            };
+            // A person the client named is not the person.
+            if message.get("person").is_some() || answers.contains(&number) {
+                continue;
             }
-            persons.add(Some(&to), &json!({"persons":later,"persons_more":more}));
+            // Whole or not at all: a cut could leave a grant without the
+            // limit that follows it.
+            if message["text_cut"] == true || text.len() > PERSON_BYTES {
+                more = true;
+                continue;
+            }
+            later.push(json!({"message":number,"text":text}));
         }
+        persons.add(Some(bot), &json!({"persons":later,"persons_more":more}));
     }
     Ok(decisions)
 }
@@ -2801,8 +2793,7 @@ mod tests {
             (101, json!({"node": 101, "item": publish.clone()})),
             (
                 102,
-                json!({"node": 102, "message": 12, "handle": "shop.lead/12",
-                    "item": answered(10, "a1", &publish)}),
+                json!({"node": 102, "message": 12, "item": answered(10, "a1", &publish)}),
             ),
             (103, json!({"node": 103, "item": plain.clone()})),
             (
@@ -2869,8 +2860,15 @@ mod tests {
                     node => panic!("unexpected {node:?}"),
                 },
                 (Some("history_items"), _) => {
+                    // Every answer here went to the lead, the fork's too.
                     let items: Option<Vec<Value>> = (asked["nodes"].as_array().unwrap().iter())
-                        .map(|node| entries.get(&node.as_i64().unwrap()).cloned())
+                        .map(|node| {
+                            let mut entry = entries.get(&node.as_i64().unwrap())?.clone();
+                            if let Some(message) = entry["message"].as_i64() {
+                                entry["handle"] = json!(format!("shop.lead/{message}"));
+                            }
+                            Some(entry)
+                        })
                         .collect();
                     match items {
                         Some(items) => json!({"items": items}),
@@ -2915,8 +2913,8 @@ mod tests {
             ..Persons::default()
         };
         // A fork of the lead that holds the lead's answer, nearer the turn:
-        // the person's words to the fork alone don't follow the answer the
-        // lead took in before the fork.
+        // the answer counts as the lead's, which took it in, followed by
+        // the person's words to the lead.
         let chain = ["shop.fork".to_owned(), "shop.lead".to_owned()];
         let Ok(decisions) = answered_above(&client, &chain, &mut persons).await else {
             panic!("the read failed")
@@ -2939,9 +2937,8 @@ mod tests {
                 answered: Some((11, "Publish it".into())),
             }]
         );
-        // The person's later words to the agent that took the answer in
-        // come with it, as theirs to that agent: the lead's "hold off",
-        // though its fork brought the answer first.
+        // The person's later words to the lead come with it, as theirs to
+        // the lead, so a later "hold off" reads as the later word.
         assert!(!persons.more);
         assert_eq!(
             persons.finish(),
