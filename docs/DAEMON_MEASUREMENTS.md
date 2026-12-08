@@ -16493,3 +16493,46 @@ page cache dropped before each run.
 0.12.6's: each opens on main, runs, goes down with `store_down.py` and
 opens on its release. It passes. 0.12.5's fixture goes, keeping the last
 two releases'.
+
+
+## Answers waiting in line (protocol 121), 2026-12-08
+
+A message keeps the `relates_to` it was sent with until a turn takes it,
+and now says it back: in its `queued`, `attached`, `accepted` and `steered`
+events, and in its `messages` row (a `LEFT JOIN` on `relations(message)`,
+indexed). No store job is added on a turn's path. `accepted` and `steered`
+read the kept relation inside the transaction they already hold.
+
+`bench/answers_in_line.py`, main 1738794 against the branch, both release
+builds, on one synthetic store per size. Sonny opens on `p0.lead`, whose
+30 tasks each asked a question and then were kept busy. The bench sends 10
+answers from outside the window, takes half of them back, then lets every
+turn go. Each cell is the median of four rounds, alternating which side
+goes first: time, then window+daemon CPU, requests, bytes the window read,
+and the window's anonymous PSS.
+
+| agents | step | main | branch |
+| ---: | --- | --- | --- |
+| 50 | window opens: footer counts | 0.42 s · 0.04+0.11 s CPU · 226 req · 239 KiB · 5.2 MiB | 0.44 s · 0.06+0.11 s CPU · 258 req · 232 KiB · 5.2 MiB |
+| 50 | answers sent: footer stops counting them | never · 0.11+0.02 s CPU · 21 req · 200 KiB · 5.3 MiB | 2.58 s · 0.03+0.02 s CPU · 39 req · 61 KiB · 5.3 MiB |
+| 50 | half taken back: counted again | never · 0.1+0.01 s CPU · 21 req · 195 KiB · 5.3 MiB | 2.54 s · 0.01+0.01 s CPU · 41 req · 60 KiB · 5.4 MiB |
+| 50 | turns take the rest: footer settles | 2.37 s · 0.03+0.08 s CPU · 233 req · 164 KiB · 5.5 MiB | 0.0 s · 0.03+0.06 s CPU · 119 req · 47 KiB · 5.4 MiB |
+| 5,000 | window opens: footer counts | 0.55 s · 0.53+3.7 s CPU · 10147 req · 5929 KiB · 6.7 MiB | 0.54 s · 0.59+4.14 s CPU · 10179 req · 5932 KiB · 6.6 MiB |
+| 5,000 | answers sent: footer stops counting them | never · 0.1+0.02 s CPU · 21 req · 201 KiB · 6.7 MiB | 2.37 s · 0.02+0.02 s CPU · 39 req · 62 KiB · 6.7 MiB |
+| 5,000 | half taken back: counted again | never · 0.09+0.02 s CPU · 21 req · 196 KiB · 6.7 MiB | 2.51 s · 0.01+0.01 s CPU · 41 req · 60 KiB · 6.7 MiB |
+| 5,000 | turns take the rest: footer settles | 2.39 s · 0.03+0.08 s CPU · 233 req · 168 KiB · 6.8 MiB | 0.0 s · 0.01+0.06 s CPU · 120 req · 50 KiB · 6.7 MiB |
+| 10,000 | window opens: footer counts | 0.6 s · 1.15+8.29 s CPU · 20169 req · 11735 KiB · 8.1 MiB | 0.56 s · 1.08+7.82 s CPU · 20201 req · 11738 KiB · 8.1 MiB |
+| 10,000 | answers sent: footer stops counting them | never · 0.1+0.03 s CPU · 21 req · 201 KiB · 8.1 MiB | 2.18 s · 0.01+0.01 s CPU · 39 req · 62 KiB · 8.1 MiB |
+| 10,000 | half taken back: counted again | never · 0.1+0.02 s CPU · 21 req · 196 KiB · 8.1 MiB | 2.5 s · 0.02+0.02 s CPU · 41 req · 60 KiB · 8.1 MiB |
+| 10,000 | turns take the rest: footer settles | 1.45 s · 0.03+0.07 s CPU · 233 req · 169 KiB · 8.1 MiB | 0.0 s · 0.02+0.05 s CPU · 119 req · 49 KiB · 8.2 MiB |
+
+Observations:
+
+- **Answering.** On main the footer never stops counting a question whose answer waits in line: the 30 s in the bench is its limit. Here it stops in 1.6 to 2.6 s, the time it takes a window to draw again after the event. That costs 39 small requests where main made 21 (its own redraws), and a third of the bytes.
+- **Take-back.** Taken back unread, the question is counted again in about 2.5 s. On main it was never uncounted.
+- **Read-in.** Once a turn takes the answer in, the footer is already right (0 s against 1.4 to 2.4 s on main). It reads half the requests and a third of the bytes, because the window settles the question where it stands instead of reading the agent's history again.
+- **Window start.** Even at every size.
+  - The time to the first count is within 0.05 s of main: 0.44 against 0.42 s at 50, 0.54 against 0.55 at 5,000, 0.56 against 0.60 at 10,000.
+  - Window CPU, daemon CPU and the window's memory fall inside main's own spread across the four rounds. At 5,000 the daemon took 3.5 to 4.5 s on both sides; at 10,000, 7.6 to 8.1 here against 7.7 to 8.7.
+  - It makes 32 more `messages` reads than main at every size, each indexed and a few hundred bytes. Thirty read the line of each busy agent with a question open, as its history is read. Two read a whole project's lines for `/status`, one per pass. Nobody else's line is read.
+- **Memory.** A heap profile (`valgrind --tool=massif`) of the window at 10,000 agents right after it opens comes to 12.466 MB here against 12.462 MB on main, with a peak of 13.04 against 13.03 MB. An earlier version of this branch held 24 bytes more for every agent it had read (+0.39 MB at 10,000). The answers waiting in a line now travel beside a read and are never kept.
