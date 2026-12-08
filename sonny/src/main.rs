@@ -6276,6 +6276,32 @@ struct Running {
     paced: Option<Value>,
 }
 
+impl Running {
+    /// The phase of a turn paced on `on` (`turn_paced`'s data, or a
+    /// record's `waiting_on`): paused, stopped, held on what the person
+    /// must fix, or paced on something Sonny tries again by itself.
+    fn pace(&mut self, on: &Value) {
+        self.paced = None;
+        self.phase = if on["paused"] == true {
+            "Paused".into()
+        } else if on["stopped"] == true {
+            // The daemon stopped; its next start continues it.
+            "Stopped".into()
+        } else if let Some(code) =
+            (on["blocked"]["code"].as_str()).filter(|code| status::persons(code))
+        {
+            // Held on a cause the person can fix; /status says how.
+            let (what, _) = status::held_cause(code, on["blocked"]["detail"].as_str());
+            format!("Held: {what}")
+        } else {
+            // Something Sonny tries again by itself: the row says why
+            // and when.
+            self.paced = Some(on.clone());
+            "Paced".into()
+        };
+    }
+}
+
 /// The lists of a setting's values `/permissions` opens over the composer.
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
@@ -12331,6 +12357,15 @@ impl App {
                 self.turn_began_at(&page);
             }
         }
+        // Paced or not as the record says now: a pace that lifted while
+        // away, its events not replayed, is not kept.
+        if let Some(running) = &mut self.running {
+            match record["status"].as_str() {
+                Some("paced") => running.pace(&record["waiting_on"]),
+                _ if running.paced.take().is_some() => running.phase = "Working".into(),
+                _ => {}
+            }
+        }
         self.approvals_read(self.running.as_ref().map(|r| r.turn), approvals);
         // Answered while away, its verdict unheard: read from the audit
         // trail, as a task's is.
@@ -16996,25 +17031,7 @@ impl App {
             }
             "turn_paced" => {
                 if let Some(running) = &mut self.running {
-                    running.paced = None;
-                    running.phase = if data["paused"] == true {
-                        "Paused".into()
-                    } else if data["stopped"] == true {
-                        // The daemon stopped; its next start continues it.
-                        "Stopped".into()
-                    } else if let Some(code) =
-                        (data["blocked"]["code"].as_str()).filter(|code| status::persons(code))
-                    {
-                        // Held on a cause the person can fix; /status says how.
-                        let (what, _) =
-                            status::held_cause(code, data["blocked"]["detail"].as_str());
-                        format!("Held: {what}")
-                    } else {
-                        // Something Sonny tries again by itself: the row
-                        // says why and when.
-                        running.paced = Some(data.clone());
-                        "Paced".into()
-                    };
+                    running.pace(data);
                 }
             }
             "turn_resumed" => {
@@ -27352,7 +27369,7 @@ impl App {
             ],
         };
         if let Some(running) = self.running.as_ref().filter(|_| !self.zen_hides()) {
-            if let Some(on) = &running.paced {
+            if let Some(on) = running.paced.as_ref().filter(|_| running.phase == "Paced") {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as u64);
@@ -41698,6 +41715,19 @@ mod tests {
             assert_eq!(phase(&app), "Paced", "{on}");
             assert_eq!(app.running.as_ref().unwrap().paced, Some(on));
         }
+        let row = |app: &App| {
+            let line = app.status_row(100);
+            line.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        assert!(row(&app).starts_with("◌ Paced · usage limit reached · retries"));
+        // A phase set by anything after it, as an event the pace missed
+        // (a reconnect that did not replay its end), is drawn, not the pace.
+        app.running.as_mut().unwrap().phase = "Running cargo test".into();
+        assert!(row(&app).contains("Running cargo test"), "{}", row(&app));
+        app.running.as_mut().unwrap().phase = "Paced".into();
         // The try starts: retrying, until the model's next event.
         app.daemon(turn_event("turn_resumed", 1, json!({}))).await;
         assert_eq!(phase(&app), "Retrying");
