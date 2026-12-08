@@ -7820,8 +7820,9 @@ struct App {
     /// takes its answer in or it is taken back.
     answers_in_line: Vec<asks::InLine>,
     /// The answers sent from here that wait in this agent's line, by
-    /// message, with the question each answers.
-    sent_in_line: HashMap<i64, String>,
+    /// message, with every card key it answers: a card picked again under
+    /// its whole ID keeps both.
+    sent_in_line: HashMap<i64, Vec<String>>,
     /// Since when no turn has run with a message in line.
     in_line_since: Option<Instant>,
     /// A compaction asked for and not yet run, which the footer says.
@@ -23464,7 +23465,7 @@ impl App {
     /// person's `read` by a turn answers its question, read now; one
     /// that ended unread leaves it open again, as its history says.
     fn answer_left_line(&mut self, message: i64, read: bool) {
-        let mut keys: Vec<String> = Vec::from_iter(self.sent_in_line.remove(&message));
+        let mut keys = self.sent_in_line.remove(&message).unwrap_or_default();
         if let Some(at) = (self.answers_in_line.iter()).position(|answer| answer.message == message)
         {
             let answer = self.answers_in_line.remove(at);
@@ -23864,7 +23865,10 @@ impl App {
         let state = match waits {
             Some(message) => {
                 if ask.task.is_none() {
-                    self.sent_in_line.insert(message, ask.key());
+                    let keys = self.sent_in_line.entry(message).or_default();
+                    if !keys.contains(&ask.key()) {
+                        keys.push(ask.key());
+                    }
                 }
                 asks::State::InLine(answer)
             }
@@ -44069,6 +44073,28 @@ mod tests {
         app.restaged(Vec::new(), HashMap::new());
         assert_eq!(state(&app), Some(asks::State::Open));
         assert!(pinned(&app), "gone unread, it is open again");
+    }
+
+    /// An answer sent from here under two card keys, as a pick renamed to
+    /// its whole ID is, lets both go when it leaves the line unread.
+    #[tokio::test]
+    async fn an_answer_in_line_under_two_keys_lets_both_go() {
+        let client = daemon_answering(|_| json!({})).await;
+        let mut app = app(client);
+        let first = asks::call("ask:4/c1", &ship_it()).unwrap();
+        let whole = asks::call("ask:5/c2", &ship_it()).unwrap();
+        app.answered(&first, "Now", Some(30));
+        app.answered(&whole, "Now", Some(30));
+        for ask in [&first, &whole] {
+            assert_eq!(
+                app.settled.get(&ask.key()),
+                Some(&asks::State::InLine("Now".into()))
+            );
+        }
+        app.answer_left_line(30, false);
+        for ask in [&first, &whole] {
+            assert_eq!(app.settled.get(&ask.key()), None, "{}", ask.key());
+        }
     }
 
     /// The person's pick, sent from this window while the agent is busy,
