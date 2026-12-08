@@ -1247,8 +1247,8 @@ mod tests {
     }
 
     /// A lead withdraws an old question an agent under it asked: the close
-    /// is related on that agent's history, at the question's own call, and
-    /// its deadline goes. The person's answer stands; another lead, and an
+    /// is related on that agent's history, about the question's own call, at
+    /// its newest entry, and its deadline goes. The person's answer stands; another lead, and an
     /// outcome other than withdrawn, are refused.
     #[tokio::test]
     async fn a_lead_withdraws_a_question_of_an_agent_under_it() {
@@ -1292,7 +1292,7 @@ mod tests {
             (&related[0]["bot"], &related[0]["at"], &related[0]["target"]),
             (
                 &json!("calc.fix"),
-                &json!(10),
+                &json!(41),
                 &json!({"node": 10, "call_id": "old"})
             )
         );

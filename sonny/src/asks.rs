@@ -1938,7 +1938,7 @@ pub async fn served_close(arguments: &Value, bot: &str) -> Result<String, String
 /// goes, as it is settled now. The person's own answer stands: a question
 /// they answered is not closed. One an agent under `bot` ([`under`])
 /// asked, `bot` may withdraw, whatever its age: its close is related on
-/// that agent's history, at the ask's own call.
+/// that agent's history, about the ask's own call, at its newest entry.
 pub(crate) async fn close(
     client: &agent_client::Client,
     arguments: &Value,
@@ -2019,7 +2019,13 @@ pub(crate) async fn close(
     }
     let next = match (&under, node) {
         (Some(asker), Some(node)) => {
-            let relate = json!({"bot": asker, "at": node,
+            // Said now, at the asker's newest entry, so a fork from before
+            // it still finds the question as it stood then.
+            let head = match client.request("inspect", json!({"bot": asker})).await {
+                Ok(record) => record["head"].clone(),
+                Err(error) => return (None, Err(error.to_string())),
+            };
+            let relate = json!({"bot": asker, "at": head,
                 "request_id": format!("withdrawn.{node}.{:016x}", hashed(&call)),
                 "kind": CLOSED, "target": {"node": node, "call_id": call},
                 "body": closed_body(&state)});
