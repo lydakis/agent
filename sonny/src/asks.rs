@@ -370,13 +370,15 @@ pub fn tool() -> Value {
 }
 
 /// The `close_ask` tool as Sonny declares it on a bot, answered by its
-/// tool host, which checks the ask is the agent's and still waits.
+/// tool host, which checks the ask is the agent's, or one under it may
+/// withdraw, and still waits.
 pub fn close_tool() -> Value {
     json!({
         "name": CLOSE,
         "description": "Close a question you asked that no longer waits on the person; its card \
             shows the outcome and your note. answered: their words answered it, with the option \
-            you go with. withdrawn: it no longer matters. A later pick of theirs still answers it.",
+            you go with. withdrawn: it no longer matters; you may also withdraw a question an \
+            agent under you asked. A later pick of theirs still answers it.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -452,7 +454,9 @@ pub fn lists(arguments: &Value) -> bool {
 /// its result's `relates_to`: an `ask` that put a question says it is
 /// `opened`, so the questions an agent's history holds open are those
 /// with no answer or close after; a `close_ask` says it closed the ask's
-/// call, with its outcome and note.
+/// call, with its outcome and note; one closing a question an agent under
+/// `bot` asked says nothing, as the close is related on that agent's own
+/// history ([`served_close`]).
 pub async fn relation(
     client: &agent_client::Client,
     bot: &str,
@@ -465,6 +469,9 @@ pub async fn relation(
             let (asked, state) = closing(arguments)?;
             let (_, call) = named(&asked)?;
             let body = closed_body(&state)?;
+            if (under(client, bot, &asked).await).is_ok_and(|under| under.is_some()) {
+                return None;
+            }
             let node = call_node(client, bot, &asked).await?;
             Some(json!({"kind": CLOSED, "target": {"node": node, "call_id": call}, "body": body}))
         }
@@ -1391,10 +1398,16 @@ pub fn named(asked: &str) -> Option<(i64, &str)> {
 }
 
 /// The node of `bot`'s history holding the model's call that put ask
-/// `asked`: for an ask a script's step put, its script's call. Read
-/// forward from its turn's first prompt; a fork, whose inherited turns
-/// were another agent's messages, reads back from its head instead.
+/// `asked`: for an ask a script's step put, its script's call.
 pub async fn call_node(client: &agent_client::Client, bot: &str, asked: &str) -> Option<i64> {
+    call_entry(client, bot, asked).await?["node"].as_i64()
+}
+
+/// The entry of `bot`'s history holding the model's call that put ask
+/// `asked`, as [`call_node`] finds it. Read forward from its turn's first
+/// prompt; a fork, whose inherited turns were another agent's messages,
+/// reads back from its head instead.
+async fn call_entry(client: &agent_client::Client, bot: &str, asked: &str) -> Option<Value> {
     let (turn, call) = named(asked)?;
     let model_call = call.split('/').next()?;
     let holds = |entry: &Value| {
@@ -1428,24 +1441,103 @@ pub async fn call_node(client: &agent_client::Client, bot: &str, asked: &str) ->
             .filter_map(|n| n["node"].as_i64())
             .collect();
         for chunk in nodes.chunks(100) {
-            let read = (client.request("history_items", json!({"bot": bot, "nodes": chunk})))
+            let read = (crate::history_items(client, json!({"bot": bot, "nodes": chunk})))
                 .await
                 .ok()?;
             if let Some(entry) = (read["items"].as_array().into_iter().flatten()).find(|e| holds(e))
             {
-                return entry["node"].as_i64();
+                return Some(entry.clone());
             }
         }
     }
     let mut found = None;
     let _ = crate::said::walk(client, bot, turn, |at, entry| {
         if at == turn && holds(entry) {
-            found = entry["node"].as_i64();
+            found = Some(entry.clone());
         }
         found.is_some()
     })
     .await;
     found
+}
+
+/// The agent whose turn put ask `asked`: the one whose message opened
+/// that turn, as the ID names it, by the name it has now. None when the
+/// daemon no longer has that message.
+pub async fn asker(
+    client: &agent_client::Client,
+    asked: &str,
+) -> agent_client::Result<Option<String>> {
+    let Some((turn, _)) = named(asked) else {
+        return Ok(None);
+    };
+    let page = (client.request(
+        "messages",
+        json!({"bot": "*", "after": turn - 1, "limit": 1}),
+    ))
+    .await?;
+    let row = &page["messages"][0];
+    Ok((row["message"].as_i64() == Some(turn))
+        .then(|| row["bot"].as_str().map(str::to_owned))
+        .flatten())
+}
+
+/// Ask `asked`, which `bot` put, and where it stands, read where it was
+/// put whatever its age: at its call's own entry, or for a script's step,
+/// among the steps kept with that call; with the call's node and when it
+/// was written. None when that call put no question: a taken one says it
+/// opened one.
+pub async fn put(
+    client: &agent_client::Client,
+    bot: &str,
+    asked: &str,
+) -> Option<(Ask, State, i64, Option<i64>)> {
+    let (turn, call) = named(asked)?;
+    let entry = call_entry(client, bot, asked).await?;
+    let is_call = |item: &Value| item["type"] == "function_call" && item["call_id"] == call;
+    let item = match call.split_once('/') {
+        Some((script, _)) => (crate::needs::steps_of(client, bot, turn, script, &[TOOL]).await)
+            .into_iter()
+            .find(is_call)?,
+        None => {
+            let mut item = crate::responses(&entry["item"]).into_iter().find(is_call)?;
+            related_to(&entry, &mut item);
+            item
+        }
+    };
+    let opened = (item["relations"].as_array().into_iter().flatten())
+        .any(|relation| relation["kind"] == OPENED && relation["call_id"] == call);
+    if item["name"] != TOOL || !opened {
+        return None;
+    }
+    let arguments = serde_json::from_str::<Value>(item["arguments"].as_str()?).ok()?;
+    let ask = self::call(asked, &arguments)?;
+    let mut ledger = Ledger::of(asked);
+    ledger.read(Some(turn), &item);
+    Some((
+        ask,
+        ledger.state(asked),
+        entry["node"].as_i64()?,
+        entry["written_ms"].as_i64(),
+    ))
+}
+
+/// The agent that put ask `asked` when it is one under `bot`, made by
+/// `bot` or by one `bot` made, and so on: `bot` may withdraw it.
+pub async fn under(
+    client: &agent_client::Client,
+    bot: &str,
+    asked: &str,
+) -> Result<Option<String>, String> {
+    let asker = asker(client, asked).await.map_err(|e| e.to_string())?;
+    let Some(asker) = asker.filter(|asker| asker != bot) else {
+        return Ok(None);
+    };
+    let line = crate::asked::makers(client, &asker, |at| at["name"] == bot).await?;
+    Ok(line
+        .last()
+        .is_some_and(|at| at["name"] == bot)
+        .then_some(asker))
 }
 
 /// Has the person's answer to ask `asked`, about to be `submitted` to
@@ -1827,32 +1919,81 @@ pub async fn standing(
     Ok(found.flatten())
 }
 
-/// Sonny's answer to a `close_ask` call by `bot`: the ask closed, once it
-/// is the agent's and nobody answered it, its deadline let go. The
-/// person's own answer stands: a question they answered is not closed.
+/// Sonny's answer to a `close_ask` call by `bot` ([`close`]), with the
+/// ask's deadline let go once it is settled: nothing to fire, nothing
+/// left on disk.
 pub async fn served_close(arguments: &Value, bot: &str) -> Result<String, String> {
-    let (asked, state) = closing(arguments).ok_or(
-        "invalid_arguments: the ask's ID as ask gave it (ask:TURN/CALL), and outcome answered or \
-         withdrawn",
-    )?;
-    if matches!(&state, State::Recorded { note, .. } | State::Withdrawn(note) if note.is_empty()) {
-        return Err("invalid_arguments: a line in note for the card".into());
-    }
-    let (turn, call) = (named(&asked))
-        .map(|(turn, call)| (turn, call.to_owned()))
-        .ok_or("invalid_arguments: the ask's ID as ask gave it (ask:TURN/CALL)")?;
     let daemon = crate::trigger::Daemon::current()?;
     let socket = daemon.socket()?;
     let client = crate::trigger::connect(&socket, &daemon).await?;
-    let found = standing(&client, bot, turn, &call)
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some((ask, now)) = found else {
-        return Err(format!("ask_not_found: {asked} is no question of yours"));
+    let (settled, closed) = close(&client, arguments, bot).await;
+    if let Some((asker, asked)) = settled {
+        let _ = tokio::task::spawn_blocking(move || let_deadline_go(&asker, &asked)).await;
+    }
+    closed
+}
+
+/// The ask a `close_ask` call by `bot` names, closed once it is the
+/// agent's and nobody answered it; with the agent and ask whose deadline
+/// goes, as it is settled now. The person's own answer stands: a question
+/// they answered is not closed. One an agent under `bot` ([`under`])
+/// asked, `bot` may withdraw, whatever its age: its close is related on
+/// that agent's history, about the ask's own call, at its newest entry.
+pub(crate) async fn close(
+    client: &agent_client::Client,
+    arguments: &Value,
+    bot: &str,
+) -> (Option<(String, String)>, Result<String, String>) {
+    let Some((asked, state)) = closing(arguments) else {
+        let refusal = "invalid_arguments: the ask's ID as ask gave it (ask:TURN/CALL), and \
+            outcome answered or withdrawn";
+        return (None, Err(refusal.into()));
     };
+    if matches!(&state, State::Recorded { note, .. } | State::Withdrawn(note) if note.is_empty()) {
+        return (
+            None,
+            Err("invalid_arguments: a line in note for the card".into()),
+        );
+    }
+    let Some((turn, call)) = named(&asked).map(|(turn, call)| (turn, call.to_owned())) else {
+        let refusal = "invalid_arguments: the ask's ID as ask gave it (ask:TURN/CALL)";
+        return (None, Err(refusal.into()));
+    };
+    let under = match under(client, bot, &asked).await {
+        Ok(under) => under,
+        Err(error) => return (None, Err(error)),
+    };
+    if let Some(asker) = under
+        .as_deref()
+        .filter(|_| !matches!(state, State::Withdrawn(_)))
+    {
+        let refusal = format!("invalid_arguments: {asker} asked {asked}; you may only withdraw it");
+        return (None, Err(refusal));
+    }
+    let found = match &under {
+        Some(asker) => Ok(
+            (put(client, asker, &asked).await).map(|(ask, now, node, _)| (ask, now, Some(node)))
+        ),
+        None => (standing(client, bot, turn, &call).await)
+            .map(|found| found.map(|(ask, now)| (ask, now, None))),
+    };
+    let (ask, now, node) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return (
+                None,
+                Err(format!("ask_not_found: {asked} is no question of yours")),
+            );
+        }
+        Err(error) => return (None, Err(error.to_string())),
+    };
+    let settled = Some((
+        under.clone().unwrap_or_else(|| bot.to_owned()),
+        asked.clone(),
+    ));
     // Settled before this close, it has nothing left to remind of either:
     // its deadline goes as it would with the close.
-    let settled = match now {
+    let refusal = match now {
         State::Answered(answer) => Some(format!(
             "answered: the person answered it themselves (\"{}\"), and their answer stands",
             crate::transcript::cut(answer.lines().next().unwrap_or(""), QUOTED)
@@ -1862,32 +2003,50 @@ pub async fn served_close(arguments: &Value, bot: &str) -> Result<String, String
         }
         State::Open => None,
     };
-    if let Some(refusal) = settled {
-        let (bot, gone) = (bot.to_owned(), asked.clone());
-        let _ = tokio::task::spawn_blocking(move || let_deadline_go(&bot, &gone)).await;
-        return Err(refusal);
+    if let Some(refusal) = refusal {
+        return (settled, Err(refusal));
     }
     if let State::Recorded {
         option: Some(at), ..
     } = state
         && at >= ask.options.len()
     {
-        return Err(format!(
+        let refusal = format!(
             "invalid_arguments: option is a number from 1 to {}",
             ask.options.len()
-        ));
+        );
+        return (None, Err(refusal));
     }
-    // Its deadline goes with it: nothing to fire, nothing left on disk.
-    let (bot, gone) = (bot.to_owned(), asked.clone());
-    let _ = tokio::task::spawn_blocking(move || let_deadline_go(&bot, &gone)).await;
+    let next = match (&under, node) {
+        (Some(asker), Some(node)) => {
+            // Said now, at the asker's newest entry, so a fork from before
+            // it still finds the question as it stood then.
+            let head = match client.request("inspect", json!({"bot": asker})).await {
+                Ok(record) => record["head"].clone(),
+                Err(error) => return (None, Err(error.to_string())),
+            };
+            let relate = json!({"bot": asker, "at": head,
+                "request_id": format!("withdrawn.{node}.{:016x}", hashed(&call)),
+                "kind": CLOSED, "target": {"node": node, "call_id": call},
+                "body": closed_body(&state)});
+            if let Err(error) = client.request("relate", relate).await {
+                return (None, Err(error.to_string()));
+            }
+            format!(
+                "Closed: its card shows the outcome and your note. A pick of theirs on it \
+                 later still answers it, and goes to {asker}."
+            )
+        }
+        _ => "Closed: its card shows the outcome and your note. A pick of theirs on it later \
+            still answers it; follow that pick if it comes."
+            .to_owned(),
+    };
     let outcome = match state {
         State::Withdrawn(_) => "withdrawn",
         _ => "answered",
     };
-    Ok(json!({"closed": asked, "outcome": outcome,
-        "next": "Closed: its card shows the outcome and your note. A pick of theirs on it later \
-            still answers it; follow that pick if it comes."})
-    .to_string())
+    let closed = json!({"closed": asked, "outcome": outcome, "next": next});
+    (settled, Ok(closed.to_string()))
 }
 
 /// Whether the ask is still open, read from the daemon this shell reaches.
@@ -2163,13 +2322,19 @@ pub struct Found {
     pub body: Option<Value>,
 }
 
+/// A call's ID as a `relate` request ID may carry it: a provider's may
+/// hold any character.
+fn hashed(call: &str) -> u64 {
+    (call.bytes()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 impl Found {
     /// The `relate` request writing it on `bot`, once: its request ID
     /// names what it says, so a backfill run again writes nothing new.
     pub fn request(&self, bot: &str) -> Value {
-        let call = (self.call_id.bytes()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
+        let call = hashed(&self.call_id);
         let mut request = json!({"bot": bot, "at": self.at,
             "request_id": format!("backfill.{}.{}.{}.{call:016x}", self.kind, self.at, self.node),
             "kind": self.kind, "target": {"node": self.node, "call_id": self.call_id}});

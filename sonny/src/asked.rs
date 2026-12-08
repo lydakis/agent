@@ -13,7 +13,9 @@
 //! alone lists the newest [`LISTED`], and as node IDs grow along every
 //! history, an agent whose newest node is older than the last question
 //! kept holds none newer and is not read, and each history is read only
-//! down to that question.
+//! down to that question. One question read by its ID is read at its own
+//! call, whatever its age: the ID names the turn, so the agent, that
+//! asked it.
 use crate::asks::{Ask, Asked, State};
 use agent_client::Client;
 use serde_json::{Value, json};
@@ -144,26 +146,51 @@ impl Kept {
 /// questions its lead's agents asked this week, a line each, newest
 /// first, as every tool that lists pages them ([`crate::served::paged`]),
 /// `open` keeping those still open; `read` one whole, as `--json` gives
-/// it.
+/// it, whatever its age.
 pub async fn served(client: &Client, caller: &str, arguments: &Value) -> Result<Value, String> {
+    if let Some(id) = arguments["read"].as_str().map(str::trim) {
+        let found = (read(client, caller, id).await?)
+            .ok_or_else(|| format!("no question {id} by your lead's agents"))?;
+        return Ok(to_json(&found));
+    }
     let bots = tree(client, caller).await?;
-    let read = arguments["read"].as_str().map(str::trim);
-    let kept = match arguments["open"] == true && read.is_none() {
+    let kept = match arguments["open"] == true {
         true => Kept::OPEN,
         false => Kept::EVERY,
     };
     let (found, _) = newest(client, bots, None, kept).await?;
-    if let Some(id) = read {
-        let found = (found.iter().find(|found| found.ask.id == id))
-            .ok_or_else(|| format!("no question {id} this week by your lead's agents"))?;
-        return Ok(to_json(found));
-    }
     let now = now_ms();
     let lines = found.iter().map(|found| line(found, now)).collect();
     let from = arguments["from"].as_u64().unwrap_or(0) as usize;
     let mut said = json!({});
     crate::served::paged(&mut said, "asks", lines, from, crate::served::PAGE_BYTES);
     Ok(said)
+}
+
+/// Question `id` when an agent of `caller`'s lead's tree asked it,
+/// whatever its age: the ID names the turn that asked it, so its agent,
+/// and it is read at its call alone.
+async fn read(client: &Client, caller: &str, id: &str) -> Result<Option<Found>, String> {
+    let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
+    let Some(asker) = crate::asks::asker(client, id).await.map_err(failed)? else {
+        return Ok(None);
+    };
+    let root = lead(client, caller).await?;
+    let line = makers(client, &asker, |at| at["bot_id"] == root["bot_id"]).await?;
+    if line.last().is_none_or(|at| at["bot_id"] != root["bot_id"]) {
+        return Ok(None);
+    }
+    let Some((ask, state, node, written_ms)) = crate::asks::put(client, &asker, id).await else {
+        return Ok(None);
+    };
+    Ok(Some(Found {
+        bot_id: line[0]["bot_id"].as_i64().unwrap_or(i64::MAX),
+        bot: asker,
+        node,
+        written_ms,
+        ask,
+        state,
+    }))
 }
 
 /// The most of where a question stands that its line says: `read` says
@@ -178,29 +205,54 @@ fn line(found: &Found, now: i64) -> Value {
         "stands": stands, "question": found.ask.question})
 }
 
-/// The agents of `caller`'s lead's tree: the lead its line leads to, or
-/// the caller when none does, and every agent made under it.
-async fn tree(client: &Client, caller: &str) -> Result<Vec<Value>, String> {
+/// `bot`'s record and those of its makers, each the agent that made the
+/// one before, up to the first `last` takes or the top of its line. A
+/// maker is followed by the identity it made with, not another of its
+/// name: the line ends at one the daemon gave that name since.
+pub async fn makers(
+    client: &Client,
+    bot: &str,
+    last: impl Fn(&Value) -> bool,
+) -> Result<Vec<Value>, String> {
     let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
-    let mut record = (client.request("inspect", json!({"bot": caller})).await).map_err(failed)?;
-    record["name"] = json!(caller);
-    // Its makers, up to the first that leads, read once each.
-    let mut makers = vec![record.clone()];
+    let mut record = (client.request("inspect", json!({"bot": bot})).await).map_err(failed)?;
+    record["name"] = json!(bot);
+    let mut makers = vec![record];
     while makers.len() < 256
         && let Some(at) = makers.last()
-        && !crate::project::is_lead(at["name"].as_str().unwrap_or_default())
+        && !last(at)
         && let Some(maker) = at["created_by"].as_str().map(str::to_owned)
-        && let Ok(mut made_it) = client.request("inspect", json!({"bot": maker})).await
+        && let Ok(mut made_it) = client
+            .request(
+                "inspect",
+                json!({"bot": maker, "bot_id": at["created_by_id"]}),
+            )
+            .await
     {
         made_it["name"] = json!(maker);
         makers.push(made_it);
     }
+    Ok(makers)
+}
+
+/// The lead `caller`'s line leads to, or the caller when none does: the
+/// top of its tree.
+async fn lead(client: &Client, caller: &str) -> Result<Value, String> {
+    let lead = |at: &Value| crate::project::is_lead(at["name"].as_str().unwrap_or_default());
+    let makers = makers(client, caller, lead).await?;
     let maker = |at: &Value| {
         (makers.iter())
             .find(|m| m["name"] == at["created_by"])
             .cloned()
     };
-    let root = crate::declared::lead_by(&record, maker).unwrap_or(record);
+    Ok(crate::declared::lead_by(&makers[0], maker).unwrap_or_else(|| makers[0].clone()))
+}
+
+/// The agents of `caller`'s lead's tree: the lead its line leads to, or
+/// the caller when none does, and every agent made under it.
+async fn tree(client: &Client, caller: &str) -> Result<Vec<Value>, String> {
+    let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
+    let root = lead(client, caller).await?;
     let mut bots = vec![root];
     let mut at = 0;
     while at < bots.len() {
@@ -696,7 +748,21 @@ mod tests {
     /// A stand-in daemon holding `histories`: per agent its record and its
     /// entries by node, newest first, each with its turn.
     async fn daemon_holding(histories: Vec<(Value, Vec<Held>)>) -> std::sync::Arc<Client> {
-        crate::tests::daemon_answering(move |request| {
+        daemon_relating(histories).await.0
+    }
+
+    /// The relations a stand-in daemon was asked to write, each as its
+    /// `relate` request.
+    type Relates = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// [`daemon_holding`], which writes the relations it is asked to on
+    /// the entries they are about, and keeps each request.
+    async fn daemon_relating(
+        histories: Vec<(Value, Vec<Held>)>,
+    ) -> (std::sync::Arc<Client>, Relates) {
+        let relates = Relates::default();
+        let kept = relates.clone();
+        let client = crate::tests::daemon_answering(move |request| {
             let held = (histories.iter()).find(|(bot, _)| bot["name"] == request["bot"]);
             // An agent whose history the daemon refuses with `refuses`, as
             // one deleted after the list was read answers.
@@ -708,7 +774,16 @@ mod tests {
                 return json!({"error": bot["refuses"], "detail": request["bot"]});
             }
             match request["op"].as_str() {
-                Some("inspect") => held.map(|(bot, _)| bot.clone()).unwrap_or_default(),
+                // One that holds another identity than asked is not found.
+                Some("inspect") => match held {
+                    Some((bot, _))
+                        if request["bot_id"].is_null() || request["bot_id"] == bot["bot_id"] =>
+                    {
+                        bot.clone()
+                    }
+                    Some(_) => json!({"error": "bot_not_found", "detail": request["bot"]}),
+                    None => json!({}),
+                },
                 // The agents one made, when asked for those.
                 Some("bots") => {
                     let made = |bot: &Value| {
@@ -723,15 +798,36 @@ mod tests {
                 }
                 Some("history_nodes") => {
                     let least = request["min_node"].as_i64().unwrap_or(0);
-                    let nodes: Vec<Value> = (held.map(|(_, h)| h.as_slice()).unwrap_or_default())
-                        .iter()
-                        .filter(|(node, ..)| *node >= least)
-                        .map(|(node, turn, _)| {
-                            json!({"node": node, "turn": turn,
-                            "written_ms": now_ms()})
-                        })
-                        .collect();
+                    let mut nodes: Vec<Value> =
+                        (held.map(|(_, h)| h.as_slice()).unwrap_or_default())
+                            .iter()
+                            .filter(|(node, ..)| *node >= least)
+                            .map(|(node, turn, entry)| {
+                                json!({"node": node, "turn": turn,
+                            "written_ms": entry["written_ms"].as_i64().unwrap_or_else(now_ms)})
+                            })
+                            .collect();
+                    if request["oldest_first"] == true {
+                        nodes.reverse();
+                    }
                     json!({"nodes": nodes, "next_from": null})
+                }
+                // The message that opened turn `after` + 1, as its first
+                // node holds it: of one agent, or of any (`*`).
+                Some("messages") => {
+                    let turn = request["after"].as_i64().unwrap_or(0) + 1;
+                    let opened = (histories.iter())
+                        .filter(|(bot, _)| request["bot"] == "*" || bot["name"] == request["bot"])
+                        .find_map(|(bot, held)| {
+                            let first = (held.iter()).filter(|(_, at, _)| *at == turn);
+                            let node = first.map(|(node, ..)| *node).min()?;
+                            Some(json!({"message": turn, "bot": bot["name"], "node": node}))
+                        });
+                    json!({"messages": opened.into_iter().collect::<Vec<_>>(), "next": null})
+                }
+                Some("relate") => {
+                    kept.lock().unwrap().push(request.clone());
+                    json!({"relation": {}})
                 }
                 // The agents with a row for an `ask` call of the week: each
                 // whose history makes one, itself or in a script's step,
@@ -740,10 +836,16 @@ mod tests {
                     let week = (now_ms() - LATELY_MS - request["since_ms"].as_i64().unwrap_or(0))
                         .abs()
                         < 60_000;
+                    let lately = |entry: &Value| {
+                        entry["written_ms"]
+                            .as_i64()
+                            .is_none_or(|ms| ms >= now_ms() - LATELY_MS)
+                    };
                     let asked = |(bot, held): &(Value, Vec<Held>)| {
                         bot["copied"] != true
-                            && (held.iter())
-                                .any(|(.., entry)| entry.to_string().contains(r#""name":"ask""#))
+                            && (held.iter()).any(|(.., entry)| {
+                                lately(entry) && entry.to_string().contains(r#""name":"ask""#)
+                            })
                     };
                     let rows: Vec<Value> = (histories.iter())
                         .filter(|held| request["tool"] == crate::asks::TOOL && week && asked(held))
@@ -763,6 +865,17 @@ mod tests {
                     let wanted = request["nodes"].as_array().cloned().unwrap_or_default();
                     let entries = held.map(|(_, h)| h.as_slice()).unwrap_or_default();
                     let mut related = crate::tests::entry_relations(entries);
+                    for relate in kept
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| r["bot"] == request["bot"])
+                    {
+                        let node = relate["target"]["node"].as_i64().unwrap_or_default();
+                        (related.entry(node).or_default()).push(json!({"kind": relate["kind"],
+                            "node": node, "call_id": relate["target"]["call_id"],
+                            "at": relate["at"], "body": relate["body"]}));
+                    }
                     let items: Vec<Value> = (entries.iter())
                         .filter(|(node, ..)| wanted.contains(&json!(node)))
                         .map(|(node, _, entry)| {
@@ -779,7 +892,8 @@ mod tests {
                 _ => json!({}),
             }
         })
-        .await
+        .await;
+        (client, relates)
     }
 
     fn arguments() -> Value {
@@ -1065,6 +1179,173 @@ mod tests {
             .unwrap();
         assert_eq!(paged["asks"].as_array().unwrap().len(), 1);
         assert_eq!(paged["asks"][0]["id"], "ask:10/o");
+    }
+
+    /// Two leads, each with a task: `calc.fix` asked a question 40 days
+    /// ago, still open, another it asked lately the person answered, and
+    /// one today, open.
+    async fn two_leads() -> (std::sync::Arc<Client>, Relates) {
+        let month = now_ms() - 40 * 24 * 3_600_000;
+        let mut old = asking(10, 10, "old");
+        for (.., entry) in &mut old {
+            entry["written_ms"] = json!(month);
+        }
+        let mut task = asking(40, 40, "new");
+        task.push((32, 31, answering("ask:30/q", "2")));
+        task.extend(asking(30, 30, "q"));
+        task.extend(old);
+        let made_by = |lead: &str, id: i64| json!({"created_by": lead, "created_by_id": id});
+        let mut fix = json!({"name": "calc.fix", "bot_id": 2, "head": 41});
+        let mut sell = json!({"name": "shop.sell", "bot_id": 4, "head": 61});
+        fix.as_object_mut()
+            .unwrap()
+            .extend(made_by("calc.lead", 1).as_object().unwrap().clone());
+        sell.as_object_mut()
+            .unwrap()
+            .extend(made_by("shop.lead", 3).as_object().unwrap().clone());
+        daemon_relating(vec![
+            (
+                json!({"name": "calc.lead", "bot_id": 1, "head": 5}),
+                Vec::new(),
+            ),
+            (fix, task),
+            (
+                json!({"name": "shop.lead", "bot_id": 3, "head": 7}),
+                Vec::new(),
+            ),
+            (sell, asking(60, 60, "s")),
+        ])
+        .await
+    }
+
+    /// A question asked long ago is read by its ID, from anywhere in its
+    /// lead's tree, though no list of the week holds it; another lead's
+    /// tree does not reach it.
+    #[tokio::test]
+    async fn a_question_of_any_age_is_read_by_its_id() {
+        let (client, _) = two_leads().await;
+        let listed = served(&client, "calc.lead", &json!({})).await.unwrap();
+        let ids: Vec<&Value> = (listed["asks"].as_array().unwrap().iter())
+            .map(|ask| &ask["id"])
+            .collect();
+        assert_eq!(ids, [&json!("ask:40/new"), &json!("ask:30/q")]);
+        for caller in ["calc.lead", "calc.fix"] {
+            let read = served(&client, caller, &json!({"read": "ask:10/old"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                (&read["bot"], &read["state"], &read["node"]),
+                (&json!("calc.fix"), &json!("open"), &json!(10))
+            );
+            assert!(read["written_ms"].as_i64().unwrap() < now_ms() - LATELY_MS);
+        }
+        let elsewhere = served(&client, "shop.lead", &json!({"read": "ask:10/old"})).await;
+        assert_eq!(
+            elsewhere.unwrap_err(),
+            "no question ask:10/old by your lead's agents"
+        );
+    }
+
+    /// A lead withdraws an old question an agent under it asked: the close
+    /// is related on that agent's history, about the question's own call, at
+    /// its newest entry, and its deadline goes. The person's answer stands; another lead, and an
+    /// outcome other than withdrawn, are refused.
+    #[tokio::test]
+    async fn a_lead_withdraws_a_question_of_an_agent_under_it() {
+        let (client, relates) = two_leads().await;
+        let withdraw = |id: &str| json!({"id": id, "outcome": "withdrawn", "note": "moot"});
+        let (_, refused) = crate::asks::close(&client, &withdraw("ask:10/old"), "shop.lead").await;
+        assert!(
+            refused
+                .unwrap_err()
+                .starts_with("ask_not_found: ask:10/old")
+        );
+        let answering = json!({"id": "ask:10/old", "outcome": "answered", "option": 1,
+            "note": "they said so"});
+        let (_, refused) = crate::asks::close(&client, &answering, "calc.lead").await;
+        assert_eq!(
+            refused.unwrap_err(),
+            "invalid_arguments: calc.fix asked ask:10/old; you may only withdraw it"
+        );
+        assert!(relates.lock().unwrap().is_empty());
+        // Its close is no relation of the lead's own call.
+        let closing = json!({"id": "ask:10/old", "outcome": "withdrawn", "note": "moot"});
+        let own = crate::asks::relation(&client, "calc.lead", crate::asks::CLOSE, &closing).await;
+        assert_eq!(own, None);
+        let (settled, closed) =
+            crate::asks::close(&client, &withdraw("ask:10/old"), "calc.lead").await;
+        let closed: Value = serde_json::from_str(&closed.unwrap()).unwrap();
+        assert_eq!(
+            (&closed["closed"], &closed["outcome"]),
+            (&json!("ask:10/old"), &json!("withdrawn"))
+        );
+        assert!(
+            closed["next"]
+                .as_str()
+                .unwrap()
+                .ends_with("goes to calc.fix.")
+        );
+        assert_eq!(settled, Some(("calc.fix".into(), "ask:10/old".into())));
+        let related = relates.lock().unwrap().clone();
+        assert_eq!(related.len(), 1);
+        assert_eq!(
+            (&related[0]["bot"], &related[0]["at"], &related[0]["target"]),
+            (
+                &json!("calc.fix"),
+                &json!(41),
+                &json!({"node": 10, "call_id": "old"})
+            )
+        );
+        let read = served(&client, "calc.lead", &json!({"read": "ask:10/old"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            (&read["state"], &read["note"]),
+            (&json!("withdrawn"), &json!("moot"))
+        );
+        let (_, again) = crate::asks::close(&client, &withdraw("ask:10/old"), "calc.lead").await;
+        assert_eq!(again.unwrap_err(), "closed: ask:10/old is closed already");
+        // The person answered this one: their answer stands.
+        let (settled, answered) =
+            crate::asks::close(&client, &withdraw("ask:30/q"), "calc.lead").await;
+        assert!(
+            answered
+                .unwrap_err()
+                .starts_with("answered: the person answered it")
+        );
+        assert_eq!(settled, Some(("calc.fix".into(), "ask:30/q".into())));
+        assert_eq!(relates.lock().unwrap().len(), 1);
+        // The agent's own close still relates on its own call.
+        let own = crate::asks::relation(&client, "calc.fix", crate::asks::CLOSE, &closing).await;
+        assert_eq!(
+            own.unwrap()["target"],
+            json!({"node": 10, "call_id": "old"})
+        );
+    }
+
+    /// A task whose maker was deleted, its name since taken by another
+    /// lead, is no agent of that lead's: it neither reads nor withdraws
+    /// the task's questions.
+    #[tokio::test]
+    async fn a_maker_s_name_taken_since_leads_nowhere() {
+        let (client, relates) = daemon_relating(vec![
+            (
+                json!({"name": "calc.lead", "bot_id": 7, "head": 5}),
+                Vec::new(),
+            ),
+            (
+                json!({"name": "calc.fix", "bot_id": 2, "head": 11, "created_by": "calc.lead",
+                    "created_by_id": 1}),
+                asking(10, 10, "old"),
+            ),
+        ])
+        .await;
+        let read = served(&client, "calc.lead", &json!({"read": "ask:10/old"})).await;
+        assert!(read.is_err(), "{read:?}");
+        let withdraw = json!({"id": "ask:10/old", "outcome": "withdrawn", "note": "moot"});
+        let (_, refused) = crate::asks::close(&client, &withdraw, "calc.lead").await;
+        assert!(refused.unwrap_err().starts_with("ask_not_found"));
+        assert!(relates.lock().unwrap().is_empty());
     }
 
     fn text_of_none() -> String {
