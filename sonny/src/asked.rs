@@ -180,7 +180,8 @@ async fn read(client: &Client, caller: &str, id: &str) -> Result<Option<Found>, 
     if line.last().is_none_or(|at| at["bot_id"] != root["bot_id"]) {
         return Ok(None);
     }
-    let Some((ask, state, node, written_ms)) = crate::asks::put(client, &asker, id).await else {
+    let put = crate::asks::put(client, &asker, id).await.map_err(failed)?;
+    let Some((ask, state, node, written_ms)) = put else {
         return Ok(None);
     };
     Ok(Some(Found {
@@ -334,6 +335,22 @@ async fn newest(
             keep(&mut kept, found);
         }
         more |= trim(&mut kept, kept_as);
+    }
+    // Open by its history, a question may have an answer waiting in its
+    // agent's line: every line is read once, when any is open.
+    if kept.iter().any(|found| found.state == State::Open) {
+        let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
+        let lines = crate::asks::in_lines(client, "*").await.map_err(failed)?;
+        for found in kept.iter_mut().filter(|found| found.state == State::Open) {
+            let at = crate::asks::Ask {
+                node: Some(found.node),
+                ..found.ask.clone()
+            };
+            let mut waits = lines.iter().filter(|(bot, _)| *bot == found.bot);
+            if let Some((_, answer)) = waits.find(|(_, answer)| answer.answers(&at)) {
+                found.state = answer.state();
+            }
+        }
     }
     // Only once each shared question is its first agent's, as answered
     // there: a fork may hold it open still.
@@ -1194,6 +1211,11 @@ mod tests {
     /// ago, still open, another it asked lately the person answered, and
     /// one today, open.
     async fn two_leads() -> (std::sync::Arc<Client>, Relates) {
+        two_leads_waiting(json!([])).await
+    }
+
+    /// [`two_leads`], with `waiting` the messages in `calc.fix`'s line.
+    async fn two_leads_waiting(waiting: Value) -> (std::sync::Arc<Client>, Relates) {
         let month = now_ms() - 40 * 24 * 3_600_000;
         let mut old = asking(10, 10, "old");
         for (.., entry) in &mut old {
@@ -1204,7 +1226,7 @@ mod tests {
         task.extend(asking(30, 30, "q"));
         task.extend(old);
         let made_by = |lead: &str, id: i64| json!({"created_by": lead, "created_by_id": id});
-        let mut fix = json!({"name": "calc.fix", "bot_id": 2, "head": 41});
+        let mut fix = json!({"name": "calc.fix", "bot_id": 2, "head": 41, "waiting": waiting});
         let mut sell = json!({"name": "shop.sell", "bot_id": 4, "head": 61});
         fix.as_object_mut()
             .unwrap()
@@ -1330,6 +1352,34 @@ mod tests {
             own.unwrap()["target"],
             json!({"node": 10, "call_id": "old"})
         );
+    }
+
+    /// A question whose answer waits in its agent's line reads answered,
+    /// not read yet, in the list and read whole, and an open list leaves
+    /// it out.
+    #[tokio::test]
+    async fn a_question_whose_answer_waits_in_line_reads_answered_not_read_yet() {
+        let answer = json!({"message": 50, "bot": "calc.fix", "status": "ready",
+            "relates_to": {"kind": crate::asks::ANSWERED,
+                "target": {"node": 40, "call_id": "new"}, "body": {"words": "go ahead"}}});
+        let (client, _) = two_leads_waiting(json!([answer])).await;
+        let listed = served(&client, "calc.lead", &json!({})).await.unwrap();
+        let stands: Vec<&Value> = (listed["asks"].as_array().unwrap().iter())
+            .map(|ask| &ask["stands"])
+            .collect();
+        assert_eq!(stands[0], &json!("answered, not read yet: go ahead"));
+        let open = served(&client, "calc.lead", &json!({"open": true}))
+            .await
+            .unwrap();
+        let ids: Vec<&Value> = (open["asks"].as_array().unwrap().iter())
+            .map(|ask| &ask["id"])
+            .collect();
+        assert!(!ids.contains(&&json!("ask:40/new")), "{ids:?}");
+        let read = served(&client, "calc.lead", &json!({"read": "ask:40/new"}))
+            .await
+            .unwrap();
+        assert_eq!(read["unread"], true, "{read}");
+        assert_eq!(read["answer"], "go ahead");
     }
 
     /// A lead's withdrawal of a question whose answer waits in the

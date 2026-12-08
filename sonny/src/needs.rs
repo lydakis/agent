@@ -115,7 +115,9 @@ pub struct Seen {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Read {
     pub seen: Seen,
-    pub in_line: Vec<crate::asks::InLine>,
+    /// The answers waiting in its line to the questions read, as the line
+    /// was read with them; none where the line was not read.
+    pub in_line: Option<Vec<crate::asks::InLine>>,
 }
 
 impl std::ops::Deref for Read {
@@ -131,7 +133,7 @@ impl From<Seen> for Read {
     fn from(seen: Seen) -> Self {
         Read {
             seen,
-            in_line: Vec::new(),
+            in_line: None,
         }
     }
 }
@@ -140,7 +142,7 @@ impl Read {
     /// The questions still open as [`Seen::open`] reads them, but those an
     /// answer waiting in the agent's line answers.
     pub fn open(self, closed: bool, running: bool) -> Vec<crate::asks::Ask> {
-        let in_line = self.in_line;
+        let in_line = self.in_line.unwrap_or_default();
         let mut asks = self.seen.open(closed, running);
         asks.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
         asks
@@ -301,7 +303,10 @@ async fn scan_over(
         through: read_through(&items, &at, last, nodes.iter().copied().max()),
         began,
     };
-    Some(Read { seen, in_line })
+    Some(Read {
+        seen,
+        in_line: Some(in_line),
+    })
 }
 
 /// `read`, the items of nodes asked for newest first, put newest first
@@ -476,7 +481,10 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
         through: read_through(&since, &at, last, nodes.iter().copied().max()).or(Some(through)),
         began,
     };
-    Some(Read { seen, in_line })
+    Some(Read {
+        seen,
+        in_line: Some(in_line),
+    })
 }
 
 /// `bot`'s items kept at `nodes`, each with its node, as the transcript
@@ -892,18 +900,18 @@ impl Needs {
     }
 
     /// `bot`'s questions as `seen` read them, and the answers in its line
-    /// to them, with those its events told since: those it holds open
-    /// stay, answered in line, so an answer taken back opens its question
-    /// again with nothing read.
+    /// to them: as its line was read with them, an answer gone since it
+    /// was last heard of gone with it; else those its events told, kept.
+    /// Those it holds open stay, answered in line, so an answer taken back
+    /// opens its question again with nothing read. A read begun before an
+    /// answer came or went is older than it ([`Needs::stirred`]).
     pub fn seen(&mut self, bot: &str, read: Read, closed: bool, running: bool) {
-        let Read { seen, mut in_line } = read;
-        for told in self.in_line.remove(bot).into_iter().flatten() {
-            if !in_line.iter().any(|answer| answer.message == told.message) {
-                in_line.push(told);
-            }
-        }
-        if !in_line.is_empty() {
-            self.in_line.insert(bot.to_owned(), in_line);
+        let Read { seen, in_line } = read;
+        if let Some(in_line) = in_line {
+            match in_line.is_empty() {
+                true => self.in_line.remove(bot),
+                false => self.in_line.insert(bot.to_owned(), in_line),
+            };
         }
         self.asked(bot, seen.open(closed, running));
     }
@@ -1132,16 +1140,16 @@ impl Needs {
             }
             // The person's answer to one of its questions waits in its
             // line: answered for every surface now. One to a question not
-            // read yet is kept for when it is, and the agent read again, as
-            // a read begun before may say the question is open.
+            // read yet is kept for when it is, and the agent read again.
+            // Either way a read begun before it is older than it.
             "queued" => {
                 let answer = (event["message"].as_i64())
                     .and_then(|message| crate::asks::InLine::of(message, &data["relates_to"]));
                 if let Some(answer) = answer {
                     if !self.asks.contains_key(bot) {
                         self.due.push((bot.to_owned(), None));
-                        self.stir(bot);
                     }
+                    self.stir(bot);
                     self.in_line.entry(bot.to_owned()).or_default().push(answer);
                     self.version += 1;
                 }
@@ -1159,6 +1167,7 @@ impl Needs {
                     if in_line.is_empty() {
                         self.in_line.remove(bot);
                     }
+                    self.stir(bot);
                     self.version += 1;
                 }
             }
@@ -1976,7 +1985,7 @@ mod tests {
                 asks: asks.iter().map(|question| whole(question)).collect(),
                 ..Default::default()
             },
-            in_line: Vec::new(),
+            in_line: None,
         };
         let open = |needs: &Needs| -> Vec<String> {
             needs.asks().map(|(_, a)| a.question.clone()).collect()
@@ -2055,8 +2064,11 @@ mod tests {
         needs.asked("p.fix", vec![whole_at("Ship it?", 7, "c2")]);
         assert!(needs.waits("p.fix"));
         // Picked from another window while the agent is busy: answered
-        // for every surface now, nothing read.
+        // for every surface now, nothing read, and a read begun before it
+        // older than it.
+        let stirred = needs.stirred("p.fix");
         assert!(needs.event(&answer_queued("p.fix", 40, 7, "c2")));
+        assert_ne!(needs.stirred("p.fix"), stirred);
         assert!(!needs.waits("p.fix") && needs.answering("p.fix"));
         assert!(questions(&needs).is_empty());
         assert_eq!(needs.waiting().count(), 0);
@@ -2070,7 +2082,10 @@ mod tests {
             json!({"bot": "p.fix", "message": message,
             "event": "message_ended", "data": {"status": "withdrawn"}})
         };
+        // A read begun before it is older than it.
+        let stirred = needs.stirred("p.fix");
         assert!(needs.event(&ended(40)));
+        assert_ne!(needs.stirred("p.fix"), stirred);
         assert!(needs.waits("p.fix") && !needs.answering("p.fix"));
         assert_eq!(questions(&needs), ["Ship it?"]);
         assert!(needs.due().is_empty());
@@ -2096,13 +2111,14 @@ mod tests {
         needs.event(&answer_queued("p.fix", 40, 7, "c2"));
         assert_ne!(needs.stirred("p.fix"), stirred);
         assert_eq!(needs.due(), vec![("p.fix".to_owned(), None)]);
-        // That read says the question is open by its history: answered.
+        // That read, its line not read, says the question is open by its
+        // history: answered.
         let seen = Read {
             seen: Seen {
                 asks: vec![whole_at("Ship it?", 7, "c2")],
                 ..Seen::default()
             },
-            in_line: Vec::new(),
+            in_line: None,
         };
         assert!(!needs.read("p.fix", &seen, false, false));
         assert!(questions(&needs).is_empty() && needs.answering("p.fix"));
@@ -2112,13 +2128,22 @@ mod tests {
             &answer_queued("p.fix", 40, 7, "c2")["data"]["relates_to"],
         );
         let seen = Read {
-            in_line: in_line.into_iter().collect(),
+            in_line: Some(in_line.into_iter().collect()),
             ..seen
         };
         assert!(seen.clone().open(false, false).is_empty());
         let mut fresh = Needs::default();
-        fresh.seen("p.fix", seen, false, false);
+        fresh.seen("p.fix", seen.clone(), false, false);
         assert!(!fresh.waits("p.fix") && fresh.answering("p.fix"));
+        // Taken back while no event was heard, a read of the line without
+        // it opens the question again.
+        let gone = Read {
+            in_line: Some(Vec::new()),
+            ..seen
+        };
+        needs.seen("p.fix", gone, false, false);
+        assert!(needs.waits("p.fix") && !needs.answering("p.fix"));
+        assert_eq!(questions(&needs), ["Ship it?"]);
         // A read with nothing open lets an answer to nothing go.
         fresh.asked("p.fix", Vec::new());
         assert!(!fresh.answering("p.fix"));

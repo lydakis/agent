@@ -1634,9 +1634,31 @@ pub async fn asker(
 /// Ask `asked`, which `bot` put, and where it stands, read where it was
 /// put whatever its age: at its call's own entry, or for a script's step,
 /// among the steps kept with that call; with the call's node and when it
-/// was written. None when that call put no question: a taken one says it
+/// was written. Open by its history, an answer may wait in `bot`'s line
+/// for it. None when that call put no question: a taken one says it
 /// opened one.
 pub async fn put(
+    client: &agent_client::Client,
+    bot: &str,
+    asked: &str,
+) -> agent_client::Result<Option<(Ask, State, i64, Option<i64>)>> {
+    let Some((ask, mut state, node, written_ms)) = put_as_written(client, bot, asked).await else {
+        return Ok(None);
+    };
+    if state == State::Open {
+        let at = Ask {
+            node: Some(node),
+            ..ask.clone()
+        };
+        if let Some(answer) = (in_line(client, bot).await?.iter()).find(|a| a.answers(&at)) {
+            state = answer.state();
+        }
+    }
+    Ok(Some((ask, state, node, written_ms)))
+}
+
+/// [`put`] as its history has it, with no line read.
+async fn put_as_written(
     client: &agent_client::Client,
     bot: &str,
     asked: &str,
@@ -2134,13 +2156,12 @@ pub(crate) async fn close(
         return (None, Err(refusal));
     }
     let found = match &under {
-        Some(asker) => Ok(
-            (put(client, asker, &asked).await).map(|(ask, now, node, _)| (ask, now, Some(node)))
-        ),
+        Some(asker) => (put(client, asker, &asked).await)
+            .map(|found| found.map(|(ask, now, node, _)| (ask, now, Some(node)))),
         None => (standing(client, bot, turn, &call).await)
             .map(|found| found.map(|(ask, now)| (ask, now, None))),
     };
-    let (ask, mut now, node) = match found {
+    let (ask, now, node) = match found {
         Ok(Some(found)) => found,
         Ok(None) => {
             return (
@@ -2150,17 +2171,6 @@ pub(crate) async fn close(
         }
         Err(error) => return (None, Err(error.to_string())),
     };
-    // Open by the asker's history, its answer may wait in the asker's line.
-    if let (Some(asker), State::Open) = (&under, &now) {
-        match in_line(client, asker).await {
-            Ok(line) => {
-                if let Some(answer) = line.iter().find(|answer| answer.answers(&ask)) {
-                    now = answer.state();
-                }
-            }
-            Err(error) => return (None, Err(error.to_string())),
-        }
-    }
     let settled = Some((
         under.clone().unwrap_or_else(|| bot.to_owned()),
         asked.clone(),

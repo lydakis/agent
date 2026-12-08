@@ -22321,13 +22321,18 @@ impl App {
     fn draw_kept_answer(&mut self, entry: answered::Entry) {
         let answered::Entry { after, what } = entry;
         match what {
-            answered::What::Ask { ask, answer, .. } => {
+            answered::What::Ask { ask, answer, sent } => {
                 let key = ask.key();
                 if (self.asks.iter().chain(&self.unpinned)).any(|open| open.key() == key) {
                     return;
                 }
-                self.settled
-                    .insert(key.clone(), asks::State::Answered(answer));
+                // Its message not known taken yet, the answer may still wait
+                // in the task's line: read again as the window opens.
+                let state = match sent {
+                    Some(_) => asks::State::InLine(answer),
+                    None => asks::State::Answered(answer),
+                };
+                self.settled.insert(key.clone(), state);
                 self.commit_ask(&ask);
                 self.drawn_after.insert(key, after);
             }
@@ -43685,11 +43690,22 @@ mod tests {
             1,
             "{rows:#?}"
         );
+        // Its message not known taken yet, it reads not read yet, while
+        // it still waits.
         assert_eq!(
             app.card_state(&app.cards[key].1),
-            asks::State::Answered("No".into())
+            asks::State::InLine("No".into())
         );
         assert!(app.asks.is_empty());
+        app.task_answers_read(vec![(
+            "calc.ask".into(),
+            3,
+            json!({"status": "queued", "turn": null}),
+        )]);
+        assert_eq!(
+            app.card_state(&app.cards[key].1),
+            asks::State::InLine("No".into())
+        );
         // An answer taken back unread answered nothing: not kept.
         app.task_answers_read(vec![(
             "calc.ask".into(),

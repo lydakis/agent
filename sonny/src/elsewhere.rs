@@ -1201,6 +1201,9 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     let identity = client.identity().map(str::to_owned);
     let kept = crate::kept_seen(store, identity.as_deref());
     let mut read: HashMap<String, (i64, Seen)> = HashMap::new();
+    // The answers waiting in every line, read once, when a kept read
+    // with a question open first needs them.
+    let mut lines: Option<Option<Vec<(String, crate::asks::InLine)>>> = None;
     for bot in &listed {
         if !theirs(&bot.name) || bot.head.is_none() || bot.closed {
             continue;
@@ -1236,7 +1239,26 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         };
         let was = kept.get(&bot.name);
         let seen = match was.filter(|(at, _)| *at == turn) {
-            Some((_, seen)) => seen.clone().into(),
+            // Kept from before, its questions may have an answer waiting
+            // in its line since, ready for a turn.
+            Some((_, seen)) if seen.asks.is_empty() => seen.clone().into(),
+            Some((_, seen)) => {
+                if lines.is_none() {
+                    lines = Some(crate::asks::in_lines(client, "*").await.ok());
+                }
+                let in_line = (lines.iter().flatten()).map(|lines| {
+                    (lines.iter())
+                        .filter(|(of, answer)| {
+                            *of == bot.name && seen.asks.iter().any(|ask| answer.answers(ask))
+                        })
+                        .map(|(_, answer)| answer.clone())
+                        .collect()
+                });
+                needs::Read {
+                    seen: seen.clone(),
+                    in_line: in_line.into_iter().next(),
+                }
+            }
             None => {
                 let seen = match was {
                     Some((_, was)) => needs::scan_since(client, &bot.name, Some(turn), was).await,
@@ -2529,6 +2551,55 @@ mod tests {
         assert_eq!(asking(&waiting.borrow()), ["site.fix", "site.fix.try"]);
         drop(open);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A question kept from an idle agent's last turn, whose answer waits
+    /// in its line ready for a turn, is told answered from the start: its
+    /// line is read with the kept read.
+    #[tokio::test]
+    async fn a_kept_question_whose_answer_waits_in_line_is_not_told_from_the_start() {
+        for waits in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "elsewhere-kept-line-{waits}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = dir.join("state.sqlite");
+            std::fs::write(&store, b"").unwrap();
+            let mut ask =
+                crate::asks::call(&crate::asks::id(7, "q1"), &json!({"question": "Ship it?"}))
+                    .unwrap();
+            ask.node = Some(8);
+            let seen = Seen {
+                asks: vec![ask],
+                turn: Some(7),
+                began: u64::MAX,
+                ..Seen::default()
+            };
+            let kept = HashMap::from([("site.fix".to_owned(), (7, seen))]);
+            crate::keep_seen(&store, ".sky", None, &kept);
+            let client = crate::tests::daemon_answering(move |request| {
+                match request["op"].as_str().unwrap_or_default() {
+                    "bots" => json!({"bots": [
+                        {"name": "site.fix", "bot_id": 3, "head": 9, "created_by": "site.lead",
+                            "last": {"turn": 7, "status": "completed"}},
+                        {"name": "site.lead", "bot_id": 2}], "next_after": null}),
+                    "approvals" => json!({"approvals": []}),
+                    "messages" if waits => json!({"messages": [{"message": 30,
+                        "bot": "site.fix", "status": "ready", "relates_to": {"kind": "answer",
+                        "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}],
+                        "next_after": null}),
+                    "messages" => json!({"messages": [], "next_after": null}),
+                    _ => json!({}),
+                }
+            })
+            .await;
+            let seeded = seed(&client, &store).await.unwrap();
+            assert_eq!(seeded.needs.waits("site.fix"), !waits);
+            assert_eq!(seeded.needs.answering("site.fix"), waits);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// A follow that starts while an agent's turn runs tells the question
