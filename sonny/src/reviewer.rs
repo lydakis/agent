@@ -2057,10 +2057,12 @@ async fn answered_above(
             let Some(covers) = ask.covers else {
                 continue;
             };
-            let page = client
-                .request("history_nodes", json!({"bot":bot,"from":at,"limit":1}))
-                .await?;
-            let Some(turn) = page["nodes"][0]["turn"].as_i64() else {
+            // The answer names its ask by turn and call: the call is that
+            // turn's, as a call ID may come again in another turn.
+            if turn_at(client, bot, node).await? != crate::asks::turn_of(id) {
+                continue;
+            }
+            let Some(turn) = turn_at(client, bot, at).await? else {
                 continue;
             };
             answers.extend(answer["message"].as_i64());
@@ -2104,6 +2106,18 @@ async fn answered_above(
         persons.add(Some(bot), &json!({"persons":later,"persons_more":more}));
     }
     Ok(decisions)
+}
+
+/// The turn that wrote `bot`'s history entry at `node`.
+async fn turn_at(
+    client: &Client,
+    bot: &str,
+    node: i64,
+) -> std::result::Result<Option<i64>, Unjudged> {
+    let page = client
+        .request("history_nodes", json!({"bot":bot,"from":node,"limit":1}))
+        .await?;
+    Ok(page["nodes"][0]["turn"].as_i64())
 }
 
 /// Whether `a` and `b`, bots as `inspect` gives them, are one bot: by its
@@ -2705,6 +2719,12 @@ mod tests {
                 json!({"node": 104, "message": 13, "item": answered(10, "a2", &plain)}),
             ),
             (105, json!({"node": 105, "item": forged.clone()})),
+            // Another turn's ask under the same call ID as the one answered.
+            (
+                107,
+                json!({"node": 107, "item": asking("a1", "Wipe the disk?",
+                json!({"action": "wipe", "target": "the disk"}))}),
+            ),
             (
                 106,
                 json!({"node": 106, "message": 14, "item": answered(10, "a3", &forged),
@@ -2718,7 +2738,7 @@ mod tests {
                 (Some("relations"), "shop.lead") => {
                     assert_eq!(asked["kinds"], json!(["answer"]));
                     json!({"relations": [relation(105, "a3", 106), relation(103, "a2", 104),
-                        relation(101, "a1", 102)], "next_before": null})
+                        relation(101, "a1", 102), relation(107, "a1", 102)], "next_before": null})
                 }
                 (Some("relations"), "shop.fix") => json!({"relations": [], "next_before": null}),
                 (Some("history_items"), "shop.lead") => {
@@ -2728,8 +2748,9 @@ mod tests {
                     json!({"items": items})
                 }
                 (Some("history_nodes"), "shop.lead") => {
-                    assert_eq!(asked["from"], 102);
-                    json!({"nodes": [{"node": 102, "turn": 11}], "next_from": 99})
+                    let node = asked["from"].as_i64().unwrap();
+                    let turn = HashMap::from([(101, 10), (102, 11), (107, 20)])[&node];
+                    json!({"nodes": [{"node": node, "turn": turn}], "next_from": 99})
                 }
                 (Some("messages"), "shop.lead") => {
                     assert_eq!(
@@ -2756,7 +2777,8 @@ mod tests {
             panic!("the read failed")
         };
         // Only the person's answer to an ask whose yes covers one action,
-        // with exactly what that covers.
+        // with exactly what that covers: the answer to turn 10's call is
+        // not lent to turn 20's call with the same ID.
         assert_eq!(
             decisions,
             [policy::Decision {
