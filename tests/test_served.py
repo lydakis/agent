@@ -692,15 +692,44 @@ class ServedToolTests(ServedFixture):
             f.write(json.dumps({'eventId': 'e1', 'data': {'run': 7}}) + '\n')
         return lines.get(timeout=10)
 
-    def test_a_server_that_names_events_only_on_discover_is_listed_and_polled_with_requests_of_that_protocol(self):
-        self.events_server(MCP_DISCOVER='1')
-        env = {**clean_env(), 'HOME': str(self.path)}
-        subprocess.run([str(self.sonny), 'mcp', 'list'], env=env, check=True, capture_output=True)
-        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env=env,
+    def listed(self, **env):
+        """`sonny mcp list` on the events server with `env`, and what it was
+        asked, method by method: its tool's description, and those."""
+        said = self.path / 'said'
+        said.unlink(missing_ok=True)
+        self.events_server(MCP_SAID=str(said), **env)
+        home = {**clean_env(), 'HOME': str(self.path)}
+        listing = subprocess.run([str(self.sonny), 'mcp', 'list'], env=home, capture_output=True, text=True)
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env=home,
                                            check=True, capture_output=True, text=True).stdout)
-        self.assertIn(': ci.failed, comment.created.', script['description'])
+        return listing, script['description'], said.read_text().split()
+
+    def test_a_server_of_protocol_2026_07_28_is_opened_with_discover_and_asked_in_that_protocol(self):
+        # It refuses any request not of that protocol: tools/list, the
+        # events extension's, all.
+        listing, description, said = self.listed(MCP_ERA='newer')
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn(': ci.failed, comment.created.', description)
+        self.assertEqual(said[0], 'server/discover')
+        self.assertNotIn('initialize', said)
         run, lines, stop = self.events_command([{'topics': ['ci.failed'], 'filter': None}])
         self.assertEqual(self.polled_event(lines)['id'], 'e1 ci.failed')
+
+    def test_a_server_of_the_older_protocols_is_opened_with_initialize_after_discover(self):
+        # One that answers discover with an empty result, as with any
+        # method it does not know; one with an error; and one not at all,
+        # waited on 10 seconds.
+        for era in ['', 'erring', 'silent']:
+            with self.subTest(era=era):
+                listing, description, said = self.listed(MCP_ERA=era)
+                self.assertEqual(listing.returncode, 0, listing.stderr)
+                self.assertIn(': ci.failed, comment.created.', description)
+                self.assertEqual(said[:2], ['server/discover', 'initialize'])
+
+    def test_a_server_that_speaks_no_protocol_sonny_does_is_not_asked_to_initialize(self):
+        listing, description, said = self.listed(MCP_ERA='later')
+        self.assertIn('2099-01-01', listing.stdout + listing.stderr)
+        self.assertEqual(said, ['server/discover'])
 
     def test_a_poll_that_fails_by_a_code_no_refusal_has_is_polled_again_on_the_next_run(self):
         # As the Python MCP library answers a server's own failure: code 0.

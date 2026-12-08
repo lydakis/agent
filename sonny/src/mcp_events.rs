@@ -34,7 +34,7 @@
 //! refusal's, or a subscription the server ends stops the command with
 //! why, and the lookout runs it again, from where it stood.
 use crate::mcp::SOURCE;
-use rmcp::model::CustomNotification;
+use rmcp::model::{ClientRequest, CustomNotification, CustomRequest};
 use rmcp::service::{NotificationContext, PeerRequestOptions, RoleClient};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -544,13 +544,13 @@ async fn run(server: &str, named: Option<&str>) -> Result<(), String> {
     let started = async {
         let (client, group, stderr) = crate::mcp::open(config, Listener { said }, false).await?;
         let peer = client.peer().clone();
-        let Some(how) = crate::mcp::offers_events(&peer).await else {
+        if !crate::mcp::offers_events(&peer) {
             return Err(format!("{server} offers no events"));
-        };
-        let offered = crate::mcp::list_events(&peer, how).await?;
-        Ok(((client, group, stderr), peer, how, offered))
+        }
+        let offered = crate::mcp::list_events(&peer).await?;
+        Ok(((client, group, stderr), peer, offered))
     };
-    let ((client, _group, _stderr), peer, how, offered) = tokio::time::timeout(timeout, started)
+    let ((client, _group, _stderr), peer, offered) = tokio::time::timeout(timeout, started)
         .await
         .map_err(|_| format!("{server} did not start in {}s", timeout.as_secs()))??;
     let (asked, refusals) = asked(&wants, &offered);
@@ -582,9 +582,12 @@ async fn run(server: &str, named: Option<&str>) -> Result<(), String> {
         if modes.iter().any(|mode| mode == "push") {
             let params = json!({"name": one.name, "arguments": one.arguments,
                 "cursor": cursors.of(&one)});
-            let request = crate::mcp::request(how, "events/stream", params);
+            let request = CustomRequest::new("events/stream", Some(crate::mcp::with_meta(params)));
             let handle = peer
-                .send_cancellable_request(request, PeerRequestOptions::no_options())
+                .send_cancellable_request(
+                    ClientRequest::CustomRequest(request),
+                    PeerRequestOptions::no_options(),
+                )
                 .await
                 .map_err(|e| format!("events/stream: {e}"))?;
             let id = handle.id.to_string();
@@ -600,13 +603,7 @@ async fn run(server: &str, named: Option<&str>) -> Result<(), String> {
             );
         } else {
             // `asked` took only what is pushed or polled.
-            polls.spawn(poll(
-                server.to_owned(),
-                peer.clone(),
-                how,
-                one,
-                cursors.clone(),
-            ));
+            polls.spawn(poll(server.to_owned(), peer.clone(), one, cursors.clone()));
         }
     }
     if streams.is_empty() && polls.is_empty() {
@@ -719,14 +716,13 @@ fn hear(
 async fn poll(
     server: String,
     peer: rmcp::Peer<RoleClient>,
-    how: crate::mcp::Offered,
     asked: Asked,
     cursors: Cursors,
 ) -> Result<(), String> {
     loop {
         let params = json!({"name": asked.name, "arguments": asked.arguments,
             "cursor": cursors.of(&asked)});
-        let polled = match crate::mcp::ask(&peer, how, "events/poll", params).await {
+        let polled = match crate::mcp::ask(&peer, "events/poll", params).await {
             Ok(polled) => polled,
             Err(error) => {
                 let why = failed(error).map_err(|why| format!("events/poll: {why}"))?;

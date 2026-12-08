@@ -230,35 +230,74 @@ fn events_are_listed_and_polled_signed() {
             .all(|request| request["verified"] == true && request["key"] == "AKIDONE"),
         "{signed:?}"
     );
-    // Its `initialize` answer named the extension: no discovery asked.
-    assert!(!methods.contains(&"server/discover"), "{methods:?}");
+    // Of the older protocols: its refusal of `server/discover`, a 400
+    // without a session, opened it with `initialize`.
+    assert_eq!(
+        methods[..2],
+        ["server/discover", "initialize"],
+        "{methods:?}"
+    );
     let _ = server.kill();
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A server whose `initialize` answer does not name the events extension,
-/// and whose `server/discover` answer does, as one on the Python MCP
-/// library 2.x answers: its events are asked as requests of protocol
-/// 2026-07-28, each naming its event in `Mcp-Name`, and signed.
+/// A server of protocol 2026-07-28 alone, which refuses `initialize` and
+/// any request not of that protocol: opened with `server/discover`, its
+/// events asked as requests of that protocol, each naming its event in
+/// `Mcp-Name`, and signed.
 #[test]
-fn events_named_only_on_discover_are_polled_as_requests_of_that_protocol_naming_their_event() {
-    let home = home("discover");
-    let (mut server, url) = serving(&home, &[("MCP_DISCOVER", "1")]);
+fn a_server_of_protocol_2026_07_28_has_its_events_polled_naming_their_event() {
+    let home = home("newer");
+    let (mut server, url) = serving(&home, &[("MCP_ERA", "newer")]);
     configure(&home, &url, "us-east-1");
     assert_eq!(deploy(&home)["topic"], "deploy.done");
     let signed = signed(&home);
     let asked = |method: &'static str| signed.iter().filter(move |r| r["method"] == method);
-    assert_eq!(asked("server/discover").count(), 1, "{signed:?}");
+    assert_eq!(signed[0]["method"], "server/discover", "{signed:?}");
+    assert_eq!(asked("initialize").count(), 0, "{signed:?}");
     assert!(asked("events/poll").count() >= 2, "{signed:?}");
     assert!(
-        asked("events/poll").all(|r| r["name"] == "deploy.done" && r["version"] == "2026-07-28"),
+        asked("events/poll").all(|r| r["name"] == "deploy.done"),
         "{signed:?}"
     );
     assert!(
-        asked("events/list").all(|r| r["name"].is_null() && r["version"] == "2026-07-28"),
+        asked("events/list").all(|r| r["name"].is_null()),
         "{signed:?}"
     );
-    assert!(signed.iter().all(|r| r["verified"] == true), "{signed:?}");
+    assert!(
+        signed
+            .iter()
+            .all(|r| r["verified"] == true && r["version"] == "2026-07-28"),
+        "{signed:?}"
+    );
+    let _ = server.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Two servers at one origin, of the older protocols: the first opened
+/// with `server/discover`, refused, then `initialize`; the second with
+/// `initialize` straight, as the first found.
+#[test]
+fn an_origin_found_to_speak_the_older_protocols_is_not_asked_to_discover_again() {
+    let home = home("origin");
+    let (mut server, url) = server(&home);
+    let server_at = |name: &str| {
+        format!(
+            "[sonny.mcp_servers.{name}]\nurl = \"{url}\"\nsigv4 = \"execute-api\"\nregion = \"us-east-1\"\n"
+        )
+    };
+    let config = server_at("ledger") + &server_at("books");
+    std::fs::write(home.join(".agent/config.toml"), config).unwrap();
+    let ran = exec(
+        &home,
+        r#"[["AKIDONE", "secret-one", 3600]]"#,
+        "await tools.mcp__ledger__echo({text: 'one'}); await tools.mcp__books__echo({text: 'two'});",
+    );
+    assert!(ran.status.success(), "{ran:?}");
+    let signed = signed(&home);
+    let asked = |method: &str| signed.iter().filter(|r| r["method"] == method).count();
+    assert_eq!(asked("server/discover"), 1, "{signed:?}");
+    assert_eq!(asked("initialize"), 2, "{signed:?}");
     let _ = server.kill();
     let _ = std::fs::remove_dir_all(&home);
 }

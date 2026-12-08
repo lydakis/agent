@@ -7,16 +7,17 @@
 //! the MCP events extension: those are a lookout source, `mcp.NAME`,
 //! which `sonny mcp events NAME` reads ([`crate::mcp_events`]).
 use agent_client::config::McpServer;
-use rmcp::ServiceExt;
 use rmcp::model::{
-    CallToolRequestParams, ClientConfig, ClientRequest, CustomRequest, DiscoverRequest,
-    DiscoverRequestParams, ProtocolVersion, RequestMetaObject, ServerCapabilities, ServerResult,
+    CallToolRequestParams, ClientConfig, ClientJsonRpcMessage, ClientRequest, CustomRequest,
+    ErrorData, JsonRpcMessage, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerResult,
 };
-use rmcp::service::{RoleClient, RunningService};
+use rmcp::service::{
+    ClientInitializeError, ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService,
+};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, TokioChildProcess, Transport};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -365,25 +366,20 @@ impl Hub {
             let mut started = tokio::time::timeout(timeout, connect(&slot.config, self.0.grouped))
                 .await
                 .unwrap_or_else(|_| Err(format!("did not start in {}s", timeout.as_secs())));
-            // Its events, when it offers them (`offers_events`), listed in
-            // a time of their own: a listing that fails or stalls leaves its
-            // tools working, and its events as last listed on this config.
-            if let Ok(live) = &mut started {
-                let peer = live.client.peer();
-                let listed = tokio::time::timeout(timeout, async {
-                    match offers_events(peer).await {
-                        Some(offered) => list_events(peer, offered).await.map(Some),
-                        None => Ok(None),
-                    }
-                });
-                live.events = match listed.await {
-                    Ok(Ok(Some(events))) => events.into(),
-                    Ok(Ok(None)) => Arc::default(),
-                    _ => self
-                        .cached(slot)
-                        .map(|kept| kept.events)
-                        .unwrap_or_default(),
-                };
+            // Its events, when it offers them, listed in a time of their
+            // own: a listing that fails or stalls leaves its tools working,
+            // and its events as last listed on this config.
+            if let Ok(live) = &mut started
+                && offers_events(live.client.peer())
+            {
+                live.events =
+                    match tokio::time::timeout(timeout, list_events(live.client.peer())).await {
+                        Ok(Ok(events)) => events.into(),
+                        _ => self
+                            .cached(slot)
+                            .map(|kept| kept.events)
+                            .unwrap_or_default(),
+                    };
             }
             match started {
                 Ok(started) => {
@@ -590,13 +586,116 @@ fn write(file: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&staged, file)
 }
 
-/// Who Sonny is to a server, and that it takes the events extension.
+/// Who Sonny is to a server, and that it takes the events extension; and,
+/// to a server of the older protocols, which open with `initialize`, the
+/// newest of those.
 pub(crate) fn client_info() -> ClientConfig {
     let mut info = ClientConfig::default();
+    info.protocol_version = ProtocolVersion::LATEST_WITH_INITIALIZE;
     info.client_info.name = "sonny".into();
     info.client_info.version = env!("CARGO_PKG_VERSION").into();
     info.capabilities.extensions = Some(BTreeMap::from([(EVENTS.to_owned(), Default::default())]));
     info
+}
+
+/// The HTTP servers, by origin, found to speak only the older protocols:
+/// Sonny opens those with `initialize` straight, as the protocol has a
+/// client keep what it found of an origin, until such an opening fails.
+static OLDER: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Open a connection on `transport` as protocol 2026-07-28 has a client
+/// that speaks it and the older ones do: `server/discover` first, and
+/// unless the answer says the server speaks 2026-07-28, by a discovery
+/// naming it or an error only that protocol has, `initialize` on the same
+/// connection (`Probed`). A server silent for 10 seconds is of the older
+/// protocols too. An HTTP server's `origin` found to speak those is opened with
+/// `initialize` straight from then on (`OLDER`).
+async fn serve<H, T, E, A>(
+    handler: H,
+    transport: T,
+    origin: Option<&str>,
+) -> Result<RunningService<RoleClient, H>, ClientInitializeError>
+where
+    H: rmcp::ClientHandler,
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let older = origin.is_some_and(|origin| OLDER.lock().unwrap().contains(origin));
+    let lifecycle = match older {
+        true => ClientLifecycleMode::Initialize,
+        false => ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: None,
+        },
+    };
+    let transport = Probed {
+        inner: transport.into_transport(),
+        probe: None,
+    };
+    let served = handler.serve_with_lifecycle(transport, lifecycle).await;
+    if let Some(origin) = origin {
+        let mut found = OLDER.lock().unwrap();
+        match served.as_ref().ok().and_then(|client| client.peer_info()) {
+            Some(info) if info.protocol_version.has_initialize() => found.insert(origin.to_owned()),
+            _ => found.remove(origin),
+        };
+    }
+    served
+}
+
+/// A transport that reads the answer to `server/discover` as the protocol
+/// does: only a discovery naming 2026-07-28 says the server speaks it. Any
+/// other answer, an empty result from a server that answers every method it
+/// does not know so, or a discovery naming only older protocols, says it
+/// does not, as an error would, so the connection goes on to `initialize`.
+struct Probed<T> {
+    inner: T,
+    /// The `server/discover` sent, until it is answered.
+    probe: Option<RequestId>,
+}
+
+impl<T: Transport<RoleClient>> Transport<RoleClient> for Probed<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: ClientJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        if let JsonRpcMessage::Request(sent) = &item
+            && matches!(sent.request, ClientRequest::DiscoverRequest(_))
+        {
+            self.probe = Some(sent.id.clone());
+        }
+        self.inner.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
+        let message = self.inner.receive().await?;
+        let JsonRpcMessage::Response(answer) = &message else {
+            return Some(message);
+        };
+        if self.probe.as_ref() != Some(&answer.id) {
+            return Some(message);
+        }
+        self.probe = None;
+        match &answer.result {
+            ServerResult::DiscoverResult(found)
+                if found
+                    .supported_versions
+                    .contains(&ProtocolVersion::V_2026_07_28) =>
+            {
+                Some(message)
+            }
+            _ => Some(ServerJsonRpcMessage::error(
+                ErrorData::invalid_request("server/discover: no discovery of 2026-07-28", None),
+                Some(answer.id.clone()),
+            )),
+        }
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
 }
 
 /// A running connection to a server, as `handler` hears it: the stdio
@@ -640,7 +739,7 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
             if let Some(stderr) = stderr {
                 tokio::spawn(collect(stderr, Arc::clone(&tail)));
             }
-            match handler.serve(transport).await {
+            match serve(handler, transport, None).await {
                 Ok(client) => Ok((client, group, tail)),
                 Err(error) => {
                     drop(group);
@@ -670,7 +769,9 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
             }
             let http = crate::sigv4::Http::new(config.sigv4.as_ref())?;
             let transport = StreamableHttpClientTransport::with_client(http, transport);
-            let client = handler.serve(transport).await.map_err(|e| e.to_string())?;
+            let origin = reqwest::Url::parse(url).map(|url| url.origin().ascii_serialization());
+            let client = (serve(handler, transport, origin.ok().as_deref()).await)
+                .map_err(|e| e.to_string())?;
             Ok((client, Group(None), Arc::default()))
         }
         (None, None) => Err("no command or url".into()),
@@ -715,74 +816,26 @@ async fn connect(config: &McpServer, grouped: bool) -> Result<Live, String> {
     })
 }
 
-/// How a server takes the events extension's requests, when it offers it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Offered {
-    /// As its `initialize` answer named it: on the connection as it is.
-    Initialized,
-    /// As only its `server/discover` answer named it: each a request of
-    /// protocol 2026-07-28, which the extension is defined for.
-    Discovered,
+/// Whether the server says it offers the events extension.
+pub(crate) fn offers_events(peer: &rmcp::Peer<RoleClient>) -> bool {
+    (peer.peer_info())
+        .and_then(|info| info.capabilities.extensions.clone())
+        .is_some_and(|extensions| extensions.contains_key(EVENTS))
 }
 
-/// Whether the server offers the events extension, and how: as its
-/// `initialize` answer says, or, when that names none, as its answer to
-/// `server/discover` (protocol 2026-07-28) on the same connection says.
-/// A server that answers that with an error, or with no discovery, offers
-/// none.
-pub(crate) async fn offers_events(peer: &rmcp::Peer<RoleClient>) -> Option<Offered> {
-    let named = |capabilities: &ServerCapabilities| {
-        (capabilities.extensions.as_ref()).is_some_and(|extensions| extensions.contains_key(EVENTS))
-    };
-    if (peer.peer_info()).is_some_and(|info| named(&info.capabilities)) {
-        return Some(Offered::Initialized);
-    }
-    let mut discover = DiscoverRequest::new(DiscoverRequestParams {});
-    discover.extensions.insert(discovered());
-    match peer
-        .send_request(ClientRequest::DiscoverRequest(discover))
-        .await
-    {
-        Ok(ServerResult::DiscoverResult(found)) if named(&found.capabilities) => {
-            Some(Offered::Discovered)
-        }
-        _ => None,
-    }
-}
-
-/// What a request of protocol 2026-07-28 says of itself: its protocol, and
-/// who Sonny is and what it takes, as that protocol has every request say.
-fn discovered() -> RequestMetaObject {
-    let info = client_info();
-    RequestMetaObject::with_client_context(
-        ProtocolVersion::V_2026_07_28,
-        info.client_info,
-        info.capabilities,
-    )
-}
-
-/// The events extension's request `method` with `params`, saying that
-/// Sonny takes the extension, as each of its requests does, and as the
-/// server takes them (`offered`).
-pub(crate) fn request(offered: Offered, method: &str, mut params: Value) -> ClientRequest {
-    params["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
-        json!({"extensions": {EVENTS: {}}});
-    let mut request = CustomRequest::new(method, Some(params));
-    if offered == Offered::Discovered {
-        request.extensions.insert(discovered());
-    }
-    ClientRequest::CustomRequest(request)
-}
-
-/// Ask the server `method` of the events extension with `params`: its
+/// Ask the server `method` of the events extension with `params`, which
+/// say that Sonny takes the extension, as each request of it does: its
 /// result as JSON.
 pub(crate) async fn ask(
     peer: &rmcp::Peer<RoleClient>,
-    offered: Offered,
     method: &str,
     params: Value,
 ) -> Result<Value, rmcp::ServiceError> {
-    result(peer.send_request(request(offered, method, params)).await?)
+    let request = CustomRequest::new(method, Some(with_meta(params)));
+    result(
+        peer.send_request(ClientRequest::CustomRequest(request))
+            .await?,
+    )
 }
 
 /// A result of the events extension's as JSON: one read as another kind
@@ -794,11 +847,15 @@ pub(crate) fn result(result: ServerResult) -> Result<Value, rmcp::ServiceError> 
     }
 }
 
+/// `params` with the `_meta` that says Sonny takes the events extension.
+pub(crate) fn with_meta(mut params: Value) -> Value {
+    params["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+        json!({"extensions": {EVENTS: {}}});
+    params
+}
+
 /// Every event the server offers, page by page.
-pub(crate) async fn list_events(
-    peer: &rmcp::Peer<RoleClient>,
-    offered: Offered,
-) -> Result<Vec<Value>, String> {
+pub(crate) async fn list_events(peer: &rmcp::Peer<RoleClient>) -> Result<Vec<Value>, String> {
     let mut events = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -806,7 +863,7 @@ pub(crate) async fn list_events(
             Some(cursor) => json!({"cursor": cursor}),
             None => json!({}),
         };
-        let page = (ask(peer, offered, "events/list", params).await)
+        let page = (ask(peer, "events/list", params).await)
             .map_err(|error| format!("events/list: {error}"))?;
         events.extend(page["events"].as_array().cloned().unwrap_or_default());
         match page["nextCursor"].as_str() {
