@@ -1977,6 +1977,8 @@ async fn read_status_of(
     let mut listed_here: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let (mut fresh, mut whole) = (false, true);
     let mut unread_here = Vec::new();
+    // The answers waiting in the scope's lines, read once, when needed.
+    let mut lines: Option<Vec<(String, asks::InLine)>> = None;
     // Side chats are not the project's agents.
     for bot in listed {
         let name = bot.name.as_str();
@@ -2117,12 +2119,14 @@ async fn read_status_of(
             (true, _) => seen.unanswered(),
         };
         // With no follow to say so, a running agent's question may have
-        // an answer waiting in its line: read once, for it alone.
-        if asking.is_none()
-            && running
-            && !open.is_empty()
-            && let Ok(in_line) = asks::in_line(client, name).await
-        {
+        // an answer waiting in its line: every line the scope holds is
+        // read once, when the first agent needs it.
+        if asking.is_none() && running && !open.is_empty() {
+            if lines.is_none() {
+                lines = Some(asks::in_lines(client, &pattern).await.unwrap_or_default());
+            }
+            let in_line = (lines.iter().flatten()).filter(|(bot, _)| bot == name);
+            let in_line: Vec<&asks::InLine> = in_line.map(|(_, answer)| answer).collect();
             open.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
         }
         let ask = open.first().cloned();
@@ -31511,7 +31515,7 @@ mod tests {
                     "last": {"turn": 4, "status": "completed"}}], "next_after": null}),
                     "approvals" => json!({"approvals": []}),
                     "messages" if answered => json!({"messages": [{"message": 30,
-                    "status": "queued", "relates_to": {"kind": "answer",
+                    "bot": "shop.fix", "status": "queued", "relates_to": {"kind": "answer",
                     "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}],
                     "next_after": null}),
                     "messages" => json!({"messages": [], "next_after": null}),

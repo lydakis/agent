@@ -745,18 +745,33 @@ pub async fn in_line(
     client: &agent_client::Client,
     bot: &str,
 ) -> agent_client::Result<Vec<InLine>> {
+    Ok(in_lines(client, bot)
+        .await?
+        .into_iter()
+        .map(|(_, answer)| answer)
+        .collect())
+}
+
+/// The person's answers in the lines of every bot `pattern` matches, each
+/// with the bot whose line holds it: one read for a whole project.
+pub async fn in_lines(
+    client: &agent_client::Client,
+    pattern: &str,
+) -> agent_client::Result<Vec<(String, InLine)>> {
     let mut found = Vec::new();
     let mut after = 0;
     loop {
         let page = (client.request(
             "messages",
-            json!({"bot": bot, "waiting": true, "after": after, "limit": 256}),
+            json!({"bot": pattern, "waiting": true, "after": after, "limit": 256}),
         ))
         .await?;
         for row in page["messages"].as_array().into_iter().flatten() {
+            let bot = row["bot"].as_str().unwrap_or_default();
             found.extend(
                 (row["message"].as_i64())
-                    .and_then(|message| InLine::of(message, &row["relates_to"])),
+                    .and_then(|message| InLine::of(message, &row["relates_to"]))
+                    .map(|answer| (bot.to_owned(), answer)),
             );
         }
         match page["next_after"].as_i64() {

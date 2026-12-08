@@ -49,6 +49,15 @@ ASK_TOOL = {'name': 'ask', 'description': 'Ask the person.',
 COUNT = re.compile(r'(?<!← )\? (\d+)')
 
 
+def memory(pid):
+    """The window's memory now, in KiB: its proportional share (PSS) and
+    the anonymous part of it, which leaves out the program's own pages
+    (how many of those count depends on the page cache, not the build)."""
+    rollup = Path(f'/proc/{pid}/smaps_rollup').read_text()
+    field = lambda name: int(rollup.split(f'\n{name}:')[1].split()[0])  # noqa: E731
+    return {'pss_kib': field('Pss'), 'anon_kib': field('Pss_Anon')}
+
+
 def quiet(pids, limit=120, still=.03):
     began = time.monotonic()
     last = sum(cpu_seconds(p) for p in pids)
@@ -191,7 +200,8 @@ def run(side, agent, sonny, seeded, work, env, askers, answered):
         result['start'] = {'counted_s': counted, 'settled_s': round(time.monotonic() - began, 2),
                            'window_cpu_s': round(cpu_seconds(window.pid), 3),
                            'daemon_cpu_s': round(cpu_seconds(daemon.pid) - cpu0, 3),
-                           'requests': sum(ops.values()), 'bytes_read': read, 'ops': ops}
+                           'requests': sum(ops.values()), 'bytes_read': read, 'ops': ops,
+                           **memory(window.pid)}
         print(side, 'start', result['start'], file=sys.stderr)
         time.sleep(2)
         quiet(pids())
@@ -209,7 +219,8 @@ def run(side, agent, sonny, seeded, work, env, askers, answered):
             result[name] = {'shown_s': shown, 'settled_s': round(time.monotonic() - began, 2),
                             'window_cpu_s': round(cpu_seconds(window.pid) - cpu[0], 3),
                             'daemon_cpu_s': round(cpu_seconds(daemon.pid) - cpu[1], 3),
-                            'requests': sum(ops.values()), 'bytes_read': read1 - read0, 'ops': ops}
+                            'requests': sum(ops.values()), 'bytes_read': read1 - read0, 'ops': ops,
+                            **memory(window.pid)}
             print(side, name, result[name], file=sys.stderr)
 
         # The asks' calls, as a window answers each.
@@ -247,7 +258,6 @@ def run(side, agent, sonny, seeded, work, env, askers, answered):
             server.release.set()
 
         spell('taken', let_go, askers - answered + len(back), limit=120)
-        result['rss_kib'] = int(Path(f'/proc/{window.pid}/status').read_text().split('VmRSS:')[1].split()[0])
     finally:
         if window:
             window.close()
@@ -279,7 +289,8 @@ def main():
     work = Path('/tmp/answers-in-line')
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir()
-    env = {'PATH': os.environ['PATH'], 'TERM': 'xterm-256color', 'LANG': 'en_US.UTF-8'}
+    env = {'PATH': os.environ['PATH'], 'TERM': 'xterm-256color', 'LANG': 'en_US.UTF-8',
+           **{k: v for k, v in os.environ.items() if k.startswith('MALLOC_')}}
     (work / 'p0/.agents').mkdir(parents=True)
     (work / 'p0/.agents/project.toml').write_text('name = "p0"\n')
     for folder in [work / 'p0']:
