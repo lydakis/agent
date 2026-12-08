@@ -166,7 +166,10 @@ def back_124(conn):
     permissions; the daemon reads them back when it takes the store to
     124 again (src/store/db.rs, migrate_relations). Written beside it as
     STORE.relations.jsonl.partial, which `down` puts in place before the
-    store commits."""
+    store commits. Sonny's mark that an agent's margin is all written as
+    relations (`sonny.margin.ready`) stays behind: notes changed back
+    there have none, so forward again Sonny writes them from the history
+    before it marks the agent so again."""
     store = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
     partial = f"{store}.relations.jsonl.partial"
     if os.path.lexists(partial):
@@ -174,7 +177,9 @@ def back_124(conn):
     with private(partial, store) as out:
         conn.row_factory = sqlite3.Row
         try:
-            for row in conn.execute("SELECT * FROM relations ORDER BY id"):
+            for row in conn.execute(
+                "SELECT * FROM relations WHERE kind != 'sonny.margin.ready' ORDER BY id"
+            ):
                 out.write((json.dumps(dict(row)) + "\n").encode())
             for row in conn.execute("SELECT bot_id,source,node,upto FROM forks"):
                 out.write((json.dumps(dict(row, fork=True)) + "\n").encode())

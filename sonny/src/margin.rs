@@ -234,7 +234,7 @@ pub async fn answer(
     // Its notes from before Sonny wrote them as relations: written now,
     // once. Goes with [`BACKFILLED`].
     if !brought.ready {
-        if !backfill_bot(client, &store, record).await {
+        if !backfill_bot(client, record).await {
             return Err(short());
         }
         brought = relations(client, bot, margin.cursor())
@@ -497,9 +497,10 @@ async fn answered_at(
         let Some(&last) = nodes.last() else {
             return Some(None);
         };
-        for chunk in nodes.chunks(crate::HISTORY_NODES) {
-            let read = crate::history_items(client, json!({"bot": bot, "nodes": chunk}));
-            for entry in read.await.ok()?["items"].as_array().into_iter().flatten() {
+        let mut rest = &nodes[..];
+        while !rest.is_empty() {
+            let entries = page_of(client, bot, &mut rest).await?;
+            for entry in &entries {
                 if (entry["stepped"].as_array().into_iter().flatten())
                     .any(|stepped| stepped == call)
                 {
@@ -509,6 +510,25 @@ async fn answered_at(
         }
         after = last;
     }
+}
+
+/// The entries of `bot`'s history at the first of `rest` that one page
+/// holds, `rest` left at those after: none when the read fails or holds
+/// none, as the daemon cuts a page to its bytes.
+async fn page_of(
+    client: &agent_client::Client,
+    bot: &str,
+    rest: &mut &[i64],
+) -> Option<Vec<Value>> {
+    let ask = &rest[..rest.len().min(crate::HISTORY_NODES)];
+    let read = crate::history_items(client, json!({"bot": bot, "nodes": ask}))
+        .await
+        .ok()?;
+    let Value::Array(entries) = read["items"].clone() else {
+        return None;
+    };
+    *rest = rest.get(entries.len()..).filter(|_| !entries.is_empty())?;
+    Some(entries)
 }
 
 /// A call's arguments, as its item keeps them.
@@ -527,10 +547,10 @@ pub const BACKFILLED: &str = "margin-relations";
 /// what its history did to its margin before Sonny wrote them
 /// ([`backfill_bot`]). Whether every one was written: run again, it
 /// writes nothing twice.
-pub async fn backfill(client: &agent_client::Client, store: &Path) -> bool {
+pub async fn backfill(client: &agent_client::Client) -> bool {
     let (bots, mut whole) = crate::lookout::listed(client).await;
     for record in bots {
-        whole &= backfill_bot(client, store, &record).await;
+        whole &= backfill_bot(client, &record).await;
     }
     whole
 }
@@ -539,9 +559,9 @@ pub async fn backfill(client: &agent_client::Client, store: &Path) -> bool {
 /// is done: its history read oldest first, each `margin` call taken and
 /// each close the person sent written as the relation Sonny writes now,
 /// in the order they happened, then [`READY`] at its first entry, which
-/// every fork of it holds. A side chat's from where its margin started,
-/// as the host kept it in `store` before relations. Whether it is done.
-pub async fn backfill_bot(client: &agent_client::Client, store: &Path, record: &Value) -> bool {
+/// every fork of it holds. A side chat's from its copy. Whether it is
+/// done.
+pub async fn backfill_bot(client: &agent_client::Client, record: &Value) -> bool {
     let Some(bot) = record["name"].as_str() else {
         return true;
     };
@@ -561,15 +581,19 @@ pub async fn backfill_bot(client: &agent_client::Client, store: &Path, record: &
     // Where each note was first put, by id: its close is about that call.
     let mut first: HashMap<String, (i64, String)> = HashMap::new();
     let mut calls: HashMap<String, (i64, Value)> = HashMap::new();
-    // Read up to there for its source's notes, the host's answers kept
-    // where they started.
-    let started = crate::side_copy(record).and_then(|_| {
-        let store = std::fs::canonicalize(store).ok()?;
-        let key = crate::reactions::key(&store, record["bot_id"].as_i64()?);
-        let home = PathBuf::from(std::env::var_os("HOME")?);
-        let file = home.join(format!(".agent/sonny/margin/{}.json", answers(&key)));
-        serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok()?["through"].as_i64()
-    });
+    // A side chat's own history starts at its copy, as its `forked`
+    // event, its first, says: before it are its source's notes.
+    let mut started = None;
+    if crate::side_copy(record).is_some() {
+        let asked = json!({"bot": bot, "after": 0, "limit": 1});
+        let Ok(page) = client.request("events", asked).await else {
+            return false;
+        };
+        let first = &page["events"][0];
+        started = (first["event"] == "forked")
+            .then(|| first["data"]["checkpoint"].as_i64())
+            .flatten();
+    }
     let (mut after, mut oldest) = (started.unwrap_or(0), started);
     loop {
         let asked = json!({"bot": bot, "limit": 400, "min_node": after + 1, "oldest_first": true});
@@ -583,13 +607,12 @@ pub async fn backfill_bot(client: &agent_client::Client, store: &Path, record: &
         let Some(&last) = nodes.last() else {
             break;
         };
-        for chunk in nodes.chunks(100) {
-            let Ok(read) =
-                (crate::history_items(client, json!({"bot": bot, "nodes": chunk}))).await
-            else {
+        let mut rest = &nodes[..];
+        while !rest.is_empty() {
+            let Some(entries) = page_of(client, bot, &mut rest).await else {
                 return false;
             };
-            for entry in read["items"].as_array().into_iter().flatten() {
+            for entry in &entries {
                 let Some(node) = entry["node"].as_i64() else {
                     continue;
                 };

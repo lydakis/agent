@@ -5549,6 +5549,8 @@ struct MarginReading {
     job: tokio::task::JoinHandle<Option<margin::Relations>>,
     /// The margin changed again while it was read: read again once in.
     again: bool,
+    /// Which read it is, counted from the window's first.
+    started: u64,
 }
 
 /// The read stops with the window that began it.
@@ -7847,8 +7849,10 @@ struct App {
     /// something opened is laid over it; a note to scroll the margin to
     /// once it is drawn, one just put there or clicked in the conversation.
     margin: margin::Margin,
-    /// The margin's relations, while they are read beside the window.
+    /// The margin's relations, while they are read beside the window;
+    /// and how many reads began.
     margin_reading: Option<MarginReading>,
+    margin_reads: u64,
     under: Option<pane::Pane>,
     /// The keys were on the margin when what is over it opened: `esc`
     /// gives them back there, and otherwise to the conversation.
@@ -7866,6 +7870,10 @@ struct App {
     /// The title each note's marker says, by pin: drawn again when the
     /// note's changes, as a task's note read for the first time does.
     marked: HashMap<u64, String>,
+    /// Markers drawn from their call before the margin read it, by pin:
+    /// the title and how many reads had begun. A read begun after one
+    /// holds its call, and it joins [`App::marked`] then.
+    unread_marks: Vec<(u64, String, u64)>,
     /// Other bots' notes the margin shows, by bot and note, as read from
     /// them; and when they were last read.
     references: HashMap<(String, String), margin::Reference>,
@@ -10068,12 +10076,14 @@ impl App {
             composer_click: None,
             margin: margin::Margin::default(),
             margin_reading: None,
+            margin_reads: 0,
             under: None,
             under_keys: false,
             margin_focus: None,
             closing: std::collections::HashSet::new(),
             inline: HashMap::new(),
             marked: HashMap::new(),
+            unread_marks: Vec::new(),
             references: HashMap::new(),
             references_read: None,
             referencing: None,
@@ -13507,7 +13517,7 @@ impl App {
             (_, true) => format!("took {id} away"),
             _ => format!("changed {id}"),
         };
-        self.commit_quiet(vec![note_marker(what, true)]);
+        self.commit_quiet(vec![note_marker(what.clone(), true)]);
         // Drawn out where it was put, when the margin cannot show it.
         self.refold = true;
         if note.is_some() || new {
@@ -13517,8 +13527,16 @@ impl App {
             self.mark_last(screen::Mark::Link(link));
         }
         // Once the margin holds it, [`App::fold_notes`] says it as it is.
-        if let Some(note) = note {
-            self.marked.insert(margin::anchor(call), note.title);
+        match note {
+            Some(note) => {
+                self.marked.insert(margin::anchor(call), note.title);
+            }
+            None if new => {
+                let pin = margin::anchor(call);
+                self.unread_marks.push((pin, what, self.margin_reads));
+                self.margin_bring();
+            }
+            None => {}
         }
     }
 
@@ -15086,7 +15104,13 @@ impl App {
             woken.notify_one();
             read
         });
-        self.margin_reading = Some(MarginReading { job, again: false });
+        self.margin_reads += 1;
+        let started = self.margin_reads;
+        self.margin_reading = Some(MarginReading {
+            job,
+            again: false,
+            started,
+        });
     }
 
     /// [`App::margin_bring`]'s read, once in: the margin brought up by it,
@@ -15104,6 +15128,16 @@ impl App {
         if let Ok(Some(read)) = (&mut reading.job).await {
             let closed: Vec<String> = read.closes().map(str::to_owned).collect();
             if let Some(changed) = self.margin.bring(read) {
+                // Read since their calls: each says its note as the margin
+                // holds it, or goes with it.
+                let (read, unread) = std::mem::take(&mut self.unread_marks)
+                    .into_iter()
+                    .partition(|(.., before)| *before < reading.started);
+                self.unread_marks = unread;
+                for (pin, title, _) in read {
+                    self.marked.insert(pin, title);
+                    self.refold = true;
+                }
                 self.closing.retain(|id| !closed.contains(id));
                 for id in &self.closing {
                     self.margin.remove(id);
@@ -47807,6 +47841,31 @@ mod tests {
         assert_eq!(output(&ended), ("Traceback\n".into(), true));
     }
 
+    /// A marker drawn from its call before the margin read it says its
+    /// note as the read finds it: gone with a note taken away since, and
+    /// gone for a call that changed a note another call put up.
+    #[tokio::test]
+    async fn a_marker_drawn_before_the_margin_is_read_follows_the_read() {
+        let kept = Related::default();
+        put(&kept, margin::READY, 1, "", json!(null));
+        put(&kept, margin::RELATED, 2, "m1", pinned("gone"));
+        put(&kept, margin::CLOSED_KIND, 2, "m1", json!({"id": "gone"}));
+        put(&kept, margin::RELATED, 3, "m2", pinned("kept"));
+        put(&kept, margin::RELATED, 4, "m3", pinned("kept"));
+        let mut app = app(relations_daemon(kept, Arc::default(), |_| json!({})).await);
+        app.any_history = true;
+        app.commit_note("m1", &pinned("gone"), false);
+        app.commit_note("m3", &pinned("kept"), false);
+        app.flush();
+        let drawn = |app: &App, call: &str| app.screen.has(screen::Tag::Note(margin::anchor(call)));
+        assert!(drawn(&app, "m1") && drawn(&app, "m3"));
+        margin_landed(&mut app).await;
+        app.fold_notes(true);
+        assert!(app.margin.note("kept").is_some() && app.margin.note("gone").is_none());
+        assert!(!drawn(&app, "m1") && !drawn(&app, "m3"));
+        assert!(app.unread_marks.is_empty() && app.marked.is_empty());
+    }
+
     #[tokio::test]
     async fn a_note_shows_in_the_margin_once_taken_and_a_marker_pins_where() {
         let kept = Related::default();
@@ -48016,14 +48075,19 @@ mod tests {
                         json!({"nodes": (from..=history.len()).map(|node| json!({"node": node}))
                         .collect::<Vec<_>>()})
                     }
+                    // Two a page, as the daemon cuts a page to its bytes.
                     Some("history_items") => {
-                        json!({"items": (asked["nodes"].as_array().unwrap().iter())
+                        json!({"items": (asked["nodes"].as_array().unwrap().iter().take(2))
                     .map(|node| {
                         let mut entry = history[node.as_u64().unwrap() as usize - 1].clone();
                         entry["node"] = node.clone();
                         entry
                     })
                     .collect::<Vec<_>>()})
+                    }
+                    // A side chat copied at node 4.
+                    Some("events") => {
+                        json!({"events": [{"event": "forked", "data": {"checkpoint": 4}}]})
                     }
                     _ => json!({}),
                 }
@@ -48040,12 +48104,10 @@ mod tests {
                 })
                 .collect()
         };
-        let store = std::env::temp_dir().join(unique("margin-backfill"));
-        std::fs::create_dir_all(&store).unwrap();
         let kept = Related::default();
         let client = daemon(kept.clone()).await;
         let lead = json!({"name": "calc.add", "bot_id": 10});
-        assert!(margin::backfill_bot(&client, &store, &lead).await);
+        assert!(margin::backfill_bot(&client, &lead).await);
         let all = written(&kept);
         // Ready at its first entry, which a fork made at any point holds.
         assert_eq!(
@@ -48058,7 +48120,7 @@ mod tests {
             ]
         );
         // Written already: nothing twice.
-        assert!(margin::backfill_bot(&client, &store, &lead).await);
+        assert!(margin::backfill_bot(&client, &lead).await);
         assert_eq!(written(&kept), all);
         let mut window = margin::Margin::default();
         let read = margin::relations(&client, "calc.add", None).await.unwrap();
@@ -48066,19 +48128,13 @@ mod tests {
         let note = window.note("kept").unwrap();
         assert_eq!(note.body, margin::Body::Markdown("back".into()));
         assert!(window.note("never").is_none());
-        // A side chat made before relations starts where the host kept
-        // its margin starting, at its copy: none of its source's notes.
+        // A side chat made before relations starts at its copy: none of
+        // its source's notes.
         let side = json!({"name": "calc.add.side-1a", "bot_id": 11, "created_by": "calc.add",
             "expire_ms": 900_000});
-        let key = reactions::key(&std::fs::canonicalize(&store).unwrap(), 11);
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".agent/sonny/margin");
-        std::fs::create_dir_all(&home).unwrap();
-        let answered = home.join(format!("{key}.answered.json"));
-        std::fs::write(&answered, json!({"through": 4}).to_string()).unwrap();
         let kept = Related::default();
         let client = daemon(kept.clone()).await;
-        assert!(margin::backfill_bot(&client, &store, &side).await);
-        let _ = std::fs::remove_file(answered);
+        assert!(margin::backfill_bot(&client, &side).await);
         assert_eq!(
             written(&kept),
             [
@@ -48086,7 +48142,6 @@ mod tests {
                 (margin::READY.to_owned(), json!(4), json!(null)),
             ]
         );
-        let _ = std::fs::remove_dir_all(&store);
     }
 
     /// A script's steps the upgrade could not read leave the agent not
@@ -48105,9 +48160,8 @@ mod tests {
             }
         })
         .await;
-        let store = std::env::temp_dir().join(unique("margin-steps"));
         let lead = json!({"name": "calc.add", "bot_id": 10});
-        assert!(!margin::backfill_bot(&client, &store, &lead).await);
+        assert!(!margin::backfill_bot(&client, &lead).await);
         assert!(kept.lock().unwrap().is_empty());
     }
 

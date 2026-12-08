@@ -273,10 +273,10 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     }
     // What each agent's history did to its margin, likewise.
     if !crate::upgrade::done(&record, crate::margin::BACKFILLED) {
-        let (client, record, store) = (client.clone(), record.clone(), store.clone());
+        let (client, record) = (client.clone(), record.clone());
         tokio::spawn(async move {
             let started = Instant::now();
-            if crate::margin::backfill(&client, &store).await {
+            if crate::margin::backfill(&client).await {
                 crate::upgrade::add(&record, &[crate::margin::BACKFILLED.to_owned()]);
                 say(json!({"event": "margin_related",
                     "ms": started.elapsed().as_millis() as u64}));
