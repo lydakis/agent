@@ -947,7 +947,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             {
                 forked = needs.read(&bot, &seen, closed.contains(&bot), false);
                 if forked {
-                    seen_of.insert(bot.clone(), seen);
+                    seen_of.insert(bot.clone(), seen.seen);
                 }
                 read = forked;
             }
@@ -996,7 +996,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
                 && needs.stirred(&due) == stirred
             {
                 match needs.read(&due, &seen, closed.contains(&due), false) {
-                    true => seen_of.insert(due.clone(), seen),
+                    true => seen_of.insert(due.clone(), seen.seen),
                     false => seen_of.remove(&due),
                 };
                 read = true;
@@ -1213,7 +1213,7 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
             if let Some(seen) = seen
                 && needs.read(&bot.name, &seen, false, true)
             {
-                seen_of.insert(bot.name.clone(), seen);
+                seen_of.insert(bot.name.clone(), seen.seen);
             }
             needs.read_at_end(&bot.name);
             running.push(bot.name.clone());
@@ -1226,13 +1226,13 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
                 continue;
             };
             if needs.read(&bot.name, &seen, false, false) {
-                seen_of.insert(bot.name.clone(), seen);
+                seen_of.insert(bot.name.clone(), seen.seen);
             }
             continue;
         };
         let was = kept.get(&bot.name);
         let seen = match was.filter(|(at, _)| *at == turn) {
-            Some((_, seen)) => seen.clone(),
+            Some((_, seen)) => seen.clone().into(),
             None => {
                 let seen = match was {
                     Some((_, was)) => needs::scan_since(client, &bot.name, Some(turn), was).await,
@@ -1241,12 +1241,12 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
                 let Some(seen) = seen else {
                     continue;
                 };
-                read.insert(bot.name.clone(), (turn, seen.clone()));
+                read.insert(bot.name.clone(), (turn, seen.seen.clone()));
                 seen
             }
         };
         if needs.read(&bot.name, &seen, false, false) {
-            seen_of.insert(bot.name.clone(), seen);
+            seen_of.insert(bot.name.clone(), seen.seen);
         }
     }
     if !read.is_empty() {

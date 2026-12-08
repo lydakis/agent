@@ -410,7 +410,7 @@ enum Feed {
     Scans(Scans),
     /// An agent's history read for its questions: none when it could not
     /// be; and whether its turn ran as the read was asked for.
-    Asked(String, Option<Box<crate::needs::Seen>>, bool),
+    Asked(String, Option<Box<crate::needs::Read>>, bool),
     /// What windows and skies before read of each agent's questions, as
     /// of the turn it last ended, and the daemon they were read from.
     Kept(Option<String>, HashMap<String, (i64, crate::needs::Seen)>),
@@ -1515,7 +1515,7 @@ impl View {
                         }
                     }
                     for (name, seen) in known {
-                        self.answered(&name, seen);
+                        self.answered(&name, seen.into());
                     }
                 }
                 Feed::Scans(scans) => self.scans = Some(scans),
@@ -1532,7 +1532,7 @@ impl View {
                             self.reread.insert(name.clone());
                         } else if let Some(scans) = &self.scans
                             && scans
-                                .send((name.clone(), agent.ended, Some(*seen.clone()), false))
+                                .send((name.clone(), agent.ended, Some(seen.seen.clone()), false))
                                 .is_ok()
                         {
                             continue;
@@ -1547,7 +1547,7 @@ impl View {
                         && agent.running.is_none()
                         && let Some(turn) = seen.turn.filter(|turn| agent.ended == Some(*turn))
                     {
-                        self.kept.insert(name.clone(), (turn, (*seen).clone()));
+                        self.kept.insert(name.clone(), (turn, seen.seen.clone()));
                         self.kept_changed = true;
                     }
                     self.answered(&name, *seen);
@@ -3603,7 +3603,7 @@ impl View {
 
     /// `name`'s question as its history says, unless an event since left
     /// it unsure: that is read again once its turn ends.
-    fn answered(&mut self, name: &str, seen: crate::needs::Seen) {
+    fn answered(&mut self, name: &str, seen: crate::needs::Read) {
         if let Some(at) = self.agent(name)
             && !self.agents[at].waits.unsure(name)
         {
@@ -10071,12 +10071,20 @@ mod tests {
         sent.sort();
         assert_eq!(sent, ["busy", "new", "ran"]);
         assert!(view.opening());
-        send.send(Feed::Asked("ran".into(), Some(Box::new(read(4).1)), false))
-            .unwrap();
+        send.send(Feed::Asked(
+            "ran".into(),
+            Some(Box::new(read(4).1.into())),
+            false,
+        ))
+        .unwrap();
         send.send(Feed::Asked("new".into(), Some(Box::default()), false))
             .unwrap();
-        send.send(Feed::Asked("busy".into(), Some(Box::new(read(8).1)), true))
-            .unwrap();
+        send.send(Feed::Asked(
+            "busy".into(),
+            Some(Box::new(read(8).1.into())),
+            true,
+        ))
+        .unwrap();
         view.drain();
         assert!(!view.opening());
         // Kept as of the turn each ended: not a running turn's read, nor
@@ -10153,7 +10161,7 @@ mod tests {
         send.send(finished("shop.lead", 4)).unwrap();
         send.send(Feed::Asked(
             "shop.lead".into(),
-            Some(Box::new(read(4, 10, &ask))),
+            Some(Box::new(read(4, 10, &ask).into())),
             true,
         ))
         .unwrap();
@@ -10167,7 +10175,7 @@ mod tests {
         assert!(view.opening());
         send.send(Feed::Asked(
             "shop.lead".into(),
-            Some(Box::new(read(4, 12, &None))),
+            Some(Box::new(read(4, 12, &None).into())),
             false,
         ))
         .unwrap();
@@ -10179,7 +10187,7 @@ mod tests {
         // none, and read on once the turn ends.
         send.send(Feed::Asked(
             "cafe.lead".into(),
-            Some(Box::new(read(7, 20, &ask))),
+            Some(Box::new(read(7, 20, &ask).into())),
             true,
         ))
         .unwrap();
@@ -10194,7 +10202,7 @@ mod tests {
         assert_eq!((name.as_str(), turn, ran), ("cafe.lead", Some(7), false));
         send.send(Feed::Asked(
             "cafe.lead".into(),
-            Some(Box::new(read(7, 22, &None))),
+            Some(Box::new(read(7, 22, &None).into())),
             false,
         ))
         .unwrap();
@@ -10482,13 +10490,13 @@ mod tests {
         // still asks, as does the cart once a later turn opens it again.
         send.send(Feed::Asked(
             "shop.cart".into(),
-            Some(Box::new(seen(4))),
+            Some(Box::new(seen(4).into())),
             false,
         ))
         .unwrap();
         send.send(Feed::Asked(
             "shop.login".into(),
-            Some(Box::new(seen(4))),
+            Some(Box::new(seen(4).into())),
             false,
         ))
         .unwrap();
@@ -10504,7 +10512,7 @@ mod tests {
         .unwrap();
         send.send(Feed::Asked(
             "shop.cart".into(),
-            Some(Box::new(seen(6))),
+            Some(Box::new(seen(6).into())),
             false,
         ))
         .unwrap();

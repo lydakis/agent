@@ -107,10 +107,44 @@ pub struct Seen {
     /// [`crate::asks::RELATED`].
     #[serde(default)]
     pub began: u64,
-    /// The person's answers to `asks` waiting in the agent's line as it
-    /// was read: never kept, as the line moves on without a turn.
-    #[serde(skip)]
+}
+
+/// A read of an agent's history ([`scan`]) with the person's answers to
+/// its questions waiting in its line as it was read. Only the [`Seen`] is
+/// kept, as the line moves on without a turn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Read {
+    pub seen: Seen,
     pub in_line: Vec<crate::asks::InLine>,
+}
+
+impl std::ops::Deref for Read {
+    type Target = Seen;
+
+    fn deref(&self) -> &Seen {
+        &self.seen
+    }
+}
+
+impl From<Seen> for Read {
+    /// A read kept from before, its line unread.
+    fn from(seen: Seen) -> Self {
+        Read {
+            seen,
+            in_line: Vec::new(),
+        }
+    }
+}
+
+impl Read {
+    /// The questions still open as [`Seen::open`] reads them, but those an
+    /// answer waiting in the agent's line answers.
+    pub fn open(self, closed: bool, running: bool) -> Vec<crate::asks::Ask> {
+        let in_line = self.in_line;
+        let mut asks = self.seen.open(closed, running);
+        asks.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
+        asks
+    }
 }
 
 impl Seen {
@@ -124,30 +158,13 @@ impl Seen {
     /// The questions still open, oldest first, as every surface reads
     /// them: none for an agent done, closed by its own call in the turn
     /// read, or `closed` as the daemon lists it while nothing `running`.
-    /// A lead closed is done as a task is.
-    /// One whose answer waits in the agent's line is answered already.
+    /// A lead closed is done as a task is. One whose answer waits in the
+    /// agent's line stays: [`Read::open`] leaves it out.
     pub fn open(self, closed: bool, running: bool) -> Vec<crate::asks::Ask> {
         match self.itself || crate::resolved::done(closed, running) {
             true => Vec::new(),
-            false => self.unanswered(),
+            false => self.asks,
         }
-    }
-
-    /// Its questions but those an answer waiting in the agent's line
-    /// answers.
-    pub fn unanswered(self) -> Vec<crate::asks::Ask> {
-        let in_line = self.in_line;
-        let mut asks = self.asks;
-        asks.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
-        asks
-    }
-
-    /// The questions its history holds open, answered in line or not.
-    fn held(self, closed: bool, running: bool) -> Vec<crate::asks::Ask> {
-        if self.itself || crate::resolved::done(closed, running) {
-            return Vec::new();
-        }
-        self.asks
     }
 }
 
@@ -204,7 +221,7 @@ const READ: usize = 100;
 /// back whole: a history that could not be listed, or items a read gave up
 /// on, may hold the open question or the mark, so what was read is no
 /// answer, and nobody keeps it as one.
-pub async fn scan(client: &Client, bot: &str, last: Option<i64>) -> Option<Seen> {
+pub async fn scan(client: &Client, bot: &str, last: Option<i64>) -> Option<Read> {
     scan_over(client, bot, last, None).await
 }
 
@@ -215,7 +232,7 @@ pub async fn rescan(
     bot: &str,
     last: Option<i64>,
     held: Vec<crate::asks::Ask>,
-) -> Option<Seen> {
+) -> Option<Read> {
     let was = Seen {
         asks: held,
         ..Seen::default()
@@ -231,7 +248,7 @@ async fn scan_over(
     bot: &str,
     last: Option<i64>,
     was: Option<&Seen>,
-) -> Option<Seen> {
+) -> Option<Read> {
     let began = crate::home::now_ms() as u64;
     let page = client
         .request("history_nodes", json!({"bot": bot, "limit": SCANNED}))
@@ -277,14 +294,14 @@ async fn scan_over(
         asks.splice(0..0, before);
     }
     let in_line = in_line_of(client, bot, &asks).await?;
-    Some(Seen {
+    let seen = Seen {
         asks,
         itself: resolved_itself(&turn, bot),
         turn: last,
         through: read_through(&items, &at, last, nodes.iter().copied().max()),
         began,
-        in_line,
-    })
+    };
+    Some(Read { seen, in_line })
 }
 
 /// `read`, the items of nodes asked for newest first, put newest first
@@ -395,7 +412,7 @@ fn read_through(
 /// the nodes since do not answer or close, then those they ask, and the
 /// newest turn says whether it resolved it. More nodes than one scan
 /// reads are read whole again, keeping what was open further back.
-pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &Seen) -> Option<Seen> {
+pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &Seen) -> Option<Read> {
     let Some(through) = was.through else {
         return scan_over(client, bot, last, Some(was)).await;
     };
@@ -449,7 +466,7 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
         .collect();
     asks.extend(fresh);
     let in_line = in_line_of(client, bot, &asks).await?;
-    Some(Seen {
+    let seen = Seen {
         asks,
         itself: match in_last.is_empty() {
             true => was.itself,
@@ -458,8 +475,8 @@ pub async fn scan_since(client: &Client, bot: &str, last: Option<i64>, was: &See
         turn: last,
         through: read_through(&since, &at, last, nodes.iter().copied().max()).or(Some(through)),
         began,
-        in_line,
-    })
+    };
+    Some(Read { seen, in_line })
 }
 
 /// `bot`'s items kept at `nodes`, each with its node, as the transcript
@@ -843,10 +860,10 @@ impl Needs {
         self.unsure.remove(bot);
     }
 
-    /// `bot`'s questions open as `seen` read them, none for one `closed`
+    /// `bot`'s questions open as `read` read them, none for one `closed`
     /// ([`Seen::open`]): whether it has any.
-    pub fn read(&mut self, bot: &str, seen: &Seen, closed: bool, running: bool) -> bool {
-        self.seen(bot, seen.clone(), closed, running);
+    pub fn read(&mut self, bot: &str, read: &Read, closed: bool, running: bool) -> bool {
+        self.seen(bot, read.clone(), closed, running);
         self.waits(bot)
     }
 
@@ -854,8 +871,8 @@ impl Needs {
     /// to them, with those its events told since: those it holds open
     /// stay, answered in line, so an answer taken back opens its question
     /// again with nothing read.
-    pub fn seen(&mut self, bot: &str, mut seen: Seen, closed: bool, running: bool) {
-        let mut in_line = std::mem::take(&mut seen.in_line);
+    pub fn seen(&mut self, bot: &str, read: Read, closed: bool, running: bool) {
+        let Read { seen, mut in_line } = read;
         for told in self.in_line.remove(bot).into_iter().flatten() {
             if !in_line.iter().any(|answer| answer.message == told.message) {
                 in_line.push(told);
@@ -864,7 +881,7 @@ impl Needs {
         if !in_line.is_empty() {
             self.in_line.insert(bot.to_owned(), in_line);
         }
-        self.asked(bot, seen.held(closed, running));
+        self.asked(bot, seen.open(closed, running));
     }
 
     /// What `other` read, newer, in place of what this kept: the calls of
@@ -1921,9 +1938,12 @@ mod tests {
     #[test]
     fn a_read_keeps_every_question_open() {
         let mut needs = Needs::default();
-        let seen = |asks: &[&str]| Seen {
-            asks: asks.iter().map(|question| whole(question)).collect(),
-            ..Default::default()
+        let seen = |asks: &[&str]| Read {
+            seen: Seen {
+                asks: asks.iter().map(|question| whole(question)).collect(),
+                ..Default::default()
+            },
+            in_line: Vec::new(),
         };
         let open = |needs: &Needs| -> Vec<String> {
             needs.asks().map(|(_, a)| a.question.clone()).collect()
@@ -2039,9 +2059,12 @@ mod tests {
         assert_ne!(needs.stirred("p.fix"), stirred);
         assert_eq!(needs.due(), vec![("p.fix".to_owned(), None)]);
         // That read says the question is open by its history: answered.
-        let seen = Seen {
-            asks: vec![whole_at("Ship it?", 7, "c2")],
-            ..Seen::default()
+        let seen = Read {
+            seen: Seen {
+                asks: vec![whole_at("Ship it?", 7, "c2")],
+                ..Seen::default()
+            },
+            in_line: Vec::new(),
         };
         assert!(!needs.read("p.fix", &seen, false, false));
         assert!(questions(&needs).is_empty() && needs.answering("p.fix"));
@@ -2050,7 +2073,7 @@ mod tests {
             40,
             &answer_queued("p.fix", 40, 7, "c2")["data"]["relates_to"],
         );
-        let seen = Seen {
+        let seen = Read {
             in_line: in_line.into_iter().collect(),
             ..seen
         };

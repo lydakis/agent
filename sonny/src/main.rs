@@ -2116,7 +2116,7 @@ async fn read_status_of(
         let mut open = match (mine.is_empty(), asking) {
             (false, _) => mine,
             (true, Some(false)) if name != view.bot => Vec::new(),
-            (true, _) => seen.unanswered(),
+            (true, _) => seen.asks,
         };
         // With no follow to say so, a running agent's question may have
         // an answer waiting in its line: every line the scope holds is
@@ -2617,8 +2617,8 @@ async fn read_agent(
             None => needs::scan(client, name, Some(last)).await,
         };
         match read {
-            Some(seen) => {
-                asks_seen.insert(name.to_owned(), (last, seen));
+            Some(read) => {
+                asks_seen.insert(name.to_owned(), (last, read.seen));
             }
             None => whole = false,
         }
@@ -6597,7 +6597,9 @@ impl TasksAsked {
                         let seen = match seen.get(&bot) {
                             Some((at, seen)) if *at == last => Some(seen.clone()),
                             _ => {
-                                let read = needs::scan(&client, &bot, Some(last)).await;
+                                let read = needs::scan(&client, &bot, Some(last))
+                                    .await
+                                    .map(|read| read.seen);
                                 if let Some(read) = &read {
                                     seen.insert(bot.clone(), (last, read.clone()));
                                     came.seen.push((bot.clone(), (last, read.clone())));
@@ -6663,7 +6665,9 @@ impl TasksAsked {
                         let seen = match seen.get(&bot) {
                             Some((at, seen)) if *at == last => Some(seen.clone()),
                             _ => {
-                                let read = needs::scan(&client, &bot, Some(last)).await;
+                                let read = needs::scan(&client, &bot, Some(last))
+                                    .await
+                                    .map(|read| read.seen);
                                 if let Some(read) = &read {
                                     seen.insert(bot.clone(), (last, read.clone()));
                                     came.seen.push((bot.clone(), (last, read.clone())));
@@ -8183,7 +8187,7 @@ struct App {
     /// The questions of the agents `/switch` lists that no window had
     /// read, as each read comes back: who, the turn it ended, and what
     /// its history said, if it could be read.
-    agents_asked: Option<tokio::sync::mpsc::UnboundedReceiver<(String, i64, Option<Seen>)>>,
+    agents_asked: Option<tokio::sync::mpsc::UnboundedReceiver<(String, i64, Option<needs::Read>)>>,
     /// What was typed when Enter sent it past the slash menu, which stays
     /// shut over the answer until the words change ([`menu_runs`]).
     menu_shut: Option<String>,
@@ -8454,10 +8458,10 @@ struct Rescanned {
     followed: Option<Result<Followed, Box<Following>>>,
     /// The questions of the agents whose turn ended unsure of them, each
     /// with [`needs::Needs::stirred`] as the read began.
-    scanned: Vec<(String, needs::Seen, u64)>,
+    scanned: Vec<(String, needs::Read, u64)>,
     /// Those of one agent not read since the last reconcile, at its head,
     /// with [`needs::Needs::stirred`] as the read began.
-    one: Option<(String, Value, needs::Seen, u64)>,
+    one: Option<(String, Value, needs::Read, u64)>,
 }
 
 /// The lead's tasks, laid out in the project's home in a multiplexer: a window for
@@ -9372,7 +9376,7 @@ impl Fleet {
     /// the answers to them waiting in its line, unless the task is done:
     /// closed by itself in that turn, or closed since, with no turn of its
     /// opening it again, as `/status` files it.
-    fn take_seen(&mut self, bot: &str, seen: needs::Seen) {
+    fn take_seen(&mut self, bot: &str, seen: needs::Read) {
         let running = self.activity.get(bot) == Some(&status::WORKING);
         let closed = self.closed.contains(bot);
         self.needs.seen(bot, seen, closed, running);
@@ -25315,7 +25319,7 @@ impl App {
                     None => needs::scan(&client, &name, Some(turn)).await,
                 };
                 if let Some(seen) = &seen {
-                    read.insert(name.clone(), (turn, seen.clone()));
+                    read.insert(name.clone(), (turn, seen.seen.clone()));
                 }
                 if tell.send((name, turn, seen)).is_err() {
                     break;
