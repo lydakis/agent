@@ -11,9 +11,7 @@ use rmcp::model::{
     CallToolRequestParams, ClientConfig, ClientJsonRpcMessage, ClientRequest, CustomRequest,
     ErrorData, JsonRpcMessage, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerResult,
 };
-use rmcp::service::{
-    ClientInitializeError, ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService,
-};
+use rmcp::service::{ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, TokioChildProcess, Transport};
 use serde_json::{Value, json};
@@ -614,7 +612,7 @@ async fn serve<H, T, E, A>(
     handler: H,
     transport: T,
     origin: Option<&str>,
-) -> Result<RunningService<RoleClient, H>, ClientInitializeError>
+) -> Result<RunningService<RoleClient, H>, String>
 where
     H: rmcp::ClientHandler,
     T: IntoTransport<RoleClient, E, A>,
@@ -640,7 +638,7 @@ where
             _ => found.remove(origin),
         };
     }
-    served
+    served.map_err(|error| error.to_string())
 }
 
 /// A transport that reads the answer to `server/discover` as the protocol
@@ -747,7 +745,7 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     let said: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
                     Err(match said.is_empty() {
-                        true => error.to_string(),
+                        true => error,
                         false => format!("{error}: {}", said.join(" / ")),
                     })
                 }
@@ -770,8 +768,7 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
             let http = crate::sigv4::Http::new(config.sigv4.as_ref())?;
             let transport = StreamableHttpClientTransport::with_client(http, transport);
             let origin = reqwest::Url::parse(url).map(|url| url.origin().ascii_serialization());
-            let client = (serve(handler, transport, origin.ok().as_deref()).await)
-                .map_err(|e| e.to_string())?;
+            let client = serve(handler, transport, origin.ok().as_deref()).await?;
             Ok((client, Group(None), Arc::default()))
         }
         (None, None) => Err("no command or url".into()),
