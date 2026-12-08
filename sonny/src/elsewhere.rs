@@ -992,15 +992,19 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
                 Some(was) => needs::scan_since(&client, &due, turn, was).await,
                 None => needs::scan(&client, &due, turn).await,
             };
-            if let Some(seen) = seen
-                && needs.stirred(&due) == stirred
-            {
-                match needs.read(&due, &seen, closed.contains(&due), false) {
-                    true => seen_of.insert(due.clone(), seen.seen),
-                    false => seen_of.remove(&due),
-                };
-                read = true;
+            let Some(seen) = seen else {
+                continue;
+            };
+            // An event since changed its question: read again.
+            if needs.stirred(&due) != stirred {
+                needs.again(&due, turn);
+                continue;
             }
+            match needs.read(&due, &seen, closed.contains(&due), false) {
+                true => seen_of.insert(due.clone(), seen.seen),
+                false => seen_of.remove(&due),
+            };
+            read = true;
         }
         if changed || read {
             tell_waiting(&needs, &order, &made_by, tell);

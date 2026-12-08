@@ -2140,7 +2140,7 @@ pub(crate) async fn close(
         None => (standing(client, bot, turn, &call).await)
             .map(|found| found.map(|(ask, now)| (ask, now, None))),
     };
-    let (ask, now, node) = match found {
+    let (ask, mut now, node) = match found {
         Ok(Some(found)) => found,
         Ok(None) => {
             return (
@@ -2150,6 +2150,17 @@ pub(crate) async fn close(
         }
         Err(error) => return (None, Err(error.to_string())),
     };
+    // Open by the asker's history, its answer may wait in the asker's line.
+    if let (Some(asker), State::Open) = (&under, &now) {
+        match in_line(client, asker).await {
+            Ok(line) => {
+                if let Some(answer) = line.iter().find(|answer| answer.answers(&ask)) {
+                    now = answer.state();
+                }
+            }
+            Err(error) => return (None, Err(error.to_string())),
+        }
+    }
     let settled = Some((
         under.clone().unwrap_or_else(|| bot.to_owned()),
         asked.clone(),

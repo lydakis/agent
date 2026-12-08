@@ -816,6 +816,13 @@ mod tests {
                 }
                 // The message that opened turn `after` + 1, as its first
                 // node holds it: of one agent, or of any (`*`).
+                Some("messages") if request["waiting"] == true => {
+                    let waiting: Vec<Value> = (histories.iter())
+                        .filter(|(bot, _)| request["bot"] == "*" || bot["name"] == request["bot"])
+                        .flat_map(|(bot, _)| bot["waiting"].as_array().cloned().unwrap_or_default())
+                        .collect();
+                    json!({"messages": waiting, "next_after": null})
+                }
                 Some("messages") => {
                     let turn = request["after"].as_i64().unwrap_or(0) + 1;
                     let opened = (histories.iter())
@@ -1323,6 +1330,37 @@ mod tests {
             own.unwrap()["target"],
             json!({"node": 10, "call_id": "old"})
         );
+    }
+
+    /// A lead's withdrawal of a question whose answer waits in the
+    /// asker's line is refused, as the asker's own would be: the answer
+    /// may yet be read, and nothing is related meanwhile.
+    #[tokio::test]
+    async fn a_lead_cannot_withdraw_a_question_whose_answer_waits_in_line() {
+        let answer = json!({"message": 50, "bot": "calc.fix", "status": "queued",
+            "relates_to": {"kind": crate::asks::ANSWERED,
+                "target": {"node": 10, "call_id": "old"}, "body": {"words": "go ahead"}}});
+        let (client, relates) = daemon_relating(vec![
+            (
+                json!({"name": "calc.lead", "bot_id": 1, "head": 5}),
+                Vec::new(),
+            ),
+            (
+                json!({"name": "calc.fix", "bot_id": 2, "head": 11, "created_by": "calc.lead",
+                    "created_by_id": 1, "waiting": [answer]}),
+                asking(10, 10, "old"),
+            ),
+        ])
+        .await;
+        let withdraw = json!({"id": "ask:10/old", "outcome": "withdrawn", "note": "moot"});
+        let (settled, refused) = crate::asks::close(&client, &withdraw, "calc.lead").await;
+        assert_eq!(
+            refused.unwrap_err(),
+            "answered: the person answered it themselves (\"go ahead\"), and their answer \
+             waits in your line"
+        );
+        assert_eq!(settled, None);
+        assert!(relates.lock().unwrap().is_empty());
     }
 
     /// A task whose maker was deleted, its name since taken by another

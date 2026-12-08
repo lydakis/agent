@@ -996,6 +996,14 @@ impl Needs {
         std::mem::take(&mut self.due)
     }
 
+    /// A read of `bot`, from `turn`, older than an event since: read
+    /// again, unless a read of it is due already.
+    pub fn again(&mut self, bot: &str, turn: Option<i64>) {
+        if !self.due.iter().any(|(due, _)| due == bot) {
+            self.due.push((bot.to_owned(), turn));
+        }
+    }
+
     /// One of the daemon's events, `{bot, turn, event, data}`: whether it
     /// changed what waits on the person.
     pub fn event(&mut self, event: &Value) -> bool {
@@ -1156,13 +1164,14 @@ impl Needs {
             }
             // An answer or a close related to one of its questions settles
             // it where it is: the relation names its call. One about a
-            // question not held, or not read yet, is read again at once,
-            // as a read begun before it may say the question is open.
+            // question not held, or not read yet, is read again at once.
+            // Either way a read begun before it may say the question is
+            // open, and is older than it.
             "related" if crate::asks::state_of(data).is_some() => {
                 if !self.related(bot, data) {
                     self.due.push((bot.to_owned(), event["turn"].as_i64()));
-                    self.stir(bot);
                 }
+                self.stir(bot);
             }
             // The person's answer taken in: the relation that comes with it
             // settles its question. Their own words may answer one or be
@@ -1999,15 +2008,20 @@ mod tests {
             json!({"kind": "reaction", "node": 4, "body": {"key": "+1"}}),
         ));
         assert!(needs.due().is_empty(), "a reaction says nothing of it");
-        // An answer names its call: settled where it is, nothing read.
+        // An answer names its call: settled where it is, nothing read, but
+        // a read begun before it is older than it.
         let stirred = needs.stirred("p.fix");
         needs.event(&related(
             "p.fix",
             json!({"kind": "answer", "node": 7, "call_id": "c2", "body": {"words": "Yes"}}),
         ));
         assert!(needs.due().is_empty(), "nothing read");
-        assert_eq!(needs.stirred("p.fix"), stirred);
+        assert_ne!(needs.stirred("p.fix"), stirred);
         assert_eq!(questions(&needs), ["Ship it?"]);
+        // That read, found older, is read again, once.
+        needs.again("p.fix", Some(6));
+        needs.again("p.fix", None);
+        assert_eq!(needs.due(), vec![("p.fix".to_owned(), Some(6))]);
         // One about a question not held, or not read yet, is read at
         // once, and a read begun before it is older than it.
         needs.event(&related(
