@@ -1340,8 +1340,9 @@ impl Steps {
     /// [`Steps::ran`], with what the script read of the step, which its
     /// daemon keeps with the step in the agent's history, and, unless it
     /// failed, what the step, a call of `called` (a tool and its
-    /// arguments), says ([`crate::asks::relation`]). A step run for
-    /// another machine's agent tells only how it ended.
+    /// arguments), says ([`crate::asks::relation`],
+    /// [`crate::margin::relation`]). A step run for another machine's
+    /// agent tells only how it ended.
     pub async fn ran_saying(
         &self,
         step: String,
@@ -1361,11 +1362,13 @@ impl Steps {
                 if let Some(said) = said {
                     ran["output"] = json!(cut_to(said, STEP_OUTPUT));
                 }
-                // A refusal says nothing of the ask.
+                // A refusal says nothing of the ask, or the margin.
                 if let Some((name, arguments)) =
                     called.filter(|_| !failed && !crate::reactions::refused(&ran))
-                    && let Some(relation) =
-                        crate::asks::relation(client, bot, &name, &arguments).await
+                    && let Some(relation) = match name == crate::margin::TOOL {
+                        true => Some(crate::margin::relation(&arguments)),
+                        false => crate::asks::relation(client, bot, &name, &arguments).await,
+                    }
                 {
                     ran["relates_to"] = relation;
                 }

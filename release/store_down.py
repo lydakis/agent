@@ -606,14 +606,15 @@ def down(store, to, dry=False):
                 if not dry and to < 124 <= at:
                     publish_relations(store)
                     # Sonny's record of writing what its histories said
-                    # of asks, and the reactions its windows kept in
-                    # files, as relations: answers, closes and reactions
-                    # made back there have none, so forward again writes
-                    # them. Forgotten before the commit: a store that
-                    # stays at 124 only has them written again, by the
-                    # same request IDs.
+                    # of asks and margins, and the reactions its windows
+                    # kept in files, as relations: answers, closes, notes
+                    # and reactions made back there have none, so forward
+                    # again writes them. Forgotten before the commit: a
+                    # store that stays at 124 only has them written again,
+                    # by the same request IDs.
                     forget(f"{store}.sonny-migrated", "ask-relations")
                     forget(f"{store}.sonny-migrated", "reaction-relations")
+                    forget(f"{store}.sonny-migrated", "margin-relations")
                 conn.execute("ROLLBACK" if dry else "COMMIT")
             except BaseException:
                 if conn.in_transaction:

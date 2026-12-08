@@ -271,6 +271,18 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
             }
         });
     }
+    // What each agent's history did to its margin, likewise.
+    if !crate::upgrade::done(&record, crate::margin::BACKFILLED) {
+        let (client, record) = (client.clone(), record.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            if crate::margin::backfill(&client).await {
+                crate::upgrade::add(&record, &[crate::margin::BACKFILLED.to_owned()]);
+                say(json!({"event": "margin_related",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+        });
+    }
     // The person's reactions the windows kept in files, likewise.
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if let Some(home) = home.filter(|_| !crate::upgrade::done(&record, crate::reactions::RELATED)) {

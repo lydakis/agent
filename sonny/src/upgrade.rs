@@ -104,6 +104,16 @@ pub const MIGRATIONS: &[Migration] = &[
         id: crate::reactions::RELATED,
         retire: "0.15.0",
     },
+    // What each agent's history did to its margin (each `margin` call
+    // taken, each note the person took away) is written as relations
+    // once a store, by the tool host, ending with `margin::READY` on each
+    // agent; the tool host writes an agent's first if it answers that
+    // agent's margin before the pass reaches it. What reads around it
+    // goes with it: `READY` and `margin::backfill_bot` in `answer`.
+    Migration {
+        id: crate::margin::BACKFILLED,
+        retire: "0.15.0",
+    },
 ];
 
 /// The migrations of Sonny's own files in this HOME, at a window's start
