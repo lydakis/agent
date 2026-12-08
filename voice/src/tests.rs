@@ -356,29 +356,28 @@ async fn setup(taken: &mut Taken) -> Vec<Value> {
     }
 }
 
-/// The history a connection's setup told, by role and text.
-fn told_history(events: &[Value]) -> Vec<(Value, Value)> {
-    events
-        .windows(2)
-        .filter(|pair| {
-            pair[0]["event"]["contentStart"]["interactive"] == false
-                && pair[0]["event"]["contentStart"]["role"] != "SYSTEM"
-                && pair[0]["event"]["contentStart"]["type"] == "TEXT"
-        })
-        .map(|pair| {
-            (
-                pair[0]["event"]["contentStart"]["role"].clone(),
-                pair[1]["event"]["textInput"]["content"].clone(),
-            )
-        })
-        .collect()
+/// The text of each block a connection's setup told, by role, and
+/// interactive or not, its pieces joined.
+fn told_blocks(events: &[Value]) -> Vec<(String, bool, String)> {
+    let mut blocks: Vec<(String, bool, String)> = Vec::new();
+    for event in events {
+        let start = &event["event"]["contentStart"];
+        if start["type"] == "TEXT" {
+            let role = start["role"].as_str().unwrap().to_owned();
+            blocks.push((role, start["interactive"] == true, String::new()));
+        }
+        if let Some(text) = event["event"]["textInput"]["content"].as_str() {
+            blocks.last_mut().unwrap().2.push_str(text);
+        }
+    }
+    blocks
 }
 
 #[tokio::test]
-async fn a_session_is_told_the_window_s_conversation_after_its_instructions_in_pieces() {
+async fn a_session_opens_silent_with_the_background_as_the_person_s_history() {
     let mut mock = mock(None).await;
     let context = format!(
-        "<startup_context>\n{}\n</startup_context>",
+        "<startup_context>\n{} clone\n</startup_context>",
         "é".repeat(30 * 1024)
     );
     let told = Start {
@@ -389,22 +388,31 @@ async fn a_session_is_told_the_window_s_conversation_after_its_instructions_in_p
     run.mic(0).await;
     let mut taken = mock.take().await;
     let events = setup(&mut taken).await;
-    // The system prompt is the profile and then the background, as Codex
-    // tells it, in pieces of at most 50 KB; there is no history yet.
-    let pieces: Vec<&str> = (events.iter())
-        .filter_map(|event| event["event"]["textInput"]["content"].as_str())
-        .collect();
-    assert_eq!(pieces.len(), 2);
+    // The system prompt is the profile alone; the background is one block
+    // of history, the person's and not interactive, in pieces of at most
+    // 50 KB, as Sonic's content filter takes in history what it refuses in
+    // a system prompt.
+    assert_eq!(
+        told_blocks(&events),
+        [
+            ("SYSTEM".into(), false, start().instructions),
+            ("USER".into(), false, context)
+        ]
+    );
     assert!(
-        pieces
-            .iter()
+        (events.iter())
+            .filter_map(|event| event["event"]["textInput"]["content"].as_str())
             .all(|piece| piece.len() <= crate::events::TEXT_INPUT_BYTES)
     );
-    assert_eq!(
-        pieces.concat(),
-        format!("{}\n\n{context}", start().instructions)
-    );
-    assert!(told_history(&events).is_empty());
+    // Nothing is asked of Sonic: only the mic's audio follows until the
+    // person speaks.
+    for _ in 0..3 {
+        run.mic(0).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(event) = taken.events.try_recv() {
+        assert_eq!(kind(&event), "audioInput", "{event}");
+    }
     run.window.send(FromWindow::Stop).unwrap();
 }
 
@@ -764,10 +772,10 @@ async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_s
     let mut second = mock.take().await;
     let events = setup(&mut second).await;
     assert_eq!(
-        told_history(&events),
+        told_blocks(&events)[1..],
         [
-            (json!("USER"), json!("what changed")),
-            (json!("ASSISTANT"), json!("Two files. Both tests."))
+            ("USER".into(), false, "what changed".into()),
+            ("ASSISTANT".into(), false, "Two files. Both tests.".into())
         ]
     );
     // The first is closed once the second has the talk.
@@ -856,12 +864,11 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
         second.next_not_audio().await;
     }
     // A window going to another agent: the talk goes on, on a connection
-    // that takes over as a continuation does, its system prompt the profile
-    // and that agent's conversation, its history the talk so far, and the
-    // voice model is told who it talks with now, as the window's text is
-    // told.
-    // Gone on to another before that connection opened, it is let go
-    // unused, told the background before, and the next is told this one.
+    // that takes over as a continuation does, its history that agent's
+    // conversation joined to the talk so far, so the roles take turns, and
+    // the voice model is told who it talks with now, as the window's text
+    // is told. Gone on to another before that connection took over, it
+    // takes over told the newer one.
     let name = |name: &str, context: &str| FromWindow::Name {
         name: name.into(),
         context: format!("<startup_context>{context}</startup_context>"),
@@ -870,33 +877,18 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     run.window
         .send(name("reviewer", "Review the diff."))
         .unwrap();
-    let mut stale = mock.take().await;
-    let mut events = Vec::new();
-    while events
-        .last()
-        .is_none_or(|event| kind(event) != "sessionEnd")
-    {
-        events.push(stale.next().await);
-    }
-    assert!(
-        events[3]["event"]["textInput"]["content"]
-            .as_str()
-            .unwrap()
-            .ends_with("<startup_context>Build it.</startup_context>")
-    );
-    assert!(events.iter().all(|event| kind(event) != "audioInput"));
     let mut third = mock.take().await;
     let events = setup(&mut third).await;
     assert_eq!(
-        events[3]["event"]["textInput"]["content"],
-        format!(
-            "{}\n\n<startup_context>Review the diff.</startup_context>",
-            start().instructions
-        )
-    );
-    assert_eq!(
-        told_history(&events),
-        [(json!("USER"), json!("[agent] Done."))]
+        told_blocks(&events)[..2],
+        [
+            ("SYSTEM".into(), false, start().instructions),
+            (
+                "USER".into(),
+                false,
+                "<startup_context>Review the diff.</startup_context>\n\n[agent] Done.".into()
+            )
+        ]
     );
     let start = third.next_not_audio().await;
     assert_eq!(start["event"]["contentStart"]["role"], "USER");
@@ -1108,6 +1100,60 @@ async fn a_replacement_closed_before_a_word_ends_the_session() {
     };
     assert_eq!(code, "network");
     assert_eq!(run.done.await.unwrap(), Outcome::Failed("network".into()));
+}
+
+/// A session listening on its first connection, whose window then went
+/// to another agent: the connection for it, which never takes over, as no
+/// quiet moment comes.
+async fn switching(mock: &mut Mock) -> (Run, Taken, Taken) {
+    let timing = Timing {
+        quiet: Duration::from_secs(60),
+        switch_by: Duration::from_secs(60),
+        ..Timing::default()
+    };
+    let (run, first) = listening(mock, timing).await;
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+            context: "<startup_context>Review the diff.</startup_context>".into(),
+        })
+        .unwrap();
+    let next = mock.take().await;
+    (run, first, next)
+}
+
+#[tokio::test]
+async fn sonic_refusing_the_connection_for_the_agent_the_window_went_to_ends_the_session() {
+    let mut mock = mock(None).await;
+    let (mut run, _first, next) = switching(&mut mock).await;
+    let said = "This request has been blocked by our content filters.";
+    next.refuse("validationException", said);
+    assert_eq!(run.seen().await, ToWindow::error("refused", said));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Ended {
+            reason: Ended::Error,
+            to: None
+        }
+    );
+    // Never opened again.
+    assert!(mock.taken.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn one_for_the_agent_the_window_went_to_lost_twice_ends_the_session() {
+    let mut mock = mock(None).await;
+    let (mut run, _first, next) = switching(&mut mock).await;
+    // Lost: opened again, once.
+    next.say.send(None).unwrap();
+    let again = mock.take().await;
+    again.say.send(None).unwrap();
+    let ToWindow::Error { code, .. } = run.seen().await else {
+        panic!("not an error")
+    };
+    assert_eq!(code, "network");
+    assert_eq!(run.done.await.unwrap(), Outcome::Failed("network".into()));
+    assert!(mock.taken.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -1355,4 +1401,54 @@ async fn silence_goes_in_while_the_mic_sends_nothing() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn text_waits_until_the_speech_received_has_played() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut taken = mock.take().await;
+    setup(&mut taken).await;
+    run.seen().await;
+    run.seen().await;
+    // Sonic makes a whole second of speech at once and ends its answer:
+    // the speech has not played yet.
+    let speech = vec![1i16; crate::audio::SPEAK_RATE as usize];
+    taken.say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+    taken.say(json!({"audioOutput": {"contentId": "a",
+        "content": B64.encode(crate::audio::to_bytes(&speech))}}));
+    taken.say(json!({"contentEnd": {"contentId": "a", "type": "AUDIO", "stopReason": "END_TURN"}}));
+    let since = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Done.".into(),
+        })
+        .unwrap();
+    let start = taken.next_not_audio().await;
+    assert!(since.elapsed() >= Duration::from_millis(900));
+    assert_eq!(start["event"]["contentStart"]["interactive"], true);
+    assert_eq!(
+        taken.next_not_audio().await["event"]["textInput"]["content"],
+        "[agent] Done."
+    );
+    // Spoken over, what was left of the speech is dropped: text goes at once.
+    taken.say(json!({"contentStart": {"contentId": "b", "type": "AUDIO", "role": "ASSISTANT"}}));
+    taken.say(json!({"audioOutput": {"contentId": "b",
+        "content": B64.encode(crate::audio::to_bytes(&speech))}}));
+    taken.say(
+        json!({"contentEnd": {"contentId": "b", "type": "AUDIO", "stopReason": "INTERRUPTED"}}),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let since = tokio::time::Instant::now();
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Again.".into(),
+        })
+        .unwrap();
+    taken.next_not_audio().await;
+    taken.next_not_audio().await;
+    taken.next_not_audio().await;
+    assert!(since.elapsed() < Duration::from_millis(500));
 }

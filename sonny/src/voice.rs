@@ -494,9 +494,9 @@ const TURN_TOKENS: usize = 300;
 const BYTES_PER_TOKEN: usize = 4;
 
 /// The conversation in history `entries`, oldest first, as the voice
-/// model's background, told after its instructions: the person's
-/// messages and the agent's replies only, no tool calls or results, as
-/// Codex gives its voice model; empty when there are none.
+/// model's background: the person's messages, the agent's replies and
+/// other agents' messages only, no tool calls or results, as Codex gives
+/// its voice model; empty when there are none.
 pub fn context(entries: &[Value]) -> String {
     let mut turns: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     let mut turn: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
@@ -520,15 +520,11 @@ pub fn context(entries: &[Value]) -> String {
                     }
                     turn.0.push(text);
                 }
-                // Another sender's words join the turn they come in, as
-                // Codex's messages from other agents do, or start the
-                // first, as the lead's task for a worker it started.
-                (Some("user"), Some(from)) => {
-                    let side = match started {
-                        true => &mut turn.1,
-                        false => &mut turn.0,
-                    };
-                    side.push(format!("Message from {from}:\n{text}"));
+                // Another sender's words go on the agent's side of the
+                // turn they come in, as Codex tells its messages from
+                // other agents; before the person's first message, none.
+                (Some("user"), Some(from)) if started => {
+                    turn.1.push(format!("Agent message from {from}:\n{text}"))
                 }
                 (Some("assistant"), _) if started => turn.1.push(text),
                 _ => {}

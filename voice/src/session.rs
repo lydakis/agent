@@ -9,8 +9,9 @@
 //! starting with the person), and switches once nobody is talking, with
 //! the last three seconds of mic audio sent again so words said at the
 //! switch reach it. Text from the window that comes mid-switch waits for
-//! the new connection, and text that comes while Sonic answers or hears
-//! the person waits until it is done, then goes in as one block.
+//! the new connection, and text that comes while Sonic answers, while its
+//! speech still plays or while it hears the person waits until it is
+//! done, then goes in as one block.
 //!
 //! Sonic ends a connection that hears no audio for 55 seconds, so while
 //! the mic sends nothing, as when the link lending it drops, silence goes
@@ -118,6 +119,9 @@ pub struct Session {
     /// Sonic is making an answer, from its first block until the answer
     /// ends in a turn's end, a tool call or the person speaking over it.
     answering: bool,
+    /// When the speech received so far ends playing: Sonic makes speech
+    /// faster than it plays, so its answer ends well before it is heard.
+    playing_until: Instant,
     /// Tool calls the window has not answered: id to the connection's
     /// number.
     pending: HashMap<String, u64>,
@@ -165,6 +169,7 @@ impl Session {
             held: Vec::new(),
             hearing: false,
             answering: false,
+            playing_until: Instant::now(),
             pending: HashMap::new(),
             muted: false,
             speaking: false,
@@ -217,8 +222,14 @@ impl Session {
                 self.history.push_back((role, text.to_owned()));
             }
         }
-        // Within the cap, and starting with the person, as Sonic takes it.
-        while self.history_bytes > HISTORY_BYTES
+        self.trim();
+    }
+
+    /// The talk kept within the cap, the background told with it counted,
+    /// and starting with the person, as Sonic takes history.
+    fn trim(&mut self) {
+        let cap = HISTORY_BYTES.saturating_sub(self.start.context.len());
+        while self.history_bytes > cap
             || self
                 .history
                 .front()
@@ -232,13 +243,14 @@ impl Session {
     }
 
     /// Starts a connection: opened in the background, so the mic and the
-    /// window go on meanwhile. Its setup goes up as it opens, ahead of
-    /// Sonic's answer, as the AWS SDKs' examples send `sessionStart`
-    /// before they await the output. The talk so far and the mic's block
-    /// go in only once it is the one in use ([`Self::switched`]), so a
-    /// connection opened ahead has the talk as it stands when it takes
-    /// over, the answer then being said included: Sonic takes history only
-    /// before audio starts.
+    /// window go on meanwhile. Its setup, the instructions as its system
+    /// prompt, goes up as it opens, ahead of Sonic's answer, as the AWS
+    /// SDKs' examples send `sessionStart` before they await the output.
+    /// The background, the talk so far and the mic's block go in only once
+    /// it is the one in use ([`Self::switched`]), so a connection opened
+    /// ahead has them as they stand when it takes over, the answer then
+    /// being said and the agent the window went to included: Sonic takes
+    /// history only before audio starts.
     fn open(&mut self) -> oneshot::Receiver<Result<Opened, Failure>> {
         let prompt = self.name("prompt");
         let audio = self.name("audio");
@@ -252,13 +264,13 @@ impl Session {
             &system,
             "SYSTEM",
             false,
-            &self.start.told(),
+            &self.start.instructions,
         ));
         self.connections += 1;
         let number = self.connections;
         let told = format!(
             "system {} bytes, {} tools ({} bytes)",
-            self.start.told().len(),
+            self.start.instructions.len(),
             self.start.tools.len(),
             serde_json::to_vec(&self.start.tools).map_or(0, |tools| tools.len()),
         );
@@ -321,12 +333,16 @@ impl Session {
     }
 
     /// What the window sent and is still kept, as one block, unless Sonic
-    /// is answering or hearing the person: Sonic takes text in as the
-    /// person speaking, so text sent then cuts its answer off. Codex holds
-    /// its own request for an answer the same way while one is under way
-    /// (`RealtimeResponseCreateQueue`).
+    /// is answering, its speech is still playing, or it hears the person:
+    /// Sonic takes text in as the person speaking, so text sent then cuts
+    /// its answer off. Codex holds its own request for an answer the same
+    /// way while one is under way (`RealtimeResponseCreateQueue`).
     fn flush(&mut self, live: &Live) {
-        if self.answering || self.hearing || self.queued.is_empty() {
+        if self.answering
+            || self.hearing
+            || self.queued.is_empty()
+            || Instant::now() < self.playing_until
+        {
             return;
         }
         let text = std::mem::take(&mut self.queued).join("\n");
@@ -352,11 +368,6 @@ impl Session {
         }
         let waits = (lives.iter_mut()).map(|live| live.conn.finish(Duration::from_secs(1)));
         futures_util::future::join_all(waits).await;
-    }
-
-    /// Closes a connection never used, beside the session.
-    fn let_go(live: Live) {
-        tokio::spawn(Self::finish([Some(live), None, None]));
     }
 
     fn close(live: &Live) {
@@ -386,8 +397,6 @@ impl Session {
         // Sonic is asked for nothing until the mic is heard from, so a
         // machine with no mic never opens a session there.
         let mut opening = None;
-        // The connection opening was told a background since replaced.
-        let mut stale_opening = false;
         let mut heard_mic = false;
         // The system asking the person for the mic: the voice waits on
         // their answer for as long as it takes, and the mic's first word
@@ -400,6 +409,8 @@ impl Session {
         let mut draining: Option<Live> = None;
         // A connection lost without a word since the last one opened.
         let mut lost_again = false;
+        // A connection lost before it took over, since the last took over.
+        let mut next_lost = false;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tokio::select! {
@@ -411,11 +422,6 @@ impl Session {
                         Err(_) => return self.fail(Failure::new("network", "the connection was dropped")),
                     };
                     let mut live = self.ready(conn);
-                    if std::mem::take(&mut stale_opening) {
-                        Self::let_go(live);
-                        opening = Some(self.open());
-                        continue;
-                    }
                     if current.is_none() {
                         // The first connection, one after a loss, or one
                         // for the agent the window went to, takes over at
@@ -444,21 +450,16 @@ impl Session {
                     // with that agent's conversation as the background in
                     // place of the one before, and the voice model is told
                     // who it talks with now, as it is told the window's
-                    // text. Sonic takes its system prompt only as a
-                    // connection starts, so the next one is opened now and
-                    // takes over as a continuation does, at the first quiet
-                    // moment. One opened or opening ahead was told the
-                    // background before, so it is let go.
+                    // text. Sonic takes history only as a connection
+                    // starts, so the next one, unless one is opened or
+                    // opening ahead, is opened now and takes over as a
+                    // continuation does, at the first quiet moment.
                     FromWindow::Name { name, context } => {
                         self.start.context = context;
+                        self.trim();
                         self.queued.push(crate::frames::window_line(&name));
-                        if let Some(stale) = next.take() {
-                            Self::let_go(stale);
-                        }
-                        match opening.is_some() {
-                            true => stale_opening = true,
-                            false if current.is_some() => opening = Some(self.open()),
-                            false => {}
+                        if current.is_some() && next.is_none() && opening.is_none() {
+                            opening = Some(self.open());
                         }
                     }
                     FromWindow::ToolResult { id, content } => {
@@ -570,6 +571,7 @@ impl Session {
                             match &mut current {
                                 Some(live) => {
                                     note!("connection {} takes over", live.number);
+                                    next_lost = false;
                                     self.switched(live);
                                 }
                                 None if opening.is_none() => opening = Some(self.open()),
@@ -579,18 +581,29 @@ impl Session {
                     }
                 }
                 down = async { next.as_mut().unwrap().conn.down.recv().await }, if next.is_some() => {
-                    match down {
+                    let failure = match down {
                         // Nothing is asked of it yet; it only says it is there.
-                        Some(Down::Event(_)) => {}
-                        // Lost: one for the agent the window went to is
-                        // opened again at once.
-                        _ => {
-                            note!("connection {} ended before it took over", next.as_ref().unwrap().number);
-                            next = None;
-                            if !self.queued.is_empty() && opening.is_none() {
-                                opening = Some(self.open());
-                            }
-                        }
+                        Some(Down::Event(_)) => continue,
+                        Some(Down::Failed(failure)) => failure,
+                        _ => Failure::new("network", "Sonic closed the connection"),
+                    };
+                    note!(
+                        "connection {} ended before it took over: {}: {}",
+                        next.as_ref().unwrap().number,
+                        failure.code,
+                        failure.detail
+                    );
+                    next = None;
+                    // Refused, or lost again before one took over: ended,
+                    // as a connection refused as it opens ends it.
+                    if failure.code != "network" || next_lost {
+                        return self.fail(failure);
+                    }
+                    // Lost: one for the agent the window went to is opened
+                    // again, once.
+                    next_lost = true;
+                    if !self.queued.is_empty() && opening.is_none() {
+                        opening = Some(self.open());
                     }
                 }
                 down = async { draining.as_mut().unwrap().conn.down.recv().await }, if draining.is_some() => {
@@ -604,6 +617,10 @@ impl Session {
                 _ = tick.tick() => {
                     let Some(live) = &current else { continue };
                     self.fill_silence(live);
+                    // Speech that ended playing lets what waited go.
+                    if next.is_none() {
+                        self.flush(live);
+                    }
                     let age = live.opened.elapsed();
                     let quiet = !self.speaking && !self.hearing && self.pending.is_empty()
                         && self.last_said.elapsed() >= self.timing.quiet;
@@ -620,6 +637,7 @@ impl Session {
                         draining = Some(old);
                         current = next.take();
                         self.speaking = false;
+                        next_lost = false;
                         note!("connection {} takes over from {} after {}", current.as_ref().unwrap().number, from, took(age));
                         self.switched(current.as_mut().unwrap());
                         self.show();
@@ -629,18 +647,31 @@ impl Session {
         }
     }
 
-    /// What a connection taking over gets: the talk so far, the mic's
-    /// block with its last seconds of audio, and what the window sent
-    /// meanwhile. What waited on the connection before it is let go: its
-    /// tool calls are not this one's.
+    /// What a connection taking over gets: the background and the talk so
+    /// far as its history, the mic's block with its last seconds of audio,
+    /// and what the window sent meanwhile. What waited on the connection
+    /// before it is let go: its tool calls are not this one's.
+    ///
+    /// The background goes as the person's, not interactive, so nothing is
+    /// asked of Sonic: in the system prompt, Sonic's content filter refuses
+    /// words a conversation may well hold. The talk starts with the person
+    /// too, and AWS asks that history's roles take turns, so the background
+    /// joins the talk's first words.
     fn switched(&mut self, live: &mut Live) {
         live.told.push_str(&format!(
-            ", history {} turns ({} bytes), mic replay {} frames",
+            ", background {} bytes, history {} turns ({} bytes), mic replay {} frames",
+            self.start.context.len(),
             self.history.len(),
             self.history_bytes,
             self.replay.len()
         ));
-        let history: Vec<(&'static str, String)> = self.history.iter().cloned().collect();
+        let mut history: Vec<(&'static str, String)> = self.history.iter().cloned().collect();
+        let background = &self.start.context;
+        match history.first_mut() {
+            _ if background.is_empty() => {}
+            Some((_, first)) => *first = format!("{background}\n\n{first}"),
+            None => history.push(("USER", background.clone())),
+        }
         for (role, text) in history {
             let content = self.name("history");
             for event in events::text(&live.prompt, &content, role, false, &text) {
@@ -742,6 +773,10 @@ impl Session {
                     .unwrap_or_default();
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(content) {
                     let samples = audio::from_bytes(&bytes);
+                    let lasts = Duration::from_secs_f64(
+                        samples.len() as f64 / f64::from(audio::SPEAK_RATE),
+                    );
+                    self.playing_until = self.playing_until.max(Instant::now()) + lasts;
                     self.meter.speak(&samples);
                     let _ = self.audio.to.send(ToAudio::Speak(samples));
                 }
@@ -823,6 +858,7 @@ impl Session {
 
     fn barge_in(&mut self) {
         self.answering = false;
+        self.playing_until = Instant::now();
         let _ = self.audio.to.send(ToAudio::Flush);
         self.meter.flush();
         if self.speaking {
