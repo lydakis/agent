@@ -2184,6 +2184,8 @@ async fn dial(
     };
     // Aborted however the dial ends, dropped included.
     let _refresher = AbortOnDrop(refresher);
+    // What this machine lends, being gathered for the host's hello.
+    let mut gathering: Option<AbortOnDrop<Value>> = None;
     loop {
         tokio::select! {
             said = stdout.recv() => {
@@ -2195,21 +2197,16 @@ async fn dial(
                             link.host, hello["protocol"]
                         ));
                     }
-                    let lends = lends(link, hub, most).await;
-                    let back = away.as_ref().filter(|_| refused.is_none());
-                    told = Some(out.tell_lends(lends, back).await?);
-                    match &refused {
-                        None => *away = None,
-                        Some(refused) => {
-                            let gone = away.get_or_insert_with(|| json!({"since": now_ms()}));
-                            gone["error"] = refused.clone().into();
-                        }
-                    }
-                    stood(key, link, away.as_ref(), Some(&hello["build"]));
                     // Whatever the protocols: ends apart are what an
                     // upgrade brings together.
                     upgrade_behind(key, link, &hello["build"]);
                     there = Some(hello["build"].clone());
+                    // What this machine lends is gathered beside the
+                    // session, which pings on meanwhile: a server another
+                    // call is starting can hold its listing past the
+                    // host's patience for a machine that says nothing.
+                    let (link, hub) = (link.clone(), hub.clone());
+                    gathering = Some(AbortOnDrop(tokio::spawn(async move { lends(&link, &hub, most).await })));
                     continue;
                 }
                 let Some(id) = said["id"].as_u64() else { continue };
@@ -2292,6 +2289,20 @@ async fn dial(
                     upgrade_behind(key, link, there);
                 }
             }
+            gathered = async { (&mut gathering.as_mut().unwrap().0).await }, if gathering.is_some() => {
+                gathering = None;
+                let Ok(lends) = gathered else { break };
+                let back = away.as_ref().filter(|_| refused.is_none());
+                told = Some(out.tell_lends(lends, back).await?);
+                match &refused {
+                    None => *away = None,
+                    Some(refused) => {
+                        let gone = away.get_or_insert_with(|| json!({"since": now_ms()}));
+                        gone["error"] = refused.clone().into();
+                    }
+                }
+                stood(key, link, away.as_ref(), there.as_ref());
+            }
             Some(lends) = freshened.recv() => {
                 if refused.is_none() && told.as_ref().is_some_and(|hello| hello["hello"]["lends"] != lends) {
                     told = Some(out.tell_lends(lends, None).await?);
@@ -2318,8 +2329,8 @@ fn notice(said: &str) -> bool {
 }
 
 /// A task aborted when this is dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
+struct AbortOnDrop<T = ()>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }

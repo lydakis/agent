@@ -105,13 +105,14 @@ class ServedFixture(ModelFixture):
         self.assertTrue(done, [e['event'] for e in events if e['turn'] == turn])
         return node_item(self.daemon, bot, done[-1]['data']['node'])['result']['output']
 
-    def linked(self, approval_mode='auto', link='', rate=0, wait=True, **extra):
+    def linked(self, approval_mode='auto', link='', rate=0, wait=True, start_ms=0, prepare=None, **extra):
         """A laptop, its own daemon and tool host in a home of its own,
         linked to this machine, the box, by a stand-in for ssh that runs
         the command it is given here, in the box's home, and refuses as an
         expired sign-in does while the file `refuse` is there. Its MCP
-        server `test` is there for the box's agents. Returned once linked,
-        unless not to `wait`."""
+        server `test` is there for the box's agents, and takes `start_ms`
+        to start. `prepare` is given the laptop's daemon and home before
+        its tool host starts. Returned once linked, unless not to `wait`."""
         laptop = self.path / 'laptop'
         (laptop / '.agent').mkdir(parents=True, exist_ok=True)
         server = Path(__file__).with_name('mcp_server.py')
@@ -119,7 +120,8 @@ class ServedFixture(ModelFixture):
             f'[sonny.links.box]\nhost = "box"\nmachine = "laptop"\ncommand = {json.dumps(str(self.sonny))}\n{link}\n'
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
             f'default_tools_approval_mode = "{approval_mode}"\n'
-            f'env = {{ MCP_STARTS = {json.dumps(str(laptop / "starts"))} }}\n')
+            f'startup_timeout_sec = {start_ms / 1000 + 30}\n'
+            f'env = {{ MCP_STARTS = {json.dumps(str(laptop / "starts"))}, MCP_START_MS = "{start_ms}" }}\n')
         ssh = self.path / 'ssh'
         # At `rate` bytes a second, what the laptop sends the box comes as
         # down a slow link.
@@ -146,6 +148,8 @@ there.wait()
         ssh.chmod(0o755)
         lender = SocketClient(self.binary, laptop / 'state.sqlite', self.url, 'echo')
         self.addCleanup(lender.close)
+        if prepare:
+            prepare(lender, laptop)
         env = {**clean_env(), 'HOME': str(laptop), 'AGENT_BIN': str(self.binary), 'SONNY_LINK_SSH': str(ssh), **extra}
         host = subprocess.Popen([str(self.sonny), 'tool-host', '--store', str(laptop / 'state.sqlite'),
                                  '--socket', str(lender.socket_path)], env=env, stdout=subprocess.PIPE, text=True)
@@ -1980,6 +1984,33 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         host.kill()
         host.wait(timeout=5)
         self.links_say(self.path, 'laptop  linked here · last connected just now: its SSH session ended')
+
+    def test_a_machine_dialing_again_while_its_server_starts_keeps_saying_it_is_there(self):
+        # The laptop's own agent, whose script uses its server.
+        def prepare(lender, laptop):
+            tool = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(laptop)},
+                                             check=True, capture_output=True, text=True).stdout)
+            lender.request('create', bot='lap.lead', workspace=str(laptop), model='openai/synthetic-model',
+                           instructions='Lead.', declare=[tool])
+            self.lender = lender
+        laptop, _ = self.linked(start_ms=60_000, prepare=prepare)
+        # It starts the server, which takes a minute.
+        self.model.call_script = [('exec', 'const r = await tools.mcp__test__echo({text: "hi"});\n'
+                                           'text(r.content[0].text);')]
+        self.lender.request('submit', bot='lap.lead', request_id='slow', prompt='script')
+        deadline = time.monotonic() + 20
+        while not (laptop / 'starts').exists():
+            self.assertLess(time.monotonic(), deadline, 'the server never started')
+            time.sleep(.05)
+        # Meanwhile the session ends and the laptop dials again: what it
+        # lends waits on that server's listing, and it pings on all along.
+        subprocess.run(['pkill', '-f', 'link serve laptop'], check=True)
+        time.sleep(1)
+        self.links_say(self.path, 'laptop  linked here · connected')
+        time.sleep(50)
+        ended = self.path / '.agent/links/laptop.ended'
+        self.assertNotIn('nothing came', ended.read_text() if ended.exists() else '')
+        self.links_say(self.path, 'laptop  linked here · connected')
 
     def test_a_machine_linked_again_keeps_the_name_its_agents_know(self):
         laptop = self.path / 'laptop'
