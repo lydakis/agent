@@ -356,6 +356,17 @@ async fn setup(taken: &mut Taken) -> Vec<Value> {
     }
 }
 
+/// The window's answer to the helper asking for its agent's conversation
+/// as it stands.
+async fn answer_background(run: &mut Run, context: &str) {
+    while run.seen().await != ToWindow::Background {}
+    run.window
+        .send(FromWindow::Background {
+            context: context.into(),
+        })
+        .unwrap();
+}
+
 /// The text of each block a connection's setup told, by role, and
 /// interactive or not, its pieces joined.
 fn told_blocks(events: &[Value]) -> Vec<(String, bool, String)> {
@@ -904,6 +915,7 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     run.seen().await;
     first.say.send(None).unwrap();
     let mut second = mock.take().await;
+    answer_background(&mut run, "").await;
     setup(&mut second).await;
     // Talk with the agent the window shows.
     run.window
@@ -976,6 +988,63 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
     assert_eq!(
         run.done.await.unwrap(),
         Outcome::Moved(Some("planner".into()))
+    );
+}
+
+#[tokio::test]
+async fn a_connection_lost_after_a_send_is_replaced_with_the_agent_s_conversation_as_it_stands() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    run.seen().await;
+    run.seen().await;
+    // The person asks and the voice sends; then the link goes.
+    user_final(&first, "u");
+    first.say(json!({"textOutput": {"contentId": "u", "content": "run the tests"}}));
+    first.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT"}}));
+    first.say(json!({"toolUse": {"toolName": "send", "toolUseId": "t1", "content": "{}"}}));
+    first.say(json!({"completionEnd": {}}));
+    while !matches!(run.seen().await, ToWindow::Tool { .. }) {}
+    run.window
+        .send(FromWindow::ToolResult {
+            id: "t1".into(),
+            content: "sent".into(),
+        })
+        .unwrap();
+    first.say.send(None).unwrap();
+    // The window is asked for its agent's conversation, which now holds
+    // the request, and the replacement waits for it.
+    assert_eq!(run.seen().await, ToWindow::Background);
+    let mut second = mock.take().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut early = Vec::new();
+    while let Ok(event) = second.events.try_recv() {
+        early.push(event);
+    }
+    assert!(
+        early
+            .iter()
+            .all(|event| event["event"]["contentStart"]["type"] != "AUDIO")
+    );
+    run.window
+        .send(FromWindow::Background {
+            context: "<startup_context>User:\nrun the tests</startup_context>".into(),
+        })
+        .unwrap();
+    let mut events = early;
+    events.extend(setup(&mut second).await);
+    assert_eq!(
+        told_blocks(&events),
+        [
+            ("SYSTEM".into(), false, start().instructions),
+            (
+                "USER".into(),
+                false,
+                "<startup_context>User:\nrun the tests</startup_context>".into()
+            )
+        ]
     );
 }
 
@@ -1157,6 +1226,7 @@ async fn a_replacement_closed_before_a_word_ends_the_session() {
     run.seen().await;
     first.say.send(None).unwrap();
     let mut second = mock.take().await;
+    answer_background(&mut run, "").await;
     setup(&mut second).await;
     second.say.send(None).unwrap();
     let ToWindow::Error { code, .. } = run.seen().await else {
@@ -1233,7 +1303,9 @@ async fn a_tool_call_held_on_a_connection_lost_never_reaches_the_window() {
     user_final(&first, "u");
     first.say(json!({"toolUse": {"toolName": "send", "toolUseId": "t1", "content": "{}"}}));
     first.say.send(None).unwrap();
-    let second = mock.take().await;
+    let mut second = mock.take().await;
+    answer_background(&mut run, "").await;
+    setup(&mut second).await;
     // The replacement's own turn ends: nothing of the old call comes out.
     user_final(&second, "v");
     second.say(json!({"textOutput": {"contentId": "v", "content": "hello"}}));
@@ -1360,6 +1432,7 @@ async fn sonic_refusing_what_it_was_sent_ends_the_session_in_its_own_words() {
     let said = "Timed out waiting for audio bytes or interactive content";
     first.refuse("validationException", said);
     let mut second = mock.take().await;
+    answer_background(&mut run, "").await;
     setup(&mut second).await;
     second.refuse("validationException", said);
     assert_eq!(run.seen().await, ToWindow::error("refused", said));
@@ -1373,6 +1446,7 @@ async fn sonic_failing_on_its_side_ends_the_session_in_its_own_words() {
     let said = "An internal error occurred.";
     first.refuse("internalServerException", said);
     let mut second = mock.take().await;
+    answer_background(&mut run, "").await;
     setup(&mut second).await;
     second.refuse("modelStreamErrorException", said);
     assert_eq!(run.seen().await, ToWindow::error("failed", said));
@@ -1384,6 +1458,7 @@ async fn an_answer_that_can_t_be_read_ends_the_session_as_unreadable() {
     let (mut run, first) = listening(&mut mock, Timing::default()).await;
     first.garble();
     let mut second = mock.take().await;
+    answer_background(&mut run, "").await;
     setup(&mut second).await;
     second.garble();
     assert_eq!(

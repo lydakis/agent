@@ -13,7 +13,9 @@
 //! voice's past turns as its own. Sonic's history holds words only, not
 //! the calls that sent them, so replayed turns would show the voice saying
 //! it sends and never sending. Only what was said since the voice last
-//! sent goes with the background, as a transcript.
+//! sent goes with the background, as a transcript. A connection lost is
+//! replaced the same way: the window is asked again, and the replacement
+//! takes over once it has answered.
 //!
 //! Text from the window that comes mid-switch waits for the new
 //! connection, and text that comes while Sonic answers, while its speech
@@ -460,72 +462,85 @@ impl Session {
                         Err(_) => return self.fail(Failure::new("network", "the connection was dropped")),
                     };
                     let mut live = self.ready(conn);
-                    if current.is_none() {
-                        // The first connection, one after a loss, or one
-                        // for the agent the window went to, takes over at
+                    if current.is_none() && !self.background_due {
+                        // The first connection, or one for the agent the
+                        // window went to with none in use, takes over at
                         // once.
                         self.switched(&mut live);
                         current = Some(live);
                         self.show();
                     } else {
+                        // Ahead of its time, or after a loss with the
+                        // window still to answer: it waits.
                         next = Some(live);
                     }
                 }
-                Some(frame) = window.recv() => match frame {
-                    FromWindow::Stop => {
-                        Self::finish([current, next, draining]).await;
-                        return Outcome::Stopped;
-                    }
-                    FromWindow::Mute { on } => {
-                        self.muted = on;
-                        let _ = self.audio.to.send(ToAudio::Mute(on));
-                        if current.is_some() {
-                            self.show();
+                Some(frame) = window.recv() => {
+                    match frame {
+                        FromWindow::Stop => {
+                            Self::finish([current, next, draining]).await;
+                            return Outcome::Stopped;
                         }
-                    }
-                    FromWindow::Inject { text } => self.told(current.as_ref(), next.is_some(), text),
-                    // The window went to another agent: the talk goes on,
-                    // with that agent's conversation as the background in
-                    // place of the one before, and the voice model is told
-                    // who it talks with now, as it is told the window's
-                    // text. Sonic takes history only as a connection
-                    // starts, so the next one, unless one is opened or
-                    // opening ahead, is opened now and takes over as a
-                    // continuation does, at the first quiet moment.
-                    FromWindow::Name { name, context } => {
-                        self.start.context = context;
-                        self.background_due = false;
-                        self.trim();
-                        self.queued.push(crate::frames::window_line(&name));
-                        if current.is_some() && next.is_none() && opening.is_none() {
-                            opening = Some(self.open());
-                        }
-                    }
-                    // The agent's conversation as it stands, asked for as
-                    // the next connection opened.
-                    FromWindow::Background { context } => {
-                        self.start.context = context;
-                        self.background_due = false;
-                        self.trim();
-                    }
-                    FromWindow::ToolResult { id, content } => {
-                        let Some(number) = self.pending.remove(&id) else { continue };
-                        // A result for a connection since replaced is dropped:
-                        // the new one never made that call.
-                        if let Some(live) = current.as_ref().filter(|live| live.number == number) {
-                            let name = self.name("result");
-                            for event in events::tool_result(&live.prompt, &name, &id, &events::result_json(&content)) {
-                                live.conn.send(&event);
+                        FromWindow::Mute { on } => {
+                            self.muted = on;
+                            let _ = self.audio.to.send(ToAudio::Mute(on));
+                            if current.is_some() {
+                                self.show();
                             }
                         }
+                        FromWindow::Inject { text } => self.told(current.as_ref(), next.is_some(), text),
+                        // The window went to another agent: the talk goes on,
+                        // with that agent's conversation as the background in
+                        // place of the one before, and the voice model is told
+                        // who it talks with now, as it is told the window's
+                        // text. Sonic takes history only as a connection
+                        // starts, so the next one, unless one is opened or
+                        // opening ahead, is opened now and takes over as a
+                        // continuation does, at the first quiet moment.
+                        FromWindow::Name { name, context } => {
+                            self.start.context = context;
+                            self.background_due = false;
+                            self.trim();
+                            self.queued.push(crate::frames::window_line(&name));
+                            if current.is_some() && next.is_none() && opening.is_none() {
+                                opening = Some(self.open());
+                            }
+                        }
+                        // The agent's conversation as it stands, asked for as
+                        // the next connection opened.
+                        FromWindow::Background { context } => {
+                            self.start.context = context;
+                            self.background_due = false;
+                            self.trim();
+                        }
+                        FromWindow::ToolResult { id, content } => {
+                            let Some(number) = self.pending.remove(&id) else { continue };
+                            // A result for a connection since replaced is dropped:
+                            // the new one never made that call.
+                            if let Some(live) = current.as_ref().filter(|live| live.number == number) {
+                                let name = self.name("result");
+                                for event in events::tool_result(&live.prompt, &name, &id, &events::result_json(&content)) {
+                                    live.conn.send(&event);
+                                }
+                            }
+                        }
+                        FromWindow::Start(_) => {
+                            note!("the window sent start again");
+                            self.tell(ToWindow::error("skipped", "a second start from this window"));
+                        }
+                        // Frames this helper doesn't know are ignored.
+                        FromWindow::Unknown => {}
                     }
-                    FromWindow::Start(_) => {
-                        note!("the window sent start again");
-                        self.tell(ToWindow::error("skipped", "a second start from this window"));
+                    // After a loss, the replacement takes over once the
+                    // window has said how its agent's conversation stands.
+                    if current.is_none() && !self.background_due && let Some(mut live) = next.take() {
+                        note!("connection {} takes over", live.number);
+                        next_lost = false;
+                        self.switched(&mut live);
+                        current = Some(live);
+                        self.show();
                     }
-                    // Frames this helper doesn't know are ignored.
-                    FromWindow::Unknown => {}
-                },
+                }
                 heard = self.audio.from.recv() => match heard {
                     Some(FromAudio::Mic(frame)) => {
                         self.mic_at = Instant::now();
@@ -610,18 +625,20 @@ impl Session {
                                 return self.fail(failure);
                             }
                             // Lost: the next connection if one is ready, else
-                            // a new one, once.
+                            // a new one, once. As at a renewal, the window
+                            // is asked for its agent's conversation as it
+                            // stands, which it takes over with: the talk
+                            // since the voice last sent is all it is told
+                            // besides.
                             lost_again = true;
                             self.speaking = false;
-                            current = next.take();
-                            match &mut current {
-                                Some(live) => {
-                                    note!("connection {} takes over", live.number);
-                                    next_lost = false;
-                                    self.switched(live);
-                                }
-                                None if opening.is_none() => opening = Some(self.open()),
-                                None => {}
+                            current = None;
+                            if !self.background_due {
+                                self.background_due = true;
+                                self.tell(ToWindow::Background);
+                            }
+                            if next.is_none() && opening.is_none() {
+                                opening = Some(self.open());
                             }
                         }
                     }
@@ -640,9 +657,10 @@ impl Session {
                         failure.detail
                     );
                     next = None;
-                    // Refused, or lost again before one took over: ended,
-                    // as a connection refused as it opens ends it.
-                    if failure.code != "network" || next_lost {
+                    // Refused, lost again before one took over, or lost
+                    // as it waited to replace one lost: ended, as a
+                    // connection refused as it opens ends it.
+                    if failure.code != "network" || next_lost || current.is_none() {
                         return self.fail(failure);
                     }
                     // Lost: one for the agent the window went to is opened
