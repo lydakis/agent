@@ -22933,6 +22933,7 @@ impl App {
         if let Some(mut voice) = voice::Voice::left() {
             voice.reply = None;
             voice.typed.clear();
+            voice.renewing = false;
             self.voice_landed = voice.take_held();
             self.voice = Some(voice);
             self.voice_seed();
@@ -22963,6 +22964,11 @@ impl App {
         let Some(mut voice) = self.voice.take() else {
             return;
         };
+        if std::mem::take(&mut voice.renewing) {
+            voice.background(context);
+            self.voice = Some(voice);
+            return;
+        }
         match voice.begun() {
             false => {
                 voice.begin(context);
@@ -23004,6 +23010,16 @@ impl App {
                 }
             }
             voice::Came::Said => {}
+            // A read already under way, for a start or a switch here,
+            // gives the helper the conversation as it stands.
+            voice::Came::Background => {
+                if self.voice_seed.is_none()
+                    && let Some(voice) = &mut self.voice
+                {
+                    voice.renewing = true;
+                    self.voice_seed();
+                }
+            }
             // Going to another agent, what was heard goes where typing
             // goes: to the agent the window lands on.
             voice::Came::Tool { id, name, .. }
@@ -50592,6 +50608,43 @@ mod tests {
             "nothing new was heard to send"
         );
         assert_eq!(submits(&asked).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn voice_s_next_connection_is_given_the_conversation_as_it_stands() {
+        let client = daemon_answering(|asked| match asked["op"].as_str() {
+            Some("history_nodes") => {
+                json!({"nodes": [{"node": 2}, {"node": 1}], "next_from": null})
+            }
+            Some("history_items") => json!({"items": [
+                {"node": 2, "item": {"role": "assistant",
+                    "content": [{"type": "output_text", "text": "Opened PR 12."}]}},
+                {"node": 1, "item": {"role": "user",
+                    "content": [{"type": "input_text", "text": "Open a PR"}]}},
+            ]}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "b".into();
+        let (voice, mut hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        helper_says(&mut app, &mut says, &[json!({"type": "background"})]).await;
+        while !app.voice_seed.as_ref().unwrap().is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.voice_seeded().await;
+        // Only the conversation: the voice is told no agent's name, as the
+        // window went nowhere.
+        let told = told(&mut hears).await;
+        assert_eq!(told["type"], "background");
+        assert!(
+            told["context"]
+                .as_str()
+                .unwrap()
+                .contains("User:\nOpen a PR\n\nAssistant:\nOpened PR 12.")
+        );
+        assert!(!app.voice.as_ref().unwrap().renewing);
     }
 
     #[tokio::test]

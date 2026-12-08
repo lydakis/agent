@@ -401,7 +401,8 @@ impl Live {
                             self.start.context = context;
                             self.appends("instructions", None, &told)
                         }
-                        FromWindow::Unknown => vec![],
+                        // GPT-Live keeps its session: it never asks.
+                        FromWindow::Background { .. } | FromWindow::Unknown => vec![],
                     };
                     match (socket.as_mut(), started) {
                         (Some(ws), true) => {
