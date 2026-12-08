@@ -945,7 +945,10 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             if let Some(seen) = needs::scan(&client, &bot, None).await
                 && needs.stirred(&bot) == stirred
             {
-                forked = needs.read(&bot, &seen, closed.contains(&bot), false);
+                // One whose inherited question is answered in line is
+                // followed too: the answer may yet be taken back.
+                forked =
+                    needs.read(&bot, &seen, closed.contains(&bot), false) || needs.answering(&bot);
                 if forked {
                     seen_of.insert(bot.clone(), seen.seen);
                 }
