@@ -1210,7 +1210,7 @@ async fn intent(
     let mut left_out = read["prompts_more"] == true;
     let mut request = Vec::new();
     let prompts = with_replies(read["prompts"].as_array().cloned().unwrap_or_default());
-    let mut visited = HashMap::from([((bot.to_owned(), turn), opener(&prompts, turn))]);
+    let mut visited = HashMap::from([((bot.to_owned(), turn), Some(opener(&prompts, turn)))]);
     let mut budget = PROMPT_BYTES.saturating_sub(prompt_bytes(&prompts));
     for prompt in &prompts {
         left_out |= prompt["truncated"] == true;
@@ -1887,7 +1887,7 @@ async fn delegated(
     if visited.contains_key(&read_as) {
         return Ok(Above::None);
     }
-    visited.insert(read_as.clone(), Value::Null);
+    visited.insert(read_as.clone(), None);
     if visited.len() > DELEGATING || *budget == 0 {
         return Ok(Above::Cut);
     }
@@ -1903,7 +1903,7 @@ async fn delegated(
             Value::Array(prompts) => {
                 persons.add(Some(bot), &read);
                 let prompts = with_replies(prompts);
-                visited.insert(read_as, opener(&prompts, turn));
+                visited.insert(read_as, Some(opener(&prompts, turn)));
                 *budget = budget.saturating_sub(prompt_bytes(&prompts));
                 // Older steers left out: the newest are kept.
                 Above::Prompts {
@@ -1920,10 +1920,10 @@ async fn delegated(
     }
 }
 
-/// The turns a round read, by bot and turn, each with the `from` of its
-/// opening prompt: the turn that wrote it, or null when the person did or
-/// it was left unread.
-type Visited = HashMap<(String, i64), Value>;
+/// The turns a round looked for, by bot and turn, each read one with the
+/// `from` of its opening prompt (the turn that wrote it, or null when the
+/// person did) and none for one gone or left unread.
+type Visited = HashMap<(String, i64), Option<Value>>;
 
 /// Who wrote the prompt that opened `turn`, among its `prompts`: the
 /// `from` of the message the turn is numbered by.
@@ -1936,19 +1936,23 @@ fn opener(prompts: &[Value], turn: i64) -> Value {
 /// The bots that delegated `bot`'s `turn`, nearest first: the bot whose
 /// turn wrote its opening prompt, the bot whose turn wrote that one's, and
 /// so on, as far as the round read them. A bot that only steered a turn
-/// is not on it, so a sibling's asks never count.
+/// is not on it, so a sibling's asks never count; nor is one whose turn
+/// could not be read, as a name a deleted bot left may be another's now.
 fn chain(visited: &Visited, bot: &str, turn: i64) -> Vec<String> {
     let mut bots: Vec<String> = Vec::new();
     let mut at = (bot.to_owned(), turn);
-    while let Some(from) = visited.get(&at)
+    while let Some(Some(from)) = visited.get(&at)
         && let (Some(above), Some(turn)) = (from["bot"].as_str(), from["turn"].as_i64())
         // A turn's prompt is written before it opens: each step goes back.
         && turn < at.1
     {
+        at = (above.to_owned(), turn);
+        if !matches!(visited.get(&at), Some(Some(_))) {
+            break;
+        }
         if above != bot && !bots.iter().any(|seen| seen == above) {
             bots.push(above.to_owned());
         }
-        at = (above.to_owned(), turn);
     }
     bots
 }
@@ -1958,7 +1962,9 @@ fn chain(visited: &Visited, bot: &str, turn: i64) -> Vec<String> {
 /// the work handed down, as Codex's reviewer of a delegated agent reads
 /// its root thread. Each bot's newest answers are read by their relations,
 /// so a long history costs no more than its asks. With them, the person's
-/// words to that bot since the first, which may take a yes back.
+/// words to that bot since the first, which may take a yes back: newer
+/// than most words read before, they are kept over those when the judge's
+/// share runs out, as it keeps the newest.
 async fn answered_above(
     client: &Client,
     chain: &[String],
@@ -2077,7 +2083,6 @@ async fn answered_above(
             .await?;
         let mut later = Vec::new();
         let mut more = !read["next_before"].is_null();
-        let mut left = persons.left();
         for message in read["messages"].as_array().into_iter().flatten() {
             let (Some(number), Some(text)) =
                 (message["message"].as_i64(), message["text"].as_str())
@@ -2090,11 +2095,10 @@ async fn answered_above(
             }
             // Whole or not at all: a cut could leave a grant without the
             // limit that follows it.
-            if message["text_cut"] == true || text.len() > PERSON_BYTES.min(left) {
+            if message["text_cut"] == true || text.len() > PERSON_BYTES {
                 more = true;
                 continue;
             }
-            left -= text.len();
             later.push(json!({"message":number,"text":text}));
         }
         persons.add(Some(bot), &json!({"persons":later,"persons_more":more}));
@@ -2629,20 +2633,24 @@ mod tests {
     #[test]
     fn the_chain_is_the_turns_that_opened_one_another_and_no_sibling() {
         let from = |bot: &str, turn: i64| json!({"bot": bot, "turn": turn});
-        let visited: Visited = HashMap::from([
-            (("shop.fix.1".into(), 30), from("shop.fix", 20)),
-            (("shop.fix".into(), 20), from("shop.lead", 10)),
-            (("shop.lead".into(), 10), Value::Null),
+        let mut visited: Visited = HashMap::from([
+            (("shop.fix.1".into(), 30), Some(from("shop.fix", 20))),
+            (("shop.fix".into(), 20), Some(from("shop.lead", 10))),
+            (("shop.lead".into(), 10), Some(Value::Null)),
             // A sibling that only steered the turn, read for its words.
-            (("shop.docs".into(), 25), from("shop.lead", 10)),
+            (("shop.docs".into(), 25), Some(from("shop.lead", 10))),
         ]);
         assert_eq!(chain(&visited, "shop.fix.1", 30), ["shop.fix", "shop.lead"]);
         // A turn opened by the person has nobody above it.
         assert!(chain(&visited, "shop.lead", 10).is_empty());
+        // A turn that could not be read (its bot deleted, the name maybe
+        // another's now) ends the chain below it.
+        visited.insert(("shop.lead".into(), 10), None);
+        assert_eq!(chain(&visited, "shop.fix.1", 30), ["shop.fix"]);
         // A link that does not go back in time is not followed.
         let looped: Visited = HashMap::from([
-            (("a".into(), 5), from("b", 6)),
-            (("b".into(), 6), from("a", 5)),
+            (("a".into(), 5), Some(from("b", 6))),
+            (("b".into(), 6), Some(from("a", 5))),
         ]);
         assert!(chain(&looped, "a", 5).is_empty());
         // The opener is the prompt that is no steer.
@@ -2737,7 +2745,12 @@ mod tests {
             }
         })
         .await;
-        let mut persons = Persons::default();
+        // The words read before took all the room: a later word still
+        // comes, newer than they are, for the judge to keep first.
+        let mut persons = Persons {
+            spent: PERSONS_BYTES,
+            ..Persons::default()
+        };
         let chain = ["shop.fix".to_owned(), "shop.lead".to_owned()];
         let Ok(decisions) = answered_above(&client, &chain, &mut persons).await else {
             panic!("the read failed")
