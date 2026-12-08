@@ -1031,13 +1031,20 @@ pub fn approval_text(what: &str, from: Option<&str>) -> String {
 }
 
 /// What the window says of an error the helper names: a failure's row,
-/// a red `✗` and plain words that say what to do, never the code or what
-/// the service wrote. `host` is this machine, for `sonny link`; `live`,
-/// whether the voice model is GPT-Live, on OpenAI, else Nova Sonic, on
-/// Bedrock.
+/// a red `✗` and plain words that say what to do, never the code. What
+/// the voice model wrote is said only where it refused what it was sent,
+/// or failed on its side, as that is the reason. `skipped` is a message
+/// passed over, the voice going on. `host` is this machine, for `sonny
+/// link`; `live`, whether the voice model is GPT-Live, on OpenAI, else
+/// Nova Sonic, on Bedrock.
 pub fn error_notice(code: &str, detail: &str, host: &str, live: bool) -> String {
     let detail = detail.trim();
+    let model = match live {
+        true => "GPT-Live",
+        false => "Nova Sonic",
+    };
     let why = match code {
+        "skipped" => return format!("✗ voice passed over {detail}"),
         "no_mic" => return format!("✗ no microphone here: run sonny link {host} on the machine you type from"),
         "no_credentials" if live => "no OPENAI_API_KEY here; put it in ~/.agent/keys/env".into(),
         "access_denied" if live => "OpenAI refused the key for GPT-Live".into(),
@@ -1059,7 +1066,13 @@ pub fn error_notice(code: &str, detail: &str, host: &str, live: bool) -> String 
         "mic_denied" => "the microphone isn't allowed".into(),
         "device_lost" => "the microphone or speaker went away".into(),
         "network" => "the connection to the voice model dropped".into(),
+        "refused" => format!("{model} refused: {detail}"),
+        "failed" => format!("{model} failed: {detail}"),
+        "unreadable" => format!("{model} sent something {HELPER} can't read"),
+        // Only the helper's checks of `start`: it was built for another
+        // window.
         "protocol" => format!("this {HELPER} doesn't match this sonny; install both from one release"),
+        "link" if !detail.is_empty() => format!("the link lending the mic failed: {detail}"),
         "link" => "the linked machine stopped lending its microphone".into(),
         _ => "the voice model failed".into(),
     };
@@ -1387,6 +1400,71 @@ mod tests {
                 .ask("shop.fork", &ask)
                 .unwrap()
                 .starts_with("[ask] #2 ")
+        );
+    }
+
+    #[test]
+    fn each_kind_of_failure_says_what_it_is() {
+        let sonic = |code: &str, detail: &str| error_notice(code, detail, "box", false);
+        let live = |code: &str, detail: &str| error_notice(code, detail, "box", true);
+        // The voice model refused what it was sent, in its own words.
+        assert_eq!(
+            sonic(
+                "refused",
+                "Timed out waiting for audio bytes or interactive content"
+            ),
+            "✗ voice stopped: Nova Sonic refused: Timed out waiting for audio bytes or interactive content"
+        );
+        assert_eq!(
+            live("refused", "The instructions are too long."),
+            "✗ voice stopped: GPT-Live refused: The instructions are too long."
+        );
+        // It failed on its side.
+        assert_eq!(
+            sonic("failed", "An internal error occurred."),
+            "✗ voice stopped: Nova Sonic failed: An internal error occurred."
+        );
+        // Its answer couldn't be read.
+        assert_eq!(
+            sonic("unreadable", "an event that can't be read"),
+            "✗ voice stopped: Nova Sonic sent something sonny-voice can't read"
+        );
+        assert_eq!(
+            live("unreadable", "x"),
+            "✗ voice stopped: GPT-Live sent something sonny-voice can't read"
+        );
+        // A message passed over: voice goes on, and says so.
+        assert_eq!(
+            sonic("skipped", "a second start from this window"),
+            "✗ voice passed over a second start from this window"
+        );
+        assert_eq!(
+            live(
+                "skipped",
+                "a message GPT-Live refused: Content is too long."
+            ),
+            "✗ voice passed over a message GPT-Live refused: Content is too long."
+        );
+        assert_eq!(
+            sonic(
+                "skipped",
+                "a message from this window sonny-voice can't read"
+            ),
+            "✗ voice passed over a message from this window sonny-voice can't read"
+        );
+        // Only the helper's checks of `start` say the two don't match.
+        assert_eq!(
+            sonic("protocol", "the window speaks protocol 2 and this helper 1"),
+            "✗ voice stopped: this sonny-voice doesn't match this sonny; install both from one release"
+        );
+        // The link lending the mic, by name.
+        assert_eq!(
+            sonic("link", "mac is not connected (tried again 5 times)"),
+            "✗ voice stopped: the link lending the mic failed: mac is not connected (tried again 5 times)"
+        );
+        assert_eq!(
+            sonic("link", ""),
+            "✗ voice stopped: the linked machine stopped lending its microphone"
         );
     }
 
