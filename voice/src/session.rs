@@ -5,13 +5,20 @@
 //! A connection lasts at most eight minutes, so the session moves to a new
 //! one as Pipecat's Nova Sonic service does: after about six minutes it
 //! opens the next at the next quiet moment or when the voice next starts
-//! talking, with the conversation so far replayed as text (200 KB at most,
-//! starting with the person), and switches once nobody is talking, with
-//! the last three seconds of mic audio sent again so words said at the
-//! switch reach it. Text from the window that comes mid-switch waits for
-//! the new connection, and text that comes while Sonic answers, while its
-//! speech still plays or while it hears the person waits until it is
-//! done, then goes in as one block.
+//! talking, asks the window for its agent's conversation as it stands, and
+//! switches once nobody is talking and that has come, with the last three
+//! seconds of mic audio sent again so words said at the switch reach it.
+//! The new connection is told what a new session is, as Codex tells a
+//! voice it starts: the agent's conversation as background, never the
+//! voice's past turns as its own. Sonic's history holds words only, not
+//! the calls that sent them, so replayed turns would show the voice saying
+//! it sends and never sending. Only what was said since the voice last
+//! sent goes with the background, as a transcript.
+//!
+//! Text from the window that comes mid-switch waits for the new
+//! connection, and text that comes while Sonic answers, while its speech
+//! still plays or while it hears the person waits until it is done, then
+//! goes in as one block.
 //!
 //! Sonic ends a connection that hears no audio for 55 seconds, so while
 //! the mic sends nothing, as when the link lending it drops, silence goes
@@ -59,6 +66,8 @@ const FRAME: Duration = Duration::from_millis(MIC_FRAME as u64 * 1000 / audio::M
 
 /// The text history a new connection is given, at most.
 pub const HISTORY_BYTES: usize = 200 * 1024;
+/// What heads the talk since the voice last sent, told with the background.
+pub const TALK_HEADER: &str = "Voice conversation since the last request was sent to the agent:";
 /// The mic audio sent again into a new connection: three seconds.
 pub const REPLAY_FRAMES: usize = 3 * audio::MIC_RATE as usize / MIC_FRAME;
 
@@ -102,9 +111,16 @@ pub struct Session {
     audio: AudioLink,
     names: u64,
     connections: u64,
-    /// The conversation as text, oldest first: what a new connection is told.
-    history: VecDeque<(&'static str, String)>,
-    history_bytes: usize,
+    /// What was said since the voice last sent, oldest first, each line by
+    /// who said it: what a new connection is told beside the background.
+    talk: VecDeque<(&'static str, String)>,
+    talk_bytes: usize,
+    /// The voice called `send`: the talk before it is let go once the
+    /// person's side next speaks, the voice's words about that call with it.
+    sent: bool,
+    /// The window was asked for its agent's conversation as it stands, for
+    /// the next connection, and has not yet answered.
+    background_due: bool,
     /// The last three seconds of mic audio.
     replay: VecDeque<Vec<i16>>,
     /// Text from the window not yet sent: before the first connection,
@@ -162,8 +178,10 @@ impl Session {
             audio,
             names: 0,
             connections: 0,
-            history: VecDeque::new(),
-            history_bytes: 0,
+            talk: VecDeque::new(),
+            talk_bytes: 0,
+            sent: false,
+            background_due: false,
             replay: VecDeque::new(),
             queued: Vec::new(),
             held: Vec::new(),
@@ -206,51 +224,71 @@ impl Session {
         }
     }
 
-    /// What was said in the talk, kept for the next connection.
+    /// What was said in the talk, kept for the next connection until the
+    /// voice next sends.
     fn remember(&mut self, role: &'static str, text: &str) {
-        // One entry a turn, the person's and Sonic's taking turns, as AWS
-        // asks of chat history: words in a row from one side join, as in
-        // AWS's own session continuation example.
-        match self.history.back_mut() {
-            Some((last, said)) if *last == role => {
-                said.push(' ');
-                said.push_str(text);
-                self.history_bytes += 1 + text.len();
-            }
-            _ => {
-                self.history_bytes += text.len();
-                self.history.push_back((role, text.to_owned()));
-            }
+        if role == "USER" && std::mem::take(&mut self.sent) {
+            self.talk.clear();
+            self.talk_bytes = 0;
         }
+        self.talk_bytes += text.len();
+        self.talk.push_back((role, text.to_owned()));
         self.trim();
     }
 
-    /// The talk kept within the cap, the background told with it counted,
-    /// and starting with the person, as Sonic takes history.
+    /// The talk kept within the cap, the background told with it counted.
     fn trim(&mut self) {
-        let cap = HISTORY_BYTES.saturating_sub(self.start.context.len());
-        while self.history_bytes > cap
-            || self
-                .history
-                .front()
-                .is_some_and(|(role, _)| *role != "USER")
-        {
-            let Some((_, text)) = self.history.pop_front() else {
+        let cap = HISTORY_BYTES.saturating_sub(self.start.context.len() + TALK_HEADER.len());
+        while self.talk_bytes > cap {
+            let Some((_, text)) = self.talk.pop_front() else {
                 break;
             };
-            self.history_bytes -= text.len();
+            self.talk_bytes -= text.len();
         }
+    }
+
+    /// The talk since the voice last sent, as Codex writes a conversation
+    /// in its startup context: `User:` and `Assistant:`.
+    fn talk_since_sent(&self) -> Option<String> {
+        if self.sent || self.talk.is_empty() {
+            return None;
+        }
+        let lines: Vec<String> = (self.talk.iter())
+            .map(|(role, text)| match *role {
+                "USER" => format!("User:\n{text}"),
+                _ => format!("Assistant:\n{text}"),
+            })
+            .collect();
+        Some(format!("{TALK_HEADER}\n\n{}", lines.join("\n\n")))
+    }
+
+    /// A tool call told to the window: a call to send ends the talk the
+    /// next connection is told.
+    fn tell_tool(&mut self, tool: ToWindow) {
+        if matches!(&tool, ToWindow::Tool { name, .. } if name == "send") {
+            self.sent = true;
+        }
+        self.tell(tool);
+    }
+
+    /// The next connection, opened to continue the talk: the window is
+    /// asked for its agent's conversation as it stands, which it takes
+    /// over with.
+    fn renew(&mut self) -> oneshot::Receiver<Result<Opened, Failure>> {
+        self.background_due = true;
+        self.tell(ToWindow::Background);
+        self.open()
     }
 
     /// Starts a connection: opened in the background, so the mic and the
     /// window go on meanwhile. Its setup, the instructions as its system
     /// prompt, goes up as it opens, ahead of Sonic's answer, as the AWS
     /// SDKs' examples send `sessionStart` before they await the output.
-    /// The background, the talk so far and the mic's block go in only once
-    /// it is the one in use ([`Self::switched`]), so a connection opened
-    /// ahead has them as they stand when it takes over, the answer then
-    /// being said and the agent the window went to included: Sonic takes
-    /// history only before audio starts.
+    /// The background, the talk since the voice last sent and the mic's
+    /// block go in only once it is the one in use ([`Self::switched`]), so
+    /// a connection opened ahead has them as they stand when it takes over,
+    /// the answer then being said and the agent the window went to
+    /// included: Sonic takes history only before audio starts.
     fn open(&mut self) -> oneshot::Receiver<Result<Opened, Failure>> {
         let prompt = self.name("prompt");
         let audio = self.name("audio");
@@ -456,11 +494,19 @@ impl Session {
                     // continuation does, at the first quiet moment.
                     FromWindow::Name { name, context } => {
                         self.start.context = context;
+                        self.background_due = false;
                         self.trim();
                         self.queued.push(crate::frames::window_line(&name));
                         if current.is_some() && next.is_none() && opening.is_none() {
                             opening = Some(self.open());
                         }
+                    }
+                    // The agent's conversation as it stands, asked for as
+                    // the next connection opened.
+                    FromWindow::Background { context } => {
+                        self.start.context = context;
+                        self.background_due = false;
+                        self.trim();
                     }
                     FromWindow::ToolResult { id, content } => {
                         let Some(number) = self.pending.remove(&id) else { continue };
@@ -538,7 +584,7 @@ impl Session {
                                 && next.is_none() && opening.is_none()
                                 && live.opened.elapsed() >= self.timing.switch_after
                             {
-                                opening = Some(self.open());
+                                opening = Some(self.renew());
                             }
                             if next.is_none() {
                                 self.flush(live);
@@ -627,9 +673,11 @@ impl Session {
                     if next.is_none() && opening.is_none()
                         && (age >= self.timing.switch_after && quiet || age >= self.timing.switch_by)
                     {
-                        opening = Some(self.open());
+                        opening = Some(self.renew());
                     }
-                    if next.is_some() && (quiet || age >= self.timing.switch_by) {
+                    // It takes over with the agent's conversation as it
+                    // stands, unless the connection in use is out of time.
+                    if next.is_some() && (quiet && !self.background_due || age >= self.timing.switch_by) {
                         let mut old = current.take().unwrap();
                         let from = old.number;
                         Self::close(&old);
@@ -647,34 +695,32 @@ impl Session {
         }
     }
 
-    /// What a connection taking over gets: the background and the talk so
-    /// far as its history, the mic's block with its last seconds of audio,
-    /// and what the window sent meanwhile. What waited on the connection
-    /// before it is let go: its tool calls are not this one's.
+    /// What a connection taking over gets: the background with the talk
+    /// since the voice last sent, the mic's block with its last seconds of
+    /// audio, and what the window sent meanwhile. What waited on the
+    /// connection before it is let go: its tool calls are not this one's.
     ///
     /// The background goes as the person's, not interactive, so nothing is
     /// asked of Sonic: in the system prompt, Sonic's content filter refuses
-    /// words a conversation may well hold. The talk starts with the person
-    /// too, and AWS asks that history's roles take turns, so the background
-    /// joins the talk's first words.
+    /// words a conversation may well hold.
     fn switched(&mut self, live: &mut Live) {
+        let talk = self.talk_since_sent();
         live.told.push_str(&format!(
-            ", background {} bytes, history {} turns ({} bytes), mic replay {} frames",
+            ", background {} bytes, talk {} lines ({} bytes), mic replay {} frames",
             self.start.context.len(),
-            self.history.len(),
-            self.history_bytes,
+            talk.as_ref().map_or(0, |_| self.talk.len()),
+            talk.as_ref().map_or(0, String::len),
             self.replay.len()
         ));
-        let mut history: Vec<(&'static str, String)> = self.history.iter().cloned().collect();
-        let background = &self.start.context;
-        match history.first_mut() {
-            _ if background.is_empty() => {}
-            Some((_, first)) => *first = format!("{background}\n\n{first}"),
-            None => history.push(("USER", background.clone())),
-        }
-        for (role, text) in history {
+        let told: Vec<&str> = [Some(self.start.context.as_str()), talk.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+            .collect();
+        let told = told.join("\n\n");
+        if !told.is_empty() {
             let content = self.name("history");
-            for event in events::text(&live.prompt, &content, role, false, &text) {
+            for event in events::text(&live.prompt, &content, "USER", false, &told) {
                 live.conn.send(&event);
             }
         }
@@ -797,7 +843,7 @@ impl Session {
                 self.pending.insert(str_of(body, "toolUseId"), live.number);
                 match self.hearing {
                     true => self.held.push(tool),
-                    false => self.tell(tool),
+                    false => self.tell_tool(tool),
                 }
             }
             "contentEnd" => {
@@ -852,7 +898,7 @@ impl Session {
     fn release(&mut self) {
         self.hearing = false;
         for tool in std::mem::take(&mut self.held) {
-            self.tell(tool);
+            self.tell_tool(tool);
         }
     }
 

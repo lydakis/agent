@@ -736,7 +736,8 @@ async fn text_waits_while_sonic_answers_or_hears_the_person_then_goes_as_one_blo
 }
 
 #[tokio::test]
-async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_so_far() {
+async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and_the_talk_since_the_last_send()
+ {
     let mut mock = mock(None).await;
     let timing = Timing {
         switch_after: Duration::from_millis(400),
@@ -749,33 +750,82 @@ async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_s
     setup(&mut first).await;
     run.seen().await;
     run.seen().await;
+    let said = |taken: &Taken, id: &str, text: &str| {
+        taken.say(
+            json!({"contentStart": {"contentId": id, "type": "TEXT", "role": "ASSISTANT",
+            "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
+        );
+        taken.say(json!({"textOutput": {"contentId": id, "content": text}}));
+        taken.say(json!({"contentEnd": {"contentId": id, "type": "TEXT"}}));
+    };
+    // The person asks, the voice sends and says so; the agent answers and
+    // the voice asks a question back.
     user_final(&first, "u");
-    first.say(json!({"textOutput": {"contentId": "u", "content": "what changed"}}));
+    first.say(json!({"textOutput": {"contentId": "u", "content": "run the tests"}}));
     first.say(json!({"contentEnd": {"contentId": "u", "type": "TEXT"}}));
-    first.say(
-        json!({"contentStart": {"contentId": "f", "type": "TEXT", "role": "ASSISTANT",
-        "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
-    );
-    first.say(json!({"textOutput": {"contentId": "f", "content": "Two files."}}));
-    first.say(json!({"contentEnd": {"contentId": "f", "type": "TEXT"}}));
-    // Sonic's next block in the same answer joins it: the sides take turns.
-    first.say(
-        json!({"contentStart": {"contentId": "g", "type": "TEXT", "role": "ASSISTANT",
-        "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
-    );
-    first.say(json!({"textOutput": {"contentId": "g", "content": "Both tests."}}));
-    first.say(json!({"contentEnd": {"contentId": "g", "type": "TEXT"}}));
+    first.say(json!({"toolUse": {"toolName": "send", "toolUseId": "t1", "content": "{}"}}));
+    said(&first, "f", "On it.");
     run.seen().await;
+    assert!(matches!(run.seen().await, ToWindow::Tool { .. }));
     run.seen().await;
-    run.seen().await;
-    run.mic(5).await;
+    run.window
+        .send(FromWindow::ToolResult {
+            id: "t1".into(),
+            content: "sent".into(),
+        })
+        .unwrap();
+    for _ in 0..3 {
+        first.next_not_audio().await;
+    }
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] All 40 pass.".into(),
+        })
+        .unwrap();
+    first.next_not_audio().await;
+    first.next_not_audio().await;
+    first.next_not_audio().await;
+    said(&first, "g", "All green. Open a PR?");
+    // Past its time and quiet: the next connection opens, and the window
+    // is asked for its agent's conversation as it stands.
+    loop {
+        if run.seen().await == ToWindow::Background {
+            break;
+        }
+    }
     let mut second = mock.take().await;
-    let events = setup(&mut second).await;
+    // It waits for that, however quiet it is.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut early = Vec::new();
+    while let Ok(event) = second.events.try_recv() {
+        early.push(event);
+    }
+    assert!(
+        early
+            .iter()
+            .all(|event| event["event"]["contentStart"]["type"] != "AUDIO")
+    );
+    run.window
+        .send(FromWindow::Background {
+            context: "<startup_context>Run the tests: All 40 pass.</startup_context>".into(),
+        })
+        .unwrap();
+    let mut events = early;
+    events.extend(setup(&mut second).await);
+    // One block as the person's, not interactive: the background, then the
+    // talk since the voice last sent, never the voice's turns as its own.
     assert_eq!(
-        told_blocks(&events)[1..],
+        told_blocks(&events),
         [
-            ("USER".into(), false, "what changed".into()),
-            ("ASSISTANT".into(), false, "Two files. Both tests.".into())
+            ("SYSTEM".into(), false, start().instructions),
+            (
+                "USER".into(),
+                false,
+                format!(
+                    "<startup_context>Run the tests: All 40 pass.</startup_context>\n\n{}\n\nUser:\n[agent] All 40 pass.\n\nAssistant:\nAll green. Open a PR?",
+                    crate::session::TALK_HEADER
+                )
+            )
         ]
     );
     // The first is closed once the second has the talk.
@@ -787,6 +837,7 @@ async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_s
     assert_eq!(closing, ["contentEnd", "promptEnd", "sessionEnd"]);
     // The second gets the last seconds of mic audio again, then the mic
     // from now on.
+    run.mic(5).await;
     let mut replayed = Vec::new();
     while replayed.last() != Some(&vec![5; MIC_FRAME]) {
         let event = second.next().await;
@@ -795,7 +846,7 @@ async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_s
             .unwrap();
         replayed.push(crate::audio::from_bytes(&samples));
     }
-    assert_eq!(replayed, [vec![0; MIC_FRAME], vec![5; MIC_FRAME]]);
+    assert_eq!(replayed.first(), Some(&vec![0; MIC_FRAME]));
     // Text that comes after goes to the second.
     run.window
         .send(FromWindow::Inject {
@@ -807,7 +858,7 @@ async fn past_its_time_a_connection_hands_over_at_a_quiet_moment_with_the_talk_s
         second.next_not_audio().await["event"]["textInput"]["content"],
         "[agent] Done."
     );
-    // Nothing of the switch is shown to the window.
+    // Nothing of the switch but the ask is shown to the window.
     assert!(run.seen.try_recv().is_err());
     assert_eq!(mock.bad_signatures.load(Ordering::SeqCst), 0);
 }
@@ -864,10 +915,9 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
         second.next_not_audio().await;
     }
     // A window going to another agent: the talk goes on, on a connection
-    // that takes over as a continuation does, its history that agent's
-    // conversation joined to the talk so far, so the roles take turns, and
-    // the voice model is told who it talks with now, as the window's text
-    // is told. Gone on to another before that connection took over, it
+    // that takes over as a continuation does, told that agent's
+    // conversation and the talk since the voice last sent, and the voice
+    // model is told who it talks with now, as the window's text is told. Gone on to another before that connection took over, it
     // takes over told the newer one.
     let name = |name: &str, context: &str| FromWindow::Name {
         name: name.into(),
@@ -886,7 +936,10 @@ async fn a_connection_lost_is_replaced_and_a_newer_voice_takes_the_mic() {
             (
                 "USER".into(),
                 false,
-                "<startup_context>Review the diff.</startup_context>\n\n[agent] Done.".into()
+                format!(
+                    "<startup_context>Review the diff.</startup_context>\n\n{}\n\nUser:\n[agent] Done.",
+                    crate::session::TALK_HEADER
+                )
             )
         ]
     );
@@ -1072,14 +1125,25 @@ async fn a_connection_opened_as_the_answer_starts_takes_over_with_that_answer() 
     first.say(json!({"textOutput": {"contentId": "f", "content": "Two files."}}));
     first.say(json!({"contentEnd": {"contentId": "f", "type": "TEXT"}}));
     first.say(json!({"contentEnd": {"contentId": "a", "type": "AUDIO"}}));
+    loop {
+        if run.seen().await == ToWindow::Background {
+            break;
+        }
+    }
+    run.window
+        .send(FromWindow::Background {
+            context: String::new(),
+        })
+        .unwrap();
     // It takes over at the quiet after the answer, the answer in its talk.
     let events = setup(&mut second).await;
-    let said: Vec<Value> = events
-        .windows(2)
-        .filter(|pair| pair[0]["event"]["contentStart"]["role"] == "ASSISTANT")
-        .map(|pair| pair[1]["event"]["textInput"]["content"].clone())
-        .collect();
-    assert_eq!(said, [json!("Two files.")]);
+    assert_eq!(
+        told_blocks(&events)[1].2,
+        format!(
+            "{}\n\nUser:\nwhat changed\n\nAssistant:\nTwo files.",
+            crate::session::TALK_HEADER
+        )
+    );
 }
 
 #[tokio::test]
