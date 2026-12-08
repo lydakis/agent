@@ -1402,3 +1402,53 @@ async fn silence_goes_in_while_the_mic_sends_nothing() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn text_waits_until_the_speech_received_has_played() {
+    let mut mock = mock(None).await;
+    let mut run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut taken = mock.take().await;
+    setup(&mut taken).await;
+    run.seen().await;
+    run.seen().await;
+    // Sonic makes a whole second of speech at once and ends its answer:
+    // the speech has not played yet.
+    let speech = vec![1i16; crate::audio::SPEAK_RATE as usize];
+    taken.say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+    taken.say(json!({"audioOutput": {"contentId": "a",
+        "content": B64.encode(crate::audio::to_bytes(&speech))}}));
+    taken.say(json!({"contentEnd": {"contentId": "a", "type": "AUDIO", "stopReason": "END_TURN"}}));
+    let since = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Done.".into(),
+        })
+        .unwrap();
+    let start = taken.next_not_audio().await;
+    assert!(since.elapsed() >= Duration::from_millis(900));
+    assert_eq!(start["event"]["contentStart"]["interactive"], true);
+    assert_eq!(
+        taken.next_not_audio().await["event"]["textInput"]["content"],
+        "[agent] Done."
+    );
+    // Spoken over, what was left of the speech is dropped: text goes at once.
+    taken.say(json!({"contentStart": {"contentId": "b", "type": "AUDIO", "role": "ASSISTANT"}}));
+    taken.say(json!({"audioOutput": {"contentId": "b",
+        "content": B64.encode(crate::audio::to_bytes(&speech))}}));
+    taken.say(
+        json!({"contentEnd": {"contentId": "b", "type": "AUDIO", "stopReason": "INTERRUPTED"}}),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let since = tokio::time::Instant::now();
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Again.".into(),
+        })
+        .unwrap();
+    taken.next_not_audio().await;
+    taken.next_not_audio().await;
+    taken.next_not_audio().await;
+    assert!(since.elapsed() < Duration::from_millis(500));
+}
