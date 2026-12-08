@@ -1304,6 +1304,7 @@ async fn silence_goes_in_while_the_mic_sends_nothing() {
     let mut mock = mock(None).await;
     let (run, mut first) = listening(&mut mock, Timing::default()).await;
     // The replayed mic frame, then nothing from the mic for a minute.
+    let started = tokio::time::Instant::now();
     let mut heard = 0;
     for _ in 0..60 {
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -1318,15 +1319,24 @@ async fn silence_goes_in_while_the_mic_sends_nothing() {
             heard += 1;
         }
     }
-    // A minute is 1,875 frames of 32 ms; all but the first second's.
-    assert!((1_800..=1_876).contains(&heard), "{heard}");
+    // A minute is 1,875 frames of 32 ms, all but the first second's in
+    // silence; never more than the time gone by, which waiting for the
+    // events (the clock moving on while the test is idle) can stretch.
+    let most = started.elapsed().as_millis() / 32 + 1;
+    assert!(heard >= 1_800 && heard <= most, "{heard} of at most {most}");
     // The mic back: only what it sends goes in.
     run.mic(7).await;
     tokio::time::advance(Duration::from_millis(500)).await;
-    let event = first.next().await;
-    let audio = B64
-        .decode(event["event"]["audioInput"]["content"].as_str().unwrap())
-        .unwrap();
+    // Silence a tick sent before the mic's frame came may still be ahead.
+    let audio = loop {
+        let event = first.next().await;
+        let audio = B64
+            .decode(event["event"]["audioInput"]["content"].as_str().unwrap())
+            .unwrap();
+        if audio.iter().any(|byte| *byte != 0) {
+            break audio;
+        }
+    };
     assert_eq!(&audio[..2], &7i16.to_le_bytes());
     assert!(
         tokio::time::timeout(Duration::from_millis(100), first.events.recv())
