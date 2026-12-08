@@ -6532,21 +6532,9 @@ impl TasksAsked {
                     let state = say(&read, false, listed, false);
                     let turn = &read.1;
                     if let (true, Some(last)) = (started::settled(&state), turn["turn"].as_i64()) {
-                        let seen = match seen.get(&bot) {
-                            Some((at, seen)) if *at == last => Some(seen.clone()),
-                            _ => {
-                                let read = needs::scan(&client, &bot, Some(last))
-                                    .await
-                                    .map(|read| read.seen);
-                                if let Some(read) = &read {
-                                    seen.insert(bot.clone(), (last, read.clone()));
-                                    came.seen.push((bot.clone(), (last, read.clone())));
-                                }
-                                read
-                            }
-                        };
-                        if let Some(seen) = seen {
-                            waiting.asked(&bot, seen.open(closed, false));
+                        let read = settled_read(&client, &bot, last, &mut seen, &mut came).await;
+                        if let Some(read) = read {
+                            waiting.asked(&bot, read.open(closed, false));
                         }
                     }
                     match waiting.waits(&bot) {
@@ -6600,25 +6588,13 @@ impl TasksAsked {
                         // One that could not be read whole is neither kept
                         // nor taken as asking nothing: read again next pass,
                         // keeping what it asked meanwhile.
-                        let seen = match seen.get(&bot) {
-                            Some((at, seen)) if *at == last => Some(seen.clone()),
-                            _ => {
-                                let read = needs::scan(&client, &bot, Some(last))
-                                    .await
-                                    .map(|read| read.seen);
-                                if let Some(read) = &read {
-                                    seen.insert(bot.clone(), (last, read.clone()));
-                                    came.seen.push((bot.clone(), (last, read.clone())));
-                                }
-                                read
-                            }
-                        };
-                        if let Some(seen) = seen {
+                        let read = settled_read(&client, &bot, last, &mut seen, &mut came).await;
+                        if let Some(read) = read {
                             // Its own close holds once its turn completed.
-                            done = (seen.itself && turn["status"] == "completed")
+                            done = (read.itself && turn["status"] == "completed")
                                 || resolved::done(closed, false);
                             // One its lead closed, done, waits on nobody.
-                            needs.asked(&bot, seen.open(closed, false));
+                            needs.asked(&bot, read.open(closed, false));
                             ended.push(bot.clone());
                             asked.push(bot.clone());
                         }
@@ -6653,6 +6629,29 @@ impl TasksAsked {
         });
         came
     }
+}
+
+/// The question `bot`'s turn `last` ended on: as `seen` kept it, else read
+/// now and kept, there and in what `came`. Either way its question may
+/// have an answer waiting in its line, ready for a turn, read with it.
+async fn settled_read(
+    client: &Client,
+    bot: &str,
+    last: i64,
+    seen: &mut HashMap<String, (i64, Seen)>,
+    came: &mut TasksRead,
+) -> Option<needs::Read> {
+    if let Some((_, kept)) = seen.get(bot).filter(|(at, _)| *at == last) {
+        let in_line = needs::in_line_of(client, bot, &kept.asks).await?;
+        return Some(needs::Read {
+            seen: kept.clone(),
+            in_line: Some(in_line),
+        });
+    }
+    let read = needs::scan(client, bot, Some(last)).await?;
+    seen.insert(bot.to_owned(), (last, read.seen.clone()));
+    came.seen.push((bot.to_owned(), (last, read.seen.clone())));
+    Some(read)
 }
 
 /// The bot, turn and call a call raised from below is known by.
@@ -43602,6 +43601,48 @@ mod tests {
             "the answer stands"
         );
         assert_eq!(fleet.needs.due(), vec![("calc.ask".to_owned(), Some(2))]);
+    }
+
+    /// A task at rest whose question was kept from its last turn, and whose
+    /// answer waits in its line ready for a turn, waits on nobody: the
+    /// lead's refresh reads the line with the kept question.
+    #[tokio::test]
+    async fn a_tasks_refresh_reads_its_line_with_a_kept_question() {
+        for waits in [false, true] {
+            let client = daemon_answering(move |asked| match asked["op"].as_str().unwrap_or("") {
+                "inspect" => json!({"name": "calc.fix", "head": 9}),
+                "turns" => json!({"turns": [{"turn": 4, "status": "completed"}]}),
+                "approvals" => json!({"approvals": []}),
+                "messages" if waits => json!({"messages": [{"message": 30, "bot": "calc.fix",
+                    "status": "ready", "relates_to": {"kind": "answer",
+                    "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}],
+                    "next_after": null}),
+                "messages" => json!({"messages": [], "next_after": null}),
+                _ => json!({}),
+            })
+            .await;
+            let mut ask = asks::call(&asks::id(4, "q1"), &json!({"question": "Ship it?"})).unwrap();
+            ask.node = Some(8);
+            let kept = Seen {
+                asks: vec![ask],
+                turn: Some(4),
+                ..Seen::default()
+            };
+            let asked = TasksAsked {
+                client,
+                all: true,
+                bots: vec!["calc.fix".into()],
+                others: Vec::new(),
+                named: HashMap::new(),
+                seen: HashMap::from([("calc.fix".to_owned(), (4, kept))]),
+                heads: HashMap::new(),
+                waited: Default::default(),
+                project: "calc".into(),
+                lead: "calc.lead".into(),
+            };
+            let pass = asked.read().await.pass.unwrap();
+            assert_eq!(pass.needs.waits("calc.fix"), !waits);
+        }
     }
 
     /// A task's question answered in its lead's window stays there: drawn

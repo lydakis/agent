@@ -171,7 +171,7 @@ impl Seen {
 }
 
 /// The answers waiting in `bot`'s line to `asks`, read when it holds any.
-async fn in_line_of(
+pub(crate) async fn in_line_of(
     client: &Client,
     bot: &str,
     asks: &[crate::asks::Ask],
@@ -288,8 +288,13 @@ async fn scan_over(
             else {
                 continue;
             };
+            // Open by its history, its answer may wait in the line: it
+            // stays, the line read below answering it.
             let read = crate::asks::standing(client, bot, turn, call).await.ok()?;
-            if matches!(read, Some((_, crate::asks::State::Open))) {
+            if matches!(
+                read,
+                Some((_, crate::asks::State::Open | crate::asks::State::InLine(_)))
+            ) {
                 before.push(ask.clone());
             }
         }
