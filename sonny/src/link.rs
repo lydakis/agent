@@ -282,6 +282,52 @@ fn since_in(dir: &Path, machine: &str) -> Option<u64> {
     Some(started.as_millis() as u64)
 }
 
+/// What `machine`'s record `kind` in `dir` says: null while there is none.
+fn said_in(dir: &Path, machine: &str, kind: &str) -> Value {
+    (std::fs::read(dir.join(format!("{machine}.{kind}"))).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Why a session ends that hears nothing from its machine for too long.
+fn quiet_why() -> String {
+    format!("nothing came from it for {} s", SILENT.as_secs())
+}
+
+/// Why the session that served `machine` in `dir` ended, while it is not
+/// connected: as the session said as it ended, or, while its socket is
+/// still there, its silence, which ends it within seconds.
+fn why_down(dir: &Path, machine: &str) -> Option<String> {
+    let ended = said_in(dir, machine, "ended");
+    // One that ended before the session last heard ended another session.
+    if ended["heard"]
+        .as_u64()
+        .is_some_and(|heard| Some(heard) == seen_in(dir, machine))
+    {
+        return ended["why"].as_str().map(str::to_owned);
+    }
+    dir.join(format!("{machine}.sock")).exists().then(quiet_why)
+}
+
+/// What `machine` said in `dir` as it last came back, and why the session
+/// before ended here, each when: none when it never said.
+fn back_in(dir: &Path, machine: &str) -> Option<String> {
+    let away = said_in(dir, machine, "away");
+    let back = away["back"].as_u64()?;
+    let mut said = String::new();
+    let ended = said_in(dir, machine, "ended");
+    if let (Some(at), Some(why)) = (ended["at"].as_u64(), ended["why"].as_str()) {
+        said = format!("ended {}: {why} · ", ago(at));
+    }
+    said += &format!(
+        "back {} after {} away; its last dial said: {}",
+        ago(back),
+        span(back.saturating_sub(away["since"].as_u64().unwrap_or(back))),
+        away["error"].as_str().unwrap_or("nothing")
+    );
+    Some(said)
+}
+
 /// What Sonny's own `links` source says since its last look: a line for
 /// each machine linked here that came or went, the machine its topic.
 /// `cursor` is the source's own folder, where how each machine stood is
@@ -326,10 +372,13 @@ fn news_in(dir: &Path, cursor: &Path) -> crate::lookout::sources::News {
         let line = match since {
             Some(_) => json!({"id": id, "topic": name, "text": "connected", "state": "up"}),
             None => {
-                let text = seen_in(dir, &name).map_or_else(
+                let mut text = seen_in(dir, &name).map_or_else(
                     || "not connected".to_owned(),
                     |ms| format!("not connected, last heard {}", ago(ms)),
                 );
+                if let Some(why) = why_down(dir, &name) {
+                    text = format!("{text}: {why}");
+                }
                 json!({"id": id, "topic": name, "text": text, "state": "down"})
             }
         };
@@ -371,12 +420,20 @@ fn news_in(dir: &Path, cursor: &Path) -> crate::lookout::sources::News {
 
 /// How long ago `ms` was, in a few words.
 fn ago(ms: u64) -> String {
-    let secs = now_ms().saturating_sub(ms) / 1000;
+    match now_ms().saturating_sub(ms) {
+        0..60_000 => "just now".into(),
+        past => format!("{} ago", span(past)),
+    }
+}
+
+/// `ms` milliseconds, in a few words.
+fn span(ms: u64) -> String {
+    let secs = ms / 1000;
     match secs {
-        0..60 => "just now".into(),
-        60..3600 => format!("{} min ago", secs / 60),
-        3600..86400 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86400),
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        3600..86400 => format!("{} h", secs / 3600),
+        _ => format!("{} days", secs / 86400),
     }
 }
 
@@ -705,10 +762,15 @@ impl Out {
         Ok(true)
     }
 
-    /// Keep the advertised catalog for comparison without copying its schemas.
-    async fn tell_lends(&self, lends: Value) -> Result<Arc<Value>, String> {
+    /// Tell the other end what this machine lends, and, as it comes back,
+    /// how long it was away and the last its dials said ([`redial`]). The
+    /// hello is kept for comparison without copying its schemas.
+    async fn tell_lends(&self, lends: Value, away: Option<&Value>) -> Result<Arc<Value>, String> {
         let mut hello = json!({"hello": {"protocol": PROTOCOL}});
         hello["hello"]["lends"] = lends;
+        if let Some(away) = away {
+            hello["hello"]["away"] = away.clone();
+        }
         let hello = Arc::new(hello);
         self.queue(None, hello.clone(), None)
             .await
@@ -1204,10 +1266,14 @@ async fn serve(machine: String) -> Result<(), String> {
     );
     let mut told = Instant::now() - PING;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
-    loop {
+    let why = loop {
         tokio::select! {
             said = stdin.recv() => {
-                let Some(Ok((mut said, slot))) = said else { break };
+                let (mut said, slot) = match said {
+                    Some(Ok(said)) => said,
+                    Some(Err(e)) => break format!("its SSH session ended: {e}"),
+                    None => break "its SSH session ended".to_owned(),
+                };
                 if told.elapsed() >= Duration::from_secs(10) {
                     told = Instant::now();
                     let _ = replace(&dir.join(format!("{machine}.seen")), &now_ms().to_string());
@@ -1228,9 +1294,14 @@ async fn serve(machine: String) -> Result<(), String> {
                         // reached over SSH from the same place to know it
                         // is the machine the person is at.
                         let mut lent = hello.get_mut("lends").map(Value::take).unwrap_or_default();
+                        let away = hello.get_mut("away").map(Value::take);
                         let (dir, machine) = (dir.clone(), machine.clone());
                         codec::work(move || {
                             let _slot = slot;
+                            if let Some(mut away) = away {
+                                away["back"] = now_ms().into();
+                                let _ = replace(&dir.join(format!("{machine}.away")), &away.to_string());
+                            }
                             if let (Some(lent), Some(from)) = (lent.as_object_mut(), ssh_client()) {
                                 lent.insert("from".into(), Value::String(from));
                             }
@@ -1270,19 +1341,24 @@ async fn serve(machine: String) -> Result<(), String> {
                 // socket in this one's place; or another Sonny installed
                 // here since, however (`brew upgrade` by hand too), which
                 // the machine dials again onto, saying the build it runs.
-                let replaced = std::fs::metadata(&path).map(|m| m.ino()).ok() != ours;
                 let quiet = now_ms().saturating_sub(heard.load(Ordering::Relaxed));
-                if quiet >= SILENT.as_millis() as u64
-                    || replaced
-                    || crate::update::installed_since().is_some()
-                {
-                    break;
+                if quiet >= SILENT.as_millis() as u64 {
+                    break quiet_why();
+                }
+                if std::fs::metadata(&path).map(|m| m.ino()).ok() != ours {
+                    break "a new session of it took this one's place".to_owned();
+                }
+                if crate::update::installed_since().is_some() {
+                    break "Sonny was upgraded here".to_owned();
                 }
             }
         }
-    }
-    // When it was last heard, which a session ended by its silence is not.
+    };
+    // When it was last heard, which a session ended by its silence is not,
+    // and why it ended, said first, so it is there once it is not connected.
     let last = heard.load(Ordering::Relaxed).min(now_ms());
+    let ended = json!({"at": now_ms(), "heard": last, "why": why});
+    let _ = replace(&dir.join(format!("{machine}.ended")), &ended.to_string());
     let _ = replace(&dir.join(format!("{machine}.seen")), &last.to_string());
     if std::fs::metadata(&path).map(|m| m.ino()).ok() == ours {
         let _ = std::fs::remove_file(&path);
@@ -1299,7 +1375,7 @@ fn renamed(dir: &Path, machine: &str, id: &str) {
             continue;
         }
         // Its session sees its socket gone and ends.
-        for suffix in ["json", "seen", "sock"] {
+        for suffix in ["json", "seen", "sock", "ended", "away"] {
             let _ = std::fs::remove_file(dir.join(format!("{}.{suffix}", other.name)));
         }
     }
@@ -1644,10 +1720,15 @@ async fn redial(key: String, link: agent_client::config::Link, hub: crate::mcp::
         }
     };
     let mut wait = BACKOFF;
+    // Since when this machine has been away from the host and the last its
+    // dials said, told to the host as it comes back.
+    let mut away: Option<Value> = None;
     loop {
         let started = Instant::now();
-        let ended = dial(&key, &link, &hub).await;
-        stood(&key, &link, false, ended.err(), None);
+        let ended = dial(&key, &link, &hub, &mut away).await;
+        let gone = away.get_or_insert_with(|| json!({"since": now_ms()}));
+        gone["error"] = ended.err().into();
+        stood(&key, &link, Some(gone), None);
         if started.elapsed() >= HEALTHY {
             wait = BACKOFF;
         }
@@ -1656,13 +1737,13 @@ async fn redial(key: String, link: agent_client::config::Link, hub: crate::mcp::
     }
 }
 
-/// Say how `key` stands, for `sonny link`: with the build the host last
-/// said it runs, `there`, or the one said before.
+/// Say how `key` stands, for `sonny link`: connected, or `away` since
+/// when and why; with the build the host last said it runs, `there`, or
+/// the one said before.
 fn stood(
     key: &str,
     link: &agent_client::config::Link,
-    connected: bool,
-    error: Option<String>,
+    away: Option<&Value>,
     there: Option<&Value>,
 ) {
     let Some(dir) = mine() else {
@@ -1677,8 +1758,9 @@ fn stood(
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .map_or(Value::Null, |said| said["there"].clone())
     });
-    let said = json!({"host": link.host, "machine": machine_of(link), "connected": connected,
-        "at": now_ms(), "error": error, "there": there});
+    let said = json!({"host": link.host, "machine": machine_of(link), "connected": away.is_none(),
+        "at": now_ms(), "error": away.map(|away| &away["error"]),
+        "since": away.map(|away| &away["since"]), "there": there});
     let _ = replace(&file, &said.to_string());
 }
 
@@ -1952,7 +2034,7 @@ fn reconnected_in(dir: &Path, mine: &Value) -> Vec<String> {
 }
 
 /// What the agents over `link` call this machine: its own `machine`, else
-/// this machine's hostname, as `laptop` of `Laptop.local`.
+/// [`this_machine`].
 pub fn machine_of(link: &agent_client::config::Link) -> String {
     match link.machine.is_empty() {
         true => this_machine(),
@@ -1960,17 +2042,45 @@ pub fn machine_of(link: &agent_client::config::Link) -> String {
     }
 }
 
-/// This machine's hostname, made a name: its first word, lowercase.
+/// This machine's name, made a name: its first word, lowercase, as
+/// `laptop` of `Laptop.local`. On macOS the computer's own local name, as
+/// Sharing settings show it, since its hostname follows the network it is
+/// on; elsewhere its hostname.
 pub fn this_machine() -> String {
+    name_of(&own_name().to_lowercase())
+}
+
+#[cfg(target_os = "macos")]
+fn own_name() -> String {
+    // Asked once: `machine_of` asks as often as a link says how it stands.
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "LocalHostName"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(hostname)
+    })
+    .clone()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn own_name() -> String {
+    hostname()
+}
+
+fn hostname() -> String {
     let mut bytes = [0u8; 256];
     // SAFETY: the buffer is as long as said, and gethostname writes within it.
     let read = unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) };
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let host = match read {
+    match read {
         0 => String::from_utf8_lossy(&bytes[..end]).into_owned(),
         _ => String::new(),
-    };
-    name_of(&host.to_lowercase())
+    }
 }
 
 /// The words of a remote command, each quoted for the shell there.
@@ -2006,10 +2116,12 @@ fn ssh(link: &agent_client::config::Link) -> tokio::process::Command {
 }
 
 /// One SSH session to `link`: what comes down it answered, until it ends.
+/// The host is told how long this machine was `away`, which is then over.
 async fn dial(
     key: &str,
     link: &agent_client::config::Link,
     hub: &crate::mcp::Hub,
+    away: &mut Option<Value>,
 ) -> Result<(), String> {
     let sonny = link.command.as_deref().unwrap_or("sonny");
     let remote = format!("{} link serve {}", quoted(sonny), quoted(&machine_of(link)));
@@ -2084,8 +2196,16 @@ async fn dial(
                         ));
                     }
                     let lends = lends(link, hub, most).await;
-                    told = Some(out.tell_lends(lends).await?);
-                    stood(key, link, refused.is_none(), refused.clone(), Some(&hello["build"]));
+                    let back = away.as_ref().filter(|_| refused.is_none());
+                    told = Some(out.tell_lends(lends, back).await?);
+                    match &refused {
+                        None => *away = None,
+                        Some(refused) => {
+                            let gone = away.get_or_insert_with(|| json!({"since": now_ms()}));
+                            gone["error"] = refused.clone().into();
+                        }
+                    }
+                    stood(key, link, away.as_ref(), Some(&hello["build"]));
                     // Whatever the protocols: ends apart are what an
                     // upgrade brings together.
                     upgrade_behind(key, link, &hello["build"]);
@@ -2164,7 +2284,7 @@ async fn dial(
                 // Said again while the session is up, so how the link
                 // stands follows the session whatever wrote it last.
                 if told.is_some() && refused.is_none() {
-                    stood(key, link, true, None, None);
+                    stood(key, link, None, None);
                 }
                 // Looked at again while the session lasts, which it may for
                 // days: a pair still apart is tried again when it is due.
@@ -2174,7 +2294,7 @@ async fn dial(
             }
             Some(lends) = freshened.recv() => {
                 if refused.is_none() && told.as_ref().is_some_and(|hello| hello["hello"]["lends"] != lends) {
-                    told = Some(out.tell_lends(lends).await?);
+                    told = Some(out.tell_lends(lends, None).await?);
                 }
             }
         }
@@ -2805,7 +2925,17 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
         }
     }
     let name = name.unwrap_or_else(|| name_of(host));
-    let machine = machine.unwrap_or_else(this_machine);
+    let path = agent_client::config::path().ok_or("HOME is not set")?;
+    let kept = (std::fs::read_to_string(&path).ok())
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|whole| {
+            let kept = whole.get("sonny")?.get("links")?.get(name.as_str())?;
+            kept.as_table().cloned()
+        });
+    // Linked again, it keeps the name its agents know it by.
+    let machine = machine
+        .or_else(|| Some(kept.as_ref()?.get("machine")?.as_str()?.to_owned()))
+        .unwrap_or_else(this_machine);
     if !agent_client::config::named(&name) || !agent_client::config::named(&machine) {
         return Err("a name is 1 to 64 letters, digits, _ or -".into());
     }
@@ -2865,16 +2995,10 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .unwrap_or_default();
-    let path = agent_client::config::path().ok_or("HOME is not set")?;
     // What the person set on this link besides stays when it is linked
-    // again: its browser profile above all, which would otherwise fall
-    // back to their signed-in one.
-    let mut table = (std::fs::read_to_string(&path).ok())
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|whole| {
-            let kept = whole.get("sonny")?.get("links")?.get(name.as_str())?;
-            kept.as_table().cloned()
-        })
+    // again to the same host: its browser profile above all, which would
+    // otherwise fall back to their signed-in one.
+    let mut table = (kept)
         .filter(|kept| kept.get("host").and_then(toml::Value::as_str) == Some(host))
         .unwrap_or_default();
     table.insert("host".into(), toml::Value::String(host.to_owned()));
@@ -2981,7 +3105,7 @@ fn forget_in(dir: &Path, machine: &str) -> String {
             ),
         };
     }
-    for suffix in ["json", "seen"] {
+    for suffix in ["json", "seen", "ended", "away"] {
         let _ = std::fs::remove_file(dir.join(format!("{machine}.{suffix}")));
     }
     format!("{machine} is forgotten here, until it connects again.")
@@ -3045,7 +3169,13 @@ fn list() {
         .unwrap_or_default();
         let how = match (said["connected"].as_bool(), said["error"].as_str()) {
             (Some(true), _) => "connected".to_owned(),
-            (_, Some(error)) => format!("not connected: {error}"),
+            (_, Some(error)) => {
+                let since = said["since"].as_u64().unwrap_or_default();
+                format!(
+                    "not connected for {}: {error}",
+                    span(now_ms().saturating_sub(since))
+                )
+            }
             _ => "not connected yet".to_owned(),
         };
         // As the link in use names it, which a config just changed, or a
@@ -3063,10 +3193,17 @@ fn list() {
             releases(key, link, &said["there"])
         );
     }
+    let dir = here();
     for machine in machines() {
+        let why = || {
+            (dir.as_deref())
+                .and_then(|dir| why_down(dir, &machine.name))
+                .map_or_else(String::new, |why| format!(": {why}"))
+        };
+        let connected = up(&machine.name);
         let how = match seen(&machine.name) {
-            _ if up(&machine.name) => "connected".to_owned(),
-            Some(ms) => format!("last connected {}", ago(ms)),
+            _ if connected => "connected".to_owned(),
+            Some(ms) => format!("last connected {}{}", ago(ms), why()),
             None => "not connected yet".to_owned(),
         };
         let mut lends = Vec::new();
@@ -3091,6 +3228,12 @@ fn list() {
             machine.name,
             lends.join(", ")
         );
+        // How it last came back: where a link that went and came back while
+        // no one looked says why.
+        if connected && let Some(back) = dir.as_deref().and_then(|dir| back_in(dir, &machine.name))
+        {
+            println!("    {back}");
+        }
     }
     if loaded && config.sonny.links.is_empty() && machines().is_empty() {
         println!("No links. {USAGE}");
@@ -3148,7 +3291,7 @@ mod tests {
             (&went[0]["state"], &went[0]["text"]),
             (
                 &json!("down"),
-                &json!("not connected, last heard 1 min ago")
+                &json!("not connected, last heard 1 min ago: nothing came from it for 45 s")
             )
         );
         // A machine linked for the first time tells only that it came.
@@ -3191,6 +3334,45 @@ mod tests {
             &unlinked[0]["id"],
         ];
         assert!(!ids.contains(&&again[0]["id"]), "{ids:?}");
+    }
+
+    #[test]
+    fn a_machine_that_went_says_why_its_session_ended() {
+        let dir = scratch("why");
+        let cursor = dir.join("cursor");
+        std::fs::write(dir.join("laptop.json"), "{}").unwrap();
+        std::fs::write(dir.join("laptop.sock"), "").unwrap();
+        std::fs::write(dir.join("laptop.seen"), now_ms().to_string()).unwrap();
+        assert!(news_in(&dir, &cursor).mark_read());
+        let down = |dir: &Path| -> Value {
+            let news = news_in(dir, &cursor);
+            let line = serde_json::from_str(&news.lines[0]).unwrap();
+            assert!(news.mark_read());
+            line
+        };
+        // Quiet with its session still there: its silence, which ends it.
+        let quiet = now_ms() - SILENT.as_millis() as u64 - 60_000;
+        std::fs::write(dir.join("laptop.seen"), quiet.to_string()).unwrap();
+        assert_eq!(
+            down(&dir)["text"],
+            "not connected, last heard 1 min ago: nothing came from it for 45 s"
+        );
+        // Back, then its session ends as it says.
+        std::fs::write(dir.join("laptop.seen"), now_ms().to_string()).unwrap();
+        assert!(news_in(&dir, &cursor).mark_read());
+        let heard = now_ms() - 120_000;
+        let ended = json!({"at": now_ms(), "heard": heard, "why": "its SSH session ended"});
+        std::fs::write(dir.join("laptop.ended"), ended.to_string()).unwrap();
+        std::fs::write(dir.join("laptop.seen"), heard.to_string()).unwrap();
+        std::fs::remove_file(dir.join("laptop.sock")).unwrap();
+        assert_eq!(
+            down(&dir)["text"],
+            "not connected, last heard 2 min ago: its SSH session ended"
+        );
+        // A session that ended unseen says nothing of the one before it.
+        let older = now_ms() - 300_000;
+        std::fs::write(dir.join("laptop.seen"), older.to_string()).unwrap();
+        assert_eq!(why_down(&dir, "laptop"), None);
     }
 
     fn scratch(name: &str) -> PathBuf {
