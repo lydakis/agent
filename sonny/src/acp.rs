@@ -3049,12 +3049,11 @@ impl Session {
 }
 
 impl Session {
-    /// The lead's questions from before this thread followed it, put in
-    /// the last [`LATELY_MS`] up to its turn `newest` and still open, each
-    /// put to the person as a form, the oldest first, once a session. A
-    /// client that comes late, after the lead went on to other turns, is
-    /// put every question still waiting on the person, as Sonny's windows
-    /// show them; one asked longer ago than that is not put again.
+    /// The lead's questions from before this thread followed it, put up
+    /// to its turn `newest` and still open, each put to the person as a
+    /// form, the oldest first, once a session. A client that comes late,
+    /// after the lead went on to other turns, is put every question still
+    /// waiting on the person, however old, as Sonny's windows show them.
     async fn questions(&self, agent: &Arc<Agent>, client: &Arc<Client>, bot: &str, newest: i64) {
         let (mut open, mut unread) = open_asks(client, bot, newest).await;
         let mut state = self.state.lock().await;
@@ -3143,8 +3142,8 @@ impl Session {
 
 impl Session {
     /// The lead's tasks that still matter when its session comes, as its
-    /// subagents: each running, or with a question open, from tasks that
-    /// ran in the last week.
+    /// subagents: each running, or with a question open however long it
+    /// has been idle.
     async fn adopt_tasks(self: &Arc<Self>, agent: &Arc<Agent>, client: &Client, lead_id: i64) {
         let Ok(tasks) = tasks_of(client, lead_id).await else {
             return;
@@ -3157,7 +3156,21 @@ impl Session {
             Some(project) => in_line(client, &format!("{}.*", glob_literal(project))).await,
             None => InLine::default(),
         };
-        let now = now_ms();
+        // Those idle with a question open, every one however old, as the
+        // window counts them: one read of the project's.
+        let idle = |task: &Value| task["running_turn"].is_null();
+        let names: HashSet<&str> = (tasks.iter())
+            .filter(|task| idle(task))
+            .filter_map(|task| task["name"].as_str())
+            .collect();
+        let asking = match project {
+            Some(project) if !names.is_empty() => {
+                let pattern = format!("{}.*", glob_literal(project));
+                crate::needs::scan_all(client, &pattern, |bot| names.contains(bot)).await
+            }
+            _ => None,
+        };
+        let asking = asking.unwrap_or_default();
         for task in &tasks {
             let Some(name) = task["name"].as_str() else {
                 continue;
@@ -3165,22 +3178,15 @@ impl Session {
             let queued = task["bot_id"]
                 .as_i64()
                 .is_some_and(|id| waiting.bots.contains(&id));
-            if !queued && !lately(task, now) {
-                continue;
-            }
-            let running = task["running_turn"].as_i64().is_some() || queued;
+            let running = !idle(task) || queued;
             // One closed, by itself or its lead, with no turn since, is
             // done: it has nothing open.
             if crate::resolved::done(crate::resolved::closed(task), running) {
                 continue;
             }
-            let waits = match running {
-                true => false,
-                false => match newest_turn(client, name).await {
-                    Some(newest) => has_open_ask(client, name, newest).await,
-                    None => false,
-                },
-            };
+            let waits = !running
+                && (asking.get(name))
+                    .is_some_and(|read| read.as_ref().is_some_and(|read| !read.asks.is_empty()));
             if running || waits {
                 self.adopt(agent, client, name, None).await;
             }
@@ -3561,60 +3567,31 @@ impl History<'_> {
     }
 }
 
-/// The questions `bot` put in the last [`LATELY_MS`], in its turns up to
-/// `upto`, that still wait on the person, the oldest first, as they were
-/// asked, and apart those answered whose answer waits unread in its line.
-/// Read back from its history newest first, no further back than that:
-/// what came after says where each stands. A later turn's entries are
-/// read for what they say of the asks, and its own asks are left to the
-/// live follow, which puts each with the call it came in.
+/// The questions `bot` put in its turns up to `upto` that still wait on
+/// the person, the oldest first, as they were asked, and apart those
+/// answered whose answer waits unread in its line: every one, however
+/// old, as the shared reader reads them for Sonny's windows. A later
+/// turn's asks are left to the live follow, which puts each with the call
+/// it came in.
 async fn open_asks(
     client: &Client,
     bot: &str,
     upto: i64,
 ) -> (Vec<asks::Ask>, Vec<(i64, asks::Ask)>) {
-    let mut open = read_open_asks(client, bot, upto, false).await;
-    // One whose answer waits in the agent's line is answered, not read
-    // yet: apart, by that answer's message. A task asked whether it has
-    // one has nothing in line.
-    let mut unread = Vec::new();
-    if !open.is_empty()
-        && let Ok(in_line) = asks::in_line(client, bot).await
-    {
-        open.retain(
-            |ask| match in_line.iter().find(|answer| answer.answers(ask)) {
-                Some(answer) => {
-                    unread.push((answer.message, ask.clone()));
-                    false
-                }
-                None => true,
-            },
-        );
+    let Some(read) = crate::needs::scan(client, bot).await else {
+        return Default::default();
+    };
+    let in_line = read.in_line.unwrap_or_default();
+    let (mut open, mut unread) = (Vec::new(), Vec::new());
+    let asked = (read.seen.asks.into_iter())
+        .filter(|ask| asks::turn_of(&ask.id).is_none_or(|turn| turn <= upto));
+    for ask in asked {
+        match in_line.iter().find(|answer| answer.answers(&ask)) {
+            Some(answer) => unread.push((answer.message, ask)),
+            None => open.push(ask),
+        }
     }
     (open, unread)
-}
-
-/// Whether `bot` has a question [`open_asks`] reads: the read stops at
-/// the newest found, as each is read with all that came after it.
-async fn has_open_ask(client: &Client, bot: &str, upto: i64) -> bool {
-    !read_open_asks(client, bot, upto, true).await.is_empty()
-}
-
-async fn read_open_asks(client: &Client, bot: &str, upto: i64, one: bool) -> Vec<asks::Ask> {
-    let (mut asked, mut open) = (asks::Asked::default(), Vec::new());
-    let since = now_ms() - LATELY_MS;
-    let _ = crate::said::walk_since(client, bot, since, |at, entry| {
-        let put = asked.entry(at, entry);
-        open.extend(
-            (put.into_iter().filter(|_| at <= upto))
-                .filter(|(_, state)| *state == asks::State::Open)
-                .map(|(ask, _)| ask),
-        );
-        one && !open.is_empty()
-    })
-    .await;
-    open.reverse();
-    open
 }
 
 /// The turn of `bot`'s newest history node: the one running, or the
@@ -3707,20 +3684,6 @@ async fn replay_from(client: &Client, bot: &str) -> Result<(i64, HashSet<i64>), 
 /// background, terminal or detached, is not.
 fn shown_open(process: &Value) -> bool {
     process["kind"].as_str().unwrap_or("call") == "call"
-}
-
-/// How far back a lead's or a task's question is looked for when a
-/// thread comes: one asked longer ago is not put to it, and a task idle
-/// longer has none the person is waited on for, as `sonny ask list`
-/// reads it.
-const LATELY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-
-/// Whether `task`, as `bots` lists it, ran lately, before `now` (ms).
-fn lately(task: &Value, now: i64) -> bool {
-    task["running_turn"].is_i64()
-        || task["last"]["finished_ms"]
-            .as_i64()
-            .is_some_and(|ended| now - ended <= LATELY_MS)
 }
 
 /// Submit `asked`; a keyed one sent again that differs from its first
@@ -5348,21 +5311,6 @@ mod tests {
     }
 
     #[test]
-    fn only_tasks_that_ran_lately_are_adopted() {
-        let now = 10 * LATELY_MS;
-        assert!(lately(&json!({"running_turn": 4}), now));
-        assert!(lately(
-            &json!({"last": {"finished_ms": now - LATELY_MS}}),
-            now
-        ));
-        assert!(!lately(
-            &json!({"last": {"finished_ms": now - LATELY_MS - 1}}),
-            now
-        ));
-        assert!(!lately(&json!({"running_turn": null}), now));
-    }
-
-    #[test]
     fn a_task_is_a_bot_a_lead_started() {
         let bot = |name: &str, by: Option<&str>| json!({"name": name, "created_by": by});
         assert!(task(&bot("calc.fix", Some("calc.lead"))));
@@ -6287,13 +6235,13 @@ mod tests {
             .collect()
     }
 
-    /// A thread that comes late is put every question its lead put in
-    /// the last week and still has open, the oldest first, not only its
+    /// A thread that comes late is put every question its lead put and
+    /// still has open, the oldest first, not only its
     /// newest turn's: the lead went on to other turns, a check-in or a
     /// task's report, with them still waiting on the person. Each is put
     /// once a session, and a later turn's is left to the live follow.
     #[tokio::test]
-    async fn a_thread_that_comes_is_put_the_last_weeks_open_questions_oldest_first() {
+    async fn a_thread_that_comes_is_put_every_open_question_oldest_first() {
         for moved_on in [false, true] {
             let history = older_and_newer_asks(moved_on);
             let client = crate::tests::daemon_answering(move |request| {
@@ -6526,27 +6474,18 @@ mod tests {
         }
     }
 
-    /// An open question asked more than a week ago is not put to a thread
-    /// that comes, nor read: the history is read back no further than a
-    /// week, as `sonny ask list` reads it. The questions open from before
-    /// the asks outlived their turns are all older than that.
+    /// An open question is put to a thread that comes however long ago it
+    /// was asked, as Sonny's windows show every one open.
     #[tokio::test]
-    async fn a_thread_that_comes_is_not_put_a_question_older_than_a_week() {
+    async fn a_thread_that_comes_is_put_a_question_however_old() {
         let history = older_and_newer_asks(true);
         let now = now_ms();
-        // "Old?", turn 2, was written a week and a minute ago.
+        // "Old?", turn 2, was written a year ago.
         let written = move |node: i64| match node {
-            ..=11 => now - LATELY_MS - 60_000,
+            ..=11 => now - YEAR_MS,
             _ => now - 60_000,
         };
-        let items = Arc::new(Mutex::new(Vec::new()));
-        let read = items.clone();
         let client = crate::tests::daemon_answering(move |request| {
-            if request["op"] == "history_items" {
-                read.lock()
-                    .unwrap()
-                    .extend(request["nodes"].as_array().cloned().unwrap());
-            }
             crate::tests::history_read_written(&history, &written, request)
                 .unwrap_or_else(|| json!({}))
         })
@@ -6554,40 +6493,37 @@ mod tests {
         let agent = test_agent();
         let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
         session.questions(&agent, &client, "calc.lead", 5).await;
-        assert_eq!(forms_put(&agent), ["Ship it?"]);
-        assert!(
-            !items
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|node| node.as_i64() <= Some(11))
-        );
+        assert_eq!(forms_put(&agent), ["Old?", "Ship it?"]);
     }
+
+    const YEAR_MS: i64 = 365 * 24 * 60 * 60 * 1000;
 
     /// A lead's task idle with a question open from an older turn, the
     /// person's words since, is its subagent when the lead's thread
-    /// comes: the question still waits on the person there. One whose
-    /// open question is older than a week is not.
+    /// comes: the question still waits on the person there, however long
+    /// the task has been idle.
     #[tokio::test]
     async fn a_task_with_an_older_turns_open_question_is_adopted() {
         for stale in [false, true] {
             let agent = test_agent();
             let history = older_and_newer_asks(true);
             let now = now_ms();
-            // With `stale`, every question the task asked is over a week
-            // old, and only the person's words since are newer.
-            let written = move |node: i64| match node {
-                ..=21 if stale => now - LATELY_MS - 60_000,
-                _ => now - 60_000,
-            };
+            let ago = if stale { YEAR_MS } else { 60_000 };
+            let written = move |_| now - ago;
             let client = crate::tests::daemon_answering(move |asked| {
-                if let Some(read) = crate::tests::history_read_written(&history, &written, asked) {
+                if let Some(mut read) =
+                    crate::tests::history_read_written(&history, &written, asked)
+                {
+                    // The project's, read at once, each by the task's name.
+                    for relation in read["relations"].as_array_mut().into_iter().flatten() {
+                        relation["bot"] = json!("calc.fix");
+                    }
                     return read;
                 }
                 match asked["op"].as_str() {
                     Some("bots") => json!({"bots": [{"name": "calc.fix", "bot_id": 9,
                         "created_by": "calc.lead", "running_turn": null,
-                        "last": {"finished_ms": now}}], "next_after": null}),
+                        "last": {"finished_ms": now - ago}}], "next_after": null}),
                     Some("messages") => json!({"messages": [], "next_after": null}),
                     Some("inspect") => json!({"name": "calc.fix", "bot_id": 9, "workspace": "/w"}),
                     _ => json!({}),
@@ -6597,7 +6533,7 @@ mod tests {
             let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
             session.adopt_tasks(&agent, &client, 3).await;
             let sessions = agent.sessions.lock().unwrap();
-            assert_eq!(sessions.keys().any(|id| id.starts_with("s1/")), !stale);
+            assert!(sessions.keys().any(|id| id.starts_with("s1/")), "{stale}");
         }
     }
 
