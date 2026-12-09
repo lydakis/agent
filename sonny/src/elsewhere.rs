@@ -1102,6 +1102,15 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             }
             needs.read(&due, &seen, closed.contains(&due), false);
             read = true;
+            // A question found by reading, as one a backfill put: its line
+            // from here on, to see it answered.
+            if needs.waits(&due) && !narrow.contains_key(&due) {
+                let asked = json!({"bot": due, "after": cursor, "kinds": NARROW});
+                if !lanes.follow(&client, asked).await {
+                    return;
+                }
+                narrow.insert(due.clone(), true);
+            }
         }
         if changed || read {
             tell_waiting(&needs, &order, &made_by, tell);

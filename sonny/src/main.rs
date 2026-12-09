@@ -7902,9 +7902,10 @@ struct App {
     /// from anywhere: each question answered, not read yet, until a turn
     /// takes its answer in or it is taken back.
     answers_in_line: Vec<asks::InLine>,
-    /// The answers sent from here that wait in this agent's line, by
-    /// message, with every card key it answers: a card picked again under
-    /// its whole ID keeps both.
+    /// The answers that wait in this agent's line, by message, with every
+    /// card key it answers: sent from here (a card picked again under its
+    /// whole ID keeps both), or heard of for a question held here, which
+    /// may have no card to find it by when the answer ends.
     sent_in_line: HashMap<i64, Vec<String>>,
     /// Since when no turn has run with a message in line.
     in_line_since: Option<Instant>,
@@ -24072,6 +24073,10 @@ impl App {
     fn answer_in_line(&mut self, answer: asks::InLine) {
         if let Some(key) = self.own_ask(answer.node, &answer.call) {
             self.settle(&key, answer.state());
+            let keys = self.sent_in_line.entry(answer.message).or_default();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
         }
         self.answers_in_line.push(answer);
     }
@@ -24084,15 +24089,7 @@ impl App {
         if let Some(at) = (self.answers_in_line.iter()).position(|answer| answer.message == message)
         {
             let answer = self.answers_in_line.remove(at);
-            match self.own_ask(answer.node, &answer.call) {
-                Some(key) => keys.push(key),
-                // A question held only while open, older than the cards
-                // drawn: settled by its call, read again if it ends unread.
-                None => keys.extend((self.settled.iter()).filter_map(|(key, state)| {
-                    let asked = asks::named(key).is_some_and(|(_, call)| call == answer.call);
-                    (asked && matches!(state, asks::State::InLine(_))).then(|| key.clone())
-                })),
-            }
+            keys.extend(self.own_ask(answer.node, &answer.call));
         }
         for key in keys {
             let Some(asks::State::InLine(answer)) = self.settled.get(&key).cloned() else {
@@ -49020,6 +49017,30 @@ mod tests {
         app.reread_own_asks().await;
         let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(pinned, ["ask:1/c1", "ask:301/c2"]);
+        // Two such of one call's ID, of two turns, each answered: one
+        // read settles its own; the other, ending unread, is open again.
+        let at = |turn: i64, node: i64| {
+            let mut ask = asks::call(&asks::id(turn, "c9"), &two_options("Tag it?")).unwrap();
+            ask.node = Some(node);
+            ask
+        };
+        app.asks = vec![at(2, 2), at(5, 5)];
+        for (message, node) in [(20, 2), (21, 5)] {
+            app.answer_in_line(asks::InLine {
+                message,
+                node,
+                call: "c9".into(),
+                words: "Now".into(),
+            });
+        }
+        assert!(app.asks.is_empty());
+        app.answer_left_line(20, true);
+        app.answer_left_line(21, false);
+        assert!(matches!(
+            app.settled.get("ask:2/c9"),
+            Some(asks::State::Answered(_))
+        ));
+        assert!(!app.settled.contains_key("ask:5/c9"));
     }
 
     /// A turn `/problems` names, of this window's own agent, is brought
