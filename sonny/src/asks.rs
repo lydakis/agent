@@ -1197,7 +1197,7 @@ pub fn card(ask: &Ask, state: &State, folded: bool, width: usize) -> Card {
 /// Where a question stands, as the last row of its card says it: muted
 /// words, what was answered or noted at the text's own weight; none while
 /// it is open.
-fn stands(ask: &Ask, state: &State) -> Option<Vec<Span<'static>>> {
+pub fn stands(ask: &Ask, state: &State) -> Option<Vec<Span<'static>>> {
     let muted = |text: &str| Span::raw(text.to_owned()).dim();
     let plain = |text: &str| Span::raw(first_line(text));
     let noted = |label: &str, note: &str| match note.is_empty() {

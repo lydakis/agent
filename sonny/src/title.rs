@@ -147,14 +147,6 @@ impl Noted {
     }
 }
 
-/// The title last noted for an agent named `bot`, whichever agent of
-/// that name it was: for a row drawn with no listing to give its id.
-pub fn last_noted(store: &Path, bot: &str) -> Option<String> {
-    let text = std::fs::read_to_string(folder(store).join(bot)).ok()?;
-    let (_, title) = text.split_once('\n')?;
-    Some(title.trim().to_owned()).filter(|title| !title.is_empty())
-}
-
 /// A `start_task` title as given, or why it is not one: words on one
 /// line, [`WRITTEN`] characters at most.
 pub fn checked(title: &str) -> Result<String, String> {
