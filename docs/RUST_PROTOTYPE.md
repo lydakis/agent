@@ -872,8 +872,11 @@ read 2026-10-20; a preview). `agent login chatgpt` signs in, in the CLI's
 own process: it registers a client for the user and workspace on the first
 sign-in (`client_id=dynamic_agent_client`, PKCE, a `127.0.0.1` callback,
 default port 1455), checks the ID token against OpenAI's keys and the plan
-scope `chatgpt.tokens.use.direct`, and writes `~/.agent/chatgpt.json`
-(`AGENT_CHATGPT_LOGIN` names another file) with mode 0600; `--as ACCOUNT`
+scope `chatgpt.tokens.use.direct`, and writes `~/.agent/keys/chatgpt.json`,
+which no sandboxed bot reads (`AGENT_CHATGPT_LOGIN` names another file), with
+mode 0600 (a sign-in an older version saved at `~/.agent/chatgpt.json` moves
+there, with its `host-id`, when the daemon starts or `agent login chatgpt`
+runs, so signing in again is not needed); `--as ACCOUNT`
 saves another plan's login as `~/.agent/keys/chatgpt@ACCOUNT.json`, where
 no sandboxed bot reads it (beside the file `AGENT_CHATGPT_LOGIN` names, where
 it names one), for the instance `chatgpt@ACCOUNT`. Later sign-ins

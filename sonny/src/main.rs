@@ -2133,7 +2133,6 @@ async fn read_status_of(
             },
             _ => Seen {
                 asks: Vec::from_iter(ask),
-                ..Default::default()
             },
         };
         // Done: closed, by itself, its lead or the person, once no turn of
@@ -28916,7 +28915,7 @@ struct History {
     /// with the page, before the window first paints; and where those
     /// they settle stand, for the cards drawn before a reconnect. Read
     /// afresh each time, as a watch lists again once it is cut.
-    asks: Option<(needs::Read, Vec<(i64, String, asks::State)>)>,
+    asks: Option<(needs::Read, needs::Settled)>,
 }
 
 /// The nodes of `bot`'s items after `after`: on attach the newest page;
@@ -31854,7 +31853,6 @@ mod tests {
             if !running {
                 let seen = Seen {
                     asks: Vec::from_iter(latest.ask.clone()),
-                    ..Seen::default()
                 };
                 asks.insert("shop.fix".to_owned(), (4, seen));
             }
@@ -43955,10 +43953,7 @@ mod tests {
             "data": {"kind": "answer", "node": 7, "call_id": "q1", "at": 9,
                 "body": {"words": "No"}}}));
         assert!(fleet.needs.open_of("calc.ask").is_empty());
-        let stale = needs::Read::from(needs::Seen {
-            asks: open,
-            ..needs::Seen::default()
-        });
+        let stale = needs::Read::from(needs::Seen { asks: open });
         fleet.rescanned(Rescanned {
             followed: None,
             scanned: vec![("calc.ask".into(), Some(2), stale, stirred)],
