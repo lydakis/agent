@@ -632,7 +632,7 @@ mod tests {
             r#"{"type":"error","status":529,"error":{"code":"overloaded"},"headers":{"retry-after":"30"}}"#,
         );
         assert_eq!(overloaded.error.code, "provider_http_529");
-        super::super::limit(&pace, &overloaded);
+        super::super::limit(&pace, &overloaded, false);
         assert!(pace.snapshot().4);
     }
 }

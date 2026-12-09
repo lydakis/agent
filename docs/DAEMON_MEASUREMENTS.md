@@ -16614,6 +16614,50 @@ the page cache dropped before each run.
 opens on its release. It passes. 0.12.6's fixture goes, keeping the last
 two releases'.
 
+## Several accounts per provider, one account against main, 2026-12-09
+
+Measured in a 4-CPU cloud container: main at abfdae7 against this change
+(on b511936, the change's code otherwise as in the pull request), release
+builds, binaries copied together, base and head alternated. Every bot runs
+on one account, the shape every existing setup keeps: each call adds one
+check that the provider has no other instance.
+
+`bench.fleet_screen --max-active 32`, three rounds a side:
+
+| Agents | Measure | Main | This change |
+| --- | --- | ---: | ---: |
+| 50 | turns/s | 47.8 (47.7 to 47.9) | 48.1 (47.8 to 48.1) |
+| | turn p95, ms | 509 (508 to 514) | 509 (508 to 509) |
+| | RSS parked, MiB | 24.9 (24.0 to 25.36) | 25.51 (25.19 to 25.52) |
+| | restart settled, s | 0.385 (0.365 to 0.408) | 0.384 (0.378 to 0.389) |
+| 5,000 | turns/s | 62.9 (62.9 to 62.9) | 62.9 (62.8 to 62.9) |
+| | turn p95, ms | 508 (508 to 508) | 509 (509 to 509) |
+| | RSS parked, MiB | 29.74 (29.61 to 29.79) | 29.99 (29.85 to 30.23) |
+| | park, s | 4.12 (4.07 to 4.18) | 4.15 (4.13 to 4.22) |
+| | parked drain, s | 4.34 (4.25 to 4.42) | 4.33 (4.16 to 4.49) |
+| | restart settled, s | 0.407 (0.405 to 0.41) | 0.401 (0.382 to 0.402) |
+
+Parked RSS at 5,000 read 0.25 MiB higher. Three more rounds a side with
+both binaries' page cache dropped before each run read 27.18, 27.21, 27.11
+against 27.39, 27.24, 27.25 MiB: the 0.07 MiB left is about the binary's
+94 KiB of new code. Nothing per bot is added with one account.
+
+`bench.perf_gate` over three alternating rounds of the Perf workflow's
+benches (store work per turn counted the same on both sides):
+
+| Bench | Measure | Main | This change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 42.997 | 37.792 |
+| admission | burst submit p99, ms | 5.552 | 4.437 |
+| completion | release to terminal p99, ms | 11.54 | 10.358 |
+| footprint | idle RSS, MiB | 18.885 | 19.031 |
+| footprint | CPU per turn, ms | 1.05 | 0.962 |
+| lifecycle | CPU, s | 0.69 | 0.68 |
+| lifecycle | p95 turn, ms | 585.372 | 582.867 |
+| lifecycle | peak RSS, MiB | 28.883 | 28.941 |
+
+Even: the head's medians are lower or within 1% on every row.
+
 ## Detached commands keep their exit code across a restart, 2026-12-09
 
 A detached command on a handle now runs under a shell that runs it as a

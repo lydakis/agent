@@ -1331,7 +1331,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -2441,7 +2441,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 Sonny declares tools answered by `sonny-tool-host` ([docs/SONNY.md#tool-host](../docs/SONNY.md#tool-host)):
 
 - **Coordination & UI:** `start_task`, `remove_task`, `new_project` *(leads only)*, `show_agent`, `ask`, `close_ask`, `plan`, `margin`, `live`, `react`, `follows`, `end_turn` (ends the turn with nothing more to say: the daemon answers it at once, and a round of it alone takes no further model call).
-- **Knowledge & automation:** `memory`, `automations`, `commons`, `board`.
+- **Knowledge & automation:** `memory`, `automations`, `commons`, `board`, `report_problem` (every agent, a workflow's worker too: a task or setup that looks broken, kept as one JSON line in `STORE.problems`, the same agent's same words counted on their line).
 - **Execution & external reach:** `exec` (code-mode JS + MCP), `workflow` (multi-agent JS scripts), `browser`, `desktop`.
 
 ### Browser and desktop tools

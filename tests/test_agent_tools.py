@@ -79,19 +79,7 @@ class AgentToolsTests(ModelFixture):
         self.assertIn('invalid_tool_arguments', self.output(client, 'shop.lead', 'send_message-1'))
         self.assertEqual(client.request('messages', bot='shop.fix', after=0)['result']['messages'], [])
 
-    def test_a_message_may_not_interrupt_an_agent_the_caller_did_not_make(self):
-        client = self.client(TOOLS)
-        for bot in ('shop.lead', 'shop.other'):
-            client.request('create', bot=bot, workspace=str(self.path), settings=grouped(bot))
-        busy = client.request('submit', bot='shop.other', request_id='busy', prompt='wait')['result']['message']
-        self.run_calls(client, 'shop.lead', 'go',
-                       ('send_message', {'to': 'shop.other', 'message': 'stop', 'interrupt': True}))
-        refused = self.output(client, 'shop.lead', 'send_message-1')
-        self.assertIn('not_permitted', refused)
-        self.assertIn('not made by this bot', refused)
-        client.request('interrupt', bot='shop.other', turn=busy)
-
-    def test_an_interrupt_stops_the_turn_of_an_agent_the_caller_made_and_queues_the_message(self):
+    def test_a_message_takes_no_interrupt_and_leaves_the_running_turn_going(self):
         client = self.client(TOOLS)
         lead = client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'))['result']
         client.request('create', bot='shop.fix', workspace=str(self.path), settings=grouped('shop.fix'),
@@ -100,13 +88,11 @@ class AgentToolsTests(ModelFixture):
         self.model.requests.get(timeout=3)
         self.run_calls(client, 'shop.lead', 'go',
                        ('send_message', {'to': 'shop.fix', 'message': 'do this instead', 'interrupt': True}))
-        sent = json.loads(self.output(client, 'shop.lead', 'send_message-1'))
-        self.assertEqual(sent['interrupted_turn'], busy, sent)
-        self.assertEqual(client.finished(busy)['data']['status'], 'interrupted')
-        message = int(sent['handle'].rsplit('/', 1)[1])
-        self.assertEqual(client.finished(message)['data']['status'], 'completed')
-        listed = {m['message']: m for m in client.request('messages', bot='shop.fix', after=0)['result']['messages']}
-        self.assertEqual(listed[message]['delivery'], 'queue')
+        self.assertIn('invalid_tool_arguments', self.output(client, 'shop.lead', 'send_message-1'))
+        listed = client.request('messages', bot='shop.fix', after=0)['result']['messages']
+        self.assertEqual([m['message'] for m in listed], [busy], listed)
+        self.assertEqual(client.request('inspect', bot='shop.fix')['result']['running_turn'], busy)
+        client.request('interrupt', bot='shop.fix', turn=busy)
 
     def test_a_message_still_in_line_is_replaced_and_one_taken_in_is_followed(self):
         import threading
