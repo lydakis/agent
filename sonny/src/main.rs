@@ -4555,7 +4555,7 @@ async fn run() -> Result<bool, String> {
     let after = options.side.unwrap_or(0);
     let (bot, page) = tokio::join!(
         client.request("inspect", json!({"bot": name})),
-        read_conversation(&client, &name, after, after > 0, options.side.is_some()),
+        read_conversation(&client, &name, after, after > 0),
     );
     let bot = bot.map_err(|e| e.to_string())?;
     if options.side.is_none() && !options.embedded {
@@ -5548,6 +5548,20 @@ struct MarginReading {
     started: u64,
 }
 
+/// [`App::asks_bring`]'s read of the window's own questions.
+struct AsksReading {
+    job: tokio::task::JoinHandle<Option<(needs::Read, needs::Settled)>>,
+    /// An ask it did not draw was put while it was read: read again once in.
+    again: bool,
+}
+
+/// The read stops with the window that began it.
+impl Drop for AsksReading {
+    fn drop(&mut self) {
+        self.job.abort();
+    }
+}
+
 /// The read stops with the window that began it.
 impl Drop for MarginReading {
     fn drop(&mut self) {
@@ -5603,9 +5617,8 @@ async fn read_conversation(
     bot: &str,
     after: i64,
     every: bool,
-    side: bool,
 ) -> Option<History> {
-    let mut history = read_since(client, bot, after, every, side).await?;
+    let mut history = read_since(client, bot, after, every).await?;
     let first = (history.nodes.first()).and_then(|node| history.turns.get(node));
     let turns: Vec<i64> = first.copied().into_iter().collect();
     history.page = Some(read_gap(client, bot, &history.nodes, &turns).await);
@@ -8000,6 +8013,7 @@ struct App {
     /// The margin's relations, while they are read beside the window;
     /// and how many reads began.
     margin_reading: Option<MarginReading>,
+    asks_reading: Option<AsksReading>,
     margin_reads: u64,
     under: Option<pane::Pane>,
     /// The keys were on the margin when what is over it opened: `esc`
@@ -10240,6 +10254,7 @@ impl App {
             composer_click: None,
             margin: margin::Margin::default(),
             margin_reading: None,
+            asks_reading: None,
             margin_reads: 0,
             under: None,
             under_keys: false,
@@ -10753,6 +10768,7 @@ impl App {
             // event the daemon brought since.
             changed |= self.opened_in().await;
             changed |= self.margin_in().await;
+            changed |= self.asks_in().await;
             self.voice_seeded().await;
             changed |= self.started_in().await;
             // What the person sent lands before the events after it.
@@ -10850,7 +10866,7 @@ impl App {
             self.raise_approvals().await;
             self.voice_tell();
             self.recheck_task_answers().await;
-            self.reread_own_asks().await;
+            self.reread_own_asks();
             self.settle_task_asks().await;
             self.count_agents().await;
             changed |= self.pins_tick();
@@ -11904,10 +11920,9 @@ impl App {
             }
         };
         let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
-        let side = self.options.side.is_some();
         let (send, receive) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let history = read_conversation(&client, &bot, after, every, side).await;
+            let history = read_conversation(&client, &bot, after, every).await;
             let _ = send.send(history);
             woken.notify_one();
         });
@@ -15189,8 +15204,7 @@ impl App {
     /// The bot's items after `after`: every one with `every`, else the
     /// newest page.
     async fn history_since(&mut self, after: i64, every: bool) {
-        let side = self.options.side.is_some();
-        if let Some(history) = read_since(&self.client, &self.bot, after, every, side).await {
+        if let Some(history) = read_since(&self.client, &self.bot, after, every).await {
             self.draw_since(history).await;
         }
     }
@@ -15206,7 +15220,6 @@ impl App {
             turns,
             older,
             page,
-            asks,
         } = history;
         // On attach, where older items start.
         if !every {
@@ -15251,9 +15264,9 @@ impl App {
         if from_start {
             self.unpaired = unpaired;
         }
-        if let Some((read, settled)) = asks {
-            self.take_asks(read, settled);
-        }
+        // Its questions, however far back, read beside the window: pinned
+        // and settled once in ([`App::asks_in`]).
+        self.asks_bring(from_start);
         if every {
             self.recheck_reactions().await;
         }
@@ -15279,14 +15292,57 @@ impl App {
 
     /// Its own questions read again, once an ask it did not draw was put
     /// ([`App::related`]).
-    async fn reread_own_asks(&mut self) {
-        if !std::mem::take(&mut self.own_asks_unread) || self.options.side.is_some() {
+    fn reread_own_asks(&mut self) {
+        if std::mem::take(&mut self.own_asks_unread) {
+            self.asks_bring(false);
+        }
+    }
+
+    /// Its own questions as its relations say ([`needs::scan_whole`]),
+    /// read beside the window on a connection of their own, so neither a
+    /// frame nor its other reads wait on them ([`App::asks_in`]). Read
+    /// again once in when one is being read; `afresh`, what was being
+    /// read is dropped, the window having forgotten its questions. A side
+    /// chat asks nothing.
+    fn asks_bring(&mut self, afresh: bool) {
+        if self.options.side.is_some() {
             return;
         }
-        match needs::scan_whole(&self.client, &self.bot).await {
-            Some((read, settled)) => self.take_asks(read, settled),
-            None => self.own_asks_unread = true,
+        if afresh {
+            self.asks_reading = None;
         }
+        if let Some(reading) = &mut self.asks_reading {
+            reading.again = true;
+            return;
+        }
+        let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
+        let socket = self.options.socket.clone();
+        let job = tokio::spawn(async move {
+            let own = Client::connect(&socket).await.ok();
+            let client = own.as_ref().map_or(&*client, |(own, _)| own);
+            let read = needs::scan_whole(client, &bot).await;
+            woken.notify_one();
+            read
+        });
+        self.asks_reading = Some(AsksReading { job, again: false });
+    }
+
+    /// [`App::asks_bring`]'s read, once in: its questions pinned, the
+    /// cards it drew settled where they stand. Read short, it is read
+    /// again at the next look. Whether it came.
+    async fn asks_in(&mut self) -> bool {
+        let Some(mut reading) = (self.asks_reading).take_if(|reading| reading.job.is_finished())
+        else {
+            return false;
+        };
+        match (&mut reading.job).await {
+            Ok(Some((read, settled))) => self.take_asks(read, settled),
+            _ => self.own_asks_unread = true,
+        }
+        if reading.again {
+            self.asks_bring(false);
+        }
+        true
     }
 
     /// The reactions on the replies the window knows, read again: one put
@@ -29541,39 +29597,12 @@ struct History {
     older: Option<i64>,
     /// What the nodes hold, read already, or to be read as they draw.
     page: Option<PageRead>,
-    /// The questions its relations hold open, however far back, pinned
-    /// with the page, before the window first paints; and where those
-    /// they settle stand, for the cards drawn before a reconnect. Read
-    /// afresh each time, as a watch lists again once it is cut.
-    asks: Option<(needs::Read, needs::Settled)>,
 }
 
 /// The nodes of `bot`'s items after `after`: on attach the newest page;
 /// on reconnecting (`every`), every page back to the last node the window
-/// drew, so nothing missed is skipped; with where its questions stand
-/// ([`needs::scan_whole`]) unless it is a side chat, which asks nothing.
-/// None when the daemon did not say.
-async fn read_since(
-    client: &Client,
-    bot: &str,
-    after: i64,
-    every: bool,
-    side: bool,
-) -> Option<History> {
-    let asks = async {
-        match side {
-            true => None,
-            false => needs::scan_whole(client, bot).await,
-        }
-    };
-    let (history, asks) = tokio::join!(read_nodes(client, bot, after, every), asks);
-    let mut history = history?;
-    history.asks = asks;
-    Some(history)
-}
-
-/// The nodes and turns [`read_since`] reads.
-async fn read_nodes(client: &Client, bot: &str, after: i64, every: bool) -> Option<History> {
+/// drew, so nothing missed is skipped. None when the daemon did not say.
+async fn read_since(client: &Client, bot: &str, after: i64, every: bool) -> Option<History> {
     let mut nodes: Vec<i64> = Vec::new();
     let mut turns: HashMap<i64, i64> = HashMap::new();
     let mut older;
@@ -29606,7 +29635,6 @@ async fn read_nodes(client: &Client, bot: &str, after: i64, every: bool) -> Opti
         turns,
         older,
         page: None,
-        asks: None,
     })
 }
 
@@ -29743,8 +29771,7 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         .request("inspect", json!({"bot": asked.bot}))
         .await
         .map_err(|e| e.to_string())?;
-    let side = asked.options.side.is_some();
-    let history = read_conversation(&client, &asked.bot, asked.after, asked.after > 0, side).await;
+    let history = read_conversation(&client, &asked.bot, asked.after, asked.after > 0).await;
     let waiting = read_waiting(&client, &asked.bot, &asked.staged).await;
     // Each answer held in line that is gone from it says, by its own row,
     // whether a turn took it in or it ended unread.
@@ -37536,6 +37563,7 @@ mod tests {
         assert_eq!(app.asks.len(), 1);
         app.seen_node = 4;
         app.history_after(4).await;
+        asks_read(&mut app).await;
         assert_eq!(
             app.settled.get(&asks::id(1, "c1")),
             Some(&asks::State::Withdrawn("moot".into()))
@@ -37577,6 +37605,7 @@ mod tests {
             .insert(asks::id(1, "c1"), asks::State::Withdrawn("moot".into()));
         app.seen_node = 5;
         app.history_after(5).await;
+        asks_read(&mut app).await;
         assert_eq!(
             app.settled.get(&asks::id(1, "c1")),
             Some(&asks::State::Answered("Yes".into()))
@@ -46292,11 +46321,13 @@ mod tests {
         app.bot = "shop.lead".into();
         app.width = 80;
         app.history().await;
+        asks_read(&mut app).await;
         assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("ask:4/c1"));
         // Answered elsewhere while away; read again only from past it.
         away.store(true, std::sync::atomic::Ordering::SeqCst);
         let after = app.seen_node + 100;
         app.history_since(after, true).await;
+        asks_read(&mut app).await;
         assert!(app.asks.is_empty());
         let rows = drawn(&mut app);
         assert!(rows.contains(&"┃ Answered · Now".to_owned()), "{rows:?}");
@@ -48630,6 +48661,15 @@ mod tests {
     }
 
     /// An ask's arguments: `question`, with two options.
+    /// The window's own questions, read beside it ([`App::asks_bring`]),
+    /// taken in once read, as its loop takes them.
+    async fn asks_read(app: &mut App) {
+        while app.asks_reading.is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            app.asks_in().await;
+        }
+    }
+
     fn two_options(question: &str) -> Value {
         json!({"question": question, "why": "w",
             "options": [{"label": "Now", "explanation": "e"},
@@ -48854,6 +48894,7 @@ mod tests {
         let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
         app.draw(&mut terminal).unwrap();
         app.history().await;
+        asks_read(&mut app).await;
         app.draw(&mut terminal).unwrap();
         (app, terminal, reads, tell)
     }
@@ -48869,8 +48910,8 @@ mod tests {
                 .filter(|row| row.as_str() == "? Ship it?")
                 .count()
         };
-        // Its relations hold it open: the composer answers it before the
-        // window first paints, its card not drawn yet.
+        // Its relations hold it open: the composer answers it once they
+        // are read beside the window, its card not drawn yet.
         assert_eq!(cards(&mut app), 0);
         assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("ask:1/c1"));
         let first = reads.lock().unwrap().len();
@@ -48896,8 +48937,8 @@ mod tests {
     }
 
     /// A window's own questions open, one asked past the newest 200 items
-    /// and one among them, are pinned together before it first paints,
-    /// with no store follow to tell of the older; one answered stays shut.
+    /// and one among them, are pinned together once read beside it, with
+    /// no store follow to tell of the older; one answered stays shut.
     #[tokio::test]
     async fn own_questions_however_far_back_are_pinned_together_on_attach() {
         let said = |text: String| {
@@ -48941,6 +48982,11 @@ mod tests {
         let mut app = app(client);
         app.bot = "shop.lead".into();
         app.history().await;
+        // Nothing waits on them: the page is drawn first, with the one
+        // it holds.
+        let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
+        assert_eq!(pinned, ["ask:301/c2"]);
+        asks_read(&mut app).await;
         let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(pinned, ["ask:1/c1", "ask:301/c2"]);
         assert_eq!(app.asks[0].node, Some(3));
@@ -48991,6 +49037,7 @@ mod tests {
         let mut app = app(client);
         app.bot = "shop.lead".into();
         app.history().await;
+        asks_read(&mut app).await;
         let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(pinned, ["ask:301/c2"]);
         // One drawn says nothing new; one not drawn is read with the rest.
@@ -48998,7 +49045,8 @@ mod tests {
         assert!(!app.own_asks_unread);
         backfilled.store(true, std::sync::atomic::Ordering::SeqCst);
         app.related(&json!({"kind": asks::OPENED, "node": 1, "call_id": "c1", "at": 1}));
-        app.reread_own_asks().await;
+        app.reread_own_asks();
+        asks_read(&mut app).await;
         let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(pinned, ["ask:1/c1", "ask:301/c2"]);
         assert!(!app.own_asks_unread);
@@ -49014,7 +49062,8 @@ mod tests {
         assert_eq!(pinned, ["ask:301/c2"]);
         app.answer_left_line(9, false);
         assert!(app.own_asks_unread);
-        app.reread_own_asks().await;
+        app.reread_own_asks();
+        asks_read(&mut app).await;
         let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(pinned, ["ask:1/c1", "ask:301/c2"]);
         // Two such of one call's ID, of two turns, each answered: one

@@ -6079,6 +6079,25 @@ async fn scan_all(socket: PathBuf, mut asked: Asked, told: Feeder) {
         while let Ok(next) = asked.try_recv() {
             batch.push(next);
         }
+        // Those at work first, each by its own relations, as the sky opens
+        // once theirs are in: a read of the whole store's would hold it.
+        let (working, resting): (Vec<_>, Vec<_>) = batch.into_iter().partition(|(.., ran)| *ran);
+        for (bot, turn, ran) in working {
+            let seen = match &connected {
+                Some((client, _)) => crate::needs::scan(client, &bot).await,
+                None => None,
+            };
+            if told
+                .send(Feed::Asked(bot, turn, seen.map(Box::new), ran))
+                .is_err()
+            {
+                return;
+            }
+        }
+        let batch = resting;
+        if batch.is_empty() {
+            continue;
+        }
         let mut read: HashMap<String, Option<crate::needs::Read>> = match &connected {
             None => HashMap::new(),
             Some((client, _)) if batch.len() == 1 => {
