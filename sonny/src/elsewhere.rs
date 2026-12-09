@@ -378,7 +378,10 @@ impl Elsewhere {
     #[cfg(test)]
     pub fn hear_reported(&self, agent: &str, fresh: bool) {
         let agent = agent.to_owned();
-        self.reported.lock().unwrap().push(Reported { agent, fresh });
+        self.reported
+            .lock()
+            .unwrap()
+            .push(Reported { agent, fresh });
     }
 
     /// One that tells what `told` sends, for tests.
@@ -743,7 +746,10 @@ pub fn report(store: &Path, agent: &str, fresh: bool) {
     // What needs the person comes first: once it has, the window reads
     // what this says before writing to it again.
     let mut first = String::new();
-    if std::io::BufReader::new(&stream).read_line(&mut first).is_err() {
+    if std::io::BufReader::new(&stream)
+        .read_line(&mut first)
+        .is_err()
+    {
         return;
     }
     let line = Line::Reported(Reported {

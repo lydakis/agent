@@ -13355,7 +13355,7 @@ impl App {
         // Sonny it is drawn in shows the agent there instead, this one
         // kept to go back to.
         if !self.room_beside() {
-            return embed::open_here(bot, land);
+            return embed::open_here(bot, land, turn);
         }
         let name = (self.tasks.values().flatten())
             .find(|task| task.bot == bot)
@@ -16309,7 +16309,8 @@ impl App {
             self.short_read.set(true);
         }
         if event["bot"] == self.bot.as_str()
-            && let (Some(turn), Some(node)) = (event["turn"].as_i64(), event["data"]["node"].as_i64())
+            && let (Some(turn), Some(node)) =
+                (event["turn"].as_i64(), event["data"]["node"].as_i64())
         {
             self.turn_began(turn, node);
         }
@@ -24213,7 +24214,10 @@ impl App {
     fn land_tick(&mut self) {
         // What it needs is known once what the window opened without is in.
         if self.opened.is_some()
-            && matches!(self.landing, Some(Landing::Needs { .. } | Landing::Turn(..)))
+            && matches!(
+                self.landing,
+                Some(Landing::Needs { .. } | Landing::Turn(..))
+            )
         {
             return;
         }
@@ -24303,18 +24307,11 @@ impl App {
     fn land_turn(&mut self, turn: i64, mut searched: Vec<u64>) {
         self.landing = Some(Landing::Turn(turn, searched.clone()));
         self.flush();
-        // Its rows run from its first node to the next turn's.
-        if let Some(from) = self.turn_starts.get(&turn).copied() {
-            let to = (self.turn_starts.range(turn + 1..).next()).map_or(i64::MAX, |(_, at)| *at);
-            if let Some(tag) = self.screen.first_end_in(from..to) {
-                self.landing = None;
-                self.screen.show_tagged(tag, 2);
-                return;
-            }
-        }
         if self.again.is_some() {
             return;
         }
+        // A page let go that holds some of it, its start perhaps: drawn
+        // again first, each once.
         if let Some(page) = (self.pages.iter())
             .filter(|(id, _)| self.screen.let_go_page(**id) && !searched.contains(*id))
             .find(|(_, paged)| paged.turns.values().any(|at| *at == turn))
@@ -24325,13 +24322,30 @@ impl App {
             self.landing = Some(Landing::Turn(turn, searched));
             return;
         }
-        let past = (self.first_turn).is_some_and(|first| first < turn);
-        if self.older.is_some() && !past && !self.screen.trimmed() {
+        // Its start is read once an earlier turn is, or nothing older is
+        // left to read: until then, older pages are, though some of it is
+        // drawn already.
+        let begun = self.turn_starts.range(..turn).next().is_some()
+            || self.older.is_none()
+            || self.screen.trimmed();
+        if !begun {
             self.older();
             return;
         }
+        // Its rows run from its first node to the next turn's.
+        if let Some(from) = self.turn_starts.get(&turn).copied() {
+            let to = (self.turn_starts.range(turn + 1..).next()).map_or(i64::MAX, |(_, at)| *at);
+            if let Some(tag) = self.screen.first_end_in(from..to) {
+                self.landing = None;
+                self.screen.show_tagged(tag, 2);
+                return;
+            }
+        }
         self.landing = None;
-        self.notice = Some(format!("{}/{turn} is no longer in the conversation", self.bot));
+        self.notice = Some(format!(
+            "{}/{turn} is no longer in the conversation",
+            self.bot
+        ));
     }
 
     /// `turn`, which began at `node`: where a landing on it looks.
@@ -25535,7 +25549,7 @@ impl App {
         // were away. A main window tells it as it goes, waiting for it.
         if self.options.embedded {
             crate::away::here(Some(&bot));
-            embed::open_here(&bot, std::mem::take(&mut self.land_after));
+            embed::open_here(&bot, std::mem::take(&mut self.land_after), None);
             // The window it opens in is another program's, the one this is
             // drawn in: what was typed meanwhile reaches neither agent.
             self.typed_ahead.clear();
@@ -25586,7 +25600,7 @@ impl App {
         let Some(pane) = &self.pane else {
             return;
         };
-        let Some((bot, land)) = (pane.program.as_ref())
+        let Some((bot, land, turn)) = (pane.program.as_ref())
             .filter(|_| pane.agent.is_some())
             .and_then(embed::Embedded::opened)
         else {
@@ -25599,9 +25613,13 @@ impl App {
             if land {
                 self.land_needs();
             }
+            if let Some(turn) = turn {
+                self.landing = Some(Landing::Turn(turn, Vec::new()));
+                self.land_tick();
+            }
             return;
         }
-        self.open_task(&bot, land);
+        self.open_task_at(&bot, land, turn);
     }
 
     /// Drawn in another's pane, that one told when this window comes to
@@ -47024,7 +47042,8 @@ mod tests {
     /// older than the window drew, as a question's card is.
     #[tokio::test]
     async fn a_turn_a_report_names_is_read_back_to_and_brought_into_view() {
-        let (mut app, mut terminal, _reads, _tell) = asked_past_the_replay(Default::default()).await;
+        let (mut app, mut terminal, _reads, _tell) =
+            asked_past_the_replay(Default::default()).await;
         assert!(drawn_at(&terminal, "worked on 50").is_none());
         app.open_turn("shop.lead/50");
         for _ in 0..200 {
@@ -47053,6 +47072,63 @@ mod tests {
             app.notice.as_deref(),
             Some("shop.lead/0 is no longer in the conversation")
         );
+    }
+
+    /// A turn whose start is older than the window drew, its tail drawn
+    /// already, is read back to its start before it is brought into view.
+    #[tokio::test]
+    async fn a_long_turn_partly_drawn_is_read_back_to_its_start() {
+        // Turn 40 runs from node 40 to node 250; the window draws the
+        // newest 200 nodes, its tail only.
+        let history: Vec<(i64, i64, Value)> = (1..=300)
+            .rev()
+            .map(|node| {
+                let turn = if (40..=250).contains(&node) { 40 } else { node };
+                let text = format!("worked on {node}");
+                (
+                    node,
+                    turn,
+                    json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]}),
+                )
+            })
+            .collect();
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => {
+                let from = asked["from"].as_i64().unwrap_or(i64::MAX);
+                let limit = asked["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                let older: Vec<&(i64, i64, Value)> = (history.iter())
+                    .filter(|(node, ..)| *node <= from)
+                    .collect();
+                let nodes: Vec<Value> = (older.iter().take(limit))
+                    .map(|(node, turn, _)| json!({"node": node, "turn": turn}))
+                    .collect();
+                json!({"nodes": nodes, "next_from": older.get(limit).map(|(node, ..)| node)})
+            }
+            _ => history_read(&history, asked).unwrap_or_else(|| json!({})),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        app.history().await;
+        app.draw(&mut terminal).unwrap();
+        assert!(app.turn_starts.get(&40).is_some_and(|start| *start > 40));
+        app.open_turn("shop.lead/40");
+        for _ in 0..400 {
+            if app.landing.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.older_came().await;
+            app.land_tick();
+        }
+        assert!(app.landing.is_none());
+        assert_eq!(app.notice, None);
+        assert_eq!(app.turn_starts.get(&40), Some(&40));
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "worked on 40").is_some());
     }
 
     /// A turn of an agent no longer there is said, and nothing opens.

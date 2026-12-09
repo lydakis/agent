@@ -74,6 +74,10 @@ pub struct View {
     /// The foot: what `y` copied.
     notice: Option<String>,
     done: Arc<Mutex<Vec<Read>>>,
+    /// A read is under way; another was asked meanwhile. One at a time, so
+    /// an older read never lands over a newer one.
+    reading: bool,
+    wanted: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -100,12 +104,19 @@ impl View {
             finding: None,
             notice: None,
             done: Arc::new(Mutex::new(Vec::new())),
+            reading: false,
+            wanted: false,
             wake,
         }
     }
 
     /// Read the reports again, as one came: off the screen thread.
     pub fn again(&mut self) {
+        if self.reading {
+            self.wanted = true;
+            return;
+        }
+        self.reading = true;
         let (store, done, wake) = (self.store.clone(), self.done.clone(), self.wake.clone());
         std::thread::spawn(move || {
             let read = crate::problems::read(&store);
@@ -119,7 +130,11 @@ impl View {
         let done: Vec<Read> = std::mem::take(&mut *lock(&self.done));
         let any = !done.is_empty();
         for read in done {
+            self.reading = false;
             self.landed(read);
+        }
+        if any && std::mem::take(&mut self.wanted) {
+            self.again();
         }
         any
     }
@@ -265,7 +280,11 @@ impl View {
     pub fn field(&self) -> Option<crate::find::Field> {
         let find = self.finding.as_ref()?;
         let left = self.shown(Section::New).len() + self.shown(Section::Earlier).len();
-        Some(crate::find::Field::rows(&find.query, left, self.reports.len()))
+        Some(crate::find::Field::rows(
+            &find.query,
+            left,
+            self.reports.len(),
+        ))
     }
 
     /// Words pasted while finding, as if typed: whether a find took them.
@@ -319,7 +338,9 @@ impl View {
             };
         }
         let items = self.items();
-        let at = self.pick.and_then(|pick| items.iter().position(|item| *item == pick));
+        let at = self
+            .pick
+            .and_then(|pick| items.iter().position(|item| *item == pick));
         match key.code {
             KeyCode::Esc => Key::Close,
             KeyCode::Up | KeyCode::Down | KeyCode::Char('k' | 'j') => {
@@ -521,7 +542,10 @@ impl View {
     /// `aged`; whole and with its turn and versions where `picked`.
     fn row(&self, card: &mut Card, at: usize, width: usize, aged: bool, picked: bool, now: i64) {
         let report = &self.reports[at];
-        let ago = format!("{} ago", crate::board_view::age((now - report.last_ms) / 1000));
+        let ago = format!(
+            "{} ago",
+            crate::board_view::age((now - report.last_ms) / 1000)
+        );
         let mut right = vec![Span::raw(report.agent.clone()).fg(Color::Blue)];
         if aged {
             right.push(Span::raw(format!(" · {ago}")).dim());
@@ -538,8 +562,12 @@ impl View {
         let gap = width.saturating_sub(first.width() + right_width + 1).max(2);
         let row = card.lines.len();
         let from = (first.width() + gap) as u16;
-        card.agents
-            .push((row, from, from + report.agent.width() as u16, report.agent.clone()));
+        card.agents.push((
+            row,
+            from,
+            from + report.agent.width() as u16,
+            report.agent.clone(),
+        ));
         let mut spans = vec![Span::raw(first), Span::raw(" ".repeat(gap))];
         spans.extend(right);
         let mut lines = vec![Line::from(spans)];
@@ -554,15 +582,15 @@ impl View {
         card.lines.extend(lines);
         if report.count > 1 {
             let first = crate::board_view::age((now - report.first_ms) / 1000);
-            card.lines.push(
-                Line::from(format!("  └ {} times, first {first} ago", report.count)).dim(),
-            );
+            card.lines
+                .push(Line::from(format!("  └ {} times, first {first} ago", report.count)).dim());
         }
         if !picked {
             return;
         }
         let row = card.lines.len();
-        card.turns.push((row, 4, 4 + report.turn.width() as u16, report.turn.clone()));
+        card.turns
+            .push((row, 4, 4 + report.turn.width() as u16, report.turn.clone()));
         let mut turn = vec![
             Span::raw("  └ "),
             Span::raw(report.turn.clone()).fg(Color::Blue),
@@ -654,7 +682,9 @@ fn cut_at_word(text: &str, room: usize) -> String {
 
 /// `text` split where the first row of `room` ends, at a word.
 fn split_at_word(text: &str, room: usize) -> (String, String) {
-    let first = wrap(text, room).into_iter().next().unwrap_or_default();
+    // One space between words, so the first row is where the text starts.
+    let text = one_line(text);
+    let first = wrap(&text, room).into_iter().next().unwrap_or_default();
     let rest = text[first.len()..].trim_start().to_owned();
     (first, rest)
 }
@@ -678,12 +708,15 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         }
         let mut word = word.to_owned();
         while word.width() > width {
-            let mut head = String::new();
+            // Each row takes a character at least, however wide.
+            let (mut head, mut wide) = (String::new(), 0);
             for c in word.chars() {
-                if (head.clone() + &c.to_string()).width() > width {
+                let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                if !head.is_empty() && wide + w > width {
                     break;
                 }
                 head.push(c);
+                wide += w;
             }
             word = word[head.len()..].to_owned();
             rows.push(head);
@@ -726,7 +759,10 @@ pub(crate) mod tests {
         std::fs::write(crate::problems::file(&store), text).unwrap();
         let seen: Vec<(String, String, i64)> = (seen.iter())
             .map(|(agent, problem)| {
-                let (_, _, ago, _) = lines.iter().find(|l| l.0 == *agent && l.1 == *problem).unwrap();
+                let (_, _, ago, _) = lines
+                    .iter()
+                    .find(|l| l.0 == *agent && l.1 == *problem)
+                    .unwrap();
                 (agent.to_string(), problem.to_string(), NOW - ago * MIN)
             })
             .collect();
@@ -747,7 +783,12 @@ pub(crate) mod tests {
 
     pub fn text(lines: &[Line]) -> Vec<String> {
         (lines.iter())
-            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
             .map(|line| line.trim_end().to_owned())
             .collect()
     }
@@ -792,21 +833,38 @@ pub(crate) mod tests {
         let (reports, _) = crate::problems::read(&store).unwrap();
         // Seen an hour before it last came: new again.
         let tree = reports.iter().find(|r| r.agent == "tally.halves").unwrap();
-        crate::problems::see(&store, &[(tree.agent.clone(), tree.problem.clone(), tree.last_ms - 60 * MIN)])
-            .unwrap();
+        crate::problems::see(
+            &store,
+            &[(
+                tree.agent.clone(),
+                tree.problem.clone(),
+                tree.last_ms - 60 * MIN,
+            )],
+        )
+        .unwrap();
         let view = opened(&store);
         let card = text(&view.card(60, NOW).lines);
         assert_eq!(card[0], "every project · 3 new · 1 earlier");
         assert_eq!(card[2], "New · 3");
-        let order: Vec<usize> = view.new.iter().map(|at| view.reports[*at].agent.len()).collect();
+        let order: Vec<usize> = view
+            .new
+            .iter()
+            .map(|at| view.reports[*at].agent.len())
+            .collect();
         assert_eq!(
-            view.new.iter().map(|at| view.reports[*at].agent.as_str()).collect::<Vec<_>>(),
+            view.new
+                .iter()
+                .map(|at| view.reports[*at].agent.as_str())
+                .collect::<Vec<_>>(),
             ["shop.fix", "tally.halves", "books.audit"],
             "{order:?}"
         );
         assert_eq!(card.last().unwrap(), "Earlier · 1 ▸");
         // Folded, its rows are not laid out.
-        assert!(!card.iter().any(|line| line.contains("gh sign-in")), "{card:#?}");
+        assert!(
+            !card.iter().any(|line| line.contains("gh sign-in")),
+            "{card:#?}"
+        );
     }
 
     #[test]
@@ -866,20 +924,31 @@ pub(crate) mod tests {
     fn enter_opens_the_picked_reports_turn_and_on_earlier_unfolds_it() {
         let store = store(&three(), &[("shop.lead", "The gh sign-in is refused")]);
         let mut view = opened(&store);
-        assert_eq!(press(&mut view, KeyCode::Enter), Key::Open("shop.fix/40".into()));
+        assert_eq!(
+            press(&mut view, KeyCode::Enter),
+            Key::Open("shop.fix/40".into())
+        );
         for _ in 0..3 {
             press(&mut view, KeyCode::Down);
         }
         assert_eq!(view.pick, Some(Pick::Heading(Section::Earlier)));
         assert_eq!(press(&mut view, KeyCode::Enter), Key::Stay);
-        assert!(text(&view.card(60, NOW).lines).last().unwrap().contains("gh sign-in"));
+        assert!(
+            text(&view.card(60, NOW).lines)
+                .last()
+                .unwrap()
+                .contains("gh sign-in")
+        );
         // ← from its row folds it, the pick on its heading.
         press(&mut view, KeyCode::Down);
         assert!(!view.left_ends());
         press(&mut view, KeyCode::Left);
         assert_eq!(view.pick, Some(Pick::Heading(Section::Earlier)));
         assert!(view.left_ends());
-        assert_eq!(text(&view.card(60, NOW).lines).last().unwrap(), "Earlier · 1 ▸");
+        assert_eq!(
+            text(&view.card(60, NOW).lines).last().unwrap(),
+            "Earlier · 1 ▸"
+        );
     }
 
     #[test]
@@ -889,12 +958,30 @@ pub(crate) mod tests {
         view.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
         view.paste("shop");
         let card = text(&view.card(60, NOW).lines);
-        assert!(card.iter().any(|l| l.starts_with("The gh sign-in")), "{card:#?}");
-        assert!(!card.iter().any(|l| l.contains("tally.halves")), "{card:#?}");
+        assert!(
+            card.iter().any(|l| l.starts_with("The gh sign-in")),
+            "{card:#?}"
+        );
+        assert!(
+            !card.iter().any(|l| l.contains("tally.halves")),
+            "{card:#?}"
+        );
         assert_eq!(view.field().unwrap().said, "2 of 4");
         press(&mut view, KeyCode::Esc);
         assert!(!view.finding());
-        assert_eq!(text(&view.card(60, NOW).lines).last().unwrap(), "Earlier · 1 ▸");
+        assert_eq!(
+            text(&view.card(60, NOW).lines).last().unwrap(),
+            "Earlier · 1 ▸"
+        );
+    }
+
+    #[test]
+    fn a_character_wider_than_the_row_still_takes_a_row_of_its_own() {
+        assert_eq!(wrap("界界 a", 1), ["界", "界", "a"]);
+        assert_eq!(
+            split_at_word("web  fetch\nfailed", 9),
+            ("web fetch".into(), "failed".into())
+        );
     }
 
     #[test]
@@ -935,14 +1022,25 @@ pub(crate) mod tests {
         let card = view.card(60, NOW);
         let reversed = |line: &Line| {
             (line.spans.iter())
-                .filter(|s| s.style.add_modifier.contains(ratatui::style::Modifier::REVERSED))
+                .filter(|s| {
+                    s.style
+                        .add_modifier
+                        .contains(ratatui::style::Modifier::REVERSED)
+                })
                 .map(|s| s.content.as_ref())
                 .collect::<String>()
         };
-        assert_eq!(reversed(&card.lines[3]), "web_fetch returned nothing and no error   shop.fix · 4m ago ");
+        assert_eq!(
+            reversed(&card.lines[3]),
+            "web_fetch returned nothing and no error   shop.fix · 4m ago "
+        );
         assert_eq!(reversed(&card.lines[4]), "for three pages ");
         assert_eq!(reversed(&card.lines[5]), "");
-        assert!(card.lines[3].spans.iter().all(|s| !s.style.add_modifier.contains(ratatui::style::Modifier::BOLD)));
+        assert!(card.lines[3].spans.iter().all(|s| {
+            !s.style
+                .add_modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        }));
         // The name and the turn open, where they are drawn.
         assert_eq!(card.agents[0], (3, 42, 50, "shop.fix".to_owned()));
         assert_eq!(card.turns, [(5, 4, 15, "shop.fix/40".to_owned())]);
@@ -973,8 +1071,11 @@ pub(crate) mod tests {
         let picked = view.pick;
         let file = crate::problems::file(&store);
         let mut text = std::fs::read_to_string(&file).unwrap();
-        text.push_str(&json!({"first_ms": NOW, "last_ms": NOW, "count": 1, "agent": "calc.neg",
-            "turn": "calc.neg/9", "sonny": "0.12.8", "model": null, "problem": "No disk"}).to_string());
+        text.push_str(
+            &json!({"first_ms": NOW, "last_ms": NOW, "count": 1, "agent": "calc.neg",
+            "turn": "calc.neg/9", "sonny": "0.12.8", "model": null, "problem": "No disk"})
+            .to_string(),
+        );
         std::fs::write(&file, text + "\n").unwrap();
         view.again();
         let at = Instant::now();
@@ -985,5 +1086,24 @@ pub(crate) mod tests {
         assert_eq!(view.pick, picked);
         assert_eq!(view.reports[view.new[0]].agent, "calc.neg");
         assert_eq!(view.new.len(), 4);
+    }
+
+    #[test]
+    fn reads_asked_while_one_is_under_way_wait_for_it_and_run_once() {
+        let store = store(&three(), &[]);
+        let mut view = opened(&store);
+        view.again();
+        view.again();
+        view.again();
+        assert!(view.reading && view.wanted);
+        let (at, mut landed) = (Instant::now(), 0);
+        while view.reading {
+            assert!(at.elapsed().as_secs() < 5);
+            landed += usize::from(view.drain());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The first, then the one asked meanwhile, after it.
+        assert_eq!(landed, 2);
+        assert!(!view.wanted);
     }
 }
