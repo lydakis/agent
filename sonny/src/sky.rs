@@ -37,8 +37,6 @@ use unicode_width::UnicodeWidthStr;
 /// Past turns' events read for who talked to whom.
 const PAST: &[&str] = &["accepted", "steered", "turn_finished"];
 
-/// How often a first sky keeps what it has read so far while it reads on.
-const KEEP_EVERY: Duration = Duration::from_secs(2);
 /// Live events: who is made, who talks, works, calls and posts.
 const LIVE: &[&str] = &[
     "created",
@@ -218,17 +216,14 @@ const MODEL_HUES: [Color; 8] = [
 ];
 
 /// An agent whose questions are to be read: the turn that ended unsure
-/// of them, what was read of it before, to go on from, and whether its
-/// turn ran as it was asked for.
-type Scan = (String, Option<i64>, Option<crate::needs::Seen>, bool);
+/// of them, and whether its turn ran as it was asked for.
+type Scan = (String, Option<i64>, bool);
 
 /// What each agent waiting for its questions to be read was last asked
 /// with: an agent asked again before its read begins is read once, as of
 /// its newest ask, so what waits is one ask an agent however often its
 /// turns end.
-type Asks = std::sync::Arc<
-    std::sync::Mutex<HashMap<String, (Option<i64>, Option<crate::needs::Seen>, bool)>>,
->;
+type Asks = std::sync::Arc<std::sync::Mutex<HashMap<String, (Option<i64>, bool)>>>;
 
 /// Where the view asks for agents' questions to be read: the agents, each
 /// named once while its ask waits, in the order first asked.
@@ -257,9 +252,9 @@ fn scans() -> (Scans, Asked) {
 impl Scans {
     /// Ask for `scan`'s agent to be read, in place of its ask still
     /// waiting; an error once the reads are gone.
-    fn send(&self, (bot, turn, was, ran): Scan) -> Result<(), mpsc::error::SendError<String>> {
+    fn send(&self, (bot, turn, ran): Scan) -> Result<(), mpsc::error::SendError<String>> {
         let mut asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
-        if asks.insert(bot.clone(), (turn, was, ran)).is_none()
+        if asks.insert(bot.clone(), (turn, ran)).is_none()
             && let Err(gone) = self.names.send(bot)
         {
             asks.remove(&gone.0);
@@ -279,7 +274,6 @@ impl Asked {
         }
     }
 
-    #[cfg(test)]
     fn try_recv(&mut self) -> Result<Scan, mpsc::error::TryRecvError> {
         loop {
             let bot = self.names.try_recv()?;
@@ -291,8 +285,8 @@ impl Asked {
 
     fn take(&self, bot: String) -> Option<Scan> {
         let mut asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
-        let (turn, was, ran) = asks.remove(&bot)?;
-        Some((bot, turn, was, ran))
+        let (turn, ran) = asks.remove(&bot)?;
+        Some((bot, turn, ran))
     }
 }
 
@@ -408,12 +402,13 @@ enum Feed {
     /// Where to ask for an agent's questions to be read, with the turn
     /// that ended unsure of them.
     Scans(Scans),
-    /// An agent's history read for its questions: none when it could not
-    /// be; and whether its turn ran as the read was asked for.
-    Asked(String, Option<Box<crate::needs::Read>>, bool),
-    /// What windows and skies before read of each agent's questions, as
-    /// of the turn it last ended, and the daemon they were read from.
-    Kept(Option<String>, HashMap<String, (i64, crate::needs::Seen)>),
+    /// An agent's questions read, as of the turn it was asked for: none
+    /// when they could not be; and whether its turn ran as the read was
+    /// asked for.
+    Asked(String, Option<i64>, Option<Box<crate::needs::Read>>, bool),
+    /// The daemon the sky reads, by its store's identity: who told whom
+    /// is kept for it.
+    Daemon(Option<String>),
     /// Who told whom in the past the sky before read: only the past since
     /// is read.
     Talked(Talked),
@@ -764,17 +759,11 @@ pub struct View {
     /// showing as its read lands, the footer counting what is left
     /// (George, 11-14).
     filling: HashSet<String>,
-    /// When what was read was last kept while `filling`: each read is
-    /// kept as it comes, at most every `KEEP_EVERY`, so a sky closed
-    /// halfway leaves the next one less to read.
-    kept_at: Option<Instant>,
     /// Each agent's question as last read, with the turn it had ended
-    /// then: one that has run no turn since is not read again. Kept
-    /// beside the store, once the follow read what was kept there, for
-    /// the daemon it names, when it changed.
+    /// then: one that has run no turn since is not read again.
     kept: HashMap<String, (i64, crate::needs::Seen)>,
+    /// The daemon the sky reads, once the follow says.
     kept_from: Option<Option<String>>,
-    kept_changed: bool,
     paused: bool,
     /// Where the follow reads agents' questions, once it says.
     scans: Option<Scans>,
@@ -1237,10 +1226,8 @@ impl View {
             reread: HashSet::new(),
             asked_stirred: HashMap::new(),
             filling: HashSet::new(),
-            kept_at: None,
             kept: HashMap::new(),
             kept_from: None,
-            kept_changed: false,
             paused: false,
             scans: None,
             legend: false,
@@ -1488,30 +1475,22 @@ impl View {
                             // Closed since its last turn, by itself or its
                             // lead: done, no question of its is open,
                             // whatever its history holds, so it is not read.
-                            let seen = crate::needs::Seen {
-                                turn: agent.ended,
-                                ..Default::default()
-                            };
-                            known.push((name, seen));
+                            known.push((name, crate::needs::Seen::default()));
                         } else if let Some(scans) = &self.scans {
                             // At rest, read as of the turn it ended.
                             let (ran, turn) = match agent.running {
                                 Some(_) => (true, None),
                                 None => (false, agent.ended),
                             };
-                            match self.kept.get(&name).map(|(_, seen)| seen.clone()) {
-                                // Idle and never read, as every agent on a
-                                // store's first sky: the sky shows without
-                                // it. One at work is waited for, as before.
-                                None if !ran => {
-                                    (self.asked_stirred.entry(name.clone()))
-                                        .or_insert(agent.waits.stirred(&name));
-                                    never.push((name, turn));
-                                }
-                                was => {
-                                    (self.asked_stirred.entry(name.clone()))
-                                        .or_insert(agent.waits.stirred(&name));
-                                    if scans.send((name.clone(), turn, was, ran)).is_ok() {
+                            (self.asked_stirred.entry(name.clone()))
+                                .or_insert(agent.waits.stirred(&name));
+                            match self.kept.contains_key(&name) || ran {
+                                // Idle and never read, as every agent as
+                                // the sky opens: the sky shows without it.
+                                // One at work is waited for.
+                                false => never.push((name, turn)),
+                                true => {
+                                    if scans.send((name.clone(), turn, ran)).is_ok() {
                                         self.unread.insert(name);
                                     }
                                 }
@@ -1520,7 +1499,7 @@ impl View {
                     }
                     if let Some(scans) = &self.scans {
                         for (name, turn) in never {
-                            if scans.send((name.clone(), turn, None, false)).is_ok() {
+                            if scans.send((name.clone(), turn, false)).is_ok() {
                                 self.filling.insert(name);
                             }
                         }
@@ -1532,7 +1511,7 @@ impl View {
                 Feed::Scans(scans) => self.scans = Some(scans),
                 // Read as of when it was asked: what an event since left
                 // unsure is read again when its turn ends.
-                Feed::Asked(name, Some(seen), ran) => {
+                Feed::Asked(name, turn, Some(seen), ran) => {
                     // An answer came or went in its line since the read was
                     // asked for: what was read is older, and read again.
                     let asked = self.asked_stirred.remove(&name);
@@ -1544,8 +1523,7 @@ impl View {
                     {
                         let ran = agent.running.is_some();
                         let turn = agent.ended.filter(|_| !ran);
-                        let was = self.kept.get(&name).map(|(_, seen)| seen.clone());
-                        if scans.send((name.clone(), turn, was, ran)).is_ok() {
+                        if scans.send((name.clone(), turn, ran)).is_ok() {
                             self.asked_stirred.insert(name, stirred);
                             continue;
                         }
@@ -1559,9 +1537,7 @@ impl View {
                         if agent.running.is_some() {
                             self.reread.insert(name.clone());
                         } else if let Some(scans) = &self.scans
-                            && scans
-                                .send((name.clone(), agent.ended, Some(seen.seen.clone()), false))
-                                .is_ok()
+                            && scans.send((name.clone(), agent.ended, false)).is_ok()
                         {
                             let stirred = agent.waits.stirred(&name);
                             self.asked_stirred.insert(name, stirred);
@@ -1575,27 +1551,21 @@ impl View {
                         && let Some(at) = self.agent(&name)
                         && let agent = &self.agents[at]
                         && agent.running.is_none()
-                        && let Some(turn) = seen.turn.filter(|turn| agent.ended == Some(*turn))
+                        && let Some(turn) = turn.filter(|turn| agent.ended == Some(*turn))
                     {
                         self.kept.insert(name.clone(), (turn, seen.seen.clone()));
-                        self.kept_changed = true;
                     }
                     self.answered(&name, *seen);
                 }
-                Feed::Kept(from, kept) => {
+                Feed::Daemon(from) => {
                     // Another daemon's store numbers its agents' turns
                     // anew: what was read from the one before is no use.
                     if self.kept_from.as_ref().is_some_and(|was| *was != from) {
                         self.kept.clear();
                     }
                     self.kept_from = Some(from);
-                    for (name, read) in kept {
-                        if self.kept.get(&name).is_none_or(|(turn, _)| *turn < read.0) {
-                            self.kept.insert(name, read);
-                        }
-                    }
                 }
-                Feed::Asked(name, None, _) => {
+                Feed::Asked(name, _, None, _) => {
                     self.asked_stirred.remove(&name);
                     self.unread.remove(&name);
                     self.filling.remove(&name);
@@ -1617,11 +1587,10 @@ impl View {
                         }
                         let ran = self.agents[at].running.is_some();
                         for (name, turn) in due {
-                            let was = self.kept.get(&name).map(|(_, seen)| seen.clone());
                             let stirred = self.agents[at].waits.stirred(&name);
                             if let Some(scans) = &self.scans {
                                 self.asked_stirred.entry(name.clone()).or_insert(stirred);
-                                let _ = scans.send((name, turn, was, ran));
+                                let _ = scans.send((name, turn, ran));
                             }
                         }
                     }
@@ -1640,27 +1609,6 @@ impl View {
                 Feed::Ready => (self.live, self.ready) = (true, true),
                 Feed::Down(why) => self.down = Some(why),
             }
-        }
-        // What the opening read, kept for the next sky once it is all in,
-        // and whatever is read again after.
-        if let Some(from) = self
-            .kept_from
-            .as_ref()
-            .filter(|_| self.kept_changed && !self.opening())
-            .filter(|_| {
-                self.filling.is_empty()
-                    || self
-                        .kept_at
-                        .is_none_or(|at| now.duration_since(at) >= KEEP_EVERY)
-            })
-        {
-            let here: HashMap<String, (i64, crate::needs::Seen)> = (self.kept.iter())
-                .filter(|(name, _)| self.agent(name).is_some_and(|at| !self.agents[at].gone))
-                .map(|(name, read)| (name.clone(), read.clone()))
-                .collect();
-            crate::keep_seen(&self.resolved, ".sky", from.as_deref(), &here);
-            self.kept_changed = false;
-            self.kept_at = Some(now);
         }
         // The tape let go of what had not played: the replay starts again
         // from what is left, seated as it was then.
@@ -5884,12 +5832,10 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
     {
         return;
     }
-    // What was read before, so only the agents that ran since are read,
-    // and only the past since.
+    // Who told whom before, so only the past since is read.
     let identity = client.identity().map(str::to_owned);
-    let kept = crate::kept_seen(&store, identity.as_deref());
     let talked = Talked::kept(&store, identity.as_deref());
-    if send.send(Feed::Kept(identity, kept)).is_err() {
+    if send.send(Feed::Daemon(identity)).is_err() {
         return;
     }
     // Agents' questions are read beside the follow, as the view asks: it
@@ -6117,32 +6063,54 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
     }
 }
 
-/// Read each agent's history the view asks for, one at a time and in
-/// the order asked, on a connection of the reads' own: the daemon's
-/// readers stay with the agents at work, and the follow's past, which
-/// fills its connection while it is read, holds up no answer (an answer
-/// with no room closes a connection). One read before goes on from where
-/// it ended. A connection that cannot be made reads nothing: each agent
-/// is told unread.
+/// Read the questions of each agent the view asks for, in the order
+/// asked, on a connection of the reads' own: the daemon's readers stay
+/// with the agents at work, and the follow's past, which fills its
+/// connection while it is read, holds up no answer (an answer with no room
+/// closes a connection). The agents asked for while one read ran are read
+/// together after it ([`crate::needs::scan_all`]), as every agent is when
+/// the sky opens. A connection that cannot be made reads nothing: each
+/// agent is told unread.
 async fn scan_all(socket: PathBuf, mut asked: Asked, told: Feeder) {
     // Its events, unread, kept for as long as the connection is.
     let connected = Client::connect(&socket).await.ok();
-    while let Some((bot, turn, was, ran)) = asked.recv().await {
-        let Some((client, _)) = &connected else {
-            if told.send(Feed::Asked(bot, None, ran)).is_err() {
+    while let Some(first) = asked.recv().await {
+        let mut batch = vec![first];
+        while let Ok(next) = asked.try_recv() {
+            batch.push(next);
+        }
+        let mut read: HashMap<String, Option<crate::needs::Read>> = match &connected {
+            None => HashMap::new(),
+            Some((client, _)) if batch.len() == 1 => {
+                let bot = &batch[0].0;
+                let read = crate::needs::scan(client, bot).await;
+                HashMap::from([(bot.clone(), read)])
+            }
+            Some((client, _)) => {
+                let names: HashSet<&str> = batch.iter().map(|(bot, ..)| bot.as_str()).collect();
+                match crate::needs::scan_all(client, "*", |bot| names.contains(bot)).await {
+                    // Those with none open ask nothing.
+                    Some(read) => (batch.iter())
+                        .map(|(bot, ..)| {
+                            let none = Some(crate::needs::Read {
+                                in_line: Some(Vec::new()),
+                                ..Default::default()
+                            });
+                            (bot.clone(), read.get(bot).cloned().unwrap_or(none))
+                        })
+                        .collect(),
+                    None => HashMap::new(),
+                }
+            }
+        };
+        for (bot, turn, ran) in batch {
+            let seen = read.remove(&bot).flatten();
+            if told
+                .send(Feed::Asked(bot, turn, seen.map(Box::new), ran))
+                .is_err()
+            {
                 return;
             }
-            continue;
-        };
-        let seen = match &was {
-            Some(was) => crate::needs::scan_since(client, &bot, turn, was).await,
-            None => crate::needs::scan(client, &bot, turn).await,
-        };
-        if told
-            .send(Feed::Asked(bot, seen.map(Box::new), ran))
-            .is_err()
-        {
-            return;
         }
     }
 }
@@ -9484,7 +9452,7 @@ mod tests {
                 | Feed::Held(_)
                 | Feed::Scans(_)
                 | Feed::Asked(..)
-                | Feed::Kept(..)
+                | Feed::Daemon(_)
                 | Feed::Down(_)
                 | Feed::Model(..)
                 | Feed::Tape(_)
@@ -9825,7 +9793,7 @@ mod tests {
         };
         let (mut first, send) = view();
         first.resolved = store.clone();
-        send.send(Feed::Kept(None, HashMap::new())).unwrap();
+        send.send(Feed::Daemon(None)).unwrap();
         send.send(roll(2)).unwrap();
         // One of the hour, one long before.
         send.send(told(7, "a", "b", 60_000)).unwrap();
@@ -9839,7 +9807,7 @@ mod tests {
         // The next sky takes them as reading the past again would have.
         let (mut next, send) = view();
         next.resolved = store.clone();
-        send.send(Feed::Kept(None, HashMap::new())).unwrap();
+        send.send(Feed::Daemon(None)).unwrap();
         send.send(roll(2)).unwrap();
         send.send(Feed::Talked(kept.clone())).unwrap();
         next.drain();
@@ -9984,17 +9952,7 @@ mod tests {
         let (mut view, send) = view();
         let (scans, mut asked) = scans();
         send.send(Feed::Scans(scans)).unwrap();
-        // `a` was read before, as of a turn it has ended one since; `b`
-        // never was, as on a store's first sky; nor `c`, which works.
-        let seen = crate::needs::Seen {
-            turn: Some(0),
-            ..Default::default()
-        };
-        send.send(Feed::Kept(
-            None,
-            HashMap::from([("a".to_owned(), (0, seen))]),
-        ))
-        .unwrap();
+        // `a` and `b` rest, `c` works.
         send.send(Feed::Roll(vec![
             json!({"name": "a", "last": {"turn": 1}}),
             json!({"name": "b", "last": {"turn": 1}}),
@@ -10008,9 +9966,8 @@ mod tests {
         view.drain();
         let waiting = text(&view.card(80, 30));
         assert_eq!(waiting.trim(), "Catching up with who is here…");
-        // What they hold is in and their questions are asked for, what was
-        // read before first: still one line, ready or not, until that is
-        // read again.
+        // What they hold is in and their questions are asked for, the one
+        // at work first: still one line, ready or not, until it is read.
         send.send(Feed::Held(Vec::new())).unwrap();
         send.send(Feed::Ready).unwrap();
         view.drain();
@@ -10018,20 +9975,15 @@ mod tests {
         while let Ok((name, ..)) = asked.try_recv() {
             sent.push(name);
         }
-        assert_eq!(sent, ["a", "c", "b"]);
+        assert_eq!(sent, ["c", "a", "b"]);
         assert_eq!(
             text(&view.card(80, 30)).trim(),
             "Catching up with who is here…"
         );
-        send.send(Feed::Asked("a".into(), None, false)).unwrap();
-        view.drain();
-        assert_eq!(
-            text(&view.card(80, 30)).trim(),
-            "Catching up with who is here…"
-        );
-        // The sky shows while what was never read of an idle agent is
-        // read, the footer counting it, until it is in.
-        send.send(Feed::Asked("c".into(), None, false)).unwrap();
+        // The sky shows while what is unread of an idle agent is read, the
+        // footer counting it, until it is in.
+        send.send(Feed::Asked("c".into(), None, None, true))
+            .unwrap();
         view.drain();
         let open = text(&view.card(80, 30));
         assert!(!open.contains("Catching up"), "{open}");
@@ -10046,12 +9998,16 @@ mod tests {
                 .map(|s| s.content.as_ref())
                 .collect()
         };
+        send.send(Feed::Asked("a".into(), Some(1), None, false))
+            .unwrap();
+        view.drain();
         assert!(
             footer(&view).contains("reading what 1 agent asks"),
             "{}",
             footer(&view)
         );
-        send.send(Feed::Asked("b".into(), None, false)).unwrap();
+        send.send(Feed::Asked("b".into(), Some(1), None, false))
+            .unwrap();
         view.drain();
         assert!(!footer(&view).contains("reading"), "{}", footer(&view));
         // A fresh follow opens whole again.
@@ -10097,6 +10053,7 @@ mod tests {
         .unwrap();
         send.send(Feed::Asked(
             "busy".into(),
+            None,
             Some(Box::new(read.clone())),
             true,
         ))
@@ -10118,8 +10075,13 @@ mod tests {
             ),
             ..read
         };
-        send.send(Feed::Asked("busy".into(), Some(Box::new(answered)), true))
-            .unwrap();
+        send.send(Feed::Asked(
+            "busy".into(),
+            None,
+            Some(Box::new(answered)),
+            true,
+        ))
+        .unwrap();
         view.drain();
         assert!(!view.agents[at].waits.waits("busy"));
         assert!(view.agents[at].waits.answering("busy"));
@@ -10127,27 +10089,17 @@ mod tests {
 
     #[tokio::test]
     async fn an_agent_that_ran_no_turn_since_its_question_was_read_is_not_read_again() {
-        let dir = std::env::temp_dir().join(format!("sky-kept-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = dir.join("state.sqlite");
         let (mut view, send) = view();
-        view.resolved = store.clone();
         let (scans, mut asked) = scans();
         send.send(Feed::Scans(scans)).unwrap();
-        let read = |turn| {
-            let seen = crate::needs::Seen {
-                turn: Some(turn),
-                ..Default::default()
-            };
-            (turn, seen)
-        };
-        let kept = HashMap::from([
+        send.send(Feed::Daemon(None)).unwrap();
+        // What an earlier follow of this sky read, as of the turn each ended.
+        let read = |turn| (turn, crate::needs::Seen::default());
+        view.kept = HashMap::from([
             ("idle".to_owned(), read(5)),
             ("ran".to_owned(), read(3)),
             ("busy".to_owned(), read(7)),
         ]);
-        send.send(Feed::Kept(None, kept)).unwrap();
         send.send(Feed::Roll(vec![
             json!({"name": "idle", "last": {"turn": 5}}),
             json!({"name": "ran", "last": {"turn": 4}}),
@@ -10168,52 +10120,40 @@ mod tests {
         assert!(view.opening());
         send.send(Feed::Asked(
             "ran".into(),
-            Some(Box::new(read(4).1.into())),
+            Some(4),
+            Some(Box::default()),
             false,
         ))
         .unwrap();
-        send.send(Feed::Asked("new".into(), Some(Box::default()), false))
+        send.send(Feed::Asked("new".into(), None, Some(Box::default()), false))
             .unwrap();
-        send.send(Feed::Asked(
-            "busy".into(),
-            Some(Box::new(read(8).1.into())),
-            true,
-        ))
-        .unwrap();
+        send.send(Feed::Asked("busy".into(), None, Some(Box::default()), true))
+            .unwrap();
         view.drain();
         assert!(!view.opening());
         // Kept as of the turn each ended: not a running turn's read, nor
         // one with no turn.
-        let kept = crate::kept_seen(&store, None);
-        let turns: BTreeMap<&str, i64> = (kept.iter())
+        let turns: BTreeMap<&str, i64> = (view.kept.iter())
             .map(|(name, (turn, _))| (name.as_str(), *turn))
             .collect();
         assert_eq!(
             turns,
             BTreeMap::from([("busy", 7), ("idle", 5), ("ran", 4)])
         );
-        // Another build reads none of it.
-        assert!(crate::kept_seen(&store, Some("another daemon")).is_empty());
         // Followed again on another daemon's store, nothing read from the
         // one before is taken.
-        send.send(Feed::Kept(Some("another store".into()), HashMap::new()))
+        send.send(Feed::Daemon(Some("another store".into())))
             .unwrap();
         view.drain();
         assert!(view.kept.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn a_question_read_while_its_turn_ran_is_read_on_once_the_turn_ends() {
-        let dir = std::env::temp_dir().join(format!("sky-ran-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = dir.join("state.sqlite");
         let (mut view, send) = view();
-        view.resolved = store.clone();
         let (scans, mut asked) = scans();
         send.send(Feed::Scans(scans)).unwrap();
-        send.send(Feed::Kept(None, HashMap::new())).unwrap();
+        send.send(Feed::Daemon(None)).unwrap();
         // Both leads run as the sky opens, each with a question the person
         // answers into that running turn.
         send.send(Feed::Roll(vec![
@@ -10225,7 +10165,7 @@ mod tests {
         send.send(Feed::Ready).unwrap();
         view.drain();
         let mut sent = Vec::new();
-        while let Ok((name, turn, _, ran)) = asked.try_recv() {
+        while let Ok((name, turn, ran)) = asked.try_recv() {
             sent.push((name, turn, ran));
         }
         sent.sort();
@@ -10240,11 +10180,10 @@ mod tests {
             &crate::asks::id(4, "q1"),
             &json!({"question": "Ship it?", "options": [{"label": "Yes"}]}),
         );
-        let read = |turn, through, ask: &Option<crate::asks::Ask>| crate::needs::Seen {
-            asks: Vec::from_iter(ask.clone()),
-            turn: Some(turn),
-            through: Some(through),
-            ..Default::default()
+        let read = |ask: &Option<crate::asks::Ask>| {
+            Some(Box::new(crate::needs::Read::from(crate::needs::Seen {
+                asks: Vec::from_iter(ask.clone()),
+            })))
         };
         let finished = |bot: &str, turn: i64| {
             Feed::Live(json!({"event": "turn_finished", "bot": bot, "turn": turn,
@@ -10254,38 +10193,25 @@ mod tests {
         // The shop lead's turn ends, the answer taken in, before its read,
         // from before the answer, is in: that read is not its turn's.
         send.send(finished("shop.lead", 4)).unwrap();
-        send.send(Feed::Asked(
-            "shop.lead".into(),
-            Some(Box::new(read(4, 10, &ask).into())),
-            true,
-        ))
-        .unwrap();
+        send.send(Feed::Asked("shop.lead".into(), None, read(&ask), true))
+            .unwrap();
         view.drain();
         assert!(view.kept.is_empty(), "{:?}", view.kept.keys());
         assert_ne!(state(&view, "shop.lead"), Some(State::NeedsYou));
         // It is read on from there, at rest, and the sky waits for it.
-        let (name, turn, was, ran) = asked.try_recv().unwrap();
+        let (name, turn, ran) = asked.try_recv().unwrap();
         assert_eq!((name.as_str(), turn, ran), ("shop.lead", Some(4), false));
-        assert_eq!(was.and_then(|was| was.through), Some(10));
         assert!(view.opening());
-        send.send(Feed::Asked(
-            "shop.lead".into(),
-            Some(Box::new(read(4, 12, &None).into())),
-            false,
-        ))
-        .unwrap();
+        send.send(Feed::Asked("shop.lead".into(), Some(4), read(&None), false))
+            .unwrap();
         view.drain();
         assert_ne!(state(&view, "shop.lead"), Some(State::NeedsYou));
         assert_eq!(view.kept["shop.lead"].0, 4);
         assert!(view.kept["shop.lead"].1.asks.is_empty());
         // The cafe lead's read lands while its turn runs: shown, kept for
         // none, and read on once the turn ends.
-        send.send(Feed::Asked(
-            "cafe.lead".into(),
-            Some(Box::new(read(7, 20, &ask).into())),
-            true,
-        ))
-        .unwrap();
+        send.send(Feed::Asked("cafe.lead".into(), None, read(&ask), true))
+            .unwrap();
         view.drain();
         assert!(!view.opening());
         assert_eq!(state(&view, "cafe.lead"), Some(State::NeedsYou));
@@ -10293,26 +10219,19 @@ mod tests {
         send.send(finished("cafe.lead", 7)).unwrap();
         view.drain();
         assert!(!view.kept.contains_key("cafe.lead"));
-        let (name, turn, _, ran) = asked.try_recv().unwrap();
+        let (name, turn, ran) = asked.try_recv().unwrap();
         assert_eq!((name.as_str(), turn, ran), ("cafe.lead", Some(7), false));
-        send.send(Feed::Asked(
-            "cafe.lead".into(),
-            Some(Box::new(read(7, 22, &None).into())),
-            false,
-        ))
-        .unwrap();
+        send.send(Feed::Asked("cafe.lead".into(), Some(7), read(&None), false))
+            .unwrap();
         view.drain();
         assert_ne!(state(&view, "cafe.lead"), Some(State::NeedsYou));
-        // What the next window takes is each turn's read at rest.
-        let kept = crate::kept_seen(&store, None);
-        assert_eq!(kept["shop.lead"].1.through, Some(12));
-        assert_eq!(kept["cafe.lead"].1.through, Some(22));
-        assert!(kept.values().all(|(_, seen)| seen.asks.is_empty()));
-        let _ = std::fs::remove_dir_all(&dir);
+        // What a follow again takes is each turn's read at rest.
+        assert_eq!(view.kept["cafe.lead"].0, 7);
+        assert!(view.kept.values().all(|(_, seen)| seen.asks.is_empty()));
     }
 
     #[tokio::test]
-    async fn agents_are_read_one_at_a_time_going_on_from_the_last_read() {
+    async fn agents_asked_for_together_are_read_in_one_go() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let dir = std::env::temp_dir().join(format!("sky-scans-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -10321,7 +10240,7 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let heard_ops = asked.clone();
-        // Since node 10, `b` only worked and the person answered `c`.
+        // `a` asked nothing, the person answered `b`, and `c` asks at node 3.
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
@@ -10337,39 +10256,24 @@ mod tests {
                     asked["bot"].as_str().unwrap_or(""),
                     asked["op"].as_str().unwrap_or(""),
                 );
-                heard_ops
-                    .lock()
-                    .unwrap()
-                    .push(format!("{op} {bot} {}", asked["min_node"]));
+                heard_ops.lock().unwrap().push(format!("{op} {bot}"));
+                let opened = |id: i64, bot: &str, node: i64| {
+                    json!({"id": id, "bot": bot, "kind": "opened", "node": node,
+                        "call_id": "a1", "at": node, "by": {"from": {"bot": bot, "turn": 1}}})
+                };
+                let mut answer = crate::asks::answer_relation("a1", 11, "Yes");
+                answer["id"] = json!(3);
+                answer["bot"] = json!("b");
+                answer["node"] = json!(5);
                 let result = match op {
-                    "history_nodes" if asked["min_node"].is_i64() => {
-                        json!({"nodes": [{"node": 12, "turn": 3}, {"node": 11, "turn": 3}]})
-                    }
-                    "history_nodes" => json!({"nodes": [{"node": 4, "turn": 1}]}),
-                    // `c`'s question read again where it was asked: the
-                    // answer since is on it.
-                    "history_items" if asked["nodes"] == json!([3]) => {
-                        json!({"items": [{"node": 3, "item": {"type": "function_call",
-                            "name": crate::asks::TOOL, "call_id": "a1", "arguments": "{}"},
-                            "relations": [crate::asks::answer_relation("a1", 11, "Yes")]}]})
-                    }
-                    _ => {
-                        let first = match bot {
-                            "c" => json!({"type": "message", "role": "user",
-                                "content": [{"type": "input_text",
-                                    "text": "You asked (ask:1/a1): Ship it?\n\nYes"}]}),
-                            _ => json!({"type": "message", "role": "user",
-                                "content": [{"type": "input_text", "text": "go on"}]}),
-                        };
-                        let mut items = vec![json!({"node": 12, "item": {"type": "message",
-                            "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}})];
-                        match bot {
-                            "b" => items.push(json!({"node": 11, "item": first,
-                                "from": {"bot": "lead", "turn": 1}})),
-                            _ => items.push(json!({"node": 11, "item": first})),
-                        }
-                        json!({"items": items})
-                    }
+                    "relations" => json!({"relations": [answer, opened(2, "c", 3),
+                        opened(1, "b", 5)], "next_before": null}),
+                    "history_items" => json!({"items": [{"node": 3, "item": {
+                        "type": "function_call", "name": crate::asks::TOOL, "call_id": "a1",
+                        "arguments": json!({"question": "Ship it?"}).to_string()}}]}),
+                    "history_nodes" => json!({"nodes": [], "next_from": null}),
+                    "messages" => json!({"messages": [], "next_after": null}),
+                    _ => json!({}),
                 };
                 let answer = json!({"id": asked["id"], "result": result});
                 if write
@@ -10383,55 +10287,35 @@ mod tests {
         });
         let (ask, scans) = scans();
         let (told, mut heard) = Feeder::new();
-        let was = crate::needs::Seen {
-            itself: true,
-            turn: Some(2),
-            through: Some(10),
-            ..Default::default()
-        };
-        ask.send(("a".to_owned(), None, None, false)).unwrap();
-        ask.send(("b".to_owned(), None, Some(was.clone()), false))
-            .unwrap();
-        // `c` held a question open, which the person answers since.
-        let mut asked_c = crate::asks::call(
-            &crate::asks::id(1, "a1"),
-            &json!({"question": "Ship it?", "options": [{"label": "Yes"}]}),
-        )
-        .unwrap();
-        asked_c.node = Some(3);
-        let open = crate::needs::Seen {
-            asks: vec![asked_c],
-            ..was.clone()
-        };
-        ask.send(("c".to_owned(), None, Some(open), false)).unwrap();
+        for bot in ["a", "b", "c"] {
+            ask.send((bot.to_owned(), Some(1), false)).unwrap();
+        }
         drop(ask);
         tokio::spawn(scan_all(socket.clone(), scans, told));
         let mut seen = HashMap::new();
         while let Some(feed) = heard.recv().await {
-            if let Feed::Asked(bot, Some(read), _) = feed.0 {
+            if let Feed::Asked(bot, turn, Some(read), _) = feed.0 {
+                assert_eq!(turn, Some(1));
                 seen.insert(bot, *read);
             }
         }
-        // `b` goes on from node 10: its newest turn did not resolve it.
-        assert_eq!(seen["b"].turn, Some(3));
-        assert_eq!(seen["b"].through, Some(12));
-        assert!(!seen["b"].itself);
-        // `c`'s person answered its question: settled going on, with no
-        // read of the whole again.
-        assert_eq!(seen["c"].through, Some(12));
-        assert!(seen["c"].asks.is_empty());
+        assert!(seen["a"].asks.is_empty());
+        assert!(seen["b"].asks.is_empty());
+        let asks: Vec<_> = (seen["c"].asks.iter())
+            .map(|ask| (ask.id.as_str(), ask.question.as_str(), ask.node))
+            .collect();
+        assert_eq!(asks, [("ask:1/a1", "Ship it?", Some(3))]);
+        // Their relations once, then only the question still open.
         let ops = asked.lock().unwrap();
+        assert_eq!(ops[0], "relations *");
         assert_eq!(
-            *ops,
-            [
-                "history_nodes a null",
-                "history_items a null",
-                "history_nodes b 11",
-                "history_items b null",
-                "history_nodes c 11",
-                "history_items c null",
-                "history_items c null",
-            ]
+            ops.iter().filter(|op| op.starts_with("relations")).count(),
+            1
+        );
+        assert!(
+            ops.iter()
+                .all(|op| !op.ends_with(" a") && !op.ends_with(" b")),
+            "{ops:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10573,25 +10457,25 @@ mod tests {
             json!({"name": "shop.login", "created_by": "shop.lead"}),
         ]))
         .unwrap();
-        let seen = |turn: i64| crate::needs::Seen {
+        let seen = || crate::needs::Seen {
             asks: Vec::from_iter(crate::asks::call(
                 &crate::asks::id(2, "q1"),
                 &json!({"question": "q1", "options": [{"label": "a"}]}),
             )),
-            turn: Some(turn),
-            ..Default::default()
         };
         // Its lead closed the cart past the turn that asked; the login
         // still asks, as does the cart once a later turn opens it again.
         send.send(Feed::Asked(
             "shop.cart".into(),
-            Some(Box::new(seen(4).into())),
+            Some(4),
+            Some(Box::new(seen().into())),
             false,
         ))
         .unwrap();
         send.send(Feed::Asked(
             "shop.login".into(),
-            Some(Box::new(seen(4).into())),
+            Some(4),
+            Some(Box::new(seen().into())),
             false,
         ))
         .unwrap();
@@ -10607,7 +10491,8 @@ mod tests {
         .unwrap();
         send.send(Feed::Asked(
             "shop.cart".into(),
-            Some(Box::new(seen(6).into())),
+            Some(6),
+            Some(Box::new(seen().into())),
             false,
         ))
         .unwrap();

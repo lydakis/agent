@@ -4669,7 +4669,16 @@ first, up to `limit` (default 64, at most 256, else
 `next_before` passed as `before` reading the next. With `node` (protocol
 version 119) it lists only those about that entry, as its
 `history_items` entry would carry them, so a client reads the rest of an
-entry that says `relations_more` without reading the whole history. Schema 124 adds `relations` and `forks` (which bots a
+entry that says `relations_more` without reading the whole history.
+From protocol 122 `bot` may be a GLOB pattern, as `messages` takes one:
+the page then lists the relations of `kinds` every bot it names holds,
+each with the `bot` that holds it, so a relation a fork reads from its
+source comes once for each. Such a page reads the store's relations
+newest first, looks at up to `limit` of the named bots' (here at most
+1024) and holds as many as fit in half a response, at least one;
+`next_before` goes on.
+`node` names one bot's entry, so it takes no pattern
+(`invalid_relation_page`). Schema 124 adds `relations` and `forks` (which bots a
 fork reads relations of, and the last relation of each it reads, filled
 at migration from the `forked` events kept). `release/store_down.py` takes it back, writing both to
 `STORE.relations.jsonl` beside the store, which the next migration up reads

@@ -1615,7 +1615,7 @@ async fn a_window_draws_its_conversation_before_what_it_reads_beside_and_an_even
     let (client, mut events, tell, asked, socket) =
         held_daemon_for(BESIDE, items, nodes, holds).await;
     let mut app = window(client.clone(), socket);
-    app.page = Some(read_conversation(&client, "b", 0, false).await);
+    app.page = Some(read_conversation(&client, "b", 0, false, false).await);
     let frames = Arc::new(Mutex::new(Vec::new()));
     let probe = Probe {
         screen: ratatui::backend::TestBackend::new(100, 30),

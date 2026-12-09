@@ -1042,7 +1042,9 @@ enum Command {
         body: Option<Value>,
     },
     /// The relations of `kinds` the bot's history holds, newest first:
-    /// all of them, or those about the entry at `node`. A read.
+    /// all of them, or those about the entry at `node`. With a GLOB
+    /// pattern in `bot`, as `messages` takes one, those of every bot it
+    /// names, each with its bot. A read.
     Relations {
         bot: String,
         kinds: Vec<String>,

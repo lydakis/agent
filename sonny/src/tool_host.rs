@@ -297,6 +297,11 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
             }
         });
     }
+    // The questions windows kept read beside the store, read from its
+    // relations now: taken away, once a store.
+    crate::upgrade::once(&record, crate::QUESTION_READS_GONE, || {
+        crate::forget_question_reads(&store)
+    });
     let mut moved = false;
     let mut read = inputs();
     loop {

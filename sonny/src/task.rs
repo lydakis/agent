@@ -2616,8 +2616,7 @@ fn make_room(new: &str, (store, socket): (&Path, &Path), keep: u64) -> Vec<Strin
                         Ok(page) if page["approvals"].as_array().is_some_and(Vec::is_empty) => {}
                         _ => return true,
                     }
-                    let last = bot["last"]["turn"].as_i64();
-                    match runtime.block_on(crate::needs::scan(&client, &task.name, last)) {
+                    match runtime.block_on(crate::needs::scan(&client, &task.name)) {
                         Some(seen) => !seen.open(crate::resolved::closed(bot), false).is_empty(),
                         // Unread, it may be waiting on the person.
                         None => true,

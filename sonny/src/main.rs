@@ -1887,7 +1887,6 @@ async fn read_status_of(
     kept_rows: Option<(&mut Built, &std::collections::BTreeSet<String>)>,
 ) -> Result<StatusRead, String> {
     let _underway = view.readers.map(Readers::underway);
-    let since = reads_as_of(options_store, asks_seen);
     let background::Scope {
         project,
         lead,
@@ -1908,6 +1907,10 @@ async fn read_status_of(
     };
     if let Ok(held) = &held {
         needs.held(held.clone(), |_| true);
+    }
+    // A card that fills reads its agents beside it, not now.
+    if !view.fill {
+        read_asks(client, &pattern, listed, asks_seen).await;
     }
     // The rows a count kept hold for every agent but those `again` names
     // and those whose calls waiting on someone changed. An agent taken from
@@ -2040,8 +2043,7 @@ async fn read_status_of(
                 true => unread_here.push(name.to_owned()),
                 false => {
                     fresh = true;
-                    whole &=
-                        read_agent(client, bot, status_read, asks_seen, view.readers, since).await;
+                    whole &= read_agent(client, bot, status_read, asks_seen, view.readers).await;
                 }
             }
         }
@@ -2054,16 +2056,10 @@ async fn read_status_of(
         // how its newest that ran (or failed in line) ended.
         let running = bot.running_turn.is_some();
         let last = bot.last.as_ref().filter(|_| !running);
-        let (turn, ran_status, started, finished) = match running {
-            true => (
-                bot.running_turn,
-                bot.status.as_deref(),
-                bot.started_ms,
-                None,
-            ),
+        let (turn, started, finished) = match running {
+            true => (bot.running_turn, bot.started_ms, None),
             false => (
                 last.map(|last| last.turn),
-                last.map(|last| last.status.as_str()),
                 last.and_then(|last| last.started_ms),
                 last.and_then(|last| last.finished_ms),
             ),
@@ -2099,9 +2095,8 @@ async fn read_status_of(
             },
         };
         // Done: closed, by itself, its lead or the person, once no turn of
-        // its runs; or its last turn closed it, read before the listing.
-        let itself = seen.itself && ran_status == Some("completed");
-        let resolved = itself || resolved::done(bot.closed, running);
+        // its runs.
+        let resolved = resolved::done(bot.closed, running);
         // Whether the store's follow of every project has it waiting on
         // the person (a call held or a question open), where it is asked:
         // it says so in place of its history and the calls listed.
@@ -2319,7 +2314,6 @@ async fn fill_status(
     } = fill;
     let kept = agent_client::socket::canonical_store(options_store)
         .unwrap_or_else(|_| options_store.to_path_buf());
-    let since = reads_as_of(&kept, asks_seen);
     let listing = async {
         match listed {
             Some(listed) => Some(listed),
@@ -2332,7 +2326,7 @@ async fn fill_status(
     };
     let lead = kept_by(&listed, view.bot, &scope.project);
     if take {
-        take_reads(&kept, &lead, client.identity(), status_read, asks_seen);
+        take_reads(&kept, &lead, client.identity(), status_read);
     }
     // Those whose read failed wait for the next refresh, as a read
     // that fails does.
@@ -2373,14 +2367,7 @@ async fn fill_status(
         }
         if whole || unread.is_empty() {
             if keep || fresh || read.fresh {
-                keep_for(
-                    &kept,
-                    &lead,
-                    &scope.lead,
-                    client.identity(),
-                    status_read,
-                    asks_seen,
-                );
+                keep_for(&kept, &lead, &scope.lead, client.identity(), status_read);
             }
             read.fresh = false;
             read.whole &= failed.is_empty();
@@ -2406,6 +2393,10 @@ async fn fill_status(
         let screen = (std::mem::replace(&mut first, false))
             .then_some(on_screen)
             .filter(|on_screen| *on_screen > 0);
+        // Past the rows on screen, every question unread at once.
+        if screen.is_none() {
+            read_asks(client, &scope.glob, &listed, asks_seen).await;
+        }
         let began = Instant::now();
         for (n, name) in unread.iter().enumerate() {
             let done = match screen {
@@ -2419,7 +2410,7 @@ async fn fill_status(
                 continue;
             };
             fresh = true;
-            if !read_agent(client, bot, status_read, asks_seen, view.readers, since).await {
+            if !read_agent(client, bot, status_read, asks_seen, view.readers).await {
                 failed.insert(name.clone());
             }
         }
@@ -2520,14 +2511,13 @@ fn keep_for(
     own: &str,
     identity: Option<&str>,
     status_read: &HashMap<String, (Value, Latest)>,
-    asks_seen: &HashMap<String, (i64, Seen)>,
 ) {
     if lead == own {
-        return keep_reads(store, lead, identity, status_read, asks_seen);
+        return keep_reads(store, lead, identity, status_read);
     }
-    let (mut latest, mut seen) = (status_read.clone(), asks_seen.clone());
-    take_reads(store, lead, identity, &mut latest, &mut seen);
-    keep_reads(store, lead, identity, &latest, &seen);
+    let mut latest = status_read.clone();
+    take_reads(store, lead, identity, &mut latest);
+    keep_reads(store, lead, identity, &latest);
 }
 
 /// Whether what `/status` read of `bot` holds as the listing has it now:
@@ -2547,6 +2537,41 @@ fn is_read(
     latest && asked
 }
 
+/// The questions open of every agent `listed` whose last turn ended
+/// since `asks_seen` read it, read at once ([`needs::scan_all`]) as of
+/// that turn: one with none open asks nothing. One whose read failed is
+/// left for [`read_agent`].
+async fn read_asks(
+    client: &Client,
+    pattern: &str,
+    listed: &[standing::Agent],
+    asks_seen: &mut HashMap<String, (i64, Seen)>,
+) {
+    let unread: HashMap<&str, i64> = (listed.iter())
+        .filter(|bot| bot.head.is_some() && bot.running_turn.is_none())
+        .filter_map(|bot| Some((bot.name.as_str(), bot.last.as_ref()?.turn)))
+        .filter(|(name, last)| (asks_seen.get(*name)).is_none_or(|(turn, _)| turn != last))
+        .collect();
+    if unread.is_empty() {
+        return;
+    }
+    let Some(mut reads) = needs::scan_all(client, pattern, |bot| unread.contains_key(bot)).await
+    else {
+        return;
+    };
+    for (name, turn) in unread {
+        match reads.remove(name) {
+            Some(None) => {}
+            read => {
+                _ = asks_seen.insert(
+                    name.to_owned(),
+                    (turn, read.flatten().unwrap_or_default().seen),
+                )
+            }
+        }
+    }
+}
+
 /// Read what `/status` holds of `bot` that moved since: its latest items
 /// once its history moved, the same head being the same history, and an
 /// idle agent's question once per turn it ended, read on from where the
@@ -2560,7 +2585,6 @@ async fn read_agent(
     status_read: &mut HashMap<String, (Value, Latest)>,
     asks_seen: &mut HashMap<String, (i64, Seen)>,
     readers: Option<&Readers>,
-    since: Option<u64>,
 ) -> bool {
     let name = bot.name.as_str();
     let mut whole = true;
@@ -2582,9 +2606,7 @@ async fn read_agent(
                     && let Some(seen) =
                         (shared.seen.get(name)).filter(|(turn, _)| *turn == last.turn)
                 {
-                    let mut seen = seen.clone();
-                    read_as_of(&mut seen, since);
-                    asks_seen.insert(name.to_owned(), seen);
+                    asks_seen.insert(name.to_owned(), seen.clone());
                 }
                 if is_read(bot, &head, status_read, asks_seen) {
                     return true;
@@ -2617,11 +2639,7 @@ async fn read_agent(
     if let Some(last) = ended.map(|last| last.turn)
         && (asks_seen.get(name)).is_none_or(|(turn, _)| *turn != last)
     {
-        let read = match asks_seen.get(name).map(|(_, was)| was.clone()) {
-            Some(was) => needs::scan_since(client, name, Some(last), &was).await,
-            None => needs::scan(client, name, Some(last)).await,
-        };
-        match read {
+        match needs::scan(client, name).await {
             Some(read) => {
                 asks_seen.insert(name.to_owned(), (last, read.seen));
             }
@@ -2656,59 +2674,21 @@ pub(crate) fn reads_dir(store: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(dir)
 }
 
-/// Every agent's question as some window or the sky last read it beside
-/// `store`, read as this build reads one ([`seen_stamp`]) from the daemon
-/// `identity` names: each with the turn it ended, the newest where two
-/// kept one. The sky reads again only the agents that ran since.
-pub(crate) fn kept_seen(
-    store: &std::path::Path,
-    identity: Option<&str>,
-) -> HashMap<String, (i64, Seen)> {
-    #[derive(serde::Deserialize)]
-    struct Kept {
-        reads: String,
-        seen: HashMap<String, (i64, Seen)>,
-    }
-    let store = agent_client::socket::canonical_store(store).unwrap_or_else(|_| store.into());
-    let stamp = seen_stamp(identity);
-    let since = asks::backfilled(&store);
-    let mut seen: HashMap<String, (i64, Seen)> = HashMap::new();
-    let files = std::fs::read_dir(reads_dir(&store)).into_iter().flatten();
-    for file in files.flatten() {
-        let Some(kept) = std::fs::read(file.path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok())
-            .filter(|kept| kept.reads == stamp)
-        else {
-            continue;
-        };
-        // The newest read of each, the latest begun of one turn.
-        for (name, read) in kept.seen {
-            match seen.get(&name) {
-                Some((turn, was)) if (*turn, was.began) >= (read.0, read.1.began) => {}
-                _ => {
-                    seen.insert(name, read);
-                }
-            }
-        }
-    }
-    for read in seen.values_mut() {
-        read_as_of(read, since);
-    }
-    seen
-}
+/// The one-time step taking away the questions the sky, the store's follow
+/// and `/switch` kept beside a store ([`forget_question_reads`]).
+pub(crate) const QUESTION_READS_GONE: &str = "question-reads-gone";
 
-/// Keep what the sky (`.sky`) or `/switch` (`.switch`) read of every
-/// agent's question for the next, beside the leads' own (a leading dot, as
-/// no lead is named).
-pub(crate) fn keep_seen(
-    store: &std::path::Path,
-    by: &str,
-    identity: Option<&str>,
-    seen: &HashMap<String, (i64, Seen)>,
-) {
+/// Take away the questions kept beside `store` before they were read from
+/// its relations: history excerpts nothing reads now. Whether none is
+/// left.
+pub(crate) fn forget_question_reads(store: &std::path::Path) -> bool {
     let store = agent_client::socket::canonical_store(store).unwrap_or_else(|_| store.into());
-    write_reads(&store, by, identity, &HashMap::new(), seen.iter().collect());
+    [".sky", ".elsewhere", ".switch"].iter().all(|by| {
+        match std::fs::remove_file(reads_file(&store, by)) {
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Ok(()) => true,
+        }
+    })
 }
 
 /// The build that kept them, which another may read a history otherwise,
@@ -2723,57 +2703,19 @@ fn reads_build(identity: Option<&str>) -> String {
     )
 }
 
-/// What a question read is kept under: how this build reads one
-/// ([`needs::READS`]), and the daemon's store it was read from. A new
-/// build that reads questions as the last one did takes what that one
-/// read, so the first sky after an upgrade reads only the agents that ran
-/// since; [`reads_build`] keeps `/status`'s other reads per build.
-pub(crate) fn seen_stamp(identity: Option<&str>) -> String {
-    format!("{:016x} {}", needs::READS, identity.unwrap_or(""))
-}
-
-/// A question read of an ended turn as it is taken, the store's asks
-/// related at `since` ([`asks::backfilled`]): one begun before may hold an
-/// answered ask open, so it is of no turn and read on from
-/// ([`needs::scan_since`] reads each question it held where it stands),
-/// keeping one asked further back than a fresh read reaches. Goes with
-/// [`asks::RELATED`].
-fn read_as_of(read: &mut (i64, Seen), since: Option<u64>) {
-    if !read.1.stands(since) {
-        read.0 = i64::MIN;
-    }
-}
-
-/// [`read_as_of`] each question read held, as of when the asks of `store`
-/// were related, which it returns. Goes with [`asks::RELATED`].
-fn reads_as_of(
-    store: &std::path::Path,
-    asks_seen: &mut HashMap<String, (i64, Seen)>,
-) -> Option<u64> {
-    let since = asks::backfilled(store);
-    for read in asks_seen.values_mut() {
-        read_as_of(read, since);
-    }
-    since
-}
-
 /// Take what an earlier window kept of each agent's history, where this
-/// one has nothing newer: the same head is the same history, and an ended
-/// turn's question is the same question, so a window opened later reads
-/// only the agents that ran since.
+/// one has nothing newer: the same head is the same history, so a window
+/// opened later reads only the agents that ran since.
 fn take_reads(
     store: &std::path::Path,
     lead: &str,
     identity: Option<&str>,
     status_read: &mut HashMap<String, (Value, Latest)>,
-    asks_seen: &mut HashMap<String, (i64, Seen)>,
 ) {
     #[derive(serde::Deserialize)]
     struct Kept {
         build: String,
-        reads: String,
         latest: HashMap<String, (Value, Latest)>,
-        seen: HashMap<String, (i64, Seen)>,
     }
     let Some(kept) = std::fs::read(reads_file(store, lead))
         .ok()
@@ -2786,13 +2728,6 @@ fn take_reads(
             status_read.entry(name).or_insert(read);
         }
     }
-    if kept.reads == seen_stamp(identity) {
-        let since = asks::backfilled(store);
-        for (name, mut seen) in kept.seen {
-            read_as_of(&mut seen, since);
-            asks_seen.entry(name).or_insert(seen);
-        }
-    }
 }
 
 /// Keep what this window read of the listed agents' histories for the
@@ -2802,34 +2737,15 @@ fn keep_reads(
     lead: &str,
     identity: Option<&str>,
     status_read: &HashMap<String, (Value, Latest)>,
-    asks_seen: &HashMap<String, (i64, Seen)>,
-) {
-    let seen: HashMap<&String, &(i64, Seen)> = (asks_seen.iter())
-        .filter(|(name, _)| status_read.contains_key(*name))
-        .collect();
-    write_reads(store, lead, identity, status_read, seen);
-}
-
-/// [`keep_reads`]'s file for `lead`, written whole.
-fn write_reads(
-    store: &std::path::Path,
-    lead: &str,
-    identity: Option<&str>,
-    status_read: &HashMap<String, (Value, Latest)>,
-    seen: HashMap<&String, &(i64, Seen)>,
 ) {
     #[derive(serde::Serialize)]
     struct Kept<'a> {
         build: String,
-        reads: String,
         latest: &'a HashMap<String, (Value, Latest)>,
-        seen: HashMap<&'a String, &'a (i64, Seen)>,
     }
     let kept = Kept {
         build: reads_build(identity),
-        reads: seen_stamp(identity),
         latest: status_read,
-        seen,
     };
     if let Ok(bytes) = serde_json::to_vec(&kept) {
         keep_beside(&reads_file(store, lead), &bytes);
@@ -4362,7 +4278,7 @@ fn status_cli(args: &[String]) -> Result<(), String> {
         };
         let (mut latest, mut asks) = (HashMap::new(), HashMap::new());
         let kept = agent_client::socket::canonical_store(&store).unwrap_or_else(|_| store.clone());
-        take_reads(&kept, &lead, client.identity(), &mut latest, &mut asks);
+        take_reads(&kept, &lead, client.identity(), &mut latest);
         let read = read_status(
             &client,
             &store,
@@ -4374,7 +4290,7 @@ fn status_cli(args: &[String]) -> Result<(), String> {
         )
         .await?;
         if read.fresh {
-            keep_reads(&kept, &lead, client.identity(), &latest, &asks);
+            keep_reads(&kept, &lead, client.identity(), &latest);
         }
         Ok::<_, String>(read)
     })?;
@@ -4587,7 +4503,7 @@ async fn run() -> Result<bool, String> {
     let after = options.side.unwrap_or(0);
     let (bot, page) = tokio::join!(
         client.request("inspect", json!({"bot": name})),
-        read_conversation(&client, &name, after, after > 0),
+        read_conversation(&client, &name, after, after > 0, options.side.is_some()),
     );
     let bot = bot.map_err(|e| e.to_string())?;
     if options.side.is_none() && !options.embedded {
@@ -5633,8 +5549,9 @@ async fn read_conversation(
     bot: &str,
     after: i64,
     every: bool,
+    side: bool,
 ) -> Option<History> {
-    let mut history = read_since(client, bot, after, every).await?;
+    let mut history = read_since(client, bot, after, every, side).await?;
     let first = (history.nodes.first()).and_then(|node| history.turns.get(node));
     let turns: Vec<i64> = first.copied().into_iter().collect();
     history.page = Some(read_gap(client, bot, &history.nodes, &turns).await);
@@ -6576,7 +6493,7 @@ impl TasksAsked {
                     {
                         // One that could not be read is read again next pass,
                         // keeping what it asked meanwhile.
-                        if let Some(seen) = needs::scan(&client, &bot, None).await {
+                        if let Some(seen) = needs::scan(&client, &bot).await {
                             news.push((bot.clone(), head.unwrap_or_default()));
                             needs.asked(&bot, seen.open(closed, true));
                             asked.push(bot.clone());
@@ -6590,9 +6507,7 @@ impl TasksAsked {
                         // keeping what it asked meanwhile.
                         let read = settled_read(&client, &bot, last, &mut seen, &mut came).await;
                         if let Some(read) = read {
-                            // Its own close holds once its turn completed.
-                            done = (read.itself && turn["status"] == "completed")
-                                || resolved::done(closed, false);
+                            done = resolved::done(closed, false);
                             // One its lead closed, done, waits on nobody.
                             needs.asked(&bot, read.open(closed, false));
                             ended.push(bot.clone());
@@ -6648,7 +6563,7 @@ async fn settled_read(
             in_line: Some(in_line),
         });
     }
-    let read = needs::scan(client, bot, Some(last)).await?;
+    let read = needs::scan(client, bot).await?;
     seen.insert(bot.to_owned(), (last, read.seen.clone()));
     came.seen.push((bot.to_owned(), (last, read.seen.clone())));
     Some(read)
@@ -9357,19 +9272,17 @@ impl Fleet {
             return;
         }
         let following = self.follow_due(false);
-        // Each read keeps the questions held open from further back than
-        // it reads, unless something since settled them.
         let due: Vec<_> = (self.needs.due().into_iter())
             .map(|(bot, turn)| {
-                let (stirred, held) = (self.needs.stirred(&bot), self.needs.open_of(&bot));
-                (bot, turn, stirred, held)
+                let stirred = self.needs.stirred(&bot);
+                (bot, turn, stirred)
             })
             .collect();
         let one = (self.unread.pop())
             .filter(|(bot, _)| self.below(bot))
             .map(|(bot, head)| {
-                let (stirred, held) = (self.needs.stirred(&bot), self.needs.open_of(&bot));
-                (bot, head, held, stirred)
+                let stirred = self.needs.stirred(&bot);
+                (bot, head, stirred)
             });
         if following.is_none() && due.is_empty() && one.is_none() {
             return;
@@ -9381,16 +9294,16 @@ impl Fleet {
                 None => None,
             };
             let mut scanned = Vec::new();
-            for (bot, turn, stirred, held) in due {
-                if let Some(seen) = needs::rescan(&client, &bot, turn, held).await {
+            for (bot, turn, stirred) in due {
+                if let Some(seen) = needs::scan(&client, &bot).await {
                     scanned.push((bot, turn, seen, stirred));
                 }
             }
             // One that failed is read at the next reconcile.
             let one = match one {
-                Some((bot, head, held, stirred)) => (needs::rescan(&client, &bot, None, held)
-                    .await)
-                    .map(|seen| (bot, head, seen, stirred)),
+                Some((bot, head, stirred)) => {
+                    (needs::scan(&client, &bot).await).map(|seen| (bot, head, seen, stirred))
+                }
                 None => None,
             };
             woken.notify_one();
@@ -11807,9 +11720,10 @@ impl App {
             }
         };
         let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
+        let side = self.options.side.is_some();
         let (send, receive) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let history = read_conversation(&client, &bot, after, every).await;
+            let history = read_conversation(&client, &bot, after, every, side).await;
             let _ = send.send(history);
             woken.notify_one();
         });
@@ -14894,7 +14808,7 @@ impl App {
                     agent_client::socket::canonical_store(&store).unwrap_or_else(|_| store.clone());
                 let lead = kept_by(&listed, &bot, &scope.project);
                 let held = first_reads(&kept, &lead).await;
-                take_reads(&kept, &lead, client.identity(), &mut latest, &mut seen);
+                take_reads(&kept, &lead, client.identity(), &mut latest);
                 first = held.map(|held| (held, kept, lead));
             }
             let (mut listed, mut kept_mark) = (listed, kept_mark);
@@ -14977,7 +14891,7 @@ impl App {
                 return Some(unread(listed, (latest, seen)));
             };
             if let Some((_held, kept, lead)) = first.filter(|_| read.fresh) {
-                keep_for(&kept, &lead, &bot, client.identity(), &latest, &seen);
+                keep_for(&kept, &lead, &bot, client.identity(), &latest);
             }
             let whole = read.whole && read.listed;
             let mut built = read.rows;
@@ -15081,7 +14995,8 @@ impl App {
     /// The bot's items after `after`: every one with `every`, else the
     /// newest page.
     async fn history_since(&mut self, after: i64, every: bool) {
-        if let Some(history) = read_since(&self.client, &self.bot, after, every).await {
+        let side = self.options.side.is_some();
+        if let Some(history) = read_since(&self.client, &self.bot, after, every, side).await {
             self.draw_since(history).await;
         }
     }
@@ -15097,6 +15012,7 @@ impl App {
             turns,
             older,
             page,
+            asks,
         } = history;
         // On attach, where older items start.
         if !every {
@@ -15141,47 +15057,38 @@ impl App {
         if from_start {
             self.unpaired = unpaired;
         }
+        if let Some((read, settled)) = asks {
+            let mut changed = false;
+            for (node, call, state) in settled {
+                if let Some(id) = self.own_ask(node, &call) {
+                    self.settle(&id, state);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.settle_asks();
+            }
+            for ask in read.seen.asks {
+                self.pin_open(ask);
+            }
+        }
         if every {
-            self.recheck_asks().await;
+            self.recheck_reactions().await;
         }
     }
 
-    /// Where the open questions stand now, read again where they were
-    /// asked: an answer or a close while the window was away left its
-    /// relation on the question's call, which no event told here. One
-    /// heard live, its node not known, is looked up within its turn. The
-    /// replies it knows are read again too, for their reactions.
-    async fn recheck_asks(&mut self) {
-        let mut turns: HashMap<i64, i64> = HashMap::new();
-        // The open ones, and the cards a pick still answers: one the agent
-        // closed may have taken the person's answer from another window.
-        let cards = (self.cards.values().map(|(_, ask, _)| ask))
-            .filter(|ask| self.card_state(ask).takes_a_pick());
-        let mut open: Vec<asks::Ask> = (self.asks.iter().chain(&self.unpinned).chain(cards))
-            .filter(|ask| ask.task.is_none())
-            .cloned()
-            .collect();
-        open.sort_by(|a, b| a.id.cmp(&b.id));
-        open.dedup_by(|a, b| a.id == b.id);
-        for ask in open {
-            let node = match ask.node {
-                Some(node) => Some(node),
-                None => asks::call_node(&self.client, &self.bot, &ask.id).await,
-            };
-            if let (Some(node), Some((turn, _))) = (node, asks::named(&ask.id)) {
-                turns.insert(node, turn);
-            }
-        }
-        // The replies it knows, for reactions put on or taken off.
-        let mut nodes: Vec<i64> = turns.keys().copied().collect();
-        nodes.extend(self.replies.iter().map(|(node, _)| *node));
+    /// The reactions on the replies the window knows, read again: one put
+    /// on or taken off while it was away left its relation on the reply,
+    /// which no event told here.
+    async fn recheck_reactions(&mut self) {
+        let mut nodes: Vec<i64> = self.replies.iter().map(|(node, _)| *node).collect();
         nodes.sort_unstable();
         nodes.dedup();
         if nodes.is_empty() {
             return;
         }
         let items = self.read_items(&nodes, false).await;
-        self.read_asks(&items, &turns);
+        self.read_asks(&items, &HashMap::new());
     }
 
     /// The margin brought up to its relations, read beside the window,
@@ -18157,7 +18064,7 @@ impl App {
                         .unwrap_or_else(|_| store.clone());
                     let (mut latest, mut seen) = (HashMap::new(), HashMap::new());
                     let _held = first_reads(&kept, &lead).await;
-                    take_reads(&kept, &lead, client.identity(), &mut latest, &mut seen);
+                    take_reads(&kept, &lead, client.identity(), &mut latest);
                     let view = StatusView {
                         bot: "",
                         asks: &[],
@@ -18177,7 +18084,7 @@ impl App {
                             .await
                             .ok()?;
                     if read.fresh {
-                        keep_reads(&kept, &lead, client.identity(), &latest, &seen);
+                        keep_reads(&kept, &lead, client.identity(), &latest);
                     }
                     woken.notify_one();
                     Some((latest, seen))
@@ -23356,13 +23263,20 @@ impl App {
     /// pinned where its turn puts it, as a question asked on the page
     /// first read is; unpinned while this agent is closed.
     fn pin_unless_settled(&mut self, id: &str) {
-        let known = (self.asks.iter().chain(&self.unpinned)).any(|ask| ask.id == id);
+        if let Some((_, ask, _)) = self.cards.get(id).cloned() {
+            self.pin_open(ask);
+        }
+    }
+
+    /// `ask` pinned where its turn puts it, unless it is pinned already or
+    /// the window knows it answered or closed; unpinned while this agent
+    /// is closed.
+    fn pin_open(&mut self, ask: asks::Ask) {
+        let id = ask.id.as_str();
+        let known = (self.asks.iter().chain(&self.unpinned)).any(|open| open.id == id);
         if self.settled.contains_key(id) || self.ledger.state(id).settled() || known {
             return;
         }
-        let Some((_, ask, _)) = self.cards.get(id).cloned() else {
-            return;
-        };
         if self.in_line_state(&ask).settled() {
             return;
         }
@@ -25148,23 +25062,20 @@ impl App {
     /// the sky read them: an open agent of a project as the store's one
     /// follow (the footer's `← ? N`) has it, with no read; any other (a
     /// closed one, a side chat, one of no project), or every one while
-    /// that follow has told nothing yet, from its last turn, as any window
-    /// or sky read it, or, where none did, read now beside the open list,
-    /// each marked as its read comes back ([`App::switch_asked`]) and kept
-    /// for the next. An agent nobody looked at in another project may well
-    /// be the one asking. `closed` are the agents listed closed. A part of
-    /// the list, not `read_now`, is marked from what is known only.
+    /// that follow has told nothing yet, from its last turn, as this window
+    /// read it, or, where it did not, every such one read at once beside
+    /// the open list ([`needs::scan_all`]), each marked as the read comes
+    /// back ([`App::switch_asked`]). An agent nobody looked at in another
+    /// project may well be the one asking. `closed` are the agents listed
+    /// closed. A part of the list, not `read_now`, is marked from what is
+    /// known only.
     fn switch_asks(
         &mut self,
         picker: &mut switch::Picker,
         closed: &std::collections::HashSet<String>,
         read_now: bool,
     ) {
-        let store = self.store();
-        let identity = self.client.identity().map(str::to_owned);
-        let kept = kept_seen(&store, identity.as_deref());
-        let mut read: HashMap<String, (i64, Seen)> = HashMap::new();
-        let mut unread = Vec::new();
+        let mut unread = HashMap::new();
         let mut open = Vec::new();
         let shared = (self.other_projects.as_ref()).map(|(open, _)| open.waiting.borrow().clone());
         for (name, turn) in picker.ended() {
@@ -25180,23 +25091,13 @@ impl App {
                 Some(false) => continue,
                 None => {}
             }
-            let had = [self.asks_seen.get(name), kept.get(name)];
-            match had.into_iter().flatten().find(|(at, _)| *at == turn) {
+            match self.asks_seen.get(name).filter(|(at, _)| *at == turn) {
                 Some((_, seen)) => {
-                    read.insert(name.to_owned(), (turn, seen.clone()));
                     if !seen.clone().open(false, false).is_empty() {
                         open.push((name.to_owned(), turn));
                     }
                 }
-                // Read on from where an older read stopped.
-                None => {
-                    let was = had
-                        .into_iter()
-                        .flatten()
-                        .map(|(_, seen)| seen.clone())
-                        .next();
-                    unread.push((name.to_owned(), turn, was));
-                }
+                None => _ = unread.insert(name.to_owned(), turn),
             }
         }
         for (name, turn) in open {
@@ -25215,19 +25116,14 @@ impl App {
         self.agents_asked = Some(told);
         let client = self.client.clone();
         tokio::spawn(async move {
-            for (name, turn, was) in unread {
-                let seen = match &was {
-                    Some(was) => needs::scan_since(&client, &name, Some(turn), was).await,
-                    None => needs::scan(&client, &name, Some(turn)).await,
-                };
-                if let Some(seen) = &seen {
-                    read.insert(name.clone(), (turn, seen.seen.clone()));
-                }
-                if tell.send((name, turn, seen)).is_err() {
+            let reads = needs::scan_all(&client, "*", |bot| unread.contains_key(bot)).await;
+            for (name, read) in reads.into_iter().flatten() {
+                if let Some(&turn) = unread.get(&name)
+                    && tell.send((name, turn, read)).is_err()
+                {
                     break;
                 }
             }
-            keep_seen(&store, ".switch", identity.as_deref(), &read);
         });
     }
 
@@ -27814,7 +27710,12 @@ impl App {
                 *more = read.max(*more);
             }
         }
-        let waiting = counts.needs_you + past.len() + more.values().sum::<usize>();
+        // None until the window's own count lands: the first number shown
+        // is every question, not this agent's first and the rest after.
+        let waiting = match self.counts {
+            Some(counts) => counts.needs_you + past.len() + more.values().sum::<usize>(),
+            None => 0,
+        };
         let elsewhere: usize = (away.agents.iter())
             .map(|(_, bot)| 1 + read.get(bot).copied().unwrap_or(0))
             .sum();
@@ -28624,12 +28525,39 @@ struct History {
     older: Option<i64>,
     /// What the nodes hold, read already, or to be read as they draw.
     page: Option<PageRead>,
+    /// The questions its relations hold open, however far back, pinned
+    /// with the page, before the window first paints; and where those
+    /// they settle stand, for the cards drawn before a reconnect. Read
+    /// afresh each time, as a watch lists again once it is cut.
+    asks: Option<(needs::Read, Vec<(i64, String, asks::State)>)>,
 }
 
 /// The nodes of `bot`'s items after `after`: on attach the newest page;
 /// on reconnecting (`every`), every page back to the last node the window
-/// drew, so nothing missed is skipped. None when the daemon did not say.
-async fn read_since(client: &Client, bot: &str, after: i64, every: bool) -> Option<History> {
+/// drew, so nothing missed is skipped; with where its questions stand
+/// ([`needs::scan_whole`]) unless it is a side chat, which asks nothing.
+/// None when the daemon did not say.
+async fn read_since(
+    client: &Client,
+    bot: &str,
+    after: i64,
+    every: bool,
+    side: bool,
+) -> Option<History> {
+    let asks = async {
+        match side {
+            true => None,
+            false => needs::scan_whole(client, bot).await,
+        }
+    };
+    let (history, asks) = tokio::join!(read_nodes(client, bot, after, every), asks);
+    let mut history = history?;
+    history.asks = asks;
+    Some(history)
+}
+
+/// The nodes and turns [`read_since`] reads.
+async fn read_nodes(client: &Client, bot: &str, after: i64, every: bool) -> Option<History> {
     let mut nodes: Vec<i64> = Vec::new();
     let mut turns: HashMap<i64, i64> = HashMap::new();
     let mut older;
@@ -28662,6 +28590,7 @@ async fn read_since(client: &Client, bot: &str, after: i64, every: bool) -> Opti
         turns,
         older,
         page: None,
+        asks: None,
     })
 }
 
@@ -28794,7 +28723,8 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         .request("inspect", json!({"bot": asked.bot}))
         .await
         .map_err(|e| e.to_string())?;
-    let history = read_conversation(&client, &asked.bot, asked.after, asked.after > 0).await;
+    let side = asked.options.side.is_some();
+    let history = read_conversation(&client, &asked.bot, asked.after, asked.after > 0, side).await;
     let waiting = read_waiting(&client, &asked.bot, &asked.staged).await;
     let now = record["running_turn"].as_i64();
     let ended = match asked.running.filter(|turn| now != Some(*turn)) {
@@ -31137,9 +31067,9 @@ mod tests {
                     {"name": "shop.lead", "workspace": "/w/shop", "running_turn": null,
                         "last": {"turn": 9, "status": "completed"}},
                 ], "next_after": null}),
-                ("history_nodes", Some("blog.lead")) => {
-                    json!({"nodes": [{"node": 16, "turn": 4}], "next_from": null})
-                }
+                ("relations", _) => json!({"relations": [{"id": 1, "bot": "blog.lead",
+                    "kind": "opened", "node": 16, "call_id": "c1", "at": 16,
+                    "by": {"from": {"bot": "blog.lead", "turn": 4}}}], "next_before": null}),
                 ("history_items", Some("blog.lead")) => json!({"items": [
                     {"node": 16, "item": {"type": "function_call", "name": "ask",
                         "call_id": "c1", "arguments": ask.to_string()}}]}),
@@ -31160,8 +31090,6 @@ mod tests {
             "turn": 2, "arguments": arguments.to_string()});
         let question = needs::Seen {
             asks: asks::opens(&[call]),
-            turn: Some(2),
-            ..Default::default()
         };
         assert!(!question.asks.is_empty());
         app.asks_seen.insert("notes".into(), (2, question));
@@ -31188,10 +31116,6 @@ mod tests {
         }
         assert_eq!(state(&app, "blog.lead"), "needs you");
         assert_eq!(state(&app, "shop.lead"), "idle");
-        // And kept, so the next list reads none of them again.
-        let kept = kept_seen(&app.store(), app.client.identity());
-        assert_eq!(kept["blog.lead"].0, 4);
-        assert!(!kept["blog.lead"].1.asks.is_empty());
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -31438,8 +31362,6 @@ mod tests {
         };
         let seen = Seen {
             asks: vec![ask(3, "Ship it?"), ask(4, "Tag it?")],
-            turn: Some(4),
-            ..Default::default()
         };
         let mut latest =
             HashMap::from([("shop.fix".to_owned(), (json!([2, 9]), Latest::default()))]);
@@ -31867,68 +31789,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn question_reads_from_before_asks_were_related_are_read_on_from_once_they_are() {
-        let dir = std::env::temp_dir().join(format!("related-reads-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = dir.join("state.sqlite");
-        std::fs::write(&store, b"").unwrap();
-        let read = |began| {
-            let seen = Seen {
-                turn: Some(5),
-                began,
-                ..Seen::default()
-            };
-            (5, seen)
-        };
-        // One begun long before the asks are related, one after.
-        let reads = HashMap::from([
-            ("a.old".to_owned(), read(1)),
-            ("a.new".to_owned(), read(u64::MAX)),
-        ]);
-        keep_seen(&store, ".sky", None, &reads);
-        // An older read of one, kept by another, is not the one taken.
-        let older = HashMap::from([("a.old".to_owned(), (4, Seen::default()))]);
-        keep_seen(&store, ".switch", None, &older);
-        write_reads(
-            &store,
-            "a.lead",
-            None,
-            &HashMap::new(),
-            reads.iter().collect(),
-        );
-        let taken = || {
-            let (mut latest, mut seen) = (HashMap::new(), HashMap::new());
-            take_reads(&store, "a.lead", None, &mut latest, &mut seen);
-            seen
-        };
-        // Until the store's asks are related, every read stands.
-        assert!(kept_seen(&store, None).values().all(|(turn, _)| *turn == 5));
-        assert!(taken().values().all(|(turn, _)| *turn == 5));
-        // Once they are, one begun before may hold an answered ask open.
-        crate::upgrade::add(
-            &crate::lookout::beside(&store, ".sonny-migrated"),
-            &[asks::RELATED.to_owned()],
-        );
-        // Kept as of no turn, so read on from: each question it held is
-        // read where it stands, and one asked further back stays.
-        let turns = |reads: HashMap<String, (i64, Seen)>| {
-            let mut turns: Vec<(String, i64)> = reads
-                .into_iter()
-                .map(|(name, (turn, _))| (name, turn))
-                .collect();
-            turns.sort();
-            turns
-        };
-        let as_of = vec![("a.new".to_owned(), 5), ("a.old".to_owned(), i64::MIN)];
-        assert_eq!(turns(kept_seen(&store, None)), as_of);
-        assert_eq!(turns(taken()), as_of);
-        // Read on from the newest of its reads.
-        assert_eq!(kept_seen(&store, None)["a.old"].1.turn, Some(5));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
     #[tokio::test]
     async fn a_window_opening_status_reads_only_the_histories_that_moved_since_the_last() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31954,6 +31814,8 @@ mod tests {
                     json!({"nodes": [], "next_from": null})
                 }
                 "history_items" => json!({"items": []}),
+                // Their questions, all at once: none open.
+                "relations" => json!({"relations": [], "next_before": null}),
                 _ => json!({"error": {"code": "unexpected", "message": asked.to_string()}}),
             }
         };
@@ -31970,20 +31832,20 @@ mod tests {
             assert_eq!(app.watch.as_ref().unwrap().rows.len(), 2);
             app
         };
-        // The first window reads each agent's latest items and its question.
+        // The first window reads each agent's latest items.
         let app = open().await;
-        assert_eq!(histories.load(Ordering::SeqCst), 4);
+        assert_eq!(histories.load(Ordering::SeqCst), 2);
         drop(app);
         // The next reads none: nothing moved, and another lead keeping its
         // own reads in the same store takes nothing of this one's.
-        keep_reads(&store, "docs.lead", None, &HashMap::new(), &HashMap::new());
+        keep_reads(&store, "docs.lead", None, &HashMap::new());
         let app = open().await;
-        assert_eq!(histories.load(Ordering::SeqCst), 4);
+        assert_eq!(histories.load(Ordering::SeqCst), 2);
         drop(app);
         // One ran since: only its history is read.
         ran.store(true, Ordering::SeqCst);
         open().await;
-        assert_eq!(histories.load(Ordering::SeqCst), 6);
+        assert_eq!(histories.load(Ordering::SeqCst), 3);
         // Only the person can read the histories kept.
         use std::os::unix::fs::PermissionsExt;
         let kept = reads_file(&store, "shop.lead");
@@ -31991,19 +31853,12 @@ mod tests {
             |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&kept), 0o600);
         assert_eq!(mode(kept.parent().unwrap()), 0o700);
-        // Another build reads each agent's latest items again, and its
-        // question only when it reads questions otherwise.
+        // Another build reads each agent's latest items again.
         let mut file: Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
         file["build"] = json!("another");
         std::fs::write(&kept, file.to_string()).unwrap();
         open().await;
-        assert_eq!(histories.load(Ordering::SeqCst), 8);
-        let mut file: Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
-        file["build"] = json!("another");
-        file["reads"] = json!("read otherwise");
-        std::fs::write(&kept, file.to_string()).unwrap();
-        open().await;
-        assert_eq!(histories.load(Ordering::SeqCst), 12);
+        assert_eq!(histories.load(Ordering::SeqCst), 5);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -32123,15 +31978,33 @@ mod tests {
     }
 
     #[test]
+    fn the_questions_kept_beside_a_store_go_once_and_the_status_reads_stay() {
+        let home = std::env::temp_dir().join(format!("question-reads-{}", std::process::id()));
+        let store = home.join("state.sqlite");
+        std::fs::create_dir_all(reads_dir(&store)).unwrap();
+        for by in [".sky", ".elsewhere", ".switch", "shop.lead"] {
+            std::fs::write(reads_file(&store, by), "{}").unwrap();
+        }
+        assert!(forget_question_reads(&store));
+        let left: Vec<String> = (std::fs::read_dir(reads_dir(&store)).unwrap())
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["shop.lead.json"]);
+        // None left, nothing to do.
+        assert!(forget_question_reads(&store));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn reads_kept_from_one_store_are_never_taken_for_another_at_its_path() {
         let home = std::env::temp_dir().join(format!("status-store-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let store = home.join("state.sqlite");
         let latest = HashMap::from([("shop.t1".to_owned(), (json!([1, 1]), Latest::default()))]);
-        keep_reads(&store, "shop.lead", Some("first"), &latest, &HashMap::new());
+        keep_reads(&store, "shop.lead", Some("first"), &latest);
         let taken = |identity| {
-            let (mut latest, mut seen) = (HashMap::new(), HashMap::new());
-            take_reads(&store, "shop.lead", identity, &mut latest, &mut seen);
+            let mut latest = HashMap::new();
+            take_reads(&store, "shop.lead", identity, &mut latest);
             latest.len()
         };
         assert_eq!(taken(Some("first")), 1);
@@ -32145,20 +32018,22 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let scans = Arc::new(AtomicUsize::new(0));
         let read = scans.clone();
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let failing = broken.clone();
         let client =
             daemon_answering(
                 move |asked| match asked["op"].as_str().unwrap_or_default() {
                     "bots" => json!({"bots": [{"name": "shop.t1", "bot_id": 1, "head": 1,
                 "status": "completed", "running_turn": null,
                 "last": {"turn": 1, "status": "completed"}}], "next_after": null}),
-                    // The question's read asks for more nodes than the latest
-                    // items'; its first one fails.
-                    "history_nodes" if asked["limit"].as_u64() > Some(4) => {
-                        match read.fetch_add(1, Ordering::SeqCst) {
-                            0 => json!({"error": "storage_error", "detail": "a failed read"}),
-                            _ => json!({"nodes": [], "next_from": null}),
-                        }
-                    }
+                    // Its questions' read, which fails until mended.
+                    "relations" => match (
+                        read.fetch_add(1, Ordering::SeqCst),
+                        failing.load(Ordering::SeqCst),
+                    ) {
+                        (_, true) => json!({"error": "storage_error", "detail": "a failed read"}),
+                        _ => json!({"relations": [], "next_before": null}),
+                    },
                     "history_nodes" => json!({"nodes": [], "next_from": null}),
                     "history_items" => json!({"items": []}),
                     _ => json!({"error": {"code": "unexpected", "message": asked.to_string()}}),
@@ -32167,21 +32042,23 @@ mod tests {
             .await;
         let mut app = app(client);
         app.bot = "shop.lead".into();
-        app.status_rows().await.unwrap();
-        assert_eq!(scans.load(Ordering::SeqCst), 1);
-        assert!(!app.asks_seen.contains_key("shop.t1"));
+        // Every agent's at once, then the agent's own: both fail.
         app.status_rows().await.unwrap();
         assert_eq!(scans.load(Ordering::SeqCst), 2);
+        assert!(!app.asks_seen.contains_key("shop.t1"));
+        broken.store(false, Ordering::SeqCst);
+        app.status_rows().await.unwrap();
+        assert_eq!(scans.load(Ordering::SeqCst), 3);
         assert!(app.asks_seen.contains_key("shop.t1"));
         app.status_rows().await.unwrap();
-        assert_eq!(scans.load(Ordering::SeqCst), 2);
+        assert_eq!(scans.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
     async fn a_question_read_cut_short_after_its_listing_is_never_kept() {
-        // The listing comes back, then reading its items fails: what was
-        // read may lack the open question, so it is kept for none, and the
-        // next refresh reads again.
+        // Its relations come back, then reading the question's call fails:
+        // what was read lacks the open question, so it is kept for none,
+        // and the next refresh reads again.
         use std::sync::atomic::{AtomicBool, Ordering};
         let broken = Arc::new(AtomicBool::new(true));
         let failing = broken.clone();
@@ -32201,8 +32078,9 @@ mod tests {
                     "history_items" => json!({"items": [
                         {"node": 2, "item": {"type": "message", "role": "assistant",
                             "content": [{"type": "output_text", "text": "done"}]}},
-                        {"node": 1, "item": {"type": "message", "role": "user",
-                            "content": [{"type": "input_text", "text": "go"}]}}]}),
+                        {"node": 1, "item": {"type": "function_call", "name": asks::TOOL,
+                            "call_id": "q1", "arguments": "{\"question\": \"Go?\"}"}}]}),
+                    "relations" => json!({"relations": [opened("shop.t1", 1, "q1", 1)]}),
                     _ => json!({"error": {"code": "unexpected", "message": asked.to_string()}}),
                 },
             )
@@ -32213,7 +32091,7 @@ mod tests {
         assert!(!app.asks_seen.contains_key("shop.t1"));
         broken.store(false, Ordering::SeqCst);
         app.status_rows().await.unwrap();
-        assert!(app.asks_seen.contains_key("shop.t1"));
+        assert_eq!(app.asks_seen["shop.t1"].1.asks.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -32313,6 +32191,10 @@ mod tests {
                     "history_nodes" => {
                         read.fetch_add(1, Ordering::SeqCst);
                         json!({"nodes": [], "next_from": null})
+                    }
+                    "relations" => {
+                        read.fetch_add(1, Ordering::SeqCst);
+                        json!({"relations": [], "next_before": null})
                     }
                     "history_items" => json!({"items": []}),
                     _ => json!({"error": {"code": "unexpected", "message": asked.to_string()}}),
@@ -32605,11 +32487,7 @@ mod tests {
             ("shop.lead".to_owned(), (json!([1, 3]), Latest::default())),
             ("shop.fix".to_owned(), (json!([2, 5]), Latest::default())),
         ]);
-        let seen = HashMap::from([
-            ("shop.lead".to_owned(), (3, Seen::default())),
-            ("shop.fix".to_owned(), (5, Seen::default())),
-        ]);
-        keep_reads(&store, "shop.lead", None, &latest, &seen);
+        keep_reads(&store, "shop.lead", None, &latest);
         // A task's window counts from it, reading no history.
         let mut app = app(client);
         app.bot = "shop.fix".into();
@@ -35580,7 +35458,7 @@ mod tests {
                 let history: Vec<(i64, i64, Value)> = (1..=9)
                     .map(|node| (node, 1, items[node.to_string()].clone()))
                     .collect();
-                history_read(&history, asked).unwrap()
+                history_read(&history, asked).unwrap_or_else(|| json!({}))
             }
         })
         .await;
@@ -36590,7 +36468,7 @@ mod tests {
     }
 
     /// A question its agent closed while the window was away is closed
-    /// once it reconnects, read again where it was asked, though the
+    /// once it reconnects, as the relations on its call say, though the
     /// pages read since never hold its call.
     #[tokio::test]
     async fn a_question_closed_while_the_window_was_away_settles_once_it_reconnects() {
@@ -36598,6 +36476,9 @@ mod tests {
         let asking = json!({"type": "function_call", "name": asks::TOOL, "call_id": "c1",
             "arguments": arguments.to_string()});
         let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("relations") => json!({"relations": [
+                related_at(3, asks::closed_relation("c1", 5, "moot")), json!({"kind": asks::OPENED, "node": 3, "call_id": "c1",
+                    "at": 3, "by": {"from": {"turn": 1}}})]}),
             // While away, the agent closed it: its call and result.
             Some("history_nodes") => json!({"nodes": [{"node": 6, "turn": 2},
                 {"node": 5, "turn": 2}], "next_from": null}),
@@ -36634,6 +36515,10 @@ mod tests {
         let asking = json!({"type": "function_call", "name": asks::TOOL, "call_id": "c1",
             "arguments": arguments.to_string()});
         let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("relations") => json!({"relations": [
+                related_at(3, asks::answer_relation("c1", 6, "Yes")),
+                related_at(3, asks::closed_relation("c1", 5, "moot")), json!({"kind": asks::OPENED, "node": 3, "call_id": "c1",
+                    "at": 3, "by": {"from": {"turn": 1}}})]}),
             Some("history_nodes") => json!({"nodes": [{"node": 6, "turn": 2}], "next_from": null}),
             Some("history_items") => json!({"items": (asked["nodes"].as_array().unwrap().iter())
                 .map(|node| match node.as_i64() {
@@ -40429,9 +40314,13 @@ mod tests {
             Some("turns") => json!({"turns": [{"turn": 1, "status": "completed",
                 "started_ms": 5, "finished_ms": 6}], "next_before": null, "next_after": null}),
             Some("history_nodes") => json!({"nodes": [{"node": 2, "turn": 1}], "next_from": null}),
+            Some("relations") => json!({"relations": [opened("calc.add", 1, "q1", 1)]}),
             Some("history_items") if failing.load(Ordering::SeqCst) => {
                 json!({"error": "storage_error", "detail": "a failed read"})
             }
+            Some("history_items") if asked["nodes"] == json!([1]) => json!({"items": [
+                {"node": 1, "item": {"type": "function_call", "name": asks::TOOL,
+                    "call_id": "q1", "arguments": "{\"question\": \"Go?\"}"}}]}),
             Some("history_items") => json!({"items": [{"node": 2, "item": {"type": "message",
                 "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}}]}),
             _ => json!({}),
@@ -41144,10 +41033,11 @@ mod tests {
         let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let scanned = scans.clone();
         let client = daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("history_nodes") => {
+            Some("relations") => {
                 scanned.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                json!({"nodes": [{"node": 3, "turn": 1}]})
+                json!({"relations": [opened("calc.ask", 3, "a1", 1)]})
             }
+            Some("history_nodes") => json!({"nodes": [{"node": 3, "turn": 1}]}),
             Some("history_items") => {
                 let arguments = json!({"question": "Merge?", "options": [
                     {"label": "Yes", "explanation": "Now."},
@@ -41164,7 +41054,7 @@ mod tests {
         app.commit_call("c", Some(1), served::START, &arguments, "calc.ask/1", false);
         app.read_tasks_through().await;
         assert_eq!(drawn(&mut app)[1], "  ? Fix ask  ask  needs you");
-        // Its history is read once for the turn it ended.
+        // Its questions are read once for the turn it ended.
         app.tasks_read = None;
         app.read_tasks_through().await;
         assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -41801,6 +41691,8 @@ mod tests {
                     {"bot": "calc.fix", "turn": 4, "call_id": "c1", "gates": ["manual"]},
                     {"bot": "calc.new", "turn": 1, "call_id": "c2", "gates": ["auto"]},
                 ]}),
+                "relations" => json!({"relations": [opened("calc.ask", 7, "q1", 2),
+                    opened("calc.new", 7, "q1", 2)]}),
                 "history_nodes" if bot == "calc.ask" || bot == "calc.new" => {
                     json!({"nodes": [{"node": 7, "turn": 2}]})
                 }
@@ -43268,6 +43160,9 @@ mod tests {
         app.pin_task_asks();
         assert_eq!(pinned(&app), ["Ship it?", "Tag it?"]);
         assert_eq!(app.card_count, 2);
+        // No count until the window's own lands, then every question.
+        assert!(!app.footer(100).0.to_string().contains("? 2"));
+        app.counts = Some(status::Counts::default());
         let text = app.footer(100).0.to_string();
         assert!(text.ends_with("? 2") && !text.contains('←'), "{text}");
         tell_asks(vec![
@@ -43368,6 +43263,7 @@ mod tests {
                     seen.lock().unwrap().push(asked_for.clone());
                     json!({"message": 3, "turn": 3})
                 }
+                "relations" => json!({"relations": [opened("calc.ask", 7, "q1", 2)]}),
                 "history_nodes" if bot == "calc.ask" => json!({"nodes": [{"node": 7, "turn": 2}]}),
                 "history_nodes" => json!({"nodes": []}),
                 "turns" if bot == "calc.ask" => {
@@ -43523,6 +43419,7 @@ mod tests {
                         {"name": "calc.ask", "bot_id": 3, "created_by": "calc.lead", "head": 7},
                     ]}),
                     ("submit", _) => json!({"message": 3, "turn": null, "status": "queued"}),
+                    ("relations", _) => json!({"relations": [opened("calc.ask", 7, "q1", 2)]}),
                     ("history_nodes", "calc.ask") => json!({"nodes": [{"node": 7, "turn": 2}]}),
                     ("turns", "calc.ask") => {
                         json!({"turns": [{"turn": 2, "status": "completed"}]})
@@ -43584,6 +43481,7 @@ mod tests {
                     {"name": "calc.lead", "bot_id": 1, "head": 9},
                     {"name": "calc.ask", "bot_id": 3, "created_by": "calc.lead", "head": 7},
                 ]}),
+                ("relations", _) => json!({"relations": [opened("calc.ask", 7, "q1", 2)]}),
                 ("history_nodes", "calc.ask") => json!({"nodes": [{"node": 7, "turn": 2}]}),
                 ("turns", "calc.ask") => json!({"turns": [{"turn": 2, "status": "completed"}]}),
                 ("history_items", "calc.ask") => json!({"items": [{"node": 7, "item": {
@@ -43643,11 +43541,7 @@ mod tests {
             .await;
             let mut ask = asks::call(&asks::id(4, "q1"), &json!({"question": "Ship it?"})).unwrap();
             ask.node = Some(8);
-            let kept = Seen {
-                asks: vec![ask],
-                turn: Some(4),
-                ..Seen::default()
-            };
+            let kept = Seen { asks: vec![ask] };
             let asked = TasksAsked {
                 client,
                 all: true,
@@ -43682,6 +43576,7 @@ mod tests {
                     {"name": "calc.ask", "bot_id": 3, "created_by": "calc.lead", "head": 7},
                 ]}),
                 ("submit", _) => json!({"message": 3, "turn": 3}),
+                ("relations", _) => json!({"relations": [opened("calc.ask", 7, "q1", 2)]}),
                 ("history_nodes", "calc.ask") => json!({"nodes": [{"node": 7, "turn": 2}]}),
                 ("history_nodes", _) => {
                     json!({"nodes": [{"node": 9, "turn": 1}, {"node": 3, "turn": 1}]})
@@ -43883,13 +43778,33 @@ mod tests {
         match asked["op"].as_str()? {
             "history_nodes" => {
                 let min = asked["min_node"].as_i64().unwrap_or(i64::MIN);
-                let nodes: Vec<Value> = (history.iter())
-                    .filter(|(node, ..)| *node >= min)
+                let mut nodes: Vec<&(i64, i64, Value)> =
+                    history.iter().filter(|(node, ..)| *node >= min).collect();
+                nodes.sort_by_key(|(node, ..)| match asked["oldest_first"] == true {
+                    true => *node,
+                    false => -*node,
+                });
+                let nodes: Vec<Value> = (nodes.into_iter())
                     .map(|(node, turn, _)| {
                         json!({"node": node, "turn": turn, "written_ms": written(*node)})
                     })
                     .collect();
                 Some(json!({"nodes": nodes, "next_from": null}))
+            }
+            // Those of the kinds asked, each by the turn that wrote its
+            // entry, as a fork's own reads them.
+            "relations" => {
+                let kinds = asked["kinds"].as_array()?;
+                let turn = |at: &Value| (history.iter()).find(|(node, ..)| at == node).map(|n| n.1);
+                let relations: Vec<Value> = (fixture_relations(history).into_values())
+                    .flatten()
+                    .filter(|relation| kinds.contains(&relation["kind"]))
+                    .map(|mut relation| {
+                        relation["by"] = json!({"from": {"turn": turn(&relation["at"])}});
+                        relation
+                    })
+                    .collect();
+                Some(json!({"relations": relations, "next_before": null}))
             }
             "history_items" => {
                 let related = fixture_relations(history);
@@ -43907,6 +43822,19 @@ mod tests {
             }
             _ => None,
         }
+    }
+
+    /// The relation saying `bot` took the question of its call `call` at
+    /// `node`, in `turn`, as a `relations` page lists it.
+    pub(crate) fn opened(bot: &str, node: i64, call: &str, turn: i64) -> Value {
+        json!({"bot": bot, "kind": "opened", "node": node, "call_id": call, "at": node,
+            "by": {"from": {"bot": bot, "turn": turn}}})
+    }
+
+    /// `relation`, about the entry at `node`, as a `relations` page lists it.
+    pub(crate) fn related_at(node: i64, mut relation: Value) -> Value {
+        relation["node"] = json!(node);
+        relation
     }
 
     /// The relations Sonny would have written on `history`, by the node
@@ -44155,6 +44083,33 @@ mod tests {
         }
     }
 
+    /// Coming back from a lost connection, a window reads where its
+    /// questions stand as it did opening: one answered while it was away
+    /// folds to its answer and leaves the composer, though its answer is
+    /// older than the nodes read again.
+    #[tokio::test]
+    async fn a_reconnect_reads_where_the_questions_stand_as_opening_does() {
+        let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gone = away.clone();
+        let client = daemon_answering(move |asked| {
+            let history = asked_history(gone.load(std::sync::atomic::Ordering::SeqCst), false);
+            history_read(&history, asked).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        app.width = 80;
+        app.history().await;
+        assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("ask:4/c1"));
+        // Answered elsewhere while away; read again only from past it.
+        away.store(true, std::sync::atomic::Ordering::SeqCst);
+        let after = app.seen_node + 100;
+        app.history_since(after, true).await;
+        assert!(app.asks.is_empty());
+        let rows = drawn(&mut app);
+        assert!(rows.contains(&"┃ Answered · Now".to_owned()), "{rows:?}");
+    }
+
     /// A card drawn from a page read with no turn names its ask by the
     /// call alone, as no answer does, so the person's earlier answer did
     /// not settle it. A pick on it reads where the question stands first:
@@ -44399,7 +44354,8 @@ mod tests {
         let (client, _) = daemon_with_events(json!({}), move |asked_for| {
             let unreadable = unreadable.load(std::sync::atomic::Ordering::SeqCst);
             match asked_for["op"].as_str().unwrap_or("") {
-                "history_nodes" if unreadable => json!({"error": "unavailable"}),
+                "relations" if unreadable => json!({"error": "unavailable"}),
+                "relations" => json!({"relations": [opened("calc.ask", 7, "q1", 2)]}),
                 "inspect" => json!({"name": "calc.ask", "head": 7, "running_turn": 2}),
                 "submit" => {
                     seen.lock().unwrap().push(asked_for.clone());
@@ -46686,9 +46642,9 @@ mod tests {
         (app, terminal, reads, tell)
     }
 
-    /// A card older than the newest 200 items the window drew is read back
-    /// to a page at a time, beside the loop, and drawn once, open, the
-    /// composer answering it.
+    /// A card older than the newest 200 items the window drew is answered
+    /// from the start, and read back to a page at a time, beside the loop,
+    /// and drawn once, open.
     #[tokio::test]
     async fn a_card_beyond_the_first_200_items_is_read_back_to() {
         let (mut app, mut terminal, reads, _tell) = asked_past_the_replay(Default::default()).await;
@@ -46697,8 +46653,10 @@ mod tests {
                 .filter(|row| row.as_str() == "? Ship it?")
                 .count()
         };
+        // Its relations hold it open: the composer answers it before the
+        // window first paints, its card not drawn yet.
         assert_eq!(cards(&mut app), 0);
-        assert!(app.asking().is_none());
+        assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("ask:1/c1"));
         let first = reads.lock().unwrap().len();
         app.key(alt_n()).await;
         for _ in 0..200 {
@@ -46719,6 +46677,57 @@ mod tests {
         assert_eq!(cards(&mut app), 1);
         assert!(!drawn(&mut app).iter().any(|row| row.contains("Set aside")));
         assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("ask:1/c1"));
+    }
+
+    /// A window's own questions open, one asked past the newest 200 items
+    /// and one among them, are pinned together before it first paints,
+    /// with no store follow to tell of the older; one answered stays shut.
+    #[tokio::test]
+    async fn own_questions_however_far_back_are_pinned_together_on_attach() {
+        let said = |text: String| {
+            json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": text}]})
+        };
+        let ask = |call: &str, question: &str| {
+            json!({"type": "function_call", "name": asks::TOOL, "call_id": call,
+                "arguments": two_options(question).to_string()})
+        };
+        let taken = |call: &str| json!({"type": "function_call_output", "call_id": call, "output": "{\"asked\": true}"});
+        let picked = |call: &str, question: &str| {
+            json!({"type": "message", "role": "user", "content": [{"type": "input_text",
+                "text": format!("You asked (ask:1/{call}): {question}\n\nNow")}]})
+        };
+        let mut history: Vec<(i64, i64, Value)> = vec![
+            (1, 1, ask("c0", "Tag it?")),
+            (2, 1, taken("c0")),
+            (3, 1, ask("c1", "Ship it?")),
+            (4, 1, taken("c1")),
+            (5, 2, picked("c0", "Tag it?")),
+        ];
+        history.extend((6..=300).map(|node| (node, node, said(format!("worked on {node}")))));
+        history.extend([(301, 301, ask("c2", "Merge it?")), (302, 301, taken("c2"))]);
+        history.reverse();
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") if asked["min_node"].is_null() => {
+                let from = asked["from"].as_i64().unwrap_or(i64::MAX);
+                let limit = asked["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                let older: Vec<&(i64, i64, Value)> = (history.iter())
+                    .filter(|(node, ..)| *node <= from)
+                    .collect();
+                let nodes: Vec<Value> = (older.iter().take(limit))
+                    .map(|(node, turn, _)| json!({"node": node, "turn": turn}))
+                    .collect();
+                json!({"nodes": nodes, "next_from": older.get(limit).map(|(node, ..)| node)})
+            }
+            _ => history_read(&history, asked).unwrap_or_else(|| json!({})),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        app.history().await;
+        let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
+        assert_eq!(pinned, ["ask:1/c1", "ask:301/c2"]);
+        assert_eq!(app.asks[0].node, Some(3));
     }
 
     /// A question's turn over pages let go: each is drawn again once for
@@ -50255,13 +50264,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let store = home.join("state.sqlite");
         let start = std::time::Instant::now();
-        keep_reads(
-            &store,
-            &app.bot,
-            app.client.identity(),
-            &app.status_read,
-            &app.asks_seen,
-        );
+        keep_reads(&store, &app.bot, app.client.identity(), &app.status_read);
         eprintln!("STATUS kept in {:?}", start.elapsed());
         let (client, _events) = Client::connect(Path::new(&socket)).await.unwrap();
         let mut again = super::tests::app(client);
@@ -50272,7 +50275,6 @@ mod tests {
             &again.bot,
             again.client.identity(),
             &mut again.status_read,
-            &mut again.asks_seen,
         );
         let (_, rows) = again.status_rows().await.unwrap();
         eprintln!(
