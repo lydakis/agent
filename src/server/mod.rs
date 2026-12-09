@@ -3350,6 +3350,16 @@ pub async fn run(config: Configuration) -> Result<()> {
         copied_files: config.own_copy_files.clone(),
         known: agent_client::config::daemons(),
     };
+    // Made now, before any sandbox is built, so each keeps it read-only
+    // where the store is inside a writable root: a confined command may
+    // not change what its detached commands' shells recorded.
+    if let Some(store) = &daemon.store {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(agent_runtime::sandbox::exits(store))?;
+    }
     // Listed with the person's other daemons, so each keeps this one's
     // store and socket out of its sandboxes as this one keeps theirs. One
     // that cannot list itself, as one inside a sandbox cannot write

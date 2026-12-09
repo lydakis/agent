@@ -2235,7 +2235,9 @@ async fn detached_exit_codes(
                 tools.stopper(id),
                 command,
                 dir,
-                &[],
+                // An errexit the environment sets ends neither shell
+                // before the status is written; the command keeps it.
+                &[("SHELLOPTS".to_owned(), "errexit".to_owned())],
                 sandbox.clone(),
                 done,
             )
@@ -2269,6 +2271,7 @@ async fn detached_exit_codes(
         (3, "sleep 1"),
         (4, "sleep 1; echo out > written"),
         (5, "sleep 1; exit 3"),
+        (7, "sleep 1; false; exit 0"),
     ] {
         runs.push((id, start(id, command).await.0));
     }
@@ -2298,6 +2301,7 @@ async fn detached_exit_codes(
     );
     assert_eq!(code(&ended[4].0), (None, None));
     assert_eq!(ended[4].0["detail"], "its exit status was not recorded");
+    assert_eq!(code(&ended[5].0), (Some(1), Some(false)));
     // One that ended before a later registry looked is told so, with its
     // exit code; the registry that started it reports the same.
     let (started, parent) = start(6, "exit 6").await;

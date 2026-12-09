@@ -5453,8 +5453,10 @@ async fn spawn_detached(
 /// The shell a tracked detached command runs under, given the shell as
 /// `$0` and the command as `$1`: it runs the command as a shell started
 /// for it alone would, writing nowhere, then writes the exit status on
-/// its own output, a file beside the store, and exits with it.
-const RECORDS_EXIT: &str = r#""$0" -c "$1" >/dev/null; s=$?; echo "$s"; exit "$s""#;
+/// its own output, a file beside the store, and exits with it. The status
+/// is taken in an and-or list, so an errexit the environment sets
+/// (`SHELLOPTS`) ends neither shell before it is written.
+const RECORDS_EXIT: &str = r#""$0" -c "$1" >/dev/null && s=0 || s=$?; echo "$s"; exit "$s""#;
 
 /// The file a detached command's shell records how it exited in, made
 /// empty, in a folder only the person reads.

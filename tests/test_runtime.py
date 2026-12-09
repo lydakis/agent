@@ -2430,11 +2430,26 @@ class RuntimeTests(ModelFixture):
         client = self.client('shell')
         client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'], **({'settings': settings} if settings else {}))
         exits = self.path / 'state.sqlite.exits'
+        # Made as the daemon starts, before any detached command, so a
+        # sandbox keeps it read-only where the store is inside a writable
+        # root, as it is here.
+        if settings:
+            prompt = 'calls:' + json.dumps([['shell', {'command': f'mkdir -p {exits}; echo 0 > {exits}/forged'}]])
+            turn = client.request('submit', bot='Bob', request_id='forge', prompt=prompt)['result']['message']
+            client.finished(turn)
+            self.assertFalse((exits / 'forged').exists())
 
         def detach(command, request_id):
-            # In line behind the turns that tell of the others' ends.
-            turn = client.request('submit', bot='Bob', request_id=request_id, delivery='queue',
-                                  prompt=f'detach:{command}')['result']['message']
+            # Once the turns that tell of the others' ends are done: one
+            # queued behind them could be taken into one of them.
+            deadline, tries = time.monotonic() + 15, iter(range(1_000_000))
+            while 'result' not in (answer := client.request('submit', bot='Bob',
+                                                            request_id=f'{request_id}-{next(tries)}',
+                                                            prompt=f'detach:{command}')):
+                self.assertEqual(answer['error'], 'bot_busy', answer)
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            turn = answer['result']['message']
             self.assertEqual(client.finished(turn)['data']['status'], 'completed')
             events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
             completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
