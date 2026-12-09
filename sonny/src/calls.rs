@@ -1262,14 +1262,8 @@ pub fn agents(name: &str, arguments: &Value, output: Option<&str>, failed: bool)
             let to = arguments["to"].as_str()?.trim();
             said.what = to.to_owned();
             let status = reply.as_ref().and_then(|r| r["status"].as_str());
-            let interrupted = reply
-                .as_ref()
-                .is_some_and(|r| !r["interrupted_turn"].is_null());
             said.verb = match (status, arguments["delivery"].as_str()) {
-                _ if interrupted => "Interrupted",
-                // Asked to, but it had no turn running: a message alone.
                 (Some("running"), _) => "Started a turn for",
-                (None, _) if arguments["interrupt"] == true => "Interrupted",
                 (_, Some("queue")) => "Queued for",
                 _ => "Steered",
             }
@@ -1781,26 +1775,6 @@ Keep the rest.'"#,
         );
         let queued = json!({"to": "shop.fix", "message": "m", "delivery": "queue"});
         assert_eq!(send(queued, json!({"status": "queued"})).0, "Queued for");
-        let interrupt = json!({"to": "shop.fix", "message": "m", "interrupt": true});
-        assert_eq!(
-            send(
-                interrupt.clone(),
-                json!({"status": "queued", "interrupted_turn": 3})
-            )
-            .0,
-            "Interrupted"
-        );
-        // It had no turn running: the message started one.
-        assert_eq!(
-            send(interrupt.clone(), json!({"status": "running"})).0,
-            "Started a turn for"
-        );
-        assert_eq!(
-            agents("send_message", &interrupt, None, false)
-                .unwrap()
-                .verb,
-            "Interrupted"
-        );
 
         let listed =
             |arguments: Value| agents("list_agents", &arguments, None, false).unwrap().verb;
