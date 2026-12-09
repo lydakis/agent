@@ -1094,8 +1094,12 @@ impl App {
         if reported.is_empty() {
             return false;
         }
-        if let Some(view) = self.watch.as_mut().and_then(|w| w.problems.as_mut()) {
-            view.again();
+        // Open, or put aside for Ctrl+] to bring back.
+        let aside = self.closed.as_mut().and_then(|(_, watch)| watch.as_mut());
+        for watch in self.watch.iter_mut().chain(aside) {
+            if let Some(view) = &mut watch.problems {
+                view.again();
+            }
         }
         // Drawn in another's pane, the window around it says it.
         if !self.options.embedded
@@ -24335,9 +24339,9 @@ impl App {
         // Its rows run from its first node to the next turn's.
         if let Some(from) = self.turn_starts.get(&turn).copied() {
             let to = (self.turn_starts.range(turn + 1..).next()).map_or(i64::MAX, |(_, at)| *at);
-            if let Some(tag) = self.screen.first_end_in(from..to) {
+            if let Some(row) = self.screen.first_message_in(from..to) {
                 self.landing = None;
-                self.screen.show_tagged(tag, 2);
+                self.screen.show_row(row, 2);
                 return;
             }
         }
@@ -47166,6 +47170,38 @@ mod tests {
         assert!(app.problems_reported());
         assert_eq!(app.notice, None);
         assert!(!app.problems_reported());
+    }
+
+    /// `/problems` put aside with Esc reads again as a report comes, so
+    /// Ctrl+] brings it back with that report in it.
+    #[tokio::test]
+    async fn problems_put_aside_read_again_as_a_report_comes() {
+        let client = daemon_answering(|_| json!({})).await;
+        let mut app = app(client);
+        let dir = std::env::temp_dir().join(unique("problems-aside"));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.options.store = dir.join("state.sqlite");
+        let (open, _tell) = elsewhere::Elsewhere::told("calc");
+        app.other_projects = Some((open, Instant::now()));
+        app.problems();
+        app.close_pane(true);
+        let line = json!({"first_ms": 1, "last_ms": 1, "count": 1, "agent": "shop.fix",
+            "turn": "shop.fix/4", "sonny": "0.12.8", "model": null, "problem": "No disk"});
+        std::fs::write(problems::file(&app.options.store), format!("{line}\n")).unwrap();
+        let (open, _) = app.other_projects.as_ref().unwrap();
+        open.hear_reported("shop.fix", true);
+        assert!(app.problems_reported());
+        let at = Instant::now();
+        loop {
+            let (_, watch) = app.closed.as_mut().expect("put aside");
+            let view = watch.as_mut().unwrap().problems.as_mut().unwrap();
+            view.drain();
+            if (view.card(60, 2).lines.iter()).any(|line| line.to_string().contains("No disk")) {
+                break;
+            }
+            assert!(at.elapsed().as_secs() < 5, "never read again");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// A question's turn over pages let go: each is drawn again once for
