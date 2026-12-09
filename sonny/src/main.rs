@@ -17265,21 +17265,45 @@ impl App {
             use std::hash::{Hash, Hasher};
             let mut hash = std::hash::DefaultHasher::new();
             watch.read.hash(&mut hash);
+            self.hub_asks.hash(&mut hash);
             self.asks.iter().for_each(|ask| ask.key().hash(&mut hash));
             hash.finish()
         };
         if watch.asked.from.replace(from) != Some(from) {
+            let shared = self
+                .other_projects
+                .as_ref()
+                .map(|(open, _)| open.waiting.borrow());
+            // Every question open in the store, as the superlead lists
+            // them: the window's own, then every other the store's one
+            // follow knows, each by its asker's whole name.
+            let mut listed = self.asks.clone();
+            if let Some(shared) = &shared {
+                let had: std::collections::HashSet<String> =
+                    listed.iter().map(asks::Ask::key).collect();
+                let mut more: Vec<asks::Ask> = (shared.asks.iter())
+                    .filter(|(bot, _)| **bot != self.bot)
+                    .flat_map(|(bot, open)| {
+                        open.iter().map(|ask| asks::Ask {
+                            task: Some(asks::Asker {
+                                bot: bot.clone(),
+                                name: bot.clone(),
+                            }),
+                            ..ask.clone()
+                        })
+                    })
+                    .filter(|ask| !had.contains(&ask.key()))
+                    .collect();
+                more.sort_by_key(asks::Ask::key);
+                listed.extend(more);
+            }
             let mut of: HashMap<String, Vec<asks::Ask>> = HashMap::new();
-            for ask in &self.asks {
+            for ask in &listed {
                 let bot = (ask.task.as_ref()).map_or(&self.bot, |task| &task.bot);
                 of.entry(bot.clone()).or_default().push(ask.clone());
             }
             // A row's agent whose questions come here with none open asks
             // nothing, whatever its row read.
-            let shared = self
-                .other_projects
-                .as_ref()
-                .map(|(open, _)| open.waiting.borrow());
             let reach = |bot: &str| {
                 bot == self.bot
                     || self.fleet.as_ref().is_some_and(|fleet| fleet.below(bot))
@@ -17294,7 +17318,7 @@ impl App {
             let titles = shared.as_ref().map(|shared| &shared.titles);
             // Oldest first, as their questions are.
             let mut askers: Vec<&str> = Vec::new();
-            for task in self.asks.iter().filter_map(|ask| ask.task.as_ref()) {
+            for task in listed.iter().filter_map(|ask| ask.task.as_ref()) {
                 if !askers.contains(&task.bot.as_str())
                     && !watch.rows.iter().any(|row| row.bot == task.bot)
                 {
@@ -17365,7 +17389,11 @@ impl App {
     /// `key`, from `/status`: it goes as its card's number does, and the
     /// view's foot says to whom.
     fn answer_question(&mut self, key: &str, n: usize) {
-        let Some(ask) = self.asks.iter().find(|ask| ask.key() == key).cloned() else {
+        let Some(ask) = (self.watch.iter())
+            .flat_map(|watch| watch.asked.of.values().flatten())
+            .find(|ask| ask.key() == key)
+            .cloned()
+        else {
             return;
         };
         let answer = asks::answer(&ask, &n.to_string());
@@ -19250,7 +19278,7 @@ impl App {
             && let Some(Picked::Question(key)) = (watch.pick)
                 .and_then(|at| card_picks(watch, self.width.max(40)).into_iter().nth(at))
             && let Some(n) = c.to_digit(10).map(|n| n as usize)
-            && (self.asks.iter())
+            && (watch.asked.of.values().flatten())
                 .any(|ask| ask.key() == key && (1..=ask.options.len()).contains(&n))
         {
             self.answer_question(&key, n);
@@ -19336,8 +19364,24 @@ impl App {
                     // answer it.
                     (KeyCode::Enter, Some(Picked::Question(key))) => {
                         self.close_pane(false);
-                        self.focus = Some(key.clone());
-                        self.land_on(key);
+                        match (self.asks.iter()).find(|ask| ask.key() == key) {
+                            Some(_) => {
+                                self.focus = Some(key.clone());
+                                self.land_on(key);
+                            }
+                            // Another project's: in its asker's window.
+                            None => {
+                                if let Some(bot) = key
+                                    .strip_prefix('@')
+                                    .and_then(|key| key.split_once('/'))
+                                    .map(|(bot, _)| bot.to_owned())
+                                {
+                                    self.carry_draft = true;
+                                    self.land_after = true;
+                                    self.switch_window(bot);
+                                }
+                            }
+                        }
                     }
                     // `→` goes into a workflow's row, as `enter` does.
                     (KeyCode::Right, Some(Picked::Agent(bot)))
@@ -43685,12 +43729,12 @@ mod tests {
         );
     }
 
-    /// A task's window lists the questions of the agents below it, which
-    /// reach it; a sibling's row still says its oldest question, as it
-    /// did, and the keys pick no line of it, as this window cannot show
-    /// its card.
+    /// A task's window lists every question open in the store, as the
+    /// superlead's does: those below it, a sibling's, and another
+    /// project's, whose asker has a row under Needs you; the keys pick
+    /// each.
     #[tokio::test]
-    async fn a_tasks_status_lists_the_questions_below_it() {
+    async fn a_tasks_status_lists_every_question_open() {
         let mut helper = status_row("calc.check", "", status::Group::NeedsYou, "asks: Run it?");
         helper.maker = "calc.release".into();
         let rows = vec![
@@ -43725,10 +43769,19 @@ mod tests {
                     &["calc.lead"],
                     vec![two_way(3, "q2", "Other?")],
                 ),
+                (
+                    "shop.web",
+                    &["shop.lead"],
+                    vec![two_way(4, "q3", "Ship it?")],
+                ),
             ],
         )
         .await;
         let (lines, picks) = status_text(&app, 80);
+        assert!(
+            lines.iter().any(|line| line.contains("shop.web")),
+            "{lines:#?}"
+        );
         assert!(
             lines.iter().any(|line| line.trim() == "└ asks: Run it?"),
             "{lines:#?}"
@@ -43742,7 +43795,11 @@ mod tests {
             .collect();
         assert_eq!(
             questions,
-            [&Picked::Question("@calc.check/ask:2/q1".into())]
+            [
+                &Picked::Question("@calc.check/ask:2/q1".into()),
+                &Picked::Question("@calc.other/ask:3/q2".into()),
+                &Picked::Question("@shop.web/ask:4/q3".into()),
+            ]
         );
     }
 
