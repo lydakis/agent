@@ -16754,3 +16754,77 @@ Sandboxed (bubblewrap, workspace-write), the same: turn p50 95.01 and
 95.00 ms, ends recorded by 12.54 and 12.55 s, daemon CPU 0.53 and 0.54 s,
 peak RSS 24.2 and 22.5 MiB. Even: every time and CPU range overlaps
 main's.
+
+## Release 0.12.9 against 0.12.8
+
+0.12.9 is a patch release. It holds every pull request since 0.12.8
+(#1657 to #1678). The protocol moves from 121 to 122 (#1676, `relations`
+takes a bot pattern); the schema stays 125.
+
+This measures v0.12.8 (bdf6c19) against main at 7b4811a, one commit
+before the v0.12.9 tag (2ef6c5b): #1678 after it only changes how
+`sonny acp` reads a lead's questions when a thread binds, and the daemon
+is the same, with the same setup as "Release 0.12.8 against 0.12.7":
+release builds (glibc) on one 4-core Linux container, each side built
+with `cargo build --release --locked --bin agent`, then `-p sonny --bin
+sonny`, in its own worktree and target folder; each side its own daemon
+and Sonny, with its own 10,000-agent seed; base and head alternated,
+binaries copied fresh and the page cache dropped before each run.
+
+### Low end
+
+`bench.ends --end low`, twelve rounds a side.
+
+| Measure | 0.12.8 | 0.12.9 |
+| --- | ---: | ---: |
+| window start, s | 0.037 / 0.033 / 0.059 / 0.038 / 0.039 / 0.034 / 0.045 / 0.034 / 0.034 / 0.033 / 0.031 / 0.036 | 0.036 / 0.026 / 0.044 / 0.034 / 0.03 / 0.032 / 0.037 / 0.043 / 0.047 / 0.034 / 0.034 / 0.038 |
+| key p99, ms | 1.37 / 1.35 / 1.46 / 3.67 / 1.04 / 0.92 / 1.29 / 1.2 / 1.21 / 2.26 / 1.37 / 2.43 | 1.3 / 2.29 / 1.55 / 2.17 / 3.68 / 1.52 / 10.43 / 1.04 / 1.25 / 3.13 / 1.45 / 0.89 |
+| turn p50, ms | 44.43 / 46.38 / 44.62 / 47.73 / 44.17 / 44.18 / 45.95 / 47.02 / 48 / 47.79 / 47.63 / 47.58 | 46.09 / 47.29 / 47.99 / 44.4 / 47.74 / 47.48 / 47.53 / 46.98 / 44.44 / 44.55 / 47.96 / 45.39 |
+| turn p99, ms | 48.57 / 52.5 / 48.43 / 63.9 / 48.54 / 48.16 / 48.28 / 55.86 / 50.86 / 51.91 / 52.73 / 48.74 | 52.41 / 48.62 / 52.16 / 52.8 / 51.44 / 50.13 / 51.8 / 48.36 / 48.4 / 48.59 / 53.84 / 48.34 |
+| idle daemon PSS, MiB | 18.5 / 18.3 / 18 / 18.3 / 18.5 / 18.4 / 18.3 / 18.4 / 18.4 / 18.9 / 18.4 / 17.9 | 18.4 / 18.9 / 18.6 / 18.4 / 18.4 / 18.5 / 18.3 / 18.5 / 18.6 / 18.4 / 18.4 / 18.4 |
+| idle window PSS, MiB | 16.5 / 16.7 / 16.8 / 16.6 / 16.3 / 16.5 / 16.2 / 16.6 / 16.5 / 16.5 / 16.7 / 16.6 | 17.1 / 16.6 / 16.5 / 16.5 / 16.5 / 16.8 / 16.4 / 16.6 / 16.5 / 16.7 / 16.8 / 16.3 |
+| idle window wakeups, /s | 4.5 / 4.6 / 4.5 / 4.6 / 4.6 / 4.5 / 4.5 / 4.6 / 4.6 / 4.6 / 4.6 / 4.6 | 4.5 / 4.6 / 4.5 / 4.5 / 4.5 / 4.6 / 4.5 / 4.5 / 4.5 / 4.5 / 4.5 / 4.5 |
+
+- Even. Window start is 35 ms on both at the median, key p99 1.36 and
+  1.53 ms. Turn p50 is 46.7 and 47.1 ms: both sides land on 44 or 48 ms
+  by round, as before, and six rounds a side first read 44.5 and 47.4 ms
+  only because more of 0.12.9's landed on 48. Turn p99 is 49.8 and 50.8 ms.
+- Idle daemon PSS is 18.4 MiB on both, idle window PSS 16.55 and 16.55
+  MiB, wakeups 4.6 and 4.5 a second.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.8 | 0.12.9 |
+| --- | ---: | ---: |
+| turns finished | 9006 / 9107 / 9120 / 8827 | 9117 / 9107 / 8435 / 8992 |
+| scripts finished | 1113 / 1137 / 1128 / 1094 | 1130 / 1132 / 1019 / 1107 |
+| windows CPU, % | 5.57 / 4.94 / 5.27 / 5.33 | 4.94 / 4.72 / 5.96 / 5.33 |
+| windows PSS, MiB | 155.7 / 155.7 / 156 / 155.6 | 154.7 / 154.6 / 154.8 / 154.4 |
+| daemon CPU, % | 146.65 / 145.73 / 144.11 / 144.63 | 145.66 / 143.98 / 145.58 / 143.69 |
+| daemon PSS, MiB | 37.8 / 36.9 / 38 / 37.3 | 38.3 / 36.7 / 37.8 / 37.7 |
+| key p50, ms | 1.73 / 1.52 / 1.94 / 1.87 | 1.31 / 1.49 / 2.67 / 1.74 |
+| key p99, ms | 14.43 / 10.39 / 20.44 / 11.5 | 10.82 / 8.54 / 20.01 / 15.91 |
+| window start p50, ms | 17.01 / 18.13 / 19.78 / 17.53 | 18.95 / 15.24 / 15.43 / 17.81 |
+| window start p99, ms | 48.33 / 47.69 / 47.86 / 48 | 51.49 / 46.76 / 48.63 / 47.43 |
+
+- Even. Turns finished are 9,057 and 9,050 at the median, scripts 1,121
+  and 1,119; 0.12.9's third round (8,435) is low on both counts, and its
+  other three are inside 0.12.8's range. Daemon CPU is 145.2 and 144.8%,
+  windows CPU 5.30 and 5.13%.
+- Windows PSS over 32 windows is 155.7 and 154.65 MiB, daemon PSS 37.55
+  and 37.75 MiB.
+- Key p50 is 1.80 and 1.61 ms, p99 12.96 and 13.37 ms; window start p50
+  17.8 and 16.6 ms, p99 47.9 and 48.0 ms.
+
+An earlier run on main with #1676 merged in (18b39a7, six low and four
+high rounds) read the same: even at both ends.
+
+### Store test
+
+`tests/test_release_stores.py` with the 0.12.9 fixture
+(`tests/fixtures/store-v0.12.9.sql`, made from the published daemon) and
+0.12.8's: each opens on main, runs, goes down with `store_down.py` and
+opens on its release. It passes. 0.12.7's fixture goes, keeping the last
+two releases'.
