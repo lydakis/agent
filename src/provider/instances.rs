@@ -433,6 +433,50 @@ mod tests {
         );
     }
 
+    /// A fast bot's call that fell back to standard is placed by the
+    /// standard pools: a fast pool closed at home does not move it.
+    #[test]
+    fn a_call_at_standard_is_placed_by_the_standard_pools() {
+        let transport = Transport::new(0, 1).unwrap();
+        let each = ["anthropic@A", "anthropic@B"]
+            .map(|name| {
+                let provider =
+                    Provider::new(transport.clone(), Family::Anthropic, "http://h/v1", None)
+                        .unwrap()
+                        .with_name("anthropic");
+                (name.to_owned(), provider)
+            })
+            .into();
+        let fast = Provider::over(each)
+            .unwrap()
+            .shaped(
+                None,
+                false,
+                false,
+                Some(super::super::Speed::Fast),
+                &Default::default(),
+            )
+            .unwrap()
+            .into_owned();
+        let model = "claude-opus-5-5";
+        assert!(fast.speed_for(model).is_some());
+        let home = fast
+            .instance_for("k", model)
+            .instance_name()
+            .unwrap()
+            .to_owned();
+        close(&fast, &home, model, Duration::from_secs(30));
+        assert_ne!(
+            fast.instance_for("k", model).instance_name(),
+            Some(home.as_str())
+        );
+        let standard = fast.at_standard();
+        assert_eq!(
+            standard.instance_for("k", model).instance_name(),
+            Some(home.as_str())
+        );
+    }
+
     /// A picked instance keeps the bot's shape and its own account.
     #[test]
     fn a_picked_instance_keeps_the_bots_shape_and_its_own_key() {

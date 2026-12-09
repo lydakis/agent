@@ -4823,6 +4823,16 @@ impl Turn {
                 Some((to, model)) => (to.as_ref(), model.as_str()),
                 None => (provider, model),
             };
+            // A call that fell back to standard picks its instance by the
+            // standard pools, where it goes.
+            let standard_head;
+            let provider = match slowed && provider.speed_for(model).is_some() {
+                true => {
+                    standard_head = provider.at_standard();
+                    &standard_head
+                }
+                false => provider,
+            };
             // The provider's instance the bot's calls go to now, which
             // clients hear of when it is not the one its last call went to.
             let (picked, moved) = provider.instance(&self.bot, &home, model);
