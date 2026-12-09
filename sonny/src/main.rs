@@ -17571,6 +17571,20 @@ impl App {
             .is_some_and(|watch| watch.asked.version != version)
     }
 
+    /// An answer from `/status` to the question at `key` that did not go:
+    /// it is listed open again, to answer once more.
+    fn unanswered_in_status(&mut self, key: &str) {
+        let Some(watch) = &mut self.watch else {
+            return;
+        };
+        watch.asked.taken.retain(|taken| taken != key);
+        if (watch.asked.answered.as_ref()).is_some_and(|answered| answered.ask.key() == key) {
+            watch.asked.answered = None;
+            watch.sent = None;
+        }
+        watch.asked.from = None;
+    }
+
     /// The person's pick of option `n` (from 1) of the open question at
     /// `key`, from `/status`: it goes as its card's number does, the
     /// same steer to its asker from either section, and it folds there to
@@ -22691,7 +22705,7 @@ impl App {
             }
             Then::Retried(kept) => self.denials = kept,
             Then::Held => hold(&mut self.unsent, prompt),
-            Then::Closes(_) => {}
+            Then::Closes(ask) => self.unanswered_in_status(&ask.key()),
             Then::Spoken { said, answering } => {
                 self.give_back(&said, Vec::new());
                 if answering.is_some() {
@@ -22824,6 +22838,7 @@ impl App {
             Ok(reply) => reply,
             Err(error) => {
                 self.notice = Some(error);
+                self.unanswered_in_status(&ask.key());
                 // Answered already in its task: its card says so.
                 if let Some(state) = answered {
                     self.settle(&ask.key(), state);
@@ -44795,6 +44810,48 @@ mod tests {
         .await;
         assert!(!app.chatting);
         assert_eq!(app.focus.as_deref(), Some("@calc.halves/ask:3/q2"));
+    }
+
+    /// An answer from `/status` the daemon refuses leaves the question
+    /// open there, to answer again.
+    #[tokio::test]
+    async fn a_question_whose_answer_is_refused_stays_in_status() {
+        let client = daemon_answering(|asked| match asked["op"].as_str().unwrap_or("") {
+            "submit" => json!({"error": "bot_not_found", "detail": "no such bot"}),
+            _ => json!({}),
+        })
+        .await;
+        let rows = vec![status_row(
+            "calc.lead",
+            "Calculator",
+            status::Group::Idle,
+            "",
+        )];
+        let (mut app, _tell) = status_asking(
+            client,
+            ("calc.lead", "calc"),
+            rows,
+            &[],
+            &[(
+                "shop.web",
+                &["shop.lead"],
+                vec![two_way(4, "q3", "Ship it?")],
+            )],
+        )
+        .await;
+        pick_question(&mut app, "@shop.web/ask:4/q3");
+        app.key(Event::Key(event::KeyEvent::new(
+            KeyCode::Char('1'),
+            KeyModifiers::NONE,
+        )))
+        .await;
+        app.beside_done().await;
+        app.list_questions();
+        assert_eq!(
+            question_rows(&app, 80),
+            ["Asks elsewhere · 1", "? Ship it? shop.web"]
+        );
+        assert_eq!(app.watch.as_ref().unwrap().sent, None);
     }
 
     /// `enter` on a question of another window lands on that question's
