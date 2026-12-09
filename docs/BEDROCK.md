@@ -61,6 +61,14 @@ so discovery lists the control plane's inference profiles, as for `bedrock`,
 offering every one that is not Anthropic's; which vendors' models the
 Responses route serves is left to the model cards, not guessed from ids.
 
+Each binding can name several AWS accounts, one profile each
+(`--provider bedrock@team-a --provider bedrock@team-b`, added 2026-12-09):
+a fleet past one account's per-minute token quota gets a second bucket,
+and each bot stays on one account so its prompt cache stays warm, moving
+to the next only while its own is refused. A profile signs with its own
+keys alone, never `AWS_*` keys or a Bedrock API key in the environment.
+See [several accounts per provider](RUST_PROTOTYPE.md#several-accounts-per-provider).
+
 ## Regions and model access
 
 **Observed** 2026-09-28 on the owner's account: Mantle in us-west-2 listed one

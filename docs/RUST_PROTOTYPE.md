@@ -772,7 +772,8 @@ model response, without an additional disk commit.
 ## Providers and models
 
 A model reference is `PROVIDER/MODEL`. A provider spec is
-`NAME[=FAMILY[,BASE_URL[,KEY_ENV]]]` with two protocol families:
+`NAME[@ACCOUNT][=FAMILY[,BASE_URL[,KEY_ENV]]]` with two protocol families
+(`@ACCOUNT` names one of [several accounts](#several-accounts-per-provider)):
 
 | Family | Protocol | Defaults |
 | --- | --- | --- |
@@ -872,7 +873,10 @@ own process: it registers a client for the user and workspace on the first
 sign-in (`client_id=dynamic_agent_client`, PKCE, a `127.0.0.1` callback,
 default port 1455), checks the ID token against OpenAI's keys and the plan
 scope `chatgpt.tokens.use.direct`, and writes `~/.agent/chatgpt.json`
-(`AGENT_CHATGPT_LOGIN` names another file) with mode 0600. Later sign-ins
+(`AGENT_CHATGPT_LOGIN` names another file) with mode 0600; `--as ACCOUNT`
+saves another plan's login as `~/.agent/keys/chatgpt@ACCOUNT.json`, where
+no sandboxed bot reads it (beside the file `AGENT_CHATGPT_LOGIN` names, where
+it names one), for the instance `chatgpt@ACCOUNT`. Later sign-ins
 reuse the issued client and must return the same account (`sub`), else
 `login_account_changed`; a first sign-in without the plan scope is still
 saved, so the next one reuses its client. The printed address leaves out
@@ -916,6 +920,70 @@ endpoint: a `chatgpt` spec naming another URL authenticates with the key
 variable it names, or with nothing, so a local or synthetic endpoint never
 receives the real token.
 
+### Several accounts per provider
+
+Specs that share a name are **instances** of one provider, each a full
+binding with its own credential, pools, cooldowns, sockets and sign-in, so
+two accounts give two rate-limit buckets. A bot's model path stays
+`NAME/MODEL`. `@ACCOUNT` says what each one signs as:
+
+- On Bedrock (`bedrock`, `bedrock-openai`, `bedrock-openai-runtime`, or a
+  Bedrock URL), an AWS profile: its keys through
+  `aws configure export-credentials --profile ACCOUNT` and its region before
+  `AWS_PROFILE`'s (`AWS_REGION` still comes first). The `AWS_*` keys and
+  `AWS_BEARER_TOKEN_BEDROCK` in the environment are ignored, so a stray key
+  never signs as another account.
+- On `chatgpt`, the login `agent login chatgpt --as ACCOUNT` saved, in
+  `~/.agent/keys/chatgpt@ACCOUNT.json`.
+- Anywhere else, the variable that holds the key, as `KEY_ENV` would.
+
+Beside a `KEY_ENV`, `@ACCOUNT` only names the instance, and the key comes
+from that variable, as for several Bedrock API keys. The same instance twice
+is refused (`duplicate_provider`), and so are instances of one name that
+speak another API family or transport (`invalid_provider_spec`). Each family:
+
+```sh
+# Claude on Bedrock runtime, three AWS accounts
+AGENT_PROVIDER="bedrock@team-a bedrock@team-b bedrock@team-c"
+# GPT on Bedrock Mantle, and on runtime's OpenAI route
+AGENT_PROVIDER="bedrock-openai@team-a bedrock-openai@team-b"
+AGENT_PROVIDER="bedrock-openai-runtime@team-a bedrock-openai-runtime@team-b"
+# Bedrock API keys instead of profiles: one variable each
+AGENT_PROVIDER="bedrock@a=anthropic,https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1,BEDROCK_KEY_A
+                bedrock@b=anthropic,https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1,BEDROCK_KEY_B"
+# OpenAI and Anthropic keys
+AGENT_PROVIDER="openai@OPENAI_KEY_A openai@OPENAI_KEY_B"
+AGENT_PROVIDER="anthropic@ANTHROPIC_KEY_A anthropic@ANTHROPIC_KEY_B"
+# Two ChatGPT plans, each signed in once
+agent login chatgpt --as work && agent login chatgpt --as home
+AGENT_PROVIDER="chatgpt@work chatgpt@home"
+```
+
+OpenAI's [Sign in with ChatGPT terms](https://openai.com/policies/sign-in-with-chatgpt-terms/)
+(section 3.1, read 2026-12-09) forbid rotating accounts or pooling plan usage
+to get past usage limits.
+
+A bot calls the instance its cache key ranks first (rendezvous hashing, so
+an instance added or removed moves only the bots that rank it first) among
+those no refusal closes for its model, and stays there so its prompt cache
+stays warm. A refusal that closes a pool (a rate limit, an overload, a
+quota) sends its call again at once to the next open instance in the bot's
+order, and its later calls go there until home opens, then back. Each move
+is one live `instance_changed` event (`bot`, `turn`, `from`, `to`, and
+`error`, the refusal's code while it still closes the instance left, else
+null). On a socket, the bot's connection on the instance it left closes and
+the next call opens one on the new one. With every instance closed, the turn
+parks until the first opens. A refusal no other instance would answer
+differently (a rejected key, a failed sign-in, a model the account does not
+serve) is not a move: it fails or holds the turn, its detail starting with
+the instance's name and its facts naming it as `instance`. Weights, other
+strategies, spreading one bot's calls and moving mid-turn are left out, as is
+failing over to another provider (that is `[fallbacks]`). The model listing
+is the first instance's. `ready.providers.NAME` is the first instance's
+binding with every instance's under `instances`; `stats.providers.NAME` is
+`instances`, each instance's pools by name, and `away`, the bots off their
+first instance now. One instance is the provider as before.
+
 Responses requests explicitly include `reasoning.encrypted_content` even when
 no reasoning effort is configured, because a model can reason by default.
 [OpenAI's reasoning documentation](https://developers.openai.com/api/docs/guides/reasoning)
@@ -940,8 +1008,10 @@ retries it (`parse_failed_response`); one with a code Codex treats as terminal
 `provider_incomplete`, as does a response that ended `incomplete`. The event's
 kind and code decide it, never its words. A complete
 HTTP 429 body with `error.code` or `error.type` equal to `insufficient_quota`
-becomes `provider_quota_exhausted`, without retrying or pausing the shared pool;
-the turn is held on it ([held turns](#held-turns)).
+becomes `provider_quota_exhausted`, without retrying or pausing the shared pool
+(with [several accounts](#several-accounts-per-provider), it closes that
+account's pool as a rate limit does, so its bots move); the turn is held on
+it ([held turns](#held-turns)).
 Transport failures (`provider_connection_failed`, or `provider_connection_os_N`
 when an OS error code is known) carry the cause chain as detail: the URL and
 the HTTP, TLS, or socket layer that failed, never a header. The selected provider's credential is redacted from decoded messages (and its
@@ -2062,7 +2132,8 @@ start was refused for such a cause, held in line: see
 the running turn: `message` names it, `node` its item, `from`
 or `origin` its sender as on `accepted`, and `attached: true` when it was sent
 with `delivery: "attach"`), `message_ended` (a message ended in line,
-`withdrawn` or `failed`), and
+`withdrawn` or `failed`), `instance_changed` (a bot's calls moved to another
+[instance](#several-accounts-per-provider) of their provider), and
 `turn_finished` (with status, checkpoint, error code, and detail). A
 `submit` response includes the message's `handle`, `BOT/N`, and its
 `status`.

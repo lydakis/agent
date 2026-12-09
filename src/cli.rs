@@ -188,8 +188,8 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "login",
         about: "Sign in with ChatGPT so the chatgpt provider spends your plan",
-        usage: "login chatgpt [--port N]",
-        flags: "--port --pretty",
+        usage: "login chatgpt [--as ACCOUNT] [--port N]",
+        flags: "--as --port --pretty",
         settings: "",
         startup: false,
     },
@@ -323,7 +323,7 @@ pub fn help(name: Option<&str>) -> Result<()> {
         );
     }
     println!(
-        "\nValue flags accept --flag VALUE or --flag=VALUE; -- ends option parsing.\nJSON is the default; --pretty selects human output.\nExit status: 0 success, 1 failed/incomplete operation, 2 invalid usage; serve exits 75 when another daemon owns the store; sandbox exits with its command's status, or 125 for a failure of its own.\nProvider: NAME[=FAMILY[,BASE_URL[,KEY_ENV]]]; families: responses, responses-ws (Responses over WebSocket), anthropic."
+        "\nValue flags accept --flag VALUE or --flag=VALUE; -- ends option parsing.\nJSON is the default; --pretty selects human output.\nExit status: 0 success, 1 failed/incomplete operation, 2 invalid usage; serve exits 75 when another daemon owns the store; sandbox exits with its command's status, or 125 for a failure of its own.\nProvider: NAME[@ACCOUNT][=FAMILY[,BASE_URL[,KEY_ENV]]], several of one NAME sharing its load; families: responses, responses-ws (Responses over WebSocket), anthropic."
     );
     Ok(())
 }
@@ -555,6 +555,10 @@ fn print_flags(flags: &str) {
             "--port" => (
                 "N",
                 "Wait for the browser's sign-in on 127.0.0.1:N; default 1455",
+            ),
+            "--as" => (
+                "ACCOUNT",
+                "Save the sign-in as ACCOUNT, for the provider instance chatgpt@ACCOUNT, in ~/.agent/keys",
             ),
             "--context-bytes" => ("N", "A new bot's model context bytes; default 8 MiB"),
             "--context-items" => ("N", "A new bot's model context items; default 4096"),
