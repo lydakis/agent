@@ -79,7 +79,7 @@
 //! sky_haiku_margin = 50         # how much busier, in percent, a challenger must be to take the title
 //! sky_haiku_hold = 10           # minutes the title is held before it can pass
 //! tool_processes = 8            # processes Sonny runs for agents' tool calls at once in all; 0, the default, four times the CPUs
-//! lookout_waiting = 4096        # events from sources that wait for one agent, 1024 by default; past it newer ones are not kept, and its next note says so; 0 no limit
+//! lookout_waiting = 4096        # events from sources that wait for each follow of one agent, 1024 by default; past it that follow's newer ones are not kept, and its next note says so; 0 no limit
 //! lookout_trailer = "Reply only when it is urgent."  # what ends every lookout note, under a [lookout] header; by default when to reply; "" none
 //! default_permissions = "strict"   # the /permissions row a new lead starts in, auto by default
 //! browser_confirm = ["eval"]    # agent-browser actions the agent's gate approves; eval, download, upload and state by default
@@ -825,9 +825,9 @@ pub struct Sonny {
     /// The processes Sonny runs for agents at once in all, for tool calls
     /// the tool host answers. 0 for four times the CPUs.
     pub tool_processes: u64,
-    /// How many events from sources wait for one agent at most: past it,
-    /// newer ones are not kept, and its next note says how many, from
-    /// where and when. 0 for no limit.
+    /// How many events from sources wait for each follow of one agent at
+    /// most: past it, that follow's newer ones are not kept, and its next
+    /// note says how many, from where and when. 0 for no limit.
     pub lookout_waiting: u64,
     /// What ends every note the lookout sends, under a `[lookout]` header:
     /// by default when to reply to it ([`LOOKOUT_TRAILER`]); empty for none.
