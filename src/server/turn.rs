@@ -10655,6 +10655,7 @@ mod tests {
             "us-east-1".into(),
             "bedrock",
             None,
+            None,
             vec![
                 ("AWS_ACCESS_KEY_ID".into(), String::new()),
                 ("AWS_SECRET_ACCESS_KEY".into(), String::new()),

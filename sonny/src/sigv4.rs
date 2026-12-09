@@ -6,7 +6,8 @@
 //! is signed with AWS Signature Version 4, as AWS's MCP proxy
 //! (mcp-proxy-for-aws) signs its own. The body's SHA-256 is signed, which
 //! API Gateway's IAM auth requires and every service takes. Keys come from
-//! the AWS chain through the runtime's own signer ([`agent_client::aws`]),
+//! the AWS chain, or the one profile a server's `profile` names, through
+//! the runtime's own signer ([`agent_client::aws`]),
 //! are held in memory only, and are re-resolved before they expire. Tools
 //! and the events extension both travel this way, being requests to the
 //! same server.
@@ -121,14 +122,14 @@ fn named(message: &ClientJsonRpcMessage) -> Option<HeaderValue> {
     HeaderValue::from_str(&value).ok()
 }
 
-/// One signer for each service, region and kept AWS variables in this
-/// process, so a server connected again, or several signed for the same,
+/// One signer for each service, region, profile and kept AWS variables in
+/// this process, so a server connected again, or several signed for the same,
 /// reuse the keys the AWS CLI gave rather than ask it again. The AWS
 /// variables in ~/.agent/keys/env (where setup keeps `AWS_PROFILE`) stand
 /// over Sonny's environment, as they do for the daemon it starts and for
 /// a bearer token's variable; kept anew there, they make a new signer.
 fn signer(sigv4: &Sigv4) -> Arc<Aws> {
-    type Signers = BTreeMap<(String, String, Vec<(String, String)>), Arc<Aws>>;
+    type Signers = BTreeMap<(String, String, Option<String>, Vec<(String, String)>), Arc<Aws>>;
     static SIGNERS: Mutex<Signers> = Mutex::new(BTreeMap::new());
     let kept: Vec<(String, String)> = agent_client::env_file::path()
         .and_then(|file| agent_client::env_file::read(&file).ok())
@@ -138,9 +139,20 @@ fn signer(sigv4: &Sigv4) -> Arc<Aws> {
         .collect();
     let mut signers = SIGNERS.lock().unwrap_or_else(|e| e.into_inner());
     let signer = signers
-        .entry((sigv4.service.clone(), sigv4.region.clone(), kept))
-        .or_insert_with_key(|(service, region, kept)| {
-            Arc::new(Aws::new(region.clone(), service, None, kept.clone()))
+        .entry((
+            sigv4.service.clone(),
+            sigv4.region.clone(),
+            sigv4.profile.clone(),
+            kept,
+        ))
+        .or_insert_with_key(|(service, region, profile, kept)| {
+            Arc::new(Aws::new(
+                region.clone(),
+                service,
+                profile.as_deref(),
+                None,
+                kept.clone(),
+            ))
         });
     Arc::clone(signer)
 }
