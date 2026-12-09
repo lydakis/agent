@@ -1963,6 +1963,10 @@ async fn run_call(
                 .await
                 .map(Value::String)
         }
+        // Light: a line in a file, in the host, with no process.
+        Some(crate::problems::TOOL) => crate::problems::answer(client, store, &call)
+            .await
+            .map(Value::String),
         Some(AUTOMATIONS) => automate(client, &call, me, store, socket, place)
             .await
             .map(Value::String),
@@ -2084,7 +2088,9 @@ pub enum Admitted {
 /// own place in the budget's queue, one command at a time.
 fn needs_place(call: &Value) -> bool {
     match call["name"].as_str() {
-        Some(EXEC | BROWSER | DESKTOP | WORKFLOW | crate::reactions::TOOL) => false,
+        Some(
+            EXEC | BROWSER | DESKTOP | WORKFLOW | crate::reactions::TOOL | crate::problems::TOOL,
+        ) => false,
         Some(AUTOMATIONS) => looks(&call["arguments"]),
         _ => true,
     }

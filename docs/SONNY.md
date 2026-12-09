@@ -1474,7 +1474,7 @@ keep the index they were created with.
 
 ## Tool host
 
-Sonny's agent tools (`start_task`, `remove_task`, `memory`, `automations`, `follows`, `commons`, `exec`, `workflow`, `browser`, `desktop`, `margin`, `live`, `show_agent`, `new_project`, `react`, `ask`) are answered by the daemon companion `sonny-tool-host` (`sonny tool-host --store STORE --socket SOCKET`).
+Sonny's agent tools (`start_task`, `remove_task`, `memory`, `automations`, `follows`, `commons`, `exec`, `workflow`, `browser`, `desktop`, `margin`, `live`, `show_agent`, `new_project`, `react`, `ask`, `report_problem`) are answered by the daemon companion `sonny-tool-host` (`sonny tool-host --store STORE --socket SOCKET`).
 
 - Runs independently of `sonny-lookout` so slow MCP calls, workflows, or browser sessions never delay event delivery.
 - Stays alive when all Sonny windows close (`STORE.tool-host.lock`, `STORE.tool-host.sonny`, `STORE.tool-host.cursor`), exiting 30s after the daemon stops.
