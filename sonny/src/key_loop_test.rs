@@ -259,6 +259,7 @@ fn window(client: Arc<Client>, socket: PathBuf) -> App {
         reopened: false,
         updated_from: None,
         land: false,
+        land_ask: None,
         turn: None,
         before: None,
         by_setting: false,

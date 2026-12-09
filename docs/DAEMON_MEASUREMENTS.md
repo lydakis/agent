@@ -16718,3 +16718,39 @@ benches (store work per turn counted the same on both sides):
 | lifecycle | peak RSS, MiB | 28.883 | 28.941 |
 
 Even: the head's medians are lower or within 1% on every row.
+
+## Detached commands keep their exit code across a restart, 2026-12-09
+
+A detached command on a handle now runs under a shell that runs it as a
+shell of its own would, then writes its exit status on its own output and
+exits with it, as podman's conmon writes a container's for whoever manages
+it later. The daemon points that output at `STORE.exits/ID` before the
+spawn, so a sandbox needs no new rule: the file is open before the
+sandbox starts. A daemon that found the command again, and is not its
+parent, reads the file when it ends; the daemon that started it still
+reaps it. The file goes once the end is recorded. Nothing changes on a
+foreground, background or terminal call: only `sh`'s arguments became a
+slice.
+
+Per detached command: one more shell process while it runs (about 3.4 MiB
+RSS, mostly shared pages), one small file made off the runtime thread
+before it starts, one read and one remove after it ends. Daemon start
+reads one file per detached row that ended while no daemon ran.
+
+48 detached `sleep 8; exit 3` turns on one bot, then a wait on every
+handle, main b511936 against the branch, release builds, Linux, four
+alternating rounds (median, then range):
+
+| | main | branch |
+| --- | --- | --- |
+| turn p50, ms | 94.95 (94.86–95.03) | 94.98 (94.83–95.00) |
+| turn p95, ms | 97.2 (95.9–98.7) | 97.6 (95.8–99.0) |
+| until every end is recorded, s | 12.52 (12.51–12.52) | 12.54 (12.52–12.54) |
+| daemon CPU, s | 0.51 (0.50–0.54) | 0.54 (0.52–0.56) |
+| daemon peak RSS, MiB | 23.5 (23.0–23.9) | 22.4 (22.0–22.7) |
+| processes in a running command's group | 2 | 3 |
+
+Sandboxed (bubblewrap, workspace-write), the same: turn p50 95.01 and
+95.00 ms, ends recorded by 12.54 and 12.55 s, daemon CPU 0.53 and 0.54 s,
+peak RSS 24.2 and 22.5 MiB. Even: every time and CPU range overlaps
+main's.
