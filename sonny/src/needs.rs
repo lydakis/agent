@@ -425,13 +425,21 @@ async fn ask_at(
             let at = ended.map(|(at, _)| at);
             (steps.into_iter().find(is_call), result, at)
         }
+        // A call the model made, at its entry; or after it, where a
+        // switch of family split the entry: the question stays at the
+        // entry its relations name.
         None => {
-            let Some(made) = entry.and_then(|entry| {
+            let made = entry.and_then(|entry| {
                 (crate::responses(&entry["item"]).into_iter()).find(|item| is_call(item))
-            }) else {
-                return Some(None);
+            });
+            let (at, made) = match made {
+                Some(made) => (node, made),
+                None => match after(client, bot, node, turn, is_call).await? {
+                    Some(found) => found,
+                    None => return Some(None),
+                },
             };
-            let result = result_of(client, bot, node, turn, call).await?;
+            let result = result_of(client, bot, at, turn, call).await?;
             (Some(made), result.map(|(_, said)| said), Some(node))
         }
     };
@@ -462,6 +470,21 @@ async fn result_of(
     turn: i64,
     call: &str,
 ) -> Option<Option<(i64, String)>> {
+    let result = |item: &Value| item["type"] == "function_call_output" && item["call_id"] == call;
+    let found = after(client, bot, node, turn, result).await?;
+    Some(found.map(|(at, item)| (at, crate::output(&item).0)))
+}
+
+/// The first item of `bot`'s turn `turn` after `node` that is `wanted`,
+/// with its node. None when a read failed; inside, none when the turn
+/// holds none after it.
+async fn after(
+    client: &Client,
+    bot: &str,
+    node: i64,
+    turn: i64,
+    wanted: impl Fn(&Value) -> bool,
+) -> Option<Option<(i64, Value)>> {
     let mut from = node;
     loop {
         let page = (client.request(
@@ -497,11 +520,9 @@ async fn result_of(
                 }
                 rest = &rest[read.len().min(rest.len())..];
                 for entry in read {
-                    if let Some(result) = (crate::responses(&entry["item"]).iter()).find(|item| {
-                        item["type"] == "function_call_output" && item["call_id"] == call
-                    }) {
-                        let at = entry["node"].as_i64().unwrap_or(node);
-                        return Some(Some((at, crate::output(result).0)));
+                    let found = crate::responses(&entry["item"]).into_iter().find(&wanted);
+                    if let Some(item) = found {
+                        return Some(Some((entry["node"].as_i64().unwrap_or(node), item)));
                     }
                 }
             }
@@ -1635,7 +1656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_question_s_result_is_read_however_far_after_and_before_the_next_turn() {
+    async fn a_question_and_its_result_are_read_however_far_after_and_before_the_next_turn() {
         let call = |call: &str| {
             let arguments = json!({"question": "Ship it?", "options": [{"label": "Yes"}]});
             json!({"type": "function_call", "name": crate::asks::TOOL, "call_id": call,
@@ -1656,13 +1677,20 @@ mod tests {
             (102, 2, call("a2")),
             (103, 2, output("a2", 22)),
             (104, 3, said.clone()),
+            // A switch of family split one entry in two: its text, where
+            // the relation is kept, then its call.
+            (105, 4, said.clone()),
+            (106, 4, call("a3")),
+            (107, 4, output("a3", 33)),
         ]);
         let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
             Some("relations") => json!({"relations": [
                 {"id": 1, "kind": crate::asks::OPENED, "node": 1, "call_id": "a1", "at": 1,
                  "by": {"from": {"bot": "p.lead", "turn": 1}}},
                 {"id": 2, "kind": crate::asks::OPENED, "node": 102, "call_id": "a2", "at": 102,
-                 "by": {"from": {"bot": "p.lead", "turn": 2}}}], "next_before": null}),
+                 "by": {"from": {"bot": "p.lead", "turn": 2}}},
+                {"id": 3, "kind": crate::asks::OPENED, "node": 105, "call_id": "a3", "at": 105,
+                 "by": {"from": {"bot": "p.lead", "turn": 4}}}], "next_before": null}),
             Some("messages") => json!({"messages": [], "next_after": null}),
             // The oldest after the floor, listed newest first, as the
             // daemon lists them.
@@ -1681,8 +1709,17 @@ mod tests {
         })
         .await;
         let read = scan(&client, "p.lead").await.unwrap();
-        let deadlines: Vec<Option<i64>> = read.asks.iter().map(|ask| ask.deadline).collect();
-        assert_eq!(deadlines, [Some(11), Some(22)]);
+        let read: Vec<(Option<i64>, Option<i64>)> = (read.asks.iter())
+            .map(|ask| (ask.node, ask.deadline))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (Some(1), Some(11)),
+                (Some(102), Some(22)),
+                (Some(105), Some(33))
+            ]
+        );
     }
 
     #[tokio::test]

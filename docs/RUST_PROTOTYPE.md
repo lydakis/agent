@@ -4749,8 +4749,9 @@ the page then lists the relations of `kinds` every bot it names holds,
 each with the `bot` that holds it, so a relation a fork reads from its
 source comes once for each. Such a page reads the store's relations
 newest first, looks at up to `limit` of the named bots' (here at most
-1024) and holds as many as fit in half a response, at least one;
-`next_before` goes on.
+1024) and holds as many as fit in half a response, at least one. It
+goes past at most 16,384 relations of bots the pattern leaves out, so a
+page may list none and still give `next_before`, which goes on.
 `node` names one bot's entry, so it takes no pattern
 (`invalid_relation_page`). Schema 124 adds `relations` and `forks` (which bots a
 fork reads relations of, and the last relation of each it reads, filled

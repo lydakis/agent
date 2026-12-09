@@ -68,6 +68,10 @@ pub(super) fn echo(conn: &Connection, message: i64, data: &mut Value) -> Result<
 /// pattern names again.
 const PATTERN_PAGE: usize = 1024;
 
+/// The most relations of bots a pattern leaves out that its page goes
+/// past, so one page reads a bounded stretch of the store.
+const PATTERN_PASS: usize = 16 * PATTERN_PAGE;
+
 /// The columns a relation is read by, in this order, for [`view`].
 const RELATION: &str = "id,kind,node,call_id,at,body,author,written_ms";
 
@@ -679,8 +683,9 @@ impl Database {
     /// named with the bot whose history holds it: one a fork reads from
     /// its source comes once for each bot that holds it. Read newest
     /// first across the store, so a page goes past the relations of bots
-    /// the pattern leaves out; up to `limit` are looked at, and as many as
-    /// fit in half a response, at least one.
+    /// the pattern leaves out, up to [`PATTERN_PASS`] of them; up to
+    /// `limit` are looked at, and as many as fit in half a response, at
+    /// least one.
     fn relations_matching(
         &self,
         pattern: &str,
@@ -735,6 +740,7 @@ impl Database {
         ])?;
         let room = crate::output::MAX_EVENT / 2;
         let (mut relations, mut bytes, mut looked, mut last) = (Vec::new(), 0, 0, None);
+        let mut passed = 0;
         let mut next = None;
         let mut held = HashMap::new();
         let mut entries = HashMap::new();
@@ -757,6 +763,11 @@ impl Database {
                 }
             };
             if readers.is_empty() {
+                passed += 1;
+                if passed == PATTERN_PASS {
+                    next = Some(row.get::<_, i64>(1)?);
+                    break;
+                }
                 continue;
             }
             if looked == limit {
