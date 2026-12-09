@@ -14,11 +14,10 @@
 //!
 //! It reads what `/status` reads, the way the sky and `/switch` do, on a
 //! connection of its own: the calls held for the person ([`needs::listing`])
-//! and each idle agent's question as of its last turn, taken from what any
-//! window kept beside the store ([`crate::kept_seen`]) and read only where
-//! none did, and each running agent's question as its history holds it now,
-//! read and kept for no other window, and read again once its turn ends. From then on the daemon's events keep it ([`needs::Needs`]),
-//! and nothing is read again on a timer.
+//! and every agent's questions at once, as the relations on their calls
+//! say ([`needs::scan_all`]), a running agent's read again once its turn
+//! ends. From then on the daemon's events keep it ([`needs::Needs`]), and
+//! nothing is read again on a timer.
 //!
 //! Every agent is followed only for the events that can start a wait on
 //! the person ([`WIDE`]): a call held for a verdict, a call starting (a
@@ -59,7 +58,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast, watch};
 
-use crate::needs::{self, Seen};
+use crate::needs;
 use crate::standing;
 
 /// The kinds of event every agent is followed for: those that can start
@@ -948,7 +947,6 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         mut order,
         named_as_sides,
         mut copies,
-        mut seen_of,
         running,
         mut closed,
         mut made_by,
@@ -1050,16 +1048,13 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             let by = event["data"]["created_by"].as_str().unwrap_or_default();
             made_by.made(&bot, by, &order);
             let stirred = needs.stirred(&bot);
-            if let Some(seen) = needs::scan(&client, &bot, None).await
+            if let Some(seen) = needs::scan(&client, &bot).await
                 && needs.stirred(&bot) == stirred
             {
                 // One whose inherited question is answered in line is
                 // followed too: the answer may yet be taken back.
                 forked =
                     needs.read(&bot, &seen, closed.contains(&bot), false) || needs.answering(&bot);
-                if forked {
-                    seen_of.insert(bot.clone(), seen.seen);
-                }
                 read = forked;
             }
         }
@@ -1092,18 +1087,12 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         // files it under Done. A call it holds still waits on the person.
         if ours && event["event"] == "closed" {
             changed |= needs.done(&bot);
-            seen_of.remove(&bot);
         }
         // A turn that may have asked or answered, read once it ends, or an
-        // answer or close related apart from one: read on from what was
-        // read, which keeps a question asked further back than one read.
+        // answer or close related apart from one.
         for (due, turn) in needs.due() {
             let stirred = needs.stirred(&due);
-            let seen = match seen_of.get(&due) {
-                Some(was) => needs::scan_since(&client, &due, turn, was).await,
-                None => needs::scan(&client, &due, turn).await,
-            };
-            let Some(seen) = seen else {
+            let Some(seen) = needs::scan(&client, &due).await else {
                 continue;
             };
             // An event since changed its question: read again.
@@ -1111,11 +1100,17 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
                 needs.again(&due, turn);
                 continue;
             }
-            match needs.read(&due, &seen, closed.contains(&due), false) {
-                true => seen_of.insert(due.clone(), seen.seen),
-                false => seen_of.remove(&due),
-            };
+            needs.read(&due, &seen, closed.contains(&due), false);
             read = true;
+            // A question found by reading, as one a backfill put: its line
+            // from here on, to see it answered.
+            if needs.waits(&due) && !narrow.contains_key(&due) {
+                let asked = json!({"bot": due, "after": cursor, "kinds": NARROW});
+                if !lanes.follow(&client, asked).await {
+                    return;
+                }
+                narrow.insert(due.clone(), true);
+            }
         }
         if changed || read {
             tell_waiting(&needs, &order, &made_by, tell);
@@ -1260,9 +1255,6 @@ struct Seeded {
     named_as_sides: HashSet<String>,
     /// The copies listed that expire ([`copy`]): no project's agents.
     copies: HashSet<String>,
-    /// What the history of each agent with a question open said, kept to
-    /// read again when a lead marks it done.
-    seen_of: HashMap<String, Seen>,
     /// The agents whose turn ran, read again once it ends.
     running: Vec<String>,
     /// The agents closed that hold a call for the person, or whose turn
@@ -1307,87 +1299,28 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     // Those closed while their turn runs, which can still ask.
     closed.extend(closed_running(client).await?);
     needs.held(held, theirs);
-    let mut seen_of: HashMap<String, Seen> = HashMap::new();
+    // Every agent's questions at once, from what the relations on its
+    // calls say, however far back each was asked.
+    let wanted = |bot: &standing::Agent| theirs(&bot.name) && bot.head.is_some() && !bot.closed;
+    let read = |name: &str| {
+        (listed.binary_search_by(|row| row.name.as_str().cmp(name)))
+            .is_ok_and(|at| wanted(&listed[at]))
+    };
+    let mut reads = match listed.iter().any(wanted) {
+        true => needs::scan_all(client, "*.*", read).await?,
+        false => HashMap::new(),
+    };
     let mut running = Vec::new();
-    let identity = client.identity().map(str::to_owned);
-    let kept = crate::kept_seen(store, identity.as_deref());
-    let mut read: HashMap<String, (i64, Seen)> = HashMap::new();
-    // The answers waiting in every line, read once, when a kept read
-    // with a question open first needs them.
-    let mut lines: Option<Option<Vec<(String, crate::asks::InLine)>>> = None;
-    for bot in &listed {
-        if !theirs(&bot.name) || bot.head.is_none() || bot.closed {
-            continue;
+    for bot in listed.iter().filter(|bot| wanted(bot)) {
+        let runs = bot.running_turn.is_some();
+        if let Some(read) = reads.remove(&bot.name).flatten() {
+            needs.seen(&bot.name, read, false, runs);
         }
-        // Its turn runs: what it has open now, as a running task's is
-        // read, never kept; read again once the turn ends.
-        if bot.running_turn.is_some() {
-            // Only the nodes since what a window kept, where one did, as
-            // an idle agent's are read.
-            let seen = match kept.get(&bot.name) {
-                Some((_, was)) => needs::scan_since(client, &bot.name, None, was).await,
-                None => needs::scan(client, &bot.name, None).await,
-            };
-            if let Some(seen) = seen
-                && needs.read(&bot.name, &seen, false, true)
-            {
-                seen_of.insert(bot.name.clone(), seen.seen);
-            }
+        // Its turn runs: read again once the turn ends.
+        if runs {
             needs.read_at_end(&bot.name);
             running.push(bot.name.clone());
-            continue;
         }
-        // A fork that has run no turn of its own yet keeps its source's
-        // history, and any question open in it: read it whole.
-        let Some(turn) = bot.last.as_ref().map(|last| last.turn) else {
-            let Some(seen) = needs::scan(client, &bot.name, None).await else {
-                continue;
-            };
-            if needs.read(&bot.name, &seen, false, false) {
-                seen_of.insert(bot.name.clone(), seen.seen);
-            }
-            continue;
-        };
-        let was = kept.get(&bot.name);
-        let seen = match was.filter(|(at, _)| *at == turn) {
-            // Kept from before, its questions may have an answer waiting
-            // in its line since, ready for a turn.
-            Some((_, seen)) if seen.asks.is_empty() => seen.clone().into(),
-            Some((_, seen)) => {
-                if lines.is_none() {
-                    lines = Some(crate::asks::in_lines(client, "*").await.ok());
-                }
-                let in_line = (lines.iter().flatten()).map(|lines| {
-                    (lines.iter())
-                        .filter(|(of, answer)| {
-                            *of == bot.name && seen.asks.iter().any(|ask| answer.answers(ask))
-                        })
-                        .map(|(_, answer)| answer.clone())
-                        .collect()
-                });
-                needs::Read {
-                    seen: seen.clone(),
-                    in_line: in_line.into_iter().next(),
-                }
-            }
-            None => {
-                let seen = match was {
-                    Some((_, was)) => needs::scan_since(client, &bot.name, Some(turn), was).await,
-                    None => needs::scan(client, &bot.name, Some(turn)).await,
-                };
-                let Some(seen) = seen else {
-                    continue;
-                };
-                read.insert(bot.name.clone(), (turn, seen.seen.clone()));
-                seen
-            }
-        };
-        if needs.read(&bot.name, &seen, false, false) {
-            seen_of.insert(bot.name.clone(), seen.seen);
-        }
-    }
-    if !read.is_empty() {
-        crate::keep_seen(store, ".elsewhere", identity.as_deref(), &read);
     }
     let mut made_by = Makers::default();
     for bot in &listed {
@@ -1412,7 +1345,6 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         order,
         named_as_sides,
         copies,
-        seen_of,
         running,
         closed,
         made_by,
@@ -2601,6 +2533,20 @@ mod tests {
                                             "head": 2, "expire_ms": 120_000},
                                         {"name": "site.lead", "bot_id": 2}], "cursor": 1}),
                                     Some("approvals") => json!({"approvals": []}),
+                                    // Its question, which every copy and
+                                    // fork holds.
+                                    Some("relations") => {
+                                        let holders = match request["bot"].as_str() {
+                                            Some("*.*") => vec!["site.fix", "site.fix.haiku-0abc12"],
+                                            bot => Vec::from_iter(bot),
+                                        };
+                                        let related: Vec<Value> = (holders.iter().enumerate())
+                                            .map(|(id, bot)| json!({"id": id + 1, "bot": bot,
+                                                "kind": "opened", "node": 1, "call_id": "q1",
+                                                "at": 1, "by": {"from": {"bot": "site.fix", "turn": 7}}}))
+                                            .collect();
+                                        json!({"relations": related, "next_before": null})
+                                    }
                                     Some("history_nodes") if request["bot"] != "site.lead" => {
                                         json!({"nodes": [{"node": 2, "turn": 7},
                                             {"node": 1, "turn": 7}]})
@@ -2664,32 +2610,20 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A question kept from an idle agent's last turn, whose answer waits
+    /// A question an idle agent's relations hold open, whose answer waits
     /// in its line ready for a turn, is told answered from the start: its
-    /// line is read with the kept read.
+    /// line is read with it.
     #[tokio::test]
-    async fn a_kept_question_whose_answer_waits_in_line_is_not_told_from_the_start() {
+    async fn a_question_whose_answer_waits_in_line_is_not_told_from_the_start() {
         for waits in [false, true] {
-            let dir = std::env::temp_dir().join(format!(
-                "elsewhere-kept-line-{waits}-{}",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("elsewhere-line-{waits}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let store = dir.join("state.sqlite");
             std::fs::write(&store, b"").unwrap();
-            let mut ask =
-                crate::asks::call(&crate::asks::id(7, "q1"), &json!({"question": "Ship it?"}))
-                    .unwrap();
-            ask.node = Some(8);
-            let seen = Seen {
-                asks: vec![ask],
-                turn: Some(7),
-                began: u64::MAX,
-                ..Seen::default()
-            };
-            let kept = HashMap::from([("site.fix".to_owned(), (7, seen))]);
-            crate::keep_seen(&store, ".sky", None, &kept);
+            let asked = json!({"type": "function_call", "name": crate::asks::TOOL,
+                "call_id": "q1", "arguments": json!({"question": "Ship it?"}).to_string()});
             let client = crate::tests::daemon_answering(move |request| {
                 match request["op"].as_str().unwrap_or_default() {
                     "bots" => json!({"bots": [
@@ -2697,6 +2631,11 @@ mod tests {
                             "last": {"turn": 7, "status": "completed"}},
                         {"name": "site.lead", "bot_id": 2}], "next_after": null}),
                     "approvals" => json!({"approvals": []}),
+                    "relations" => json!({"relations": [{"id": 1, "bot": "site.fix",
+                        "kind": "opened", "node": 8, "call_id": "q1", "at": 8,
+                        "by": {"from": {"bot": "site.fix", "turn": 7}}}], "next_before": null}),
+                    "history_items" => json!({"items": [{"node": 8, "item": asked}]}),
+                    "history_nodes" => json!({"nodes": [], "next_from": null}),
                     "messages" if waits => json!({"messages": [{"message": 30,
                         "bot": "site.fix", "status": "ready", "relates_to": {"kind": "answer",
                         "target": {"node": 8, "call_id": "q1"}, "body": {"words": "Now"}}}],
@@ -2774,8 +2713,23 @@ mod tests {
                                             "last": {"turn": 7, "status": "completed"}},
                                         {"name": "site.lead", "bot_id": 2}], "cursor": 1}),
                                     Some("approvals") => json!({"approvals": []}),
-                                    Some("history_nodes") if request["bot"] == "site.fix" => {
+                                    // The ask's, and once picked, the
+                                    // pick's.
+                                    Some("relations") => {
                                         reads.fetch_add(1, Ordering::SeqCst);
+                                        let mut related = vec![json!({"id": 1, "bot": "site.fix",
+                                            "kind": "opened", "node": 1, "call_id": "q1", "at": 1,
+                                            "by": {"from": {"bot": "site.fix", "turn": 8}}})];
+                                        if picked {
+                                            let mut answer =
+                                                crate::asks::answer_relation("q1", 3, "Now");
+                                            answer["id"] = json!(2);
+                                            answer["bot"] = json!("site.fix");
+                                            related.insert(0, answer);
+                                        }
+                                        json!({"relations": related, "next_before": null})
+                                    }
+                                    Some("history_nodes") if request["bot"] == "site.fix" => {
                                         match picked {
                                             true => json!({"nodes": [{"node": 3, "turn": 8},
                                                 {"node": 2, "turn": 8}, {"node": 1, "turn": 8}]}),
@@ -2838,8 +2792,6 @@ mod tests {
             .get("site.fix")
             .map(|asks| asks[0].id.clone());
         assert_eq!(told.as_deref(), Some("ask:8/q1"));
-        // Read mid-turn, so kept for no other window.
-        assert!(!crate::kept_seen(&store, None).contains_key("site.fix"));
         // The pick steered into the turn; its end reads it again.
         answered.store(true, Ordering::SeqCst);
         let before = reads.load(Ordering::SeqCst);

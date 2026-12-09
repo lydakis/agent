@@ -13,7 +13,9 @@ each set a client declares, which no turn or bot adds to, the keys a page
 of history reads relations by (`keys`): each node of the page and its
 switch copies, and the sets kept
 for turns a set changed under (`turn_sets`): a row for each such turn
-still running, read at open and when a list is let go. Statements inside
+still running, read at open and when a list is let go, and the forks
+(`forks`), read whole by a page of the relations a pattern names: a row
+for each fork, fewer than the bots the pattern names. Statements inside
 the one-time migration function are skipped. Exit
 status 1 when any runtime statement scans a table by an unindexed column.
 
@@ -47,7 +49,7 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{text_node}': ('',)}
 
 STRUCTURAL_SCANS = {'SCAN CONSTANT ROW', 'SCAN c', 'SCAN chain', 'SCAN held', 'SCAN keys', 'SCAN kin', 'SCAN sqlite_master',
-                    'SCAN sqlite_sequence', 'SCAN tool_sets', 'SCAN turn_sets'}
+                    'SCAN forks', 'SCAN sqlite_sequence', 'SCAN tool_sets', 'SCAN turn_sets'}
 
 
 def unpacked(name=''):

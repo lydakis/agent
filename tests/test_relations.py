@@ -123,6 +123,48 @@ class RelationTests(ModelFixture):
             self.assertEqual([db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
                               for table in ('relations', 'forks')], [0, 0])
 
+    def test_a_pattern_lists_what_each_named_bot_reads_with_its_bot(self):
+        client, turn, call = self.asked()
+        self.answer(client, call, 'a1')
+        self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
+        self.answer(client, call, 'c1', bot='Copy')
+        kinds = ['answer', 'opened']
+        one = {bot: client.request('relations', bot=bot, kinds=kinds)['result']['relations']
+               for bot in ('Lead', 'Copy')}
+        everyone = client.request('relations', bot='*', kinds=kinds)['result']
+        self.assertIsNone(everyone['next_before'])
+        # Newest first, each with the bot whose history holds it: what Copy
+        # reads of Lead's comes once for each.
+        self.assertEqual([(r['bot'], r['kind']) for r in everyone['relations']],
+                         [('Copy', 'answer'), ('Lead', 'answer'), ('Copy', 'answer'),
+                          ('Lead', 'opened'), ('Copy', 'opened')])
+        for bot, listed in one.items():
+            self.assertEqual([{k: v for k, v in r.items() if k != 'bot'}
+                              for r in everyone['relations'] if r['bot'] == bot], listed)
+        # A page at a time looks at `limit` relations, every bot reading
+        # one with it.
+        paged, before = [], None
+        while True:
+            page = client.request('relations', bot='*', kinds=kinds, limit=1,
+                                  **({'before': before} if before else {}))['result']
+            paged.append([r['bot'] for r in page['relations']])
+            before = page['next_before']
+            if before is None:
+                break
+        self.assertEqual(paged, [['Copy'], ['Lead', 'Copy'], ['Lead', 'Copy']])
+        # Only the bots it names.
+        copy = client.request('relations', bot='C*', kinds=kinds)['result']['relations']
+        self.assertEqual([{k: v for k, v in r.items() if k != 'bot'} for r in copy], one['Copy'])
+        self.assertEqual(client.request('relations', bot='Nobody*', kinds=kinds)['result'],
+                         {'relations': [], 'next_before': None})
+        # An entry is one bot's.
+        refused = client.request('relations', bot='*', kinds=kinds, node=call['node'])
+        self.assertEqual(refused['error'], 'invalid_relation_page', refused)
+        # A pattern's page may look at more than one bot's.
+        for bot, limit, ok in (('*', 1024, True), ('*', 1025, False), ('Lead', 257, False)):
+            page = client.request('relations', bot=bot, kinds=kinds, limit=limit)
+            self.assertEqual('result' in page, ok, page)
+
     def test_a_fork_never_sees_what_its_source_relates_after_it_though_others_are_deleted(self):
         client, turn, call = self.asked()
         # Another bot's relation is the newest there is when Lead forks.

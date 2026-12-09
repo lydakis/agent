@@ -15,7 +15,7 @@ use super::{Database, epoch_ms, message_event, planned_calls};
 use crate::{Error, Result, fail, fail_with};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 /// The most relations one entry carries; past them it says
 /// `relations_more`, and `relations` lists the rest.
@@ -62,6 +62,15 @@ pub(super) fn echo(conn: &Connection, message: i64, data: &mut Value) -> Result<
     }
     Ok(())
 }
+
+/// The most relations a page of a pattern's ([`Database::relations`])
+/// looks at: more than one bot's page, as each page reads the forks the
+/// pattern names again.
+const PATTERN_PAGE: usize = 1024;
+
+/// The most relations of bots a pattern leaves out that its page goes
+/// past, so one page reads a bounded stretch of the store.
+const PATTERN_PASS: usize = 16 * PATTERN_PAGE;
 
 /// The columns a relation is read by, in this order, for [`view`].
 const RELATION: &str = "id,kind,node,call_id,at,body,author,written_ms";
@@ -585,11 +594,29 @@ impl Database {
         before: Option<i64>,
         limit: usize,
     ) -> Result<Value> {
-        if kinds.is_empty() || kinds.len() > 16 || !(1..=256).contains(&limit) {
+        // No name holds `*`, `?` or `[`: with one, it is a pattern.
+        let pattern = name.contains(['*', '?', '[']);
+        let most = if pattern { PATTERN_PAGE } else { 256 };
+        if kinds.is_empty() || kinds.len() > 16 || !(1..=most).contains(&limit) {
             return fail_with(
                 "invalid_relation_page",
-                "kinds names 1 to 16 kinds and limit is 1 to 256",
+                "kinds names 1 to 16 kinds and limit is 1 to 256, or to 1024 with a pattern",
             );
+        }
+        if pattern {
+            if name.len() > 256 {
+                return fail_with(
+                    "invalid_bot_filter",
+                    "bot is a GLOB pattern of 1 to 256 bytes",
+                );
+            }
+            if node.is_some() {
+                return fail_with(
+                    "invalid_relation_page",
+                    "node names an entry of one bot's history, not of a pattern's",
+                );
+            }
+            return self.relations_matching(name, kinds, before, limit);
         }
         let snapshot = self.conn.unchecked_transaction()?;
         let bot = self.inspect(name)?;
@@ -650,6 +677,148 @@ impl Database {
         }
         snapshot.commit()?;
         Ok(json!({"relations":relations,"next_before":next.flatten()}))
+    }
+
+    /// [`Database::relations`] of every bot `pattern` names, each relation
+    /// named with the bot whose history holds it: one a fork reads from
+    /// its source comes once for each bot that holds it. Read newest
+    /// first across the store, so a page goes past the relations of bots
+    /// the pattern leaves out, up to [`PATTERN_PASS`] of them; up to
+    /// `limit` are looked at, and as many as fit in half a response, at
+    /// least one.
+    fn relations_matching(
+        &self,
+        pattern: &str,
+        kinds: &[String],
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Value> {
+        /// A bot that reads a bot's relations, up to `upto`.
+        struct Reader {
+            name: String,
+            head: Option<i64>,
+            upto: i64,
+        }
+        let snapshot = self.conn.unchecked_transaction()?;
+        // The forks the pattern names, by the bot each reads the relations
+        // of, up to the newest when it forked: read whole, as there are
+        // fewer forks than bots a pattern names.
+        let mut forks: HashMap<i64, Vec<Reader>> = HashMap::new();
+        let mut forked = self.conn.prepare_cached(
+            "SELECT forks.source,forks.upto,b.name,b.head FROM forks JOIN bots b ON b.id=forks.bot_id
+             WHERE b.name GLOB ?1 AND b.status!='deleting'",
+        )?;
+        let rows = forked.query_map([pattern], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                Reader {
+                    upto: r.get(1)?,
+                    name: r.get(2)?,
+                    head: r.get(3)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (source, reader) = row?;
+            forks.entry(source).or_default().push(reader);
+        }
+        // Who reads each bot's relations, looked up as a relation of it
+        // comes: the bot, if the pattern names it, and its forks.
+        let mut own = self.conn.prepare_cached(
+            "SELECT name,head FROM bots WHERE id=?1 AND name GLOB ?2 AND status!='deleting'",
+        )?;
+        let mut readers: HashMap<i64, Vec<Reader>> = HashMap::new();
+        // By id alone, newest first: the bots' own indexes would be read
+        // one bot at a time.
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT bot_id,{RELATION} FROM relations WHERE id<?1
+                AND +kind IN (SELECT value FROM json_each(?2)) AND at IS NOT NULL ORDER BY id DESC"
+        ))?;
+        let mut rows = statement.query(params![
+            before.unwrap_or(i64::MAX),
+            serde_json::to_string(kinds)?
+        ])?;
+        let room = crate::output::MAX_EVENT / 2;
+        let (mut relations, mut bytes, mut looked, mut last) = (Vec::new(), 0, 0, None);
+        let mut passed = 0;
+        let mut next = None;
+        let mut held = HashMap::new();
+        let mut entries = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let of: i64 = row.get(0)?;
+            let readers = match readers.entry(of) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => {
+                    let named = own
+                        .query_row(params![of, pattern], |r| {
+                            Ok(Reader {
+                                name: r.get(0)?,
+                                head: r.get(1)?,
+                                upto: i64::MAX,
+                            })
+                        })
+                        .optional()?;
+                    let forks = forks.remove(&of).unwrap_or_default();
+                    new.insert(named.into_iter().chain(forks).collect())
+                }
+            };
+            if readers.is_empty() {
+                passed += 1;
+                if passed == PATTERN_PASS {
+                    next = Some(row.get::<_, i64>(1)?);
+                    break;
+                }
+                continue;
+            }
+            if looked == limit {
+                next = last;
+                break;
+            }
+            looked += 1;
+            let relation = view(row, 1)?;
+            let id = relation["id"].as_i64().unwrap_or_default();
+            let at = relation["at"].as_i64().unwrap_or_default();
+            let node = relation["node"].as_i64().unwrap_or_default();
+            // Each reader's copy, the page ending before them where they
+            // would take it past its room.
+            let (mut copies, mut size) = (Vec::new(), 0);
+            for reader in readers.iter().filter(|reader| id <= reader.upto) {
+                let seen = match held.get(&(reader.head, at)) {
+                    Some(&seen) => seen,
+                    None => {
+                        let seen = self.holds_entry(reader.head, at)?;
+                        held.insert((reader.head, at), seen);
+                        seen
+                    }
+                };
+                if !seen {
+                    continue;
+                }
+                let entry = match entries.get(&(reader.head, node)) {
+                    Some(&entry) => entry,
+                    None => {
+                        let entry = self.held_as(reader.head, node)?;
+                        entries.insert((reader.head, node), entry);
+                        entry
+                    }
+                };
+                let mut relation = relation.clone();
+                relation["node"] = json!(entry);
+                relation["bot"] = json!(reader.name);
+                size += crate::output::encoded_len(&relation)? + 1;
+                copies.push(relation);
+            }
+            if !relations.is_empty() && bytes + size > room {
+                next = last;
+                break;
+            }
+            bytes += size;
+            relations.append(&mut copies);
+            last = Some(id);
+        }
+        drop(rows);
+        snapshot.commit()?;
+        Ok(json!({"relations":relations,"next_before":next}))
     }
 }
 
