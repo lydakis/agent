@@ -149,8 +149,7 @@ impl Provider {
             if let Some(sockets) = &left.provider.sockets {
                 sockets.forget(bot);
             }
-            let pool = self.pool_key(model);
-            let closed = left.provider.pools.get(&pool).blocked_for().is_some();
+            let closed = self.blocked_on(&left.provider, model).is_some();
             Moved {
                 from: left.name.clone(),
                 to: instances.each[to].name.clone(),
@@ -167,13 +166,8 @@ impl Provider {
     /// another than this one.
     pub fn elsewhere(&self, key: &str, model: &str) -> Option<&str> {
         let instances = self.instances.as_ref()?;
-        let pool = self.pool_key(model);
         let open = rank(instances, key).into_iter().find(|&at| {
-            instances.each[at]
-                .provider
-                .pools
-                .get(&pool)
-                .blocked_for()
+            self.blocked_on(&instances.each[at].provider, model)
                 .is_none()
         })?;
         (open != self.at).then(|| &*instances.each[open].name)
@@ -186,9 +180,8 @@ impl Provider {
         let Some(instances) = &self.instances else {
             return self.blocked_for(model);
         };
-        let pool = self.pool_key(model);
         (instances.each.iter())
-            .map(|one| one.provider.pools.get(&pool).blocked_for())
+            .map(|one| self.blocked_on(&one.provider, model))
             .try_fold(Duration::MAX, |soonest, left| Some(soonest.min(left?)))
     }
 
@@ -229,11 +222,10 @@ impl Provider {
     /// The instance `key` takes for `model`, and its first.
     fn choose(&self, key: &str, model: &str) -> (usize, usize) {
         let instances = self.instances.as_ref().expect("several instances");
-        let pool = self.pool_key(model);
         let ranked = rank(instances, key);
         let mut soonest: Option<(usize, Duration)> = None;
         for &at in &ranked {
-            match instances.each[at].provider.pools.get(&pool).blocked_for() {
+            match self.blocked_on(&instances.each[at].provider, model) {
                 None => return (at, ranked[0]),
                 Some(left) if soonest.is_none_or(|(_, first)| left < first) => {
                     soonest = Some((at, left));
@@ -242,6 +234,19 @@ impl Provider {
             }
         }
         (soonest.map_or(ranked[0], |(at, _)| at), ranked[0])
+    }
+
+    /// How much longer the pool a call to `model` would go to on instance
+    /// `one` stays closed: its faster tier's, or standard's while that
+    /// instance's faster tier cools down, as the call would then go.
+    fn blocked_on(&self, one: &Provider, model: &str) -> Option<Duration> {
+        let cooled =
+            (self.speed_for(model)).is_some_and(|speed| one.cooling.left(model, speed).is_some());
+        let pool = match cooled {
+            true => self.family.pool_key(model),
+            false => self.pool_key(model),
+        };
+        one.pools.get(&pool).blocked_for()
     }
 
     /// This provider, as a bot shaped it, on instance `at`.
@@ -433,48 +438,67 @@ mod tests {
         );
     }
 
-    /// A fast bot's call that fell back to standard is placed by the
-    /// standard pools: a fast pool closed at home does not move it.
+    /// A fast bot's call is placed by the tier it would go at: one that
+    /// fell back to standard by the standard pools, and a fresh one at
+    /// standard where that instance's faster tier cools down.
     #[test]
-    fn a_call_at_standard_is_placed_by_the_standard_pools() {
-        let transport = Transport::new(0, 1).unwrap();
-        let each = ["anthropic@A", "anthropic@B"]
-            .map(|name| {
-                let provider =
-                    Provider::new(transport.clone(), Family::Anthropic, "http://h/v1", None)
-                        .unwrap()
-                        .with_name("anthropic");
-                (name.to_owned(), provider)
-            })
-            .into();
-        let fast = Provider::over(each)
-            .unwrap()
-            .shaped(
-                None,
-                false,
-                false,
-                Some(super::super::Speed::Fast),
-                &Default::default(),
-            )
-            .unwrap()
-            .into_owned();
+    fn a_call_is_placed_by_the_tier_it_goes_at() {
         let model = "claude-opus-5-5";
-        assert!(fast.speed_for(model).is_some());
-        let home = fast
-            .instance_for("k", model)
-            .instance_name()
-            .unwrap()
-            .to_owned();
-        close(&fast, &home, model, Duration::from_secs(30));
-        assert_ne!(
-            fast.instance_for("k", model).instance_name(),
-            Some(home.as_str())
+        let fast = || {
+            let transport = Transport::new(0, 1).unwrap();
+            let each = ["anthropic@A", "anthropic@B"]
+                .map(|name| {
+                    let provider =
+                        Provider::new(transport.clone(), Family::Anthropic, "http://h/v1", None)
+                            .unwrap()
+                            .with_name("anthropic");
+                    (name.to_owned(), provider)
+                })
+                .into();
+            Provider::over(each)
+                .unwrap()
+                .shaped(
+                    None,
+                    false,
+                    false,
+                    Some(super::super::Speed::Fast),
+                    &Default::default(),
+                )
+                .unwrap()
+                .into_owned()
+        };
+        let on = |provider: &Provider| {
+            provider
+                .instance_for("k", model)
+                .instance_name()
+                .unwrap()
+                .to_owned()
+        };
+        // Home's fast pool closed: a fast call moves, one at standard stays.
+        let provider = fast();
+        assert!(provider.speed_for(model).is_some());
+        let home = on(&provider);
+        close(&provider, &home, model, Duration::from_secs(30));
+        assert_ne!(on(&provider), home);
+        assert_eq!(on(&provider.at_standard()), home);
+        // Home's standard pool closed: a fast call stays, until home's
+        // faster tier cools down and the call would go at standard there.
+        let provider = fast();
+        let (_, one) = (provider.bound_instances().into_iter())
+            .find(|(bound, _)| *bound == home)
+            .unwrap();
+        let standard = provider.at_standard().pool_key(model);
+        one.pools
+            .get(&standard)
+            .limited(Some(Duration::from_secs(30)));
+        assert_eq!(on(&provider), home);
+        one.cooling.cool(
+            model,
+            super::super::Speed::Fast,
+            Some(Duration::from_secs(60)),
+            |_| Duration::ZERO,
         );
-        let standard = fast.at_standard();
-        assert_eq!(
-            standard.instance_for("k", model).instance_name(),
-            Some(home.as_str())
-        );
+        assert_ne!(on(&provider), home);
     }
 
     /// A picked instance keeps the bot's shape and its own account.
