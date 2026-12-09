@@ -152,7 +152,8 @@ impl View {
                 return;
             }
         };
-        let first = self.read.is_none();
+        // The sections are laid out by the first read that worked.
+        let first = !matches!(self.read, Some(Ok(())));
         self.read = Some(Ok(()));
         for (key, at) in seen {
             let was = self.seen.entry(key).or_insert(at);
@@ -1105,5 +1106,16 @@ pub(crate) mod tests {
         // The first, then the one asked meanwhile, after it.
         assert_eq!(landed, 2);
         assert!(!view.wanted);
+    }
+
+    #[test]
+    fn a_read_that_works_after_one_that_failed_lays_the_sections_out() {
+        let store = store(&three(), &[("shop.lead", "The gh sign-in is refused")]);
+        let mut view = View::empty(store.clone(), Arc::new(|| {}));
+        view.landed(Err("busy".into()));
+        assert_eq!(view.read, Some(Err("busy".into())));
+        view.landed(crate::problems::read(&store));
+        assert_eq!((view.new.len(), view.earlier.len()), (3, 1));
+        assert!(view.pick.is_some());
     }
 }
