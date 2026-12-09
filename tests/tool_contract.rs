@@ -2272,11 +2272,14 @@ async fn detached_exit_codes(
         (4, "sleep 1; echo out > written"),
         (5, "sleep 1; exit 3"),
         (7, "sleep 1; false; exit 0"),
+        (9, "sleep 1; exit 3"),
     ] {
         runs.push((id, start(id, command).await.0));
     }
     // One an earlier daemon started records nothing.
     std::fs::remove_file(later.exit_file(5).unwrap()).unwrap();
+    // One whose record grew past a status is read as none.
+    std::fs::write(later.exit_file(9).unwrap(), vec![b' '; 1 << 20]).unwrap();
     // All found again while they run, then each ends.
     let mut found_again = Vec::new();
     for (id, started) in runs {
@@ -2302,6 +2305,7 @@ async fn detached_exit_codes(
     assert_eq!(code(&ended[4].0), (None, None));
     assert_eq!(ended[4].0["detail"], "its exit status was not recorded");
     assert_eq!(code(&ended[5].0), (Some(1), Some(false)));
+    assert_eq!(code(&ended[6].0), (None, None));
     // One that ended before a later registry looked is told so, with its
     // exit code; the registry that started it reports the same.
     let (started, parent) = start(6, "exit 6").await;
@@ -2444,7 +2448,12 @@ async fn stopped_commands_get_sigterm_first(
         }
     }
     assert!(ends.is_empty(), "no SIGTERM in a terminal: {ends:?}");
-    // Detached, stopped on its handle.
+    // Detached, stopped on its handle, under the shell that records its
+    // exit status: that shell outlasts the handler, which takes a while.
+    let tools = tools.with_daemon(agent_runtime::sandbox::Daemon {
+        store: Some(dir.join("store")),
+        ..protecting()
+    });
     let mut handled = false;
     for name in tries("detached") {
         let (done, ended) = oneshot::channel();
@@ -2452,7 +2461,7 @@ async fn stopped_commands_get_sigterm_first(
             .detached(
                 tools.cord(),
                 tools.stopper(3),
-                &trapping(&name),
+                &trapping(&name).replacen("trap '", "trap 'sleep 0.02; ", 1),
                 dir,
                 &[],
                 sandbox.clone(),

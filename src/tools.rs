@@ -5450,8 +5450,11 @@ async fn spawn_detached(
 /// for it alone would, writing nowhere, then writes the exit status on
 /// its own output, a file beside the store, and exits with it. The status
 /// is taken in an and-or list, so an errexit the environment sets
-/// (`SHELLOPTS`) ends neither shell before it is written.
-const RECORDS_EXIT: &str = r#""$0" -c "$1" >/dev/null && s=0 || s=$?; echo "$s"; exit "$s""#;
+/// (`SHELLOPTS`) ends neither shell before it is written. A SIGTERM that
+/// stops the command is caught, not ignored, so the command still gets it
+/// and this shell waits for the command to end within its grace.
+const RECORDS_EXIT: &str =
+    r#"trap : TERM; "$0" -c "$1" >/dev/null && s=0 || s=$?; echo "$s"; exit "$s""#;
 
 /// The file a detached command's shell records how it exited in, made
 /// empty, in a folder only the person reads. A link in its place is
@@ -5474,15 +5477,29 @@ fn exit_writer(file: &Path) -> std::io::Result<std::fs::File> {
         .open(file)
 }
 
+/// The most bytes an exit record holds: a status and its newline.
+#[cfg(unix)]
+const RECORD_BOUND: u64 = 16;
+
 /// The exit status a detached command's shell recorded in `file`; none
 /// where it recorded none, as for a command an earlier version started or
-/// one whose shell was killed first.
+/// one whose shell was killed first, or where the file holds more than a
+/// status would.
 #[cfg(unix)]
 async fn recorded_exit(file: Option<PathBuf>) -> Option<i32> {
+    use std::io::Read;
     let file = file?;
     tokio::task::spawn_blocking(move || {
-        let text = std::fs::read_to_string(file).ok()?;
-        text.split_ascii_whitespace().last()?.parse().ok()
+        let mut text = String::new();
+        std::fs::File::open(file)
+            .ok()?
+            .take(RECORD_BOUND + 1)
+            .read_to_string(&mut text)
+            .ok()?;
+        if text.len() as u64 > RECORD_BOUND {
+            return None;
+        }
+        text.trim().parse().ok()
     })
     .await
     .ok()
