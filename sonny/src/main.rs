@@ -7278,6 +7278,9 @@ struct Asked {
     version: u64,
     /// What it was listed from: the questions open and the rows' read.
     from: Option<u64>,
+    /// The pick and the listing the composer last followed, so a pick
+    /// that has not moved is not looked up again.
+    focused: Option<(Option<usize>, u64)>,
 }
 
 /// `/status`'s card: its lines, whether a group folds, and the marks the
@@ -17344,13 +17347,14 @@ impl App {
                 }
             }
         }
-        // The composer answers the question picked.
+        // The composer answers the question picked, once it is picked.
         if self.pane.as_ref().is_some_and(pane::Pane::is_card)
-            && let Some(watch) = &self.watch
+            && let Some(watch) = &mut self.watch
             && watch.rows_shown()
+            && (watch.asked.focused).replace((watch.pick, watch.asked.version))
+                != Some((watch.pick, watch.asked.version))
             && let Some(Picked::Question(key)) =
                 (watch.pick).and_then(|at| card_picks(watch, width).into_iter().nth(at))
-            && self.focus.as_ref() != Some(&key)
             && self.asks.iter().any(|ask| ask.key() == key)
         {
             self.focus = Some(key);
