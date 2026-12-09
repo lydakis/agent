@@ -86,6 +86,8 @@ mod picker;
 mod pinned;
 mod place;
 mod plan;
+mod problems;
+mod problems_view;
 mod project;
 mod projects;
 mod prompt;
@@ -598,6 +600,9 @@ struct Options {
     /// `enter` on its row in `/status`): what it needs is brought into
     /// view once known.
     land: bool,
+    /// Opened on a turn a problem report names (`/problems`): its start is
+    /// brought into view once drawn.
+    turn: Option<i64>,
     /// The agent the window this one opened in place of showed
     /// (`/switch`, `alt+n`, `ctrl+6`, ...): where `ctrl+6` goes. The
     /// window's own, handed from each of its agents to the next and kept
@@ -1073,7 +1078,44 @@ impl App {
                 self.woken.clone(),
             );
             open.want_rows(self.projects.is_some());
+            // Reports that came while none was followed (in zen, say).
+            let caught_up = self.other_projects.is_none();
             self.other_projects = Some((open, Instant::now()));
+            if caught_up {
+                self.problems_again();
+            }
+        }
+    }
+
+    /// The problems agents reported since last looked, as the store's one
+    /// follow tells them: `/problems` open reads again, and the first new
+    /// one is said on the status row (no other window reads the file for
+    /// it). Whether anything changed.
+    fn problems_reported(&mut self) -> bool {
+        let Some((open, _)) = &self.other_projects else {
+            return false;
+        };
+        let reported = open.reported();
+        if reported.is_empty() {
+            return false;
+        }
+        self.problems_again();
+        // Drawn in another's pane, the window around it says it.
+        if !self.options.embedded
+            && let Some(first) = reported.iter().find(|said| said.fresh)
+        {
+            self.notice = Some(format!("{} reported a problem · /problems", first.agent));
+        }
+        true
+    }
+
+    /// `/problems` read again, open or put aside for Ctrl+] to bring back.
+    fn problems_again(&mut self) {
+        let aside = self.closed.as_mut().and_then(|(_, watch)| watch.as_mut());
+        for watch in self.watch.iter_mut().chain(aside) {
+            if let Some(view) = &mut watch.problems {
+                view.again();
+            }
         }
     }
 
@@ -3767,6 +3809,7 @@ fn parse() -> Result<Options, String> {
     let (mut window_place, mut send, mut draft, mut reopened) = (None, None, None, false);
     let mut updated_from = None;
     let (mut land, mut before) = (false, None);
+    let mut turn = None;
     let mut folder = None;
     let mut lead = project::Pick::Last;
     let mut args = args.peekable();
@@ -3806,6 +3849,8 @@ fn parse() -> Result<Options, String> {
             // Unlisted: how going to an agent that needs the person lands
             // on what it needs.
             "--land" => land = true,
+            // Unlisted: how a turn `/problems` names opens in its agent.
+            "--turn" => turn = Some(value()?.parse().map_err(|_| usage())?),
             // Unlisted: how a window hands on the agent it showed, for
             // `ctrl+6` to go back to.
             "--before" => before = Some(value()?),
@@ -3857,6 +3902,7 @@ fn parse() -> Result<Options, String> {
         reopened,
         updated_from,
         land,
+        turn,
         before,
         by_setting,
     })
@@ -3898,7 +3944,7 @@ fn reopen_from(given: &[String], bot: &str) -> Vec<String> {
         match arg.as_str() {
             "--new" | "--reopened" | "--land" => {}
             "--folder" | "--lead" | "--agent" | "--window-place" | "--send-file"
-            | "--draft-file" | "--before" | "--updated-from" => {
+            | "--draft-file" | "--before" | "--updated-from" | "--turn" => {
                 args.next();
             }
             "--new-lead" => {
@@ -5666,7 +5712,15 @@ enum Landing {
     /// The card of the question at this key, and the pages let go that
     /// were drawn again for it, each once.
     Ask(String, Vec<u64>),
+    /// The start of this turn, as a problem report names it, and the pages
+    /// let go that were drawn again for it, each once ([`TRIMMED`] once the
+    /// conversation was drawn anew for it).
+    Turn(i64, Vec<u64>),
 }
+
+/// Among a turn landing's pages: the conversation was drawn anew for it,
+/// its oldest rows having gone to make room.
+const TRIMMED: u64 = u64::MAX;
 
 /// What a page of older items was drawn from: its nodes, the turn each
 /// was made in, what newer pages' calls returned that it has the calls
@@ -6214,7 +6268,7 @@ fn unknown_command(prompt: &str) -> Option<String> {
 /// the slash: name and what it does, in the Sonny Rulebook's order (talk,
 /// agents, this agent, work without you, every project, Sonny). Each
 /// has one name.
-const COMMANDS: [(&str, &str); 29] = [
+const COMMANDS: [(&str, &str); 30] = [
     ("/side", "Start a side chat with a copy of this agent"),
     ("/zen", "Talk about one thing and keep the rest for later"),
     ("/voice", "Talk with this agent out loud"),
@@ -6254,6 +6308,7 @@ const COMMANDS: [(&str, &str); 29] = [
         "/audit",
         "Show every tool call the agents made: where it ran, who allowed it",
     ),
+    ("/problems", "Read what agents reported as broken"),
     ("/config", "Change settings"),
     ("/verbose", "Show every tool call, or go back to your view"),
     (
@@ -7143,6 +7198,8 @@ struct Watch {
     memory: Option<memory::View>,
     /// `/sky` holds it instead.
     sky: Option<sky::View>,
+    /// `/problems` holds it instead.
+    problems: Option<problems_view::View>,
     /// The row of the picked item (`/background`'s, `/commons`'s or
     /// `/status`'s) as the pane last drew it, so a new pick scrolls to it
     /// and scrolling otherwise stays put.
@@ -7205,6 +7262,7 @@ impl Watch {
             && self.commons.is_none()
             && self.memory.is_none()
             && self.sky.is_none()
+            && self.problems.is_none()
             && self.run.is_none()
             && self.stop.is_none()
     }
@@ -7552,6 +7610,12 @@ struct App {
     /// The turn of the oldest node drawn, when known: a question asked
     /// in a later turn is drawn already, if anywhere.
     first_turn: Option<i64>,
+    /// Each turn drawn or heard of, by its number, with its first node:
+    /// where a landing on the turn looks.
+    turn_starts: BTreeMap<i64, i64>,
+    /// A turn of another agent's to open in the pane, once the daemon says
+    /// the agent is there ([`App::open_turn`]).
+    turn_look: Option<tokio::task::JoinHandle<Result<(String, i64), String>>>,
     /// Drawn in another's pane: whether that one was last told this
     /// window holds work ending it would lose ([`embed::keeps`]).
     told_keeps: bool,
@@ -9955,6 +10019,8 @@ impl App {
             land_after: false,
             landing: None,
             first_turn: None,
+            turn_starts: BTreeMap::new(),
+            turn_look: None,
             told_keeps: false,
             heard: false,
             reopen_on: None,
@@ -10308,6 +10374,9 @@ impl App {
         if self.options.land {
             self.landing = Some(Landing::Needs { wait: true });
         }
+        if let Some(turn) = self.options.turn {
+            self.landing = Some(Landing::Turn(turn, Vec::new()));
+        }
         self.run(terminal, events, keys).await
     }
 
@@ -10648,6 +10717,7 @@ impl App {
             self.switch_asked();
             self.follow_place().await;
             self.follow_tab().await;
+            self.follow_turn().await;
             self.count_behind().await;
             self.read_tasks().await;
             self.done_elsewhere();
@@ -10673,6 +10743,7 @@ impl App {
             changed |= self.pins_tick();
             changed |= self.projects_tick().await;
             self.elsewhere_tick();
+            changed |= self.problems_reported();
             self.read_references().await;
             self.read_names().await;
             self.warm_reads().await;
@@ -10968,7 +11039,7 @@ impl App {
         } = opened;
         // What was sent and still waits, wherever it was sent from.
         if let Some((waiting, prompts)) = waiting {
-            self.restaged(waiting, prompts);
+            self.restaged(waiting, prompts, &HashMap::new());
         }
         // A turn already running: its clock, and any call it waits on.
         if let Some(page) = began {
@@ -12107,6 +12178,7 @@ impl App {
                         after: self.seen_node.max(self.options.side.unwrap_or(0)),
                         running: self.running.as_ref().map(|r| r.turn),
                         staged: self.staged.iter().map(|(message, _)| *message).collect(),
+                        in_line: self.held_in_line(),
                         reviews: approvals::reviews(self.mode).then(|| self.model.clone()),
                     };
                     let woken = self.woken.clone();
@@ -12173,6 +12245,7 @@ impl App {
             caught,
             history,
             waiting,
+            left,
             ended,
             began,
             approvals,
@@ -12204,7 +12277,7 @@ impl App {
             self.draw_since(history).await;
         }
         if let Some((waiting, prompts)) = waiting {
-            self.restaged(waiting, prompts);
+            self.restaged(waiting, prompts, &left);
         }
         let now = record["running_turn"].as_i64();
         // A turn that ended while away ends here as its event would have.
@@ -13207,11 +13280,16 @@ impl App {
     /// The task `bot` opened in the pane: its own Sonny, to watch it and
     /// talk to it, landing on what it needs with `land`.
     fn open_task(&mut self, bot: &str, land: bool) {
+        self.open_task_at(bot, land, None);
+    }
+
+    /// [`App::open_task`], landing on the start of `turn` when one is given.
+    fn open_task_at(&mut self, bot: &str, land: bool, turn: Option<i64>) {
         // Drawn in another's pane with no room for one of its own, the
         // Sonny it is drawn in shows the agent there instead, this one
         // kept to go back to.
         if !self.room_beside() {
-            return embed::open_here(bot, land);
+            return embed::open_here(bot, land, turn);
         }
         let name = (self.tasks.values().flatten())
             .find(|task| task.bot == bot)
@@ -13221,6 +13299,9 @@ impl App {
             .to_vec();
         if land {
             args.push("--land".into());
+        }
+        if let Some(turn) = turn {
+            args.extend(["--turn".into(), turn.to_string()]);
         }
         match self.embed(&name, &args) {
             // Its title's button opens it in the main view.
@@ -15172,6 +15253,11 @@ impl App {
         after: Vec<(i64, Value)>,
         mut page: Option<PageRead>,
     ) -> Vec<(i64, Value)> {
+        for node in nodes {
+            if let Some(turn) = turns.get(node) {
+                self.turn_began(*turn, *node);
+            }
+        }
         let short = self.short_read.replace(false);
         // Read beside the loop already, the page draws without waiting.
         if page.as_ref().is_some_and(|page| page.short) {
@@ -15534,13 +15620,19 @@ impl App {
     async fn restage(&mut self) {
         let staged: std::collections::HashSet<i64> = self.staged.iter().map(|(m, _)| *m).collect();
         if let Some((waiting, prompts)) = read_waiting(&self.client, &self.bot, &staged).await {
-            self.restaged(waiting, prompts);
+            self.restaged(waiting, prompts, &HashMap::new());
         }
     }
 
-    /// [`App::restage`] with what waits read, and the prompts of the
-    /// person's messages among them not staged here.
-    fn restaged(&mut self, waiting: Vec<Value>, mut prompts: HashMap<i64, String>) {
+    /// [`App::restage`] with what waits read, the prompts of the person's
+    /// messages among them not staged here, and the rows of the answers
+    /// held in line that are gone from it (`left`).
+    fn restaged(
+        &mut self,
+        waiting: Vec<Value>,
+        mut prompts: HashMap<i64, String>,
+        left: &HashMap<i64, Value>,
+    ) {
         // What waits for a turn of its own, as the daemon has it now: one
         // taken or ended while this window was away is gone from it.
         self.in_line = (waiting.iter())
@@ -15553,18 +15645,27 @@ impl App {
             self.in_line_since.get_or_insert_with(Instant::now);
         }
         // The person's answers among them, as the line has them now: one
-        // gone while this window was away leaves its question to its
-        // history, one new to it answers its question, not read yet.
+        // new to it answers its question, not read yet. One gone while
+        // this window was away is settled by its own row alone: taken in,
+        // its question is answered; ended unread, open again; its row not
+        // read, it still waits as far as this window knows.
         let answers: Vec<asks::InLine> = (waiting.iter())
             .filter(|row| matches!(row["status"].as_str(), Some("queued" | "ready")))
             .filter_map(|row| asks::InLine::of(row["message"].as_i64()?, &row["relates_to"]))
             .collect();
-        let gone: Vec<i64> = (self.answers_in_line.iter())
-            .map(|answer| answer.message)
-            .filter(|message| !answers.iter().any(|answer| answer.message == *message))
-            .collect();
-        for message in gone {
-            self.answer_left_line(message, false);
+        for message in self.held_in_line() {
+            match left.get(&message) {
+                Some(row) if asks::undelivered(row) => self.answer_left_line(message, false),
+                Some(row)
+                    if !matches!(
+                        row["status"].as_str(),
+                        Some("queued" | "ready" | "attached")
+                    ) =>
+                {
+                    self.answer_left_line(message, true)
+                }
+                _ => {}
+            }
         }
         for answer in answers {
             if !self.answers_in_line.contains(&answer) {
@@ -16148,6 +16249,12 @@ impl App {
     fn heard(&mut self, event: Value, mut read: Read) {
         if read.short {
             self.short_read.set(true);
+        }
+        if event["bot"] == self.bot.as_str()
+            && let (Some(turn), Some(node)) =
+                (event["turn"].as_i64(), event["data"]["node"].as_i64())
+        {
+            self.turn_began(turn, node);
         }
         let kind = event["event"].as_str().unwrap_or("");
         // Every agent's, not this one's: told to every client.
@@ -17076,6 +17183,7 @@ impl App {
                 || (watch.commons.as_ref()).is_some_and(|view| view.finding())
                 || (watch.memory.as_ref()).is_some_and(|view| view.finding())
                 || (watch.audit.as_ref()).is_some_and(|view| view.finding())
+                || (watch.problems.as_ref()).is_some_and(|view| view.finding())
         })
     }
 
@@ -17117,6 +17225,7 @@ impl App {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -17160,6 +17269,7 @@ impl App {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -17305,6 +17415,7 @@ impl App {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -17338,6 +17449,7 @@ impl App {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -17410,6 +17522,7 @@ impl App {
             commons: None,
             memory: Some(view),
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -17421,6 +17534,41 @@ impl App {
             finding: None,
         });
         self.open_pane(pane::Pane::card("memory", STATUS_KEYS));
+    }
+
+    /// What agents reported as broken, every project's: `/problems` in the
+    /// pane, as `/audit` is, until Esc. Read off the screen thread as it
+    /// opens, and again only as a report comes.
+    fn problems(&mut self) {
+        let woken = self.woken.clone();
+        let view = problems_view::View::open(
+            self.options.store.clone(),
+            Arc::new(move || woken.notify_one()),
+        );
+        self.watch = Some(Watch {
+            project: self.scope().project,
+            rows: Vec::new(),
+            read: Instant::now(),
+            alerts: Vec::new(),
+            open: Vec::new(),
+            background: None,
+            usage: None,
+            audit: None,
+            commons: None,
+            memory: None,
+            sky: None,
+            problems: Some(view),
+            picked: None,
+            pick: None,
+            helpers: Vec::new(),
+            more: false,
+            run: None,
+            stop: None,
+            listed: true,
+            drawn: Default::default(),
+            finding: None,
+        });
+        self.open_pane(pane::Pane::card("problems", STATUS_KEYS));
     }
 
     /// What the agents of every project share: `/commons` in the pane,
@@ -17444,6 +17592,7 @@ impl App {
             commons: Some(commons::View::unread(&home, project.clone())),
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -17502,6 +17651,7 @@ impl App {
             commons: None,
             memory: None,
             sky: Some(sky::View::open(self.options.socket.clone(), self.store())),
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -17593,9 +17743,10 @@ impl App {
             }
             return;
         }
-        // `/memory` reads when it opens, on `a` and after a removal only.
+        // `/memory` reads when it opens, on `a` and after a removal only;
+        // `/problems` as it opens and as a report comes.
         if let Some(watch) = &mut self.watch
-            && watch.memory.is_some()
+            && (watch.memory.is_some() || watch.problems.is_some())
         {
             watch.read = Instant::now();
             return;
@@ -17833,6 +17984,7 @@ impl App {
                 && watch.commons.is_none()
                 && watch.memory.is_none()
                 && watch.sky.is_none()
+                && watch.problems.is_none()
         }) else {
             return;
         };
@@ -18695,6 +18847,14 @@ impl App {
             {
                 return true;
             }
+            Event::Paste(text)
+                if self.pane_keys
+                    && self.finding.is_none()
+                    && let Some(view) = self.watch.as_mut().and_then(|w| w.problems.as_mut())
+                    && view.paste(text) =>
+            {
+                return true;
+            }
             // A paste over a preview or `/status` is for the composer,
             // which comes back into view to show it.
             Event::Paste(_) if self.pane_keys && self.finding.is_none() => {
@@ -18930,6 +19090,7 @@ impl App {
             && watch.commons.is_none()
             && watch.memory.is_none()
             && watch.sky.is_none()
+            && watch.problems.is_none()
         {
             let plain = !(key.modifiers)
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
@@ -19019,6 +19180,7 @@ impl App {
             && watch.commons.is_none()
             && watch.memory.is_none()
             && watch.sky.is_none()
+            && watch.problems.is_none()
             && watch.run.is_none()
             && watch.stop.is_none()
         {
@@ -19268,6 +19430,35 @@ impl App {
                 }
                 return true;
             }
+            // `/problems` takes its own keys: a pick, the fold, a copy.
+            if self.pane_keys
+                && pane.is_card()
+                && let Some(view) = self.watch.as_mut().and_then(|w| w.problems.as_mut())
+            {
+                match key.code {
+                    _ if switches(key) || key.code == KeyCode::Tab => self.pane_keys = false,
+                    _ if copy && let Some(text) = pane.screen.selected() => {
+                        pane.screen.unselect();
+                        self.copied(&text);
+                    }
+                    KeyCode::PageUp => pane.screen.page(true),
+                    KeyCode::PageDown => pane.screen.page(false),
+                    // A space typed into a find is a letter.
+                    KeyCode::Char(' ') if !view.finding() => pane.screen.page(false),
+                    KeyCode::Home => pane.screen.hold(usize::MAX),
+                    KeyCode::End => pane.screen.latest(),
+                    KeyCode::Left if key.modifiers.is_empty() && view.left_ends() => {
+                        self.left_ends()
+                    }
+                    _ => match view.key(*key) {
+                        problems_view::Key::Stay => {}
+                        problems_view::Key::Close => self.close_pane(true),
+                        problems_view::Key::Copy(text) => term::copy(&text),
+                        problems_view::Key::Open(turn) => self.open_turn(&turn),
+                    },
+                }
+                return true;
+            }
             // `/usage` takes its own keys: the period, whose, cached reads.
             if self.pane_keys
                 && pane.is_card()
@@ -19340,7 +19531,8 @@ impl App {
                             && watch.audit.is_none()
                             && watch.commons.is_none()
                             && watch.memory.is_none()
-                            && watch.sky.is_none() =>
+                            && watch.sky.is_none()
+                            && watch.problems.is_none() =>
                     {
                         watch.more = !watch.more
                     }
@@ -19354,6 +19546,7 @@ impl App {
                             && watch.commons.is_none()
                             && watch.memory.is_none()
                             && watch.sky.is_none()
+                            && watch.problems.is_none()
                             && let Some(Picked::Agent(bot)) = watch.pick.and_then(|pick| {
                                 card_picks(watch, self.width.max(40)).into_iter().nth(pick)
                             })
@@ -19844,6 +20037,8 @@ impl App {
                 self.jump = Some((pin, JUMP_PAGES));
             }
             "back" => self.close_pane(true),
+            // A turn `/problems` shows: opened in its agent.
+            "turn" => self.open_turn(id),
             // A link on a page of `/background`'s.
             "background-page" => {
                 if let Some(watch) = self.watch.as_mut()
@@ -20057,6 +20252,8 @@ impl App {
                     } else if let Some(view) = &mut watch.commons {
                         view.pick_at(at);
                     } else if let Some(view) = &mut watch.audit {
+                        view.pick_at(at);
+                    } else if let Some(view) = &mut watch.problems {
                         view.pick_at(at);
                     } else {
                         return;
@@ -21399,6 +21596,15 @@ impl App {
             }
             return;
         }
+        if prompt == "/problems" {
+            self.input.clear();
+            if self.options.side.is_some() {
+                self.notice = Some("/problems is for the agent itself, not a side chat".into());
+            } else {
+                self.problems();
+            }
+            return;
+        }
         if prompt == "/usage" {
             self.input.clear();
             if self.options.side.is_some() {
@@ -21994,10 +22200,13 @@ impl App {
                 typed,
                 pictures,
                 quotes,
-                ..
+                answering,
             } => {
                 self.give_back(&typed, pictures);
                 self.quotes_back(quotes);
+                if answering.is_some() {
+                    self.own_words();
+                }
             }
             Then::Zen(_, typed) => self.give_back(&typed, Vec::new()),
             Then::Ran(_) => {
@@ -22009,8 +22218,20 @@ impl App {
             Then::Retried(kept) => self.denials = kept,
             Then::Held => hold(&mut self.unsent, prompt),
             Then::Closes(_) => {}
-            Then::Spoken { said, .. } => self.give_back(&said, Vec::new()),
+            Then::Spoken { said, answering } => {
+                self.give_back(&said, Vec::new());
+                if answering.is_some() {
+                    self.own_words();
+                }
+            }
         }
+    }
+
+    /// Words given back after their answer was refused are the person's
+    /// own, as after Esc: they answer no card unseen, neither the one
+    /// they were for nor the next open one, until the person picks one.
+    fn own_words(&mut self) {
+        self.chatting = !self.asks.is_empty();
     }
 
     /// Words the person sent that did not go, back in the composer: in
@@ -22136,6 +22357,7 @@ impl App {
                 if let Some((typed, pictures, quotes)) = back {
                     self.give_back(&typed, pictures);
                     self.quotes_back(quotes);
+                    self.own_words();
                 }
                 return;
             }
@@ -22440,7 +22662,9 @@ impl App {
             };
             if asks::undelivered(&row) {
                 let answer = self.task_answers.remove(at);
-                // Taken back unread, it answered nothing: not kept here.
+                // Taken back unread, it answered nothing: not kept here,
+                // and its question open again once listed.
+                self.settled.remove(&answer.key);
                 if let Err(error) = self.answered.forget(&answer.key) {
                     self.notice = Some(error);
                 }
@@ -23005,6 +23229,7 @@ impl App {
         for (id, said) in held {
             if !said.is_empty() {
                 self.give_back(&said, Vec::new());
+                self.own_words();
             }
             if let Some(voice) = &mut self.voice {
                 voice.result(&id, voice::STAYED);
@@ -23366,6 +23591,18 @@ impl App {
         heard.chain(sent).collect()
     }
 
+    /// The person's answers this window holds as waiting in its agent's
+    /// line: heard there, or sent from here.
+    fn held_in_line(&self) -> Vec<i64> {
+        let mut held: Vec<i64> = (self.answers_in_line.iter())
+            .map(|answer| answer.message)
+            .chain(self.sent_in_line.keys().copied())
+            .collect();
+        held.sort_unstable();
+        held.dedup();
+        held
+    }
+
     /// An answer of the person's that waits in this agent's line: its
     /// question answered, not read yet.
     fn answer_in_line(&mut self, answer: asks::InLine) {
@@ -23564,7 +23801,9 @@ impl App {
             let key = ask.key();
             let known = (self.asks.iter().chain(&self.unpinned)).any(|have| have.key() == key)
                 || self.task_answers.iter().any(|answer| answer.key == key);
-            if !known {
+            // The person's answer, once read, is final: whatever lists the
+            // question again, it stays answered.
+            if !known && !matches!(self.settled.get(&key), Some(asks::State::Answered(_))) {
                 // Pinned again, as an answer taken back unread: open anew.
                 self.settled.remove(&key);
                 // The task asking is there: its name opens it at once.
@@ -23956,11 +24195,20 @@ impl App {
     /// card is never drawn a second time.
     fn land_tick(&mut self) {
         // What it needs is known once what the window opened without is in.
-        if self.opened.is_some() && matches!(self.landing, Some(Landing::Needs { .. })) {
+        if self.opened.is_some()
+            && matches!(
+                self.landing,
+                Some(Landing::Needs { .. } | Landing::Turn(..))
+            )
+        {
             return;
         }
         let (key, mut searched) = match &self.landing {
             None => return,
+            Some(Landing::Turn(turn, searched)) => {
+                let (turn, searched) = (*turn, searched.clone());
+                return self.land_turn(turn, searched);
+            }
             Some(Landing::Ask(key, searched)) => (key.clone(), searched.clone()),
             Some(Landing::Needs { wait }) => {
                 let wait = *wait;
@@ -24033,6 +24281,114 @@ impl App {
             return;
         }
         self.landing = None;
+    }
+
+    /// A step on the way to the start of `turn`, as [`App::land_tick`]
+    /// takes to a question's card: in view once drawn, a page let go drawn
+    /// again for it, or an older one read back to.
+    fn land_turn(&mut self, turn: i64, mut searched: Vec<u64>) {
+        self.landing = Some(Landing::Turn(turn, searched.clone()));
+        self.flush();
+        if self.again.is_some() || self.repaint || self.repaint_read.is_some() {
+            return;
+        }
+        // A page let go that holds some of it, its start perhaps: drawn
+        // again first, each once.
+        if let Some(page) = (self.pages.iter())
+            .filter(|(id, _)| self.screen.let_go_page(**id) && !searched.contains(*id))
+            .find(|(_, paged)| paged.turns.values().any(|at| *at == turn))
+            .map(|(id, _)| *id)
+        {
+            self.draw_again(page);
+            searched.push(page);
+            self.landing = Some(Landing::Turn(turn, searched));
+            return;
+        }
+        // Its start is read once an earlier turn is, or nothing older is
+        // left to read: until then, older pages are, though some of it is
+        // drawn already.
+        let begun = self.turn_starts.range(..turn).next().is_some()
+            || self.older.is_none()
+            || self.screen.trimmed();
+        if !begun {
+            self.older();
+            return;
+        }
+        // Its rows run from its first node to the next turn's.
+        if let Some(from) = self.turn_starts.get(&turn).copied() {
+            let to = (self.turn_starts.range(turn + 1..).next()).map_or(i64::MAX, |(_, at)| *at);
+            if let Some(row) = self.screen.first_message_in(from..to) {
+                self.landing = None;
+                self.screen.show_row(row, 2);
+                return;
+            }
+        }
+        // The oldest rows went to make room: drawn anew from the newest
+        // page, as Home does, and read back to it once more.
+        if self.screen.trimmed() && !searched.contains(&TRIMMED) {
+            self.first_node = None;
+            self.first_turn = None;
+            self.older = None;
+            self.unpaired.clear();
+            self.turn_starts.clear();
+            self.repaint = true;
+            searched.push(TRIMMED);
+            self.landing = Some(Landing::Turn(turn, searched));
+            return;
+        }
+        self.landing = None;
+        self.notice = Some(format!(
+            "{}/{turn} is no longer in the conversation",
+            self.bot
+        ));
+    }
+
+    /// `turn`, which began at `node`: where a landing on it looks.
+    fn turn_began(&mut self, turn: i64, node: i64) {
+        let first = self.turn_starts.entry(turn).or_insert(node);
+        *first = (*first).min(node);
+    }
+
+    /// The turn `BOT/N` a problem report names, opened in its agent with
+    /// its start brought into view: here when it is this window's own,
+    /// else in the pane once the daemon says the agent is there.
+    fn open_turn(&mut self, handle: &str) {
+        let Some((bot, turn)) = (handle.rsplit_once('/'))
+            .and_then(|(bot, turn)| Some((bot.to_owned(), turn.parse::<i64>().ok()?)))
+        else {
+            return;
+        };
+        self.keep_asked();
+        if bot == self.bot {
+            self.close_pane(true);
+            self.pane_keys = false;
+            self.landing = Some(Landing::Turn(turn, Vec::new()));
+            self.land_tick();
+            return;
+        }
+        let (client, woken) = (self.client.clone(), self.woken.clone());
+        self.turn_look = Some(tokio::spawn(async move {
+            let there = client.request("inspect", json!({"bot": bot})).await;
+            woken.notify_one();
+            match there {
+                Ok(_) => Ok((bot, turn)),
+                Err(error) if error.code == "bot_not_found" => Err(format!("{bot} is not there")),
+                Err(error) => Err(error.to_string()),
+            }
+        }));
+    }
+
+    /// The agent of a turn to open looked for: opened in the pane on the
+    /// turn, or said to be gone.
+    async fn follow_turn(&mut self) {
+        let Some(job) = self.turn_look.take_if(|job| job.is_finished()) else {
+            return;
+        };
+        match job.await {
+            Ok(Ok((bot, turn))) => self.open_task_at(&bot, false, Some(turn)),
+            Ok(Err(error)) => self.notice = Some(error),
+            Err(_) => {}
+        }
     }
 
     /// The key of the question the composer answers, else of this window's
@@ -25170,7 +25526,7 @@ impl App {
         // were away. A main window tells it as it goes, waiting for it.
         if self.options.embedded {
             crate::away::here(Some(&bot));
-            embed::open_here(&bot, std::mem::take(&mut self.land_after));
+            embed::open_here(&bot, std::mem::take(&mut self.land_after), None);
             // The window it opens in is another program's, the one this is
             // drawn in: what was typed meanwhile reaches neither agent.
             self.typed_ahead.clear();
@@ -25201,7 +25557,8 @@ impl App {
             && watch.audit.is_none()
             && watch.commons.is_none()
             && watch.memory.is_none()
-            && watch.sky.is_none();
+            && watch.sky.is_none()
+            && watch.problems.is_none();
         let picks = card_picks(watch, self.width.max(40));
         (open && listing)
             .then(|| watch.pick.and_then(|at| picks.get(at).cloned()))
@@ -25220,7 +25577,7 @@ impl App {
         let Some(pane) = &self.pane else {
             return;
         };
-        let Some((bot, land)) = (pane.program.as_ref())
+        let Some((bot, land, turn)) = (pane.program.as_ref())
             .filter(|_| pane.agent.is_some())
             .and_then(embed::Embedded::opened)
         else {
@@ -25233,9 +25590,13 @@ impl App {
             if land {
                 self.land_needs();
             }
+            if let Some(turn) = turn {
+                self.landing = Some(Landing::Turn(turn, Vec::new()));
+                self.land_tick();
+            }
             return;
         }
-        self.open_task(&bot, land);
+        self.open_task_at(&bot, land, turn);
     }
 
     /// Drawn in another's pane, that one told when this window comes to
@@ -26067,6 +26428,32 @@ impl App {
                 } else if watch.picked != Some(at) {
                     watch.picked = Some(at);
                     pane.screen.keep_in_view(at, 2);
+                }
+            } else if let Some(view) = &mut watch.problems {
+                view.drain();
+                let now = home::now_ms() as i64;
+                let card = view.card(width, now);
+                let lines: Vec<Line<'static>> = (card.lines.into_iter())
+                    .map(|line| {
+                        let mut spans = vec![Span::raw(" ")];
+                        spans.extend(line.spans);
+                        Line::from(spans).style(line.style)
+                    })
+                    .collect();
+                let mut marks = row_marks(&lines, &card.starts);
+                marks.extend(agent_marks(card.agents));
+                // Each turn shown opens there, as `enter` on its row does.
+                marks.extend((card.turns.into_iter()).map(|(row, from, to, turn)| {
+                    let link = format!("{}turn/{turn}", screen::BUTTON);
+                    (row, screen::Mark::Buttons(vec![(from + 1, to + 1, link)]))
+                }));
+                pane.set_card_marked(lines, marks, &view.keys());
+                pane.foot = view.footer();
+                pane.find = view.field();
+                // A new pick is scrolled to, with the two rows under it.
+                if watch.picked != Some(card.at) {
+                    watch.picked = Some(card.at);
+                    pane.screen.keep_in_view(card.at, 2);
                 }
             } else if let Some(view) = &watch.audit {
                 let lines: Vec<Line<'static>> = view
@@ -28680,6 +29067,8 @@ struct Reattaching {
     running: Option<i64>,
     /// The messages it has staged.
     staged: std::collections::HashSet<i64>,
+    /// The person's answers it holds as waiting in the line.
+    in_line: Vec<i64>,
     /// The model the approver serving `auto` reviews with, when it serves.
     reviews: Option<String>,
 }
@@ -28699,6 +29088,8 @@ struct Reattached {
     history: Option<History>,
     /// What waits for a turn of its own, and the person's prompts in it.
     waiting: Option<(Vec<Value>, HashMap<i64, String>)>,
+    /// The rows of the answers it held in line that left it while away.
+    left: HashMap<i64, Value>,
     /// The row of the turn it was following, ended while away, with its
     /// handle's error.
     ended: Option<Value>,
@@ -28726,6 +29117,20 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
     let side = asked.options.side.is_some();
     let history = read_conversation(&client, &asked.bot, asked.after, asked.after > 0, side).await;
     let waiting = read_waiting(&client, &asked.bot, &asked.staged).await;
+    // Each answer held in line that is gone from it says, by its own row,
+    // whether a turn took it in or it ended unread.
+    let mut left = HashMap::new();
+    if let Some((rows, _)) = &waiting {
+        for &message in &asked.in_line {
+            if !rows
+                .iter()
+                .any(|row| row["message"].as_i64() == Some(message))
+                && let Some(row) = message_row(&client, &asked.bot, message).await
+            {
+                left.insert(message, row);
+            }
+        }
+    }
     let now = record["running_turn"].as_i64();
     let ended = match asked.running.filter(|turn| now != Some(*turn)) {
         // A turn's row has no error; its handle's answer does.
@@ -28760,6 +29165,7 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         caught,
         history,
         waiting,
+        left,
         ended,
         began,
         approvals,
@@ -30328,6 +30734,7 @@ mod tests {
             reopened: false,
             updated_from: None,
             land: false,
+            turn: None,
             before: None,
             by_setting: false,
         };
@@ -34967,7 +35374,7 @@ mod tests {
                 .collect()
         };
         let all = listed(&app);
-        assert_eq!(all.len(), 28);
+        assert_eq!(all.len(), 29);
         assert_eq!(
             all[0],
             ("/side", "Start a side chat with a copy of this agent")
@@ -36344,6 +36751,7 @@ mod tests {
                 caught: Caught::default(),
                 history: None,
                 waiting: None,
+                left: HashMap::new(),
                 ended: None,
                 began: None,
                 approvals: None,
@@ -37481,6 +37889,7 @@ mod tests {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -43243,6 +43652,40 @@ mod tests {
         );
     }
 
+    /// A task's question the person's answer was read for stays answered
+    /// in its lead's window, however late a read lists it open again: the
+    /// daemon takes one answer to an ask, so only an answer still in line
+    /// can come back unread.
+    #[tokio::test]
+    async fn a_tasks_question_answered_stays_so_when_listed_open_again() {
+        let client = daemon_answering(|_| json!({})).await;
+        let (_, events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut fleet = Fleet::in_memory(client.clone(), events, "calc", "calc.lead");
+        fleet.lineage.insert("calc.ask".into());
+        let mut ask = asks::call("ask:2/q1", &ship_it()).unwrap();
+        ask.node = Some(7);
+        fleet.needs.asked("calc.ask", vec![ask.clone()]);
+        let mut app = app(client);
+        app.bot = "calc.lead".into();
+        app.fleet = Some(fleet);
+        app.pin_task_asks();
+        assert_eq!(app.asks.len(), 1);
+        let key = app.asks[0].key();
+        app.settle(&key, asks::State::Answered("Now".into()));
+        assert!(app.asks.is_empty());
+        let fleet = app.fleet.as_mut().unwrap();
+        fleet.needs.asked("calc.ask", Vec::new());
+        app.pin_task_asks();
+        let fleet = app.fleet.as_mut().unwrap();
+        fleet.needs.asked("calc.ask", vec![ask]);
+        app.pin_task_asks();
+        assert!(app.asks.is_empty(), "not pinned again");
+        assert_eq!(
+            app.settled.get(&key),
+            Some(&asks::State::Answered("Now".into()))
+        );
+    }
+
     /// A task's question shows in its lead's window too, by whose it is,
     /// and the person's pick there answers the task's own ask: sent to the
     /// task once, as its own window would send it, and pinned no more.
@@ -43362,15 +43805,22 @@ mod tests {
         assert!(app.asks.is_empty());
         assert_eq!(app.task_answers.len(), 1);
         app.task_answers.clear();
-        // Read late, an older question goes where it was asked, before the
-        // lead's own newer one, which keeps the focus.
-        let own = asks::call(&asks::id(5, "c9"), &json!({"question": "Tag it?"})).unwrap();
-        app.asks = vec![own];
+        // Answered, it is not pinned again, however late a read lists it.
         let fleet = app.fleet.as_mut().unwrap();
         fleet.needs.asked("calc.ask", vec![ask.clone()]);
         app.pin_task_asks();
+        assert!(app.asks.is_empty());
+        // Read late, an older question goes where it was asked, before the
+        // lead's own newer one, which keeps the focus.
+        let mut late = ask.clone();
+        late.id = asks::id(2, "q2");
+        let own = asks::call(&asks::id(5, "c9"), &json!({"question": "Tag it?"})).unwrap();
+        app.asks = vec![own];
+        let fleet = app.fleet.as_mut().unwrap();
+        fleet.needs.asked("calc.ask", vec![late]);
+        app.pin_task_asks();
         let order: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
-        assert_eq!(order, ["ask:2/q1", "ask:5/c9"]);
+        assert_eq!(order, ["ask:2/q2", "ask:5/c9"]);
         assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("ask:5/c9"));
         // The one in focus answered, the composer shows the task's; an
         // older one read after leaves it there.
@@ -43382,7 +43832,7 @@ mod tests {
         fleet.needs.asked("calc.fork", Vec::from_iter(older));
         app.pin_task_asks();
         let order: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
-        assert_eq!(order, ["ask:1/q0", "ask:2/q1"]);
+        assert_eq!(order, ["ask:1/q0", "ask:2/q2"]);
         let whose = |ask: Option<&asks::Ask>| ask.and_then(|ask| ask.task.clone()).unwrap().bot;
         assert_eq!(whose(app.asking()), "calc.ask");
         // A fork asks under its source's id: each is pinned, and each
@@ -43391,7 +43841,7 @@ mod tests {
         fleet.needs.asked("calc.fork", vec![ask]);
         app.pin_task_asks();
         let pinned: Vec<String> = app.asks.iter().map(asks::Ask::key).collect();
-        assert_eq!(pinned, ["@calc.ask/ask:2/q1", "@calc.fork/ask:2/q1"]);
+        assert_eq!(pinned, ["@calc.ask/ask:2/q2", "@calc.fork/ask:2/q1"]);
         app.press("answer/0/@calc.fork/ask:2/q1").await;
         app.beside_done().await;
         let to = sent.lock().unwrap().last().cloned().unwrap();
@@ -43913,6 +44363,97 @@ mod tests {
                         {"label": "Later", "explanation": "e"}]})
     }
 
+    /// Words for a card answered already come back as the person's own:
+    /// the next open card, now first, takes no focus, so the next Enter
+    /// sends them to the lead as a message and that card stays open; a
+    /// pick still answers it. A task's card and the lead's own alike.
+    #[tokio::test]
+    async fn words_refused_for_a_card_answered_already_answer_no_other_card() {
+        let task = |id: &str| {
+            let mut ask = asks::call(id, &ship_it()).unwrap();
+            ask.task = Some(asks::Asker {
+                bot: "calc.ask".into(),
+                name: "calc.ask".into(),
+            });
+            ask
+        };
+        let own = |id: &str| asks::call(id, &json!({"question": "Tag 2.4.0?"})).unwrap();
+        // Answered already in its agent's history, the card in focus;
+        // the other card open, first among those pinned.
+        for (stale_bot, answered, other) in [
+            ("calc.ask", task("ask:4/c1"), own("ask:7/c9")),
+            ("calc.lead", own("ask:4/c1"), task("ask:2/q1")),
+        ] {
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = sent.clone();
+            let history = asked_history(true, false);
+            let client = daemon_answering(move |asked| {
+                if asked["op"] == "submit" {
+                    seen.lock().unwrap().push(asked.clone());
+                    return json!({"message": 9, "turn": 9});
+                }
+                match asked["bot"] == stale_bot {
+                    true => history_read(&history, asked).unwrap_or_else(|| json!({})),
+                    false => json!({}),
+                }
+            })
+            .await;
+            let mut app = app(client);
+            app.bot = "calc.lead".into();
+            app.asks = vec![other.clone(), answered.clone()];
+            app.focus = Some(answered.key());
+            let words = "I approved one that came up";
+            app.input.set(words);
+            assert!(app.answering_over(80).is_some());
+            app.submit().await;
+            app.beside_done().await;
+            assert!(sent.lock().unwrap().is_empty(), "{stale_bot}: nothing went");
+            assert_eq!(
+                app.notice.as_deref(),
+                Some("that question was answered already")
+            );
+            assert_eq!(app.input.trim(), words);
+            let open: Vec<String> = app.asks.iter().map(asks::Ask::key).collect();
+            assert_eq!(open, [other.key()], "{stale_bot}");
+            assert!(app.asking().is_none(), "{stale_bot}: no card in focus");
+            assert!(app.answering_over(80).is_none(), "{stale_bot}");
+            // A pick brings the open card back, and Esc sets it aside again.
+            let press = |code, modifiers| Event::Key(event::KeyEvent::new(code, modifiers));
+            app.key(press(KeyCode::Up, KeyModifiers::ALT)).await;
+            assert_eq!(app.asking().map(asks::Ask::key), Some(other.key()));
+            app.key(press(KeyCode::Esc, KeyModifiers::NONE)).await;
+            assert!(app.asking().is_none(), "{stale_bot}");
+            // The next Enter: a message of the person's own to the lead.
+            app.submit().await;
+            app.beside_done().await;
+            let sent = sent.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1, "{stale_bot}: {sent:?}");
+            assert_eq!(
+                (sent[0]["bot"].as_str(), words_sent(&sent[0])),
+                (Some("calc.lead"), words),
+                "{stale_bot}"
+            );
+            let open: Vec<String> = app.asks.iter().map(asks::Ask::key).collect();
+            assert_eq!(open, [other.key()], "{stale_bot}: still open");
+        }
+        // Said out loud and refused, its card settled, as typed.
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let answered = own("ask:4/c1");
+        app.asks = vec![own("ask:7/c9")];
+        app.focus = Some(answered.key());
+        let then = Then::Spoken {
+            said: "ship it".into(),
+            answering: Some(answered),
+        };
+        app.unsent(
+            String::new(),
+            then,
+            "that question was answered already".into(),
+        );
+        assert_eq!(app.input.trim(), "ship it");
+        assert!(app.asking().is_none());
+    }
+
     /// The person's answer to this agent's question, sent from another
     /// window while the agent is busy, waits in its line: the card reads
     /// answered, not read yet, and leaves the composer; taken back unread,
@@ -43968,10 +44509,12 @@ mod tests {
 
     /// A window reopened, or back from a lost connection, reads its
     /// agent's line afresh: an answer that came while it was away reads
-    /// answered, not read yet; one gone meanwhile leaves the question to
-    /// its history.
+    /// answered, not read yet. One gone meanwhile is settled by its own
+    /// row alone: ended unread, its question is open again; taken in, it
+    /// is answered; its row not read, it still waits. Being gone from the
+    /// line says neither.
     #[tokio::test]
-    async fn a_window_back_reads_answers_waiting_in_line_afresh() {
+    async fn a_window_back_settles_answers_gone_from_the_line_by_their_rows() {
         let history = asked_history(false, false);
         let client = daemon_answering(move |asked| {
             history_read(&history, asked).unwrap_or_else(|| json!({}))
@@ -43990,17 +44533,40 @@ mod tests {
                 .get(&ask.key())
                 .map(|(_, ask, _)| app.card_state(ask))
         };
-        let answer = json!({"message": 30, "status": "queued", "delivery": "queue",
-            "relates_to": {"kind": "answer", "target": {"node": 16, "call_id": "c1"},
-                "body": {"words": "Now"}}});
-        app.restaged(vec![answer.clone()], HashMap::new());
+        let answer = |message: i64| {
+            json!({"message": message, "status": "queued", "delivery": "queue",
+                "relates_to": {"kind": "answer", "target": {"node": 16, "call_id": "c1"},
+                    "body": {"words": "Now"}}})
+        };
+        let none = HashMap::new();
+        app.restaged(vec![answer(30)], HashMap::new(), &none);
         assert_eq!(state(&app), Some(asks::State::InLine("Now".into())));
         assert!(!pinned(&app), "nothing for the composer to answer");
-        app.restaged(vec![answer], HashMap::new());
+        app.restaged(vec![answer(30)], HashMap::new(), &none);
         assert_eq!(app.answers_in_line.len(), 1, "read again, kept once");
-        app.restaged(Vec::new(), HashMap::new());
+        assert_eq!(app.held_in_line(), [30]);
+        let withdrawn = json!({"message": 30, "status": "withdrawn", "turn": null});
+        app.restaged(
+            Vec::new(),
+            HashMap::new(),
+            &HashMap::from([(30, withdrawn)]),
+        );
         assert_eq!(state(&app), Some(asks::State::Open));
-        assert!(pinned(&app), "gone unread, it is open again");
+        assert!(pinned(&app), "ended unread, it is open again");
+        app.restaged(vec![answer(31)], HashMap::new(), &none);
+        assert!(!pinned(&app));
+        app.restaged(Vec::new(), HashMap::new(), &none);
+        assert_eq!(
+            state(&app),
+            Some(asks::State::InLine("Now".into())),
+            "gone, its row unread: it still waits"
+        );
+        assert!(!pinned(&app));
+        let taken = json!({"message": 31, "status": "completed", "turn": 31});
+        app.restaged(Vec::new(), HashMap::new(), &HashMap::from([(31, taken)]));
+        assert_eq!(state(&app), Some(asks::State::Answered("Now".into())));
+        assert!(!pinned(&app), "taken in while away, it is answered");
+        assert!(app.held_in_line().is_empty());
     }
 
     /// An answer sent from here under two card keys, as a pick renamed to
@@ -45270,6 +45836,7 @@ mod tests {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -45773,6 +46340,7 @@ mod tests {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -45853,6 +46421,7 @@ mod tests {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: Some(1),
             helpers: Vec::new(),
@@ -45995,6 +46564,7 @@ mod tests {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -46114,6 +46684,7 @@ mod tests {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: Some(0),
             helpers: Vec::new(),
@@ -46192,6 +46763,7 @@ mod tests {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -46232,6 +46804,7 @@ mod tests {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             // The task folded with `←`.
@@ -46344,6 +46917,7 @@ mod tests {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -46728,6 +47302,201 @@ mod tests {
         let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(pinned, ["ask:1/c1", "ask:301/c2"]);
         assert_eq!(app.asks[0].node, Some(3));
+    }
+
+    /// A turn `/problems` names, of this window's own agent, is brought
+    /// into view from its first row: read back to a page at a time when
+    /// older than the window drew, as a question's card is.
+    #[tokio::test]
+    async fn a_turn_a_report_names_is_read_back_to_and_brought_into_view() {
+        let (mut app, mut terminal, _reads, _tell) =
+            asked_past_the_replay(Default::default()).await;
+        assert!(drawn_at(&terminal, "worked on 50").is_none());
+        app.open_turn("shop.lead/50");
+        for _ in 0..200 {
+            if app.landing.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.older_came().await;
+            app.land_tick();
+        }
+        assert!(app.landing.is_none());
+        assert_eq!(app.notice, None);
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "worked on 50").is_some());
+        // One no longer there says so.
+        app.open_turn("shop.lead/0");
+        for _ in 0..200 {
+            if app.landing.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.older_came().await;
+            app.land_tick();
+        }
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("shop.lead/0 is no longer in the conversation")
+        );
+    }
+
+    /// A turn whose start is older than the window drew, its tail drawn
+    /// already, is read back to its start before it is brought into view.
+    #[tokio::test]
+    async fn a_long_turn_partly_drawn_is_read_back_to_its_start() {
+        // Turn 40 runs from node 40 to node 250; the window draws the
+        // newest 200 nodes, its tail only.
+        let history: Vec<(i64, i64, Value)> = (1..=300)
+            .rev()
+            .map(|node| {
+                let turn = if (40..=250).contains(&node) { 40 } else { node };
+                let text = format!("worked on {node}");
+                (
+                    node,
+                    turn,
+                    json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]}),
+                )
+            })
+            .collect();
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => {
+                let from = asked["from"].as_i64().unwrap_or(i64::MAX);
+                let limit = asked["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                let older: Vec<&(i64, i64, Value)> = (history.iter())
+                    .filter(|(node, ..)| *node <= from)
+                    .collect();
+                let nodes: Vec<Value> = (older.iter().take(limit))
+                    .map(|(node, turn, _)| json!({"node": node, "turn": turn}))
+                    .collect();
+                json!({"nodes": nodes, "next_from": older.get(limit).map(|(node, ..)| node)})
+            }
+            _ => history_read(&history, asked).unwrap_or_else(|| json!({})),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        app.history().await;
+        app.draw(&mut terminal).unwrap();
+        assert!(app.turn_starts.get(&40).is_some_and(|start| *start > 40));
+        app.open_turn("shop.lead/40");
+        for _ in 0..400 {
+            if app.landing.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.older_came().await;
+            app.land_tick();
+        }
+        assert!(app.landing.is_none());
+        assert_eq!(app.notice, None);
+        assert_eq!(app.turn_starts.get(&40), Some(&40));
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "worked on 40").is_some());
+    }
+
+    /// A turn whose rows were trimmed away to make room is read back to,
+    /// the conversation drawn anew from its newest page as Home does, not
+    /// said to be gone.
+    #[tokio::test]
+    async fn a_turn_trimmed_away_is_drawn_anew_and_read_back_to() {
+        let (mut app, mut terminal, _reads, _tell) =
+            asked_past_the_replay(Default::default()).await;
+        // Rows enough that the oldest go to make room.
+        for _ in 0..14 {
+            app.screen.push(vec![Line::from("filler"); 1_000]);
+            app.draw(&mut terminal).unwrap();
+        }
+        assert!(app.screen.trimmed());
+        app.open_turn("shop.lead/150");
+        for _ in 0..400 {
+            if app.landing.is_none() {
+                break;
+            }
+            if std::mem::take(&mut app.repaint) {
+                app.repaint(&mut terminal).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.repaint_came().await;
+            app.older_came().await;
+            app.land_tick();
+        }
+        assert!(app.landing.is_none());
+        assert_eq!(app.notice, None);
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "worked on 150").is_some());
+    }
+
+    /// A turn of an agent no longer there is said, and nothing opens.
+    #[tokio::test]
+    async fn a_turn_of_an_agent_no_longer_there_is_said_and_nothing_opens() {
+        let client = calc_daemon().await;
+        let mut app = calc_window(&client, "calc.lead", None);
+        app.open_turn("calc.gone/4");
+        while app.turn_look.as_ref().is_some_and(|job| !job.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.follow_turn().await;
+        assert_eq!(app.notice.as_deref(), Some("calc.gone is not there"));
+        assert!(app.pane.is_none());
+    }
+
+    /// The status row says the first new report, naming its agent, in
+    /// each window; one that comes while another is new says nothing.
+    #[tokio::test]
+    async fn the_first_new_report_is_said_once_and_a_report_while_one_is_new_is_not() {
+        let client = daemon_answering(|_| json!({})).await;
+        let mut app = app(client);
+        let (open, _tell) = elsewhere::Elsewhere::told("calc");
+        open.hear_reported("shop.fix", true);
+        app.other_projects = Some((open, Instant::now()));
+        assert!(app.problems_reported());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("shop.fix reported a problem · /problems")
+        );
+        app.notice = None;
+        let (open, _) = app.other_projects.as_ref().unwrap();
+        open.hear_reported("tally.halves", false);
+        open.hear_reported("books.audit", false);
+        assert!(app.problems_reported());
+        assert_eq!(app.notice, None);
+        assert!(!app.problems_reported());
+    }
+
+    /// `/problems` put aside with Esc reads again as a report comes, so
+    /// Ctrl+] brings it back with that report in it.
+    #[tokio::test]
+    async fn problems_put_aside_read_again_as_a_report_comes() {
+        let client = daemon_answering(|_| json!({})).await;
+        let mut app = app(client);
+        let dir = std::env::temp_dir().join(unique("problems-aside"));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.options.store = dir.join("state.sqlite");
+        let (open, _tell) = elsewhere::Elsewhere::told("calc");
+        app.other_projects = Some((open, Instant::now()));
+        app.problems();
+        app.close_pane(true);
+        let line = json!({"first_ms": 1, "last_ms": 1, "count": 1, "agent": "shop.fix",
+            "turn": "shop.fix/4", "sonny": "0.12.8", "model": null, "problem": "No disk"});
+        std::fs::write(problems::file(&app.options.store), format!("{line}\n")).unwrap();
+        let (open, _) = app.other_projects.as_ref().unwrap();
+        open.hear_reported("shop.fix", true);
+        assert!(app.problems_reported());
+        let at = Instant::now();
+        loop {
+            let (_, watch) = app.closed.as_mut().expect("put aside");
+            let view = watch.as_mut().unwrap().problems.as_mut().unwrap();
+            view.drain();
+            if (view.card(60, 2).lines.iter()).any(|line| line.to_string().contains("No disk")) {
+                break;
+            }
+            assert!(at.elapsed().as_secs() < 5, "never read again");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// A question's turn over pages let go: each is drawn again once for
@@ -47514,6 +48283,7 @@ mod tests {
             commons: Some(commons::View::open(&home, "shop".into())),
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -47559,6 +48329,7 @@ mod tests {
             commons: Some(view),
             memory: None,
             sky: None,
+            problems: None,
             // Reading a thread: the page as it was scrolled.
             picked: Some(usize::MAX),
             pick: None,
@@ -47605,6 +48376,7 @@ mod tests {
             commons: None,
             memory: None,
             sky: None,
+            problems: None,
             picked: None,
             pick: Some(0),
             helpers: Vec::new(),

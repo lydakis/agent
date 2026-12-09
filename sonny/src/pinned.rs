@@ -120,7 +120,7 @@ fn changed(file: &Path, changes: &[Change]) -> Vec<String> {
 
 /// The lock beside `file` (`FILE.lock`), held while it is read and
 /// replaced; none where it can't be opened, and the change goes ahead.
-fn lock(file: &Path) -> Option<std::fs::File> {
+pub(crate) fn lock(file: &Path) -> Option<std::fs::File> {
     let mut path = file.as_os_str().to_owned();
     path.push(".lock");
     let lock = std::fs::OpenOptions::new()

@@ -568,7 +568,7 @@ pub const SETTINGS: &[Setting] = &[
         group: "",
         name: "lookout waiting",
         label: "",
-        about: "events from your sources that wait for one agent while it is busy: past it, newer ones are not kept, and the agent's next note says how many, from where and when; 0 for no limit",
+        about: "events from your sources that wait for each follow of one agent while it is busy: past it, that follow's newer ones are not kept, and the agent's next note says how many, from where and when; 0 for no limit",
         values: &[],
         default: "1024",
     },

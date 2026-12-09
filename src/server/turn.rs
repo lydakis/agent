@@ -4752,6 +4752,12 @@ impl Turn {
             record.cache_bot(),
             matches!(body, Body::Span(..)),
         );
+        // What ranks the provider's instances for this bot: its own cache's
+        // key, so its summaries go where its calls do.
+        let home = match body {
+            Body::Span(..) => self::cache_key(self.identity, record.cache_bot(), false),
+            _ => cache_key.clone(),
+        };
         // Replayed thinking a 400 may have come from, withheld from this
         // call's later attempts.
         let mut withheld = None;
@@ -4770,10 +4776,9 @@ impl Turn {
         let mut tool_calls = tool_calls;
         // A budget a failed attempt spent, said once its retry goes.
         let mut announce = None;
-        // The call's provider at standard speed, once a faster tier it asks
-        // for cools down; and whether this call fell back to it, which its
-        // later attempts keep, a park's resume among them.
-        let mut standard = None;
+        // Whether this call fell back to standard speed once a faster tier
+        // it asked for cooled down, which its later attempts keep, a park's
+        // resume among them.
         let mut slowed = std::mem::take(&mut accounting.call_standard);
         loop {
             // This attempt's own time runs from here: its notices, its
@@ -4818,13 +4823,40 @@ impl Turn {
                 Some((to, model)) => (to.as_ref(), model.as_str()),
                 None => (provider, model),
             };
+            // A call that fell back to standard picks its instance by the
+            // standard pools, where it goes.
+            let standard_head;
+            let provider = match slowed && provider.speed_for(model).is_some() {
+                true => {
+                    standard_head = provider.at_standard();
+                    &standard_head
+                }
+                false => provider,
+            };
+            // The provider's instance the bot's calls go to now, which
+            // clients hear of when it is not the one its last call went to.
+            let (picked, moved) = provider.instance(&self.bot, &home, model);
+            let provider = &*picked;
+            if let Some(moved) = moved {
+                self.hub
+                    .live(
+                        &self.bot,
+                        json!({"event":"instance_changed","bot":self.bot,"turn":turn,
+                            "durable":false,"from":moved.from,"to":moved.to,"error":moved.error}),
+                    )
+                    .await?;
+            }
             // A faster tier capacity refused lately is left alone until it
             // cools down, and a call that fell back stays at standard: it
             // goes at standard, the bot's speed kept.
             let cooled = (slowed && provider.speed_for(model).is_some())
                 || provider.cooling(model).is_some();
+            let standard;
             let provider = match cooled {
-                true => &*standard.get_or_insert_with(|| provider.at_standard()),
+                true => {
+                    standard = provider.at_standard();
+                    &standard
+                }
                 false => provider,
             };
             // The faster tier this attempt asks for, if any.
@@ -5117,6 +5149,13 @@ impl Turn {
                 slowed = true;
                 retry = json!({"speed":"standard","cooled":speed.name(),
                     "cooldown_ms":cooldown.as_millis() as u64});
+            } else if agent_runtime::provider::closes(&error.code)
+                && let Some(to) = provider.elsewhere(&home, model)
+            {
+                // The refusal closed this instance and another is open:
+                // the call goes there at once.
+                resend = true;
+                retry = json!({"instance": to});
             } else if let Body::Window(context) = body
                 && withheld.is_none()
                 && !(accounting.refilled && accounting.unproven.is_some())
@@ -5207,13 +5246,14 @@ impl Turn {
                     && error.code == "provider_http_400";
                 return Err(error);
             }
-            // A pool closed by a rate limit for a while is not this turn's to
-            // wait out with a live task and an active slot: park durably
-            // and let the service retry when the block lifts. The retry is
+            // A pool closed by a rate limit for a while, on every instance
+            // of the provider, is not this turn's to wait out with a live
+            // task and an active slot: park durably and let the service
+            // retry when the first block lifts. The retry is
             // announced now and counted only when dispatched. Its call-local
             // budget survives the park independently of cumulative totals.
             let pool = paced
-                .then(|| provider.blocked_for(model))
+                .then(|| provider.closed_for(model))
                 .flatten()
                 .filter(|block| *block >= MIN_PARK);
             // A rate limit holds the pool, as do clustered overloads; a lone
@@ -5604,11 +5644,13 @@ impl Turn {
                     outcome
                 }
                 // Codex's `web.run`, answered by the provider that serves
-                // the bot; it keeps the bot's searches under its cache key.
+                // the bot, on the instance its calls go to; it keeps the
+                // bot's searches under its cache key.
                 Ok(Prepared::WebSearch(commands)) => {
                     let session = cache_key(self.identity, record.cache_bot(), false);
                     let search = async {
                         provider
+                            .instance_for(&session, model)
                             .run_search(model, &session, &commands)
                             .await
                             .map(Outcome::text)
@@ -6800,38 +6842,15 @@ impl AgentCall<'_> {
             Agents::Send {
                 to,
                 message,
-                interrupt,
                 quotes,
                 replaces,
                 schema,
                 request_id,
             } => {
                 // A message to another bot steers, as Codex's agent mail
-                // joins the running turn; only an interrupt's message, and
-                // one whose schema shapes the reply of the turn it starts,
-                // wait, for a turn of their own.
-                let mut delivery = if schema.is_some() { "queue" } else { "steer" };
-                // The turn to stop, of a bot this one made, read before the
-                // message goes; it is stopped only once the message is in
-                // line, so a retried call, which sends nothing new, stops
-                // nothing either.
-                let mut running = None;
-                if interrupt {
-                    let target = request(json!({"op":"inspect","bot":to})).await?;
-                    let made = target["bot_id"].as_i64() == Some(bot_id)
-                        || target["created_by_id"].as_i64() == Some(bot_id);
-                    if !made {
-                        return Err(Error::with(
-                            "not_permitted",
-                            format!(
-                                "{to} was not made by this bot, so this bot may not interrupt it"
-                            ),
-                        ));
-                    }
-                    running = target["running_turn"].as_i64();
-                    // Its own turn, after the one stopped.
-                    delivery = "queue";
-                }
+                // joins the running turn; only one whose schema shapes the
+                // reply of the turn it starts waits, for a turn of its own.
+                let delivery = if schema.is_some() { "queue" } else { "steer" };
                 let request_id = request_id.unwrap_or_else(|| self.call_request(call_id));
                 let sent = request(json!({"op":"submit","bot":to,"request_id":request_id,
                     "prompt":message,"delivery":delivery,
@@ -6839,23 +6858,12 @@ impl AgentCall<'_> {
                     "quotes":(!quotes.is_empty()).then_some(quotes),"replaces":replaces,
                     "output_schema":schema}))
                 .await?;
-                let mut interrupted = Value::Null;
-                if let Some(turn) = running
-                    && sent["duplicate"] != true
-                {
-                    // A turn that ended meanwhile answers how it ended.
-                    request(json!({"op":"interrupt","bot":to,"turn":turn})).await?;
-                    interrupted = json!(turn);
-                }
                 let mut answer = json!({"status":sent["status"]});
                 if let Some(message) = sent["message"].as_i64() {
                     answer["handle"] = json!(format!("{to}/{message}"));
                 }
                 if sent["duplicate"] == true {
                     answer["duplicate"] = json!(true);
-                }
-                if !interrupted.is_null() {
-                    answer["interrupted_turn"] = interrupted;
                 }
                 // What became of the message this one replaces.
                 let replaced = &sent["replaced"];
@@ -10654,6 +10662,7 @@ mod tests {
         let without_cli = Aws::new(
             "us-east-1".into(),
             "bedrock",
+            None,
             None,
             vec![
                 ("AWS_ACCESS_KEY_ID".into(), String::new()),

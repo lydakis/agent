@@ -1033,13 +1033,14 @@ class AcpTests(ModelFixture):
         self.assertEqual([f['params']['message'].split('\n')[0] for f in forms], ['Which database?', 'Which cache?'])
         database = forms[0]['params']
         self.assertEqual(database['mode'], 'form')
-        self.assertEqual(database['message'],
-                         'Which database?\n\nIt decides the schema.\n\nRecommended: SQLite.')
+        # As its card in a window says it, in its order.
+        self.assertEqual(database['message'], 'Which database?\n\nIt decides the schema.\n\nWaits for your pick.')
         self.assertNotIn('toolCallId', database)
         pick = database['requestedSchema']['properties']['pick']
-        self.assertEqual(database['requestedSchema']['required'], ['pick'])
-        self.assertEqual(pick['oneOf'], [{'const': '1', 'title': 'SQLite', 'description': 'SQLite it is.'},
-                                         {'const': '2', 'title': 'Postgres', 'description': 'Postgres it is.'}])
+        self.assertNotIn('required', database['requestedSchema'])
+        self.assertEqual(pick['oneOf'], [{'const': '1', 'title': '1  SQLite · recommended', 'description': 'SQLite it is.'},
+                                         {'const': '2', 'title': '2  Postgres', 'description': 'Postgres it is.'}])
+        self.assertEqual(database['requestedSchema']['properties']['words']['title'], 'Or type your answer')
         # The person picks for the first; a teammate the client names for
         # the second.
         thread.send({'id': forms[0]['id'], 'result': {'action': 'accept', 'content': {'pick': '2'}}})
@@ -1189,7 +1190,7 @@ class AcpTests(ModelFixture):
         database, cache = form(thread), form(thread)
         fix = child(thread, 'calc.fix')
         self.assertEqual((database['params']['sessionId'], cache['params']['sessionId']), (fix, fix))
-        self.assertEqual(database['params']['message'], 'Which database?\n\nIt decides the schema.')
+        self.assertEqual(database['params']['message'], 'Which database?\n\nIt decides the schema.\n\nWaits for your pick.')
         self.assertTrue(cache['params']['message'].startswith('Which cache?'))
         self.assertNotIn('toolCallId', database['params'])
         thread.send({'id': database['id'], 'result': {'action': 'accept', 'content': {'pick': '2'}}})

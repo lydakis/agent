@@ -4,7 +4,8 @@
 //! keep the providers and fallbacks they started with (each holds its own
 //! copy of the set) and finish on them; turns that start after the swap use
 //! the new ones. A binding whose spec is unchanged is kept as it is, with
-//! its pacing, sockets, keys and listings. An edit that does not parse or
+//! its pacing, sockets, keys and listings; so is each instance of a
+//! provider whose own spec is unchanged. An edit that does not parse or
 //! bind, or that removes a provider agents still name or binds it to another
 //! API family, or that `[fallbacks]` still send declined requests to, is
 //! refused whole and the old set stays. Nothing runs between changes: the
@@ -167,65 +168,83 @@ async fn build(
         .await
         .map_err(|_| Error::new("provider_reload_failed"))??
     };
-    // A spec's name is what comes before its `=`, as `ProviderSpec` reads it.
-    let was: HashMap<String, &String> = bound
+    // A spec's instance is what comes before its `=`, and its name what
+    // comes before an `@` in that, as `ProviderSpec` reads them.
+    let was: HashMap<&str, &String> = bound
         .iter()
         .map(|spec| {
             (
-                spec.split_once('=')
-                    .map_or(spec.as_str(), |(name, _)| name)
-                    .to_owned(),
+                spec.split_once('=').map_or(spec.as_str(), |(at, _)| at),
                 spec,
             )
         })
         .collect();
-    let mut providers = HashMap::new();
-    let mut new_bindings = serde_json::Map::new();
+    let mut named: Vec<(String, super::Instances)> = Vec::new();
     let (mut added, mut changed) = (Vec::new(), Vec::new());
-    // Names kept but bound to another API family: what was stored for
-    // their agents is no longer theirs to send, as if they were removed.
-    let mut retyped = Vec::new();
     let aws_start = agent_runtime::provider::aws::Start::new();
     for spec in &parsed {
-        let kept = (was.get(&spec.name).is_some_and(|text| **text == spec.spec))
-            .then(|| current.get(&spec.name).zip(bindings.get(&spec.name)))
-            .flatten();
+        let instance = spec.instance();
+        let kept = (was
+            .get(instance.as_str())
+            .is_some_and(|text| **text == spec.spec))
+        .then(|| kept(&current, &bindings, &spec.name, &instance))
+        .flatten();
         let (provider, binding) = match kept {
-            Some((provider, binding)) => (provider.clone(), binding.clone()),
+            Some(kept) => kept,
             None => {
-                match was.contains_key(&spec.name) {
-                    true => changed.push(spec.name.clone()),
-                    false => added.push(spec.name.clone()),
+                match was.contains_key(instance.as_str()) {
+                    true => changed.push(instance.clone()),
+                    false => added.push(instance.clone()),
                 }
                 binder.bind(spec, &aws_start).await.map_err(|error| {
                     Error::with(
                         &error.code,
                         match &error.detail {
-                            Some(detail) => format!("{}: {detail}", spec.name),
-                            None => spec.name.clone(),
+                            Some(detail) => format!("{instance}: {detail}"),
+                            None => instance.clone(),
                         },
                     )
                 })?
             }
         };
+        match named.iter_mut().find(|(name, _)| *name == spec.name) {
+            Some((_, bound)) if bound.iter().any(|(was, _, _)| *was == instance) => {
+                return Err(Error::with("duplicate_provider", instance));
+            }
+            Some((_, bound)) => bound.push((instance, provider, binding)),
+            None => named.push((spec.name.clone(), vec![(instance, provider, binding)])),
+        }
+    }
+    let mut providers = HashMap::new();
+    let mut new_bindings = serde_json::Map::new();
+    // Names kept but bound to another API family: what was stored for
+    // their agents is no longer theirs to send, as if they were removed.
+    let mut retyped = Vec::new();
+    for (name, bound) in named {
+        let (provider, binding) = super::over_instances(bound)?;
         if current
-            .get(&spec.name)
+            .get(&name)
             .is_some_and(|was| was.family() != provider.family())
         {
-            retyped.push(spec.name.clone());
+            retyped.push(name.clone());
         }
-        if providers.insert(spec.name.clone(), provider).is_some() {
-            return Err(Error::with("duplicate_provider", spec.name.as_str()));
-        }
-        new_bindings.insert(spec.name.clone(), binding);
+        providers.insert(name.clone(), provider);
+        new_bindings.insert(name, binding);
     }
-    let mut removed: Vec<String> = was
-        .keys()
-        .filter(|name| !providers.contains_key(*name))
-        .cloned()
+    // Instances gone, an account of a name kept among them; and the names
+    // gone whole, which agents may still use.
+    let now: std::collections::HashSet<String> =
+        parsed.iter().map(|spec| spec.instance()).collect();
+    let mut removed: Vec<String> = (was.keys())
+        .filter(|instance| !now.contains(**instance))
+        .map(|instance| (*instance).to_owned())
         .collect();
     removed.sort();
-    let mut unusable = removed.clone();
+    let gone: std::collections::BTreeSet<&str> = (was.keys())
+        .map(|instance| instance.split_once('@').map_or(*instance, |(name, _)| name))
+        .filter(|name| !providers.contains_key(*name))
+        .collect();
+    let mut unusable: Vec<String> = gone.into_iter().map(str::to_owned).collect();
     unusable.extend(retyped);
     unusable.sort();
     let named = fallbacks.on(&unusable);
@@ -257,6 +276,25 @@ async fn build(
         unusable,
         fallbacks: Arc::new(fallbacks),
     }))
+}
+
+/// The instance `instance` of `name` as the set bound now holds it, with
+/// its binding: one of several, or the name's one.
+fn kept(
+    current: &HashMap<String, Provider>,
+    bindings: &serde_json::Map<String, Value>,
+    name: &str,
+    instance: &str,
+) -> Option<(Provider, Value)> {
+    let (provider, binding) = current.get(name).zip(bindings.get(name))?;
+    match binding.get("instances") {
+        Some(each) => {
+            let (_, provider) =
+                (provider.bound_instances().into_iter()).find(|(bound, _)| *bound == instance)?;
+            Some((provider.clone(), each.get(instance)?.clone()))
+        }
+        None => Some((provider.clone(), binding.clone())),
+    }
 }
 
 /// Refuses with `provider_in_use`, naming them, while agents or unfinished
