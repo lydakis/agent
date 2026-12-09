@@ -3661,8 +3661,9 @@ impl Lookout {
         }
         // Every follow that hears it full: a newer event is not kept, and
         // the next note says so. One that steers takes the place of the
-        // newest of those follows' that does not. Fewer waiting in all than
-        // one follow may hold leaves every follow room.
+        // newest of those follows' that does not and that no follow with
+        // room hears. Fewer waiting in all than one follow may hold leaves
+        // every follow room.
         if self.waiting > 0 && self.heard.len() >= self.waiting {
             let per_follow = (self.per_follow).get_or_insert_with(|| {
                 let mut counts = HashMap::new();
@@ -3674,7 +3675,9 @@ impl Lookout {
             let full = |name: &String| per_follow.get(name).is_some_and(|n| *n >= self.waiting);
             if subs.iter().all(full) {
                 let newest = (self.heard.iter()).rposition(|heard| {
-                    !heard.event.steer && heard.subs.iter().any(|name| subs.contains(name))
+                    !heard.event.steer
+                        && heard.subs.iter().any(|name| subs.contains(name))
+                        && heard.subs.iter().all(full)
                 });
                 let dropped = match (event.steer, newest) {
                     (true, Some(at)) => {
@@ -8944,6 +8947,25 @@ mod tests {
         assert_eq!(lookout.heard.len(), 4);
         lookout.heard_from(&slack("s8", false));
         assert_eq!((lookout.heard.len(), lookout.unkept.count), (4, 1));
+    }
+
+    /// A steer never takes the place of an event a follow with room
+    /// still hears.
+    #[test]
+    fn a_steer_spares_what_a_follow_with_room_hears() {
+        let mut lookout = lookout();
+        let mut b = hears("b");
+        b.filter = Some(json!({"text": ["shared"]}));
+        lookout.subs = vec![hears("a"), b];
+        lookout.waiting = 4;
+        for text in ["a1", "a2", "a3", "shared"] {
+            lookout.heard_from(&slack(text, false));
+        }
+        lookout.heard_from(&slack("down: prod", true));
+        let texts: Vec<&str> = (lookout.heard.iter())
+            .map(|heard| heard.event.text.as_str())
+            .collect();
+        assert_eq!(texts, ["a1", "a2", "shared", "down: prod"]);
     }
 
     #[tokio::test]
