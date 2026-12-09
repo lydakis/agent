@@ -4736,24 +4736,40 @@ mod tests {
                 ..policy.clone()
             };
             let held = if says { "asked.send(b'\\x01')\n" } else { "" };
+            // Where the command stands, printed if it has not asked within
+            // five seconds: CI has seen it not ask within ten (#1644, #1656).
             let script = format!(
-                "import os, socket, time\n\
+                "import faulthandler\n\
+                 faulthandler.dump_traceback_later(5)\n\
+                 import os, socket, time\n\
                  asked = socket.socket(fileno=int(os.environ['AGENT_SOCKET_FD']))\n\
                  asked.send(b'?')\n\
                  _, fds, _, _ = socket.recv_fds(asked, 1, 1)\n\
+                 faulthandler.cancel_dump_traceback_later()\n\
                  {held}\
                  os.close(fds[0])\n\
                  time.sleep(3)\n"
             );
             let (mut sandboxed, _ended) =
                 command(&launched, python, &["-I", "-c", &script], false).unwrap();
-            let mut child = sandboxed.current_dir(&base).spawn().unwrap();
+            let said = base.join("stderr");
+            let mut child = (sandboxed.current_dir(&base))
+                .stderr(std::fs::File::create(&said).unwrap())
+                .spawn()
+                .unwrap();
             let started = std::time::Instant::now();
             let ours = loop {
                 if let Some(ours) = kept.lock().unwrap().take() {
                     break ours;
                 }
-                assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                let ended = child.try_wait().unwrap();
+                assert!(
+                    ended.is_none() && started.elapsed() < std::time::Duration::from_secs(10),
+                    "not asked after {:?}, the command {}; it said: {}",
+                    started.elapsed(),
+                    ended.map_or("still runs".into(), |status| format!("ended {status}")),
+                    std::fs::read_to_string(&said).unwrap_or_default(),
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             };
             // Read without a socket timeout: macOS refuses to set one on a
