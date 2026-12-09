@@ -3061,15 +3061,8 @@ impl Session {
         // meanwhile is not put, and one answered meanwhile waits on that
         // answer as the rest answered in line do.
         let heard = state.heard.take().unwrap_or_default();
-        open.retain(|ask| {
-            let answer = (state.in_line.values()).find(|answer| answer.answers(ask));
-            if let Some(answer) = answer {
-                unread.push((answer.message, ask.clone()));
-            }
-            answer.is_none()
-        });
-        // One whose answer left the line meanwhile is put if taken back
-        // unread, and answered if read.
+        // One whose answer left the line meanwhile is open again if taken
+        // back unread, and answered if read.
         unread.retain(|(message, ask)| match heard.left.get(message) {
             Some(read) => {
                 if !read {
@@ -3078,6 +3071,13 @@ impl Session {
                 false
             }
             None => true,
+        });
+        open.retain(|ask| {
+            let answer = (state.in_line.values()).find(|answer| answer.answers(ask));
+            if let Some(answer) = answer {
+                unread.push((answer.message, ask.clone()));
+            }
+            answer.is_none()
         });
         let settled = |ask: &asks::Ask| {
             (heard.settled.iter()).any(|(node, call)| asks::about(ask, *node, call))
@@ -6493,6 +6493,24 @@ mod tests {
             match read {
                 true => assert_eq!(put, ["Old?"]),
                 false => assert_eq!(put, ["Old?", "Ship it?"]),
+            }
+            // Answered again in line before the read ended: it waits on
+            // that answer.
+            if !read {
+                let agent = test_agent();
+                let session = bound_session(&agent, "s1", client.clone(), bot, None);
+                session.state.lock().await.heard = Some(Heard::default());
+                session.on(&agent, &left).await;
+                let again = json!({"event": "queued", "bot": bot, "message": 32,
+                    "data": {"status": "queued", "relates_to": {"kind": asks::ANSWERED,
+                    "target": {"node": 20, "call_id": "c1"}, "body": {"words": "Later"}}}});
+                session.on(&agent, &again).await;
+                session.questions(&agent, &client, bot, 4).await;
+                assert_eq!(forms_put(&agent), ["Old?"]);
+                let ended =
+                    json!({"event": "message_ended", "bot": bot, "message": 32, "data": {}});
+                session.on(&agent, &ended).await;
+                assert_eq!(forms_put(&agent), ["Ship it?"]);
             }
             // Closed too before the read ended: not put either way.
             let agent = test_agent();
