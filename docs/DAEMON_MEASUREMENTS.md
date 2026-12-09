@@ -16538,6 +16538,67 @@ Observations:
 - **Memory.** A heap profile (`valgrind --tool=massif`) of the window at 10,000 agents right after it opens comes to 12.466 MB here against 12.462 MB on main, with a peak of 13.04 against 13.03 MB. An earlier version of this branch held 24 bytes more for every agent it had read (+0.39 MB at 10,000). The answers waiting in a line now travel beside a read and are never kept.
 
 
+## Open questions read at once (protocol 122), 2026-12-09
+
+`relations` takes a GLOB pattern in `bot`: a page reads the store's
+relations newest first, by id, and lists those of every bot the pattern
+names (with the forks reading each), up to 1024 looked at. No schema
+change; the forks the pattern names are read whole once a page (`SCAN
+forks`, listed in `bench/query_plans.py` as structural: a row a fork,
+fewer than the bots a pattern names). Sonny reads every agent's open
+questions from the `opened`, `answer` and `closed` relations, then each
+open question whole at its call, in place of reading each agent's newest
+400 history entries.
+
+`bench/asks_at_once.py`, release builds of main b511936 and the branch,
+two rounds alternating which side goes first, on one synthetic store:
+5,000 agents in 50 projects (every hundredth with 120 turns, the rest
+about 6), 1,000 forks, 100,000 ask relations (half answered), 22 open
+questions in `p0`: 30 askers (a third answered) and the lead, which asked
+once 150 turns back and once at its newest. Sonny opens on `p0.lead`,
+first on a store no window has opened (cold), then again (warm), then
+**Projects**.
+
+| step | measure | main | branch |
+| --- | --- | --- | --- |
+| cold | every question counted | 10.34 / 11.69 s | 0.69 / 0.81 s |
+| cold | counts the footer showed | 0, 21, 22 | 0, 22 |
+| cold | requests / bytes read | 12,309 / 35.8 MiB | 444-455 / 18.1-19.4 MiB |
+| cold | window CPU | 1.64 / 1.87 s | 0.41 / 0.61 s |
+| cold + warm | daemon CPU | 21.67 / 22.43 s | 17.14 / 17.15 s |
+| warm | every question counted | 3.28 / 3.57 s | 0.44 / 0.44 s |
+| warm | settled | 3.78 / 4.07 s | 2.44 s (second round) |
+| warm | requests / bytes read | 7,161 / 9.1 MiB | 372-387 / 18.2-19.3 MiB |
+| warm | daemon CPU | 1.40 / 1.48 s | 1.02 s (second round) |
+| warm | window anonymous memory | 9.3 / 10.4 MiB | 9.7 / 9.8 MiB |
+| Projects | every project listed | 0.16 / 0.16 s | 0.11 / 0.11 s |
+
+Observations:
+
+- **Counting.** Every question is counted in under a second on a cold
+  store, where main took 10 to 12 s and showed 21 before 22: its lead's
+  older question came only once the store's follow read its history. The
+  footer now shows no count until the window's own count lands, so the
+  first number it shows is the whole one.
+- **Daemon.** One read of every relation of the store takes about 0.8 s of
+  daemon CPU at 120,000 listed (100,000 plus the forks' copies). An earlier
+  version built the list of every named bot again for each page (3.1 s);
+  the bots are now looked up as a page meets them and the forks read once
+  a page.
+- **Bytes.** A warm start reads twice main's bytes in a twentieth of its
+  requests: every ask relation of the store, where main took the questions
+  a window had kept beside the store. That keep goes; nothing is kept.
+- **Cold rounds.** In the branch's first round the one-time upgrade work
+  of a store no window has opened ran after the window settled, so its
+  daemon CPU (14.5 s) fell in the warm step. The table gives cold and warm
+  together for both sides, and the warm step of the second round.
+- **Memory.** With pages of 4,096 the window's anonymous memory after a
+  cold start was 20 to 23 MiB, freed pages held in other threads' arenas
+  (12.3 MiB with `MALLOC_ARENA_MAX=1`). Pages of 1,024 cost the daemon
+  nothing more and bring it to within main's spread warm; cold it is 9.7
+  and 12.0 MiB against 9.2 and 10.2. The fold keeps only the asks still
+  open and a hash for each settled one.
+
 ## Release 0.12.8 against 0.12.7
 
 0.12.8 is a patch release. It holds every pull request since 0.12.7
