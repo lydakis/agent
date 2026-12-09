@@ -13,6 +13,8 @@ use tokio::sync::Semaphore;
 
 mod anthropic;
 pub mod aws;
+mod instances;
+pub use instances::Moved;
 pub mod login;
 mod models;
 pub use models::Listed;
@@ -646,6 +648,10 @@ pub struct Provider {
     /// The faster tiers capacity refused lately, by model, shared by every
     /// clone: calls go at standard until each cools down.
     cooling: Arc<Cooling>,
+    /// The instances its name spreads bots over, when there are several,
+    /// and which of them this one calls on.
+    instances: Option<Arc<instances::Instances>>,
+    at: usize,
 }
 
 /// Faster tiers cooling down after the provider refused them for capacity,
@@ -1164,6 +1170,8 @@ impl Provider {
             name: None,
             speeds: None,
             cooling: Arc::default(),
+            instances: None,
+            at: 0,
         })
     }
     /// The name this provider is bound to, which the model paths a bot's
@@ -1172,8 +1180,12 @@ impl Provider {
         self.name = Some(name.into());
         self
     }
-    /// Model pool levels behind this provider, for `stats`.
+    /// Model pool levels behind this provider, for `stats`: each
+    /// instance's, by name, when it has several.
     pub fn status(&self) -> serde_json::Value {
+        self.instances_status().unwrap_or_else(|| self.own_status())
+    }
+    fn own_status(&self) -> serde_json::Value {
         let mut status = serde_json::json!({
             "pools": self.pools.status(),
         });
@@ -1194,18 +1206,24 @@ impl Provider {
         Ok(self)
     }
 
-    /// The bot was deleted; close its connection.
+    /// The bot was deleted; close its connections.
     pub fn forget(&self, bot: &str) {
-        if let Some(sockets) = &self.sockets {
-            sockets.forget(bot);
+        for instance in self.each_instance() {
+            if let Some(sockets) = &instance.sockets {
+                sockets.forget(bot);
+            }
         }
+        self.forget_instance(bot);
     }
 
     /// The bot recorded the response it was just given as these node ids.
-    /// Its next window can then continue from that response.
+    /// Its next window can then continue from that response, on the
+    /// instance whose connection holds it.
     pub fn recorded(&self, bot: &str, ids: &[i64]) {
-        if let Some(sockets) = &self.sockets {
-            sockets.recorded(bot, ids);
+        for instance in self.each_instance() {
+            if let Some(sockets) = &instance.sockets {
+                sockets.recorded(bot, ids);
+            }
         }
     }
     /// Whether the endpoint takes OpenAI's custom tools, whose call is
@@ -1901,7 +1919,41 @@ impl Provider {
             .as_ref()
             .map(|s| s.token.as_str())
             .or(self.key.as_deref());
-        result.map_err(|error| sanitize_error(self.speed_refused(model, asked, error), key))
+        result.map_err(|error| {
+            let error = sanitize_error(self.speed_refused(model, asked, error), key);
+            self.on_instance(error)
+        })
+    }
+
+    /// Whether a refusal with `code` closes this provider's pool: one for
+    /// its load, and with several instances an allowance spent too, so its
+    /// bots move to another while it lasts.
+    fn closes_pool(&self, code: &str) -> bool {
+        match self.instances {
+            Some(_) => closes(code),
+            None => paced(code),
+        }
+    }
+
+    /// A failure of a call to one of several instances names it: its
+    /// detail leads with the instance, and a refusal that closed its pool
+    /// is kept as why its bots move.
+    fn on_instance(&self, mut error: Error) -> Error {
+        let Some(name) = self.instance_name() else {
+            return error;
+        };
+        if closes(&error.code) {
+            self.closed_by(&error.code);
+        }
+        error.detail = Some(match error.detail.take() {
+            Some(detail) => format!("{name}: {detail}"),
+            None => name.to_owned(),
+        });
+        error
+            .facts
+            .get_or_insert_default()
+            .insert("instance".into(), json!(name));
+        error
     }
 
     async fn complete_inner<F, Fut>(
@@ -2108,9 +2160,11 @@ impl Provider {
             if !quota {
                 reservation.learn(&headers, limits);
             }
+            // A spent allowance closes the pool only where another
+            // instance can take its bots meanwhile.
             if status == 429 && body.ramp {
                 pace.ramp_limited(retry_after(&headers));
-            } else if matches!(status, 429 | 529) && !quota {
+            } else if matches!(status, 429 | 529) && (!quota || self.instances.is_some()) {
                 refused(&pace, status != 429, retry_after(&headers));
             }
             reservation.settle(0);
@@ -2227,10 +2281,10 @@ impl Provider {
             sent.began(parser.first_output());
         }
         reservation.settle_usage(report.usage.as_ref(), estimate, self.counts_cache_reads());
-        // An overload or rate limit inside the stream tells the pool what
-        // the same refusal before it would.
+        // A refusal inside the stream tells the pool what the same refusal
+        // before it would.
         if let Err(error) = &result
-            && paced(&error.code)
+            && self.closes_pool(&error.code)
         {
             refused(
                 &pace,
@@ -2245,7 +2299,7 @@ impl Provider {
             .finish()
             .inspect(|_| pace.accepted())
             .inspect_err(|error| {
-                if paced(&error.code) {
+                if self.closes_pool(&error.code) {
                     refused(
                         &pace,
                         overload(&error.code),
@@ -2346,7 +2400,7 @@ impl Provider {
                             if let Some(headers) = &failure.headers {
                                 reservation.learn(headers, limits);
                             }
-                            limit(pace, &failure);
+                            limit(pace, &failure, self.closes_pool(&failure.error.code));
                             reservation.settle(0);
                         }
                         if failure.status == Some(401)
@@ -2435,7 +2489,7 @@ impl Provider {
                 if let Some(headers) = failure.headers.as_deref() {
                     reservation.learn(headers, limits);
                 }
-                limit(pace, &failure);
+                limit(pace, &failure, self.closes_pool(&failure.error.code));
                 session.failed(&failure);
                 keep &= !failure.dead;
                 // A refusal ran no inference; anything else may have.
@@ -2486,6 +2540,12 @@ async fn login_refused(
             ),
         ),
     })
+}
+
+/// A refusal that closes the pool it was refused from where the provider
+/// has several instances: one for its load, or for an allowance spent.
+pub fn closes(code: &str) -> bool {
+    paced(code) || code == "provider_quota_exhausted"
 }
 
 /// A refusal for the provider's load, which holds its whole pool.
@@ -2571,10 +2631,10 @@ pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 }
 
 /// Tell the model's pool of a refusal a socket reported: a 429 or 529
-/// status with its `retry-after`, as on HTTP, or an in-stream rate limit or
-/// overload with the delay it names.
-fn limit(pace: &pace::Pace, failure: &socket::Failure) {
-    if matches!(failure.status, Some(429 | 529)) || paced(&failure.error.code) {
+/// status with its `retry-after`, as on HTTP, or an in-stream refusal that
+/// `closes` it (`Provider::closes_pool`) with the delay it names.
+fn limit(pace: &pace::Pace, failure: &socket::Failure, closes: bool) {
+    if matches!(failure.status, Some(429 | 529)) || closes {
         let after = failure
             .headers
             .as_deref()
@@ -5219,6 +5279,114 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(upgrades.try_recv().unwrap(), "Bearer second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One socket per bot per instance: a bot that moves closes the one it
+    /// leaves and opens one on the next, signed as that account.
+    #[tokio::test]
+    async fn a_bot_that_moves_closes_its_socket_and_opens_one_on_the_next() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::{Message, handshake::server};
+        let dir = login::tests::temp("socket-instances");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, mut upgrades) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    #[allow(clippy::result_large_err)] // The handshake callback's own signature.
+                    let record = |request: &server::Request, response| {
+                        let bearer = request.headers().get("authorization").cloned();
+                        let _ = seen.send(bearer.unwrap().to_str().unwrap().to_owned());
+                        Ok(response)
+                    };
+                    let mut socket = tokio_tungstenite::accept_hdr_async(stream, record)
+                        .await
+                        .unwrap();
+                    while let Some(Ok(Message::Text(_))) = socket.next().await {
+                        let event = concat!(
+                            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",",
+                            "\"status\":\"completed\",\"output\":[],",
+                            "\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}",
+                        );
+                        socket.send(Message::text(event)).await.unwrap();
+                    }
+                });
+            }
+        });
+        let each = ["a", "b"].map(|account| {
+            let path = dir.join(format!("chatgpt@{account}.json"));
+            login::tests::save(&path, account);
+            let login = Arc::new(login::Login::open(&path).unwrap());
+            let provider =
+                Provider::new(Transport::new(0, 1).unwrap(), Family::Responses, &url, None)
+                    .unwrap()
+                    .with_login(login)
+                    .unwrap()
+                    .with_socket()
+                    .unwrap();
+            (format!("chatgpt@{account}"), provider)
+        });
+        let pooled = Provider::over(each.into()).unwrap();
+        let tools = none();
+        let request = || Request {
+            model: "m",
+            instructions: "",
+            reasoning: None,
+            tools: &tools,
+            allow_tool_calls: true,
+            output_schema: None,
+            web_search: false,
+            fallback_credit: None,
+            effort_marks: false,
+            asker: Asker::Waits,
+            cache_key: None,
+            items: Items::empty(),
+            chain: Some(Chain {
+                bot: "b",
+                window: None,
+                tail: Box::new(|_| Items::empty()),
+            }),
+            route: None,
+            sent: None,
+        };
+        let open = |name: &str| {
+            let (_, one) = (pooled.bound_instances().into_iter())
+                .find(|(bound, _)| *bound == name)
+                .unwrap();
+            one.sockets.as_ref().unwrap().open()
+        };
+        let (home, _) = pooled.instance("b", "k", "m");
+        let home_name = home.instance_name().unwrap().to_owned();
+        home.complete(request(), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        let home_bearer = upgrades.try_recv().unwrap();
+        assert_eq!(
+            home_bearer,
+            format!("Bearer {}", &home_name["chatgpt@".len()..])
+        );
+        assert_eq!(open(&home_name), 1);
+        // Home closes: the bot moves, its socket there closes, and the next
+        // call opens one as the other account.
+        home.pools
+            .get(&pooled.pool_key("m"))
+            .limited(Some(Duration::from_secs(30)));
+        let (next, moved) = pooled.instance("b", "k", "m");
+        let next_name = next.instance_name().unwrap().to_owned();
+        assert_eq!(moved.unwrap().to.as_ref(), next_name);
+        assert_eq!(open(&home_name), 0);
+        next.complete(request(), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            upgrades.try_recv().unwrap(),
+            format!("Bearer {}", &next_name["chatgpt@".len()..])
+        );
+        assert_eq!(open(&next_name), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

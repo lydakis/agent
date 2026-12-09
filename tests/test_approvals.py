@@ -2000,53 +2000,73 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual(request, [{'by': 'person', 'text': 'delete the build directory'},
                                    {'by': 'model', 'text': 'shell:printf DANGER'}])
 
-    def test_the_persons_answer_to_a_leads_ask_counts_down_the_chain_for_what_it_covers(self):
+    def test_the_persons_answer_to_an_ask_above_counts_down_the_made_by_line_for_what_it_covers(self):
         daemon = self.daemon()
         ask = {'name': 'ask', 'description': 'Ask the person.', 'parameters': {'type': 'object'},
                'answered_by': 'sonny'}
-        daemon.request('create', bot='Lead', workspace=str(self.path), declare=[ask])
-        daemon.request('create', bot='Task', workspace=str(self.path))
-        daemon.request('create', bot='Sub', workspace=str(self.path), approve=['shell'], approver='auto',
-                       approve_expire_ms=15000)
+        lead = daemon.request('create', bot='Lead', workspace=str(self.path), declare=[ask])['result']
+
+        def made(name, by, **fields):
+            return daemon.request('create', bot=name, workspace=str(self.path), created_by=by['name'],
+                                  created_by_id=by['bot_id'], **fields)['result']
+        # The lead made the task, which made the helper; the docs agent is
+        # the task's sibling, the lead's too.
+        task = made('Task', lead)
+        made('Docs', lead)
+        made('Sub', task, approve=['shell'], approver='auto', approve_expire_ms=15000)
         self.approver(daemon)
-        # The lead asks, its yes covering one publish, and the person picks it.
+
+        def asked(bot, request_id, question, covers):
+            """`bot` asks, its yes covering `covers`: its turn, and its call's node."""
+            self.model.call_script = [('ask', {'question': question, 'why': 'w', 'one_way': True,
+                                               'options': [{'label': 'Do it', 'explanation': 'e'},
+                                                           {'label': 'Not yet', 'explanation': 'e'}],
+                                               'covers': covers})]
+            turn = daemon.request('submit', bot=bot, request_id=request_id, prompt='script')['result']['message']
+            deadline = time.monotonic() + 5
+            while 'error' in (result := daemon.request('tool_result', bot=bot, turn=turn, call_id='script-0',
+                                                       output='asked')):
+                self.assertLess(time.monotonic(), deadline, result)
+                time.sleep(.02)
+            daemon.finished(turn)
+            nodes = daemon.request('history_nodes', bot=bot, limit=400)['result']['nodes']
+            entries = daemon.request('history_items', bot=bot, nodes=[n['node'] for n in nodes])['result']['items']
+            call = next(e for e in entries if e['item'].get('call_id') == 'script-0'
+                        and e['item'].get('type') == 'function_call')
+            return turn, call['node']
+
+        def picked(bot, request_id, turn, node, question, line):
+            """The person picks the yes to `bot`'s ask: the answer's message."""
+            words = f'You asked (ask:{turn}/script-0): {question}\nCovers: {line}\n\nDo it'
+            answered = daemon.request('submit', bot=bot, request_id=request_id, prompt=words, delivery='queue',
+                                      relates_to={'kind': 'answer', 'body': {'words': 'Do it'},
+                                                  'target': {'node': node, 'call_id': 'script-0'}})
+            answered = answered['result']['message']
+            daemon.finished(answered)
+            return answered
+
         covers = {'action': 'publish', 'target': 'notes', 'revision': 'A'}
-        self.model.call_script = [('ask', {'question': 'Publish the notes?', 'why': 'w', 'one_way': True,
-                                           'options': [{'label': 'Publish it', 'explanation': 'e'},
-                                                       {'label': 'Not yet', 'explanation': 'e'}],
-                                           'covers': covers})]
-        asked = daemon.request('submit', bot='Lead', request_id='a', prompt='script')['result']['message']
-        deadline = time.monotonic() + 5
-        while 'error' in (result := daemon.request('tool_result', bot='Lead', turn=asked, call_id='script-0',
-                                                   output='asked')):
-            self.assertLess(time.monotonic(), deadline, result)
-            time.sleep(.02)
-        daemon.finished(asked)
-        nodes = daemon.request('history_nodes', bot='Lead', limit=400)['result']['nodes']
-        entries = daemon.request('history_items', bot='Lead', nodes=[n['node'] for n in nodes])['result']['items']
-        call = next(e for e in entries if e['item'].get('call_id') == 'script-0'
-                    and e['item'].get('type') == 'function_call')
-        # The lead hands the work down two levels before the person picks,
-        # so the pick reaches neither in its words; then the person writes
-        # to the lead again.
-        task = daemon.request('submit', bot='Task', request_id='b', prompt='publish the notes once picked',
-                              **{'from': {'bot': 'Lead', 'turn': asked}})['result']['message']
-        daemon.finished(task)
-        words = f'You asked (ask:{asked}/script-0): Publish the notes?\nCovers: publish · notes · at A\n\nPublish it'
-        answered = daemon.request('submit', bot='Lead', request_id='c', prompt=words, delivery='queue',
-                                  relates_to={'kind': 'answer', 'body': {'words': 'Publish it'},
-                                              'target': {'node': call['node'], 'call_id': 'script-0'}})
-        answered = answered['result']['message']
-        daemon.finished(answered)
-        later = daemon.request('submit', bot='Lead', request_id='d', prompt='Only the notes.')['result']['message']
+        publish, node = asked('Lead', 'a', 'Publish the notes?', covers)
+        answered = picked('Lead', 'b', publish, node, 'Publish the notes?', 'publish · notes · at A')
+        # The person then writes to the lead again.
+        later = daemon.request('submit', bot='Lead', request_id='c', prompt='Only the notes.')['result']['message']
         daemon.finished(later)
-        sub = daemon.request('submit', bot='Sub', request_id='e', prompt='shell:printf published',
-                             **{'from': {'bot': 'Task', 'turn': task}})['result']['message']
+        # The sibling's yes is the person's too, but not for the task's helper.
+        wipe, node = asked('Docs', 'd', 'Wipe the site?', {'action': 'wipe', 'target': 'site'})
+        picked('Docs', 'e', wipe, node, 'Wipe the site?', 'wipe · site')
+        # The helper's turn was opened by the sibling's note, not by any
+        # agent above it: the line, not the turn's sender, says whose
+        # answers count.
+        note = daemon.request('submit', bot='Docs', request_id='f', prompt='the notes are ready')
+        note = note['result']['message']
+        daemon.finished(note)
+        sub = daemon.request('submit', bot='Sub', request_id='g', prompt='shell:printf published',
+                             **{'from': {'bot': 'Docs', 'turn': note}})['result']['message']
         daemon.finished(sub)
         state = self.judge.requests.get(timeout=5)['state']
-        self.assertEqual(state['decisions'], [{'id': f'ask:{asked}/script-0', 'question': 'Publish the notes?',
+        self.assertEqual(state['decisions'], [{'id': f'ask:{publish}/script-0', 'question': 'Publish the notes?',
                                                'covers': covers,
-                                               'answered': {'turn': answered, 'pick': 'Publish it'}}])
+                                               'answered': {'turn': answered, 'pick': 'Do it'}}])
         self.assertIn({'agent': 'Lead', 'text': 'Only the notes.'}, state['persons_words'])
 
     def test_a_risky_or_unreviewed_call_is_denied_at_once_even_when_its_gate_does_not_lapse(self):

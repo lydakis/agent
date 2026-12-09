@@ -139,6 +139,7 @@ Sonny extends Agent with background companions and shared tools—read [docs/SON
 | Inspect automations, follows, and running commands | `/background` |
 | Browse or delete saved memory | `/memory` |
 | View token usage, context fill, or audit trail | `/usage`, `/context`, `/audit` |
+| Read what agents reported as broken | `/problems` |
 | Watch the live fleet constellation & replay | `/sky` |
 | Pause or resume every agent across all projects | `/pause REASON`, `/resume` |
 | List commands or keyboard shortcuts | `/`, or `?` on an empty composer |

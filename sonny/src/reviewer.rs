@@ -1210,7 +1210,7 @@ async fn intent(
     let mut left_out = read["prompts_more"] == true;
     let mut request = Vec::new();
     let prompts = with_replies(read["prompts"].as_array().cloned().unwrap_or_default());
-    let mut visited = HashMap::from([((bot.to_owned(), turn), Some(opener(&prompts, turn)))]);
+    let mut visited = HashSet::from([(bot.to_owned(), turn)]);
     let mut budget = PROMPT_BYTES.saturating_sub(prompt_bytes(&prompts));
     for prompt in &prompts {
         left_out |= prompt["truncated"] == true;
@@ -1461,12 +1461,18 @@ async fn intent(
         .filter_map(|call| call["call_id"].as_str())
         .collect();
     let (transcript, mut decisions) = transcript(client, bot, &judged).await?;
-    let chain = chain(&visited, bot, turn);
-    decisions.extend(answered_above(client, &chain, &mut persons).await?);
+    let inspected = client.request("inspect", json!({"bot":bot})).await?;
+    let line = made_by_line(client, &inspected).await?;
+    // The asks of the agents above it count for it, as Codex's reviewer of
+    // a child agent reads its root thread, however their go-ahead reached
+    // it: by the line, not by who opened or steered the turn.
+    let above: Vec<String> = (line.iter().take(CHAIN))
+        .filter_map(|agent| agent["name"].as_str().map(str::to_owned))
+        .collect();
+    decisions.extend(answered_above(client, &above, &mut persons).await?);
     // Newest first across the bots: a turn's number is the store's own,
     // one count for every bot.
     decisions.sort_by_key(|decision| std::cmp::Reverse(crate::asks::turn_of(&decision.id)));
-    let inspected = client.request("inspect", json!({"bot":bot})).await?;
     let settings = &inspected["settings"];
     let sandbox = matches!(
         settings["sandbox"].as_str(),
@@ -1523,19 +1529,9 @@ async fn intent(
     // folder read then, which its maker may have written: each file counts
     // as the person's only as its line's first agent was given it, and is
     // still. A line whose first agent is gone has none.
-    let mut first = Some(inspected.clone());
-    let mut seen = std::collections::HashSet::new();
-    while let Some(maker) = (first.as_ref())
-        .filter(|agent| agent["depth"].as_u64().unwrap_or(0) > 0)
-        .map(|agent| agent["created_by"].as_str().map(str::to_owned))
-    {
-        first = match maker {
-            Some(maker) if seen.insert(maker.clone()) => {
-                client.request("inspect", json!({"bot": maker})).await.ok()
-            }
-            _ => None,
-        };
-    }
+    let first = Some(line.last().unwrap_or(&inspected))
+        .filter(|agent| depth(agent) == 0)
+        .cloned();
     let instructions = match (&workspace, first) {
         (Some(workspace), Some(first)) => {
             let given = inspected["instructions"]
@@ -1815,7 +1811,7 @@ fn by_origin(prompt: &Value) -> By {
 async fn persons_above(
     client: &Client,
     from: &Value,
-    visited: &mut Visited,
+    visited: &mut HashSet<(String, i64)>,
     budget: &mut usize,
     request: &mut Vec<Words>,
     left_out: &mut bool,
@@ -1876,18 +1872,16 @@ enum Above {
 async fn delegated(
     client: &Client,
     from: &Value,
-    visited: &mut Visited,
+    visited: &mut HashSet<(String, i64)>,
     budget: &mut usize,
     persons: &mut Persons,
 ) -> std::result::Result<Above, Unjudged> {
     let (Some(bot), Some(turn)) = (from["bot"].as_str(), from["turn"].as_i64()) else {
         return Ok(Above::None);
     };
-    let read_as = (bot.to_owned(), turn);
-    if visited.contains_key(&read_as) {
+    if !visited.insert((bot.to_owned(), turn)) {
         return Ok(Above::None);
     }
-    visited.insert(read_as.clone(), None);
     if visited.len() > DELEGATING || *budget == 0 {
         return Ok(Above::Cut);
     }
@@ -1903,7 +1897,6 @@ async fn delegated(
             Value::Array(prompts) => {
                 persons.add(Some(bot), &read);
                 let prompts = with_replies(prompts);
-                visited.insert(read_as, Some(opener(&prompts, turn)));
                 *budget = budget.saturating_sub(prompt_bytes(&prompts));
                 // Older steers left out: the newest are kept.
                 Above::Prompts {
@@ -1920,41 +1913,31 @@ async fn delegated(
     }
 }
 
-/// The turns a round looked for, by bot and turn, each read one with the
-/// `from` of its opening prompt (the turn that wrote it, or null when the
-/// person did) and none for one gone or left unread.
-type Visited = HashMap<(String, i64), Option<Value>>;
-
-/// Who wrote the prompt that opened `turn`, among its `prompts`: the
-/// `from` of the message the turn is numbered by.
-fn opener(prompts: &[Value], turn: i64) -> Value {
-    (prompts.iter())
-        .find(|prompt| prompt["message"].as_i64() == Some(turn))
-        .map_or(Value::Null, |prompt| prompt["from"].clone())
-}
-
-/// The bots that delegated `bot`'s `turn`, nearest first: the bot whose
-/// turn wrote its opening prompt, the bot whose turn wrote that one's, and
-/// so on, as far as the round read them. A bot that only steered a turn
-/// is not on it, so a sibling's asks never count; nor is one whose turn
-/// could not be read, as a name a deleted bot left may be another's now.
-fn chain(visited: &Visited, bot: &str, turn: i64) -> Vec<String> {
-    let mut bots: Vec<String> = Vec::new();
-    let mut at = (bot.to_owned(), turn);
-    while let Some(Some(from)) = visited.get(&at)
-        && let (Some(above), Some(turn)) = (from["bot"].as_str(), from["turn"].as_i64())
-        // A turn's prompt is written before it opens: each step goes back.
-        && turn < at.1
-    {
-        at = (above.to_owned(), turn);
-        if !matches!(visited.get(&at), Some(Some(_))) {
-            break;
+/// The agents above `agent` on its made-by line, nearest first: the one
+/// that made it, the one that made that one, and so on up to the one that
+/// starts the line. Each is read by the identity its maker was recorded
+/// with, so a name a deleted agent left is never taken for it: the line
+/// ends there, short of its first agent. A maker is always older than
+/// what it made, so the line ends.
+async fn made_by_line(client: &Client, agent: &Value) -> std::result::Result<Vec<Value>, Unjudged> {
+    let mut line: Vec<Value> = Vec::new();
+    loop {
+        let at = line.last().unwrap_or(agent);
+        if depth(at) == 0 {
+            return Ok(line);
         }
-        if above != bot && !bots.iter().any(|seen| seen == above) {
-            bots.push(above.to_owned());
+        let asked = json!({"bot": at["created_by"], "bot_id": at["created_by_id"]});
+        match client.request("inspect", asked).await {
+            Ok(maker) => line.push(maker),
+            Err(error) if error.code == "bot_not_found" => return Ok(line),
+            Err(error) => return Err(error.into()),
         }
     }
-    bots
+}
+
+/// Generations below the agent that starts its line.
+fn depth(agent: &Value) -> u64 {
+    agent["depth"].as_u64().unwrap_or(0)
 }
 
 /// The asks the bots on `chain` put to the person that the person
@@ -2718,36 +2701,47 @@ mod tests {
         assert!(parts.is_empty());
     }
 
-    #[test]
-    fn the_chain_is_the_turns_that_opened_one_another_and_no_sibling() {
-        let from = |bot: &str, turn: i64| json!({"bot": bot, "turn": turn});
-        let mut visited: Visited = HashMap::from([
-            (("shop.fix.1".into(), 30), Some(from("shop.fix", 20))),
-            (("shop.fix".into(), 20), Some(from("shop.lead", 10))),
-            (("shop.lead".into(), 10), Some(Value::Null)),
-            // A sibling that only steered the turn, read for its words.
-            (("shop.docs".into(), 25), Some(from("shop.lead", 10))),
-        ]);
-        assert_eq!(chain(&visited, "shop.fix.1", 30), ["shop.fix", "shop.lead"]);
-        // A turn opened by the person has nobody above it.
-        assert!(chain(&visited, "shop.lead", 10).is_empty());
-        // A turn that could not be read (its bot deleted, the name maybe
-        // another's now) ends the chain below it.
-        visited.insert(("shop.lead".into(), 10), None);
-        assert_eq!(chain(&visited, "shop.fix.1", 30), ["shop.fix"]);
-        // A link that does not go back in time is not followed.
-        let looped: Visited = HashMap::from([
-            (("a".into(), 5), Some(from("b", 6))),
-            (("b".into(), 6), Some(from("a", 5))),
-        ]);
-        assert!(chain(&looped, "a", 5).is_empty());
-        // The opener is the prompt that is no steer.
-        let prompts = [
-            json!({"message": 30, "text": "fix it", "from": from("shop.fix", 20)}),
-            json!({"message": 31, "text": "also", "steer": true, "from": from("shop.docs", 25)}),
+    #[tokio::test]
+    async fn the_agents_above_are_its_made_by_line_by_identity_and_no_sibling() {
+        let agent = |name: &str, id: i64, depth: u64, by: Option<(&str, i64)>| {
+            json!({"name": name, "bot_id": id, "depth": depth,
+                "created_by": by.map(|by| by.0), "created_by_id": by.map(|by| by.1)})
+        };
+        let lead = agent("shop.lead", 1, 0, None);
+        let fix = agent("shop.fix", 2, 1, Some(("shop.lead", 1)));
+        // A sibling the lead made, which may steer the helper's turn.
+        let docs = agent("shop.docs", 3, 1, Some(("shop.lead", 1)));
+        let helper = agent("shop.fix.check", 4, 2, Some(("shop.fix", 2)));
+        // Its maker deleted and the name taken by another agent since.
+        let orphan = agent("shop.gone.check", 9, 2, Some(("shop.gone", 5)));
+        let known = [
+            lead.clone(),
+            fix.clone(),
+            docs,
+            agent("shop.gone", 8, 1, None),
         ];
-        assert_eq!(opener(&prompts, 30), from("shop.fix", 20));
-        assert_eq!(opener(&prompts[1..], 30), Value::Null);
+        let client = crate::tests::daemon_answering(move |asked| {
+            assert_eq!(asked["op"], "inspect");
+            (known.iter())
+                .find(|agent| agent["name"] == asked["bot"] && agent["bot_id"] == asked["bot_id"])
+                .cloned()
+                .unwrap_or(json!({"error": "bot_not_found", "detail": "gone"}))
+        })
+        .await;
+        let line = |agent| {
+            let client = client.clone();
+            async move {
+                let Ok(line) = made_by_line(&client, &agent).await else {
+                    panic!("the read failed")
+                };
+                line
+            }
+        };
+        assert_eq!(line(helper).await, [fix, lead.clone()]);
+        // The agent that starts a line has none above it.
+        assert!(line(lead).await.is_empty());
+        // A name a deleted maker left is not its maker: the line ends.
+        assert!(line(orphan).await.is_empty());
     }
 
     #[tokio::test]

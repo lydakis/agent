@@ -69,14 +69,30 @@ impl Saved {
     }
 }
 
-/// `AGENT_CHATGPT_LOGIN`, else `~/.agent/chatgpt.json`: where `agent login
-/// chatgpt` writes and the daemon reads.
+/// Where the login saved as `account` is kept: `chatgpt@ACCOUNT.json` in
+/// `~/.agent/keys`, which no sandboxed bot reads (beside the file
+/// `AGENT_CHATGPT_LOGIN` names, where it names one), or the default with
+/// none.
+pub fn path(account: Option<&str>) -> Result<PathBuf> {
+    let Some(account) = account else {
+        return default_path();
+    };
+    let name = format!("chatgpt@{account}.json");
+    if let Some(path) = std::env::var_os("AGENT_CHATGPT_LOGIN").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(path).with_file_name(name));
+    }
+    agent_client::env_file::folder()
+        .map(|keys| keys.join(name))
+        .ok_or(Error::with("provider_login_unavailable", "HOME is not set"))
+}
+
+/// `AGENT_CHATGPT_LOGIN`, else `~/.agent/keys/chatgpt.json`: where `agent
+/// login chatgpt` writes and the daemon reads.
 pub fn default_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("AGENT_CHATGPT_LOGIN").filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(path));
     }
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".agent").join("chatgpt.json"))
+    agent_client::env_file::chatgpt_login()
         .ok_or(Error::with("provider_login_unavailable", "HOME is not set"))
 }
 

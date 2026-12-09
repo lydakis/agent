@@ -141,7 +141,7 @@ def main():
     # which must outlive the run's own HOME.
     if env['AGENT_PROVIDER'] == 'chatgpt':
         env['AGENT_CHATGPT_LOGIN'] = (os.environ.get('AGENT_CHATGPT_LOGIN')
-                                      or str(Path.home() / '.agent' / 'chatgpt.json'))
+                                      or str(Path.home() / '.agent' / 'keys' / 'chatgpt.json'))
     else:
         env.update({k: v for k, v in os.environ.items() if k.endswith('_API_KEY')})
     # The run's own HOME, outside this checkout, so composing the agents'

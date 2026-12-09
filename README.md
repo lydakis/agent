@@ -80,6 +80,10 @@ The CLI runs tools with your permissions unless you select a
 | Amazon Bedrock | AWS credentials or a Bedrock API key | Depends on the endpoint; see [Bedrock setup](docs/RUST_PROTOTYPE.md#providers-and-models) |
 
 Set `AGENT_PROVIDER` to the provider you use and `AGENT_MODEL` to its model.
+Name several accounts of one provider, such as `bedrock@profile-a
+bedrock@profile-b` or `chatgpt@work chatgpt@home`, and each bot sticks to
+one of them, moving to the next while its own is rate limited; see
+[several accounts per provider](docs/RUST_PROTOTYPE.md#several-accounts-per-provider).
 To save defaults instead, put `provider` and `model` in
 `~/.agent/config.toml`; environment variables take precedence.
 

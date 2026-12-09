@@ -129,6 +129,20 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.server.routes.append(self.headers.get('x-codex-turn-state'))
             if hasattr(self.server, 'expected_authorization'):
                 self.server.auth_checks.append(self.headers.get('Authorization') == self.server.expected_authorization)
+            if hasattr(self.server, 'limited_keys'):
+                # Accounts by key: each request's, and a 429 for every
+                # request on a limited one.
+                key = self.headers.get('Authorization')
+                self.server.keys.append(key)
+                if key in self.server.limited_keys:
+                    body = getattr(self.server, 'limited_body', b'{"error":{"message":"try later"}}')
+                    self.send_response(429)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.send_header('Retry-After', '2')
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
             if getattr(self.server, 'reject_compaction', False) and is_summary(request):
                 body = b'{"error":{"message":"synthetic compaction refusal"}}'
                 self.send_response(400)

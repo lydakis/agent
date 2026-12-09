@@ -742,17 +742,25 @@ impl InLine {
     /// script step's answer relates to the script's call, read at the
     /// script's result after it.
     pub fn answers(&self, ask: &Ask) -> bool {
-        named(&ask.id).is_some_and(|(_, call)| call == self.call)
-            && ask.node.is_none_or(|at| match self.call.contains('/') {
-                true => at >= self.node,
-                false => at == self.node,
-            })
+        about(ask, self.node, &self.call)
     }
 
     /// Where its ask stands meanwhile.
     pub fn state(&self) -> State {
         State::InLine(self.words.clone())
     }
+}
+
+/// Whether a relation, or an answer in line, about call `call` at `node`
+/// is about `ask`: the same call, at the call's node, where that is known.
+/// A script step's relates to the script's call, read at the script's
+/// result after it.
+pub fn about(ask: &Ask, node: i64, call: &str) -> bool {
+    named(&ask.id).is_some_and(|(_, asked)| asked == call)
+        && ask.node.is_none_or(|at| match call.contains('/') {
+            true => at >= node,
+            false => at == node,
+        })
 }
 
 /// The person's answers in `bot`'s line, read from the daemon: one read of
@@ -1042,6 +1050,57 @@ pub struct Card {
     pub question: std::ops::Range<usize>,
 }
 
+/// What a decision says, one part of it, as its card draws it and an
+/// ACP client's form writes it: [`says`] gives the parts in the one
+/// order every surface keeps.
+pub enum Said<'a> {
+    Question(&'a str),
+    /// Why it is asked, as the agent wrote it.
+    Why(&'a str),
+    /// What a yes covers: `Covers: publish · site`.
+    Covers(String),
+    /// An option, `at` from 0, its label, whether it is the one
+    /// recommended, and what picking it means.
+    Choice {
+        at: usize,
+        label: &'a str,
+        recommended: bool,
+        explanation: &'a str,
+    },
+    /// What the agent does until the person answers, `now` as [`says`]
+    /// was given it: words, each muted or at the text's own weight.
+    Meanwhile(Vec<(String, bool)>),
+}
+
+/// What `ask` says, in order: the question, why, what a yes covers, each
+/// option with the one recommended marked, then what happens meanwhile,
+/// `now` in seconds since the epoch.
+pub fn says(ask: &Ask, now: i64) -> Vec<Said<'_>> {
+    let mut said = vec![Said::Question(&ask.question), Said::Why(&ask.why)];
+    said.extend((ask.covers.as_ref()).map(|c| Said::Covers(format!("Covers: {}", c.line()))));
+    said.extend(
+        ask.options
+            .iter()
+            .enumerate()
+            .map(|(at, choice)| Said::Choice {
+                at,
+                label: &choice.label,
+                recommended: ask.recommended == Some(at),
+                explanation: &choice.explanation,
+            }),
+    );
+    said.extend(meanwhile(ask, now).map(Said::Meanwhile));
+    said
+}
+
+/// What follows the option recommended's label.
+pub const RECOMMENDED: &str = " · recommended";
+
+/// The number option `at` (from 0) is picked by, as it leads its label.
+pub fn number(at: usize) -> String {
+    format!("{:<3}", at + 1)
+}
+
 /// The decision as it is drawn where it was asked: the question, why,
 /// and each option by number with what it means, the one recommended
 /// marked so.
@@ -1130,60 +1189,81 @@ pub fn card(ask: &Ask, state: &State, folded: bool, width: usize) -> Card {
             question,
         };
     }
-    rows.extend(markdown(
-        &ask.why,
-        Line::from(indent()),
-        Line::from(indent()),
-        Style::new().dim(),
-    ));
-    // What a yes covers, muted under the why, as the answer repeats it.
-    if let Some(covers) = &ask.covers {
-        let row = Line::from(format!("Covers: {}", covers.line())).dim();
-        let wrapped =
-            crate::transcript::wrap_lines(row, width, Line::from(indent()), Line::from(indent()));
-        rows.extend(wrapped.into_iter().map(|row| (row, Line::from(indent()))));
-    }
-    if !ask.options.is_empty() {
-        rows.push(spacer());
-    }
-    // The explanation sits under its label, past the number.
-    let under = || vec![indent(), Span::raw("   ")];
-    for (at, choice) in ask.options.iter().enumerate() {
-        options.push(rows.len());
-        let mut label = vec![Span::raw(choice.label.clone()).bold()];
-        if ask.recommended == Some(at) {
-            label.push(Span::raw(" · recommended").dim());
+    // The rest in the order every surface says it ([`says`]); where it
+    // stands takes the place of what happens meanwhile once it is not
+    // open, past which nothing fires.
+    for said in says(ask, now()).into_iter().skip(1) {
+        match said {
+            Said::Question(_) => {}
+            Said::Why(why) => rows.extend(markdown(
+                why,
+                Line::from(indent()),
+                Line::from(indent()),
+                Style::new().dim(),
+            )),
+            // What a yes covers, muted under the why, as the answer repeats it.
+            Said::Covers(covers) => {
+                let wrapped = crate::transcript::wrap_lines(
+                    Line::from(covers).dim(),
+                    width,
+                    Line::from(indent()),
+                    Line::from(indent()),
+                );
+                rows.extend(wrapped.into_iter().map(|row| (row, Line::from(indent()))));
+            }
+            // The explanation sits under its label, past the number.
+            Said::Choice {
+                at,
+                label,
+                recommended,
+                explanation,
+            } => {
+                let under = || vec![indent(), Span::raw("   ")];
+                if at == 0 {
+                    rows.push(spacer());
+                }
+                options.push(rows.len());
+                let mut label = vec![Span::raw(label.to_owned()).bold()];
+                if recommended {
+                    label.push(Span::raw(RECOMMENDED).dim());
+                }
+                let label = crate::transcript::wrap_lines(
+                    Line::from(label),
+                    width,
+                    Line::from(vec![indent(), Span::raw(number(at))]),
+                    Line::from(under()),
+                );
+                rows.extend(label.into_iter().map(|row| (row, Line::from(under()))));
+                rows.extend(markdown(
+                    explanation,
+                    Line::from(under()),
+                    Line::from(under()),
+                    Style::new(),
+                ));
+            }
+            // What happens while nobody answers, under the options, muted,
+            // the time at the text's own weight.
+            Said::Meanwhile(meanwhile) if *state == State::Open => {
+                rows.push(spacer());
+                let spans = meanwhile.into_iter().map(|(text, plain)| match plain {
+                    true => Span::raw(text),
+                    false => Span::raw(text).dim(),
+                });
+                let row = Line::from(spans.collect::<Vec<_>>());
+                let wrapped = crate::transcript::wrap_lines(
+                    row,
+                    width,
+                    Line::from(indent()),
+                    Line::from(indent()),
+                );
+                rows.extend(wrapped.into_iter().map(|row| (row, Line::from(indent()))));
+            }
+            Said::Meanwhile(_) => {}
         }
-        let label = crate::transcript::wrap_lines(
-            Line::from(label),
-            width,
-            Line::from(vec![indent(), Span::raw(format!("{:<3}", at + 1))]),
-            Line::from(under()),
-        );
-        rows.extend(label.into_iter().map(|row| (row, Line::from(under()))));
-        rows.extend(markdown(
-            &choice.explanation,
-            Line::from(under()),
-            Line::from(under()),
-            Style::new(),
-        ));
     }
-    // What happens while nobody answers, under the options, muted, the
-    // time at the text's own weight: only while it is open, past which
-    // nothing fires.
     if *state != State::Open {
         rows.push(spacer());
         stands(&mut rows);
-    } else if let Some(meanwhile) = meanwhile(ask, now()) {
-        rows.push(spacer());
-        let spans = meanwhile.into_iter().map(|(text, plain)| match plain {
-            true => Span::raw(text),
-            false => Span::raw(text).dim(),
-        });
-        let row = Line::from(spans.collect::<Vec<_>>());
-        let wrapped =
-            crate::transcript::wrap_lines(row, width, Line::from(indent()), Line::from(indent()));
-        rows.extend(wrapped.into_iter().map(|row| (row, Line::from(indent()))));
     }
     let (rows, hangs) = rows.into_iter().unzip();
     Card {
@@ -1947,7 +2027,7 @@ struct Standing {
     /// The calls taken whose call is not read yet, by turn and call: a
     /// result comes after its call, so each is let go once its call is
     /// read.
-    taken: Vec<(i64, Value)>,
+    taken: Vec<((i64, Value), Value)>,
     /// The calls that failed or were refused whose call is not read yet,
     /// by turn and call, let go the same way.
     refused: Vec<(i64, Value)>,
@@ -1970,8 +2050,8 @@ impl Standing {
         if at != turn {
             return None;
         }
-        let (made, came) = (items.iter())
-            .find(|(item, _)| item["type"] == "function_call" && item["call_id"] == call)?;
+        let (made, came, _) = (items.iter())
+            .find(|(item, _, _)| item["type"] == "function_call" && item["call_id"] == call)?;
         let asked = id(turn, call);
         // A call that failed or was refused put no question, as no card
         // shows one: its deadline, set as it was answered, has nothing
@@ -1989,35 +2069,33 @@ impl Standing {
 
     /// Takes in what `entry`, of turn `at`, says of the asks it asked:
     /// the relations on them, and its results. Its calls, each with what
-    /// came of it.
-    fn read(&mut self, at: i64, entry: &Value) -> Vec<(Value, Came)> {
-        let items = crate::entry_items(entry);
+    /// came of it and, for one taken, its result.
+    fn read(&mut self, at: i64, entry: &Value) -> Vec<(Value, Came, Value)> {
+        let mut items = crate::entry_items(entry);
         let mut read = Vec::with_capacity(items.len());
-        // An entry's results first, as they come after its calls.
-        for item in items
-            .iter()
-            .filter(|item| item["type"] == "function_call_output")
-        {
+        // An entry's results first, as they come after its calls: a taken
+        // one kept, moved, until its call is read.
+        for item in (items.iter_mut()).filter(|item| item["type"] == "function_call_output") {
             let made = (at, item["call_id"].clone());
             match item["failed"] == true || crate::reactions::refused(item) {
                 true => self.refused.push(made),
-                false => self.taken.push(made),
+                false => self.taken.push((made, std::mem::take(item))),
             }
         }
-        for item in items.iter().filter(|item| item["type"] == "function_call") {
+        for item in items
+            .into_iter()
+            .filter(|item| item["type"] == "function_call")
+        {
             let made = (at, item["call_id"].clone());
-            let mut came = Came::Running;
-            for (list, so) in [
-                (&mut self.taken, Came::Taken),
-                (&mut self.refused, Came::Refused),
-            ] {
-                if let Some(at) = list.iter().position(|result| *result == made) {
-                    list.swap_remove(at);
-                    came = so;
-                }
+            let mut came = (Came::Running, Value::Null);
+            if let Some(at) = self.taken.iter().position(|(result, _)| *result == made) {
+                came = (Came::Taken, self.taken.swap_remove(at).1);
+            } else if let Some(at) = self.refused.iter().position(|result| *result == made) {
+                self.refused.swap_remove(at);
+                came.0 = Came::Refused;
             }
-            self.ledger.read(Some(at), item);
-            read.push((item.clone(), came));
+            self.ledger.read(Some(at), &item);
+            read.push((item, came.0, came.1));
         }
         read
     }
@@ -2046,15 +2124,18 @@ pub struct Asked(Standing);
 
 impl Asked {
     /// The asks `entry`, of turn `at`, put, each with where it stands; an
-    /// ask the tool refused, or has not taken yet, put none.
+    /// ask the tool refused, or has not taken yet, put none. Each is read
+    /// whole, as its card shows it: at its call's node, with what its
+    /// result says happens meanwhile.
     pub fn entry(&mut self, at: i64, entry: &Value) -> Vec<(Ask, State)> {
         let items = self.0.read(at, entry);
         (items.iter())
-            .filter(|(item, came)| *came == Came::Taken && item["name"] == TOOL)
-            .filter_map(|(item, _)| {
+            .filter(|(item, came, _)| *came == Came::Taken && item["name"] == TOOL)
+            .filter_map(|(item, _, result)| {
                 let asked = id(at, item["call_id"].as_str()?);
                 let arguments = serde_json::from_str::<Value>(item["arguments"].as_str()?).ok()?;
-                let ask = self::call(&asked, &arguments)?;
+                let mut ask = settled(self::call(&asked, &arguments)?, &crate::output(result).0);
+                ask.node = entry["node"].as_i64();
                 Some((ask, self.0.state(&asked)))
             })
             .collect()
