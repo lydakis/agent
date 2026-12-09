@@ -600,6 +600,9 @@ struct Options {
     /// `enter` on its row in `/status`): what it needs is brought into
     /// view once known.
     land: bool,
+    /// Opened on the card of its own question at this key (`enter` on it
+    /// under `/status`'s `Asks elsewhere`): the composer answers it.
+    land_ask: Option<String>,
     /// Opened on a turn a problem report names (`/problems`): its start is
     /// brought into view once drawn.
     turn: Option<i64>,
@@ -3893,7 +3896,7 @@ fn parse() -> Result<Options, String> {
     let (mut window_place, mut send, mut draft, mut reopened) = (None, None, None, false);
     let mut updated_from = None;
     let (mut land, mut before) = (false, None);
-    let mut turn = None;
+    let (mut turn, mut land_ask) = (None, None);
     let mut folder = None;
     let mut lead = project::Pick::Last;
     let mut args = args.peekable();
@@ -3933,6 +3936,9 @@ fn parse() -> Result<Options, String> {
             // Unlisted: how going to an agent that needs the person lands
             // on what it needs.
             "--land" => land = true,
+            // Unlisted: how `enter` on another window's question in
+            // `/status` lands on its card.
+            "--land-ask" => land_ask = Some(value()?),
             // Unlisted: how a turn `/problems` names opens in its agent.
             "--turn" => turn = Some(value()?.parse().map_err(|_| usage())?),
             // Unlisted: how a window hands on the agent it showed, for
@@ -3986,6 +3992,7 @@ fn parse() -> Result<Options, String> {
         reopened,
         updated_from,
         land,
+        land_ask,
         turn,
         before,
         by_setting,
@@ -4028,7 +4035,7 @@ fn reopen_from(given: &[String], bot: &str) -> Vec<String> {
         match arg.as_str() {
             "--new" | "--reopened" | "--land" => {}
             "--folder" | "--lead" | "--agent" | "--window-place" | "--send-file"
-            | "--draft-file" | "--before" | "--updated-from" | "--turn" => {
+            | "--draft-file" | "--before" | "--updated-from" | "--turn" | "--land-ask" => {
                 args.next();
             }
             "--new-lead" => {
@@ -4906,8 +4913,10 @@ async fn run() -> Result<bool, String> {
         if let Some(draft) = &draft {
             args.extend(["--draft-file".into(), draft.display().to_string()]);
         }
-        if app.land_after {
-            args.push("--land".into());
+        match app.land_ask.take() {
+            Some(key) => args.extend(["--land-ask".into(), key]),
+            None if app.land_after => args.push("--land".into()),
+            None => {}
         }
         // The agent this window showed, for `ctrl+6` there to come back to.
         args.extend(["--before".into(), app.bot.clone()]);
@@ -7764,6 +7773,8 @@ struct App {
     /// The window switched to lands on what its agent needs: it was gone
     /// to as one that needs the person (`alt+n`).
     land_after: bool,
+    /// Going to another window, the key there of the question it lands on.
+    land_ask: Option<String>,
     /// Going to what this window's agent needs, until it is in view
     /// ([`App::land_tick`]).
     landing: Option<Landing>,
@@ -10179,6 +10190,7 @@ impl App {
             switch_to: None,
             carry_draft: false,
             land_after: false,
+            land_ask: None,
             landing: None,
             first_turn: None,
             turn_starts: BTreeMap::new(),
@@ -10535,6 +10547,10 @@ impl App {
         // into view once known.
         if self.options.land {
             self.landing = Some(Landing::Needs { wait: true });
+        }
+        if let Some(key) = self.options.land_ask.clone() {
+            self.focus = Some(key.clone());
+            self.landing = Some(Landing::Ask(key, Vec::new()));
         }
         if let Some(turn) = self.options.turn {
             self.landing = Some(Landing::Turn(turn, Vec::new()));
@@ -17447,7 +17463,17 @@ impl App {
             // This window's, then every other the store's one follow
             // knows, each by its asker.
             let mut here = self.asks.clone();
-            let had: std::collections::HashSet<String> = here.iter().map(asks::Ask::key).collect();
+            let mut had: std::collections::HashSet<String> =
+                here.iter().map(asks::Ask::key).collect();
+            // This window's own asked further back than it drew are known
+            // from the follow alone: its cards all the same.
+            if let Some((open, _)) = &self.other_projects {
+                for ask in (open.waiting.borrow().asks.get(&self.bot).into_iter()).flatten() {
+                    if had.insert(ask.key()) {
+                        here.push(ask.clone());
+                    }
+                }
+            }
             let mut elsewhere: Vec<asks::Ask> = match &self.other_projects {
                 Some((open, _)) => (open.waiting.borrow().asks.iter())
                     .filter(|(bot, _)| **bot != self.bot)
@@ -19596,22 +19622,24 @@ impl App {
                     // when this window draws it, words answering it.
                     (KeyCode::Enter, Some(Picked::Question(key))) => {
                         self.close_pane(false);
-                        match (self.asks.iter()).find(|ask| ask.key() == key) {
-                            Some(_) => {
+                        let here =
+                            (self.asks.iter()).any(|ask| ask.key() == key) || !key.starts_with('@');
+                        match here {
+                            true => {
                                 self.chatting = false;
                                 self.focus = Some(key.clone());
                                 self.land_on(key);
                             }
                             // Else in its asker's window.
-                            None => {
-                                if let Some(bot) = key
-                                    .strip_prefix('@')
-                                    .and_then(|key| key.split_once('/'))
-                                    .map(|(bot, _)| bot.to_owned())
+                            false => {
+                                // There it is its own question, by its id.
+                                if let Some((bot, id)) =
+                                    key.strip_prefix('@').and_then(|key| key.split_once('/'))
                                 {
                                     self.carry_draft = true;
                                     self.land_after = true;
-                                    self.switch_window(bot);
+                                    self.land_ask = Some(id.to_owned());
+                                    self.switch_window(bot.to_owned());
                                 }
                             }
                         }
@@ -25983,6 +26011,7 @@ impl App {
         // were away. A main window tells it as it goes, waiting for it.
         if self.options.embedded {
             crate::away::here(Some(&bot));
+            self.land_ask = None;
             embed::open_here(&bot, std::mem::take(&mut self.land_after), None);
             // The window it opens in is another program's, the one this is
             // drawn in: what was typed meanwhile reaches neither agent.
@@ -31294,6 +31323,7 @@ mod tests {
             reopened: false,
             updated_from: None,
             land: false,
+            land_ask: None,
             turn: None,
             before: None,
             by_setting: false,
@@ -44765,6 +44795,46 @@ mod tests {
         .await;
         assert!(!app.chatting);
         assert_eq!(app.focus.as_deref(), Some("@calc.halves/ask:3/q2"));
+    }
+
+    /// `enter` on a question of another window lands on that question's
+    /// own card there, not on whichever its agent asked first; one of
+    /// this window's own asked further back than it drew is listed under
+    /// `Asks` from the follow.
+    #[tokio::test]
+    async fn status_reaches_every_question_where_it_was_asked() {
+        let (mut app, tell, _sent) = status_answering().await;
+        tell.send_modify(|shared| {
+            shared.asks.insert(
+                "calc.lead".into(),
+                vec![two_way(1, "q0", "Keep the old name?")],
+            );
+            let ship = shared.asks.get_mut("shop.web").unwrap();
+            ship.push(two_way(6, "q5", "Ship the banner too?"));
+        });
+        app.pin_task_asks();
+        app.watch.as_mut().unwrap().asked.from = None;
+        app.list_questions();
+        assert_eq!(
+            question_rows(&app, 80),
+            [
+                "Asks · 3",
+                "? Keep the old name? lead",
+                "? Tag 3.0.0? notes",
+                "? Up or even? halves",
+                "Asks elsewhere · 2",
+                "? Ship it? shop.web",
+                "? Ship the banner too? shop.web",
+            ]
+        );
+        pick_question(&mut app, "@shop.web/ask:6/q5");
+        app.key(Event::Key(event::KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        assert_eq!(app.switch_to.as_deref(), Some("shop.web"));
+        assert_eq!(app.land_ask.as_deref(), Some("ask:6/q5"));
     }
 
     /// Approvals are as they were: an agent waiting on one keeps its
