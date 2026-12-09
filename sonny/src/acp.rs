@@ -1001,6 +1001,13 @@ struct State {
     /// puts: those still open are taken back when the session stops, or
     /// when their question is closed.
     forms: HashMap<i64, String>,
+    /// The lead's questions put here, by ask, each with the call that put
+    /// it when heard live: one whose answer was taken back unread is put
+    /// again, as its card in a window opens again.
+    put: HashMap<String, (asks::Ask, Option<String>)>,
+    /// The person's answers waiting in the bot's line, by message, with
+    /// the questions each answers: answered, not read yet.
+    unread: HashMap<i64, Vec<String>>,
     /// The words of this part sent as they streamed.
     streamed: String,
     /// The calls shown running, by turn and call: a later turn may use a
@@ -1094,6 +1101,15 @@ impl State {
             }
             !closed && out.waits(*id)
         });
+    }
+
+    /// The questions put here that a relation, or an answer in line,
+    /// about call `call` at `node` is about ([`asks::about`]).
+    fn about(&self, node: i64, call: &str) -> Vec<String> {
+        (self.put.iter())
+            .filter(|(_, (ask, _))| asks::about(ask, node, call))
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Call `call` of `turn` was announced: started, lifted or ended,
@@ -2442,6 +2458,7 @@ impl Session {
                 state.running = turn;
                 if let Some(turn) = turn {
                     state.queued.remove(&turn);
+                    self.left_line(agent, &mut state, turn, true);
                 }
                 // The folder this turn runs in, which its calls' paths are
                 // in: a lead moves with the turn that takes it there.
@@ -2469,11 +2486,34 @@ impl Session {
                 if let Some(message) = event["message"].as_i64() {
                     state.queued.insert(message);
                     self.report(agent, &mut state);
+                    // The person's answer, in line: its question is
+                    // answered, not read yet, and waits on no pick here.
+                    if let Some(answer) = asks::InLine::of(message, &data["relates_to"]) {
+                        let answered = state.about(answer.node, &answer.call);
+                        for ask in &answered {
+                            state.take_back(out, ask);
+                        }
+                        state.unread.entry(message).or_default().extend(answered);
+                    }
+                }
+            }
+            // Where a question stands, related on its call: answered or
+            // closed, by the person, its agent or the lead above it, as
+            // every window reads it.
+            "related" => {
+                if asks::state_of(data).is_some()
+                    && let (Some(node), Some(call)) =
+                        (data["node"].as_i64(), data["call_id"].as_str())
+                {
+                    for ask in state.about(node, call) {
+                        state.take_back(out, &ask);
+                    }
                 }
             }
             "steered" => {
                 if let Some(message) = data["message"].as_i64() {
                     state.queued.remove(&message);
+                    self.left_line(agent, &mut state, message, true);
                 }
                 // A message the running turn took in from elsewhere, as
                 // from another window: the thread's next message too.
@@ -2695,32 +2735,17 @@ impl Session {
                 if lifted {
                     self.report(agent, &mut state);
                 }
-                // A question closed by the agent that asked it: its form is
-                // taken back, as its card in a window settles. The
-                // person's own words elsewhere answer it only so, as the
-                // agent reads them; their pick elsewhere takes it back as it
-                // comes (`show_message`).
-                if name == asks::CLOSE
-                    && !failed
-                    && !result.as_ref().is_some_and(crate::reactions::refused)
-                    && let Some((closed, _)) = asks::closing(&arguments)
-                {
-                    state.take_back(out, &closed);
-                }
                 // A question the lead put, taken: put to the person as a
-                // form, where the client fills them in.
+                // form, where the client fills them in, with what its
+                // result says happens meanwhile.
                 if name == asks::TOOL
                     && !failed
                     && agent.forms.load(Ordering::Relaxed)
                     && let Some(turn) = turn
                     && let Some(ask) = asks::call(&asks::id(turn, &call), &arguments)
-                    && !ask.options.is_empty()
-                    && state.asked.insert(ask.id.clone())
                 {
-                    let asked = state.form(out, &ask.id, form(id, &ask, Some(&shown_call)));
-                    let lead = (bot, state.bound.as_ref().and_then(|b| b.bot_id));
-                    let (agent, session) = (agent.clone(), self.id.clone());
-                    tokio::spawn(async move { elicit(asked, &agent, &session, lead, &ask).await });
+                    let ask = asks::settled(ask, &shown);
+                    self.put(agent, &mut state, ask, Some(shown_call));
                     return;
                 }
                 let started =
@@ -2852,6 +2877,7 @@ impl Session {
                 let ended = event["message"].as_i64();
                 let mut was_work = false;
                 if let Some(ended) = ended {
+                    self.left_line(agent, &mut state, ended, false);
                     // In line, whoever sent it: a task's follow-up the
                     // session found waiting is its work as much as its own
                     // prompts.
@@ -3001,20 +3027,53 @@ impl Session {
     /// put every question still waiting on the person, as Sonny's windows
     /// show them; one asked longer ago than that is not put again.
     async fn questions(&self, agent: &Arc<Agent>, client: &Arc<Client>, bot: &str, newest: i64) {
-        for ask in open_asks(client, bot, newest).await {
-            let (asked, bot_id) = {
-                let mut state = self.state.lock().await;
-                if !state.asked.insert(ask.id.clone()) {
-                    continue;
-                }
-                let bot_id = state.bound.as_ref().and_then(|b| b.bot_id);
-                (
-                    state.form(&agent.out, &ask.id, form(&self.id, &ask, None)),
-                    bot_id,
-                )
-            };
-            let (agent, session, lead) = (agent.clone(), self.id.clone(), (bot.to_owned(), bot_id));
-            tokio::spawn(async move { elicit(asked, &agent, &session, lead, &ask).await });
+        let (open, unread) = open_asks(client, bot, newest).await;
+        let mut state = self.state.lock().await;
+        // Those answered and not read yet wait on that answer: put should
+        // it be taken back unread.
+        for (message, ask) in unread {
+            if state.asked.insert(ask.id.clone()) {
+                state
+                    .unread
+                    .entry(message)
+                    .or_default()
+                    .push(ask.id.clone());
+                state.put.insert(ask.id.clone(), (ask, None));
+            }
+        }
+        for ask in open {
+            self.put(agent, &mut state, ask, None);
+        }
+    }
+
+    /// Put question `ask`, the bound lead's, to the person as a form, once
+    /// a session, `call` the call it came in when heard live, and send
+    /// their answer to that lead.
+    fn put(&self, agent: &Arc<Agent>, state: &mut State, ask: asks::Ask, call: Option<String>) {
+        if state.stopped || !state.asked.insert(ask.id.clone()) {
+            return;
+        }
+        let Some(lead) = (state.bound.as_ref()).map(|b| (b.bot.clone(), b.bot_id)) else {
+            return;
+        };
+        let asked = state.form(&agent.out, &ask.id, form(&self.id, &ask, call.as_deref()));
+        state.put.insert(ask.id.clone(), (ask.clone(), call));
+        let (agent, session) = (agent.clone(), self.id.clone());
+        tokio::spawn(async move { elicit(asked, &agent, &session, lead, &ask).await });
+    }
+
+    /// The person's answers that left the line in `message`: `read` by a
+    /// turn, their questions are answered; taken back unread, each is put
+    /// again, as its card in a window opens again.
+    fn left_line(&self, agent: &Arc<Agent>, state: &mut State, message: i64, read: bool) {
+        let Some(asked) = state.unread.remove(&message) else {
+            return;
+        };
+        for id in asked.into_iter().filter(|_| !read) {
+            if let Some((ask, call)) = state.put.get(&id).cloned() {
+                state.asked.remove(&id);
+                self.put(agent, state, ask, call);
+            }
         }
     }
 }
@@ -3439,15 +3498,37 @@ impl History<'_> {
     }
 }
 
-/// The questions with options to pick from that `bot` put in the last
-/// [`LATELY_MS`], in its turns up to `upto`, and are still open, the
-/// oldest first, as they were asked. Read back from its history newest
-/// first, no further back than that: what came after says where each
-/// stands. A later turn's entries are read for what they say of the
-/// asks, and its own asks are left to the live follow, which puts each
-/// with the call it came in.
-async fn open_asks(client: &Client, bot: &str, upto: i64) -> Vec<asks::Ask> {
-    read_open_asks(client, bot, upto, false).await
+/// The questions `bot` put in the last [`LATELY_MS`], in its turns up to
+/// `upto`, that still wait on the person, the oldest first, as they were
+/// asked, and apart those answered whose answer waits unread in its line.
+/// Read back from its history newest first, no further back than that:
+/// what came after says where each stands. A later turn's entries are
+/// read for what they say of the asks, and its own asks are left to the
+/// live follow, which puts each with the call it came in.
+async fn open_asks(
+    client: &Client,
+    bot: &str,
+    upto: i64,
+) -> (Vec<asks::Ask>, Vec<(i64, asks::Ask)>) {
+    let mut open = read_open_asks(client, bot, upto, false).await;
+    // One whose answer waits in the agent's line is answered, not read
+    // yet: apart, by that answer's message. A task asked whether it has
+    // one has nothing in line.
+    let mut unread = Vec::new();
+    if !open.is_empty()
+        && let Ok(in_line) = asks::in_line(client, bot).await
+    {
+        open.retain(
+            |ask| match in_line.iter().find(|answer| answer.answers(ask)) {
+                Some(answer) => {
+                    unread.push((answer.message, ask.clone()));
+                    false
+                }
+                None => true,
+            },
+        );
+    }
+    (open, unread)
 }
 
 /// Whether `bot` has a question [`open_asks`] reads: the read stops at
@@ -3463,21 +3544,13 @@ async fn read_open_asks(client: &Client, bot: &str, upto: i64, one: bool) -> Vec
         let put = asked.entry(at, entry);
         open.extend(
             (put.into_iter().filter(|_| at <= upto))
-                .filter(|(ask, state)| *state == asks::State::Open && !ask.options.is_empty())
+                .filter(|(_, state)| *state == asks::State::Open)
                 .map(|(ask, _)| ask),
         );
         one && !open.is_empty()
     })
     .await;
     open.reverse();
-    // One whose answer waits in the agent's line is answered already. A
-    // task asked whether it has one has nothing in line.
-    if !one
-        && !open.is_empty()
-        && let Ok(in_line) = asks::in_line(client, bot).await
-    {
-        open.retain(|ask| !in_line.iter().any(|answer| answer.answers(ask)));
-    }
     open
 }
 
@@ -3725,38 +3798,53 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// The form field a question's pick is in.
+/// The form fields a question's pick and the person's own words are in.
 const PICK: &str = "pick";
+const WORDS: &str = "words";
 
-/// A question the lead put, as a form: the question, what a yes covers,
-/// why it is asked and what the lead recommends, then one pick among its options, each by
-/// its number, as a pick in Sonny's window is.
+/// A question the lead put, as a form that says what its card in Sonny's
+/// window says, in the card's order ([`asks::says`]): the question, why,
+/// what a yes covers and what happens meanwhile, then one pick among its
+/// options, each by its number and label as the card shows it, the one
+/// recommended marked so. Words answer it too, as typed under the card:
+/// beside a pick, or for a step only the person can take, how it went.
 fn form(session: &str, ask: &asks::Ask, call: Option<&str>) -> Value {
-    // What a yes covers, as the card and the answer say it, right under
-    // the question: the pick is the person's consent to that alone, so it
-    // is never sent unseen.
-    let mut message = match &ask.covers {
-        Some(covers) => format!("{}\nCovers: {}", ask.question, covers.line()),
-        None => ask.question.clone(),
-    };
-    if !ask.why.is_empty() {
-        message = format!("{message}\n\n{}", ask.why);
-    }
-    if let Some(choice) = ask.recommended.and_then(|at| ask.options.get(at)) {
-        message = format!("{message}\n\nRecommended: {}.", choice.label);
-    }
-    let options: Vec<Value> = (ask.options.iter().enumerate())
-        .map(|(at, choice)| {
-            let mut option = json!({"const": (at + 1).to_string(), "title": choice.label});
-            if !choice.explanation.is_empty() {
-                option["description"] = json!(choice.explanation);
+    let (mut message, mut options) = (String::new(), Vec::new());
+    for said in asks::says(ask, now_ms() / 1000) {
+        match said {
+            asks::Said::Question(question) => message.push_str(question),
+            asks::Said::Why(why) if !why.is_empty() => message.push_str(&format!("\n\n{why}")),
+            asks::Said::Why(_) => {}
+            asks::Said::Covers(covers) => message.push_str(&format!("\n{covers}")),
+            asks::Said::Choice {
+                at,
+                label,
+                recommended,
+                explanation,
+            } => {
+                let mark = if recommended { asks::RECOMMENDED } else { "" };
+                let mut option = json!({"const": (at + 1).to_string(),
+                    "title": format!("{}{label}{mark}", asks::number(at))});
+                if !explanation.is_empty() {
+                    option["description"] = json!(explanation);
+                }
+                options.push(option);
             }
-            option
-        })
-        .collect();
+            asks::Said::Meanwhile(words) => {
+                let words: String = words.into_iter().map(|(text, _)| text).collect();
+                message.push_str(&format!("\n\n{words}"));
+            }
+        }
+    }
+    let schema = match options.is_empty() {
+        true => json!({"type": "object", "required": [WORDS],
+            "properties": {WORDS: {"type": "string", "title": "Say how it went"}}}),
+        false => json!({"type": "object", "properties": {
+            PICK: {"type": "string", "title": "Pick one", "oneOf": options},
+            WORDS: {"type": "string", "title": "Or type your answer"}}}),
+    };
     let mut params = json!({"sessionId": session, "mode": "form", "message": message,
-        "requestedSchema": {"type": "object", "required": [PICK],
-            "properties": {PICK: {"type": "string", "title": "Pick one", "oneOf": options}}}});
+        "requestedSchema": schema});
     if let Some(call) = call {
         params["toolCallId"] = json!(call);
     }
@@ -3781,13 +3869,12 @@ async fn elicit(
     };
     // Declined or dismissed: the question stays open, there and in
     // Sonny's windows.
-    let picked = match answer["action"].as_str() {
-        Some("accept") => answer["content"][PICK].as_str().unwrap_or(""),
-        _ => return,
-    };
-    if !asks::picks(ask, picked) {
+    if answer["action"] != "accept" {
         return;
     }
+    let Some(typed) = typed(ask, &answer["content"]) else {
+        return;
+    };
     // Someone named by a name the daemon would not take: their pick is
     // nobody's answer, least of all the person's.
     let Ok(person) = person(&answer) else {
@@ -3800,11 +3887,24 @@ async fn elicit(
     let Some(client) = (session.state.lock().await.bound.as_ref()).map(|b| b.client.clone()) else {
         return;
     };
-    let _ = send_pick(&client, (&bot, bot_id), ask, picked, person).await;
+    let _ = send_pick(&client, (&bot, bot_id), ask, typed, person).await;
 }
 
-/// The pick `picked` of `person` (the person when none) on `bot`'s
-/// question `ask`, sent as their answer: whether it went. A form may wait
+/// What a form's `content` answers `ask` with, as the window sends what
+/// is typed under its card: the pick, else the words written.
+fn typed<'a>(ask: &asks::Ask, content: &'a Value) -> Option<&'a str> {
+    let picked = content[PICK]
+        .as_str()
+        .filter(|picked| asks::picks(ask, picked));
+    let words = content[WORDS]
+        .as_str()
+        .map(str::trim)
+        .filter(|words| !words.is_empty());
+    picked.or(words)
+}
+
+/// The pick or words `typed` of `person` (the person when none) on
+/// `bot`'s question `ask`, sent as their answer: whether it went. A form may wait
 /// in the client for days, and the person may have answered the question
 /// since, in a window or another client: read as it goes, nothing goes to
 /// one answered already ([`crate::repick`]). Each goes once, under one
@@ -3815,7 +3915,7 @@ async fn send_pick(
     client: &Client,
     (bot, bot_id): (&str, Option<i64>),
     ask: &asks::Ask,
-    picked: &str,
+    typed: &str,
     person: Option<&str>,
 ) -> Result<bool, String> {
     let ask = match crate::repick::check(client, bot, ask).await {
@@ -3823,7 +3923,7 @@ async fn send_pick(
         _ => return Ok(false),
     };
     let mut submitted = json!({"bot": bot, "bot_id": bot_id, "delivery": "steer",
-        "prompt": asks::answer(&ask, picked)});
+        "prompt": asks::answer(&ask, typed)});
     match person {
         Some(person) => {
             submitted["person"] = json!(person);
@@ -3881,17 +3981,13 @@ async fn ask(agent: &Arc<Agent>, session: &Arc<Session>, client: &Client, bot: &
     if let Value::Object(fields) = &mut update {
         fields.remove("sessionUpdate");
     }
-    let mut options = vec![json!({"optionId": "deny", "name": "Deny", "kind": "reject_once"})];
     let mut title = update["title"].as_str().unwrap_or(name).to_owned();
-    match arguments {
-        Some(_) => options.insert(
-            0,
-            json!({"optionId": "allow", "name": "Allow", "kind": "allow_once"}),
-        ),
-        None => {
-            title = format!("{title} (its whole call could not be read, so it can only be denied)")
-        }
+    if arguments.is_none() {
+        title = format!("{title} (its whole call could not be read, so it can only be denied)")
     }
+    let mut offered = call.clone();
+    crate::approvals::offer(&mut offered);
+    let (options, always) = permission_options(&offered, arguments.is_some());
     let holds = (!call["handle"].is_string()).then_some(turn).flatten();
     let (request, answer) = {
         // Asked and kept under the lock its stop takes, so a session
@@ -3926,6 +4022,23 @@ async fn ask(agent: &Arc<Agent>, session: &Arc<Session>, client: &Client, bot: &
         Some(outcome) if outcome["outcome"] == "selected" && outcome["optionId"] == "allow" => {
             "allow"
         }
+        // Kept first, as the window keeps it: one that could not be kept
+        // is said, and the call is put again once it is listed again.
+        Some(outcome) if outcome["outcome"] == "selected" && outcome["optionId"] == "always" => {
+            let prefix = always.as_deref().unwrap_or_default();
+            if let Err(error) = crate::approvals::allow_always(prefix) {
+                let shown = crate::approvals::shown(prefix);
+                agent.out.update(
+                    &session.id,
+                    json!({"sessionUpdate": "notice", "severity": "warning",
+                        "title": format!("couldn't keep {shown}: {error}")}),
+                );
+                let key = asked_key(turn, id, &call["request"].to_string());
+                session.state.lock().await.asked.remove(&key);
+                return;
+            }
+            "allow"
+        }
         Some(outcome) if outcome["outcome"] == "selected" => "deny",
         _ => return,
     };
@@ -3956,6 +4069,29 @@ async fn ask(agent: &Arc<Agent>, session: &Arc<Session>, client: &Client, bot: &
         let key = asked_key(call["turn"].as_i64(), id, &call["request"].to_string());
         session.state.lock().await.asked.remove(&key);
     }
+}
+
+/// What the person may choose for `call`, as the window's keys offer it
+/// ([`crate::approvals::offer`] read): allow once, always allow the
+/// command's prefix where one is offered, or deny; one not `readable`
+/// whole may only be denied. With the prefix always allowing keeps.
+fn permission_options(call: &Value, readable: bool) -> (Vec<Value>, Option<Vec<String>>) {
+    let deny = json!({"optionId": "deny", "name": "Deny", "kind": "reject_once"});
+    if !readable {
+        return (vec![deny], None);
+    }
+    let mut options =
+        vec![json!({"optionId": "allow", "name": "Allow once", "kind": "allow_once"})];
+    let always = crate::approvals::always(call);
+    if let Some(prefix) = &always {
+        let shown = crate::approvals::shown(prefix);
+        options.push(
+            json!({"optionId": "always", "name": format!("Always allow {shown}"),
+            "kind": "allow_always"}),
+        );
+    }
+    options.push(deny);
+    (options, always)
 }
 
 /// Handle the events a follow replays, until it is live: the cursor it is
@@ -4948,47 +5084,161 @@ mod tests {
         assert_eq!(picker["currentValue"], "shop.fix-cart");
     }
 
+    /// The question's card in Sonny's window, as text.
+    fn card(ask: &asks::Ask) -> String {
+        let card = asks::card(ask, &asks::State::Open, false, 100);
+        (card.rows.iter().map(ToString::to_string))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Whether each of `said` is on `card`, in that order.
+    fn in_order(card: &str, said: &[&str]) -> bool {
+        let mut rest = card;
+        said.iter().all(|said| match rest.find(said) {
+            Some(at) => {
+                rest = &rest[at + said.len()..];
+                true
+            }
+            None => false,
+        })
+    }
+
     #[test]
-    fn a_question_is_a_form_of_one_pick_among_its_options() {
-        let ask = asks::call(
+    fn a_question_is_a_form_that_says_what_its_card_says_in_its_order() {
+        let mut ask = asks::call(
             "ask:3/c1",
             &json!({"question": "Which database?", "why": "It decides the schema.",
-                "options": [{"label": "SQLite", "explanation": "One file."}, {"label": "Postgres"}],
-                "recommended": 2, "one_way": true}),
+                "options": [{"label": "SQLite", "explanation": "One file."},
+                    {"label": "Postgres", "explanation": "A server."}],
+                "recommended": 2, "one_way": false,
+                "covers": {"action": "migrate", "target": "db", "revision": "3f2a9c1"}}),
         )
         .unwrap();
+        ask = asks::settled(
+            ask,
+            &json!({"if_unanswered": "go_later",
+            "deadline_s": now_ms() / 1000 + 600})
+            .to_string(),
+        );
         let form = form("s1", &ask, Some("c1"));
+        let message = form["message"].as_str().unwrap();
+        let pick = &form["requestedSchema"]["properties"][PICK];
+        let option = |at: usize, key: &str| pick["oneOf"][at][key].as_str().unwrap().to_owned();
+        // The question, why, what a yes covers, then the options by number,
+        // the one recommended marked as the card marks it, and last what
+        // happens meanwhile: under the options on the card, the message's
+        // last paragraph in the form, above them.
+        let (paragraphs, meanwhile) = message.rsplit_once("\n\n").unwrap();
         assert_eq!(
-            form["message"],
-            "Which database?\n\nIt decides the schema.\n\nRecommended: Postgres."
+            paragraphs,
+            "Which database?\n\nIt decides the schema.\nCovers: migrate · db · at 3f2a9c1"
+        );
+        assert!(
+            meanwhile.starts_with("Goes with 2 at ") && meanwhile.ends_with(" unless you pick.")
+        );
+        assert_eq!(option(1, "title"), "2  Postgres · recommended");
+        let card = card(&ask);
+        assert!(
+            in_order(
+                &card,
+                &[
+                    "Which database?",
+                    "It decides the schema.",
+                    "Covers: migrate · db · at 3f2a9c1",
+                    &option(0, "title"),
+                    &option(0, "description"),
+                    &option(1, "title"),
+                    &option(1, "description"),
+                    meanwhile,
+                ]
+            ),
+            "{card}\n---\n{form}"
         );
         assert_eq!(
             (&form["sessionId"], &form["toolCallId"]),
             (&json!("s1"), &json!("c1"))
         );
-        assert_eq!(form["requestedSchema"]["required"], json!([PICK]));
-        assert_eq!(
-            form["requestedSchema"]["properties"][PICK]["oneOf"],
-            json!([{"const": "1", "title": "SQLite", "description": "One file."},
-                {"const": "2", "title": "Postgres"}])
-        );
         // Put again once the thread follows anew, it names no call.
         assert!(super::form("s1", &ask, None).get("toolCallId").is_none());
-        // A yes that approves an action says what it covers, as the answer
-        // it sends does.
-        let approving = asks::call(
+        assert!(asks::answer(&ask, "1").contains("\nCovers: migrate · db · at 3f2a9c1"));
+    }
+
+    #[test]
+    fn words_answer_a_question_as_typed_under_its_card() {
+        let ask = asks::call(
+            "ask:3/c1",
+            &json!({"question": "Which database?", "why": "w",
+                "options": [{"label": "SQLite", "explanation": "e"},
+                    {"label": "Postgres", "explanation": "e"}], "one_way": true}),
+        )
+        .unwrap();
+        let schema = &form("s1", &ask, None)["requestedSchema"];
+        assert!(schema["properties"][WORDS].is_object() && schema.get("required").is_none());
+        // A pick answers; with none, the words written do, as the window
+        // sends what is typed: a number is its option.
+        assert_eq!(typed(&ask, &json!({PICK: "2", WORDS: "x"})), Some("2"));
+        assert_eq!(
+            typed(&ask, &json!({WORDS: " Redis instead "})),
+            Some("Redis instead")
+        );
+        assert_eq!(typed(&ask, &json!({PICK: "9", WORDS: " "})), None);
+        assert_eq!(
+            asks::answer(&ask, typed(&ask, &json!({WORDS: "2"})).unwrap()),
+            asks::answer(&ask, "2")
+        );
+        // A step only the person can take: its card's words, and how it
+        // went in their own.
+        let step = asks::call(
             "ask:3/c2",
-            &json!({"question": "Publish the site?", "options": [{"label": "Yes"}, {"label": "No"}],
-                "covers": {"action": "publish", "target": "site", "revision": "3f2a9c1"},
+            &json!({"question": "Sign in to AWS?", "why": "Run:\n\n```\naws sso login\n```",
                 "one_way": true}),
         )
         .unwrap();
-        let message = super::form("s1", &approving, None)["message"].clone();
-        assert_eq!(
-            message,
-            "Publish the site?\nCovers: publish · site · at 3f2a9c1"
+        let form = form("s1", &step, None);
+        let message = form["message"].as_str().unwrap();
+        assert!(
+            message.ends_with("\n\nWaits for you to run it."),
+            "{message}"
         );
-        assert!(asks::answer(&approving, "1").contains("\nCovers: publish · site · at 3f2a9c1"));
+        let said = [
+            "Sign in to AWS?",
+            "Run:",
+            "aws sso login",
+            "Waits for you to run it.",
+        ];
+        assert!(
+            in_order(&card(&step), &said) && in_order(message, &said),
+            "{message}"
+        );
+        assert_eq!(form["requestedSchema"]["required"], json!([WORDS]));
+        assert_eq!(
+            form["requestedSchema"]["properties"][WORDS]["title"],
+            "Say how it went"
+        );
+        assert!(form["requestedSchema"]["properties"][PICK].is_null());
+    }
+
+    #[test]
+    fn an_approval_offers_what_the_windows_keys_do() {
+        let call = json!({"turn": 1, "call_id": "c1", "name": "shell",
+            "arguments": {"command": "git push"}, "always_allow": ["git", "push"]});
+        let (options, always) = permission_options(&call, true);
+        let named: Vec<_> = options
+            .iter()
+            .map(|o| o["name"].as_str().unwrap())
+            .collect();
+        // `y allow once · a always allow git push · n deny`
+        assert_eq!(named, ["Allow once", "Always allow git push", "Deny"]);
+        assert_eq!(always, Some(vec!["git".to_owned(), "push".to_owned()]));
+        assert_eq!(options[1]["kind"], "allow_always");
+        // None offered, no always; one not read whole, only deny.
+        let plain = json!({"turn": 1, "call_id": "c1", "name": "shell"});
+        assert_eq!(permission_options(&plain, true).0.len(), 2);
+        assert_eq!(
+            permission_options(&call, false),
+            (vec![options[2].clone()], None)
+        );
     }
 
     #[test]
@@ -6006,8 +6256,70 @@ mod tests {
         let titles = |asks: Vec<asks::Ask>| -> Vec<String> {
             asks.into_iter().map(|ask| ask.question).collect()
         };
-        assert_eq!(titles(open_asks(&client, "calc.lead", 3).await), ["Old?"]);
-        assert!(open_asks(&client, "calc.lead", 1).await.is_empty());
+        assert_eq!(titles(open_asks(&client, "calc.lead", 3).await.0), ["Old?"]);
+        assert!(open_asks(&client, "calc.lead", 1).await.0.is_empty());
+    }
+
+    /// A thread that comes is put each question as its card says it, a
+    /// step only the person can take too: read at its call, with what its
+    /// result says happens meanwhile.
+    #[tokio::test]
+    async fn a_thread_that_comes_is_put_its_questions_as_their_cards_say_them() {
+        let deadline = now_ms() / 1000 + 3600;
+        let history = vec![
+            (
+                13,
+                3,
+                json!({"type": "function_call_output", "call_id": "c2",
+                "output": json!({"if_unanswered": "wait", "deadline_s": deadline}).to_string()}),
+            ),
+            (
+                12,
+                3,
+                json!({"type": "function_call", "name": asks::TOOL, "call_id": "c2",
+                "arguments": json!({"question": "Sign in?", "why": "Run `aws sso login`.",
+                    "one_way": true}).to_string()}),
+            ),
+            (
+                11,
+                2,
+                json!({"type": "function_call_output", "call_id": "c1",
+                "output": json!({"if_unanswered": "go_later", "deadline_s": deadline}).to_string()}),
+            ),
+            (
+                10,
+                2,
+                json!({"type": "function_call", "name": asks::TOOL, "call_id": "c1",
+                "arguments": json!({"question": "Ship it?", "why": "w", "recommended": 1,
+                    "one_way": false, "options": [{"label": "Now", "explanation": "e"},
+                    {"label": "Later", "explanation": "e"}]}).to_string()}),
+            ),
+        ];
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let (open, unread) = open_asks(&client, "calc.lead", 3).await;
+        assert!(unread.is_empty());
+        let read: Vec<_> = (open.iter())
+            .map(|ask| (ask.question.as_str(), ask.node, ask.deadline))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("Ship it?", Some(10), Some(deadline)),
+                ("Sign in?", Some(12), Some(deadline))
+            ]
+        );
+        for ask in &open {
+            let message = form("s1", ask, None)["message"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let meanwhile = message.rsplit("\n\n").next().unwrap();
+            assert!(card(ask).contains(meanwhile), "{message}");
+            assert!(meanwhile.contains(" at "), "{message}");
+        }
     }
 
     /// A question answered, or closed by its agent, is not put; one still
@@ -6284,66 +6596,118 @@ mod tests {
         assert_eq!(written(&agent), Vec::<Value>::new());
     }
 
-    /// A question the lead closed waits on the person no more: its form is
-    /// taken back, as its card in a window settles. A close the tool host
-    /// refused, or one of another question, leaves it.
+    /// A question settled waits on the person no more: its form is taken
+    /// back as the relation on its call comes, as its card in a window
+    /// settles on the same relation: closed by its agent, withdrawn by
+    /// the lead above it, or answered. A close the tool host refused
+    /// relates nothing, and another question's relation leaves it.
     #[tokio::test]
-    async fn a_question_its_lead_closes_takes_back_its_form() {
+    async fn a_question_settled_by_its_relation_takes_back_its_form() {
         let agent = test_agent();
         agent.forms.store(true, Ordering::Relaxed);
         let client = crate::tests::daemon_answering(|asked| {
-            let (call, output) = match asked["nodes"][0].as_i64() {
-                Some(5) => ("c1", "{\"asked\": true}"),
-                Some(6) => ("c2", "{\"error\": \"not yours\"}"),
-                Some(8) => ("c3", "{\"closed\": true}"),
-                _ => ("c4", "{\"closed\": true}"),
-            };
-            let item = json!({"type": "function_call_output", "call_id": call, "output": output});
+            let item = json!({"type": "function_call_output", "call_id": "c1",
+                "output": "{\"asked\": true}"});
             json!({"items": [{"node": asked["nodes"][0], "item": item}]})
         })
         .await;
-        let session = bound_session(&agent, "s1", client, "calc.lead", None);
         let bot = "calc.lead";
-        let call = |call: &str, name: &str, arguments: Value, node: i64| {
-            let session = session.clone();
-            let agent = agent.clone();
-            let call = call.to_owned();
-            let name = name.to_owned();
-            async move {
-                let started = json!({"call_id": call, "name": name,
-                    "arguments": arguments.to_string()});
-                session
-                    .on(&agent, &event("tool_started", bot, 7, started))
-                    .await;
-                let done = json!({"call_id": call, "node": node});
-                session
-                    .on(&agent, &event("tool_completed", bot, 7, done))
-                    .await;
-            }
-        };
+        let session = bound_session(&agent, "s1", client, bot, None);
         let asked = json!({"question": "SQLite or Redis?", "why": "w",
             "options": [{"label": "SQLite", "explanation": "e"},
                         {"label": "Redis", "explanation": "e"}]});
-        call("c1", asks::TOOL, asked, 5).await;
-        let form = (written(&agent).into_iter())
+        let started = json!({"call_id": "c1", "name": asks::TOOL, "arguments": asked.to_string()});
+        session
+            .on(&agent, &event("tool_started", bot, 7, started))
+            .await;
+        let done = json!({"call_id": "c1", "node": 5});
+        session
+            .on(&agent, &event("tool_completed", bot, 7, done))
+            .await;
+        let form_id = (written(&agent).into_iter())
             .find(|m| m["method"] == "elicitation/create")
-            .expect("the question is put as a form");
-        let closing = |id: &str| json!({"id": id, "outcome": "answered", "option": 2, "note": "They said Redis."});
-        // Refused, or another question's: the form waits on.
-        call("c2", asks::CLOSE, closing("ask:7/c1"), 6).await;
-        call("c3", asks::CLOSE, closing("ask:3/c9"), 8).await;
-        let cancels = |said: &[Value]| -> Vec<Value> {
-            (said.iter())
-                .filter(|m| m["method"] == "$/cancel_request")
-                .map(|m| m["params"]["requestId"].clone())
-                .collect()
+            .expect("the question is put as a form")["id"]
+            .clone();
+        let relation = |call: &str, outcome: &str| {
+            json!({"kind": asks::CLOSED, "node": 4, "call_id": call,
+                "body": {"outcome": outcome, "note": "n"}})
         };
+        // Another question's, or none to read: the form waits on.
+        session
+            .on(
+                &agent,
+                &event("related", bot, 8, relation("c9", "withdrawn")),
+            )
+            .await;
+        session
+            .on(
+                &agent,
+                &event("related", bot, 8, json!({"kind": "reaction"})),
+            )
+            .await;
         assert!(cancels(&written(&agent)).is_empty());
-        assert_eq!(session.state.lock().await.forms.len(), 1);
-        // Closed by the lead: the form is taken back.
-        call("c4", asks::CLOSE, closing("ask:7/c1"), 9).await;
-        assert_eq!(cancels(&written(&agent)), [form["id"].clone()]);
+        // Withdrawn, as the window's card reads it: the form is taken back.
+        let withdrawn = relation("c1", "withdrawn");
+        assert_eq!(
+            asks::state_of(&withdrawn),
+            Some(asks::State::Withdrawn("n".into()))
+        );
+        session
+            .on(&agent, &event("related", bot, 8, withdrawn))
+            .await;
+        assert_eq!(cancels(&written(&agent)), [form_id]);
         assert!(session.state.lock().await.forms.is_empty());
+    }
+
+    /// The person's answer waiting in the lead's line answers its question,
+    /// not read yet, as the window's card folds to say: its form is taken
+    /// back. Taken back unread, the question is open again and put again;
+    /// read by a turn, it stays answered.
+    #[tokio::test]
+    async fn an_answer_in_line_takes_back_its_form_until_it_is_taken_back_unread() {
+        let agent = test_agent();
+        agent.forms.store(true, Ordering::Relaxed);
+        let client = crate::tests::daemon_answering(|asked| {
+            let item = json!({"type": "function_call_output", "call_id": "c1",
+                "output": "{\"asked\": true}"});
+            json!({"items": [{"node": asked["nodes"][0], "item": item}]})
+        })
+        .await;
+        let bot = "calc.lead";
+        let session = bound_session(&agent, "s1", client, bot, None);
+        let asked = json!({"question": "SQLite or Redis?", "why": "w",
+            "options": [{"label": "SQLite", "explanation": "e"},
+                        {"label": "Redis", "explanation": "e"}]});
+        let started = json!({"call_id": "c1", "name": asks::TOOL, "arguments": asked.to_string()});
+        session
+            .on(&agent, &event("tool_started", bot, 7, started))
+            .await;
+        let done = json!({"call_id": "c1", "node": 5});
+        session
+            .on(&agent, &event("tool_completed", bot, 7, done))
+            .await;
+        let answer = |message: i64| {
+            json!({"event": "queued", "bot": bot, "message": message,
+                "data": {"status": "queued", "relates_to": {"kind": asks::ANSWERED,
+                "target": {"node": 4, "call_id": "c1"}, "body": {"words": "Redis"}}}})
+        };
+        let ended = |message: i64| json!({"event": "message_ended", "bot": bot, "message": message, "data": {}});
+        let first = forms_put(&agent);
+        assert_eq!(first, ["SQLite or Redis?"]);
+        // In line: answered, not read yet.
+        session.on(&agent, &answer(20)).await;
+        assert_eq!(cancels(&written(&agent)).len(), 1);
+        assert!(session.state.lock().await.forms.is_empty());
+        // Taken back unread: put again, as it was.
+        session.on(&agent, &ended(20)).await;
+        assert_eq!(forms_put(&agent), first);
+        // Answered again, and read: it stays answered.
+        session.on(&agent, &answer(21)).await;
+        assert_eq!(cancels(&written(&agent)).len(), 1);
+        let accepted = json!({"event": "accepted", "bot": bot, "turn": 21, "data": {}});
+        session.on(&agent, &accepted).await;
+        session.on(&agent, &ended(21)).await;
+        assert!(forms_put(&agent).is_empty());
     }
 
     #[tokio::test]
