@@ -541,7 +541,34 @@ pub struct Card {
     /// Each row of a task with several agents: its line, the task
     /// ([`task_of`]), and its most pressing agent, where `enter` goes.
     pub tasks: Vec<(usize, String, String)>,
+    /// Each question's row of [`Asked`]: its line and its question's key.
+    pub questions: Vec<(usize, String)>,
+    /// Each option's first line under a question, its key and its number
+    /// (from 1), which a click answers it with.
+    pub options: Vec<(usize, String, usize)>,
 }
+
+/// Every open question, in two sections after the last group: `Asks`,
+/// those whose cards this window draws, then `Asks elsewhere`, every
+/// other, each oldest first. The one `picked` (by
+/// [`crate::asks::Ask::key`]) is whole; the one `answered` here folds
+/// to its answer, its label, until it leaves. `name` is how a question's
+/// asker is shown.
+pub struct Asked<'a> {
+    pub here: &'a [crate::asks::Ask],
+    pub elsewhere: &'a [crate::asks::Ask],
+    pub picked: Option<&'a str>,
+    pub answered: Option<(&'a str, &'a str)>,
+    pub name: &'a dyn Fn(&crate::asks::Ask) -> String,
+    /// Each open question's rows as last laid out, by its key: laid out
+    /// again only when it is picked or let go, or the width changes.
+    pub drawn: &'a std::cell::RefCell<Drawn>,
+}
+
+/// A question's rows as [`Asked::drawn`] keeps them: the width and pick
+/// they were laid out at, the rows, and where each option starts.
+pub type Drawn = std::collections::HashMap<String, (usize, bool, QuestionRows)>;
+pub type QuestionRows = std::rc::Rc<(Vec<Line<'static>>, Vec<(usize, usize)>)>;
 
 /// The task a numbered agent is one of, and its number: `calc.errors`
 /// and 2 for `calc.errors.2`. A task with several agents names them so,
@@ -733,11 +760,12 @@ pub fn card(
     details: Details,
     helpers: &[String],
 ) -> Card {
-    card_after(project, rows, 0, width, open, details, helpers)
+    card_after(project, rows, 0, width, open, details, helpers, None)
 }
 
 /// [`card`], `since` seconds after `rows` were read: each running turn's
 /// time counts on by that much.
+#[allow(clippy::too_many_arguments)]
 pub fn card_after(
     project: &str,
     rows: &[Row],
@@ -746,8 +774,10 @@ pub fn card_after(
     open: &[Group],
     details: Details,
     helpers: &[String],
+    asked: Option<&Asked>,
 ) -> Card {
     let mut named = Vec::new();
+    let mut questions = Vec::new();
     let mut folds = Vec::new();
     let mut toggles = Vec::new();
     let mut task_rows = Vec::new();
@@ -859,13 +889,159 @@ pub fn card_after(
             }
         }
     }
+    // Every open question after the last group, its card under it.
+    let mut options = Vec::new();
+    if let Some(asked) = asked {
+        for (heading, asks) in [(ASKS, asked.here), (ASKS_ELSEWHERE, asked.elsewhere)] {
+            if asks.is_empty() {
+                continue;
+            }
+            // An answer counts down at once, its fold still drawn.
+            let open = (asks.iter())
+                .filter(|ask| asked.answered.is_none_or(|(key, _)| ask.key() != key))
+                .count();
+            out.push(Line::default());
+            out.push(Line::from(vec![
+                Span::raw(heading).bold(),
+                Span::raw(format!(" · {open}")).dim(),
+            ]));
+            for ask in asks {
+                let key = ask.key();
+                let answer = (asked.answered)
+                    .and_then(|(answered, label)| (answered == key).then_some(label));
+                let picked = asked.picked == Some(key.as_str());
+                let drawn = match answer {
+                    Some(_) => None,
+                    None => (asked.drawn.borrow().get(&key))
+                        .filter(|(at, was, _)| (*at, *was) == (width, picked))
+                        .map(|(_, _, rows)| rows.clone()),
+                };
+                let drawn = drawn.unwrap_or_else(|| {
+                    let rows = std::rc::Rc::new(question_lines(
+                        ask,
+                        &(asked.name)(ask),
+                        width,
+                        picked,
+                        answer,
+                    ));
+                    if answer.is_none() {
+                        asked
+                            .drawn
+                            .borrow_mut()
+                            .insert(key.clone(), (width, picked, rows.clone()));
+                    }
+                    rows
+                });
+                let (rows, at) = &*drawn;
+                questions.push((out.len(), key.clone()));
+                options.extend((at.iter()).map(|(at, n)| (out.len() + at, key.clone(), *n)));
+                out.extend(rows.iter().cloned());
+            }
+        }
+    }
     Card {
         lines: out,
         named,
         folds,
         helpers: toggles,
         tasks: task_rows,
+        questions,
+        options,
     }
+}
+
+/// The headings of the questions whose cards a window draws, and of
+/// every other.
+pub const ASKS: &str = "Asks";
+pub const ASKS_ELSEWHERE: &str = "Asks elsewhere";
+
+/// `ask`'s rows in its section, and the line each option starts on with
+/// its number: its `?`, the question cut at a word with `…`, and at the
+/// right the asker `by`, a link; under it its card as the conversation
+/// draws it (why, the options, what happens meanwhile), three columns
+/// in. Picked, the question is whole, wrapped if it must be, and
+/// reversed from its `?` to one column past it. `answered` here with a
+/// label, it folds to two rows: `✓`, the question and the asker, then
+/// `└ Answered · LABEL`.
+fn question_lines(
+    ask: &crate::asks::Ask,
+    by: &str,
+    width: usize,
+    picked: bool,
+    answered: Option<&str>,
+) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+    const INSET: &str = "   ";
+    let question = (ask.question.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let by = Span::raw(by.to_owned()).fg(Color::Blue);
+    // The question's room, its mark before it and two columns and the
+    // asker after.
+    let room = width.saturating_sub(INSET.width() + 2 + by.width());
+    let at_right = |mut line: Line<'static>, by: Span<'static>| {
+        let gap = width.saturating_sub(line.width() + by.width()).max(2);
+        line.spans.push(Span::raw(" ".repeat(gap)));
+        line.spans.push(by);
+        line
+    };
+    if let Some(label) = answered {
+        let state = crate::asks::State::Answered(label.to_owned());
+        let first = Line::from(vec![
+            Span::raw(" ✓ ").fg(Color::Green),
+            Span::raw(crate::transcript::cut(&question, room)),
+        ]);
+        let mut stands = vec![Span::raw(format!("{INSET}└ "))];
+        stands.extend(crate::asks::stands(ask, &state).unwrap_or_default());
+        return (vec![at_right(first, by), Line::from(stands)], Vec::new());
+    }
+    let mark = || Span::raw("?").bold().fg(Color::Yellow);
+    let mut out = match picked {
+        false => vec![at_right(
+            Line::from(vec![
+                Span::raw(" "),
+                mark(),
+                Span::raw(" "),
+                Span::raw(crate::transcript::cut(&question, room)),
+            ]),
+            by,
+        )],
+        // Whole, reversed as the pick is from its `?` to a column past
+        // the question; the asker after it on its first row.
+        true => {
+            let rows = crate::transcript::wrap(
+                Line::from(question),
+                room.saturating_sub(1).max(1) + 2,
+                Span::raw("? ").bold().fg(Color::Yellow),
+                Span::raw("  "),
+            );
+            let mut out: Vec<Line<'static>> = (rows.into_iter())
+                .map(|row| {
+                    let mut row = Line::from([vec![Span::raw(" ")], row.spans].concat());
+                    crate::list::pick(&mut row);
+                    row
+                })
+                .collect();
+            if let Some(first) = out.first_mut() {
+                *first = at_right(std::mem::take(first), by);
+            }
+            out
+        }
+    };
+    let card = crate::asks::card(
+        ask,
+        &crate::asks::State::Open,
+        false,
+        width.saturating_sub(INSET.width()),
+    );
+    let options = (card.options.iter().enumerate())
+        .map(|(n, at)| ((out.len() + at).saturating_sub(card.question.end), n + 1))
+        .collect();
+    out.extend(
+        card.rows[card.question.end..]
+            .iter()
+            .map(|row| Line::from([vec![Span::raw(INSET)], row.spans.clone()].concat())),
+    );
+    (out, options)
 }
 
 /// A task's row in `/status`: the mark of its most pressing agent `row`,
