@@ -1,8 +1,9 @@
 //! `agent login chatgpt`: Sign in with ChatGPT for the `chatgpt` provider
 //! (developers.openai.com/siwc, read 2026-10-20). It runs in this process,
 //! never the daemon's: the browser's callback reaches 127.0.0.1 on the
-//! machine with the browser. It writes `~/.agent/chatgpt.json`, which the
-//! daemon reads and refreshes from then on.
+//! machine with the browser. It writes `~/.agent/chatgpt.json`, or with
+//! `--as ACCOUNT` `~/.agent/chatgpt@ACCOUNT.json` for the provider instance
+//! `chatgpt@ACCOUNT`, which the daemon reads and refreshes from then on.
 use agent_runtime::provider::login::{self, PLAN_SCOPE, Saved};
 use agent_runtime::{Error, Result, fail_with};
 use aws_lc_rs::{digest, rand::SecureRandom, signature};
@@ -25,15 +26,27 @@ const WAIT: Duration = Duration::from_secs(600);
 const DEADLINE: Duration = Duration::from_secs(30);
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-/// `login chatgpt [--port N] [--pretty]`, as `cli::prepare` checked it.
+/// `login chatgpt [--as ACCOUNT] [--port N] [--pretty]`, as `cli::prepare`
+/// checked it.
 pub fn main(args: &[String]) -> Result<i32> {
     let mut port = PORT;
     let mut pretty = false;
+    let mut account = None;
     let mut providers = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--pretty" => pretty = true,
+            "--as" => {
+                let value = iter.next().map(String::as_str).unwrap_or_default();
+                if !crate::server::account_name(value) {
+                    return fail_with(
+                        "usage",
+                        "--as names the account: letters, digits, '.', '_' and '-'",
+                    );
+                }
+                account = Some(value.to_owned());
+            }
             "--port" => {
                 let value = iter.next().map(String::as_str).unwrap_or_default();
                 port = value
@@ -52,7 +65,7 @@ pub fn main(args: &[String]) -> Result<i32> {
     if providers != ["chatgpt"] {
         return fail_with("usage", "login needs a provider: chatgpt");
     }
-    let path = login::default_path()?;
+    let path = login::path(account.as_deref())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -62,14 +75,18 @@ pub fn main(args: &[String]) -> Result<i32> {
     runtime.block_on(retry_held());
     if pretty {
         let who = signed.email.as_deref().unwrap_or("your ChatGPT account");
+        let provider = match &account {
+            Some(account) => format!("chatgpt@{account}"),
+            None => "chatgpt".to_owned(),
+        };
         println!(
-            "Signed in as {who}; the chatgpt provider uses {}",
+            "Signed in as {who}; the {provider} provider uses {}",
             path.display()
         );
     } else {
         println!(
             "{}",
-            json!({"provider":"chatgpt","file":path,"email":signed.email,
+            json!({"provider":"chatgpt","account":account,"file":path,"email":signed.email,
                 "expires_at":signed.expires_at})
         );
     }

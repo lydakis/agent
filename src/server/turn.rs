@@ -4752,6 +4752,12 @@ impl Turn {
             record.cache_bot(),
             matches!(body, Body::Span(..)),
         );
+        // What ranks the provider's instances for this bot: its own cache's
+        // key, so its summaries go where its calls do.
+        let home = match body {
+            Body::Span(..) => self::cache_key(self.identity, record.cache_bot(), false),
+            _ => cache_key.clone(),
+        };
         // Replayed thinking a 400 may have come from, withheld from this
         // call's later attempts.
         let mut withheld = None;
@@ -4770,10 +4776,9 @@ impl Turn {
         let mut tool_calls = tool_calls;
         // A budget a failed attempt spent, said once its retry goes.
         let mut announce = None;
-        // The call's provider at standard speed, once a faster tier it asks
-        // for cools down; and whether this call fell back to it, which its
-        // later attempts keep, a park's resume among them.
-        let mut standard = None;
+        // Whether this call fell back to standard speed once a faster tier
+        // it asked for cooled down, which its later attempts keep, a park's
+        // resume among them.
         let mut slowed = std::mem::take(&mut accounting.call_standard);
         loop {
             // This attempt's own time runs from here: its notices, its
@@ -4818,13 +4823,30 @@ impl Turn {
                 Some((to, model)) => (to.as_ref(), model.as_str()),
                 None => (provider, model),
             };
+            // The provider's instance the bot's calls go to now, which
+            // clients hear of when it is not the one its last call went to.
+            let (picked, moved) = provider.instance(&self.bot, &home, model);
+            let provider = &*picked;
+            if let Some(moved) = moved {
+                self.hub
+                    .live(
+                        &self.bot,
+                        json!({"event":"instance_changed","bot":self.bot,"turn":turn,
+                            "durable":false,"from":moved.from,"to":moved.to,"error":moved.error}),
+                    )
+                    .await?;
+            }
             // A faster tier capacity refused lately is left alone until it
             // cools down, and a call that fell back stays at standard: it
             // goes at standard, the bot's speed kept.
             let cooled = (slowed && provider.speed_for(model).is_some())
                 || provider.cooling(model).is_some();
+            let standard;
             let provider = match cooled {
-                true => &*standard.get_or_insert_with(|| provider.at_standard()),
+                true => {
+                    standard = provider.at_standard();
+                    &standard
+                }
                 false => provider,
             };
             // The faster tier this attempt asks for, if any.
@@ -5117,6 +5139,13 @@ impl Turn {
                 slowed = true;
                 retry = json!({"speed":"standard","cooled":speed.name(),
                     "cooldown_ms":cooldown.as_millis() as u64});
+            } else if agent_runtime::provider::closes(&error.code)
+                && let Some(to) = provider.elsewhere(&home, model)
+            {
+                // The refusal closed this instance and another is open:
+                // the call goes there at once.
+                resend = true;
+                retry = json!({"instance": to});
             } else if let Body::Window(context) = body
                 && withheld.is_none()
                 && !(accounting.refilled && accounting.unproven.is_some())
@@ -5207,13 +5236,14 @@ impl Turn {
                     && error.code == "provider_http_400";
                 return Err(error);
             }
-            // A pool closed by a rate limit for a while is not this turn's to
-            // wait out with a live task and an active slot: park durably
-            // and let the service retry when the block lifts. The retry is
+            // A pool closed by a rate limit for a while, on every instance
+            // of the provider, is not this turn's to wait out with a live
+            // task and an active slot: park durably and let the service
+            // retry when the first block lifts. The retry is
             // announced now and counted only when dispatched. Its call-local
             // budget survives the park independently of cumulative totals.
             let pool = paced
-                .then(|| provider.blocked_for(model))
+                .then(|| provider.closed_for(model))
                 .flatten()
                 .filter(|block| *block >= MIN_PARK);
             // A rate limit holds the pool, as do clustered overloads; a lone
@@ -5604,11 +5634,13 @@ impl Turn {
                     outcome
                 }
                 // Codex's `web.run`, answered by the provider that serves
-                // the bot; it keeps the bot's searches under its cache key.
+                // the bot, on the instance its calls go to; it keeps the
+                // bot's searches under its cache key.
                 Ok(Prepared::WebSearch(commands)) => {
                     let session = cache_key(self.identity, record.cache_bot(), false);
                     let search = async {
                         provider
+                            .instance_for(&session, model)
                             .run_search(model, &session, &commands)
                             .await
                             .map(Outcome::text)

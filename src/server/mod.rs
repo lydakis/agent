@@ -1665,6 +1665,10 @@ pub struct ProviderSpec {
     /// The spec as given, by which a reload tells a binding it keeps.
     pub spec: String,
     pub name: String,
+    /// The account `NAME@ACCOUNT` names, one of the provider's instances:
+    /// an AWS profile on Bedrock, a login `agent login chatgpt --as ACCOUNT`
+    /// saved on `chatgpt`, a key variable anywhere else.
+    pub account: Option<String>,
     pub family: Family,
     pub url: String,
     pub key_env: Option<String>,
@@ -1677,13 +1681,35 @@ pub struct ProviderSpec {
     /// AWS credential chain.
     pub sigv4: bool,
 }
+/// Whether `name` may name an account: letters, digits, `.`, `_` and `-`,
+/// as AWS profiles, key variables and login files are named.
+pub(crate) fn account_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 impl ProviderSpec {
+    /// The instance's name: `NAME@ACCOUNT`, or `NAME` with no account.
+    pub fn instance(&self) -> String {
+        match &self.account {
+            Some(account) => format!("{}@{account}", self.name),
+            None => self.name.clone(),
+        }
+    }
     /// How calls reach the provider, as `ready.providers` reports it.
     pub fn transport(&self) -> &'static str {
         if self.socket { "websocket" } else { "http" }
     }
-    /// `NAME[=FAMILY[,URL[,KEY_ENV]]]`. Known names have defaults; the key
-    /// variable is read only when named here or implied by a default endpoint.
+    /// `NAME[@ACCOUNT][=FAMILY[,URL[,KEY_ENV]]]`. Known names have
+    /// defaults; the key variable is read only when named here or implied
+    /// by a default endpoint. Specs that share a name are instances of one
+    /// provider, each with the account `@ACCOUNT` names: an AWS profile on
+    /// Bedrock, which signs with that profile's keys alone and takes its
+    /// region where nothing in the environment names one; a login saved
+    /// with `agent login chatgpt --as ACCOUNT` on `chatgpt`; the variable
+    /// its key is read from on any other. Beside a `KEY_ENV`, the account
+    /// only names the instance, as for several Bedrock API keys.
     /// `chatgpt` at its default endpoint without a key variable spends the
     /// ChatGPT plan through `~/.agent/chatgpt.json`, as `agent login chatgpt`
     /// saved it; the login never goes to a caller-chosen URL.
@@ -1705,7 +1731,17 @@ impl ProviderSpec {
         env: &dyn Fn(&str) -> Option<String>,
         read: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self> {
-        let (name, rest) = spec.split_once('=').unwrap_or((spec, ""));
+        let (instance, rest) = spec.split_once('=').unwrap_or((spec, ""));
+        let (name, account) = match instance.split_once('@') {
+            Some((name, account)) if account_name(account) => (name, Some(account.to_owned())),
+            Some(_) => {
+                return Err(Error::with(
+                    "invalid_provider_spec",
+                    format!("{spec}: @ names an account: letters, digits, '.', '_' and '-'"),
+                ));
+            }
+            None => (instance, None),
+        };
         let mut fields = rest.split(',').filter(|s| !s.is_empty());
         let (family, url, key) = fields.next().map(|f| f.to_owned()).map_or_else(
             || (None, None, None),
@@ -1757,12 +1793,16 @@ impl ProviderSpec {
             _ => ("", "", None),
         };
         // A Bedrock API key is used when it is set, as Claude Code and
-        // Codex use it; otherwise the default endpoints sign with SigV4.
-        let default_key = default_key
-            .filter(|&key| key != BEDROCK_KEY || env(key).is_some_and(|v| !v.is_empty()));
+        // Codex use it; otherwise the default endpoints sign with SigV4, as
+        // a named profile always does.
+        let default_key = default_key.filter(|&key| {
+            key != BEDROCK_KEY || (account.is_none() && env(key).is_some_and(|v| !v.is_empty()))
+        });
         let default_url = if default_url.contains("{region}") && url.is_none() {
             use agent_runtime::provider::aws;
-            let region = aws::region(None, env, read).map_err(|reason| {
+            // A profile names the region when no key variable is named.
+            let profile = account.as_deref().filter(|_| key.is_none());
+            let region = aws::region(profile, env, read).map_err(|reason| {
                 Error::with("invalid_provider_spec", format!("{spec}: {reason}"))
             })?;
             let region = match (region, default_key) {
@@ -1794,6 +1834,7 @@ impl ProviderSpec {
             None if !default_url.is_empty() => default_url.to_owned(),
             None => return fail_with("invalid_provider_spec", spec),
         };
+        let named_key = key.is_some();
         let key_env = match key {
             Some(key) => Some(key),
             None if url == default_url => default_key.map(str::to_owned),
@@ -1819,10 +1860,18 @@ impl ProviderSpec {
                 format!("{spec}: Bedrock endpoints need https"),
             ));
         }
+        let chatgpt_login = name == "chatgpt" && key_env.is_none() && url == default_url;
+        // With no key variable named, the account is the profile, the login
+        // or the key variable; beside one, it only names the instance.
+        let key_env = match (&account, bedrock || chatgpt_login) {
+            (Some(account), false) if !named_key => Some(account.clone()),
+            _ => key_env,
+        };
         Ok(Self {
             spec: spec.to_owned(),
             sigv4: bedrock && key_env.is_none(),
-            chatgpt_login: name == "chatgpt" && key_env.is_none() && url == default_url,
+            chatgpt_login,
+            account,
             name: name.to_owned(),
             family,
             url,
@@ -3040,7 +3089,7 @@ struct Binder {
 impl Binder {
     /// The provider `spec` names and its binding as `ready.providers`
     /// reports it. SigV4 bindings made together share `aws_start`'s one
-    /// resolution of the AWS credential chain.
+    /// resolution of the AWS credential chain for each profile.
     async fn bind(
         &self,
         spec: &ProviderSpec,
@@ -3049,10 +3098,11 @@ impl Binder {
         let (transport, credentials) = (&self.transport, &self.credentials);
         let (key, login) = if spec.chatgpt_login {
             // Read off the run loop: a reload binds while bots run.
+            let account = spec.account.clone();
             let login = tokio::task::spawn_blocking(move || {
-                agent_runtime::provider::login::Login::open(
-                    &agent_runtime::provider::login::default_path()?,
-                )
+                agent_runtime::provider::login::Login::open(&agent_runtime::provider::login::path(
+                    account.as_deref(),
+                )?)
             })
             .await
             .map_err(|_| Error::new("provider_login_unavailable"))??;
@@ -3092,9 +3142,10 @@ impl Binder {
         if spec.sigv4 {
             let url = reqwest::Url::parse(&spec.url)
                 .map_err(|_| Error::with("invalid_provider_url", "the base URL does not parse"))?;
+            let profile = spec.account.as_deref();
             let (aws, unresolved) = agent_runtime::provider::aws::open(
                 &url,
-                None,
+                profile,
                 Some(credentials.clone()),
                 aws_start,
             )
@@ -3102,6 +3153,9 @@ impl Binder {
             .map_err(named)?;
             let mut signed = json!({"auth":"sigv4","region":aws.region(),
                 "credentials":aws.source()});
+            if let Some(profile) = profile {
+                signed["profile"] = json!(profile);
+            }
             // Keys the CLI cannot resolve yet leave this binding waiting on a
             // login, not the daemon: its calls resolve again when they run.
             // Its detail is clipped: every SigV4 binding carries the same
@@ -3131,6 +3185,31 @@ impl Binder {
         }
         Ok((provider, binding))
     }
+}
+
+/// Each instance of one provider name, bound: its name, provider and
+/// binding.
+type Instances = Vec<(String, Provider, Value)>;
+
+/// The provider a name binds over its instances, each bound by itself and
+/// named as its spec names it, in the order given, and its binding as
+/// `ready.providers` reports it: the first instance's, with every
+/// instance's under `instances` when there are several.
+fn over_instances(bound: Instances) -> Result<(Provider, Value)> {
+    let mut binding = bound.first().map(|(_, _, binding)| binding.clone());
+    if let (Some(Value::Object(first)), true) = (&mut binding, bound.len() > 1) {
+        let each: serde_json::Map<String, Value> = (bound.iter())
+            .map(|(name, _, binding)| (name.clone(), binding.clone()))
+            .collect();
+        first.insert("instances".into(), Value::Object(each));
+    }
+    let provider = Provider::over(
+        bound
+            .into_iter()
+            .map(|(name, provider, _)| (name, provider))
+            .collect(),
+    )?;
+    Ok((provider, binding.unwrap_or_default()))
 }
 
 /// Why a provider's calls fail: `env`, the key variable its spec names,
@@ -3211,12 +3290,22 @@ pub async fn run(config: Configuration) -> Result<()> {
         stall_timeout,
     };
     let mut bindings = serde_json::Map::new();
+    let mut named: Vec<(String, Instances)> = Vec::new();
     for spec in &config.providers {
         let (provider, binding) = binder.bind(spec, &aws_start).await?;
-        if providers.insert(spec.name.clone(), provider).is_some() {
-            return fail_with("duplicate_provider", spec.name.as_str());
+        let instance = spec.instance();
+        match named.iter_mut().find(|(name, _)| *name == spec.name) {
+            Some((_, bound)) if bound.iter().any(|(was, _, _)| *was == instance) => {
+                return fail_with("duplicate_provider", instance);
+            }
+            Some((_, bound)) => bound.push((instance, provider, binding)),
+            None => named.push((spec.name.clone(), vec![(instance, provider, binding)])),
         }
-        bindings.insert(spec.name.clone(), binding);
+    }
+    for (name, bound) in named {
+        let (provider, binding) = over_instances(bound)?;
+        providers.insert(name.clone(), provider);
+        bindings.insert(name, binding);
     }
     // Bindings own their keys now; release the shared startup result.
     drop(aws_start);
@@ -10361,6 +10450,59 @@ mod tests {
                 .err()
                 .unwrap();
             assert_eq!(error.code, "invalid_provider_spec");
+        }
+    }
+
+    /// `@ACCOUNT` names an instance's credential: an AWS profile on
+    /// Bedrock, which signs with it alone even beside a Bedrock API key and
+    /// takes its region; a saved login on `chatgpt`; a key variable on
+    /// any other. Beside a named key, it only names the instance.
+    #[test]
+    fn an_account_names_each_instances_credential() {
+        let env = |name: &str| (name == "AWS_BEARER_TOKEN_BEDROCK").then(|| "key".to_owned());
+        let read = |path: &str| {
+            (path == "/h/.aws/config").then(|| "[profile b]\nregion = us-west-2\n".to_owned())
+        };
+        let home = |name: &str| match name {
+            "HOME" => Some("/h".to_owned()),
+            name => env(name),
+        };
+        let parse = |spec: &str| ProviderSpec::parse_with(spec, &home, &read).unwrap();
+        let a = parse("bedrock@a");
+        assert_eq!(
+            (a.name.as_str(), a.account.as_deref()),
+            ("bedrock", Some("a"))
+        );
+        assert!(a.sigv4 && a.key_env.is_none());
+        assert_eq!(a.instance(), "bedrock@a");
+        assert!(a.url.contains(".us-east-1."));
+        assert!(
+            parse("bedrock-openai@b")
+                .url
+                .contains("bedrock-mantle.us-west-2.")
+        );
+        let signed =
+            parse("br@b=anthropic,https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic/v1");
+        assert!(signed.sigv4 && signed.url.contains(".eu-west-1."));
+        let plan = parse("chatgpt@work");
+        assert!(plan.chatgpt_login && plan.key_env.is_none());
+        assert_eq!(plan.account.as_deref(), Some("work"));
+        let keyed = parse("openai@OPENAI_KEY_2");
+        assert_eq!(keyed.key_env.as_deref(), Some("OPENAI_KEY_2"));
+        assert_eq!(keyed.url, "https://api.openai.com/v1");
+        let local = parse("local@LOCAL_KEY=responses,http://127.0.0.1:9/v1");
+        assert_eq!(local.key_env.as_deref(), Some("LOCAL_KEY"));
+        assert_eq!(parse("openai").account, None);
+        let api_key = parse(
+            "bedrock@b=anthropic,https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1,KEY_B",
+        );
+        assert_eq!(api_key.instance(), "bedrock@b");
+        assert!(!api_key.sigv4 && api_key.key_env.as_deref() == Some("KEY_B"));
+        let labeled = parse("openai@b=responses,https://api.openai.com/v1,OPENAI_API_KEY");
+        assert_eq!(labeled.key_env.as_deref(), Some("OPENAI_API_KEY"));
+        for spec in ["openai@", "openai@a b", "openai@a/b"] {
+            let error = ProviderSpec::parse_with(spec, &home, &read).err().unwrap();
+            assert_eq!(error.code, "invalid_provider_spec", "{spec}");
         }
     }
 
