@@ -1542,7 +1542,8 @@ fn as_read(event: &super::sources::Event, cut: bool) -> Value {
 /// A `follows` call's `test`: what the subscription `add` names
 /// would have heard of its sources' last 24 hours, as the lookout keeps
 /// them, and adding nothing. How many events it would hear, how many
-/// would steer, about how many notes they would be, with its digest or
+/// would steer, how many bytes they would add to its notes, measured as a
+/// note measures them, about how many notes they would be, with its digest or
 /// its sources', and the newest few as examples; for a source whose
 /// history kept whole starts later than the day, when. What `subscriber`
 /// said itself it does not hear, as live.
@@ -1615,7 +1616,7 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
         }
     }
     events.sort_by_key(|(event, _)| event.at_ms);
-    let (mut heard, mut steers, mut cut) = (0, 0, 0);
+    let (mut heard, mut steers, mut cut, mut note_bytes) = (0, 0, 0, 0);
     let mut times = Vec::new();
     let mut newest = Vec::new();
     for (event, was_cut) in &events {
@@ -1647,6 +1648,7 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
             due: false,
         };
         let bytes = super::sources::bytes(&heard);
+        note_bytes += bytes;
         let window = digest.map_or(0, |d| d.as_millis());
         times.push(Timed {
             at: event.at_ms,
@@ -1665,7 +1667,7 @@ fn preview(store: &Path, subscriber: &str, sub: &Sub) -> Value {
         })
         .collect();
     let mut tried = json!({"since": super::sources::clock(since), "events": events.len(),
-        "heard": heard, "steers": steers,
+        "heard": heard, "steers": steers, "bytes": note_bytes,
         // One that lasts so many notes ends after them.
         "notes": notes(&times).min(sub.runs.map_or(usize::MAX, |runs| runs as usize))});
     if !kept_from.is_empty() {
@@ -2621,6 +2623,54 @@ mod tests {
             json!({"ci": format!("{kept_from} (2,000 events)")})
         );
         assert_eq!(both["events"], 2_003);
+        let _ = std::fs::remove_dir_all(&sources_dir);
+    }
+
+    /// A test says how many bytes what it heard would add to notes, as a
+    /// note measures each event: an event without text, printed whole as
+    /// its JSON, weighs what that JSON does.
+    #[test]
+    fn a_test_says_the_bytes_its_events_would_add_to_notes() {
+        let store = std::env::temp_dir().join(format!("subs-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(dir(&store));
+        let sources_dir = super::super::beside(&store, ".sources");
+        let now = super::super::epoch_ms() as u64;
+        let data = "x".repeat(4000);
+        for (source, text) in [
+            ("ci", "build failed".to_owned()),
+            ("mcp", json!({"event": "changed", "data": data}).to_string()),
+        ] {
+            let file = super::super::sources::recent_file(&sources_dir, source);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let lines: Vec<String> = [now - 2_000, now - 1_000]
+                .iter()
+                .map(|at| {
+                    json!({"source": source, "text": text, "at_ms": at, "seq": 0,
+                        "fields": {"text": text}})
+                    .to_string()
+                })
+                .collect();
+            std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+            let since = now as u128 - super::super::sources::RECENT_SPAN.as_millis();
+            let lines: usize = (super::super::sources::recent(&store, source, since).events)
+                .into_iter()
+                .map(|(event, _)| {
+                    let heard = super::super::sources::Heard {
+                        event,
+                        subs: vec!["t".into()],
+                        order: 0,
+                        due: false,
+                    };
+                    super::super::sources::line(&heard).len() + 1
+                })
+                .sum();
+            let add = json!({"name": "t", "sources": [source]});
+            let names = [source.to_owned()];
+            let said = tried(&store, "shop.lead", &add, &names).unwrap();
+            assert_eq!(said["test"]["bytes"], lines, "{said}");
+            assert!(lines > 2 * text.len(), "{lines}");
+        }
+        let _ = std::fs::remove_dir_all(dir(&store));
         let _ = std::fs::remove_dir_all(&sources_dir);
     }
 
