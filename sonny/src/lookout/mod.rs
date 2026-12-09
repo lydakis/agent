@@ -53,9 +53,9 @@ pub(crate) const REREAD: Duration = Duration::from_secs(15);
 /// How long the daemon may be unreachable before the lookout exits: a
 /// client starts another with the next daemon.
 const GONE_AFTER: Duration = Duration::from_secs(30);
-/// How many events wait for a subscriber unless `sonny.lookout_waiting`
-/// says: kept on disk with what it is told, past them newer ones are not
-/// kept, and its next note says so.
+/// How many events wait for each of a subscriber's follows unless
+/// `sonny.lookout_waiting` says: kept on disk with what it is told, past
+/// them that follow's newer ones are not kept, and its next note says so.
 const WAITING: usize = 1024;
 
 /// The origin every note of the lookout's goes with: the daemon says
@@ -3014,9 +3014,13 @@ struct Lookout {
     sampled: Vec<sources::Event>,
     /// What the subscriber is to hear, oldest first.
     heard: Vec<sources::Heard>,
-    /// How many of those wait at most (`sonny.lookout_waiting`), 0 for no
-    /// limit.
+    /// How many of those wait at most for each follow
+    /// (`sonny.lookout_waiting`), 0 for no limit.
     waiting: usize,
+    /// How many of `heard` each follow hears, counted once `heard` holds
+    /// `waiting` and kept as events come; none again once `heard` changes
+    /// otherwise, till it is needed.
+    per_follow: Option<HashMap<String, usize>>,
     /// What came past them, not kept, for the next note to say.
     unkept: Unkept,
     /// What the note on its way says was not kept, until the daemon takes it.
@@ -3099,6 +3103,7 @@ impl Lookout {
             sampled: Vec::new(),
             heard: Vec::new(),
             waiting: WAITING,
+            per_follow: None,
             unkept: Unkept::default(),
             unkept_sent: Unkept::default(),
             told_sources: HashMap::new(),
@@ -3654,23 +3659,45 @@ impl Lookout {
             event.steer = true;
             event.steer_by = Some(sub.name.clone());
         }
-        // Full: a newer event is not kept, and the next note says so. One
-        // that steers takes the place of the newest that does not.
+        // Every follow that hears it full: a newer event is not kept, and
+        // the next note says so. One that steers takes the place of the
+        // newest of those follows' that does not. Fewer waiting in all than
+        // one follow may hold leaves every follow room.
         if self.waiting > 0 && self.heard.len() >= self.waiting {
-            let newest = (self.heard.iter()).rposition(|heard| !heard.event.steer);
-            let dropped = match (event.steer, newest) {
-                (true, Some(at)) => self.heard.remove(at).event,
-                _ => event.clone(),
-            };
-            let at_ms = epoch_ms();
-            self.unkept.add(&dropped.source, at_ms as u64);
-            self.write(
-                &json!({"at_ms": at_ms, "lead": self.lead, "source": dropped.source,
-                "id": dropped.id, "skipped": "more waiting than sonny.lookout_waiting"}),
-            );
-            self.keep();
-            if !(event.steer && newest.is_some()) {
-                return;
+            let per_follow = (self.per_follow).get_or_insert_with(|| {
+                let mut counts = HashMap::new();
+                for name in self.heard.iter().flat_map(|heard| &heard.subs) {
+                    *counts.entry(name.clone()).or_default() += 1;
+                }
+                counts
+            });
+            let full = |name: &String| per_follow.get(name).is_some_and(|n| *n >= self.waiting);
+            if subs.iter().all(full) {
+                let newest = (self.heard.iter()).rposition(|heard| {
+                    !heard.event.steer && heard.subs.iter().any(|name| subs.contains(name))
+                });
+                let dropped = match (event.steer, newest) {
+                    (true, Some(at)) => {
+                        self.per_follow = None;
+                        self.heard.remove(at).event
+                    }
+                    _ => event.clone(),
+                };
+                let at_ms = epoch_ms();
+                self.unkept.add(&dropped.source, at_ms as u64);
+                self.write(
+                    &json!({"at_ms": at_ms, "lead": self.lead, "source": dropped.source,
+                    "id": dropped.id, "skipped": "more waiting than sonny.lookout_waiting"}),
+                );
+                self.keep();
+                if !(event.steer && newest.is_some()) {
+                    return;
+                }
+            }
+        }
+        if let Some(per_follow) = &mut self.per_follow {
+            for name in &subs {
+                *per_follow.entry(name.clone()).or_default() += 1;
             }
         }
         // A task's events in the order they happened, though their reads
@@ -3844,6 +3871,7 @@ impl Lookout {
         rest.extend(held);
         rest.sort_unstable_by_key(|(place, _)| *place);
         self.heard = rest.into_iter().map(|(_, heard)| heard).collect();
+        self.per_follow = None;
         // What did not fit is told with it, and again if it is refused.
         self.unkept_sent = std::mem::take(&mut self.unkept);
         let unkept = self.unkept_sent.line(self.waiting, epoch_ms() as u64);
@@ -3918,6 +3946,7 @@ impl Lookout {
                 }
                 back.append(&mut self.heard);
                 self.heard = back;
+                self.per_follow = None;
                 self.unkept.merge(std::mem::take(&mut self.unkept_sent));
                 self.write(&json!({"at_ms": epoch_ms(), "lead": self.lead, "unquoted": code}));
             }
@@ -3928,6 +3957,7 @@ impl Lookout {
                 let mut back = sent;
                 back.append(&mut self.heard);
                 self.heard = back;
+                self.per_follow = None;
                 self.unkept.merge(std::mem::take(&mut self.unkept_sent));
                 self.write(&json!({"at_ms": epoch_ms(), "lead": self.lead, "wake_failed": code}));
                 self.refused = Some(now);
@@ -4049,6 +4079,7 @@ impl Lookout {
             self.sourced(false);
             sent.append(&mut self.heard);
             self.heard = sent;
+            self.per_follow = None;
             self.unkept.merge(std::mem::take(&mut self.unkept_sent));
         }
     }
@@ -4119,6 +4150,7 @@ impl Lookout {
         let mut heard = std::mem::take(&mut self.heard);
         rehear(&mut heard, self);
         self.heard = heard;
+        self.per_follow = None;
         let mut resend = std::mem::take(&mut self.resend);
         rehear(&mut resend, self);
         self.resend = resend;
@@ -7869,7 +7901,7 @@ mod tests {
     fn a_quiet_alert_is_not_kept_past_what_may_wait() {
         let mut lookout = lookout();
         let mut held = hears("held");
-        held.sources = vec!["ci".into()];
+        held.sources = vec!["ci".into(), "slack".into()];
         held.quiet = Some("15m".into());
         let mut chat = hears("chat");
         chat.sources = vec!["slack".into()];
@@ -8848,6 +8880,65 @@ mod tests {
         let urgent = got.recv().await.unwrap();
         assert_eq!(urgent["delivery"], "steer");
         assert!(urgent["prompt"].as_str().unwrap().contains("down"));
+    }
+
+    /// A follow a digest holds past `lookout_waiting` loses only its own
+    /// newest events: another follow's are all kept and told, and a steer
+    /// takes the place of the full follow's newest plain one.
+    #[tokio::test]
+    async fn a_full_follow_crowds_out_none_of_the_others() {
+        let (client, mut got) = submits().await;
+        let mut lookout = lookout();
+        lookout.live = true;
+        lookout.lead_id = Some(1);
+        let mut chat = hears("chat");
+        chat.digest = Some("1h".into());
+        let mut eng = hears("eng");
+        eng.sources = vec!["ci".into()];
+        lookout.subs = vec![chat, eng];
+        lookout.told_subs.insert("chat".into(), Instant::now());
+        lookout.waiting = 4;
+        for n in 1..=6 {
+            lookout.heard_from(&slack(&format!("s{n}"), false));
+        }
+        lookout.heard_from(&slack("down: prod", true));
+        for n in 1..=4 {
+            let ci = sources::Event {
+                source: "ci".into(),
+                ..slack(&format!("c{n}"), false)
+            };
+            lookout.heard_from(&ci);
+        }
+        let texts: Vec<&str> = (lookout.heard.iter())
+            .map(|heard| heard.event.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            ["s1", "s2", "s3", "down: prod", "c1", "c2", "c3", "c4"]
+        );
+        assert_eq!(lookout.unkept.count, 3);
+        assert_eq!(lookout.unkept.sources, ["slack".to_owned()].into());
+        // What is ready goes; what the digest holds waits for it.
+        wake(&mut lookout, &client).await;
+        let prompt = told(got.recv().await.unwrap()["prompt"].as_str().unwrap());
+        for text in ["down: prod", "c1", "c4"] {
+            assert!(prompt.contains(&format!("\n{text}\n")), "{prompt}");
+        }
+        assert!(!prompt.contains("\ns1\n"), "{prompt}");
+        assert!(
+            prompt.contains("3 more events from slack came less than a minute ago"),
+            "{prompt}"
+        );
+        let texts: Vec<&str> = (lookout.heard.iter())
+            .map(|heard| heard.event.text.as_str())
+            .collect();
+        assert_eq!(texts, ["s1", "s2", "s3"]);
+        // The full follow has room again once what it held is told, and
+        // only then.
+        lookout.heard_from(&slack("s7", false));
+        assert_eq!(lookout.heard.len(), 4);
+        lookout.heard_from(&slack("s8", false));
+        assert_eq!((lookout.heard.len(), lookout.unkept.count), (4, 1));
     }
 
     #[tokio::test]
