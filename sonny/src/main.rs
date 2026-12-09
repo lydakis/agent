@@ -7569,6 +7569,9 @@ struct App {
     /// at the start and its events since: closed by itself, its lead or
     /// the person, until a turn of its opens it again.
     own_closed: bool,
+    /// An ask of its own put where it was not drawn, as a backfill of the
+    /// store's relations writes one: its questions read again.
+    own_asks_unread: bool,
     /// Its own questions left the pins for its being closed, until a turn
     /// of its opens it again.
     closed_unpinned: bool,
@@ -9998,6 +10001,7 @@ impl App {
             hub_asks: 0,
             follows: Follows::default(),
             own_closed: resolved::closed(record),
+            own_asks_unread: false,
             closed_unpinned: false,
             kept: Kept::default(),
             task_needs: Default::default(),
@@ -10737,6 +10741,7 @@ impl App {
             self.raise_approvals().await;
             self.voice_tell();
             self.recheck_task_answers().await;
+            self.reread_own_asks().await;
             self.settle_task_asks().await;
             self.count_agents().await;
             changed |= self.pins_tick();
@@ -15138,22 +15143,40 @@ impl App {
             self.unpaired = unpaired;
         }
         if let Some((read, settled)) = asks {
-            let mut changed = false;
-            for (node, call, state) in settled {
-                if let Some(id) = self.own_ask(node, &call) {
-                    self.settle(&id, state);
-                    changed = true;
-                }
-            }
-            if changed {
-                self.settle_asks();
-            }
-            for ask in read.seen.asks {
-                self.pin_open(ask);
-            }
+            self.take_asks(read, settled);
         }
         if every {
             self.recheck_reactions().await;
+        }
+    }
+
+    /// Its own questions as the store's relations say: the cards it drew
+    /// of those `settled` settled where they stand, the open ones pinned.
+    fn take_asks(&mut self, read: needs::Read, settled: needs::Settled) {
+        let mut changed = false;
+        for (node, call, state) in settled {
+            if let Some(id) = self.own_ask(node, &call) {
+                self.settle(&id, state);
+                changed = true;
+            }
+        }
+        if changed {
+            self.settle_asks();
+        }
+        for ask in read.seen.asks {
+            self.pin_open(ask);
+        }
+    }
+
+    /// Its own questions read again, once an ask it did not draw was put
+    /// ([`App::related`]).
+    async fn reread_own_asks(&mut self) {
+        if !std::mem::take(&mut self.own_asks_unread) || self.options.side.is_some() {
+            return;
+        }
+        match needs::scan_whole(&self.client, &self.bot).await {
+            Some((read, settled)) => self.take_asks(read, settled),
+            None => self.own_asks_unread = true,
         }
     }
 
@@ -23551,11 +23574,19 @@ impl App {
         if let Some(node) = self.reactions.read(relation) {
             self.redraw_reactions(node);
         }
-        let (Some(state), Some(node), Some(call)) = (
-            asks::state_of(relation),
-            relation["node"].as_i64(),
-            relation["call_id"].as_str(),
-        ) else {
+        let (Some(node), Some(call)) = (relation["node"].as_i64(), relation["call_id"].as_str())
+        else {
+            return;
+        };
+        // An ask put that this window did not draw, as a backfill puts
+        // one asked before relations were kept: read with the rest.
+        if relation["kind"] == asks::OPENED {
+            if self.own_ask(node, call).is_none() {
+                self.own_asks_unread = true;
+            }
+            return;
+        }
+        let Some(state) = asks::state_of(relation) else {
             return;
         };
         if let Some(id) = self.own_ask(node, call) {
@@ -47297,6 +47328,64 @@ mod tests {
         let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(pinned, ["ask:1/c1", "ask:301/c2"]);
         assert_eq!(app.asks[0].node, Some(3));
+    }
+
+    /// A question put after the window drew, as a backfill puts one asked
+    /// before relations were kept, is read and pinned with the rest.
+    #[tokio::test]
+    async fn an_own_question_put_after_attach_is_read_and_pinned() {
+        let said = |text: String| {
+            json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": text}]})
+        };
+        let ask = |call: &str, question: &str| {
+            json!({"type": "function_call", "name": asks::TOOL, "call_id": call,
+                "arguments": two_options(question).to_string()})
+        };
+        let taken = |call: &str| json!({"type": "function_call_output", "call_id": call, "output": "{\"asked\": true}"});
+        let mut history: Vec<(i64, i64, Value)> =
+            vec![(1, 1, ask("c1", "Ship it?")), (2, 1, taken("c1"))];
+        history.extend((3..=300).map(|node| (node, node, said(format!("worked on {node}")))));
+        history.extend([(301, 301, ask("c2", "Merge it?")), (302, 301, taken("c2"))]);
+        history.reverse();
+        let backfilled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let put = backfilled.clone();
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") if asked["min_node"].is_null() => {
+                let from = asked["from"].as_i64().unwrap_or(i64::MAX);
+                let limit = asked["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                let older: Vec<&(i64, i64, Value)> = (history.iter())
+                    .filter(|(node, ..)| *node <= from)
+                    .collect();
+                let nodes: Vec<Value> = (older.iter().take(limit))
+                    .map(|(node, turn, _)| json!({"node": node, "turn": turn}))
+                    .collect();
+                json!({"nodes": nodes, "next_from": older.get(limit).map(|(node, ..)| node)})
+            }
+            // The first question's relation not written until the backfill.
+            Some("relations") if !put.load(std::sync::atomic::Ordering::SeqCst) => {
+                let mut read = history_read(&history, asked).unwrap();
+                let listed = read["relations"].as_array_mut().unwrap();
+                listed.retain(|relation| relation["call_id"] != "c1");
+                read
+            }
+            _ => history_read(&history, asked).unwrap_or_else(|| json!({})),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        app.history().await;
+        let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
+        assert_eq!(pinned, ["ask:301/c2"]);
+        // One drawn says nothing new; one not drawn is read with the rest.
+        app.related(&json!({"kind": asks::OPENED, "node": 301, "call_id": "c2", "at": 301}));
+        assert!(!app.own_asks_unread);
+        backfilled.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.related(&json!({"kind": asks::OPENED, "node": 1, "call_id": "c1", "at": 1}));
+        app.reread_own_asks().await;
+        let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
+        assert_eq!(pinned, ["ask:1/c1", "ask:301/c2"]);
+        assert!(!app.own_asks_unread);
     }
 
     /// A turn `/problems` names, of this window's own agent, is brought

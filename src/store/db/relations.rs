@@ -759,7 +759,7 @@ impl Database {
             if readers.is_empty() {
                 continue;
             }
-            if looked == limit || bytes > room {
+            if looked == limit {
                 next = last;
                 break;
             }
@@ -768,6 +768,9 @@ impl Database {
             let id = relation["id"].as_i64().unwrap_or_default();
             let at = relation["at"].as_i64().unwrap_or_default();
             let node = relation["node"].as_i64().unwrap_or_default();
+            // Each reader's copy, the page ending before them where they
+            // would take it past its room.
+            let (mut copies, mut size) = (Vec::new(), 0);
             for reader in readers.iter().filter(|reader| id <= reader.upto) {
                 let seen = match held.get(&(reader.head, at)) {
                     Some(&seen) => seen,
@@ -791,9 +794,15 @@ impl Database {
                 let mut relation = relation.clone();
                 relation["node"] = json!(entry);
                 relation["bot"] = json!(reader.name);
-                bytes += crate::output::encoded_len(&relation)? + 1;
-                relations.push(relation);
+                size += crate::output::encoded_len(&relation)? + 1;
+                copies.push(relation);
             }
+            if !relations.is_empty() && bytes + size > room {
+                next = last;
+                break;
+            }
+            bytes += size;
+            relations.append(&mut copies);
             last = Some(id);
         }
         drop(rows);
