@@ -11126,7 +11126,7 @@ impl App {
         } = opened;
         // What was sent and still waits, wherever it was sent from.
         if let Some((waiting, prompts)) = waiting {
-            self.restaged(waiting, prompts);
+            self.restaged(waiting, prompts, &HashMap::new());
         }
         // A turn already running: its clock, and any call it waits on.
         if let Some(page) = began {
@@ -12264,6 +12264,7 @@ impl App {
                         after: self.seen_node.max(self.options.side.unwrap_or(0)),
                         running: self.running.as_ref().map(|r| r.turn),
                         staged: self.staged.iter().map(|(message, _)| *message).collect(),
+                        in_line: self.held_in_line(),
                         reviews: approvals::reviews(self.mode).then(|| self.model.clone()),
                     };
                     let woken = self.woken.clone();
@@ -12330,6 +12331,7 @@ impl App {
             caught,
             history,
             waiting,
+            left,
             ended,
             began,
             approvals,
@@ -12361,7 +12363,7 @@ impl App {
             self.draw_since(history).await;
         }
         if let Some((waiting, prompts)) = waiting {
-            self.restaged(waiting, prompts);
+            self.restaged(waiting, prompts, &left);
         }
         let now = record["running_turn"].as_i64();
         // A turn that ended while away ends here as its event would have.
@@ -15711,13 +15713,19 @@ impl App {
     async fn restage(&mut self) {
         let staged: std::collections::HashSet<i64> = self.staged.iter().map(|(m, _)| *m).collect();
         if let Some((waiting, prompts)) = read_waiting(&self.client, &self.bot, &staged).await {
-            self.restaged(waiting, prompts);
+            self.restaged(waiting, prompts, &HashMap::new());
         }
     }
 
-    /// [`App::restage`] with what waits read, and the prompts of the
-    /// person's messages among them not staged here.
-    fn restaged(&mut self, waiting: Vec<Value>, mut prompts: HashMap<i64, String>) {
+    /// [`App::restage`] with what waits read, the prompts of the person's
+    /// messages among them not staged here, and the rows of the answers
+    /// held in line that are gone from it (`left`).
+    fn restaged(
+        &mut self,
+        waiting: Vec<Value>,
+        mut prompts: HashMap<i64, String>,
+        left: &HashMap<i64, Value>,
+    ) {
         // What waits for a turn of its own, as the daemon has it now: one
         // taken or ended while this window was away is gone from it.
         self.in_line = (waiting.iter())
@@ -15730,18 +15738,27 @@ impl App {
             self.in_line_since.get_or_insert_with(Instant::now);
         }
         // The person's answers among them, as the line has them now: one
-        // gone while this window was away leaves its question to its
-        // history, one new to it answers its question, not read yet.
+        // new to it answers its question, not read yet. One gone while
+        // this window was away is settled by its own row alone: taken in,
+        // its question is answered; ended unread, open again; its row not
+        // read, it still waits as far as this window knows.
         let answers: Vec<asks::InLine> = (waiting.iter())
             .filter(|row| matches!(row["status"].as_str(), Some("queued" | "ready")))
             .filter_map(|row| asks::InLine::of(row["message"].as_i64()?, &row["relates_to"]))
             .collect();
-        let gone: Vec<i64> = (self.answers_in_line.iter())
-            .map(|answer| answer.message)
-            .filter(|message| !answers.iter().any(|answer| answer.message == *message))
-            .collect();
-        for message in gone {
-            self.answer_left_line(message, false);
+        for message in self.held_in_line() {
+            match left.get(&message) {
+                Some(row) if asks::undelivered(row) => self.answer_left_line(message, false),
+                Some(row)
+                    if !matches!(
+                        row["status"].as_str(),
+                        Some("queued" | "ready" | "attached")
+                    ) =>
+                {
+                    self.answer_left_line(message, true)
+                }
+                _ => {}
+            }
         }
         for answer in answers {
             if !self.answers_in_line.contains(&answer) {
@@ -22738,7 +22755,9 @@ impl App {
             };
             if asks::undelivered(&row) {
                 let answer = self.task_answers.remove(at);
-                // Taken back unread, it answered nothing: not kept here.
+                // Taken back unread, it answered nothing: not kept here,
+                // and its question open again once listed.
+                self.settled.remove(&answer.key);
                 if let Err(error) = self.answered.forget(&answer.key) {
                     self.notice = Some(error);
                 }
@@ -23658,6 +23677,18 @@ impl App {
         heard.chain(sent).collect()
     }
 
+    /// The person's answers this window holds as waiting in its agent's
+    /// line: heard there, or sent from here.
+    fn held_in_line(&self) -> Vec<i64> {
+        let mut held: Vec<i64> = (self.answers_in_line.iter())
+            .map(|answer| answer.message)
+            .chain(self.sent_in_line.keys().copied())
+            .collect();
+        held.sort_unstable();
+        held.dedup();
+        held
+    }
+
     /// An answer of the person's that waits in this agent's line: its
     /// question answered, not read yet.
     fn answer_in_line(&mut self, answer: asks::InLine) {
@@ -23856,7 +23887,9 @@ impl App {
             let key = ask.key();
             let known = (self.asks.iter().chain(&self.unpinned)).any(|have| have.key() == key)
                 || self.task_answers.iter().any(|answer| answer.key == key);
-            if !known {
+            // The person's answer, once read, is final: whatever lists the
+            // question again, it stays answered.
+            if !known && !matches!(self.settled.get(&key), Some(asks::State::Answered(_))) {
                 // Pinned again, as an answer taken back unread: open anew.
                 self.settled.remove(&key);
                 // The task asking is there: its name opens it at once.
@@ -29105,6 +29138,8 @@ struct Reattaching {
     running: Option<i64>,
     /// The messages it has staged.
     staged: std::collections::HashSet<i64>,
+    /// The person's answers it holds as waiting in the line.
+    in_line: Vec<i64>,
     /// The model the approver serving `auto` reviews with, when it serves.
     reviews: Option<String>,
 }
@@ -29124,6 +29159,8 @@ struct Reattached {
     history: Option<History>,
     /// What waits for a turn of its own, and the person's prompts in it.
     waiting: Option<(Vec<Value>, HashMap<i64, String>)>,
+    /// The rows of the answers it held in line that left it while away.
+    left: HashMap<i64, Value>,
     /// The row of the turn it was following, ended while away, with its
     /// handle's error.
     ended: Option<Value>,
@@ -29150,6 +29187,20 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         .map_err(|e| e.to_string())?;
     let history = read_conversation(&client, &asked.bot, asked.after, asked.after > 0).await;
     let waiting = read_waiting(&client, &asked.bot, &asked.staged).await;
+    // Each answer held in line that is gone from it says, by its own row,
+    // whether a turn took it in or it ended unread.
+    let mut left = HashMap::new();
+    if let Some((rows, _)) = &waiting {
+        for &message in &asked.in_line {
+            if !rows
+                .iter()
+                .any(|row| row["message"].as_i64() == Some(message))
+                && let Some(row) = message_row(&client, &asked.bot, message).await
+            {
+                left.insert(message, row);
+            }
+        }
+    }
     let now = record["running_turn"].as_i64();
     let ended = match asked.running.filter(|turn| now != Some(*turn)) {
         // A turn's row has no error; its handle's answer does.
@@ -29184,6 +29235,7 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         caught,
         history,
         waiting,
+        left,
         ended,
         began,
         approvals,
@@ -36821,6 +36873,7 @@ mod tests {
                 caught: Caught::default(),
                 history: None,
                 waiting: None,
+                left: HashMap::new(),
                 ended: None,
                 began: None,
                 approvals: None,
@@ -43704,6 +43757,40 @@ mod tests {
         );
     }
 
+    /// A task's question the person's answer was read for stays answered
+    /// in its lead's window, however late a read lists it open again: the
+    /// daemon takes one answer to an ask, so only an answer still in line
+    /// can come back unread.
+    #[tokio::test]
+    async fn a_tasks_question_answered_stays_so_when_listed_open_again() {
+        let client = daemon_answering(|_| json!({})).await;
+        let (_, events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut fleet = Fleet::in_memory(client.clone(), events, "calc", "calc.lead");
+        fleet.lineage.insert("calc.ask".into());
+        let mut ask = asks::call("ask:2/q1", &ship_it()).unwrap();
+        ask.node = Some(7);
+        fleet.needs.asked("calc.ask", vec![ask.clone()]);
+        let mut app = app(client);
+        app.bot = "calc.lead".into();
+        app.fleet = Some(fleet);
+        app.pin_task_asks();
+        assert_eq!(app.asks.len(), 1);
+        let key = app.asks[0].key();
+        app.settle(&key, asks::State::Answered("Now".into()));
+        assert!(app.asks.is_empty());
+        let fleet = app.fleet.as_mut().unwrap();
+        fleet.needs.asked("calc.ask", Vec::new());
+        app.pin_task_asks();
+        let fleet = app.fleet.as_mut().unwrap();
+        fleet.needs.asked("calc.ask", vec![ask]);
+        app.pin_task_asks();
+        assert!(app.asks.is_empty(), "not pinned again");
+        assert_eq!(
+            app.settled.get(&key),
+            Some(&asks::State::Answered("Now".into()))
+        );
+    }
+
     /// A task's question shows in its lead's window too, by whose it is,
     /// and the person's pick there answers the task's own ask: sent to the
     /// task once, as its own window would send it, and pinned no more.
@@ -43822,15 +43909,22 @@ mod tests {
         assert!(app.asks.is_empty());
         assert_eq!(app.task_answers.len(), 1);
         app.task_answers.clear();
-        // Read late, an older question goes where it was asked, before the
-        // lead's own newer one, which keeps the focus.
-        let own = asks::call(&asks::id(5, "c9"), &json!({"question": "Tag it?"})).unwrap();
-        app.asks = vec![own];
+        // Answered, it is not pinned again, however late a read lists it.
         let fleet = app.fleet.as_mut().unwrap();
         fleet.needs.asked("calc.ask", vec![ask.clone()]);
         app.pin_task_asks();
+        assert!(app.asks.is_empty());
+        // Read late, an older question goes where it was asked, before the
+        // lead's own newer one, which keeps the focus.
+        let mut late = ask.clone();
+        late.id = asks::id(2, "q2");
+        let own = asks::call(&asks::id(5, "c9"), &json!({"question": "Tag it?"})).unwrap();
+        app.asks = vec![own];
+        let fleet = app.fleet.as_mut().unwrap();
+        fleet.needs.asked("calc.ask", vec![late]);
+        app.pin_task_asks();
         let order: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
-        assert_eq!(order, ["ask:2/q1", "ask:5/c9"]);
+        assert_eq!(order, ["ask:2/q2", "ask:5/c9"]);
         assert_eq!(app.asking().map(|ask| ask.id.as_str()), Some("ask:5/c9"));
         // The one in focus answered, the composer shows the task's; an
         // older one read after leaves it there.
@@ -43842,7 +43936,7 @@ mod tests {
         fleet.needs.asked("calc.fork", Vec::from_iter(older));
         app.pin_task_asks();
         let order: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
-        assert_eq!(order, ["ask:1/q0", "ask:2/q1"]);
+        assert_eq!(order, ["ask:1/q0", "ask:2/q2"]);
         let whose = |ask: Option<&asks::Ask>| ask.and_then(|ask| ask.task.clone()).unwrap().bot;
         assert_eq!(whose(app.asking()), "calc.ask");
         // A fork asks under its source's id: each is pinned, and each
@@ -43851,7 +43945,7 @@ mod tests {
         fleet.needs.asked("calc.fork", vec![ask]);
         app.pin_task_asks();
         let pinned: Vec<String> = app.asks.iter().map(asks::Ask::key).collect();
-        assert_eq!(pinned, ["@calc.ask/ask:2/q1", "@calc.fork/ask:2/q1"]);
+        assert_eq!(pinned, ["@calc.ask/ask:2/q2", "@calc.fork/ask:2/q1"]);
         app.press("answer/0/@calc.fork/ask:2/q1").await;
         app.beside_done().await;
         let to = sent.lock().unwrap().last().cloned().unwrap();
@@ -44487,10 +44581,12 @@ mod tests {
 
     /// A window reopened, or back from a lost connection, reads its
     /// agent's line afresh: an answer that came while it was away reads
-    /// answered, not read yet; one gone meanwhile leaves the question to
-    /// its history.
+    /// answered, not read yet. One gone meanwhile is settled by its own
+    /// row alone: ended unread, its question is open again; taken in, it
+    /// is answered; its row not read, it still waits. Being gone from the
+    /// line says neither.
     #[tokio::test]
-    async fn a_window_back_reads_answers_waiting_in_line_afresh() {
+    async fn a_window_back_settles_answers_gone_from_the_line_by_their_rows() {
         let history = asked_history(false, false);
         let client = daemon_answering(move |asked| {
             history_read(&history, asked).unwrap_or_else(|| json!({}))
@@ -44509,17 +44605,40 @@ mod tests {
                 .get(&ask.key())
                 .map(|(_, ask, _)| app.card_state(ask))
         };
-        let answer = json!({"message": 30, "status": "queued", "delivery": "queue",
-            "relates_to": {"kind": "answer", "target": {"node": 16, "call_id": "c1"},
-                "body": {"words": "Now"}}});
-        app.restaged(vec![answer.clone()], HashMap::new());
+        let answer = |message: i64| {
+            json!({"message": message, "status": "queued", "delivery": "queue",
+                "relates_to": {"kind": "answer", "target": {"node": 16, "call_id": "c1"},
+                    "body": {"words": "Now"}}})
+        };
+        let none = HashMap::new();
+        app.restaged(vec![answer(30)], HashMap::new(), &none);
         assert_eq!(state(&app), Some(asks::State::InLine("Now".into())));
         assert!(!pinned(&app), "nothing for the composer to answer");
-        app.restaged(vec![answer], HashMap::new());
+        app.restaged(vec![answer(30)], HashMap::new(), &none);
         assert_eq!(app.answers_in_line.len(), 1, "read again, kept once");
-        app.restaged(Vec::new(), HashMap::new());
+        assert_eq!(app.held_in_line(), [30]);
+        let withdrawn = json!({"message": 30, "status": "withdrawn", "turn": null});
+        app.restaged(
+            Vec::new(),
+            HashMap::new(),
+            &HashMap::from([(30, withdrawn)]),
+        );
         assert_eq!(state(&app), Some(asks::State::Open));
-        assert!(pinned(&app), "gone unread, it is open again");
+        assert!(pinned(&app), "ended unread, it is open again");
+        app.restaged(vec![answer(31)], HashMap::new(), &none);
+        assert!(!pinned(&app));
+        app.restaged(Vec::new(), HashMap::new(), &none);
+        assert_eq!(
+            state(&app),
+            Some(asks::State::InLine("Now".into())),
+            "gone, its row unread: it still waits"
+        );
+        assert!(!pinned(&app));
+        let taken = json!({"message": 31, "status": "completed", "turn": 31});
+        app.restaged(Vec::new(), HashMap::new(), &HashMap::from([(31, taken)]));
+        assert_eq!(state(&app), Some(asks::State::Answered("Now".into())));
+        assert!(!pinned(&app), "taken in while away, it is answered");
+        assert!(app.held_in_line().is_empty());
     }
 
     /// An answer sent from here under two card keys, as a pick renamed to
