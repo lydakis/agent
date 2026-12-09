@@ -2386,9 +2386,9 @@ pub fn fields_seen(store: &Path, source: &str) -> Option<Vec<String>> {
 }
 
 /// The note: each event under its header, oldest first, and what the
-/// lookout itself has to say of what waits: how many, and when it heard
-/// the first of them.
-pub fn note(heard: &[Heard], waiting: &[Heard], unkept: Option<&str>) -> String {
+/// lookout itself has to say of what was ready and waits for the next:
+/// how many, and when it heard the first of them.
+pub fn note(heard: &[Heard], waiting: &[&Heard], unkept: Option<&str>) -> String {
     let mut lines: Vec<String> = heard.iter().map(line).collect();
     if let Some(oldest) = waiting.iter().map(|heard| heard.event.at_ms).min() {
         let more = waiting.len();
@@ -3158,8 +3158,8 @@ mod tests {
                 heard(topical, &["eng"]),
             ],
             &[
-                heard(event("later", None), &["all"]),
-                heard(older, &["all"]),
+                &heard(event("later", None), &["all"]),
+                &heard(older, &["all"]),
             ],
             Some("5 more events from slack came 3 minutes ago, and they were not kept"),
         );

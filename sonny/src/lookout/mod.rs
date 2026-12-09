@@ -3828,7 +3828,10 @@ impl Lookout {
         let sent = std::mem::take(&mut self.resend);
         if !sent.is_empty() {
             let unkept = self.unkept_sent.line(self.waiting, epoch_ms() as u64);
-            let prompt = sources::note(&sent, &self.heard, unkept.as_deref());
+            let ready: Vec<&sources::Heard> = (self.heard.iter())
+                .filter(|heard| self.ready(heard, now) && !self.blocked(heard))
+                .collect();
+            let prompt = sources::note(&sent, &ready, unkept.as_deref());
             return self.send_note(client, woken, sent, prompt);
         }
         // What is ready goes at once, unless a note went less than
@@ -3868,14 +3871,16 @@ impl Lookout {
                 (place, heard)
             })
             .collect();
+        // What was not kept is told with it, and again if it is refused;
+        // what was ready and did not fit, as waiting for the next note.
+        self.unkept_sent = std::mem::take(&mut self.unkept);
+        let unkept = self.unkept_sent.line(self.waiting, epoch_ms() as u64);
+        let left: Vec<&sources::Heard> = rest.iter().map(|(_, heard)| heard).collect();
+        let prompt = sources::note(&sent, &left, unkept.as_deref());
         rest.extend(held);
         rest.sort_unstable_by_key(|(place, _)| *place);
         self.heard = rest.into_iter().map(|(_, heard)| heard).collect();
         self.per_follow = None;
-        // What did not fit is told with it, and again if it is refused.
-        self.unkept_sent = std::mem::take(&mut self.unkept);
-        let unkept = self.unkept_sent.line(self.waiting, epoch_ms() as u64);
-        let prompt = sources::note(&sent, &self.heard, unkept.as_deref());
         self.send_note(client, woken, sent, prompt);
     }
 
@@ -9071,6 +9076,30 @@ mod tests {
             )),
             "{prompt}"
         );
+    }
+
+    /// What a digest holds is not said to wait for the next note: only
+    /// what was ready and did not fit is.
+    #[tokio::test]
+    async fn what_a_digest_holds_is_not_said_to_wait() {
+        let (client, mut got) = submits().await;
+        let mut lookout = lookout();
+        lookout.live = true;
+        let mut chat = hears("chat");
+        chat.digest = Some("1h".into());
+        let mut eng = hears("eng");
+        eng.sources = vec!["ci".into()];
+        lookout.subs = vec![chat, eng];
+        lookout.told_subs.insert("chat".into(), Instant::now());
+        lookout.heard_from(&slack("lunch?", false));
+        lookout.heard_from(&sources::Event {
+            source: "ci".into(),
+            ..slack("build failed", false)
+        });
+        wake(&mut lookout, &client).await;
+        let prompt = told(got.recv().await.unwrap()["prompt"].as_str().unwrap());
+        assert_eq!(prompt, "[ci · ana]\nbuild failed");
+        assert_eq!(lookout.heard.len(), 1);
     }
 
     #[tokio::test]
