@@ -2060,24 +2060,30 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
         .unwrap();
     let later = Registry::new("shell").unwrap();
     // A process given its pid that started at another time is not it.
-    let (done, _) = oneshot::channel();
+    // One not found is told ended at once.
+    let unwatched =
+        async |ended: oneshot::Receiver<agent_runtime::Result<agent_runtime::tools::Outcome>>| {
+            let outcome = ended.await.unwrap().unwrap();
+            let output: Value = serde_json::from_str(&outcome.output).unwrap();
+            output["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("while no daemon watched it"))
+        };
     let other = Detached {
         pid: first.pid,
         since: first.since.map(|since| since + 1),
     };
     if first.since.is_some() {
-        assert!(
-            !later
-                .adopt(later.stopper(4), other, false, Duration::ZERO, done)
-                .await
-        );
+        let (done, ended) = oneshot::channel();
+        later
+            .adopt(later.stopper(4), other, false, Duration::ZERO, done)
+            .await;
+        assert!(unwatched(ended).await);
     }
     let (done, ended) = oneshot::channel();
-    assert!(
-        later
-            .adopt(later.stopper(4), first, false, Duration::from_secs(5), done)
-            .await
-    );
+    later
+        .adopt(later.stopper(4), first, false, Duration::from_secs(5), done)
+        .await;
     assert_eq!(later.lasting_running(), 1);
     assert!(later.stop(4));
     assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
@@ -2086,12 +2092,11 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
     let output: Value = serde_json::from_str(&first_end.await.unwrap().unwrap().output).unwrap();
     assert_eq!(output["exit_code"], Value::Null);
     // One that has ended is not found again.
-    let (done, _) = oneshot::channel();
-    assert!(
-        !later
-            .adopt(later.stopper(5), first, false, Duration::ZERO, done)
-            .await
-    );
+    let (done, ended) = oneshot::channel();
+    later
+        .adopt(later.stopper(5), first, false, Duration::ZERO, done)
+        .await;
+    assert!(unwatched(ended).await);
     assert_eq!(later.lasting_running(), 0);
     // A group whose leader has gone is not taken for the command: its id
     // may have gone to another group while no daemon watched.
@@ -2109,12 +2114,11 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
         .await
         .unwrap();
     assert!(gone(led.pid as i32).await, "the leader still runs");
-    let (done, _) = oneshot::channel();
-    assert!(
-        !later
-            .adopt(later.stopper(6), led, false, Duration::ZERO, done)
-            .await
-    );
+    let (done, ended) = oneshot::channel();
+    later
+        .adopt(later.stopper(6), led, false, Duration::ZERO, done)
+        .await;
+    assert!(unwatched(ended).await);
     assert!(tools.stop(6));
     // Commands found again past a bound lowered meanwhile keep their
     // places: no new one starts until enough of them end.
@@ -2135,11 +2139,9 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
             .await
             .unwrap();
         let (done, ended) = oneshot::channel();
-        assert!(
-            lower
-                .adopt(lower.stopper(id), started, false, Duration::ZERO, done)
-                .await
-        );
+        lower
+            .adopt(lower.stopper(id), started, false, Duration::ZERO, done)
+            .await;
         found.push((id, started, ended));
     }
     assert_eq!(lower.lasting_running(), 2);
@@ -2181,6 +2183,135 @@ async fn a_tracked_detached_command_stops_on_its_handle_and_is_found_again() {
     assert!(settles(0).await);
     assert!(full().await.is_ok());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A detached command's shell records how it exited beside the store, as
+/// podman's conmon does, so a later registry, as a daemon started again
+/// is, which is not its parent, still reports its exit code: sandboxed or
+/// not. With nothing recorded, it says the status was lost.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_detached_command_found_again_keeps_its_exit_code() {
+    use agent_runtime::sandbox::{Daemon, Mode, Policy};
+    let dir = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap()
+        .join(format!("agent-detach-exit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let daemon = Daemon {
+        store: Some(dir.join("store")),
+        ..protecting()
+    };
+    detached_exit_codes(&dir, &daemon, None).await;
+    if sandboxes() {
+        let policy = Policy::new(Some(Mode::WorkspaceWrite), Some(&dir), &[], false, &daemon)
+            .unwrap()
+            .unwrap();
+        detached_exit_codes(&dir, &daemon, Some(std::sync::Arc::new(policy))).await;
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn detached_exit_codes(
+    dir: &std::path::Path,
+    daemon: &agent_runtime::sandbox::Daemon,
+    sandbox: Option<std::sync::Arc<agent_runtime::sandbox::Policy>>,
+) {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    let registry = || {
+        Registry::new("shell")
+            .unwrap()
+            .with_lasting_budget(8)
+            .with_daemon(daemon.clone())
+    };
+    let (tools, later) = (registry(), registry());
+    let start = async |id: i64, command: &str| {
+        let (done, ended) = oneshot::channel();
+        let started = tools
+            .detached(
+                tools.cord(),
+                tools.stopper(id),
+                command,
+                dir,
+                &[],
+                sandbox.clone(),
+                done,
+            )
+            .await
+            .unwrap();
+        (started, ended)
+    };
+    let found = async |id: i64, started, done| {
+        later
+            .adopt(
+                later.stopper(id),
+                started,
+                sandbox.is_some(),
+                Duration::ZERO,
+                done,
+            )
+            .await
+    };
+    let output =
+        async |ended: oneshot::Receiver<agent_runtime::Result<agent_runtime::tools::Outcome>>| {
+            let outcome = ended.await.unwrap().unwrap();
+            let output: Value = serde_json::from_str(&outcome.output).unwrap();
+            (output, outcome.failed)
+        };
+    let code = |output: &Value| (output["exit_code"].as_i64(), output["success"].as_bool());
+    let _ = std::fs::remove_file(dir.join("written"));
+    let mut runs = Vec::new();
+    for (id, command) in [
+        (1, "sleep 1; exit 3"),
+        (2, "sleep 1; kill -9 $$"),
+        (3, "sleep 1"),
+        (4, "sleep 1; echo out > written"),
+        (5, "sleep 1; exit 3"),
+    ] {
+        runs.push((id, start(id, command).await.0));
+    }
+    // One an earlier daemon started records nothing.
+    std::fs::remove_file(later.exit_file(5).unwrap()).unwrap();
+    // All found again while they run, then each ends.
+    let mut found_again = Vec::new();
+    for (id, started) in runs {
+        let (done, ended) = oneshot::channel();
+        found(id, started, done).await;
+        found_again.push(ended);
+    }
+    let mut ended = Vec::new();
+    for receiver in found_again {
+        ended.push(output(receiver).await);
+    }
+    assert_eq!(code(&ended[0].0), (Some(3), Some(false)));
+    assert!(ended[0].1);
+    // Ended by a signal, as its shell reports one.
+    assert_eq!(code(&ended[1].0), (Some(128 + 9), Some(false)));
+    assert_eq!(code(&ended[2].0), (Some(0), Some(true)));
+    assert!(!ended[2].1);
+    assert_eq!(code(&ended[3].0), (Some(0), Some(true)));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("written")).unwrap(),
+        "out\n"
+    );
+    assert_eq!(code(&ended[4].0), (None, None));
+    assert_eq!(ended[4].0["detail"], "its exit status was not recorded");
+    // One that ended before a later registry looked is told so, with its
+    // exit code; the registry that started it reports the same.
+    let (started, parent) = start(6, "exit 6").await;
+    assert_eq!(code(&output(parent).await.0), (Some(6), Some(false)));
+    let (done, ended) = oneshot::channel();
+    found(6, started, done).await;
+    let (unwatched, failed) = output(ended).await;
+    assert_eq!((code(&unwatched), failed), ((Some(6), Some(false)), true));
+    assert!(
+        unwatched["detail"]
+            .as_str()
+            .unwrap()
+            .contains("while no daemon watched it")
+    );
 }
 
 /// A command stopped, in the foreground, the background, a terminal or

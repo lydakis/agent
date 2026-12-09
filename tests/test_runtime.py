@@ -2337,13 +2337,14 @@ class RuntimeTests(ModelFixture):
         try:
             self.assertEqual(result('detach:true', 'full')['error'], 'lasting_limit')
         finally:
+            # Its pid leads its session and process group.
             try:
-                os.kill(pid, 9)
+                os.killpg(pid, 9)
             except ProcessLookupError:
                 pass
         for _ in range(100):
             try:
-                os.kill(pid, 0)
+                os.killpg(pid, 0)
             except ProcessLookupError:
                 break
             time.sleep(.01)
@@ -2364,7 +2365,7 @@ class RuntimeTests(ModelFixture):
             events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
             completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
             output = json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])
-            self.addCleanup(lambda: subprocess.run(['kill', '-9', str(output['pid'])], capture_output=True))
+            self.addCleanup(lambda: subprocess.run(['kill', '-9', '--', f"-{output['pid']}"], capture_output=True))
             return output
 
         def alive(pid):
@@ -2414,6 +2415,70 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(client.finished(told['message'])['data']['status'], 'completed')
         ended = client.request('wait', handles=[third['handle']], timeout_ms=0)['result']['results'][third['handle']]
         self.assertEqual((ended['exit_code'], ended['success']), (4, False))
+
+    def test_a_detached_command_found_after_a_restart_keeps_its_exit_code(self):
+        self.found_after_a_restart_keeps_its_exit_code(None)
+
+    @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
+    def test_a_sandboxed_detached_command_found_after_a_restart_keeps_its_exit_code(self):
+        self.found_after_a_restart_keeps_its_exit_code({'sandbox': 'workspace-write'})
+
+    def found_after_a_restart_keeps_its_exit_code(self, settings):
+        # As podman's conmon writes a container's exit status for whoever
+        # manages it later, a detached command's shell records its own:
+        # the daemon that finds it again is not its parent.
+        client = self.client('shell')
+        client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'], **({'settings': settings} if settings else {}))
+        exits = self.path / 'state.sqlite.exits'
+
+        def detach(command, request_id):
+            # In line behind the turns that tell of the others' ends.
+            turn = client.request('submit', bot='Bob', request_id=request_id, delivery='queue',
+                                  prompt=f'detach:{command}')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
+            completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
+            output = json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])
+            self.addCleanup(lambda: subprocess.run(['kill', '-9', '--', f"-{output['pid']}"], capture_output=True))
+            return output['handle']
+
+        def ended(handle):
+            waited = client.request('wait', handles=[handle], timeout_ms=15_000)['result']['results'][handle]
+            return {key: waited.get(key) for key in ('exit_code', 'success', 'detail')}
+
+        # Each runs past a restart: 3, a signal, 0, and one whose output
+        # goes where it sends it. One ends while no daemon runs.
+        handles = {
+            'three': detach('sleep 1.5; exit 3', 'three'),
+            'killed': detach('sleep 1.5; kill -9 $$', 'killed'),
+            'zero': detach('sleep 1.5', 'zero'),
+            'written': detach('sleep 1.5; echo out > written.txt', 'written'),
+            'unwatched': detach('sleep .2; exit 6', 'unwatched'),
+            'lost': detach('sleep 1.5; exit 3', 'lost'),
+        }
+        client.close(kill=True)
+        time.sleep(.5)
+        # One an earlier daemon started records nothing.
+        (exits / handles['lost'].removeprefix('proc:')).unlink()
+        client = self.client('shell')
+        self.assertEqual(ended(handles['three']), {'exit_code': 3, 'success': False, 'detail': None})
+        # Ended by a signal, as its shell reports one.
+        self.assertEqual(ended(handles['killed']), {'exit_code': 128 + 9, 'success': False, 'detail': None})
+        self.assertEqual(ended(handles['zero']), {'exit_code': 0, 'success': True, 'detail': None})
+        self.assertEqual(ended(handles['written']), {'exit_code': 0, 'success': True, 'detail': None})
+        self.assertEqual((self.path / 'written.txt').read_text(), 'out\n')
+        unwatched = ended(handles['unwatched'])
+        self.assertEqual((unwatched['exit_code'], unwatched['success']), (6, False))
+        self.assertIn('while no daemon watched it', unwatched['detail'])
+        self.assertEqual(ended(handles['lost']),
+                         {'exit_code': None, 'success': None, 'detail': 'its exit status was not recorded'})
+        # This daemon's own child reports as it did, and each file goes
+        # once its end is recorded.
+        self.assertEqual(ended(detach('exit 4', 'parent')), {'exit_code': 4, 'success': False, 'detail': None})
+        deadline = time.monotonic() + 5
+        while any(exits.iterdir()) and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(list(exits.iterdir()), [])
 
     def test_a_foreground_command_past_its_timeout_yields_and_keeps_running(self):
         # No clock kills a foreground command: past its timeout_ms it moves

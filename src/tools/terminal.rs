@@ -520,7 +520,7 @@ impl Registry {
             }
             let (master, slave) = open()?;
             let (mut process, ended) = sh(
-                &command,
+                &["-c", &command],
                 &workspace,
                 self,
                 &environment,

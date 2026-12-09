@@ -8362,22 +8362,16 @@ impl Lifts {
     /// Watch again each detached command in `rows`, which an earlier
     /// daemon started: one that still runs is stopped by its handle and its
     /// end told as it comes; one that ended, or whose leader did, while no
-    /// daemon watched is recorded ended now, with no exit code, and told.
+    /// daemon watched is recorded ended now, with the exit code its shell
+    /// recorded, if any, and told.
     pub async fn adopt(&self, rows: Vec<DetachedRow>) {
         for row in rows {
             let (sender, receiver) = oneshot::channel();
             let elapsed = Duration::from_millis(now_ms().saturating_sub(row.started_ms as u64));
             let stopper = self.registry.stopper(row.id);
-            let runs = (self.registry)
+            (self.registry)
                 .adopt(stopper, row.detached, row.sandboxed, elapsed, sender)
                 .await;
-            let (ended, receiver) = match runs {
-                true => (None, receiver),
-                false => {
-                    let (ended, receiver) = oneshot::channel();
-                    (Some(ended), receiver)
-                }
-            };
             self.collect(
                 &row.bot,
                 row.turn,
@@ -8386,14 +8380,8 @@ impl Lifts {
                 receiver,
                 None,
                 None,
-                runs,
+                true,
             );
-            if let Some(ended) = ended {
-                let _ = ended.send(Ok(Outcome::text(
-                    json!({"exit_code":null,"detail":"it ended, or its first process did, while no daemon watched it; what it left running is no longer tracked"})
-                        .to_string(),
-                )));
-            }
         }
     }
 
@@ -8427,6 +8415,9 @@ impl Lifts {
         // end the daemon's stop waits for, as the stop ends it.
         let stopping = outlives.then(|| self.registry.until_stopping());
         let recorded = (!outlives).then(|| self.registry.recording());
+        // The file its shell recorded how it exited in, for a daemon that
+        // is not its parent, goes once its end is recorded.
+        let exit = outlives.then(|| self.registry.exit_file(id)).flatten();
         tokio::spawn(async move {
             let _recorded = recorded;
             let received = match stopping {
@@ -8487,6 +8478,9 @@ impl Lifts {
                     handles.process_finished(id, value);
                     if ready {
                         handles.turn_ready();
+                    }
+                    if let Some(exit) = exit {
+                        tokio::task::spawn_blocking(move || std::fs::remove_file(exit));
                     }
                 }
                 Err(error) => {

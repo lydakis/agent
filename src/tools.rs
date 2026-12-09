@@ -3664,7 +3664,8 @@ impl Registry {
     /// Watch again detached command `detached`, which an earlier daemon
     /// started, by its `stopper`, as `detached` watches one it starts: its
     /// lasting slot is taken again when one is free, as it runs either way.
-    /// False, sending nothing, when it no longer runs.
+    /// One that no longer runs has its end sent to `done` now, with the
+    /// exit status its shell recorded, if it did.
     #[cfg(unix)]
     pub async fn adopt(
         &self,
@@ -3673,31 +3674,29 @@ impl Registry {
         sandboxed: bool,
         elapsed: Duration,
         done: tokio::sync::oneshot::Sender<Result<Outcome>>,
-    ) -> bool {
+    ) {
+        let exit = self.exit_file(stopper.listed.id);
         let runs = tokio::task::spawn_blocking(move || still_runs(detached))
             .await
             .unwrap_or(false);
-        if !runs {
-            return false;
-        }
+        // Adopted only with its start known, which identifies its leader.
+        let (true, Some(since)) = (runs, detached.since) else {
+            let _ = done.send(Ok(ended_unwatched(recorded_exit(exit).await)));
+            return;
+        };
         let permit = self.lasting_found();
         let started = std::time::Instant::now()
             .checked_sub(elapsed)
             .unwrap_or_else(std::time::Instant::now);
-        // Adopted only with its start known, which identifies its leader.
-        let Some(since) = detached.since else {
-            return false;
-        };
         tokio::spawn(watch_detached(
             self.pulls.subscribe(),
-            Leader::Found(since),
+            Leader::Found { since, exit },
             detached.pid,
             sandboxed,
             started,
             Some(Tracked { stopper, done }),
             permit,
         ));
-        true
     }
     #[cfg(not(unix))]
     pub async fn adopt(
@@ -3706,9 +3705,16 @@ impl Registry {
         _: Detached,
         _: bool,
         _: Duration,
-        _: tokio::sync::oneshot::Sender<Result<Outcome>>,
-    ) -> bool {
-        false
+        done: tokio::sync::oneshot::Sender<Result<Outcome>>,
+    ) {
+        let _ = done.send(Ok(ended_unwatched(None)));
+    }
+
+    /// Where detached command `id`'s shell records how it exited, beside
+    /// the store that records the command; none without a store.
+    pub fn exit_file(&self, id: i64) -> Option<PathBuf> {
+        let store = self.daemon.store.as_deref()?;
+        Some(crate::sandbox::exits(store).join(id.to_string()))
     }
 
     /// `run`, a command that yielded to the background, ended as the pull
@@ -5232,12 +5238,12 @@ pub(crate) fn not_started(error: std::io::Error, folder: &Path) -> Error {
     error.into()
 }
 
-/// `shell_path() -c command` in the workspace, with the registry's
+/// `shell_path() args...` in the workspace, with the registry's
 /// environment and none of the credentials the daemon holds, and when its
 /// sandbox is gone, for the sandbox's hold to wait for.
 #[cfg(unix)]
 fn sh(
-    command: &str,
+    args: &[&str],
     workspace: &Path,
     registry: &Registry,
     environment: &[(String, String)],
@@ -5245,10 +5251,10 @@ fn sh(
     detached: bool,
 ) -> Result<(tokio::process::Command, crate::sandbox::Ended)> {
     let (mut process, ended) = match sandbox {
-        Some(policy) => crate::sandbox::command(policy, shell_path(), &["-c", command], detached)?,
+        Some(policy) => crate::sandbox::command(policy, shell_path(), args, detached)?,
         None => {
             let mut process = tokio::process::Command::new(shell_path());
-            process.arg("-c").arg(command);
+            process.args(args);
             (process, crate::sandbox::Ended::none())
         }
     };
@@ -5375,8 +5381,25 @@ async fn spawn_detached(
     stopper: Option<&mut Stopper>,
 ) -> Result<Spawned> {
     use std::process::Stdio;
+    // Tracked, it runs under a shell that records how it exited in a file
+    // beside the store, as podman's conmon does: a daemon that finds it
+    // again is not its parent, so it learns that only from the file.
+    let exit = match stopper
+        .as_deref()
+        .and_then(|stopper| registry.exit_file(stopper.listed.id))
+    {
+        Some(file) => (tokio::task::spawn_blocking(move || exit_writer(&file).ok()).await)
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let shell = shell_path();
+    let args: &[&str] = match exit {
+        Some(_) => &["-c", RECORDS_EXIT, shell, command],
+        None => &["-c", command],
+    };
     let (mut process, ended) = sh(
-        command,
+        args,
         workspace,
         registry,
         environment,
@@ -5385,7 +5408,7 @@ async fn spawn_detached(
     )?;
     process
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(exit.map_or_else(Stdio::null, Stdio::from))
         .stderr(Stdio::null());
     // SAFETY: setsid is async-signal-safe and touches no parent state.
     unsafe {
@@ -5427,14 +5450,78 @@ async fn spawn_detached(
     ))
 }
 
+/// The shell a tracked detached command runs under, given the shell as
+/// `$0` and the command as `$1`: it runs the command as a shell started
+/// for it alone would, writing nowhere, then writes the exit status on
+/// its own output, a file beside the store, and exits with it.
+const RECORDS_EXIT: &str = r#""$0" -c "$1" >/dev/null; s=$?; echo "$s"; exit "$s""#;
+
+/// The file a detached command's shell records how it exited in, made
+/// empty, in a folder only the person reads.
+#[cfg(unix)]
+fn exit_writer(file: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if let Some(folder) = file.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(folder)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(file)
+}
+
+/// The exit status a detached command's shell recorded in `file`; none
+/// where it recorded none, as for a command an earlier version started or
+/// one whose shell was killed first.
+#[cfg(unix)]
+async fn recorded_exit(file: Option<PathBuf>) -> Option<i32> {
+    let file = file?;
+    tokio::task::spawn_blocking(move || {
+        let text = std::fs::read_to_string(file).ok()?;
+        text.split_ascii_whitespace().last()?.parse().ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// A command's end with exit status `code`, as `success` says it went.
+fn exit_result(code: Option<i32>, success: bool, wall_time_ms: u64) -> Outcome {
+    Outcome {
+        failed: !success,
+        ..Outcome::text(
+            json!({"exit_code":code,"success":success,"wall_time_ms":wall_time_ms}).to_string(),
+        )
+    }
+}
+
+/// The end of a detached command found ended, or with its leader ended,
+/// as a daemon starts: with the exit status its shell recorded, if any.
+fn ended_unwatched(code: Option<i32>) -> Outcome {
+    let mut value = json!({"exit_code":code,"detail":"it ended, or its first process did, while no daemon watched it; what it left running is no longer tracked"});
+    if let Some(code) = code {
+        value["success"] = (code == 0).into();
+    }
+    Outcome {
+        failed: code.is_some_and(|code| code != 0),
+        ..Outcome::text(value.to_string())
+    }
+}
+
 /// The leader of a detached command's group, as its watcher knows it.
 #[cfg(unix)]
 enum Leader {
     /// This daemon started it: its child, whose exit it waits on.
     Child(tokio::process::Child),
     /// An earlier daemon did: its start time, read once a second while it
-    /// runs, one file, never a walk of every process.
-    Found(u64),
+    /// runs, one file, never a walk of every process, and the file its
+    /// shell records how it exited in.
+    Found { since: u64, exit: Option<PathBuf> },
 }
 
 /// Watch detached command `pid` until nothing it left in its group runs:
@@ -5464,7 +5551,9 @@ async fn watch_detached(
     // How it ended, once it did: the leader's own status, when this daemon
     // is its parent, and what ended it otherwise.
     let mut ended: Option<Result<Option<std::process::ExitStatus>>> = None;
-    if let Leader::Found(since) = leader {
+    let mut exit = None;
+    if let Leader::Found { since, exit: file } = leader {
+        exit = file;
         let runs = move || async move {
             tokio::task::spawn_blocking(move || leader_runs(pid, since))
                 .await
@@ -5541,19 +5630,17 @@ async fn watch_detached(
     let wall_time_ms = started.elapsed().as_millis() as u64;
     let _ = done.send(match ended {
         Some(Err(error)) => Err(error),
-        Some(Ok(Some(status))) => Ok(Outcome {
-            failed: !status.success(),
-            ..Outcome::text(
-                json!({"exit_code":status.code(),"success":status.success(),
-                    "wall_time_ms":wall_time_ms})
+        Some(Ok(Some(status))) => Ok(exit_result(status.code(), status.success(), wall_time_ms)),
+        // An earlier daemon was its parent: how its leader exited is what
+        // its shell recorded.
+        _ => Ok(match recorded_exit(exit).await {
+            Some(code) => exit_result(Some(code), code == 0, wall_time_ms),
+            None => Outcome::text(
+                json!({"exit_code":null,"wall_time_ms":wall_time_ms,
+                    "detail":"its exit status was not recorded"})
                 .to_string(),
-            )
+            ),
         }),
-        // An earlier daemon was its parent: how its leader exited went
-        // with it.
-        _ => Ok(Outcome::text(
-            json!({"exit_code":null,"wall_time_ms":wall_time_ms}).to_string(),
-        )),
     });
 }
 
@@ -5921,7 +6008,14 @@ async fn shell(
     if *stopping.borrow_and_update() {
         return Err(not_started_by_shutdown());
     }
-    let (mut process, ended) = sh(command, workspace, registry, environment, sandbox, false)?;
+    let (mut process, ended) = sh(
+        &["-c", command],
+        workspace,
+        registry,
+        environment,
+        sandbox,
+        false,
+    )?;
     let child = process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
