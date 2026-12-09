@@ -518,7 +518,7 @@ def main():
     # which must outlive the bot's own HOME. No other run is told where it is.
     if any(spec.partition('=')[0] == 'chatgpt' for spec in env['AGENT_PROVIDER'].split()):
         env['AGENT_CHATGPT_LOGIN'] = (os.environ.get('AGENT_CHATGPT_LOGIN')
-                                      or str(Path.home() / '.agent' / 'chatgpt.json'))
+                                      or str(Path.home() / '.agent' / 'keys' / 'chatgpt.json'))
     # Bots work outside this checkout, so composing their instructions
     # finds the shop's AGENTS.md and not this repository's.
     out_dir = Path(tempfile.mkdtemp(prefix='agent-memory-eval-'))

@@ -166,9 +166,13 @@ fn detect(home: &Path, var: &dyn Fn(&str) -> Option<String>) -> Found {
                 .is_some_and(|m| m.eq_ignore_ascii_case("chatgpt"))
                 || auth["tokens"].is_object()
         });
-    let chatgpt = var("AGENT_CHATGPT_LOGIN")
-        .map_or_else(|| home.join(".agent/chatgpt.json"), PathBuf::from)
-        .is_file();
+    // Kept with the keys, or where it was before the daemon moves it there.
+    let chatgpt = match var("AGENT_CHATGPT_LOGIN") {
+        Some(path) => PathBuf::from(path).is_file(),
+        None => ["keys/chatgpt.json", "chatgpt.json"]
+            .iter()
+            .any(|at| home.join(".agent").join(at).is_file()),
+    };
     let config = var("AWS_CONFIG_FILE").map_or_else(|| home.join(".aws/config"), PathBuf::from);
     let credentials = var("AWS_SHARED_CREDENTIALS_FILE")
         .map_or_else(|| home.join(".aws/credentials"), PathBuf::from);
@@ -1248,7 +1252,7 @@ fn reached() -> Result<Reached, String> {
     let read = |path: Option<PathBuf>| path.and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
     let login = agent_client::env_file::var("AGENT_CHATGPT_LOGIN")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".agent/chatgpt.json")));
+        .or_else(agent_client::env_file::chatgpt_login);
     Ok(Reached {
         provider: agent_client::config::load()?.provider,
         env: read(agent_client::env_file::path()),

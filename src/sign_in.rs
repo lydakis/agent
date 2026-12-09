@@ -1,7 +1,7 @@
 //! `agent login chatgpt`: Sign in with ChatGPT for the `chatgpt` provider
 //! (developers.openai.com/siwc, read 2026-10-20). It runs in this process,
 //! never the daemon's: the browser's callback reaches 127.0.0.1 on the
-//! machine with the browser. It writes `~/.agent/chatgpt.json`, or with
+//! machine with the browser. It writes `~/.agent/keys/chatgpt.json`, or with
 //! `--as ACCOUNT` `~/.agent/keys/chatgpt@ACCOUNT.json` for the provider instance
 //! `chatgpt@ACCOUNT`, which the daemon reads and refreshes from then on.
 use agent_runtime::provider::login::{self, PLAN_SCOPE, Saved};
@@ -65,6 +65,9 @@ pub fn main(args: &[String]) -> Result<i32> {
     if providers != ["chatgpt"] {
         return fail_with("usage", "login needs a provider: chatgpt");
     }
+    // A sign-in saved before it was kept with the keys is signed in again
+    // where it is kept now, as the same client.
+    agent_client::env_file::move_chatgpt_login()?;
     let path = login::path(account.as_deref())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

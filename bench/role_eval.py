@@ -62,7 +62,7 @@ from . import burst_ledger
 OUT = Path(__file__).resolve().parents[1] / '.local/role-eval'
 RUNS = OUT / 'runs'
 MODEL = 'chatgpt/gpt-6.1-sol'
-LOGIN = Path(os.environ.get('AGENT_CHATGPT_LOGIN') or Path.home() / '.agent/chatgpt.json')
+LOGIN = Path(os.environ.get('AGENT_CHATGPT_LOGIN') or Path.home() / '.agent/keys/chatgpt.json')
 # The key variable each built-in provider reads.
 KEYS = {'openai': 'OPENAI_API_KEY', 'anthropic': 'ANTHROPIC_API_KEY'}
 # Each run's root, outside temporary storage: the sandbox writes /tmp and

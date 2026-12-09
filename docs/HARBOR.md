@@ -280,7 +280,7 @@ request a safety classifier declined is answered by that model instead of
 failing the task; runs before 2026-10-29 created it with `--fallbacks`, which
 asked Anthropic for its server-side fallback. A bot the task delegates to sets
 its own. The
-adapter copies the access token, client and expiry from `~/.agent/chatgpt.json`
+adapter copies the access token, client and expiry from `~/.agent/keys/chatgpt.json`
 (or `AGENT_CHATGPT_LOGIN`) into each task container, readable only by the agent
 user, points `AGENT_CHATGPT_LOGIN` at it, and adds `--provider chatgpt`. The
 refresh and ID tokens stay on the host: a container's refresh would spend the
