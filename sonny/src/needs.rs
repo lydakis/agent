@@ -462,39 +462,55 @@ async fn result_of(
     turn: i64,
     call: &str,
 ) -> Option<Option<(i64, String)>> {
-    let page = (client.request(
-        "history_nodes",
-        json!({"bot": bot, "min_node": node + 1, "oldest_first": true, "limit": 64}),
-    ))
-    .await
-    .ok()?;
-    let after: Vec<i64> = (page["nodes"].as_array().into_iter().flatten())
-        .take_while(|n| n["turn"].as_i64().is_none_or(|of| of == turn))
-        .filter_map(|n| n["node"].as_i64())
-        .collect();
-    for chunk in after.chunks(AFTER) {
-        let mut rest = chunk;
-        while !rest.is_empty() {
-            let read = (client.request("history_items", json!({"bot": bot, "nodes": rest})))
-                .await
-                .ok()?;
-            // Fewer than asked when they are large; at least one.
-            let read = read["items"].as_array().cloned().unwrap_or_default();
-            if read.is_empty() {
-                return None;
-            }
-            rest = &rest[read.len().min(rest.len())..];
-            for entry in read {
-                if let Some(result) = (crate::responses(&entry["item"]).iter())
-                    .find(|item| item["type"] == "function_call_output" && item["call_id"] == call)
-                {
-                    let at = entry["node"].as_i64().unwrap_or(node);
-                    return Some(Some((at, crate::output(result).0)));
+    let mut from = node;
+    loop {
+        let page = (client.request(
+            "history_nodes",
+            json!({"bot": bot, "min_node": from + 1, "oldest_first": true, "limit": 64}),
+        ))
+        .await
+        .ok()?;
+        // The oldest nodes after it, listed newest first.
+        let mut listed: Vec<(i64, Option<i64>)> = (page["nodes"].as_array().into_iter().flatten())
+            .filter_map(|n| Some((n["node"].as_i64()?, n["turn"].as_i64())))
+            .filter(|(at, _)| *at > from)
+            .collect();
+        listed.sort_unstable();
+        let Some(&(last, _)) = listed.last() else {
+            return Some(None);
+        };
+        let after: Vec<i64> = (listed.iter())
+            .take_while(|(_, of)| of.is_none_or(|of| of == turn))
+            .map(|(node, _)| *node)
+            .collect();
+        let ended = after.len() < listed.len();
+        for chunk in after.chunks(AFTER) {
+            let mut rest = chunk;
+            while !rest.is_empty() {
+                let read = (client.request("history_items", json!({"bot": bot, "nodes": rest})))
+                    .await
+                    .ok()?;
+                // Fewer than asked when they are large; at least one.
+                let read = read["items"].as_array().cloned().unwrap_or_default();
+                if read.is_empty() {
+                    return None;
+                }
+                rest = &rest[read.len().min(rest.len())..];
+                for entry in read {
+                    if let Some(result) = (crate::responses(&entry["item"]).iter()).find(|item| {
+                        item["type"] == "function_call_output" && item["call_id"] == call
+                    }) {
+                        let at = entry["node"].as_i64().unwrap_or(node);
+                        return Some(Some((at, crate::output(result).0)));
+                    }
                 }
             }
         }
+        if ended {
+            return Some(None);
+        }
+        from = last;
     }
-    Some(None)
 }
 
 /// Runs `futures` together on this task, so their requests go out on one
@@ -1616,6 +1632,57 @@ mod tests {
             .map(|ask| (ask.question.as_str(), ask.node))
             .collect();
         assert_eq!(open, [("Ship it?", Some(3))]);
+    }
+
+    #[tokio::test]
+    async fn a_question_s_result_is_read_however_far_after_and_before_the_next_turn() {
+        let call = |call: &str| {
+            let arguments = json!({"question": "Ship it?", "options": [{"label": "Yes"}]});
+            json!({"type": "function_call", "name": crate::asks::TOOL, "call_id": call,
+                "arguments": arguments.to_string()})
+        };
+        let output = |call: &str, deadline: i64| {
+            json!({"type": "function_call_output", "call_id": call,
+                "output": json!({"deadline_s": deadline}).to_string()})
+        };
+        let said = json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "working"}]});
+        // One asked a hundred nodes before its result; one whose result
+        // the next turn follows at once.
+        let mut history = vec![(1, 1, call("a1"))];
+        history.extend((2..=100).map(|node| (node, 1, said.clone())));
+        history.extend([
+            (101, 1, output("a1", 11)),
+            (102, 2, call("a2")),
+            (103, 2, output("a2", 22)),
+            (104, 3, said.clone()),
+        ]);
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("relations") => json!({"relations": [
+                {"id": 1, "kind": crate::asks::OPENED, "node": 1, "call_id": "a1", "at": 1,
+                 "by": {"from": {"bot": "p.lead", "turn": 1}}},
+                {"id": 2, "kind": crate::asks::OPENED, "node": 102, "call_id": "a2", "at": 102,
+                 "by": {"from": {"bot": "p.lead", "turn": 2}}}], "next_before": null}),
+            Some("messages") => json!({"messages": [], "next_after": null}),
+            // The oldest after the floor, listed newest first, as the
+            // daemon lists them.
+            Some("history_nodes") => {
+                let floor = asked["min_node"].as_i64().unwrap();
+                let limit = asked["limit"].as_u64().unwrap() as usize;
+                let mut nodes: Vec<Value> = (history.iter())
+                    .filter(|(node, ..)| *node >= floor)
+                    .take(limit)
+                    .map(|(node, turn, _)| json!({"node": node, "turn": turn}))
+                    .collect();
+                nodes.reverse();
+                json!({"nodes": nodes, "next_from": null})
+            }
+            _ => crate::tests::history_read(&history, asked).unwrap(),
+        })
+        .await;
+        let read = scan(&client, "p.lead").await.unwrap();
+        let deadlines: Vec<Option<i64>> = read.asks.iter().map(|ask| ask.deadline).collect();
+        assert_eq!(deadlines, [Some(11), Some(22)]);
     }
 
     #[tokio::test]

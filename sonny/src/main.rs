@@ -23650,7 +23650,15 @@ impl App {
         if let Some(at) = (self.answers_in_line.iter()).position(|answer| answer.message == message)
         {
             let answer = self.answers_in_line.remove(at);
-            keys.extend(self.own_ask(answer.node, &answer.call));
+            match self.own_ask(answer.node, &answer.call) {
+                Some(key) => keys.push(key),
+                // A question held only while open, older than the cards
+                // drawn: settled by its call, read again if it ends unread.
+                None => keys.extend((self.settled.iter()).filter_map(|(key, state)| {
+                    let asked = asks::named(key).is_some_and(|(_, call)| call == answer.call);
+                    (asked && matches!(state, asks::State::InLine(_))).then(|| key.clone())
+                })),
+            }
         }
         for key in keys {
             let Some(asks::State::InLine(answer)) = self.settled.get(&key).cloned() else {
@@ -23662,6 +23670,8 @@ impl App {
                     self.settled.remove(&key);
                     self.pin_unless_settled(&key);
                     self.draw_card(&key);
+                    // One with no card is pinned again as its store says.
+                    self.own_asks_unread |= !self.cards.contains_key(&key);
                 }
             }
         }
@@ -47386,6 +47396,21 @@ mod tests {
         let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(pinned, ["ask:1/c1", "ask:301/c2"]);
         assert!(!app.own_asks_unread);
+        // An answer to it from elsewhere waits in line, then ends unread:
+        // the question, with no card drawn, is pinned again.
+        app.answer_in_line(asks::InLine {
+            message: 9,
+            node: 1,
+            call: "c1".into(),
+            words: "Now".into(),
+        });
+        let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
+        assert_eq!(pinned, ["ask:301/c2"]);
+        app.answer_left_line(9, false);
+        assert!(app.own_asks_unread);
+        app.reread_own_asks().await;
+        let pinned: Vec<&str> = app.asks.iter().map(|ask| ask.id.as_str()).collect();
+        assert_eq!(pinned, ["ask:1/c1", "ask:301/c2"]);
     }
 
     /// A turn `/problems` names, of this window's own agent, is brought
