@@ -335,19 +335,6 @@ pub async fn walk(
     walk_while(client, bot, |_, turn| turn >= first, visit).await
 }
 
-/// Each history entry of `bot` written at `since_ms` or later, newest
-/// first, with its turn, until `visit` says to stop. A node with no time
-/// written is older than any.
-pub async fn walk_since(
-    client: &Client,
-    bot: &str,
-    since_ms: i64,
-    visit: impl FnMut(i64, &Value) -> bool,
-) -> Result<(), agent_client::Error> {
-    let lately = |node: &Value, _| node["written_ms"].as_i64().is_some_and(|ms| ms >= since_ms);
-    walk_while(client, bot, lately, visit).await
-}
-
 /// Each history entry of `bot`, newest first, with its turn, down to the
 /// first node, as `history_nodes` lists it with its turn, that `wanted`
 /// refuses, until `visit` says to stop.
