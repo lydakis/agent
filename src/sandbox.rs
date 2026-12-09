@@ -1536,15 +1536,31 @@ pub fn bots_folder(socket: &Path) -> PathBuf {
     Path::new(tmp).join(format!("agent-bots-{id:032x}"))
 }
 
+/// The folder beside `store` where detached commands' shells record how
+/// they exited.
+pub fn exits(store: &Path) -> PathBuf {
+    let mut folder = store.as_os_str().to_owned();
+    folder.push(".exits");
+    PathBuf::from(folder)
+}
+
 /// The store and the files SQLite and the daemon keep beside it.
 fn store_files(store: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-    ["", "-wal", "-shm", "-journal", ".owner-lock", ".sock"]
-        .into_iter()
-        .map(move |suffix| {
-            let mut file = store.as_os_str().to_owned();
-            file.push(suffix);
-            PathBuf::from(file)
-        })
+    [
+        "",
+        "-wal",
+        "-shm",
+        "-journal",
+        ".owner-lock",
+        ".sock",
+        ".exits",
+    ]
+    .into_iter()
+    .map(move |suffix| {
+        let mut file = store.as_os_str().to_owned();
+        file.push(suffix);
+        PathBuf::from(file)
+    })
 }
 
 /// SQLite's journals beside `store`, made empty where they are not there,
