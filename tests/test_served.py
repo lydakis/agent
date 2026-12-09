@@ -1277,6 +1277,21 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
         self.assertEqual(refused['error'], 'invalid_arguments')
         self.assertTrue(refused['detail'].startswith('memory: save.type: must be one of "user"'), refused)
 
+    def test_an_agent_reports_a_problem_through_the_host_once_a_line_however_often(self):
+        self.daemon.request('create', bot='calc.fix', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Task.', declare=[declared('report_problem')])
+        self.host()
+        for _ in range(2):
+            said = self.call('calc.fix', 'report_problem', {'problem': 'The gh sign-in is refused.'})
+            self.assertEqual(said, 'Recorded. Nobody will answer during this run.')
+        [last] = self.daemon.request('turns', bot='calc.fix', newest=True, limit=1)['result']['turns']
+        [line] = Path(f'{self.store.resolve()}.problems').read_text().splitlines()
+        report = json.loads(line)
+        self.assertEqual(report['count'], 2)
+        self.assertEqual((report['agent'], report['turn']), ('calc.fix', f"calc.fix/{last['message']}"))
+        self.assertEqual(report['model'], 'openai/synthetic-model')
+        self.assertEqual(report['problem'], 'The gh sign-in is refused.')
+
     def test_a_workflow_runs_its_agents_and_tells_its_caller_once_when_it_ends(self):
         made = dict(declare=[declared('workflow')])
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',

@@ -2441,7 +2441,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 Sonny declares tools answered by `sonny-tool-host` ([docs/SONNY.md#tool-host](../docs/SONNY.md#tool-host)):
 
 - **Coordination & UI:** `start_task`, `remove_task`, `new_project` *(leads only)*, `show_agent`, `ask`, `close_ask`, `plan`, `margin`, `live`, `react`, `follows`, `end_turn` (ends the turn with nothing more to say: the daemon answers it at once, and a round of it alone takes no further model call).
-- **Knowledge & automation:** `memory`, `automations`, `commons`, `board`.
+- **Knowledge & automation:** `memory`, `automations`, `commons`, `board`, `report_problem` (every agent, a workflow's worker too: a task or setup that looks broken, kept as one JSON line in `STORE.problems`, the same agent's same words counted on their line).
 - **Execution & external reach:** `exec` (code-mode JS + MCP), `workflow` (multi-agent JS scripts), `browser`, `desktop`.
 
 ### Browser and desktop tools

@@ -86,6 +86,7 @@ mod picker;
 mod pinned;
 mod place;
 mod plan;
+mod problems;
 mod project;
 mod projects;
 mod prompt;
