@@ -209,9 +209,10 @@ vulnerability, whether or not the code's own documentation agrees.
 - Provider keys come from the environment or `~/.agent/keys/env`, which Sonny
   writes `0600` and refuses to read when group or others can. Nothing
   writes a key into a shell profile or into `config.toml`.
-- The ChatGPT sign-in keeps its tokens in `~/.agent/chatgpt.json`,
-  written `0600` through an exclusive temporary file, and refreshes them
-  itself. Codex's `~/.codex/auth.json` is read only to see that a sign-in
+- The ChatGPT sign-in keeps its tokens in `~/.agent/keys/chatgpt.json`
+  (and another account's in `~/.agent/keys/chatgpt@ACCOUNT.json`), with the
+  keys no sandboxed bot reads, written `0600` through an exclusive
+  temporary file, and refreshes them itself. Codex's `~/.codex/auth.json` is read only to see that a sign-in
   exists; its tokens are never read out. Bedrock uses static `AWS_*`
   variables or `aws configure export-credentials`. No keychain is read.
 - Secrets are kept from tools upstream, as Codex keeps them: a bot's

@@ -3273,6 +3273,10 @@ pub async fn run(config: Configuration) -> Result<()> {
         .await
         .unwrap_or_default();
     let registry = Registry::all()?.with_spawn_models(&models);
+    // A ChatGPT sign-in saved before it was kept with the keys moves there
+    // before any binding reads it; one that can't move fails its binding,
+    // naming where it was looked for.
+    let _ = tokio::task::spawn_blocking(agent_client::env_file::move_chatgpt_login).await;
     let mut providers = HashMap::new();
     let aws_start = agent_runtime::provider::aws::Start::new();
     let credentials = agent_runtime::tools::Credentials::default();
