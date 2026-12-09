@@ -1762,7 +1762,7 @@ impl ProviderSpec {
             .filter(|&key| key != BEDROCK_KEY || env(key).is_some_and(|v| !v.is_empty()));
         let default_url = if default_url.contains("{region}") && url.is_none() {
             use agent_runtime::provider::aws;
-            let region = aws::region(env, read).map_err(|reason| {
+            let region = aws::region(None, env, read).map_err(|reason| {
                 Error::with("invalid_provider_spec", format!("{spec}: {reason}"))
             })?;
             let region = match (region, default_key) {
@@ -3092,10 +3092,14 @@ impl Binder {
         if spec.sigv4 {
             let url = reqwest::Url::parse(&spec.url)
                 .map_err(|_| Error::with("invalid_provider_url", "the base URL does not parse"))?;
-            let (aws, unresolved) =
-                agent_runtime::provider::aws::open(&url, Some(credentials.clone()), aws_start)
-                    .await
-                    .map_err(named)?;
+            let (aws, unresolved) = agent_runtime::provider::aws::open(
+                &url,
+                None,
+                Some(credentials.clone()),
+                aws_start,
+            )
+            .await
+            .map_err(named)?;
             let mut signed = json!({"auth":"sigv4","region":aws.region(),
                 "credentials":aws.source()});
             // Keys the CLI cannot resolve yet leave this binding waiting on a

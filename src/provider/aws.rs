@@ -49,12 +49,13 @@ pub fn endpoint(url: &reqwest::Url) -> Option<(String, &'static str)> {
     .then(|| (region.to_owned(), service))
 }
 
-/// Credentials for the Bedrock endpoint at `url`, resolved once now. Keys
-/// the AWS CLI cannot resolve yet (no login, an expired SSO session) do not
+/// Credentials for the Bedrock endpoint at `url`, `profile`'s or else the
+/// chain's, resolved once now. Keys the AWS CLI cannot resolve yet (no login, an expired SSO session) do not
 /// stop the daemon: the binding is returned with the reason, and its first
 /// call resolves again, so `aws sso login` fixes it in place.
 pub async fn open(
     url: &reqwest::Url,
+    profile: Option<&str>,
     withheld: Option<Credentials>,
     start: &Start,
 ) -> Result<(Aws, Option<Error>)> {
@@ -63,7 +64,7 @@ pub async fn open(
         "a signed provider's host is bedrock-runtime.REGION.amazonaws.com or bedrock-mantle.REGION.api.aws",
     ))?;
     let withheld = withheld.as_ref().map(|credentials| credentials as &_);
-    let (aws, unresolved) = Aws::open(region, service, withheld, start).await;
+    let (aws, unresolved) = Aws::open(region, service, profile, withheld, start).await;
     Ok((aws, unresolved.map(Error::from)))
 }
 

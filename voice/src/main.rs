@@ -305,7 +305,7 @@ fn endpoint(start: &Start) -> Result<sonic::Endpoint, (&'static str, String)> {
                 None => std::env::var(name).ok().filter(|v| !v.is_empty()),
             };
             let read = |path: &str| std::fs::read_to_string(path).ok();
-            aws::region(&env, &read)
+            aws::region(None, &env, &read)
                 .map_err(|why| ("region_unsupported", why))?
                 .unwrap_or_else(|| aws::DEFAULT_REGION.to_owned())
         }
@@ -313,6 +313,6 @@ fn endpoint(start: &Start) -> Result<sonic::Endpoint, (&'static str, String)> {
     if !sonic::REGIONS.contains(&region.as_str()) {
         return Err(("region_unsupported", region));
     }
-    let aws = Arc::new(Aws::new(region.clone(), "bedrock", None, kept));
+    let aws = Arc::new(Aws::new(region.clone(), "bedrock", None, None, kept));
     sonic::Endpoint::bedrock(&region, aws).map_err(|why| ("network", why))
 }
