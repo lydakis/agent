@@ -86,6 +86,7 @@ mod picker;
 mod pinned;
 mod place;
 mod plan;
+mod problems;
 mod project;
 mod projects;
 mod prompt;
@@ -22104,10 +22105,13 @@ impl App {
                 typed,
                 pictures,
                 quotes,
-                ..
+                answering,
             } => {
                 self.give_back(&typed, pictures);
                 self.quotes_back(quotes);
+                if answering.is_some() {
+                    self.own_words();
+                }
             }
             Then::Zen(_, typed) => self.give_back(&typed, Vec::new()),
             Then::Ran(_) => {
@@ -22119,8 +22123,20 @@ impl App {
             Then::Retried(kept) => self.denials = kept,
             Then::Held => hold(&mut self.unsent, prompt),
             Then::Closes(_) => {}
-            Then::Spoken { said, .. } => self.give_back(&said, Vec::new()),
+            Then::Spoken { said, answering } => {
+                self.give_back(&said, Vec::new());
+                if answering.is_some() {
+                    self.own_words();
+                }
+            }
         }
+    }
+
+    /// Words given back after their answer was refused are the person's
+    /// own, as after Esc: they answer no card unseen, neither the one
+    /// they were for nor the next open one, until the person picks one.
+    fn own_words(&mut self) {
+        self.chatting = !self.asks.is_empty();
     }
 
     /// Words the person sent that did not go, back in the composer: in
@@ -22246,6 +22262,7 @@ impl App {
                 if let Some((typed, pictures, quotes)) = back {
                     self.give_back(&typed, pictures);
                     self.quotes_back(quotes);
+                    self.own_words();
                 }
                 return;
             }
@@ -23117,6 +23134,7 @@ impl App {
         for (id, said) in held {
             if !said.is_empty() {
                 self.give_back(&said, Vec::new());
+                self.own_words();
             }
             if let Some(voice) = &mut self.voice {
                 voice.result(&id, voice::STAYED);
@@ -44077,6 +44095,97 @@ mod tests {
         json!({"question": "Ship it?", "why": "w",
             "options": [{"label": "Now", "explanation": "e"},
                         {"label": "Later", "explanation": "e"}]})
+    }
+
+    /// Words for a card answered already come back as the person's own:
+    /// the next open card, now first, takes no focus, so the next Enter
+    /// sends them to the lead as a message and that card stays open; a
+    /// pick still answers it. A task's card and the lead's own alike.
+    #[tokio::test]
+    async fn words_refused_for_a_card_answered_already_answer_no_other_card() {
+        let task = |id: &str| {
+            let mut ask = asks::call(id, &ship_it()).unwrap();
+            ask.task = Some(asks::Asker {
+                bot: "calc.ask".into(),
+                name: "calc.ask".into(),
+            });
+            ask
+        };
+        let own = |id: &str| asks::call(id, &json!({"question": "Tag 2.4.0?"})).unwrap();
+        // Answered already in its agent's history, the card in focus;
+        // the other card open, first among those pinned.
+        for (stale_bot, answered, other) in [
+            ("calc.ask", task("ask:4/c1"), own("ask:7/c9")),
+            ("calc.lead", own("ask:4/c1"), task("ask:2/q1")),
+        ] {
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = sent.clone();
+            let history = asked_history(true, false);
+            let client = daemon_answering(move |asked| {
+                if asked["op"] == "submit" {
+                    seen.lock().unwrap().push(asked.clone());
+                    return json!({"message": 9, "turn": 9});
+                }
+                match asked["bot"] == stale_bot {
+                    true => history_read(&history, asked).unwrap_or_else(|| json!({})),
+                    false => json!({}),
+                }
+            })
+            .await;
+            let mut app = app(client);
+            app.bot = "calc.lead".into();
+            app.asks = vec![other.clone(), answered.clone()];
+            app.focus = Some(answered.key());
+            let words = "I approved one that came up";
+            app.input.set(words);
+            assert!(app.answering_over(80).is_some());
+            app.submit().await;
+            app.beside_done().await;
+            assert!(sent.lock().unwrap().is_empty(), "{stale_bot}: nothing went");
+            assert_eq!(
+                app.notice.as_deref(),
+                Some("that question was answered already")
+            );
+            assert_eq!(app.input.trim(), words);
+            let open: Vec<String> = app.asks.iter().map(asks::Ask::key).collect();
+            assert_eq!(open, [other.key()], "{stale_bot}");
+            assert!(app.asking().is_none(), "{stale_bot}: no card in focus");
+            assert!(app.answering_over(80).is_none(), "{stale_bot}");
+            // A pick brings the open card back, and Esc sets it aside again.
+            let press = |code, modifiers| Event::Key(event::KeyEvent::new(code, modifiers));
+            app.key(press(KeyCode::Up, KeyModifiers::ALT)).await;
+            assert_eq!(app.asking().map(asks::Ask::key), Some(other.key()));
+            app.key(press(KeyCode::Esc, KeyModifiers::NONE)).await;
+            assert!(app.asking().is_none(), "{stale_bot}");
+            // The next Enter: a message of the person's own to the lead.
+            app.submit().await;
+            app.beside_done().await;
+            let sent = sent.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1, "{stale_bot}: {sent:?}");
+            assert_eq!(
+                (sent[0]["bot"].as_str(), words_sent(&sent[0])),
+                (Some("calc.lead"), words),
+                "{stale_bot}"
+            );
+            let open: Vec<String> = app.asks.iter().map(asks::Ask::key).collect();
+            assert_eq!(open, [other.key()], "{stale_bot}: still open");
+        }
+        // Said out loud and refused, its card settled, as typed.
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let answered = own("ask:4/c1");
+        app.asks = vec![own("ask:7/c9")];
+        app.focus = Some(answered.key());
+        let then = Then::Spoken {
+            said: "ship it".into(),
+            answering: Some(answered),
+        };
+        app.unsent(
+            String::new(),
+            then,
+            "that question was answered already".into(),
+        );
+        assert_eq!(app.input.trim(), "ship it");
+        assert!(app.asking().is_none());
     }
 
     /// The person's answer to this agent's question, sent from another

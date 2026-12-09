@@ -15,7 +15,7 @@
 use crate::served::Role;
 use serde_json::{Value, json};
 
-/// Memory, which every agent of Sonny's has.
+/// Memory and problem reports, which every agent of Sonny's has.
 pub const BASE: &str = "sonny";
 /// `exec`, in a set of its own: both its texts together are most of what
 /// a set may take.
@@ -81,7 +81,7 @@ pub fn sets() -> Vec<Set> {
     let mut agent = own();
     agent.extend(crate::served::agent_tools());
     vec![
-        set(BASE, vec![crate::served::memory()]),
+        set(BASE, vec![crate::served::memory(), crate::problems::tool()]),
         set(
             EXEC,
             crate::exec::tool(false)
@@ -488,6 +488,7 @@ mod tests {
     fn a_role_is_the_sets_it_follows() {
         let worker = names(&tools(Role::WORKER));
         assert!(worker.contains(&crate::served::MEMORY.to_owned()));
+        assert!(worker.contains(&crate::problems::TOOL.to_owned()));
         for none in [
             crate::served::START,
             crate::served::REMOVE,

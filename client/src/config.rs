@@ -104,6 +104,7 @@
 //! url = "https://abc123.execute-api.us-east-1.amazonaws.com/mcp"
 //! sigv4 = "execute-api"         # the service it signs for
 //! region = "us-east-1"          # the region it signs for
+//! profile = "ledger-account"    # the AWS profile whose keys sign, and no other's; the chain's by default
 //! [sonny.links.devbox]          # devbox's agents use this machine's browser, MCP servers and opens while it is connected
 //! host = "me@devbox"            # what ssh dials
 //! machine = "laptop"            # what the agents there call this machine, its hostname by default
@@ -1463,7 +1464,7 @@ pub struct McpServer {
     pub bearer_token_env_var: Option<String>,
     pub http_headers: BTreeMap<String, String>,
     /// Each request signed with AWS Signature Version 4 for this service and
-    /// region, with keys from the AWS chain.
+    /// region, with keys from the AWS chain or one profile.
     pub sigv4: Option<Sigv4>,
     pub enabled: bool,
     /// Only these of its tools, when set.
@@ -1481,11 +1482,13 @@ pub struct McpServer {
 }
 
 /// What a server behind AWS IAM is signed for: `sigv4` (the service, as
-/// `execute-api` for API Gateway) and `region`.
+/// `execute-api` for API Gateway) and `region`, and `profile`, the AWS
+/// profile whose keys alone sign, when one is named.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sigv4 {
     pub service: String,
     pub region: String,
+    pub profile: Option<String>,
 }
 
 impl McpServer {
@@ -1621,7 +1624,7 @@ pub fn named(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-const MCP_KEYS: [&str; 17] = [
+const MCP_KEYS: [&str; 18] = [
     "command",
     "args",
     "env",
@@ -1631,6 +1634,7 @@ const MCP_KEYS: [&str; 17] = [
     "http_headers",
     "sigv4",
     "region",
+    "profile",
     "enabled",
     "enabled_tools",
     "disabled_tools",
@@ -1684,7 +1688,7 @@ fn mcp_server(name: &str, value: &toml::Value) -> Result<McpServer, String> {
         enabled: true,
         ..McpServer::default()
     };
-    let mut sigv4 = (None, None);
+    let (mut sigv4, mut profile) = ((None, None), None);
     for (key, value) in table {
         let key = key.as_str();
         if !MCP_KEYS.contains(&key) {
@@ -1734,6 +1738,7 @@ fn mcp_server(name: &str, value: &toml::Value) -> Result<McpServer, String> {
                     "bearer_token_env_var" => server.bearer_token_env_var = Some(text),
                     "sigv4" => sigv4.0 = Some(text),
                     "region" => sigv4.1 = Some(text),
+                    "profile" => profile = Some(text),
                     _ => server.description = Some(text),
                 }
             }
@@ -1760,10 +1765,21 @@ fn mcp_server(name: &str, value: &toml::Value) -> Result<McpServer, String> {
                     "{at} takes sigv4 or bearer_token_env_var, not both"
                 ));
             }
-            Some(Sigv4 { service, region })
+            if profile
+                .as_deref()
+                .is_some_and(|profile| profile.trim().is_empty())
+            {
+                return Err(format!("{at}.profile names an AWS profile"));
+            }
+            Some(Sigv4 {
+                service,
+                region,
+                profile,
+            })
         }
         (Some(_), None) => return Err(format!("{at}.sigv4 goes with region")),
         (None, Some(_)) => return Err(format!("{at}.region goes with sigv4")),
+        (None, None) if profile.is_some() => return Err(format!("{at}.profile goes with sigv4")),
         (None, None) => None,
     };
     match (&server.command, &server.url) {
@@ -3974,8 +3990,18 @@ mod tests {
             ledger.sonny.mcp_servers["ledger"].sigv4,
             Some(Sigv4 {
                 service: "execute-api".into(),
-                region: "eu-west-1".into()
+                region: "eu-west-1".into(),
+                profile: None,
             })
+        );
+        let account = parse(
+            "[sonny.mcp_servers.ledger]\nurl = \"https://abc.execute-api.eu-west-1.amazonaws.com/mcp\"\nsigv4 = \"execute-api\"\nregion = \"eu-west-1\"\nprofile = \"ledger\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (account.sonny.mcp_servers["ledger"].sigv4.as_ref())
+                .and_then(|sigv4| sigv4.profile.as_deref()),
+            Some("ledger")
         );
         let files = &config.sonny.mcp_servers["files"];
         assert_eq!(files.args, ["-y", "server"]);
@@ -4049,6 +4075,14 @@ mod tests {
             (
                 "[sonny.mcp_servers.x]\nurl = \"https://b\"\nregion = \"us-east-1\"",
                 "sonny.mcp_servers.x.region goes with sigv4",
+            ),
+            (
+                "[sonny.mcp_servers.x]\nurl = \"https://b\"\nprofile = \"work\"",
+                "sonny.mcp_servers.x.profile goes with sigv4",
+            ),
+            (
+                "[sonny.mcp_servers.x]\nurl = \"https://b\"\nsigv4 = \"execute-api\"\nregion = \"us-east-1\"\nprofile = \" \"",
+                "sonny.mcp_servers.x.profile names an AWS profile",
             ),
             (
                 "[sonny.mcp_servers.x]\nurl = \"https://b\"\nsigv4 = \"execute-api\"\nregion = \"US East\"",

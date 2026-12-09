@@ -1089,7 +1089,7 @@ pub fn card() -> Vec<ratatui::text::Line<'static>> {
 
 const USAGE: &str = "sonny mcp list [--json]
 sonny mcp add NAME [--env KEY=VALUE]... [--description TEXT] -- COMMAND [ARG]...
-sonny mcp add NAME --url URL [--bearer-token-env-var VAR | --sigv4 SERVICE --region REGION] [--description TEXT]
+sonny mcp add NAME --url URL [--bearer-token-env-var VAR | --sigv4 SERVICE --region REGION [--profile PROFILE]] [--description TEXT]
 sonny mcp remove NAME
 sonny mcp import [--yes | --json]
 sonny mcp tool
@@ -1279,6 +1279,9 @@ fn added(args: &[String]) -> Result<toml::Table, String> {
             "--region" => {
                 keys.insert("region".into(), value()?.into());
             }
+            "--profile" => {
+                keys.insert("profile".into(), value()?.into());
+            }
             "--description" => {
                 keys.insert("description".into(), value()?.into());
             }
@@ -1379,6 +1382,11 @@ mod tests {
         .unwrap();
         assert_eq!(keys["sigv4"].as_str(), Some("execute-api"));
         assert_eq!(keys["region"].as_str(), Some("us-east-1"));
+        let account = added(&args(
+            "--url https://x --sigv4 execute-api --region us-east-1 --profile ledger",
+        ))
+        .unwrap();
+        assert_eq!(account["profile"].as_str(), Some("ledger"));
         let both = added(&args(
             "--url https://x --sigv4 execute-api --region us-east-1 --bearer-token-env-var T",
         ));

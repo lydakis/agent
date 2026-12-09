@@ -6800,38 +6800,15 @@ impl AgentCall<'_> {
             Agents::Send {
                 to,
                 message,
-                interrupt,
                 quotes,
                 replaces,
                 schema,
                 request_id,
             } => {
                 // A message to another bot steers, as Codex's agent mail
-                // joins the running turn; only an interrupt's message, and
-                // one whose schema shapes the reply of the turn it starts,
-                // wait, for a turn of their own.
-                let mut delivery = if schema.is_some() { "queue" } else { "steer" };
-                // The turn to stop, of a bot this one made, read before the
-                // message goes; it is stopped only once the message is in
-                // line, so a retried call, which sends nothing new, stops
-                // nothing either.
-                let mut running = None;
-                if interrupt {
-                    let target = request(json!({"op":"inspect","bot":to})).await?;
-                    let made = target["bot_id"].as_i64() == Some(bot_id)
-                        || target["created_by_id"].as_i64() == Some(bot_id);
-                    if !made {
-                        return Err(Error::with(
-                            "not_permitted",
-                            format!(
-                                "{to} was not made by this bot, so this bot may not interrupt it"
-                            ),
-                        ));
-                    }
-                    running = target["running_turn"].as_i64();
-                    // Its own turn, after the one stopped.
-                    delivery = "queue";
-                }
+                // joins the running turn; only one whose schema shapes the
+                // reply of the turn it starts waits, for a turn of its own.
+                let delivery = if schema.is_some() { "queue" } else { "steer" };
                 let request_id = request_id.unwrap_or_else(|| self.call_request(call_id));
                 let sent = request(json!({"op":"submit","bot":to,"request_id":request_id,
                     "prompt":message,"delivery":delivery,
@@ -6839,23 +6816,12 @@ impl AgentCall<'_> {
                     "quotes":(!quotes.is_empty()).then_some(quotes),"replaces":replaces,
                     "output_schema":schema}))
                 .await?;
-                let mut interrupted = Value::Null;
-                if let Some(turn) = running
-                    && sent["duplicate"] != true
-                {
-                    // A turn that ended meanwhile answers how it ended.
-                    request(json!({"op":"interrupt","bot":to,"turn":turn})).await?;
-                    interrupted = json!(turn);
-                }
                 let mut answer = json!({"status":sent["status"]});
                 if let Some(message) = sent["message"].as_i64() {
                     answer["handle"] = json!(format!("{to}/{message}"));
                 }
                 if sent["duplicate"] == true {
                     answer["duplicate"] = json!(true);
-                }
-                if !interrupted.is_null() {
-                    answer["interrupted_turn"] = interrupted;
                 }
                 // What became of the message this one replaces.
                 let replaced = &sent["replaced"];
@@ -10654,6 +10620,7 @@ mod tests {
         let without_cli = Aws::new(
             "us-east-1".into(),
             "bedrock",
+            None,
             None,
             vec![
                 ("AWS_ACCESS_KEY_ID".into(), String::new()),
