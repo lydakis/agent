@@ -3067,7 +3067,6 @@ impl Session {
                 unread.push((answer.message, ask.clone()));
             }
             answer.is_none()
-                && !(heard.settled.iter()).any(|(node, call)| asks::about(ask, *node, call))
         });
         // One whose answer left the line meanwhile is put if taken back
         // unread, and answered if read.
@@ -3080,6 +3079,11 @@ impl Session {
             }
             None => true,
         });
+        let settled = |ask: &asks::Ask| {
+            (heard.settled.iter()).any(|(node, call)| asks::about(ask, *node, call))
+        };
+        open.retain(|ask| !settled(ask));
+        unread.retain(|(_, ask)| !settled(ask));
         // Those answered and not read yet wait on that answer: put should
         // it be taken back unread.
         for (message, ask) in unread {
@@ -6490,6 +6494,16 @@ mod tests {
                 true => assert_eq!(put, ["Old?"]),
                 false => assert_eq!(put, ["Old?", "Ship it?"]),
             }
+            // Closed too before the read ended: not put either way.
+            let agent = test_agent();
+            let session = bound_session(&agent, "s1", client.clone(), bot, None);
+            session.state.lock().await.heard = Some(Heard::default());
+            session.on(&agent, &left).await;
+            let closed = json!({"event": "related", "bot": bot, "data": {"kind": asks::CLOSED,
+                "node": 20, "call_id": "c1", "body": {"outcome": "withdrawn"}}});
+            session.on(&agent, &closed).await;
+            session.questions(&agent, &client, bot, 4).await;
+            assert_eq!(forms_put(&agent), ["Old?"]);
         }
     }
 
