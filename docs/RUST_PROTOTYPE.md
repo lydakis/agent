@@ -874,8 +874,9 @@ sign-in (`client_id=dynamic_agent_client`, PKCE, a `127.0.0.1` callback,
 default port 1455), checks the ID token against OpenAI's keys and the plan
 scope `chatgpt.tokens.use.direct`, and writes `~/.agent/chatgpt.json`
 (`AGENT_CHATGPT_LOGIN` names another file) with mode 0600; `--as ACCOUNT`
-saves another plan's login as `chatgpt@ACCOUNT.json` beside it, for the
-instance `chatgpt@ACCOUNT`. Later sign-ins
+saves another plan's login as `~/.agent/keys/chatgpt@ACCOUNT.json`, where
+no sandboxed bot reads it (beside the file `AGENT_CHATGPT_LOGIN` names, where
+it names one), for the instance `chatgpt@ACCOUNT`. Later sign-ins
 reuse the issued client and must return the same account (`sub`), else
 `login_account_changed`; a first sign-in without the plan scope is still
 saved, so the next one reuses its client. The printed address leaves out
@@ -933,7 +934,7 @@ two accounts give two rate-limit buckets. A bot's model path stays
   `AWS_BEARER_TOKEN_BEDROCK` in the environment are ignored, so a stray key
   never signs as another account.
 - On `chatgpt`, the login `agent login chatgpt --as ACCOUNT` saved, in
-  `chatgpt@ACCOUNT.json` beside `chatgpt.json`.
+  `~/.agent/keys/chatgpt@ACCOUNT.json`.
 - Anywhere else, the variable that holds the key, as `KEY_ENV` would.
 
 Beside a `KEY_ENV`, `@ACCOUNT` only names the instance, and the key comes

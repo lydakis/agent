@@ -874,9 +874,15 @@ fn check_daemon(options: &Options, ready: &Value) -> Result<()> {
     if options.providers_explicit {
         for spec in &options.providers {
             let requested = crate::server::ProviderSpec::parse(spec)?;
+            // One of several instances is compared with its own binding.
             let running = &ready["providers"][&requested.name];
+            let instance = requested.instance();
+            let running = match running.get("instances") {
+                Some(each) => &each[&instance],
+                None => running,
+            };
             if running.is_null() {
-                differences.push(format!("--provider {}: not registered", requested.name));
+                differences.push(format!("--provider {instance}: not registered"));
             } else if running["family"] != requested.family.name()
                 || running["url"] != requested.url
                 || running["transport"] != requested.transport()
@@ -885,7 +891,7 @@ fn check_daemon(options: &Options, ready: &Value) -> Result<()> {
                 let signed = |sigv4| if sigv4 { " signed with SigV4" } else { "" };
                 differences.push(format!(
                     "--provider {}: requested {},{} over {}{} but daemon has {},{} over {}{}",
-                    requested.name,
+                    instance,
                     requested.family.name(),
                     requested.url,
                     requested.transport(),
@@ -4980,6 +4986,38 @@ mod tests {
                 .contains("over http signed with SigV4 but daemon has")
         );
         assert!(check_daemon(&keyed, &ready(Some("sigv4"))).is_err());
+    }
+
+    /// Each instance a client names is compared with its own binding, so
+    /// accounts in two regions attach as they started.
+    #[test]
+    fn attach_compares_each_instance_with_its_own_binding() {
+        let url =
+            |region: &str| format!("https://bedrock-runtime.{region}.amazonaws.com/anthropic/v1");
+        let (east, west) = (url("us-east-1"), url("us-west-2"));
+        let args = [
+            "stats".to_owned(),
+            "--store".into(),
+            "s".into(),
+            "--provider".into(),
+            format!("b@a=anthropic,{east}"),
+            "--provider".into(),
+            format!("b@c=anthropic,{west}"),
+        ];
+        let options = parse(&args).unwrap();
+        let binding =
+            |url: &str| json!({"family":"anthropic","url":url,"transport":"http","auth":"sigv4"});
+        let mut first = binding(&east);
+        first["instances"] = json!({"b@a": binding(&east), "b@c": binding(&west)});
+        assert!(check_daemon(&options, &json!({"providers":{"b":first}})).is_ok());
+        first["instances"]["b@c"] = binding(&east);
+        let refused = check_daemon(&options, &json!({"providers":{"b":first}})).unwrap_err();
+        assert!(
+            refused
+                .detail
+                .unwrap()
+                .contains("--provider b@c: requested")
+        );
     }
 
     #[test]

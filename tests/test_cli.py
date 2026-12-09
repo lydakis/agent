@@ -2930,6 +2930,39 @@ class ModelListTests(ModelFixture):
         self.assertEqual(applied['provider_reload']['fallbacks'], {'openai/*': 'openai/synthetic-backup'})
         self.assertEqual(sorted(applied['providers']), ['openai'])
 
+    def test_an_account_dropped_from_the_config_is_reported_and_the_rest_kept(self):
+        # Two accounts of one provider, keyed from the keys file.
+        keys = self.home / '.agent' / 'keys' / 'env'
+        keys.parent.mkdir(parents=True)
+        keys.write_text('KEY_A=a\nKEY_B=b\n')
+        keys.chmod(0o600)
+        config = self.home / '.agent' / 'config.toml'
+        both = f'openai@KEY_A=responses,{self.url} openai@KEY_B=responses,{self.url}'
+        config.write_text(f'provider = "{both}"\n')
+
+        def stats():
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(str(self.state) + '.sock')
+                lines = s.makefile('rw')
+                lines.readline()
+                lines.write(json.dumps({'id': 1, 'op': 'stats'}) + '\n')
+                lines.flush()
+                return next(m for m in map(json.loads, lines) if m.get('id') == 1)['result']
+
+        self.agent('run', *self.store, '--model', 'openai/synthetic-model', '--new', '--bot', 'Bob', 'hello')
+        self.assertEqual(sorted(stats()['providers']['openai']['instances']), ['openai@KEY_A', 'openai@KEY_B'])
+        # One account goes: reported as removed, so held turns are tried
+        # again, and the provider stays for its agents on the other.
+        config.write_text(f'provider = "openai@KEY_A=responses,{self.url}"\n')
+        deadline = time.monotonic() + 20
+        while (stats()['provider_reload'] or {}).get('status') != 'applied':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        reload = stats()['provider_reload']
+        self.assertEqual((reload['added'], reload['removed'], reload['changed']), ([], ['openai@KEY_B'], []))
+        self.assertNotIn('instances', stats()['providers']['openai'])
+        self.agent('run', *self.store, '--bot', 'Bob', 'hello again')
+
     def test_an_edit_to_the_config_s_fallbacks_applies_without_a_restart(self):
         self.model.models = ('synthetic-model', 'synthetic-backup')
         config = self.home / '.agent' / 'config.toml'

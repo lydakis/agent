@@ -231,16 +231,20 @@ async fn build(
         providers.insert(name.clone(), provider);
         new_bindings.insert(name, binding);
     }
-    let was: std::collections::BTreeSet<&str> = (was.keys())
-        .map(|instance| instance.split_once('@').map_or(*instance, |(name, _)| name))
-        .collect();
-    let mut removed: Vec<String> = was
-        .into_iter()
-        .filter(|name| !providers.contains_key(*name))
-        .map(str::to_owned)
+    // Instances gone, an account of a name kept among them; and the names
+    // gone whole, which agents may still use.
+    let now: std::collections::HashSet<String> =
+        parsed.iter().map(|spec| spec.instance()).collect();
+    let mut removed: Vec<String> = (was.keys())
+        .filter(|instance| !now.contains(**instance))
+        .map(|instance| (*instance).to_owned())
         .collect();
     removed.sort();
-    let mut unusable = removed.clone();
+    let gone: std::collections::BTreeSet<&str> = (was.keys())
+        .map(|instance| instance.split_once('@').map_or(*instance, |(name, _)| name))
+        .filter(|name| !providers.contains_key(*name))
+        .collect();
+    let mut unusable: Vec<String> = gone.into_iter().map(str::to_owned).collect();
     unusable.extend(retyped);
     unusable.sort();
     let named = fallbacks.on(&unusable);

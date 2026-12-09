@@ -2,7 +2,7 @@
 //! (developers.openai.com/siwc, read 2026-10-20). It runs in this process,
 //! never the daemon's: the browser's callback reaches 127.0.0.1 on the
 //! machine with the browser. It writes `~/.agent/chatgpt.json`, or with
-//! `--as ACCOUNT` `~/.agent/chatgpt@ACCOUNT.json` for the provider instance
+//! `--as ACCOUNT` `~/.agent/keys/chatgpt@ACCOUNT.json` for the provider instance
 //! `chatgpt@ACCOUNT`, which the daemon reads and refreshes from then on.
 use agent_runtime::provider::login::{self, PLAN_SCOPE, Saved};
 use agent_runtime::{Error, Result, fail_with};

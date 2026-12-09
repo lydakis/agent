@@ -558,7 +558,7 @@ fn print_flags(flags: &str) {
             ),
             "--as" => (
                 "ACCOUNT",
-                "Save the sign-in as ACCOUNT, for the provider instance chatgpt@ACCOUNT, beside the default one",
+                "Save the sign-in as ACCOUNT, for the provider instance chatgpt@ACCOUNT, in ~/.agent/keys",
             ),
             "--context-bytes" => ("N", "A new bot's model context bytes; default 8 MiB"),
             "--context-items" => ("N", "A new bot's model context items; default 4096"),
