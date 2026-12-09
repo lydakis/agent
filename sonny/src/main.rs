@@ -1078,7 +1078,12 @@ impl App {
                 self.woken.clone(),
             );
             open.want_rows(self.projects.is_some());
+            // Reports that came while none was followed (in zen, say).
+            let caught_up = self.other_projects.is_none();
             self.other_projects = Some((open, Instant::now()));
+            if caught_up {
+                self.problems_again();
+            }
         }
     }
 
@@ -1094,13 +1099,7 @@ impl App {
         if reported.is_empty() {
             return false;
         }
-        // Open, or put aside for Ctrl+] to bring back.
-        let aside = self.closed.as_mut().and_then(|(_, watch)| watch.as_mut());
-        for watch in self.watch.iter_mut().chain(aside) {
-            if let Some(view) = &mut watch.problems {
-                view.again();
-            }
-        }
+        self.problems_again();
         // Drawn in another's pane, the window around it says it.
         if !self.options.embedded
             && let Some(first) = reported.iter().find(|said| said.fresh)
@@ -1108,6 +1107,16 @@ impl App {
             self.notice = Some(format!("{} reported a problem · /problems", first.agent));
         }
         true
+    }
+
+    /// `/problems` read again, open or put aside for Ctrl+] to bring back.
+    fn problems_again(&mut self) {
+        let aside = self.closed.as_mut().and_then(|(_, watch)| watch.as_mut());
+        for watch in self.watch.iter_mut().chain(aside) {
+            if let Some(view) = &mut watch.problems {
+                view.again();
+            }
+        }
     }
 
     /// The agents of other projects that need the person and that the
@@ -5787,9 +5796,14 @@ enum Landing {
     /// were drawn again for it, each once.
     Ask(String, Vec<u64>),
     /// The start of this turn, as a problem report names it, and the pages
-    /// let go that were drawn again for it, each once.
+    /// let go that were drawn again for it, each once ([`TRIMMED`] once the
+    /// conversation was drawn anew for it).
     Turn(i64, Vec<u64>),
 }
+
+/// Among a turn landing's pages: the conversation was drawn anew for it,
+/// its oldest rows having gone to make room.
+const TRIMMED: u64 = u64::MAX;
 
 /// What a page of older items was drawn from: its nodes, the turn each
 /// was made in, what newer pages' calls returned that it has the calls
@@ -24311,7 +24325,7 @@ impl App {
     fn land_turn(&mut self, turn: i64, mut searched: Vec<u64>) {
         self.landing = Some(Landing::Turn(turn, searched.clone()));
         self.flush();
-        if self.again.is_some() {
+        if self.again.is_some() || self.repaint || self.repaint_read.is_some() {
             return;
         }
         // A page let go that holds some of it, its start perhaps: drawn
@@ -24344,6 +24358,19 @@ impl App {
                 self.screen.show_row(row, 2);
                 return;
             }
+        }
+        // The oldest rows went to make room: drawn anew from the newest
+        // page, as Home does, and read back to it once more.
+        if self.screen.trimmed() && !searched.contains(&TRIMMED) {
+            self.first_node = None;
+            self.first_turn = None;
+            self.older = None;
+            self.unpaired.clear();
+            self.turn_starts.clear();
+            self.repaint = true;
+            searched.push(TRIMMED);
+            self.landing = Some(Landing::Turn(turn, searched));
+            return;
         }
         self.landing = None;
         self.notice = Some(format!(
@@ -47133,6 +47160,38 @@ mod tests {
         assert_eq!(app.turn_starts.get(&40), Some(&40));
         app.draw(&mut terminal).unwrap();
         assert!(drawn_at(&terminal, "worked on 40").is_some());
+    }
+
+    /// A turn whose rows were trimmed away to make room is read back to,
+    /// the conversation drawn anew from its newest page as Home does, not
+    /// said to be gone.
+    #[tokio::test]
+    async fn a_turn_trimmed_away_is_drawn_anew_and_read_back_to() {
+        let (mut app, mut terminal, _reads, _tell) =
+            asked_past_the_replay(Default::default()).await;
+        // Rows enough that the oldest go to make room.
+        for _ in 0..14 {
+            app.screen.push(vec![Line::from("filler"); 1_000]);
+            app.draw(&mut terminal).unwrap();
+        }
+        assert!(app.screen.trimmed());
+        app.open_turn("shop.lead/150");
+        for _ in 0..400 {
+            if app.landing.is_none() {
+                break;
+            }
+            if std::mem::take(&mut app.repaint) {
+                app.repaint(&mut terminal).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.repaint_came().await;
+            app.older_came().await;
+            app.land_tick();
+        }
+        assert!(app.landing.is_none());
+        assert_eq!(app.notice, None);
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "worked on 150").is_some());
     }
 
     /// A turn of an agent no longer there is said, and nothing opens.
