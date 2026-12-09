@@ -7360,6 +7360,9 @@ struct Asked {
     /// leaves the composer where the person put it.
     focused: Option<(Option<usize>, u64)>,
     followed: Option<String>,
+    /// The pick as last looked at and the question it stood on, so rows
+    /// that move under it leave it on that question.
+    held: (Option<usize>, Option<String>),
 }
 
 /// A question answered from `/status`, folded there for a moment.
@@ -17439,11 +17442,20 @@ impl App {
             return false;
         };
         let version = watch.asked.version;
+        // The question picked, looked up again only once the pick moved:
+        // rows read anew may move it, not what it stands on.
+        if watch.asked.held.0 != watch.pick {
+            let picked = (watch.pick).and_then(|at| card_picks(watch, width).into_iter().nth(at));
+            let key = match picked {
+                Some(Picked::Question(key)) => Some(key),
+                _ => None,
+            };
+            watch.asked.held = (watch.pick, key);
+        }
         // An answer folded here leaves in time, or once the pick moves off.
         if let Some(answered) = &watch.asked.answered {
             let key = answered.ask.key();
-            let picked = (watch.pick).and_then(|at| card_picks(watch, width).into_iter().nth(at));
-            if answered.at.elapsed() >= ANSWERED_FOR || picked != Some(Picked::Question(key)) {
+            if answered.at.elapsed() >= ANSWERED_FOR || watch.asked.held.1 != Some(key) {
                 watch.asked.answered = None;
                 watch.asked.from = None;
             }
@@ -17510,7 +17522,6 @@ impl App {
             let oldest = |ask: &asks::Ask| (asks::turn_of(&ask.id), ask.key());
             here.sort_by_key(oldest);
             elsewhere.sort_by_key(oldest);
-            let held = (watch.pick).and_then(|at| card_picks(watch, width).into_iter().nth(at));
             // The rows laid out of those that left go with them.
             let listed: std::collections::HashSet<String> = (here.iter().chain(&elsewhere))
                 .map(asks::Ask::key)
@@ -17522,7 +17533,7 @@ impl App {
             watch.asked.version += 1;
             // The question picked keeps the pick; one that left gives it
             // to the next question, or the one before where there is none.
-            if let Some(Picked::Question(key)) = held {
+            if let Some(key) = watch.asked.held.1.clone() {
                 let picks = card_picks(watch, width);
                 let from = watch.pick.unwrap_or(0);
                 let question =
@@ -17544,6 +17555,11 @@ impl App {
                 if let Some(at) = at {
                     watch.pick = Some(at);
                 }
+                let key = match at.and_then(|at| picks.get(at)) {
+                    Some(Picked::Question(key)) => Some(key.clone()),
+                    _ => None,
+                };
+                watch.asked.held = (watch.pick, key);
             }
         }
         // The composer answers the question picked, once the pick moves
@@ -17554,11 +17570,7 @@ impl App {
             && (watch.asked.focused).replace((watch.pick, watch.asked.version))
                 != Some((watch.pick, watch.asked.version))
         {
-            let picked = (watch.pick).and_then(|at| card_picks(watch, width).into_iter().nth(at));
-            let key = match picked {
-                Some(Picked::Question(key)) => Some(key),
-                _ => None,
-            };
+            let key = watch.asked.held.1.clone();
             if watch.asked.followed != key {
                 watch.asked.followed = key.clone();
                 if let Some(key) = key.filter(|key| self.asks.iter().any(|ask| ask.key() == *key)) {
@@ -44810,6 +44822,35 @@ mod tests {
         .await;
         assert!(!app.chatting);
         assert_eq!(app.focus.as_deref(), Some("@calc.halves/ask:3/q2"));
+    }
+
+    /// Rows read anew that add a row above the questions leave the pick
+    /// on the question it stood on, and a number answers that one.
+    #[tokio::test]
+    async fn new_rows_above_leave_the_pick_on_its_question() {
+        let (mut app, _tell, sent) = status_answering().await;
+        pick_question(&mut app, "@calc.halves/ask:3/q2");
+        let watch = app.watch.as_mut().unwrap();
+        watch.rows.insert(
+            1,
+            status_row("calc.docs", "Check the docs", status::Group::Working, ""),
+        );
+        watch.read = Instant::now();
+        app.list_questions();
+        let watch = app.watch.as_ref().unwrap();
+        assert_eq!(
+            watch
+                .pick
+                .and_then(|at| status_text(&app, 80).1.get(at).cloned()),
+            Some(Picked::Question("@calc.halves/ask:3/q2".into()))
+        );
+        app.key(Event::Key(event::KeyEvent::new(
+            KeyCode::Char('2'),
+            KeyModifiers::NONE,
+        )))
+        .await;
+        app.beside_done().await;
+        assert_eq!(sent.lock().unwrap()[0]["bot"], "calc.halves");
     }
 
     /// An answer from `/status` the daemon refuses leaves the question
