@@ -7387,6 +7387,16 @@ impl Asked {
         (self.here.iter().chain(&self.elsewhere)).find(|ask| ask.key() == key)
     }
 
+    /// Whether a question or its asker says `query`, as a find in
+    /// `/status` keeps it.
+    fn says(&self, ask: &asks::Ask, query: &str) -> bool {
+        let by = ask
+            .task
+            .as_ref()
+            .map_or(self.own.as_str(), |task| task.bot.as_str());
+        find::says(query, &ask.question) || find::says(query, by)
+    }
+
     /// How a question's asker is shown in this window's `/status`: by its
     /// short name, whole where it is of another project.
     fn name(&self, ask: &asks::Ask) -> String {
@@ -28877,7 +28887,7 @@ fn status_first_match(watch: &Watch, width: usize) -> Option<usize> {
             status::task_of(&row.bot).is_some_and(|(of, _)| of == task) && status::says(row, query)
         }),
         Picked::Question(key) => {
-            (watch.asked.get(key)).is_some_and(|ask| find::says(query, &ask.question))
+            (watch.asked.get(key)).is_some_and(|ask| watch.asked.says(ask, query))
         }
         Picked::Group(_) => false,
     })
@@ -28955,13 +28965,7 @@ fn lay_out_card(watch: &Watch, width: usize, since: u64) -> Card {
     let says = |asks: &[asks::Ask]| -> Vec<asks::Ask> {
         let query = watch.query().unwrap_or_default();
         (asks.iter())
-            .filter(|ask| {
-                let by = ask
-                    .task
-                    .as_ref()
-                    .map_or(watch.asked.own.as_str(), |task| task.bot.as_str());
-                find::says(query, &ask.question) || find::says(query, by)
-            })
+            .filter(|ask| watch.asked.says(ask, query))
             .cloned()
             .collect()
     };
@@ -44562,6 +44566,13 @@ mod tests {
             !lines.iter().any(|line| line.contains("Tag 3.0.0?")),
             "{lines:#?}"
         );
+        let watch = app.watch.as_ref().unwrap();
+        let first =
+            status_first_match(watch, 80).and_then(|at| card_picks(watch, 80).into_iter().nth(at));
+        assert_eq!(first, Some(Picked::Question("@shop.web/ask:3/q2".into())));
+        // So does one whose asker is named.
+        let watch = app.watch.as_mut().unwrap();
+        watch.finding.as_mut().unwrap().query = "shop.web".into();
         let watch = app.watch.as_ref().unwrap();
         let first =
             status_first_match(watch, 80).and_then(|at| card_picks(watch, 80).into_iter().nth(at));
