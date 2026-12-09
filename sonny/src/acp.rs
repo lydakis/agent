@@ -1006,8 +1006,13 @@ struct State {
     /// again, as its card in a window opens again.
     put: HashMap<String, (asks::Ask, Option<String>)>,
     /// The person's answers waiting in the bot's line, by message, with
-    /// the questions each answers: answered, not read yet.
+    /// the questions each answers: answered, not read yet. And each as
+    /// heard, for the questions a bind reads after it came.
     unread: HashMap<i64, Vec<String>>,
+    in_line: HashMap<i64, asks::InLine>,
+    /// Questions settled, by node and call, while a bind reads the lead's
+    /// open questions: those are not put.
+    settled: Option<Vec<(i64, String)>>,
     /// The words of this part sent as they streamed.
     streamed: String,
     /// The calls shown running, by turn and call: a later turn may use a
@@ -1632,6 +1637,9 @@ impl Session {
             // a while to read, and what the person's words start is not
             // held behind it. One the live follow puts first is put once.
             let asker = follower.clone();
+            if asking.is_some() {
+                asker.state.lock().await.settled = Some(Vec::new());
+            }
             let questions = async {
                 if let Some((client, bot, newest)) = &asking {
                     asker.questions(&agent, client, bot, *newest).await;
@@ -2494,6 +2502,7 @@ impl Session {
                             state.take_back(out, ask);
                         }
                         state.unread.entry(message).or_default().extend(answered);
+                        state.in_line.insert(message, answer);
                     }
                 }
             }
@@ -2505,8 +2514,13 @@ impl Session {
                     && let (Some(node), Some(call)) =
                         (data["node"].as_i64(), data["call_id"].as_str())
                 {
-                    for ask in state.about(node, call) {
+                    let settled = state.about(node, call);
+                    if let Some(reading) = &mut state.settled {
+                        reading.push((node, call.to_owned()));
+                    }
+                    for ask in settled {
                         state.take_back(out, &ask);
+                        state.put.remove(&ask);
                     }
                 }
             }
@@ -2744,7 +2758,10 @@ impl Session {
                     && let Some(turn) = turn
                     && let Some(ask) = asks::call(&asks::id(turn, &call), &arguments)
                 {
-                    let ask = asks::settled(ask, &shown);
+                    // At its call, so what relates to it is told from
+                    // another turn's call of the same id.
+                    let mut ask = asks::settled(ask, &shown);
+                    ask.node = asks::call_node(&client, &bot, &ask.id).await;
                     self.put(agent, &mut state, ask, Some(shown_call));
                     return;
                 }
@@ -3027,8 +3044,22 @@ impl Session {
     /// put every question still waiting on the person, as Sonny's windows
     /// show them; one asked longer ago than that is not put again.
     async fn questions(&self, agent: &Arc<Agent>, client: &Arc<Client>, bot: &str, newest: i64) {
-        let (open, unread) = open_asks(client, bot, newest).await;
+        let (mut open, mut unread) = open_asks(client, bot, newest).await;
         let mut state = self.state.lock().await;
+        // What the live follow heard while they were read: one settled
+        // meanwhile is not put, and one answered meanwhile waits on that
+        // answer as the rest answered in line do.
+        let settled = state.settled.take().unwrap_or_default();
+        open.retain(|ask| {
+            let answer = (state.in_line.values()).find(|answer| answer.answers(ask));
+            if let Some(answer) = answer {
+                unread.push((answer.message, ask.clone()));
+            }
+            answer.is_none()
+                && !settled
+                    .iter()
+                    .any(|(node, call)| asks::about(ask, *node, call))
+        });
         // Those answered and not read yet wait on that answer: put should
         // it be taken back unread.
         for (message, ask) in unread {
@@ -3066,11 +3097,15 @@ impl Session {
     /// turn, their questions are answered; taken back unread, each is put
     /// again, as its card in a window opens again.
     fn left_line(&self, agent: &Arc<Agent>, state: &mut State, message: i64, read: bool) {
+        state.in_line.remove(&message);
         let Some(asked) = state.unread.remove(&message) else {
             return;
         };
-        for id in asked.into_iter().filter(|_| !read) {
-            if let Some((ask, call)) = state.put.get(&id).cloned() {
+        for id in asked {
+            let Some((ask, call)) = state.put.remove(&id) else {
+                continue;
+            };
+            if !read {
                 state.asked.remove(&id);
                 self.put(agent, state, ask, call);
             }
@@ -3985,7 +4020,11 @@ async fn ask(agent: &Arc<Agent>, session: &Arc<Session>, client: &Client, bot: &
     if arguments.is_none() {
         title = format!("{title} (its whole call could not be read, so it can only be denied)")
     }
+    // What a yes always allows is read from the whole call, as shown.
     let mut offered = call.clone();
+    if let Some(arguments) = &arguments {
+        offered["arguments"] = arguments.clone();
+    }
     crate::approvals::offer(&mut offered);
     let (options, always) = permission_options(&offered, arguments.is_some());
     let holds = (!call["handle"].is_string()).then_some(turn).flatten();
@@ -6363,6 +6402,35 @@ mod tests {
         let session = bound_session(&agent, "s1", client.clone(), "calc.lead", None);
         session.state.lock().await.take_back(&agent.out, "ask:2/c0");
         session.questions(&agent, &client, "calc.lead", 4).await;
+        assert_eq!(forms_put(&agent), ["Ship it?"]);
+    }
+
+    /// What the live follow hears while a bind reads the lead's open
+    /// questions counts: one settled meanwhile is not put, and one answered
+    /// in line meanwhile is put only should that answer be taken back
+    /// unread.
+    #[tokio::test]
+    async fn a_thread_that_comes_counts_what_was_heard_while_it_read() {
+        let history = older_and_newer_asks(false);
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
+        })
+        .await;
+        let agent = test_agent();
+        let bot = "calc.lead";
+        let session = bound_session(&agent, "s1", client.clone(), bot, None);
+        session.state.lock().await.settled = Some(Vec::new());
+        let closed = json!({"event": "related", "bot": bot, "data": {"kind": asks::CLOSED,
+            "node": 10, "call_id": "c0", "body": {"outcome": "withdrawn"}}});
+        session.on(&agent, &closed).await;
+        let answered = json!({"event": "queued", "bot": bot, "message": 30,
+            "data": {"status": "queued", "relates_to": {"kind": asks::ANSWERED,
+            "target": {"node": 20, "call_id": "c1"}, "body": {"words": "Now"}}}});
+        session.on(&agent, &answered).await;
+        session.questions(&agent, &client, bot, 4).await;
+        assert!(forms_put(&agent).is_empty());
+        let ended = json!({"event": "message_ended", "bot": bot, "message": 30, "data": {}});
+        session.on(&agent, &ended).await;
         assert_eq!(forms_put(&agent), ["Ship it?"]);
     }
 
