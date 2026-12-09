@@ -2427,7 +2427,13 @@ class RuntimeTests(ModelFixture):
         # As podman's conmon writes a container's exit status for whoever
         # manages it later, a detached command's shell records its own:
         # the daemon that finds it again is not its parent.
+        # A link in the records' place, as an earlier version's sandbox
+        # could leave, is replaced, never followed.
+        elsewhere = self.path / 'elsewhere'
+        elsewhere.mkdir()
+        (self.path / 'state.sqlite.exits').symlink_to(elsewhere)
         client = self.client('shell')
+        self.assertFalse((self.path / 'state.sqlite.exits').is_symlink())
         client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'], **({'settings': settings} if settings else {}))
         exits = self.path / 'state.sqlite.exits'
         # Made as the daemon starts, before any detached command, so a
@@ -2494,6 +2500,7 @@ class RuntimeTests(ModelFixture):
         while any(exits.iterdir()) and time.monotonic() < deadline:
             time.sleep(.05)
         self.assertEqual(list(exits.iterdir()), [])
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_a_foreground_command_past_its_timeout_yields_and_keeps_running(self):
         # No clock kills a foreground command: past its timeout_ms it moves

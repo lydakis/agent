@@ -5459,7 +5459,8 @@ async fn spawn_detached(
 const RECORDS_EXIT: &str = r#""$0" -c "$1" >/dev/null && s=0 || s=$?; echo "$s"; exit "$s""#;
 
 /// The file a detached command's shell records how it exited in, made
-/// empty, in a folder only the person reads.
+/// empty, in a folder only the person reads. A link in its place is
+/// refused, never followed.
 #[cfg(unix)]
 fn exit_writer(file: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -5474,6 +5475,7 @@ fn exit_writer(file: &Path) -> std::io::Result<std::fs::File> {
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(file)
 }
 

@@ -2316,6 +2316,16 @@ async fn detached_exit_codes(
             .unwrap()
             .contains("while no daemon watched it")
     );
+    // A link planted in a record's place is never followed.
+    let target = dir.join("target");
+    std::fs::write(&target, "kept").unwrap();
+    let planted = later.exit_file(8).unwrap();
+    let _ = std::fs::remove_file(&planted);
+    std::os::unix::fs::symlink(&target, &planted).unwrap();
+    let (_, parent) = start(8, "exit 2").await;
+    assert_eq!(code(&output(parent).await.0), (Some(2), Some(false)));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+    std::fs::remove_file(planted).unwrap();
 }
 
 /// A command stopped, in the foreground, the background, a terminal or

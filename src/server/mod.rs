@@ -3353,12 +3353,18 @@ pub async fn run(config: Configuration) -> Result<()> {
     // Made now, before any sandbox is built, so each keeps it read-only
     // where the store is inside a writable root: a confined command may
     // not change what its detached commands' shells recorded.
+    // A link or file in its place, as an earlier version's sandbox could
+    // have left there, goes first.
     if let Some(store) = &daemon.store {
         use std::os::unix::fs::DirBuilderExt;
+        let exits = agent_runtime::sandbox::exits(store);
+        if std::fs::symlink_metadata(&exits).is_ok_and(|found| !found.is_dir()) {
+            std::fs::remove_file(&exits)?;
+        }
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(agent_runtime::sandbox::exits(store))?;
+            .create(&exits)?;
     }
     // Listed with the person's other daemons, so each keeps this one's
     // store and socket out of its sandboxes as this one keeps theirs. One
