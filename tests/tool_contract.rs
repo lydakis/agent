@@ -2449,7 +2449,7 @@ async fn stopped_commands_get_sigterm_first(
     }
     assert!(ends.is_empty(), "no SIGTERM in a terminal: {ends:?}");
     // Detached, stopped on its handle, under the shell that records its
-    // exit status: that shell outlasts the handler, which takes a while.
+    // exit status: that shell outlasts the handler and records its end.
     let tools = tools.with_daemon(agent_runtime::sandbox::Daemon {
         store: Some(dir.join("store")),
         ..protecting()
@@ -2461,7 +2461,7 @@ async fn stopped_commands_get_sigterm_first(
             .detached(
                 tools.cord(),
                 tools.stopper(3),
-                &trapping(&name).replacen("trap '", "trap 'sleep 0.02; ", 1),
+                &trapping(&name),
                 dir,
                 &[],
                 sandbox.clone(),
@@ -2473,6 +2473,11 @@ async fn stopped_commands_get_sigterm_first(
         assert!(tools.stop(3));
         assert_eq!(ended.await.unwrap().unwrap_err().code, "stopped");
         if cleaned(&name).await {
+            let record = std::fs::read_to_string(tools.exit_file(3).unwrap()).unwrap();
+            assert_eq!(
+                record, "0\n",
+                "the stop's SIGTERM ended the recording shell"
+            );
             handled = true;
             break;
         }
