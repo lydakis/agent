@@ -36,11 +36,13 @@ pub fn chatgpt_login() -> Option<PathBuf> {
 /// `~/.agent/keys`, so signing in again is not needed. Where both places
 /// hold a sign-in, the one written last is kept. Run where a sign-in is
 /// read or written: the daemon's start, `agent login chatgpt`, Sonny's
-/// setup.
+/// setup. A file `AGENT_CHATGPT_LOGIN` names is the person's own, so with
+/// it set nothing moves.
 pub fn move_chatgpt_login() -> std::io::Result<()> {
+    let named = std::env::var_os("AGENT_CHATGPT_LOGIN").is_some_and(|path| !path.is_empty());
     match std::env::var_os("HOME") {
-        Some(home) => move_login(&PathBuf::from(home).join(".agent")),
-        None => Ok(()),
+        Some(home) if !named => move_login(&PathBuf::from(home).join(".agent")),
+        _ => Ok(()),
     }
 }
 
