@@ -38,6 +38,10 @@
 //! a new connection follows every agent on from the last event, with
 //! nothing read again.
 //!
+//! An agent's problem report ([`crate::problems`]) reaches every window the
+//! same way: the tool host that kept it says so on the socket, once, and
+//! the window that follows tells each window, which reads no file for it.
+//!
 //! The daemon replays each follow on a task of its own, so while one still
 //! replays (every one at the start, and the wide one on a new connection),
 //! an agent's call can end before the older approval that held it comes.
@@ -103,6 +107,8 @@ pub struct Elsewhere {
     /// Every agent's row, while the window asks for them and once the
     /// first are in.
     rows: Arc<std::sync::Mutex<Option<Rows>>>,
+    /// The problems reported since the window last took them.
+    reported: Arc<std::sync::Mutex<Vec<Reported>>>,
     want: watch::Sender<Wish>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -167,6 +173,16 @@ impl Rows {
 enum Line {
     Waiting(Shared),
     Rows(Moved),
+    Reported(Reported),
+}
+
+/// A problem an agent reported, as the tool host that kept it tells the
+/// window that follows, and that window every window: `fresh` when no
+/// report was new before it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Reported {
+    pub agent: String,
+    pub fresh: bool,
 }
 
 /// One line a window asks the one that follows: every agent's row, or no
@@ -273,9 +289,11 @@ impl Elsewhere {
         let mut seen = waiting.clone();
         let outside = project.clone();
         let rows = Arc::new(std::sync::Mutex::new(None));
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (want, wanted) = watch::channel(Wish::default());
         let here = Here {
             rows: rows.clone(),
+            reported: reported.clone(),
             wanted,
             woken: woken.clone(),
         };
@@ -311,9 +329,17 @@ impl Elsewhere {
             waiting,
             project,
             rows,
+            reported,
             want,
             task,
         }
+    }
+
+    /// The problems reported since this was last asked, taken.
+    pub fn reported(&self) -> Vec<Reported> {
+        (self.reported.lock())
+            .map(|mut reported| std::mem::take(&mut *reported))
+            .unwrap_or_default()
     }
 
     /// Ask for every agent's row, or no more of them (what was held is let
@@ -348,6 +374,13 @@ impl Elsewhere {
         self.task.is_finished()
     }
 
+    /// A problem reported, as the one that follows tells it, for tests.
+    #[cfg(test)]
+    pub fn hear_reported(&self, agent: &str, fresh: bool) {
+        let agent = agent.to_owned();
+        self.reported.lock().unwrap().push(Reported { agent, fresh });
+    }
+
     /// One that tells what `told` sends, for tests.
     #[cfg(test)]
     pub fn told(project: &str) -> (Self, watch::Sender<Shared>) {
@@ -356,6 +389,7 @@ impl Elsewhere {
             waiting,
             project: project.to_owned(),
             rows: Default::default(),
+            reported: Default::default(),
             want: watch::channel(Wish::default()).0,
             task: tokio::spawn(std::future::pending()),
         };
@@ -392,11 +426,20 @@ struct Wish {
 
 struct Here {
     rows: Arc<std::sync::Mutex<Option<Rows>>>,
+    reported: Arc<std::sync::Mutex<Vec<Reported>>>,
     wanted: watch::Receiver<Wish>,
     woken: Arc<Notify>,
 }
 
 impl Here {
+    /// A problem reported, for the window to take.
+    fn reported(&self, reported: Reported) {
+        if let Ok(mut kept) = self.reported.lock() {
+            kept.push(reported);
+        }
+        self.woken.notify_one();
+    }
+
     /// A change of every agent's row, kept where the window asks for them.
     fn take(&self, moved: &Moved) {
         if !self.wanted.borrow().yes {
@@ -460,6 +503,8 @@ struct Book {
     moved: broadcast::Sender<Arc<Moved>>,
     /// How many windows ask for them.
     asking: watch::Sender<usize>,
+    /// Each problem reported, as a tool host told it, for every window.
+    reported: broadcast::Sender<Arc<Reported>>,
 }
 
 impl Book {
@@ -475,6 +520,7 @@ impl Book {
             }),
             moved: broadcast::channel(64).0,
             asking: watch::channel(0).0,
+            reported: broadcast::channel(64).0,
         }
     }
 
@@ -536,6 +582,8 @@ async fn lead(socket: &Path, store: &Path, told: &Path, tell: &watch::Sender<Sha
     tokio::pin!(rows);
     let mine = rows_here(&book, here);
     tokio::pin!(mine);
+    let reported = reported_here(&book, here);
+    tokio::pin!(reported);
     // What needs the person, written out once each time it changes and
     // that line sent to every window, not written out again for each.
     let mut shared = tell.subscribe();
@@ -552,6 +600,7 @@ async fn lead(socket: &Path, store: &Path, told: &Path, tell: &watch::Sender<Sha
             () = &mut following => return,
             () = &mut rows => return,
             () = &mut mine => return,
+            () = &mut reported => return,
             () = &mut writing => return,
             Ok((stream, _)) = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() => {
                 hearing.spawn(tell_on(stream, lines.subscribe(), book.clone()));
@@ -668,6 +717,43 @@ async fn rows_here(book: &Book, here: &Here) {
     }
 }
 
+/// The problems reported, to the window that follows itself.
+async fn reported_here(book: &Book, here: &Here) {
+    let mut reported = book.reported.subscribe();
+    loop {
+        match reported.recv().await {
+            Ok(said) => here.reported((*said).clone()),
+            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+        }
+    }
+}
+
+/// A problem `agent` reported, told to every window of `store` through
+/// the one that follows: none, when no window is open. Waits on nothing
+/// long: a window that does not answer at once is let go.
+pub fn report(store: &Path, agent: &str, fresh: bool) {
+    use std::io::{BufRead, Write};
+    let (_, told) = beside(store);
+    let Ok(stream) = std::os::unix::net::UnixStream::connect(&told) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    // What needs the person comes first: once it has, the window reads
+    // what this says before writing to it again.
+    let mut first = String::new();
+    if std::io::BufReader::new(&stream).read_line(&mut first).is_err() {
+        return;
+    }
+    let line = Line::Reported(Reported {
+        agent: agent.to_owned(),
+        fresh,
+    });
+    let line = serde_json::to_string(&line).unwrap_or_default();
+    let _ = (&stream).write_all(format!("{line}\n").as_bytes());
+}
+
 /// A line to a window that connected.
 async fn write_line(write: &mut tokio::net::unix::OwnedWriteHalf, line: &Line) -> bool {
     let line = serde_json::to_string(line).unwrap_or_default();
@@ -690,6 +776,7 @@ async fn tell_on(stream: UnixStream, mut shared: watch::Receiver<Arc<str>>, book
     let (read, mut write) = stream.into_split();
     let mut asks = BufReader::new(read).lines();
     let mut rows: Option<(Asking<'_>, broadcast::Receiver<Arc<Moved>>, u64)> = None;
+    let mut reported = book.reported.subscribe();
     let mut told = false;
     loop {
         if !told {
@@ -707,6 +794,11 @@ async fn tell_on(stream: UnixStream, mut shared: watch::Receiver<Arc<str>>, book
             asked = asks.next_line() => {
                 // The window closed.
                 let Ok(Some(asked)) = asked else { return };
+                // A tool host that kept a problem report: for every window.
+                if let Ok(Line::Reported(said)) = serde_json::from_str(&asked) {
+                    let _ = book.reported.send(Arc::new(said));
+                    continue;
+                }
                 let Ok(Asked { rows: yes }) = serde_json::from_str(&asked) else { continue };
                 match (yes, rows.is_some()) {
                     (true, false) => {
@@ -723,6 +815,15 @@ async fn tell_on(stream: UnixStream, mut shared: watch::Receiver<Arc<str>>, book
                     _ => {}
                 }
             }
+            said = reported.recv() => match said {
+                Ok(said) => {
+                    if !write_line(&mut write, &Line::Reported((*said).clone())).await {
+                        return;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
             got = async { rows.as_mut().unwrap().1.recv().await }, if rows.is_some() => {
                 let Some((_, _, at)) = &mut rows else { continue };
                 let line = match got {
@@ -767,6 +868,7 @@ async fn hear(stream: UnixStream, tell: &watch::Sender<Shared>, here: &Here) {
                         });
                     }
                     Ok(Line::Rows(moved)) => here.take(&moved),
+                    Ok(Line::Reported(said)) => here.reported(said),
                     Err(_) => {}
                 }
             }
@@ -2846,5 +2948,81 @@ mod tests {
             went.push(at.clone());
         }
         assert_eq!(went, ["b.lead", "b.ask", "c.fix", "a.lead"]);
+    }
+
+    /// A problem a tool host kept reaches every window of the store once,
+    /// the one that follows included, through that one's socket: no window
+    /// reads the reports' file for it, and with no window open nothing
+    /// waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_problem_reported_reaches_every_window_once_through_the_one_that_follows() {
+        let dir = std::env::temp_dir().join(crate::unique("reported"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        // No window open: told to none, at once.
+        report(&store, "shop.fix", true);
+        let (_, told) = beside(&store);
+        let listener = UnixListener::bind(&told).unwrap();
+        let book = Arc::new(Book::new());
+        let (lines, _) = watch::channel(waiting_line(&Shared::default()));
+        // Each window's wish kept, as a window keeps it while it is open.
+        let (wish, wanted) = watch::channel(Wish::default());
+        let here = || Here {
+            rows: Default::default(),
+            reported: Default::default(),
+            wanted: wanted.clone(),
+            woken: Arc::new(Notify::new()),
+        };
+        let windows = [here(), here(), here()];
+        let kept: Vec<_> = windows.iter().map(|w| w.reported.clone()).collect();
+        let [lead, one, two] = windows;
+        tokio::spawn({
+            let book = book.clone();
+            async move { reported_here(&book, &lead).await }
+        });
+        tokio::spawn({
+            let (book, lines) = (book.clone(), lines.clone());
+            async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    tokio::spawn(tell_on(stream, lines.subscribe(), book.clone()));
+                }
+            }
+        });
+        for window in [one, two] {
+            let stream = UnixStream::connect(&told).await.unwrap();
+            tokio::spawn(async move {
+                let tell = watch::channel(Shared::default()).0;
+                hear(stream, &tell, &window).await
+            });
+        }
+        // The window that follows and both that hear it listen.
+        let at = std::time::Instant::now();
+        while book.reported.receiver_count() < 3 {
+            assert!(at.elapsed().as_secs() < 5, "windows connected");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let at_store = store.clone();
+        tokio::task::spawn_blocking(move || report(&at_store, "shop.fix", true))
+            .await
+            .unwrap();
+        let said = Reported {
+            agent: "shop.fix".into(),
+            fresh: true,
+        };
+        let at = std::time::Instant::now();
+        loop {
+            let got: Vec<Vec<Reported>> = (kept.iter())
+                .map(|kept| kept.lock().unwrap().clone())
+                .collect();
+            if got.iter().all(|got| !got.is_empty()) {
+                assert_eq!(got, vec![vec![said.clone()]; 3]);
+                break;
+            }
+            assert!(at.elapsed().as_secs() < 5, "told: {got:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(wish);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

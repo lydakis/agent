@@ -823,6 +823,15 @@ impl Screen {
         self.tagged(tag).is_some()
     }
 
+    /// The first message drawn among the nodes `nodes`, by the tag on its
+    /// last row.
+    pub fn first_end_in(&self, nodes: std::ops::Range<i64>) -> Option<Tag> {
+        self.rows.iter().find_map(|row| match row.tag {
+            Some(Tag::End(node)) if nodes.contains(&node) => Some(Tag::End(node)),
+            _ => None,
+        })
+    }
+
     /// The row tagged `tag` (`line`, or none) put right under the row
     /// tagged `under`, in place of the one there: reactions under their
     /// message. Whether `under` was found.
