@@ -130,7 +130,7 @@ declare const tools: {
   edit(args: { path: string; old: string; new: string; replace_all?: boolean }): Promise<CallToolResult>;
   apply_patch(args: { input: string }): Promise<CallToolResult>;
   web_fetch(args: { url: string }): Promise<CallToolResult>;
-  send_message(args: { to: string; message: string; interrupt?: boolean; schema?: { [key: string]: unknown }; quote?: string[]; replaces?: string; request_id?: string }): Promise<CallToolResult>;
+  send_message(args: { to: string; message: string; schema?: { [key: string]: unknown }; quote?: string[]; replaces?: string; request_id?: string }): Promise<CallToolResult>;
   list_agents(args: { name?: string; running?: boolean; closed?: boolean; approvals?: boolean; record?: boolean; usage?: boolean; since_ms?: number; until_ms?: number; after?: string | number; limit?: number }): Promise<CallToolResult>;
   pause_agents(args: { reason: string }): Promise<CallToolResult>;
   spawn_agent(args: { name: string; message: string; instructions?: string; agents?: boolean; profile?: string; model?: string; effort?: string; fork?: boolean; checkpoint?: number; expire_ms?: number; workspace?: string; settings?: { [key: string]: unknown }; budget_tokens?: number; budget_counts?: "tokens" | "work"; turn_budget_tokens?: number; compaction_instructions?: string; compaction_model?: string; fallback?: string; approve?: string[]; approver?: string; approve_expire_ms?: number; quote?: string[]; schema?: { [key: string]: unknown }; request_id?: string }): Promise<CallToolResult>;

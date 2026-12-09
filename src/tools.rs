@@ -279,11 +279,10 @@ impl Tool {
             // ([`Agents`]): what its shell's `agent` would send, held to
             // what the bot's own socket allows.
             Tool::SendMessage => (
-                "Send a message to another bot, by its whole name, as this turn: the daemon records this bot and turn as its sender. The message joins the bot's running turn at its next step, or starts a turn when none runs. interrupt=true, for a bot this one made, stops its running turn once the message is in line, and the message starts the next turn; for any other bot it is refused. quote lists the messages, one or several, whose words the daemon copies after the message in that order, each with who wrote them: BOT/N for the message turn N took in, BOT/N:reply for the reply that turn ended with, such as [\"shop.lead/12\",\"shop.lead/15\"]. replaces, the handle BOT/N of a message this bot sent to the same bot, withdraws that message if it still waits in line and sends this one in its place (the result says replaced: BOT/N), or, once that message was taken in, sends this one after it (the result says taken: BOT/N, with taken_turn, the turn that took it in). A request_id sent again starts nothing new; without one, the call's own is used. schema, a JSON Schema object, makes the reply of the turn the message starts JSON that follows it, as the provider's structured output; such a message starts a turn of its own after any running one, rather than joining it. Returns the message's handle, BOT/N, which wait and history take, its status (running: it started a turn; queued: it waits or joins one), and interrupted_turn when it stopped one.",
+                "Send a message to another bot, by its whole name, as this turn: the daemon records this bot and turn as its sender. The message joins the bot's running turn at its next step, or starts a turn when none runs. quote lists the messages, one or several, whose words the daemon copies after the message in that order, each with who wrote them: BOT/N for the message turn N took in, BOT/N:reply for the reply that turn ended with, such as [\"shop.lead/12\",\"shop.lead/15\"]. replaces, the handle BOT/N of a message this bot sent to the same bot, withdraws that message if it still waits in line and sends this one in its place (the result says replaced: BOT/N), or, once that message was taken in, sends this one after it (the result says taken: BOT/N, with taken_turn, the turn that took it in). A request_id sent again starts nothing new; without one, the call's own is used. schema, a JSON Schema object, makes the reply of the turn the message starts JSON that follows it, as the provider's structured output; such a message starts a turn of its own after any running one, rather than joining it. Returns the message's handle, BOT/N, which wait and history take, its status (running: it started a turn; queued: it waits or joins one).",
                 json!({"type":"object","properties":{
                 "to":{"type":"string","minLength":1,"maxLength":128},
                 "message":{"type":"string","minLength":1},
-                "interrupt":{"type":"boolean"},
                 "schema":{"type":"object","description":"JSON Schema the reply of the turn this message starts follows"},
                 "quote":{"type":"array","items":{"type":"string","minLength":3,"maxLength":256},"maxItems":16},
                 "replaces":{"type":"string","minLength":3,"maxLength":256},
@@ -1407,11 +1406,10 @@ pub const REDACTED: &str = "[redacted by agent]";
 /// socket allows it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Agents {
-    /// A message to `to`, after stopping its running turn when `interrupt`.
+    /// A message to `to`.
     Send {
         to: String,
         message: String,
-        interrupt: bool,
         /// `{"bot","message","reply"?}`, as `submit` takes them.
         quotes: Vec<serde_json::Value>,
         /// The number of a message this bot sent `to` that this one
@@ -2614,8 +2612,6 @@ impl Registry {
                     to: String,
                     message: String,
                     #[serde(default)]
-                    interrupt: bool,
-                    #[serde(default)]
                     quote: Vec<String>,
                     replaces: Option<String>,
                     schema: Option<serde_json::Value>,
@@ -2658,7 +2654,6 @@ impl Registry {
                 Prepared::Agents(Agents::Send {
                     to: args.to,
                     message: args.message,
-                    interrupt: args.interrupt,
                     quotes: args.quote.iter().map(|q| quote(q)).collect::<Result<_>>()?,
                     replaces,
                     schema: args.schema,
