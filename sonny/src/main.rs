@@ -17921,6 +17921,8 @@ impl App {
             listed: true,
             drawn: Default::default(),
             finding: None,
+            asked: Default::default(),
+            sent: None,
         });
         self.open_pane(pane::Pane::card("problems", STATUS_KEYS));
     }
