@@ -167,6 +167,13 @@ pub(crate) async fn in_line_of(
     Some(in_line)
 }
 
+/// Where each ask its relations settle stands, by the node and call they
+/// name ([`scan_whole`]).
+pub type Settled = Vec<(i64, String, crate::asks::State)>;
+
+/// The asks a bot's relations hold open: node, call and turn.
+type Asked = Vec<(i64, String, i64)>;
+
 /// The kinds of relation that say where an ask stands: put, answered or
 /// closed.
 const ASKED: [&str; 3] = [
@@ -219,7 +226,7 @@ impl Opened {
     }
 
     /// The asks open, oldest first: node, call and turn.
-    fn open(&self) -> Vec<(i64, String, i64)> {
+    fn open(&self) -> Asked {
         (self.put.iter())
             .map(|((node, call), turn)| (*node, call.clone(), *turn))
             .collect()
@@ -284,10 +291,7 @@ pub async fn scan(client: &Client, bot: &str) -> Option<Read> {
 /// [`scan`], with where each ask its relations settle stands, by the node
 /// and call they name: what a window that drew those cards before holds
 /// them as.
-pub async fn scan_whole(
-    client: &Client,
-    bot: &str,
-) -> Option<(Read, Vec<(i64, String, crate::asks::State)>)> {
+pub async fn scan_whole(client: &Client, bot: &str) -> Option<(Read, Settled)> {
     let mut opened = (opened(client, bot, |_| true).await?)
         .remove(bot)
         .unwrap_or_default();
@@ -312,7 +316,7 @@ pub async fn scan_all(
     pattern: &str,
     wanted: impl Fn(&str) -> bool,
 ) -> Option<HashMap<String, Option<Read>>> {
-    let open: Vec<(String, Vec<(i64, String, i64)>)> = (opened(client, pattern, wanted).await?)
+    let open: Vec<(String, Asked)> = (opened(client, pattern, wanted).await?)
         .into_iter()
         .map(|(bot, opened)| (bot, opened.open()))
         .filter(|(_, open)| !open.is_empty())
@@ -352,11 +356,7 @@ pub async fn scan_all(
 /// read at the call's entry, or for a script's step among the steps kept
 /// with its call; its result read after it. A call that put no question
 /// is passed by.
-async fn asks_at(
-    client: &Client,
-    bot: &str,
-    open: Vec<(i64, String, i64)>,
-) -> Option<Vec<crate::asks::Ask>> {
+async fn asks_at(client: &Client, bot: &str, open: Asked) -> Option<Vec<crate::asks::Ask>> {
     let mut nodes: Vec<i64> = (open.iter())
         .filter(|(_, call, _)| !call.contains('/'))
         .map(|(node, _, _)| *node)
@@ -1994,7 +1994,6 @@ mod tests {
         let seen = |asks: &[&str]| Read {
             seen: Seen {
                 asks: asks.iter().map(|question| whole(question)).collect(),
-                ..Default::default()
             },
             in_line: None,
         };
@@ -2127,7 +2126,6 @@ mod tests {
         let seen = Read {
             seen: Seen {
                 asks: vec![whole_at("Ship it?", 7, "c2")],
-                ..Seen::default()
             },
             in_line: None,
         };

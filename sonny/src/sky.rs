@@ -10038,10 +10038,7 @@ mod tests {
             crate::asks::call(&crate::asks::id(8, "q1"), &json!({"question": "Ship it?"})).unwrap();
         ask.node = Some(8);
         let read = crate::needs::Read {
-            seen: crate::needs::Seen {
-                asks: vec![ask],
-                ..Default::default()
-            },
+            seen: crate::needs::Seen { asks: vec![ask] },
             in_line: Some(Vec::new()),
         };
         // The person answers while that read is under way.
