@@ -541,7 +541,23 @@ pub struct Card {
     /// Each row of a task with several agents: its line, the task
     /// ([`task_of`]), and its most pressing agent, where `enter` goes.
     pub tasks: Vec<(usize, String, String)>,
+    /// Each `└ asks:` line of [`Asked`]: its line and its question's key.
+    pub questions: Vec<(usize, String)>,
 }
+
+/// The questions that reach a window, each its own `└ asks:` line under
+/// the agent that asks it: each asker's open ones, oldest first, by its
+/// bot. An asker it holds with none asks nothing here, whatever its row
+/// read. The one `picked` (by [`crate::asks::Ask::key`]) is whole, its
+/// card under it as the conversation draws it.
+pub struct Asked<'a> {
+    pub of: &'a HashMap<String, Vec<crate::asks::Ask>>,
+    pub picked: Option<&'a str>,
+}
+
+/// What a row that asks says it waits for: `asks: ` and its oldest
+/// question.
+pub const ASKS: &str = "asks: ";
 
 /// The task a numbered agent is one of, and its number: `calc.errors`
 /// and 2 for `calc.errors.2`. A task with several agents names them so,
@@ -733,11 +749,12 @@ pub fn card(
     details: Details,
     helpers: &[String],
 ) -> Card {
-    card_after(project, rows, 0, width, open, details, helpers)
+    card_after(project, rows, 0, width, open, details, helpers, None)
 }
 
 /// [`card`], `since` seconds after `rows` were read: each running turn's
 /// time counts on by that much.
+#[allow(clippy::too_many_arguments)]
 pub fn card_after(
     project: &str,
     rows: &[Row],
@@ -746,8 +763,27 @@ pub fn card_after(
     open: &[Group],
     details: Details,
     helpers: &[String],
+    asked: Option<&Asked>,
 ) -> Card {
     let mut named = Vec::new();
+    let mut questions = Vec::new();
+    // An agent's questions, each a line under its row, where `asked`
+    // holds them: its row then says none itself.
+    let asks_of = |row: &Row| asked.and_then(|asked| asked.of.get(&row.bot));
+    let quiet = |row: &Row| -> Option<Row> {
+        (asks_of(row).is_some() && row.latest.starts_with(ASKS)).then(|| Row {
+            latest: String::new(),
+            ..row.clone()
+        })
+    };
+    let mut asks_under = |out: &mut Vec<Line<'static>>, row: &Row, pad: &str| {
+        for ask in asks_of(row).into_iter().flatten() {
+            let key = ask.key();
+            let picked = asked.is_some_and(|asked| asked.picked == Some(key.as_str()));
+            questions.push((out.len(), key));
+            out.extend(question_lines(ask, pad, width, picked));
+        }
+    };
     let mut folds = Vec::new();
     let mut toggles = Vec::new();
     let mut task_rows = Vec::new();
@@ -833,10 +869,13 @@ pub fn card_after(
             };
             for row in agents {
                 named.push((out.len(), row.bot.clone()));
+                let drawn = quiet(row);
+                let drawn = drawn.as_ref().unwrap_or(row);
                 out.extend(match indent {
-                    "" => row_lines(row, since, width, "", titles, shown(row), trackers),
-                    _ => agent_lines(row, since, width, 5 + titles, shown(row), trackers),
+                    "" => row_lines(drawn, since, width, "", titles, shown(row), trackers),
+                    _ => agent_lines(drawn, since, width, 5 + titles, shown(row), trackers),
                 });
+                asks_under(&mut out, row, &format!("   {indent}"));
                 let Some((fold, helped)) = helpers_fold(row, indent, &under, &helping, helpers)
                 else {
                     continue;
@@ -846,8 +885,9 @@ pub fn card_after(
                 let indent = format!("{indent}  ");
                 for helper in helped {
                     named.push((out.len(), helper.bot.clone()));
+                    let drawn = quiet(helper);
                     out.extend(row_lines(
-                        helper,
+                        drawn.as_ref().unwrap_or(helper),
                         since,
                         width,
                         &indent,
@@ -855,6 +895,7 @@ pub fn card_after(
                         shown(helper),
                         trackers,
                     ));
+                    asks_under(&mut out, helper, &format!("   {indent}"));
                 }
             }
         }
@@ -865,7 +906,54 @@ pub fn card_after(
         folds,
         helpers: toggles,
         tasks: task_rows,
+        questions,
     }
+}
+
+/// `ask`'s line under its agent's row, after `pad`: `└ asks:` and the
+/// question cut at a word, muted. Picked, the question is whole, wrapped
+/// under itself and reversed as the pick is, its card hung under it as
+/// the conversation draws it, then a blank row.
+fn question_lines(
+    ask: &crate::asks::Ask,
+    pad: &str,
+    width: usize,
+    picked: bool,
+) -> Vec<Line<'static>> {
+    let lead = format!("{pad}└ {ASKS}");
+    if !picked {
+        let line = Line::from(ask.question.lines().next().unwrap_or_default().to_owned()).dim();
+        return crate::transcript::capped(line, width, Span::raw(lead).dim(), 1);
+    }
+    // Reversed from the `└`, past the indent, as the pick is: the first
+    // row by the card, the rest of the question with it.
+    let line = Line::from(
+        ask.question
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let lead = format!("└ {ASKS}");
+    let hang = Span::raw(" ".repeat(lead.width()));
+    let room = width.saturating_sub(pad.width() + 1);
+    let mut out = crate::transcript::wrap(line, room, Span::raw(lead), hang);
+    out.iter_mut()
+        .for_each(|row| row.spans.insert(0, Span::raw(pad.to_owned())));
+    out.iter_mut().skip(1).for_each(crate::list::pick);
+    let inset = format!("{pad}  ");
+    let card = crate::asks::card(
+        ask,
+        &crate::asks::State::Open,
+        false,
+        width.saturating_sub(inset.width()),
+    );
+    out.extend(card.rows[card.question.end..].iter().map(|row| {
+        let mut spans = vec![Span::raw(inset.clone())];
+        spans.extend(row.spans.iter().cloned());
+        Line::from(spans)
+    }));
+    out.push(Line::default());
+    out
 }
 
 /// A task's row in `/status`: the mark of its most pressing agent `row`,

@@ -183,6 +183,9 @@ struct Asked {
 pub struct Shared {
     /// Each project's place in **Projects**, by name.
     pub order: HashMap<String, usize>,
+    /// Each project's title in **Projects**, by name, for those with one.
+    #[serde(default)]
+    pub titles: HashMap<String, String>,
     /// Each agent with its project's place and its project.
     pub agents: Vec<(usize, String, String)>,
     /// Each agent of `agents`, with the agents above it ([`above`]).
@@ -838,6 +841,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
     let Seeded {
         mut needs,
         mut order,
+        titles,
         named_as_sides,
         mut copies,
         mut seen_of,
@@ -871,7 +875,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
     // then those it hears close): done, so a question of theirs is set
     // aside once their turn ends, until a message opens them again. A call
     // one holds for the person waits on them all the same.
-    tell_waiting(&needs, &order, &made_by, tell);
+    tell_waiting(&needs, &order, &titles, &made_by, tell);
     loop {
         // The next event in the order of the cursors, once every follow
         // that still replays has passed it.
@@ -1010,7 +1014,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             read = true;
         }
         if changed || read {
-            tell_waiting(&needs, &order, &made_by, tell);
+            tell_waiting(&needs, &order, &titles, &made_by, tell);
         }
         if let Some(waited) = narrow.get_mut(&bot) {
             *waited |= needs.waits(&bot) || event["event"] == "turn_finished";
@@ -1148,6 +1152,8 @@ struct Seeded {
     needs: needs::Needs,
     /// Each project's place in **Projects**, by name.
     order: HashMap<String, usize>,
+    /// Each project's title, by name, for those with one.
+    titles: HashMap<String, String>,
     /// The tasks listed with a side chat's name that are not side chats.
     named_as_sides: HashSet<String>,
     /// The copies listed that expire ([`copy`]): no project's agents.
@@ -1171,7 +1177,7 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     let mut needs = needs::Needs::default();
     let held = needs::listing(client, None).await.ok()?;
     let listed = standing::list(client, "*.*").await.ok()?;
-    let order = in_order(store, &listed);
+    let (order, titles) = in_order(store, &listed);
     let named_as_sides: HashSet<String> = (listed.iter())
         .filter(|bot| {
             crate::side_source(&bot.name)
@@ -1302,6 +1308,7 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     Some(Seeded {
         needs,
         order,
+        titles,
         named_as_sides,
         copies,
         seen_of,
@@ -1352,8 +1359,11 @@ fn waits_from(event: &Value) -> bool {
 }
 
 /// Each project's place in the order **Projects** lists them, by its
-/// name, from its lead's listing and title.
-fn in_order(store: &std::path::Path, listed: &[standing::Agent]) -> HashMap<String, usize> {
+/// name, from its lead's listing and title; and each one's title.
+fn in_order(
+    store: &std::path::Path,
+    listed: &[standing::Agent],
+) -> (HashMap<String, usize>, HashMap<String, String>) {
     let mut titles = crate::title::Titles::read(store);
     let projects = (listed.iter())
         .filter(|bot| {
@@ -1372,6 +1382,10 @@ fn in_order(store: &std::path::Path, listed: &[standing::Agent]) -> HashMap<Stri
             folder: lead.workspace.clone().unwrap_or_default(),
             ..Default::default()
         })
+        .collect::<Vec<_>>();
+    let titles = (projects.iter())
+        .filter(|project| !project.title.is_empty())
+        .map(|project| (project.name.clone(), project.title.clone()))
         .collect();
     let mut order = HashMap::new();
     for lead in crate::projects::order(projects, 0) {
@@ -1380,7 +1394,7 @@ fn in_order(store: &std::path::Path, listed: &[standing::Agent]) -> HashMap<Stri
             order.entry(name.to_owned()).or_insert(next);
         }
     }
-    order
+    (order, titles)
 }
 
 /// Every project's agents waiting on the person, in the order
@@ -1390,6 +1404,7 @@ fn in_order(store: &std::path::Path, listed: &[standing::Agent]) -> HashMap<Stri
 fn tell_waiting(
     needs: &needs::Needs,
     order: &HashMap<String, usize>,
+    titles: &HashMap<String, String>,
     made_by: &Makers,
     tell: &watch::Sender<Shared>,
 ) {
@@ -1413,6 +1428,7 @@ fn tell_waiting(
         .collect();
     let shared = Shared {
         order: order.clone(),
+        titles: titles.clone(),
         agents,
         above,
         asks,
@@ -1718,7 +1734,13 @@ mod tests {
         let mut needs = needs::Needs::default();
         needs.asked("calc.lead", vec![ask("Which release?"), ask("Tag it?")]);
         let (tell, told) = watch::channel(Shared::default());
-        tell_waiting(&needs, &HashMap::new(), &Makers::default(), &tell);
+        tell_waiting(
+            &needs,
+            &HashMap::new(),
+            &HashMap::new(),
+            &Makers::default(),
+            &tell,
+        );
         let told = told.borrow();
         assert_eq!(told.asks.len(), 1);
         assert_eq!(told.asks["calc.lead"], shared.asks["calc.lead"]);
