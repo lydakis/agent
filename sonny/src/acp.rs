@@ -277,6 +277,7 @@ impl Agent {
             reopened: false,
             updated_from: None,
             land: false,
+            turn: None,
             before: None,
             by_setting: false,
         };

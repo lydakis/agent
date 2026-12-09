@@ -6,8 +6,14 @@
 //! it last came from (`BOT/N`), the Sonny that kept it, the model that
 //! turn ran on and the agent's words. The same words from the same agent
 //! again count on their line rather than adding one. Nothing is removed.
+//!
+//! What the person has seen of them is kept beside it (`STORE.problems.seen`),
+//! one line per report with when it last came as it was seen, so every
+//! window agrees ([`crate::problems_view`] reads both). A report is new
+//! until seen, and again once it comes after that.
 use agent_client::Client;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const TOOL: &str = "report_problem";
@@ -43,7 +49,99 @@ pub fn file(store: &Path) -> PathBuf {
     PathBuf::from(file)
 }
 
-/// Keep the report `call` makes in the reports beside `store`.
+/// One report as the file keeps it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub struct Report {
+    #[serde(default)]
+    pub first_ms: i64,
+    #[serde(default)]
+    pub last_ms: i64,
+    #[serde(default)]
+    pub count: i64,
+    pub agent: String,
+    #[serde(default)]
+    pub turn: String,
+    #[serde(default)]
+    pub sonny: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub problem: String,
+}
+
+/// When each report last came as it was seen, by its agent and words.
+pub type Seen = HashMap<(String, String), i64>;
+
+/// Whether `report` is new: never seen, or come again since.
+pub fn is_new(report: &Report, seen: &Seen) -> bool {
+    let key = (report.agent.clone(), report.problem.clone());
+    seen.get(&key).is_none_or(|at| report.last_ms > *at)
+}
+
+/// The file beside the reports that keeps what was seen of them.
+fn seen_file(file: &Path) -> PathBuf {
+    let mut seen = file.as_os_str().to_owned();
+    seen.push(".seen");
+    PathBuf::from(seen)
+}
+
+/// The lines of `file`, none when there is none.
+fn lines_of(file: &Path) -> Result<Vec<String>, String> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn seen_in(file: &Path) -> Result<Seen, String> {
+    let mut seen = Seen::new();
+    for line in lines_of(&seen_file(file))? {
+        let Ok(kept) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let (Some(agent), Some(problem), Some(at)) = (
+            kept["agent"].as_str(),
+            kept["problem"].as_str(),
+            kept["last_ms"].as_i64(),
+        ) {
+            seen.insert((agent.to_owned(), problem.to_owned()), at);
+        }
+    }
+    Ok(seen)
+}
+
+/// Every report beside `store`, with what was seen of them. A line that is
+/// no report is passed over.
+pub fn read(store: &Path) -> Result<(Vec<Report>, Seen), String> {
+    let file = file(store);
+    let reports = (lines_of(&file)?.iter())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    Ok((reports, seen_in(&file)?))
+}
+
+/// `reports` (each its agent, words and when it last came) kept as seen
+/// beside `store`, under the lock the reports are kept under.
+pub fn see(store: &Path, reports: &[(String, String, i64)]) -> Result<(), String> {
+    let file = file(store);
+    let _one = crate::pinned::lock(&file);
+    let mut seen = seen_in(&file)?;
+    for (agent, problem, at) in reports {
+        let was = seen.entry((agent.clone(), problem.clone())).or_insert(*at);
+        *was = (*was).max(*at);
+    }
+    let mut kept: Vec<_> = seen.into_iter().collect();
+    kept.sort();
+    let mut text = String::new();
+    for ((agent, problem), at) in kept {
+        text.push_str(&json!({"agent": agent, "problem": problem, "last_ms": at}).to_string());
+        text.push('\n');
+    }
+    agent_client::files::replace_mode(&seen_file(&file), text.as_bytes(), 0o600)
+}
+
+/// Keep the report `call` makes in the reports beside `store`, and tell
+/// every window of the store it came.
 pub async fn answer(
     client: &Client,
     store: &Path,
@@ -68,13 +166,17 @@ pub async fn answer(
         "model": model,
         "problem": call["arguments"]["problem"].as_str().unwrap_or_default().trim(),
     });
-    let file = file(store);
+    let (file, store) = (file(store), store.to_owned());
     let now = crate::home::now_ms() as i64;
-    tokio::task::spawn_blocking(move || keep(&file, report, now))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|kept| kept)
-        .map_err(|e| ("report_unwritten", e))?;
+    tokio::task::spawn_blocking(move || {
+        let fresh = keep(&file, report, now)?;
+        crate::elsewhere::report(&store, &bot, fresh);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|kept| kept)
+    .map_err(|e| ("report_unwritten", e))?;
     Ok(RECORDED.to_owned())
 }
 
@@ -82,13 +184,14 @@ pub async fn answer(
 /// same words, counted again, or on a new line after the rest. Every other
 /// line stays as it was, one that is no report too. Every host's reports
 /// reach the file one at a time, read to replace, under the lock beside it.
-fn keep(file: &Path, mut report: Value, now_ms: i64) -> Result<(), String> {
+/// Whether it is the first new one: none was new before it.
+fn keep(file: &Path, mut report: Value, now_ms: i64) -> Result<bool, String> {
     let _one = crate::pinned::lock(file);
-    let mut lines: Vec<String> = match std::fs::read_to_string(file) {
-        Ok(text) => text.lines().map(str::to_owned).collect(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error.to_string()),
-    };
+    let mut lines = lines_of(file)?;
+    let seen = seen_in(file)?;
+    let fresh = !(lines.iter())
+        .filter_map(|line| serde_json::from_str::<Report>(line).ok())
+        .any(|kept| is_new(&kept, &seen));
     let earlier = (lines.iter().enumerate()).find_map(|(at, line)| {
         let kept: Value = serde_json::from_str(line).ok()?;
         let same = kept["agent"] == report["agent"] && kept["problem"] == report["problem"];
@@ -109,7 +212,8 @@ fn keep(file: &Path, mut report: Value, now_ms: i64) -> Result<(), String> {
     }
     let mut text = lines.join("\n");
     text.push('\n');
-    agent_client::files::replace_mode(file, text.as_bytes(), 0o600)
+    agent_client::files::replace_mode(file, text.as_bytes(), 0o600)?;
+    Ok(fresh)
 }
 
 #[cfg(test)]
@@ -201,6 +305,39 @@ mod tests {
             .find(|line| line["agent"] == "shop.all")
             .unwrap();
         assert_eq!(all["count"], 16);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The status row's notice comes with the first new report only: none
+    /// again while any is new, and again once every one was seen; a repeat
+    /// of one seen is new again, and its repeat while new tells nothing.
+    #[test]
+    fn a_report_is_the_first_new_only_when_none_was_new_before_it() {
+        let dir = std::env::temp_dir().join(crate::unique("problems"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        let file = file(&store);
+        let report = |agent: &str| json!({"agent": agent, "problem": "No disk"});
+        assert_eq!(keep(&file, report("shop.fix"), 1), Ok(true));
+        assert_eq!(keep(&file, report("shop.web"), 2), Ok(false));
+        assert_eq!(keep(&file, report("shop.fix"), 3), Ok(false));
+        let (reports, seen) = super::read(&store).unwrap();
+        assert!(reports.iter().all(|report| is_new(report, &seen)));
+        let all: Vec<_> = (reports.iter())
+            .map(|r| (r.agent.clone(), r.problem.clone(), r.last_ms))
+            .collect();
+        see(&store, &all).unwrap();
+        let (reports, seen) = super::read(&store).unwrap();
+        assert!(!reports.iter().any(|report| is_new(report, &seen)));
+        // Seen, then come again: new again, and the first new.
+        assert_eq!(keep(&file, report("shop.web"), 4), Ok(true));
+        let (reports, seen) = super::read(&store).unwrap();
+        let new: Vec<&str> = (reports.iter())
+            .filter(|report| is_new(report, &seen))
+            .map(|report| report.agent.as_str())
+            .collect();
+        assert_eq!(new, ["shop.web"]);
+        assert_eq!(keep(&file, report("shop.web"), 5), Ok(false));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

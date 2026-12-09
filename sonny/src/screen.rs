@@ -823,6 +823,18 @@ impl Screen {
         self.tagged(tag).is_some()
     }
 
+    /// The first row of the first message drawn among the nodes `nodes`:
+    /// up from the row tagged its last to the one it opens on.
+    pub fn first_message_in(&self, nodes: std::ops::Range<i64>) -> Option<usize> {
+        let last = (self.rows.iter())
+            .position(|row| matches!(row.tag, Some(Tag::End(node)) if nodes.contains(&node)))?;
+        let mut row = last;
+        while !self.rows[row].opens && row > 0 && self.rows[row - 1].tag.is_none() {
+            row -= 1;
+        }
+        Some(if self.rows[row].opens { row } else { last })
+    }
+
     /// The row tagged `tag` (`line`, or none) put right under the row
     /// tagged `under`, in place of the one there: reactions under their
     /// message. Whether `under` was found.
@@ -3798,6 +3810,30 @@ mod tests {
             (0..5).map(|y| row(&buf, y)).collect::<Vec<_>>()
         );
         assert!(row(&buf, 2).contains('🙏'));
+    }
+
+    #[test]
+    fn the_first_message_among_nodes_is_found_by_its_first_row() {
+        let mut screen = Screen::default();
+        screen.push_marked(
+            vec![Line::from("› Earlier"), Line::default()],
+            vec![(0, Mark::Opens), (0, Mark::Tag(Tag::End(3)))],
+        );
+        screen.push_marked(
+            vec![
+                Line::from("› Fix"),
+                Line::from("  the rounding"),
+                Line::from("  and test it"),
+            ],
+            vec![(0, Mark::Opens), (2, Mark::Tag(Tag::End(5)))],
+        );
+        screen.push_marked(
+            vec![Line::from("• Done.")],
+            vec![(0, Mark::Opens), (0, Mark::Tag(Tag::End(6)))],
+        );
+        assert_eq!(screen.first_message_in(4..10), Some(2));
+        assert_eq!(screen.first_message_in(6..10), Some(5));
+        assert_eq!(screen.first_message_in(7..10), None);
     }
 
     #[test]
