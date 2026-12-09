@@ -7358,12 +7358,15 @@ struct Asked {
     /// The pick and the listing last looked at for the composer, and the
     /// question it last followed: a refresh that leaves the pick on it
     /// leaves the composer where the person put it.
-    focused: Option<(Option<usize>, u64)>,
+    focused: Option<(Spot, u64)>,
     followed: Option<String>,
     /// The pick as last looked at and the question it stood on, so rows
     /// that move under it leave it on that question.
-    held: (Option<usize>, Option<String>),
+    held: (Spot, Option<String>),
 }
+
+/// Where `/status`'s pick stands: at which pick, of the rows a find keeps.
+type Spot = (Option<usize>, Option<String>);
 
 /// A question answered from `/status`, folded there for a moment.
 struct Answered {
@@ -17452,15 +17455,19 @@ impl App {
             return false;
         };
         let version = watch.asked.version;
-        // The question picked, looked up again only once the pick moved:
-        // rows read anew may move it, not what it stands on.
-        if watch.asked.held.0 != watch.pick {
+        // The question picked, looked up again only once the pick moved or
+        // the find changed: rows read anew may move it, not what it stands on.
+        let spot = (
+            watch.pick,
+            watch.finding.as_ref().map(|find| find.query.clone()),
+        );
+        if watch.asked.held.0 != spot {
             let picked = (watch.pick).and_then(|at| card_picks(watch, width).into_iter().nth(at));
             let key = match picked {
                 Some(Picked::Question(key)) => Some(key),
                 _ => None,
             };
-            watch.asked.held = (watch.pick, key);
+            watch.asked.held = (spot, key);
         }
         // An answer folded here leaves in time, or once the pick moves off.
         if let Some(answered) = &watch.asked.answered {
@@ -17569,7 +17576,8 @@ impl App {
                     Some(Picked::Question(key)) => Some(key.clone()),
                     _ => None,
                 };
-                watch.asked.held = (watch.pick, key);
+                watch.asked.held.0.0 = watch.pick;
+                watch.asked.held.1 = key;
             }
         }
         // The composer answers the question picked, once the pick moves
@@ -17577,8 +17585,8 @@ impl App {
         if self.pane.as_ref().is_some_and(pane::Pane::is_card)
             && let Some(watch) = &mut self.watch
             && watch.rows_shown()
-            && (watch.asked.focused).replace((watch.pick, watch.asked.version))
-                != Some((watch.pick, watch.asked.version))
+            && (watch.asked.focused).replace((watch.asked.held.0.clone(), watch.asked.version))
+                != Some((watch.asked.held.0.clone(), watch.asked.version))
         {
             let key = watch.asked.held.1.clone();
             if watch.asked.followed != key {
@@ -19657,13 +19665,16 @@ impl App {
                     // On a question, to its card where it was asked: here
                     // when this window draws it, words answering it.
                     (KeyCode::Enter, Some(Picked::Question(key))) => {
+                        self.pin_listed(&key);
                         self.close_pane(false);
                         let here =
                             (self.asks.iter()).any(|ask| ask.key() == key) || !key.starts_with('@');
                         match here {
                             true => {
-                                self.chatting = false;
-                                self.focus = Some(key.clone());
+                                if self.asks.iter().any(|ask| ask.key() == key) {
+                                    self.chatting = false;
+                                    self.focus = Some(key.clone());
+                                }
                                 self.land_on(key);
                             }
                             // Else in its asker's window.
@@ -24014,6 +24025,11 @@ impl App {
             return;
         }
         self.keep_draft();
+        self.pin(ask);
+    }
+
+    /// `ask` pinned where its turn puts it.
+    fn pin(&mut self, ask: asks::Ask) {
         let to = (self.asks.iter())
             .position(|open| asks::turn_of(&open.id) > asks::turn_of(&ask.id))
             .unwrap_or(self.asks.len());
@@ -24189,10 +24205,7 @@ impl App {
         // Unpinned, it is pinned again, where its turn puts it.
         if let Some(at) = self.unpinned.iter().position(|open| open.key() == key) {
             let ask = self.unpinned.remove(at);
-            let to = (self.asks.iter())
-                .position(|open| asks::turn_of(&open.id) > asks::turn_of(&ask.id))
-                .unwrap_or(self.asks.len());
-            self.asks.insert(to, ask);
+            self.pin(ask);
             self.draw_card(key);
         } else if self.settled.get(key) == Some(&asks::State::Open)
             && ask.task.is_some()
@@ -24203,16 +24216,45 @@ impl App {
             self.settled.remove(key);
             self.reopened.insert(key.to_owned());
             // Still watched: its task can still answer or close it.
-            let to = (self.asks.iter())
-                .position(|open| asks::turn_of(&open.id) > asks::turn_of(&ask.id))
-                .unwrap_or(self.asks.len());
-            self.asks.insert(to, ask);
+            self.pin(ask);
             self.draw_card(key);
         }
         if self.asks.iter().any(|open| open.key() == key) {
             self.focus = Some(key.to_owned());
             self.chatting = false;
         }
+    }
+
+    /// The question at `key`, listed open in `/status` and this window's
+    /// own, pinned for the composer to answer: one unpinned, let go with
+    /// its task done, or asked further back than this window read.
+    fn pin_listed(&mut self, key: &str) {
+        if self.asks.iter().any(|open| open.key() == key) {
+            return;
+        }
+        let Some(ask) = (self.watch.as_ref()).and_then(|watch| {
+            watch
+                .asked
+                .here
+                .iter()
+                .find(|ask| ask.key() == key)
+                .cloned()
+        }) else {
+            return;
+        };
+        match self.settled.get(key) {
+            Some(asks::State::Open) => {
+                self.settled.remove(key);
+                if ask.task.is_some() {
+                    self.reopened.insert(key.to_owned());
+                }
+            }
+            Some(_) => return,
+            None => {}
+        }
+        self.unpinned.retain(|open| open.key() != key);
+        self.pin(ask);
+        self.draw_card(key);
     }
 
     /// The open questions of this lead's tasks, and of the leads it follows
@@ -44543,7 +44585,11 @@ mod tests {
                 (
                     "calc.notes",
                     &["calc.lead"],
-                    vec![two_way(2, "q1", "Tag 3.0.0?")],
+                    vec![
+                        two_way(1, "q0", "Ship the cargo?"),
+                        two_way(2, "q1", "Tag 3.0.0?"),
+                        two_way(4, "q3", "Ship the boxes?"),
+                    ],
                 ),
                 (
                     "shop.web",
@@ -44553,6 +44599,25 @@ mod tests {
             ],
         )
         .await;
+        // A find made narrower that keeps the pick where it was moves it
+        // to the question now there, and the composer with it.
+        let watch = app.watch.as_mut().unwrap();
+        let mut find = find::Find::new((None, Vec::new(), Vec::new()));
+        find.query = "ship".into();
+        watch.finding = Some(find);
+        for (query, key) in [
+            ("ship", "@calc.notes/ask:1/q0"),
+            ("ship the b", "@calc.notes/ask:4/q3"),
+        ] {
+            let watch = app.watch.as_mut().unwrap();
+            watch.finding.as_mut().unwrap().query = query.into();
+            watch.pick = status_first_match(watch, 80);
+            assert_eq!(watch.pick, Some(0), "{query}");
+            app.list_questions();
+            let watch = app.watch.as_ref().unwrap();
+            assert_eq!(watch.asked.held.1.as_deref(), Some(key), "{query}");
+            assert_eq!(app.focus.as_deref(), Some(key), "{query}");
+        }
         let watch = app.watch.as_mut().unwrap();
         let mut find = find::Find::new((None, Vec::new(), Vec::new()));
         find.query = "banner".into();
@@ -44944,6 +45009,30 @@ mod tests {
         .await;
         assert_eq!(app.switch_to.as_deref(), Some("shop.web"));
         assert_eq!(app.land_ask.as_deref(), Some("ask:6/q5"));
+        // This window's own, asked further back than it read, is pinned
+        // for the composer to answer as it lands on it.
+        let (mut app, tell, _sent) = status_answering().await;
+        tell.send_modify(|shared| {
+            shared.asks.insert(
+                "calc.lead".into(),
+                vec![two_way(1, "q0", "Keep the old name?")],
+            );
+        });
+        app.pin_task_asks();
+        app.list_questions();
+        assert!(!app.asks.iter().any(|ask| ask.key() == "ask:1/q0"));
+        pick_question(&mut app, "ask:1/q0");
+        app.key(Event::Key(event::KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        assert!(app.asks.iter().any(|ask| ask.key() == "ask:1/q0"));
+        assert_eq!(app.focus.as_deref(), Some("ask:1/q0"));
+        assert_eq!(
+            app.asking().map(asks::Ask::key).as_deref(),
+            Some("ask:1/q0")
+        );
     }
 
     /// Approvals are as they were: an agent waiting on one keeps its
