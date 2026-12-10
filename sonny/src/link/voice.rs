@@ -3,17 +3,16 @@
 //! when that machine is linked here: Sonny's voice helper on that machine
 //! runs its audio half (`sonny-voice audio`), and the helper on this one
 //! runs `sonny link voice MACHINE` as that half, which carries the audio
-//! pipe's frames down the link and back, each as one line,
-//! `{"audio": BASE64}`, of the call it makes.
+//! pipe's frames down the link and back as binary-attached `{"audio": true}`
+//! frames of the call it makes.
 //!
 //! On the lending machine the audio half starts responsible for itself, as
 //! agent-desktop does, so on a Mac the mic is granted to the helper, which
 //! carries its own reason for it, whatever started Sonny's tool host.
 use super::{
-    ACK, Behind, Failed, LINE_BYTES, Machine, Out, behind, build, connect, encode_line, ended,
-    here, in_turn, lines, machines, shown, ssh_client, this_machine, up, write_line,
+    ACK, Behind, Failed, LINE_BYTES, Machine, Message, Out, behind, build, connect, ended, here,
+    in_turn, lines, machines, send, shown, ssh_client, this_machine, up,
 };
-use base64::Engine;
 use serde_json::{Value, json};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -37,12 +36,10 @@ const MOST: usize = 1 << 20;
 /// The mic's audio queued for a link and not yet written, at most: about
 /// a second and a half of it. Past that a frame is dropped, as the helper
 /// drops one its session falls behind on, so a slow link costs words but
-/// never memory or lag, and the link's other lines wait behind no more.
+/// never memory or lag, and the link's other frames wait behind no more.
 const LIVE_BYTES: usize = 64 << 10;
 /// The kind byte of a frame of sound; any other frame says something.
 const SOUND: u8 = 1;
-
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
 /// Where `/voice` in a window here hears and speaks, as the helper's
 /// `start` names it: this machine's mic and speaker (`"local"`); or, for a
@@ -146,10 +143,10 @@ fn link_failed(detail: &str) -> Vec<u8> {
     frame
 }
 
-/// A frame carried as a line's `audio`, if it is one.
-fn carried(said: &Value) -> Option<Vec<u8>> {
-    let frame = B64.decode(said["audio"].as_str()?).ok()?;
-    (!frame.is_empty() && frame.len() <= MOST).then_some(frame)
+/// A frame carried as a binary-attached `audio` message, if it is one.
+fn carried(said: &Message) -> Option<&[u8]> {
+    (said.value["audio"] == true && !said.bin.is_empty() && said.bin.len() <= MOST)
+        .then_some(said.bin.as_slice())
 }
 
 /// Lend this machine's mic and speaker to call `id`: the helper's audio
@@ -159,7 +156,7 @@ fn carried(said: &Value) -> Option<Vec<u8>> {
 pub(super) async fn lend(
     id: u64,
     payload: &Value,
-    down: mpsc::UnboundedReceiver<Value>,
+    down: mpsc::UnboundedReceiver<Message>,
     out: &Out,
 ) -> Result<Value, Failed> {
     let program = crate::voice::helper().ok_or((
@@ -174,7 +171,7 @@ pub(super) async fn lend_with(
     program: &Path,
     id: u64,
     payload: &Value,
-    mut down: mpsc::UnboundedReceiver<Value>,
+    mut down: mpsc::UnboundedReceiver<Message>,
     out: &Out,
 ) -> Result<Value, Failed> {
     let changes = OPENING.map(|(key, var)| {
@@ -188,12 +185,12 @@ pub(super) async fn lend_with(
     let heard = async {
         let queued = std::sync::Arc::default();
         while let Some(frame) = read_frame(stdout).await {
-            let mut line = json!({"id": id});
-            line["audio"] = Value::String(B64.encode(&frame));
-            let sent = if frame[0] == SOUND {
-                out.stream(&line, &queued, LIVE_BYTES).map(drop)
+            let is_sound = frame[0] == SOUND;
+            let msg = Message::with_bin(json!({"id": id, "audio": true}), frame);
+            let sent = if is_sound {
+                out.stream(msg, &queued, LIVE_BYTES).map(drop)
             } else {
-                out.send(line).await
+                out.send(msg).await
             };
             if sent.is_err() {
                 return;
@@ -203,7 +200,7 @@ pub(super) async fn lend_with(
     let spoken = async {
         while let Some(said) = down.recv().await {
             if let Some(frame) = carried(&said)
-                && write_frame(stdin, &frame).await.is_err()
+                && write_frame(stdin, frame).await.is_err()
             {
                 return;
             }
@@ -257,7 +254,7 @@ pub(super) async fn borrow_in<R, W>(
     W: AsyncWrite + Unpin,
 {
     let failed = |detail: String| link_failed(&detail);
-    let (read, mut write) = match connect(dir, machine, NAME, payload, None).await {
+    let (read, mut write) = match connect(dir, machine, NAME, Message::json(payload), None).await {
         Ok(connected) => connected,
         Err((_, detail)) => {
             let _ = write_frame(&mut stdout, &failed(detail)).await;
@@ -265,7 +262,7 @@ pub(super) async fn borrow_in<R, W>(
         }
     };
     let mut said = lines(read, LINE_BYTES, None);
-    // A frame half read when a line comes in is kept, not dropped: its
+    // A frame half read when a message comes in is kept, not dropped: its
     // read goes on where it was.
     let reading = next_frame(stdin);
     tokio::pin!(reading);
@@ -275,18 +272,18 @@ pub(super) async fn borrow_in<R, W>(
     tokio::pin!(ack);
     loop {
         tokio::select! {
-            line = said.recv() => {
-                let Some(Ok((mut line, _slot))) = line else {
+            msg = said.recv() => {
+                let Some(Ok((mut msg, _slot))) = msg else {
                     let detail = format!("{machine}'s link closed");
                     let _ = write_frame(&mut stdout, &failed(detail)).await;
                     return;
                 };
                 answered = true;
-                if let Some(frame) = carried(&line) {
-                    if write_frame(&mut stdout, &frame).await.is_err() {
+                if let Some(frame) = carried(&msg) {
+                    if write_frame(&mut stdout, frame).await.is_err() {
                         return;
                     }
-                } else if let Some(done) = line.get_mut("done") {
+                } else if let Some(done) = msg.value.get_mut("done") {
                     if let Err((_, detail)) = ended(done) {
                         let _ = write_frame(&mut stdout, &failed(detail)).await;
                     }
@@ -298,8 +295,8 @@ pub(super) async fn borrow_in<R, W>(
                 // back, which stops the audio half there.
                 let Some(frame) = frame else { return };
                 reading.set(next_frame(stdin));
-                let line = encode_line(&json!({"audio": B64.encode(&frame)}), 0);
-                if write_line(&mut write, &line).await.is_err() {
+                let msg = Message::with_bin(json!({"audio": true}), frame);
+                if send(&mut write, msg).await.is_err() {
                     let detail = format!("{machine}'s link closed");
                     let _ = write_frame(&mut stdout, &failed(detail)).await;
                     return;
@@ -370,16 +367,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frames_go_as_lines_and_come_back_whole() {
+    async fn frames_go_as_binary_messages_and_come_back_whole() {
         let frame = [1u8, 7, 0, 250];
         let mut piped = Vec::new();
         write_frame(&mut piped, &frame).await.unwrap();
         assert_eq!(&piped[..4], &4u32.to_be_bytes());
         let back = read_frame(&mut piped.as_slice()).await.unwrap();
-        let line = json!({"audio": B64.encode(&back)});
-        assert_eq!(carried(&line).as_deref(), Some(&frame[..]));
-        assert_eq!(carried(&json!({"audio": ""})), None);
-        assert_eq!(carried(&json!({"done": {}})), None);
+        let msg = Message::with_bin(json!({"audio": true}), back);
+        assert_eq!(carried(&msg), Some(&frame[..]));
+        assert_eq!(carried(&Message::json(json!({"audio": true}))), None);
+        assert_eq!(carried(&Message::json(json!({"done": {}}))), None);
         let mut too_long = ((MOST + 1) as u32).to_be_bytes().to_vec();
         too_long.push(0);
         assert_eq!(read_frame(&mut too_long.as_slice()).await, None);

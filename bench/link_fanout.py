@@ -5,7 +5,6 @@ One bulk peer drains the lender's output at --rate MiB/s. Other peers run
 unthrottled. Each uses a real link relay in a separate temporary home.
 """
 import argparse
-import base64
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack
 import json
@@ -22,6 +21,7 @@ import time
 
 import psutil
 
+from bench.link_wire import encode_binary, encode_json, read_frame
 from bench.socket_client import SocketClient
 from bench.targets import clean_env
 
@@ -53,48 +53,43 @@ with subprocess.Popen(args, stdin=subprocess.PIPE, bufsize=0) as relay:
 '''
 
 
-def message(tool, payload):
-    return json.dumps({'call': {'tool': tool, 'payload': payload}},
-                      separators=(',', ':')).encode() + b'\n'
+def message(tool, payload, body=b''):
+    meta = {'call': {'tool': tool, 'payload': payload}}
+    return encode_binary(meta, body) if body else encode_json(meta)
 
 
-def call(peer, request, expected):
+def call(peer, request, expected_meta, expected_bin=b''):
     links = peer / '.agent/links'
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(60)
         conn.connect(str(links / 'lender.sock'))
         with conn.makefile('rb') as reader:
-            challenge = json.loads(reader.readline())['challenge']
+            challenge = read_frame(reader)[0]['challenge']
             (links / '.proof' / challenge).touch(exist_ok=False)
-            conn.sendall(json.dumps({'proof': challenge}).encode() + b'\n')
+            conn.sendall(encode_json({'proof': challenge}))
             conn.sendall(request)
-            for line in reader:
-                if line == expected:
+            while (frame := read_frame(reader)) is not None:
+                meta, body = frame
+                if meta == expected_meta and body == expected_bin:
                     return
-                if line not in (b'{"queued":true}\n', b'{"sent":true}\n', b'{"ack":true}\n'):
-                    raise ValueError(f'unexpected reply ({len(line)} bytes): {line[:160]!r}')
+                if meta not in ({'queued': True}, {'sent': True}, {'ack': True}):
+                    raise ValueError(f'unexpected reply: {meta!r} ({len(body)} binary bytes)')
             raise EOFError('link closed before the reply')
-
-
-def reply(data):
-    return b'{"done":{"output":{"data":"' + data + b'"}}}\n'
 
 
 def bulk_calls(root, index, mib, rounds):
     peer = root / f'peer{index}'
     name = f'bulk{index}.pdf'
-    data = base64.b64encode(bytes([index + 1]) * (mib << 20))
-    upload = (b'{"call":{"tool":"open","payload":{"file":{"name":"' + name.encode()
-              + b'","data":"' + data + b'"}}}}\n')
-    expected = reply(data)
+    raw = bytes([index + 1]) * (mib << 20)
+    upload = message('open', {'file': {'name': name}}, raw)
     opened = root / 'lender/.agent/sonny/links/opened'
     (peer / 'ready').touch()
     wait_for(root / 'go')
     ends = []
     while not (root / 'stop').exists():
-        call(peer, upload, b'{"done":{"output":"opened ' + name.encode() + b'"}}\n')
+        call(peer, upload, {'done': {'output': f'opened {name}'}})
         path, = opened.glob(f'*-{name}')
-        call(peer, message('file', {'path': str(path)}), expected)
+        call(peer, message('file', {'path': str(path)}), {'done': {'output': {'file': True}}}, raw)
         path.unlink()
         ends.append(time.monotonic())
         if index == 0 and len(ends) == rounds:
@@ -137,8 +132,8 @@ def run(args):
             f'[sonny.links.{p.name}]\nhost="{p.name}"\nmachine="lender"\ncommand={json.dumps(str(binary))}'
             for p in peers))
         executable(root / 'ssh', f'#!{sys.executable}\n' + PEER)
-        # Only the synthetic PDF viewer is stubbed. Sonny decodes, writes,
-        # reopens and base64-encodes the real file for every round trip.
+        # Only the synthetic PDF viewer is stubbed. Sonny writes and reads the
+        # real file for every round trip over binary PROTOCOL = 2 frames.
         executable(root / 'xdg-open', '#!/bin/sh\nexit 0\n')
         env = dict(clean_env(), HOME=str(home), AGENT_BIN=str(args.agent.resolve()),
                    SONNY_LINK_SSH=str(root / 'ssh'), PEER_ROOT=tmp,
@@ -150,19 +145,20 @@ def run(args):
                                 env=env, start_new_session=True, stdout=subprocess.DEVNULL)
         stack.callback(stop_host, host)
         small = home / 'small'
-        small.write_bytes(b's' * 1024)
+        small_bytes = b's' * 1024
+        small.write_bytes(small_bytes)
         request = message('file', {'path': str(small)})
-        expected = reply(base64.b64encode(small.read_bytes()))
+        expected_meta = {'done': {'output': {'file': True}}}
         for peer in peers:
             wait_for(peer / '.agent/links/lender.json')
-            call(peer, request, expected)
+            call(peer, request, expected_meta, small_bytes)
         procs = [psutil.Process(int((p / 'relay.pid').read_text())) for p in peers]
         lender = psutil.Process(host.pid)
         probe_peer = peers[-1]
 
         def probe():
             start = time.monotonic()
-            call(probe_peer, request, expected)
+            call(probe_peer, request, expected_meta, small_bytes)
             return (time.monotonic() - start) * 1000
 
         def sample():
