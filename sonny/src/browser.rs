@@ -2131,33 +2131,123 @@ struct LinkChrome {
     /// The person's `Cookies` that Chrome took a copy of, and when it
     /// started: none when it took none of theirs.
     copied: Option<(PathBuf, std::time::SystemTime)>,
-    /// The sessions told since it started that the person's sign-ins
-    /// changed after.
-    told: std::collections::HashSet<String>,
+    /// The sites whose cookies the person's Chrome wrote since it started,
+    /// as last read, and when their `Cookies` was written then.
+    changed: (Vec<Option<std::time::SystemTime>>, Vec<String>),
+    /// The site each session last opened in it.
+    opened: std::collections::HashMap<String, String>,
+    /// Each session told since it started that the person's cookies for
+    /// the site it opened changed, with that site.
+    told: std::collections::HashSet<(String, String)>,
 }
 
 impl LinkChrome {
-    /// Whether `session` is told the person's sign-ins changed since this
-    /// Chrome took them: once a Chrome, by their `Cookies` written since.
-    async fn signins_changed(&mut self, session: &str) -> bool {
-        let Some((theirs, started)) = &self.copied else {
-            return false;
-        };
-        if self.told.contains(session) {
-            return false;
+    /// What `session`'s answer says, once a site, when the person's
+    /// cookies for the site it last opened changed after this Chrome took
+    /// them: their `Cookies` read again only once written since last read,
+    /// beside the kept profile `dir`.
+    async fn signins_changed(&mut self, session: &str, dir: &Path) -> Option<String> {
+        let (theirs, started) = self.copied.clone()?;
+        let site = self.opened.get(session)?.clone();
+        let told = (session.to_owned(), site.clone());
+        if self.told.contains(&told) {
+            return None;
         }
-        let written = tokio::fs::metadata(theirs).await.and_then(|m| m.modified());
-        let changed = written.is_ok_and(|at| at > *started);
-        if changed {
-            self.told.insert(session.to_owned());
+        let (last, dir) = (std::mem::take(&mut self.changed), dir.to_owned());
+        self.changed =
+            tokio::task::spawn_blocking(move || changed_sites(&theirs, started, &dir, last))
+                .await
+                .ok()?;
+        let mut sites: Vec<&str> = (self.changed.1.iter())
+            .map(|key| key.trim_start_matches('.'))
+            .filter(|domain| {
+                site == *domain
+                    || site
+                        .strip_suffix(domain)
+                        .is_some_and(|sub| sub.ends_with('.'))
+            })
+            .collect();
+        if sites.is_empty() {
+            return None;
         }
-        changed
+        sites.sort_unstable();
+        sites.dedup();
+        let said = format!(
+            "The person's own Chrome changed its cookies for {} after this browser started with a copy of them: those changes arrive here once every agent with a tab in it has closed its own.",
+            sites.join(", ")
+        );
+        self.told.insert(told);
+        Some(said)
     }
 }
 
-/// Said once to each agent of a link's Chrome, in its answer, when the
-/// person's cookies changed after that Chrome took them.
-const SIGNINS_CHANGED: &str = "The person's own Chrome changed its cookies, where their sign-ins are, after this browser started with a copy of them: those changes arrive here once every agent with a tab in it has closed its own.";
+/// The site a command opens: the host of the page `open`, `goto` or
+/// `navigate` names.
+fn site_of(args: &[String]) -> Option<String> {
+    if !matches!(args.first()?.as_str(), "open" | "goto" | "navigate") {
+        return None;
+    }
+    let page = args[1..].iter().find(|word| !word.starts_with('-'))?;
+    // One with no scheme agent-browser opens as https.
+    let url = url::Url::parse(page).or_else(|_| url::Url::parse(&format!("https://{page}")));
+    Some(url.ok()?.host_str()?.to_owned())
+}
+
+/// The cookie domains (Chrome's `host_key`) the person's Chrome added or
+/// changed in `theirs` since `started`, by when theirs was written, as
+/// `last` read them if it has not been written since. Read from a snapshot
+/// beside the kept profile `dir`, as [`merge_cookies`] reads it: names and
+/// times only, no cookie's value.
+fn changed_sites(
+    theirs: &Path,
+    started: std::time::SystemTime,
+    dir: &Path,
+    last: (Vec<Option<std::time::SystemTime>>, Vec<String>),
+) -> (Vec<Option<std::time::SystemTime>>, Vec<String>) {
+    let beside = |path: &Path, suffix: &str| {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        PathBuf::from(file)
+    };
+    // Its write-ahead log holds what was written since its last checkpoint.
+    let written: Vec<_> = ["", "-wal"]
+        .iter()
+        .map(|suffix| {
+            std::fs::metadata(beside(theirs, suffix))
+                .and_then(|m| m.modified())
+                .ok()
+        })
+        .collect();
+    if written == last.0 {
+        return last;
+    }
+    if !written.iter().flatten().any(|at| *at > started) {
+        return (written, Vec::new());
+    }
+    // Chrome's times: microseconds since 1601.
+    const FROM_1601: i64 = 11_644_473_600_000_000;
+    let since = (started.duration_since(std::time::UNIX_EPOCH))
+        .map_or(0, |since| since.as_micros() as i64 + FROM_1601);
+    let snapshot = dir.with_file_name(format!("theirs-cookies.{}", std::process::id()));
+    let sites = (|| -> Option<Vec<String>> {
+        copy_database(theirs, &snapshot)
+            .ok()
+            .filter(|copied| *copied)?;
+        let db = rusqlite::Connection::open(&snapshot).ok()?;
+        let mut read = db
+            .prepare(
+                "SELECT DISTINCT host_key FROM cookies \
+                 WHERE creation_utc > ?1 OR last_update_utc > ?1",
+            )
+            .ok()?;
+        let sites = read.query_map([since], |row| row.get(0)).ok()?;
+        sites.collect::<Result<_, _>>().ok()
+    })();
+    for suffix in SIDECARS {
+        let _ = std::fs::remove_file(beside(&snapshot, suffix));
+    }
+    (written, sites.unwrap_or_default())
+}
 
 /// Each link's Chrome, locked while it is found or started, so two calls
 /// never start two on one profile, which Chrome refuses.
@@ -2167,8 +2257,9 @@ static LINKS: std::sync::LazyLock<
 
 /// Where the Chrome of the link `key`, started from `profile`, can be
 /// attached to by `session`: the one its agents share, started on the
-/// profile kept for the link if it is not running. And whether `session`
-/// is to be told the person's sign-ins changed after it started.
+/// profile kept for the link if it is not running, as `session` opens the
+/// site `opened`, if it does. And what its answer says when the person's
+/// cookies for the site it is on changed after that Chrome started.
 ///
 /// Sonny starts it, not agent-browser: agent-browser starts a profile
 /// folder with a stand-in keychain (`--use-mock-keychain`,
@@ -2186,9 +2277,10 @@ async fn link_browser(
     profile: &str,
     signins: BrowserSignins,
     session: &str,
-) -> Result<(String, bool), String> {
+    opened: Option<String>,
+) -> Result<(String, Option<String>), String> {
     let (key, profile, session) = (key.to_owned(), profile.to_owned(), session.to_owned());
-    tokio::spawn(async move { find_link_browser(&key, &profile, signins, &session).await })
+    tokio::spawn(async move { find_link_browser(&key, &profile, signins, &session, opened).await })
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2199,7 +2291,8 @@ async fn find_link_browser(
     profile: &str,
     signins: BrowserSignins,
     session: &str,
-) -> Result<(String, bool), String> {
+    opened: Option<String>,
+) -> Result<(String, Option<String>), String> {
     let held = {
         let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
         links.entry(key.to_owned()).or_default().clone()
@@ -2230,10 +2323,15 @@ async fn find_link_browser(
         .await
         .ok()
         .flatten();
+        chrome.changed = Default::default();
+        chrome.opened.clear();
         chrome.told.clear();
         chrome.url = Some(url.clone());
     }
-    let changed = chrome.signins_changed(session).await;
+    if let Some(site) = opened {
+        chrome.opened.insert(session.to_owned(), site);
+    }
+    let changed = chrome.signins_changed(session, &dir).await;
     chrome.dir = Some(dir);
     chrome.last = Some(std::time::Instant::now());
     chrome.tabs.insert(session.to_owned());
@@ -3116,7 +3214,12 @@ async fn drive(
     // A link's Chrome, found or started under the session's lock, as the
     // session takes a tab in it, so its own close in another call never
     // ends the Chrome this call's commands run in.
-    let mut signins_changed = false;
+    // The site this call opens, its last.
+    let opened = checked
+        .iter()
+        .rev()
+        .find_map(|command| site_of(&command.args));
+    let mut signins_changed = None;
     let (profile, cdp) = match &browser {
         Browser::Own => (None, None),
         Browser::Fresh => (Some(""), None),
@@ -3124,7 +3227,7 @@ async fn drive(
             link,
             profile,
             signins,
-        } => match link_browser(link, profile, *signins, &session).await {
+        } => match link_browser(link, profile, *signins, &session, opened.clone()).await {
             Ok((cdp, changed)) => {
                 signins_changed = changed;
                 (None, Some(cdp))
@@ -3173,9 +3276,9 @@ async fn drive(
             },
         ) = (closed, &browser)
         {
-            match link_browser(link, profile, *signins, &session).await {
+            match link_browser(link, profile, *signins, &session, opened.clone()).await {
                 Ok((cdp, changed)) => {
-                    signins_changed |= changed;
+                    signins_changed = signins_changed.or(changed);
                     launch.cdp = Some(cdp);
                     *policy = Some(format!("{confirm}\0{browser:?}\0{:?}", launch.cdp));
                     closed = false;
@@ -3359,8 +3462,8 @@ async fn drive(
     if let Some(step) = allowed {
         steps.ran(step, failed).await;
     }
-    if signins_changed {
-        text.push_str(SIGNINS_CHANGED);
+    if let Some(said) = signins_changed {
+        text.push_str(&said);
     }
     let text = text.trim_end().to_owned();
     if parts.is_empty() {
@@ -3933,7 +4036,7 @@ mod tests {
             data.join("Profile 1/Network/Cookies"),
         );
         std::fs::write(&old, "left by an older Chrome").unwrap();
-        std::fs::write(&theirs, "theirs").unwrap();
+        cookies_at(&theirs, "24", &[]);
         let dir = root.join("chrome");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("DevToolsActivePort"), "9222\n/devtools/browser/x").unwrap();
@@ -3961,19 +4064,76 @@ mod tests {
             copied_signins(&dir, "Work", BrowserSignins::Own, &data),
             None
         );
+        // What the agents open, by its site.
+        let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(
+            site_of(&words("open https://app.slack.com/client")).as_deref(),
+            Some("app.slack.com")
+        );
+        assert_eq!(
+            site_of(&words("goto --new-tab mail.example/inbox")).as_deref(),
+            Some("mail.example")
+        );
+        assert_eq!(site_of(&words("click @e1")), None);
+        // Their cookies as Chrome keeps them, by its time: microseconds
+        // since 1601.
+        let at = |when: std::time::SystemTime| {
+            when.duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros() as i64
+                + 11_644_473_600_000_000
+        };
+        let before = at(started - second * 60);
+        cookies_at(
+            &theirs,
+            "24",
+            &[
+                (".slack.com", "d", "before", before),
+                ("mail.example", "sid", "before", before),
+            ],
+        );
+        set(&theirs, started - second);
         let mut chrome = LinkChrome {
             copied,
             ..Default::default()
         };
+        let opens = |chrome: &mut LinkChrome, session: &str, site: &str| {
+            chrome.opened.insert(session.to_owned(), site.to_owned());
+        };
+        opens(&mut chrome, "a", "app.slack.com");
         // Theirs as it took them: nothing to say.
-        assert!(!chrome.signins_changed("a").await);
-        // Written since: each agent told once.
+        assert_eq!(chrome.signins_changed("a", &dir).await, None);
+        // The person signs in to Slack, and visits another site, after.
+        cookies_at(
+            &theirs,
+            "24",
+            &[
+                (".slack.com", "d", "signed-in", at(started + second)),
+                ("mail.example", "sid", "before", before),
+                ("news.example", "id", "new", at(started + second)),
+            ],
+        );
         set(&theirs, started + second);
-        assert!(chrome.signins_changed("a").await);
-        assert!(!chrome.signins_changed("a").await);
-        assert!(chrome.signins_changed("b").await);
+        // An agent on Slack is told, once; one on another site is not.
+        let said = chrome.signins_changed("a", &dir).await.unwrap();
+        assert!(said.contains("cookies for slack.com after"), "{said}");
+        assert_eq!(chrome.signins_changed("a", &dir).await, None);
+        opens(&mut chrome, "b", "mail.example");
+        assert_eq!(chrome.signins_changed("b", &dir).await, None);
+        // One who opens Slack later is told too; one that opened nothing
+        // is not.
+        opens(&mut chrome, "b", "slack.com");
+        assert!(chrome.signins_changed("b", &dir).await.is_some());
+        assert_eq!(chrome.signins_changed("c", &dir).await, None);
+        // Nothing of theirs is left beside the kept profile.
+        let left: Vec<_> = (std::fs::read_dir(&root).unwrap().flatten())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
         // One that took none of theirs says nothing.
-        assert!(!LinkChrome::default().signins_changed("a").await);
+        let mut own = LinkChrome::default();
+        opens(&mut own, "a", "app.slack.com");
+        assert_eq!(own.signins_changed("a", &dir).await, None);
     }
 
     #[test]
