@@ -46,6 +46,11 @@ pub const CLOSE: &str = "close_ask";
 pub const OPENED: &str = "opened";
 pub const ANSWERED: &str = "answer";
 pub const CLOSED: &str = "closed";
+/// The flag an ask's call carries while it is open: raised by the
+/// relation saying it was put ([`OPENED`]), lowered by the answer or the
+/// close that settles it, so what is open is read without reading every
+/// ask there was.
+pub const FLAG: &str = "sonny.ask";
 /// Options are picked by one digit.
 const OPTIONS: usize = 9;
 /// The mark a decision starts with, and the bar down its left side.
@@ -483,7 +488,7 @@ pub async fn relation(
     arguments: &Value,
 ) -> Option<Value> {
     match name {
-        TOOL if !lists(arguments) => Some(json!({"kind": OPENED})),
+        TOOL if !lists(arguments) => Some(json!({"kind": OPENED, "raise": FLAG})),
         CLOSE => {
             let (asked, state) = closing(arguments)?;
             let (_, call) = named(&asked)?;
@@ -492,7 +497,10 @@ pub async fn relation(
                 return None;
             }
             let node = call_node(client, bot, &asked).await?;
-            Some(json!({"kind": CLOSED, "target": {"node": node, "call_id": call}, "body": body}))
+            Some(
+                json!({"kind": CLOSED, "target": {"node": node, "call_id": call}, "body": body,
+                "lower": FLAG}),
+            )
         }
         _ => None,
     }
@@ -1818,7 +1826,7 @@ pub async fn relate_answer(
     };
     if let Some(node) = node {
         submitted["relates_to"] = json!({"kind": ANSWERED,
-            "target": {"node": node, "call_id": call}, "body": {"words": words}});
+            "target": {"node": node, "call_id": call}, "body": {"words": words}, "lower": FLAG});
     }
 }
 
@@ -2301,7 +2309,7 @@ pub(crate) async fn close(
             let relate = json!({"bot": asker, "at": head,
                 "request_id": format!("withdrawn.{node}.{:016x}", hashed(&call)),
                 "kind": CLOSED, "target": {"node": node, "call_id": call},
-                "body": closed_body(&state)});
+                "body": closed_body(&state), "lower": FLAG});
             if let Err(error) = client.request("relate", relate).await {
                 return (None, Err(error.to_string()));
             }
@@ -2849,6 +2857,104 @@ async fn backfill_bot(client: &agent_client::Client, bot: &str) -> bool {
         }
         from = page["next_from"].clone();
     }
+}
+
+/// The one-time step raising [`FLAG`] on every ask a store's relations
+/// hold open ([`raise_open`]), as none raised it before: once a store.
+pub const FLAGGED: &str = "ask-flags";
+
+/// Raises [`FLAG`] on every ask the relations of the store `client`
+/// reaches hold open, and lowers it on those they settle: one read of
+/// every agent's relations of its asks, by the daemon's index of them,
+/// never of their histories. The agents it changed are read again after,
+/// so an answer taken in while the flag went up lowers it. Whether every
+/// read came whole.
+pub async fn raise_open(client: &agent_client::Client) -> bool {
+    use std::collections::BTreeSet;
+    // Flags first: an ask opened between the reads is flagged already,
+    // and one settled between them is lowered already.
+    let Some(mut raised) = crate::needs::flagged(client, "*", |_| true).await else {
+        return false;
+    };
+    let Some(mut open) = crate::needs::open_by_relations(client, "*").await else {
+        return false;
+    };
+    let bots: BTreeSet<String> = (open.keys().chain(raised.keys()).cloned()).collect();
+    let mut changed = Vec::new();
+    for bot in bots {
+        let raised = (raised.remove(&bot).into_iter().flatten())
+            .map(|(node, call, _)| (node, call))
+            .collect();
+        match flag(
+            client,
+            &bot,
+            &open.remove(&bot).unwrap_or_default(),
+            &raised,
+        )
+        .await
+        {
+            Some(true) => changed.push(bot),
+            Some(false) => {}
+            None => return false,
+        }
+    }
+    for bot in changed {
+        let (Some(raised), Some(mut open)) = (
+            flagged_of(client, &bot).await,
+            crate::needs::open_by_relations(client, &bot).await,
+        ) else {
+            return false;
+        };
+        let open = open.remove(&bot).unwrap_or_default();
+        if flag(client, &bot, &open, &raised).await.is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Raises [`FLAG`] on the asks of `bot` `open` holds that `raised` does
+/// not, and lowers it on those `raised` holds that `open` does not:
+/// whether it changed any. None if a write failed.
+async fn flag(
+    client: &agent_client::Client,
+    bot: &str,
+    open: &std::collections::HashSet<(i64, String)>,
+    raised: &std::collections::HashSet<(i64, String)>,
+) -> Option<bool> {
+    let raise = open
+        .difference(raised)
+        .map(|ask| (ask, "flag", OPENED, "raise"));
+    let lower = raised
+        .difference(open)
+        .map(|ask| (ask, "settled", CLOSED, "lower"));
+    let mut changed = false;
+    for ((node, call), id, kind, op) in raise.chain(lower) {
+        let relate = json!({"bot": bot, "at": node,
+            "request_id": format!("{id}.{node}.{:016x}", hashed(call)),
+            "kind": kind, "target": {"node": node, "call_id": call}, op: FLAG});
+        match client.request("relate", relate).await {
+            Ok(_) => changed = true,
+            // What the history no longer holds is open no longer.
+            Err(error) if error.code == "item_not_in_bot_history" => {}
+            Err(_) => return None,
+        }
+    }
+    Some(changed)
+}
+
+/// The asks flagged open on `bot`, by node and call.
+async fn flagged_of(
+    client: &agent_client::Client,
+    bot: &str,
+) -> Option<std::collections::HashSet<(i64, String)>> {
+    let mut flagged = crate::needs::flagged(client, bot, |of| of == bot).await?;
+    let open = flagged.remove(bot).unwrap_or_default();
+    Some(
+        open.into_iter()
+            .map(|(node, call, _)| (node, call))
+            .collect(),
+    )
 }
 
 /// The relation an answer to call `call`, taken in at node `at`, puts on
@@ -4991,5 +5097,73 @@ mod tests {
         })
         .await;
         assert!(waits(&client, "shop.w.1", 1_000).await.unwrap());
+    }
+
+    /// Once a store, each agent's asks its relations hold open are
+    /// flagged open, and those flagged that they settle lowered.
+    #[tokio::test]
+    async fn the_asks_relations_hold_open_are_flagged_once_and_settled_ones_lowered() {
+        let related = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = related.clone();
+        // `c2` still flagged open; the daemon's flags as the writes leave them.
+        let flags = std::sync::Mutex::new(vec![(7, "c2".to_owned(), 2)]);
+        let client = crate::tests::daemon_answering(move |asked| {
+            match asked["op"].as_str().unwrap_or_default() {
+                // `c1` open, `c2` answered.
+                "relations" => json!({"relations": [
+                    json!({"bot": "calc.lead", "kind": ANSWERED, "node": 7, "call_id": "c2",
+                        "at": 9, "body": {"words": "Yes"}}),
+                    json!({"bot": "calc.lead", "kind": OPENED, "node": 7, "call_id": "c2",
+                        "at": 7, "by": {"from": {"bot": "calc.lead", "turn": 2}}}),
+                    json!({"bot": "calc.lead", "kind": OPENED, "node": 3, "call_id": "c1",
+                        "at": 3, "by": {"from": {"bot": "calc.lead", "turn": 1}}})],
+                    "next_before": null}),
+                "flagged" => {
+                    let flagged: Vec<Value> = (flags.lock().unwrap().iter())
+                        .map(|(node, call, turn)| {
+                            json!({"bot": "calc.lead", "node": node,
+                            "call_id": call, "relation": {"by": {"from": {"turn": turn}}}})
+                        })
+                        .collect();
+                    json!({"flagged": flagged, "next_after": null})
+                }
+                "relate" => {
+                    let (node, call) = (
+                        asked["target"]["node"].as_i64().unwrap(),
+                        asked["target"]["call_id"].as_str().unwrap().to_owned(),
+                    );
+                    let mut flags = flags.lock().unwrap();
+                    flags.retain(|(at, of, _)| (*at, of) != (node, &call));
+                    if asked.get("raise").is_some() {
+                        flags.push((node, call, 1));
+                    }
+                    heard.lock().unwrap().push(asked.clone());
+                    json!({"relation": {}})
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        assert!(raise_open(&client).await);
+        let related = related.lock().unwrap();
+        let said: Vec<_> = (related.iter())
+            .map(|relate| {
+                let flag = relate.get("raise").map(|_| "raise").unwrap_or("lower");
+                (
+                    flag,
+                    relate["target"]["node"].as_i64(),
+                    relate["kind"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("raise", Some(3), json!(OPENED)),
+                ("lower", Some(7), json!(CLOSED))
+            ]
+        );
+        assert_eq!(related[0]["at"], 3);
+        assert_eq!(related[0]["raise"], FLAG);
     }
 }

@@ -15315,12 +15315,25 @@ impl App {
             reading.again = true;
             return;
         }
+        // Its own questions whose cards still take a pick, which settle
+        // where the read finds them open no longer.
+        let cards = self.cards.values().map(|(_, ask, _)| ask);
+        let picks = |ask: &asks::Ask| {
+            (self.settled.get(&ask.key())).is_none_or(|state| state.takes_a_pick())
+        };
+        let mut held: Vec<(String, Option<i64>)> = (self.asks.iter().chain(&self.unpinned))
+            .chain(cards)
+            .filter(|ask| ask.task.is_none() && picks(ask))
+            .map(|ask| (ask.id.clone(), ask.node))
+            .collect();
+        held.sort_unstable();
+        held.dedup_by(|a, b| a.0 == b.0);
         let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
         let socket = self.options.socket.clone();
         let job = tokio::spawn(async move {
             let own = Client::connect(&socket).await.ok();
             let client = own.as_ref().map_or(&*client, |(own, _)| own);
-            let read = needs::scan_whole(client, &bot).await;
+            let read = needs::scan_whole(client, &bot, &held).await;
             woken.notify_one();
             read
         });
@@ -31345,7 +31358,7 @@ mod tests {
             let mut lines = BufReader::new(read).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let asked: Value = serde_json::from_str(&line).unwrap();
-                let mut answer = match answer(&asked) {
+                let mut answer = match needs::flags_of_relations(&asked, &answer) {
                     refused if refused.get("error").is_some() => refused,
                     result => json!({"result": result}),
                 };
@@ -41618,6 +41631,10 @@ mod tests {
             }
             if asked["op"] == "history_nodes" {
                 return json!({"nodes": []});
+            }
+            // No ask is open.
+            if asked["op"] == "flagged" {
+                return json!({"flagged": [], "next_after": null});
             }
             // Its record, uncounted: none of these names a turn running, so
             // each is read by its history.

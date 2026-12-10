@@ -4759,6 +4759,30 @@ at migration from the `forked` events kept). `release/store_down.py` takes it ba
 `STORE.relations.jsonl` beside the store, which the next migration up reads
 again, keeping those whose entries are still there.
 
+From protocol 123 a relation may raise or lower a flag on the entry it is
+about, as an IMAP client sets and clears a message's keywords: `"raise":
+NAME` or `"lower": NAME` beside its `kind` (a name as a kind is, one of
+the two, else `invalid_relation`), on `submit`'s `relates_to`, a result's,
+or `relate`. It takes effect where the relation does: at once for a
+result's or a `relate`, and for a message's once a turn takes it in. The
+daemon keeps each bot's flags raised now, by entry (a switch's copies of
+an entry are one entry), and a relation reads with its `raise` or `lower`.
+`{"op":"flagged","bot","flag","after"?,"limit"?}` lists the entries flag
+`flag` is raised on in the histories of the bots `bot` names (a name or a
+GLOB pattern), in the order they were raised, each `{"bot","node",
+"call_id"?,"relation"}` with the relation that raised it, up to `limit`
+(default 256, at most 1024, else `invalid_flag_page`) and as many as fit
+in half a response: `{"flagged","next_after"}`, `next_after` passed as
+`after` reading the next. What it reads grows with what is flagged now,
+not with what was ever related. A fork holds the flags its source's
+history raised up to where it forks: its source's own when made at its
+head, else raised and lowered again by the relations it reads, in the
+order its history took them in. The daemon reads no meaning into a flag.
+Schema 126 adds a relation's `flag` and `raised`, and `flags`;
+`release/store_down.py` takes it back, writing which flag each relation
+raised or lowered to `STORE.flags.jsonl` beside the store, which the next
+migration up puts back, raising each bot's flags again from them.
+
 Protocol version 109 lets a sandboxed command call one of its bot's
 declared tools, as `sonny mcp exec` runs a script as the agent's own
 `exec`. A command the daemon runs confined in the foreground of a call (a

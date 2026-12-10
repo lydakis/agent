@@ -260,13 +260,24 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     let record = beside(&store, ".sonny-migrated");
     // What the store's histories said of their asks, written once as
     // relations, beside the rest.
-    if !crate::upgrade::done(&record, crate::asks::RELATED) {
+    // Then the asks they hold open flagged so, once.
+    let related = crate::upgrade::done(&record, crate::asks::RELATED);
+    if !related || !crate::upgrade::done(&record, crate::asks::FLAGGED) {
         let (client, record) = (client.clone(), record.clone());
         tokio::spawn(async move {
             let started = Instant::now();
-            if crate::asks::backfill(&client).await {
+            if !related {
+                if !crate::asks::backfill(&client).await {
+                    return;
+                }
                 crate::upgrade::add(&record, &[crate::asks::RELATED.to_owned()]);
                 say(json!({"event": "asks_related",
+                    "ms": started.elapsed().as_millis() as u64}));
+            }
+            let started = Instant::now();
+            if crate::asks::raise_open(&client).await {
+                crate::upgrade::add(&record, &[crate::asks::FLAGGED.to_owned()]);
+                say(json!({"event": "asks_flagged",
                     "ms": started.elapsed().as_millis() as u64}));
             }
         });

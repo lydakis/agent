@@ -1,9 +1,13 @@
 """Relations: what one entry of a bot's history says about another, read
 with the entry it is about by the bots whose histories hold it."""
+import json
 import os
 import sqlite3
+import subprocess
+import sys
 import unittest
 from contextlib import closing
+from pathlib import Path
 
 from tests.test_answered import EXEC, START
 from tests.test_runtime import ModelFixture, SwitchFamilyTests
@@ -431,6 +435,129 @@ class RelationTests(ModelFixture):
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
+@unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
+class FlagTests(ModelFixture):
+    """Flags: a relation raises or lowers one on its entry, and the daemon
+    keeps what each bot has raised now."""
+
+    def asked(self, client=None):
+        client = client or self.client('echo')
+        client.request('create', bot='Lead', workspace=str(self.path), declare=[START])
+        self.model.call_script = [('start_task', {'name': 'fix'})]
+        turn = client.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
+        answered = client.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='asked',
+                                  relates_to={'kind': 'opened', 'raise': 'open'})
+        self.assertIn('result', answered, answered)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        return client, turn, call_entry(client, 'Lead', 'script-0')
+
+    def settle(self, client, call, request_id, bot='Lead'):
+        turn = client.request('submit', bot=bot, request_id=request_id, prompt='the first', delivery='queue',
+                              relates_to={'kind': 'answer', 'lower': 'open',
+                                          'target': {'node': call['node'], 'call_id': 'script-0'}})
+        self.assertEqual(client.finished(turn['result']['message'])['data']['status'], 'completed')
+
+    def flagged(self, client, bot='*', flag='open', **page):
+        listed = client.request('flagged', bot=bot, flag=flag, **page)['result']
+        return [(f['bot'], f['node'], f.get('call_id')) for f in listed['flagged']], listed
+
+    def test_a_flag_raised_is_listed_until_a_relation_lowers_it(self):
+        client, turn, call = self.asked()
+        [opened] = call['relations']
+        self.assertEqual(opened['raise'], 'open')
+        flagged, listed = self.flagged(client)
+        self.assertEqual(flagged, [('Lead', call['node'], 'script-0')])
+        self.assertEqual(listed['flagged'][0]['relation'], opened)
+        self.assertIsNone(listed['next_after'])
+        self.assertEqual(self.flagged(client, bot='Lead')[0], flagged)
+        self.assertEqual(self.flagged(client, bot='Other')[0], [])
+        self.assertEqual(self.flagged(client, flag='other')[0], [])
+        # Lowered once the answer is taken in: it says so on the stream.
+        self.settle(client, call, 'a1')
+        self.assertEqual(self.flagged(client)[0], [])
+        related = [m['data'] for m in client.saved if m.get('event') == 'related']
+        self.assertEqual([(r['kind'], r.get('raise'), r.get('lower')) for r in related],
+                         [('opened', 'open', None), ('answer', None, 'open')])
+        # Raised again after the fact.
+        raised = client.request('relate', bot='Lead', at=call['node'], request_id='r', kind='opened',
+                                target={'node': call['node'], 'call_id': 'script-0'}, **{'raise': 'open'})
+        self.assertIn('result', raised, raised)
+        self.assertEqual(self.flagged(client)[0], [('Lead', call['node'], 'script-0')])
+
+    def test_a_relation_raises_or_lowers_a_named_flag(self):
+        client, turn, call = self.asked()
+        target = {'node': call['node'], 'call_id': 'script-0'}
+        for n, (flags, error) in enumerate([({'raise': 'a', 'lower': 'a'}, 'invalid_relation'),
+                                            ({'raise': ''}, 'invalid_relation'),
+                                            ({'raise': 'a b'}, 'invalid_relation'),
+                                            ({'lower': 'open'}, None)]):
+            put = client.request('relate', bot='Lead', at=call['node'], request_id=f'f{n}', kind='closed',
+                                 target=target, **flags)
+            self.assertEqual(put.get('error'), error, (flags, put))
+        self.assertEqual(self.flagged(client)[0], [])
+        # The same request again changes nothing; another flag under it is refused.
+        again = client.request('relate', bot='Lead', at=call['node'], request_id='f3', kind='closed',
+                               target=target, lower='open')
+        self.assertIn('result', again, again)
+        other = client.request('relate', bot='Lead', at=call['node'], request_id='f3', kind='closed',
+                               target=target, lower='other')
+        self.assertEqual(other.get('error'), 'idempotency_conflict', other)
+        for bot, limit, ok in (('*', 1024, True), ('*', 1025, False), ('Lead', 0, False)):
+            page = client.request('flagged', bot=bot, flag='open', limit=limit)
+            self.assertEqual('result' in page, ok, page)
+
+    def test_a_fork_holds_the_flags_its_history_raised_and_lowers_its_own(self):
+        client, turn, call = self.asked()
+        self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
+        self.assertEqual(self.flagged(client)[0], [('Lead', call['node'], 'script-0'),
+                                                   ('Copy', call['node'], 'script-0')])
+        # Each lowers its own.
+        self.settle(client, call, 'c1', bot='Copy')
+        self.assertEqual(self.flagged(client)[0], [('Lead', call['node'], 'script-0')])
+        # A fork further back than its source's head holds what was raised
+        # there, though the source lowered it since.
+        self.settle(client, call, 'a1')
+        self.assertEqual(self.flagged(client)[0], [])
+        result = next(e for e in entries(client, 'Lead') if e['item'].get('type') == 'function_call_output'
+                      and e['item'].get('call_id') == 'script-0')
+        self.assertIn('result', client.request('fork', source='Lead', bot='Back', workspace=str(self.path),
+                                               checkpoint=result['node']))
+        self.assertEqual(self.flagged(client)[0], [('Back', call['node'], 'script-0')])
+        # A page at a time, in the order they were raised.
+        self.assertIn('result', client.request('fork', source='Back', bot='Back2', workspace=str(self.path)))
+        flagged, listed = self.flagged(client, limit=1)
+        self.assertEqual(flagged, [('Back', call['node'], 'script-0')])
+        rest, listed = self.flagged(client, after=listed['next_after'])
+        self.assertEqual((rest, listed['next_after']), ([('Back2', call['node'], 'script-0')], None))
+        # Deleting them leaves none.
+        for bot in ('Back2', 'Back', 'Copy', 'Lead'):
+            self.assertIn('result', client.request('delete', bot=bot))
+        with closing(sqlite3.connect(self.path / 'state.sqlite')) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM flags').fetchone()[0], 0)
+
+
+    def test_going_back_keeps_which_flag_each_relation_raised_and_forward_raises_them_again(self):
+        client, turn, call = self.asked()
+        self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
+        self.settle(client, call, 'c1', bot='Copy')
+        client.close()
+        store = self.path / 'state.sqlite'
+        root = Path(__file__).resolve().parent.parent
+        down = subprocess.run([sys.executable, root / 'release' / 'store_down.py', store, '125'],
+                              capture_output=True, text=True)
+        self.assertEqual(down.returncode, 0, down.stderr)
+        with closing(sqlite3.connect(store)) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            columns = {row[1] for row in db.execute('PRAGMA table_info(relations)')}
+        self.assertNotIn('flags', tables)
+        self.assertNotIn('flag', columns)
+        kept = [json.loads(line) for line in Path(f'{store}.flags.jsonl').read_text().splitlines()]
+        self.assertEqual([(row['flag'], row['raised']) for row in kept], [('open', 1), ('open', 0)])
+        again = self.client('echo')
+        self.assertEqual(self.flagged(again)[0], [('Lead', call['node'], 'script-0')])
+
+
 class RelationSwitchTests(unittest.TestCase):
     start = SwitchFamilyTests.start
     run_turn = SwitchFamilyTests.run_turn
