@@ -2168,11 +2168,11 @@ const AGAIN: &str = "again.";
 /// first, so launchd never starts the job for half of one. Called under the
 /// lock, with the plist there.
 fn ask(places: &Places, name: &str, kind: Ask) -> Result<String, String> {
-    ask_as(places, name, kind.prefix())
+    ask_as(places, name, kind.prefix(), "")
 }
 
-/// [`ask`], its file's name starting with `prefix`.
-fn ask_as(places: &Places, name: &str, prefix: &str) -> Result<String, String> {
+/// [`ask`], its file's name starting with `prefix`, holding `body`.
+fn ask_as(places: &Places, name: &str, prefix: &str, body: &str) -> Result<String, String> {
     static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let file = format!(
         "{}{}.{}.{}",
@@ -2184,7 +2184,7 @@ fn ask_as(places: &Places, name: &str, prefix: &str) -> Result<String, String> {
     let asks = places.asks(name);
     std::fs::create_dir_all(&asks).map_err(|e| format!("{}: {e}", asks.display()))?;
     let beside = places.state.join(format!(".ask.{name}.{file}"));
-    replace(&beside, "")?;
+    replace(&beside, body)?;
     std::fs::rename(&beside, asks.join(&file))
         .and_then(|()| std::fs::File::open(&asks)?.sync_all())
         .map_err(|e| {
@@ -3244,8 +3244,9 @@ fn list_of(places: &Places, caller: &Caller, from: usize) -> Value {
 /// when its last run was and how it went (and how the turn it sent ended,
 /// once the tool host added that), when its `--if` last checked and what
 /// it said, and any problem: why its last run or its turn failed, or what
-/// keeps it from running. A run that failed before a later check worked
-/// is past: its `last` still says so, and it is no longer the problem.
+/// keeps it from running. A run that failed stays the problem until one
+/// sends: a check that worked since sent nothing, so it says only that the
+/// automation still runs.
 pub fn index(row: &Value) -> Value {
     let mut line = json!({"name": row["name"]});
     for key in ["when", "bot"] {
@@ -3283,15 +3284,10 @@ pub fn index(row: &Value) -> Value {
                 |detail| format!("its if failed: {detail}"),
             )
     });
-    let past = matches!(
-        (checked_ms, last["fired_ms"].as_u64()),
-        (Some(check), Some(run)) if check > run
-    );
-    let failed = last["outcome"] == "failed" && !past;
     let problem = check.or_else(|| {
         [&row["problem"], &last["turn_error"]]
             .into_iter()
-            .chain(failed.then_some(&last["detail"]))
+            .chain((last["outcome"] == "failed").then_some(&last["detail"]))
             .find_map(|said| said.as_str().filter(|said| !said.is_empty()))
             .map(str::to_owned)
     });
@@ -4366,15 +4362,10 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
             deliver(client, places, trigger, RUN_NOW, Some(ask)).await
         });
         let (Ok(mut outcome) | Err(mut outcome)) = outcome;
-        if !again(places, trigger, Some(ask), &mut outcome) {
+        if !again(places, trigger, Some(ask), &mut outcome, None) {
             settle(places, trigger, &named(outcome), &kept);
         }
         return;
-    }
-    // Its schedule came its last time but its end did not go (launchd
-    // would not unload it): it ends now, sending nothing more.
-    if kept.ran_out(trigger) {
-        return ends(places, trigger, true);
     }
     // Its `--until` came: it ends now, sending nothing, as a subscription's
     // `until` ends it, and its row says why. Asked again after a wait for a
@@ -4384,6 +4375,41 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
         let ended = named(json!({"outcome": "ended", "detail": "its until came"}));
         settle(places, trigger, &ended, kept);
     };
+    // The send, for `why`, and what comes of it on disk with `kept`.
+    let send = |why: &str, kept: Kept| {
+        if ended(self::now()) {
+            return ends_now(&kept);
+        }
+        // Asked again once connected: the connects tried again may have
+        // waited past its `--until`.
+        let outcome = with_daemon_after(trigger, &CONNECT_AGAIN, async |client| {
+            if ended(self::now()) {
+                return None;
+            }
+            Some(deliver(client, places, trigger, why, ask).await)
+        });
+        let mut outcome = match outcome {
+            Ok(None) => return ends_now(&kept),
+            Ok(Some(outcome)) | Err(outcome) => outcome,
+        };
+        let redo = redo(trigger, why, &kept);
+        if !again(places, trigger, ask, &mut outcome, Some(&redo)) {
+            settle(places, trigger, &named(outcome), &kept);
+        }
+    };
+    // Run again after a newer daemon turned it away: its time, its commit
+    // and its `--if` were settled then, and what is left is the send.
+    if let Some((why, kept)) = ask
+        .filter(|ask| ask.again)
+        .and_then(|ask| redone(ask, trigger))
+    {
+        return send(&why, kept);
+    }
+    // Its schedule came its last time but its end did not go (launchd
+    // would not unload it): it ends now, sending nothing more.
+    if kept.ran_out(trigger) {
+        return ends(places, trigger, true);
+    }
     if ended(now) {
         return ends_now(&kept);
     }
@@ -4505,35 +4531,50 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
             return;
         }
     }
-    if ended(self::now()) {
-        return ends_now(&kept);
-    }
-    // Asked again once connected: the connects tried again may have waited
-    // past its `--until`.
-    let outcome = with_daemon_after(trigger, &CONNECT_AGAIN, async |client| {
-        if ended(self::now()) {
-            return None;
-        }
-        Some(deliver(client, places, trigger, &why, ask).await)
-    });
-    let mut outcome = match outcome {
-        Ok(None) => return ends_now(&kept),
-        Ok(Some(outcome)) | Err(outcome) => outcome,
-    };
-    if !again(places, trigger, ask, &mut outcome) {
-        settle(places, trigger, &named(outcome), &kept);
-    }
+    send(&why, kept);
+}
+
+/// What a fire turned away by a newer daemon leaves its run again
+/// ([`redone`]): why it sends, and what it kept (the tick its time
+/// counted, the commit it saw, what its `--if` said), for the trigger as
+/// it was then.
+fn redo(trigger: &Trigger, why: &str, kept: &Kept) -> Value {
+    json!({"store_id": trigger.store_id, "generation": trigger.generation, "why": why,
+        "ticks": kept.ticks, "sent": kept.sent, "head": kept.seen.head,
+        "seen_at": kept.seen.at, "checked": kept.checked})
+}
+
+/// The send a fire run again redoes, from its ask ([`redo`]): none for one
+/// whose trigger changed since, which fires as any.
+fn redone(ask: &Asked, trigger: &Trigger) -> Option<(String, Kept)> {
+    let redo = std::fs::read(&ask.path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|redo| {
+            redo["store_id"] == trigger.store_id.as_str()
+                && redo["generation"] == trigger.generation.as_str()
+        })?;
+    Some((redo["why"].as_str()?.to_owned(), Kept::of(&redo)))
 }
 
 /// A fire that met a daemon newer than this Sonny ran nothing: Sonny was
 /// upgraded under it, and the scheduler runs the new Sonny within a
 /// minute. It records nothing and asks for its fire again, once: its ask
 /// goes back to the queue, named as run again, or one that came for its
-/// time or its path leaves a wake there. The fire run again is the new
-/// Sonny's. One run again that meets a newer daemon too fails as any
-/// other, as does one that meets an older daemon. Whether it asked;
-/// `outcome` no longer says what it met.
-fn again(places: &Places, trigger: &Trigger, ask: Option<&Asked>, outcome: &mut Value) -> bool {
+/// time or its path leaves one there. The ask holds `redo`, so the fire
+/// run again only sends: its `--if` is not asked again, since one that
+/// keeps what it saw can say yes once and no after. One with no `redo`
+/// keeps the request it holds. The fire run again is the new Sonny's.
+/// One run again that meets a newer daemon too fails as any other, as does
+/// one that meets an older daemon. Whether it asked; `outcome` no longer
+/// says what it met.
+fn again(
+    places: &Places,
+    trigger: &Trigger,
+    ask: Option<&Asked>,
+    outcome: &mut Value,
+    redo: Option<&Value>,
+) -> bool {
     let newer = (outcome.as_object_mut()).and_then(|outcome| outcome.remove("newer_daemon"));
     if newer.is_none() || ask.is_some_and(|ask| ask.again) {
         return false;
@@ -4546,12 +4587,24 @@ fn again(places: &Places, trigger: &Trigger, ask: Option<&Asked>, outcome: &mut 
         }
         match ask {
             Some(ask) => {
+                if let Some(redo) = redo {
+                    keep_sent(places, trigger, ask, redo)?;
+                }
                 let to = places.asks(name).join(format!("{AGAIN}{}", ask.name()));
                 moved_ask(&ask.path, &to)?;
                 poke(places);
                 Ok(())
             }
-            None => ask_as(places, name, &format!("{AGAIN}{}", Ask::Wake.prefix())).map(drop),
+            None => {
+                let redo = redo.map(Value::to_string).unwrap_or_default();
+                ask_as(
+                    places,
+                    name,
+                    &format!("{AGAIN}{}", Ask::Wake.prefix()),
+                    &redo,
+                )
+                .map(drop)
+            }
         }
     });
     match asked {
@@ -6137,22 +6190,19 @@ pub(crate) mod tests {
         let line = index(&broken);
         assert!(line["last"].as_str().unwrap().ends_with(" sent"), "{line}");
         assert_eq!(line["problem"], "its if failed: gh: not logged in");
-        // A run that failed, then a check that worked: both shown, and the
-        // failure is past. A check before it, or one that failed, is not.
+        // A run that failed, then a check: both shown. The failure stays
+        // the problem until a run sends, as a check sends nothing; one
+        // that failed is the problem first.
         let run_ms = 1_765_000_000_000u64;
         let mut failed = rows[7].clone();
         failed["last"]["fired_ms"] = json!(run_ms);
-        for (gate, after, problem) in [
-            ("no", 60_000, None),
-            ("go", 60_000, None),
-            (
-                "no",
-                0,
-                Some("bot_busy: p.lead's turn ran past the run's wait"),
-            ),
-            ("failed", 60_000, Some("its if could not check")),
+        let busy = "bot_busy: p.lead's turn ran past the run's wait";
+        for (gate, problem) in [
+            ("no", busy),
+            ("go", busy),
+            ("failed", "its if could not check"),
         ] {
-            failed["checked"] = json!({"checked_ms": run_ms + after, "gate": gate});
+            failed["checked"] = json!({"checked_ms": run_ms + 60_000, "gate": gate});
             let line = index(&failed);
             assert!(
                 line["last"].as_str().unwrap().ends_with(" failed"),
@@ -6160,7 +6210,7 @@ pub(crate) mod tests {
             );
             let checked = line["checked"].as_str().unwrap();
             assert!(checked.ends_with(&format!(" {gate}")), "{line}");
-            assert_eq!(line["problem"].as_str(), problem, "{line}");
+            assert_eq!(line["problem"], problem, "{line}");
         }
         // Read gives it whole, its message too.
         let whole = own(&w.places, "watch-03", &caller).unwrap();
@@ -6572,15 +6622,17 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&w.root);
     }
 
-    #[test]
-    fn a_fire_that_meets_a_newer_daemon_runs_again_once_and_records_nothing() {
+    /// A daemon at `socket` that greets with the protocol it holds and takes
+    /// every submit, counting them.
+    fn fake_daemon(
+        socket: &Path,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use std::io::{BufRead, Write};
         use std::sync::atomic::Ordering::SeqCst;
-        let w = World::new("newer-daemon");
-        std::fs::create_dir_all(&w.root).unwrap();
-        let socket = w.root.join("agent.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        // The protocol the daemon greets with, and the turns it took.
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
         let protocol = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
             agent_client::PROTOCOL + 1,
         ));
@@ -6606,6 +6658,27 @@ pub(crate) mod tests {
                 }
             }
         });
+        (protocol, submits)
+    }
+
+    /// The next fire of `s`, as the scheduler runs it: for the ask it takes.
+    fn fire_next(places: &Places, s: &Trigger) -> Option<Asked> {
+        let asked = take_ask(places, s).unwrap();
+        fire(places, s, asked.as_ref());
+        if let Some(asked) = &asked {
+            done_with(asked).unwrap();
+        }
+        asked
+    }
+
+    #[test]
+    fn a_fire_that_meets_a_newer_daemon_runs_again_once_and_records_nothing() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let w = World::new("newer-daemon");
+        std::fs::create_dir_all(&w.root).unwrap();
+        let socket = w.root.join("agent.sock");
+        // The protocol the daemon greets with, and the turns it took.
+        let (protocol, submits) = fake_daemon(&socket);
         let s = Trigger {
             daemon: Daemon {
                 store: None,
@@ -6625,14 +6698,7 @@ pub(crate) mod tests {
             files.sort();
             files
         };
-        let fire_next = || {
-            let asked = take_ask(&w.places, &s).unwrap();
-            fire(&w.places, &s, asked.as_ref());
-            if let Some(asked) = &asked {
-                done_with(asked).unwrap();
-            }
-            asked
-        };
+        let fire_next = || fire_next(&w.places, &s);
         // Its time came while Sonny was upgraded under it: no run, no row,
         // and a wake in its queue, which the scheduler starts a fire for.
         fire_next();
@@ -6683,6 +6749,46 @@ pub(crate) mod tests {
         assert!(detail.starts_with("daemon_protocol_mismatch: "), "{detail}");
         assert!(row["last"].get("newer_daemon").is_none(), "{row}");
         assert!(queued().is_empty());
+        let _ = std::fs::remove_dir_all(&w.root);
+    }
+
+    #[test]
+    fn a_fire_run_again_after_a_newer_daemon_keeps_its_if_s_yes_and_only_sends() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let w = World::new("newer-daemon-if");
+        std::fs::create_dir_all(&w.root).unwrap();
+        let socket = w.root.join("agent.sock");
+        let (protocol, submits) = fake_daemon(&socket);
+        // An `--if` that keeps what it saw: yes the first time, no after.
+        let s = Trigger {
+            gate: Some("test ! -e seen && touch seen".into()),
+            gate_by: Some(Writer::Person),
+            dir: Some(w.root.clone()),
+            daemon: Daemon {
+                store: None,
+                socket: Some(socket),
+            },
+            ..trigger()
+        };
+        w.install(&s).unwrap();
+        fire_next(&w.places, &s);
+        assert!(w.root.join("seen").exists());
+        assert_eq!((submits.load(SeqCst), w.state(&s.name)), (0, (true, false)));
+        // Run again as the new Sonny: it sends on that yes, its check not
+        // asked again, and its row keeps the check and the tick it was.
+        protocol.store(agent_client::PROTOCOL, SeqCst);
+        let asked = fire_next(&w.places, &s).unwrap();
+        assert!(asked.again);
+        assert_eq!(submits.load(SeqCst), 1);
+        let row = &w.rows()[0];
+        assert_eq!(row["last"]["outcome"], "sent", "{row}");
+        assert_eq!(row["checked"]["gate"], "go", "{row}");
+        assert_eq!(row["ticks"], 1, "{row}");
+        let prompt = submits.load(SeqCst);
+        // Its next time asks its check, which says no now.
+        fire_next(&w.places, &s);
+        assert_eq!(submits.load(SeqCst), prompt);
+        assert_eq!(w.rows()[0]["checked"]["gate"], "no");
         let _ = std::fs::remove_dir_all(&w.root);
     }
 
