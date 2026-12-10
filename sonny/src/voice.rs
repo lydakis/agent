@@ -742,13 +742,14 @@ impl Voice {
         let program = helper().ok_or_else(|| {
             format!("✗ voice needs {HELPER}, which isn't beside sonny or on PATH")
         })?;
-        let mut child = std::process::Command::new(&program)
-            .arg("session")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("✗ {HELPER} didn't start: {error}"))?;
+        let mut child = agent_client::process::spawn(
+            std::process::Command::new(&program)
+                .arg("session")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .map_err(|error| format!("✗ {HELPER} didn't start: {error}"))?;
         let (to, from) = (child.stdin.take(), child.stdout.take());
         let (Some(to), Some(from)) = (to, from) else {
             let _ = child.kill();

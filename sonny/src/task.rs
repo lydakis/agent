@@ -527,16 +527,17 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
         }
         // The brief goes in on stdin, never as an argument: Linux refuses an
         // argument of 128 KiB or more, and a pasted brief can be longer.
-        command
-            .args(["--bot", name, "--workspace"])
-            .arg(&place.dir)
-            .args(flags)
-            .args(["--", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .and_then(|child| given(child, brief.clone()))
+        agent_client::process::spawn(
+            command
+                .args(["--bot", name, "--workspace"])
+                .arg(&place.dir)
+                .args(flags)
+                .args(["--", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .and_then(|child| given(child, brief.clone()))
     };
     let output = match run(command, &flags) {
         Ok(output) if output.status.success() => output,
@@ -667,13 +668,14 @@ pub(crate) fn worktree_of(here: &Path, name: &str) -> Option<PathBuf> {
 fn branch_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains('/')
-        && Command::new("git")
-            .args(["check-ref-format", "--branch", &format!("agent/{name}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        && agent_client::process::status(
+            Command::new("git")
+                .args(["check-ref-format", "--branch", &format!("agent/{name}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .is_ok_and(|status| status.success())
 }
 
 /// What `child` makes of `input` on its stdin, written from a thread of
@@ -1210,13 +1212,13 @@ fn ends_name(after: &str, part_of_name: impl Fn(char) -> bool) -> bool {
 
 /// The bot `name` as `inspect` gives it: none when it can't be read.
 fn bot_record(agent: &Path, env: &[(String, String)], name: &str) -> Option<Value> {
-    let output = Command::new(agent)
-        .envs(env.iter().map(|(key, value)| (key, value)))
-        .args(["inspect", "--bot", name])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = agent_client::process::output(
+        Command::new(agent)
+            .envs(env.iter().map(|(key, value)| (key, value)))
+            .args(["inspect", "--bot", name])
+            .stdin(Stdio::null()),
+    )
+    .ok()?;
     serde_json::from_slice(&output.stdout).ok()
 }
 
@@ -1227,12 +1229,11 @@ pub fn still_there(project: &str, starter: &str) -> Vec<(String, String)> {
     let Some(agent) = crate::agent_bin() else {
         return Vec::new();
     };
-    let Ok(output) = Command::new(agent)
-        .args(["ls", "--name", &format!("{project}.*")])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let Ok(output) = agent_client::process::output(
+        Command::new(agent)
+            .args(["ls", "--name", &format!("{project}.*")])
+            .stdin(Stdio::null()),
+    ) else {
         return Vec::new();
     };
     match serde_json::from_slice::<Value>(&output.stdout) {
@@ -1252,12 +1253,11 @@ pub fn left_behind(here: &Path, project: &str) -> Vec<(String, Size)> {
     let (Some(agent), Ok(home)) = (crate::agent_bin(), home_dir()) else {
         return Vec::new();
     };
-    let Ok(output) = Command::new(agent)
-        .args(["ls", "--name", &format!("{project}.*")])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let Ok(output) = agent_client::process::output(
+        Command::new(agent)
+            .args(["ls", "--name", &format!("{project}.*")])
+            .stdin(Stdio::null()),
+    ) else {
         return Vec::new();
     };
     let Ok(Value::Array(bots)) = serde_json::from_slice::<Value>(&output.stdout) else {
@@ -1396,12 +1396,12 @@ pub fn agents_of(name: &str) -> Vec<(u64, Value)> {
 /// read.
 fn listed(name: &str) -> Option<Vec<Value>> {
     let agent = crate::agent_bin()?;
-    let output = Command::new(agent)
-        .args(["ls", "--name", name])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = agent_client::process::output(
+        Command::new(agent)
+            .args(["ls", "--name", name])
+            .stdin(Stdio::null()),
+    )
+    .ok()?;
     match serde_json::from_slice::<Value>(&output.stdout) {
         Ok(Value::Array(bots)) => Some(bots),
         _ => None,
@@ -1439,13 +1439,12 @@ fn gone_from(bots: &[Value], name: &str, id: Option<i64>) -> bool {
 /// it can't be read, to keep a task's folder. One whose start failed after
 /// it was made keeps its folder, since a retry continues it there.
 fn listed_on(agent: &Path, env: &[(String, String)], name: &str) -> bool {
-    let Ok(output) = Command::new(agent)
-        .envs(env.iter().map(|(key, value)| (key, value)))
-        .args(["ls", "--name", name])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let Ok(output) = agent_client::process::output(
+        Command::new(agent)
+            .envs(env.iter().map(|(key, value)| (key, value)))
+            .args(["ls", "--name", name])
+            .stdin(Stdio::null()),
+    ) else {
         return true;
     };
     match serde_json::from_slice::<Value>(&output.stdout) {
@@ -2018,12 +2017,12 @@ pub fn record_of_bot(name: &str) -> Option<Value> {
 }
 
 fn record(agent: &Path, name: &str) -> Option<Value> {
-    let output = Command::new(agent)
-        .args(["ls", "--name", name])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = agent_client::process::output(
+        Command::new(agent)
+            .args(["ls", "--name", name])
+            .stdin(Stdio::null()),
+    )
+    .ok()?;
     let bots: Vec<Value> = serde_json::from_slice(&output.stdout).ok()?;
     bots.into_iter().find(|bot| bot["name"] == name)
 }
@@ -2101,7 +2100,8 @@ fn confined_in(
     for key in crate::git::LOCATING {
         command.env_remove(key);
     }
-    let output = command.output().map_err(|e| format!("running git: {e}"))?;
+    let output =
+        agent_client::process::output(&mut command).map_err(|e| format!("running git: {e}"))?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git {}: {}", args.join(" "), said.trim()));
@@ -2116,15 +2116,15 @@ fn sandboxer() -> Option<&'static Path> {
     FOUND
         .get_or_init(|| {
             let agent = crate::agent_bin()?;
-            Command::new(&agent)
-                .args(["sandbox", "--"])
-                .arg(crate::git::git_program())
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"git version"))
-                .then_some(agent)
+            agent_client::process::output(
+                Command::new(&agent)
+                    .args(["sandbox", "--"])
+                    .arg(crate::git::git_program())
+                    .arg("--version")
+                    .stdin(Stdio::null()),
+            )
+            .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"git version"))
+            .then_some(agent)
         })
         .as_deref()
 }
@@ -2187,7 +2187,7 @@ fn provider_keys(specs: &str) -> Vec<String> {
 fn run_keeping_tail(
     command: &mut Command,
 ) -> std::io::Result<(std::process::ExitStatus, Vec<String>)> {
-    let mut child = command.spawn()?;
+    let mut child = agent_client::process::spawn(command)?;
     let lines = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     let (read, done) = std::sync::mpsc::channel::<()>();
     if let Some(stderr) = child.stderr.take() {
@@ -2732,13 +2732,14 @@ fn turns_of(
     (store, socket): (&Path, &Path),
     name: &str,
 ) -> Result<Vec<Value>, String> {
-    let output = std::process::Command::new(agent)
-        .args(["turns", "--bot", name, "--newest", "--limit", "16"])
-        .env("AGENT_STORE", store)
-        .env("AGENT_SOCKET", socket)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("running {}: {e}", agent.display()))?;
+    let output = agent_client::process::output(
+        std::process::Command::new(agent)
+            .args(["turns", "--bot", name, "--newest", "--limit", "16"])
+            .env("AGENT_STORE", store)
+            .env("AGENT_SOCKET", socket)
+            .stdin(Stdio::null()),
+    )
+    .map_err(|e| format!("running {}: {e}", agent.display()))?;
     let said = String::from_utf8_lossy(&output.stderr);
     match serde_json::from_slice::<Value>(&output.stdout) {
         Ok(Value::Array(turns)) if output.status.success() => Ok(turns),
@@ -2752,13 +2753,14 @@ fn messages_of(
     (store, socket): (&Path, &Path),
     name: &str,
 ) -> Result<Vec<Value>, String> {
-    let output = std::process::Command::new(agent)
-        .args(["messages", "--bot", name, "--newest", "--limit", "16"])
-        .env("AGENT_STORE", store)
-        .env("AGENT_SOCKET", socket)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("running {}: {e}", agent.display()))?;
+    let output = agent_client::process::output(
+        std::process::Command::new(agent)
+            .args(["messages", "--bot", name, "--newest", "--limit", "16"])
+            .env("AGENT_STORE", store)
+            .env("AGENT_SOCKET", socket)
+            .stdin(Stdio::null()),
+    )
+    .map_err(|e| format!("running {}: {e}", agent.display()))?;
     let said = String::from_utf8_lossy(&output.stderr);
     match serde_json::from_slice::<Value>(&output.stdout) {
         Ok(Value::Array(messages)) if output.status.success() => Ok(messages),
@@ -2782,12 +2784,13 @@ fn close(
     if let Some(id) = id {
         command.args(["--bot-id", &id.to_string()]);
     }
-    let output = command
-        .env("AGENT_STORE", store)
-        .env("AGENT_SOCKET", socket)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("running {}: {e}", agent.display()))?;
+    let output = agent_client::process::output(
+        command
+            .env("AGENT_STORE", store)
+            .env("AGENT_SOCKET", socket)
+            .stdin(Stdio::null()),
+    )
+    .map_err(|e| format!("running {}: {e}", agent.display()))?;
     match output.status.success() {
         true => Ok(()),
         false => Err(format!(
@@ -2819,13 +2822,14 @@ fn listing(
     (store, socket): (&Path, &Path),
     name: &str,
 ) -> Result<Option<Value>, String> {
-    let output = Command::new(agent)
-        .args(["ls", "--name", name])
-        .env("AGENT_STORE", store)
-        .env("AGENT_SOCKET", socket)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("running {}: {e}", agent.display()))?;
+    let output = agent_client::process::output(
+        Command::new(agent)
+            .args(["ls", "--name", name])
+            .env("AGENT_STORE", store)
+            .env("AGENT_SOCKET", socket)
+            .stdin(Stdio::null()),
+    )
+    .map_err(|e| format!("running {}: {e}", agent.display()))?;
     match serde_json::from_slice::<Value>(&output.stdout) {
         Ok(Value::Array(bots)) => Ok(bots.into_iter().find(|bot| bot["name"] == name)),
         _ => Err(format!(
@@ -3018,11 +3022,12 @@ mod tests {
     fn sandbox_here(name: &str) -> Option<(PathBuf, PathBuf)> {
         let built = std::env::current_exe().ok()?.parent()?.parent()?.to_owned();
         let agent = built.join("agent");
-        let runs = Command::new(&agent)
-            .args(["sandbox", "--", "true"])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+        let runs = agent_client::process::status(
+            Command::new(&agent)
+                .args(["sandbox", "--", "true"])
+                .stderr(Stdio::null()),
+        )
+        .is_ok_and(|status| status.success());
         let temporary = std::fs::canonicalize(std::env::temp_dir()).ok()?;
         let built = std::fs::canonicalize(&built).ok()?;
         if !runs || built.starts_with(&temporary) || built.starts_with("/tmp") {
@@ -3234,13 +3239,14 @@ mod tests {
         let entry = format!("160000,{head},");
         let mut entry = std::ffi::OsString::from(entry);
         entry.push(name);
-        let added = Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["update-index", "--add", "--cacheinfo"])
-            .arg(&entry)
-            .status()
-            .unwrap();
+        let added = agent_client::process::status(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["update-index", "--add", "--cacheinfo"])
+                .arg(&entry),
+        )
+        .unwrap();
         assert!(added.success());
         assert!(!has_submodules(&repo).unwrap(), "not checked out");
         match std::fs::create_dir_all(repo.join(name).join(".git")) {
@@ -3782,13 +3788,14 @@ mod tests {
     fn a_brief_longer_than_an_argument_may_be_reaches_the_task() {
         // Past Linux's 128 KiB for one argument.
         let brief = "word ".repeat(40_000);
-        let child = Command::new("wc")
-            .arg("-c")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = agent_client::process::spawn(
+            Command::new("wc")
+                .arg("-c")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let output = given(child, brief.clone()).unwrap();
         assert!(output.status.success());
         let counted = String::from_utf8_lossy(&output.stdout);

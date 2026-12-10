@@ -132,12 +132,13 @@ fn chrome() -> Option<PathBuf> {
 
 /// Run to the end, quietly, killed past `limit`.
 fn finish(mut command: Command, what: &str, limit: Duration) -> Result<(), String> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{what}: {e}"))?;
+    let mut child = agent_client::process::spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|e| format!("{what}: {e}"))?;
     let deadline = Instant::now() + limit;
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {

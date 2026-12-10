@@ -12,6 +12,7 @@ pub mod judge;
 pub mod memory;
 pub mod models;
 pub mod policy;
+pub mod process;
 pub mod project;
 pub mod rules;
 pub mod socket;
@@ -144,7 +145,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 122;
+pub const PROTOCOL: u64 = 123;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -1055,7 +1056,7 @@ mod tests {
         let mut command = std::process::Command::new("sleep");
         command.arg("5");
         own_session(&mut command);
-        let mut child = command.spawn().unwrap();
+        let mut child = crate::process::spawn(&mut command).unwrap();
         let pid = child.id() as libc::pid_t;
         // SAFETY: getsid only reads the session of a process this test owns.
         let (theirs, ours) = unsafe { (libc::getsid(pid), libc::getsid(0)) };

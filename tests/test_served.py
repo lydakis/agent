@@ -728,9 +728,10 @@ class ServedToolTests(ServedFixture):
 
     def test_a_server_of_the_older_protocols_is_opened_with_initialize_after_discover(self):
         # One that answers discover with an empty result, as with any
-        # method it does not know; one with an error; and one not at all,
-        # waited on 10 seconds.
-        for era in ['', 'erring', 'silent']:
+        # method it does not know; one with an error; one with the error
+        # that refuses the version, naming only older ones; and one not at
+        # all, waited on 10 seconds.
+        for era in ['', 'erring', 'older', 'silent']:
             with self.subTest(era=era):
                 listing, description, said = self.listed(MCP_ERA=era)
                 self.assertEqual(listing.returncode, 0, listing.stderr)

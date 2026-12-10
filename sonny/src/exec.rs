@@ -5788,11 +5788,12 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
         ran(&hub, &dir, "await tools.mcp__test__echo({text: 'a'});").await;
         let first = std::fs::read_to_string(dir.join("starts")).unwrap();
         let alive = |pid: &str| {
-            (std::process::Command::new("kill").args(["-0", pid.trim()]))
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
+            agent_client::process::status(
+                (std::process::Command::new("kill").args(["-0", pid.trim()]))
+                    .stderr(std::process::Stdio::null()),
+            )
+            .unwrap()
+            .success()
         };
         assert!(alive(&first));
         // Used within the idle time, it stays.
@@ -5828,10 +5829,13 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
     /// Whether `pid` runs: there, and not a zombie its parent has yet to
     /// reap.
     fn running(pid: &str) -> bool {
-        let stat = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", pid.trim()])
-            .output()
-            .unwrap();
+        let stat = agent_client::process::output(std::process::Command::new("ps").args([
+            "-o",
+            "stat=",
+            "-p",
+            pid.trim(),
+        ]))
+        .unwrap();
         let stat = String::from_utf8_lossy(&stat.stdout);
         !stat.trim().is_empty() && !stat.trim().starts_with('Z')
     }
@@ -6099,15 +6103,16 @@ text((await tools.mcp__test__echo({text: "two"})).content[0].text);"#;
     /// a free port, which it prints.
     fn log_server(dir: &Path) -> (std::process::Child, McpServer) {
         use std::io::BufRead;
-        let mut child = std::process::Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../tests/mcp_http_server.py"
-            ))
-            .env("MCP_SESSIONS", dir.join("sessions"))
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = agent_client::process::spawn(
+            std::process::Command::new("python3")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../tests/mcp_http_server.py"
+                ))
+                .env("MCP_SESSIONS", dir.join("sessions"))
+                .stdout(std::process::Stdio::piped()),
+        )
+        .unwrap();
         let mut port = String::new();
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut port)

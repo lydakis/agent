@@ -273,15 +273,16 @@ fn converted(path: &Path) -> Result<Picture, String> {
     let dir = std::env::temp_dir().join(format!("sonny-picture-{}", nonce()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(format!("picture.{to}"));
-    let made = std::process::Command::new("/usr/bin/sips")
-        .args(["-s", "format", to, "-Z", &LONGEST.to_string()])
-        .arg(path)
-        .arg("--out")
-        .arg(&out)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let made = agent_client::process::status(
+        std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", to, "-Z", &LONGEST.to_string()])
+            .arg(path)
+            .arg("--out")
+            .arg(&out)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
     let data = std::fs::read(&out);
     let _ = std::fs::remove_dir_all(&dir);
     match made {
@@ -401,12 +402,12 @@ pub fn clipboard() -> Result<Option<Picture>, String> {
 /// What `program` printed, or nothing when it failed: a clipboard without
 /// a picture.
 fn run(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("{program}: {e}"))?;
+    let out = agent_client::process::output(
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("{program}: {e}"))?;
     Ok(if out.status.success() {
         out.stdout
     } else {

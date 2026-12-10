@@ -392,6 +392,9 @@ struct Relation {
     kind: String,
     target: Option<Target>,
     body: Option<Value>,
+    /// A flag it raises on its entry, or lowers.
+    raise: Option<String>,
+    lower: Option<String>,
 }
 /// An entry of a bot's history: a node, and maybe one call within it.
 #[derive(Deserialize)]
@@ -425,11 +428,24 @@ impl Relation {
         }) {
             return invalid("a target's call_id is 1 to 512 characters");
         }
+        let flag = match (self.raise, self.lower) {
+            (Some(_), Some(_)) => return invalid("a relation raises a flag or lowers one"),
+            (Some(name), None) => Some((name, true)),
+            (None, Some(name)) => Some((name, false)),
+            (None, None) => None,
+        };
+        if flag
+            .as_ref()
+            .is_some_and(|(flag, _)| name("flag", flag).is_err())
+        {
+            return invalid("a flag is 1 to 128 of A-Z a-z 0-9 . _ -");
+        }
         Ok(agent_runtime::store::RelatesTo {
             kind: self.kind,
             node,
             call_id,
             body,
+            flag: flag.map(|(name, raised)| agent_runtime::store::Flag { name, raised }),
         })
     }
 }
@@ -1040,6 +1056,8 @@ enum Command {
         kind: String,
         target: Target,
         body: Option<Value>,
+        raise: Option<String>,
+        lower: Option<String>,
     },
     /// The relations of `kinds` the bot's history holds, newest first:
     /// all of them, or those about the entry at `node`. With a GLOB
@@ -1050,6 +1068,14 @@ enum Command {
         kinds: Vec<String>,
         node: Option<i64>,
         before: Option<i64>,
+        limit: Option<usize>,
+    },
+    /// The entries a flag is raised on, in the histories of the bots
+    /// `bot` names, a name or a GLOB pattern.
+    Flagged {
+        bot: String,
+        flag: String,
+        after: Option<(i64, i64)>,
         limit: Option<usize>,
     },
     /// Calls still waiting for the client `tag` names, oldest first.
@@ -1460,6 +1486,7 @@ impl Command {
                 | Command::HistoryItems { .. }
                 | Command::StepCalls { .. }
                 | Command::Relations { .. }
+                | Command::Flagged { .. }
                 | Command::HistorySearch { .. }
                 | Command::Audit { .. }
                 | Command::Prompts { .. }
@@ -1545,6 +1572,7 @@ impl Command {
             | Command::StepResult { bot, .. }
             | Command::Relate { bot, .. }
             | Command::Relations { bot, .. }
+            | Command::Flagged { bot, .. }
             | Command::StopProcess { bot, .. }
             | Command::ProcessOutput { bot, .. } => Some(bot),
             Command::Close { bot, .. }
@@ -1628,6 +1656,7 @@ impl Command {
             Command::StepResult { .. } => "step_result",
             Command::Relate { .. } => "relate",
             Command::Relations { .. } => "relations",
+            Command::Flagged { .. } => "flagged",
             Command::Call { .. } => "call",
             Command::CallOutput { .. } => "call_output",
             Command::RunStep { .. } => "run_step",
@@ -4269,6 +4298,11 @@ pub async fn run(config: Configuration) -> Result<()> {
                             // Those taken again after it wait behind it.
                             while let Some(behind) = again.pop_back() { settling.push_front(behind); }
                             settling.push_front(waited);
+                        } else if service.admissions.is_empty() {
+                            // Only an answered admission takes up what
+                            // settles again: with none queued, one that
+                            // keeps its place goes behind those taken again.
+                            again.push_back(waited);
                         } else {
                             settling.push_back(waited);
                         }
@@ -9072,12 +9106,16 @@ impl Service {
                 kind,
                 target,
                 body,
+                raise,
+                lower,
             } => {
                 name("request_id", &request_id)?;
                 let to = Relation {
                     kind,
                     target: Some(target),
                     body,
+                    raise,
+                    lower,
                 }
                 .checked()?;
                 let store = store.clone();
@@ -9104,6 +9142,21 @@ impl Service {
                     reader
                         .read("relations", move |db| {
                             db.relations(&bot, &kinds, node, before, limit.unwrap_or(64))
+                        })
+                        .await
+                })
+            }
+            Command::Flagged {
+                bot,
+                flag,
+                after,
+                limit,
+            } => {
+                let reader = store.reader();
+                self.observe(session, output, id, async move {
+                    reader
+                        .read("flagged", move |db| {
+                            db.flagged(&bot, &flag, after, limit.unwrap_or(256))
                         })
                         .await
                 })

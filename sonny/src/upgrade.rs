@@ -97,6 +97,14 @@ pub const MIGRATIONS: &[Migration] = &[
         id: crate::asks::RELATED,
         retire: "0.15.0",
     },
+    // Every ask a store's relations hold open is flagged so once
+    // (`asks::raise_open`), as no relation raised the flag before; the
+    // record is beside the store, which `release/store_down.py` clears
+    // going back.
+    Migration {
+        id: crate::asks::FLAGGED,
+        retire: "0.15.0",
+    },
     // The questions the sky, the store's follow and `/switch` kept read
     // beside a store go, as every surface reads them from the store's
     // relations.

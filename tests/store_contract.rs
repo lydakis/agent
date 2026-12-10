@@ -28384,3 +28384,44 @@ fn a_summary_that_does_not_shrink_the_view_says_what_was_weighed() {
         assert!(facts.contains_key(key), "{key}");
     }
 }
+
+#[test]
+fn a_summary_that_lands_as_its_bot_is_deleted_is_refused() {
+    // A summary started as a turn ended can land between a deletion's
+    // pieces; the deletion has cleared the bot's view and goes on to free
+    // the nodes a summary would name, so the summary is refused.
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    for n in 1..=5 {
+        converse(&mut db, "Bob", n);
+    }
+    let plan = compaction_plan(&db, "Bob", 1, i64::MAX, i64::MAX)
+        .unwrap()
+        .unwrap();
+    let bot = db.inspect("Bob").unwrap();
+    let after = agent_runtime::store::AfterTurn {
+        turn: 5,
+        base: bot.compaction,
+        setup: bot.summary_setup(),
+    };
+    let (id, mut piece) = db.start_delete_bot("Bob", 4).unwrap();
+    assert_eq!(piece["done"], false, "{piece}");
+    let installed = db.compact_after(
+        "Bob",
+        &plan,
+        "summary",
+        None,
+        0,
+        agent_runtime::store::ContextUsage {
+            bytes: 1 << 20,
+            items: 1 << 20,
+        },
+        Value::Null,
+        after,
+    );
+    assert_eq!(installed.unwrap_err().code, "compaction_stale");
+    while piece["done"] != true {
+        piece = db.delete_bot_piece("Bob", id, 4).unwrap();
+    }
+    assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
+}

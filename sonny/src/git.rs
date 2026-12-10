@@ -65,7 +65,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     for key in LOCATING {
         command.env_remove(key);
     }
-    let output = command.output().map_err(|e| format!("running git: {e}"))?;
+    let output =
+        agent_client::process::output(&mut command).map_err(|e| format!("running git: {e}"))?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git {}: {}", args.join(" "), said.trim()));

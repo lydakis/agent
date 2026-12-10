@@ -302,15 +302,16 @@ fn start(program: &Path) -> Option<std::process::Child> {
     use std::os::unix::process::CommandExt;
     let log = std::fs::File::create(log_file()?).ok()?;
     let err = log.try_clone().ok()?;
-    std::process::Command::new(program)
-        .args(["upgrade", update::AUTO])
-        .current_dir("/")
-        .stdin(std::process::Stdio::null())
-        .stdout(log)
-        .stderr(err)
-        .process_group(0)
-        .spawn()
-        .ok()
+    agent_client::process::spawn(
+        std::process::Command::new(program)
+            .args(["upgrade", update::AUTO])
+            .current_dir("/")
+            .stdin(std::process::Stdio::null())
+            .stdout(log)
+            .stderr(err)
+            .process_group(0),
+    )
+    .ok()
 }
 
 // ---- what a window shows ----
@@ -480,11 +481,12 @@ pub fn switch_at_open() -> Option<PathBuf> {
     }
     let lock = Lock::try_take()?;
     let runs = |program: PathBuf| {
-        std::process::Command::new(program)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .is_ok_and(|out| out.status.success())
+        agent_client::process::output(
+            std::process::Command::new(program)
+                .arg("--version")
+                .stdin(std::process::Stdio::null()),
+        )
+        .is_ok_and(|out| out.status.success())
     };
     let unpacked = opt.join(&name);
     let linked = match runs(unpacked.join("bin/sonny")) && runs(unpacked.join("libexec/agent")) {

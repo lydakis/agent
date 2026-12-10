@@ -506,6 +506,59 @@ class DaemonTests(ModelFixture):
         self.assertLessEqual(replies[0][3], replies[2][3])
         self.assertEqual(counted['result']['waiting_turns'], 0)
 
+    def test_work_set_aside_for_a_claim_never_strands_behind_the_admissions_it_waited_on(self):
+        # A disk whose syncs take as long as a file says (bench/held).
+        shim, held = self.path/'slow_sync.so', self.path/'sync-ms'
+        source = Path(__file__).resolve().parents[1]/'bench/held/slow_sync.c'
+        subprocess.run(['cc', '-O2', '-shared', '-fPIC', '-o', str(shim), str(source), '-ldl'], check=True)
+        held.write_text('0')
+        client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo',
+                              env={**clean_env(), 'LD_PRELOAD': str(shim), 'SLOW_SYNC_FILE': str(held)})
+        self.addCleanup(client.close)
+        # Bob's call waits for a person's verdict, so his turn parks.
+        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'],
+                                               approve=['shell'], approver='manual',
+                                               settings={'approval_hold_ms': 100}))
+        self.assertIn('result', client.request('create', bot='Ann', workspace=str(self.path), tools=['echo']))
+        turn = client.request('submit', bot='Bob', request_id='t', prompt='shell:printf late')['result']['message']
+        deadline = time.monotonic() + 5
+        while (stats := client.request('stats')['result'])['active_turns'] or not stats['waiting_turns']:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        [approval] = client.request('approvals')['result']['approvals']
+        answering, filling, admitting, waiting, late, reading = (Connection(client.socket_path) for _ in range(6))
+        following = [Connection(client.socket_path) for _ in range(6)]
+        for connection in (answering, filling, admitting, waiting, late, reading, *following):
+            self.addCleanup(connection.close)
+        sync_ms = 1000
+        held.write_text(str(sync_ms))
+        line = lambda n, **request: json.dumps(dict(id=n, **request)) + '\n'
+        is_reply = lambda e: 'id' in e and 'event' not in e
+        # The verdict commits; a creation queued while it syncs takes the
+        # next commit, so Bob's claim, made once the verdict lands, queues
+        # behind it.
+        answering.socket.sendall(line(1, op='answer', bot='Bob', turn=turn, call_id=approval['call_id'],
+                                      request=approval['request'], decision='allow', by='test').encode())
+        time.sleep(sync_ms / 3000)
+        filling.socket.sendall(line(1, op='create', bot='Filler', workspace=str(self.path), model='openai/synthetic-model',
+                                    instructions='Test agent.', tools=['echo']).encode())
+        self.assertIn('result', answering.receive(is_reply, timeout=4 * sync_ms / 1000))
+        # Ann's message commits with the claim. A message for Bob waits
+        # for the claim, set aside; follows of Ann wait for the admissions
+        # queued before them.
+        admitting.socket.sendall(line(1, op='submit', bot='Ann', request_id='a', prompt='hi', delivery='queue').encode())
+        waiting.socket.sendall(line(1, op='submit', bot='Bob', request_id='w', prompt='after', delivery='queue').encode())
+        for connection in following:
+            connection.socket.sendall(line(1, op='follow', bot='Ann').encode())
+        for connection in (filling, admitting, *following):
+            self.assertIn('result', connection.receive(is_reply, timeout=4 * sync_ms / 1000))
+        # The message for Bob is answered once the claim lands, and so is
+        # every request after it.
+        self.assertIn('result', waiting.receive(is_reply, timeout=4 * sync_ms / 1000))
+        held.write_text('0')
+        late.socket.sendall(line(1, op='stats').encode())
+        self.assertIn('result', late.receive(is_reply, timeout=2))
+
     def test_a_stdio_daemon_stopped_while_a_request_waits_for_a_claim_exits(self):
         shim, held = self.path/'slow_sync.so', self.path/'sync-ms'
         source = Path(__file__).resolve().parents[1]/'bench/held/slow_sync.c'

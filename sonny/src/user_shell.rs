@@ -79,7 +79,7 @@ pub fn start(command: &str, folder: &str) -> Result<Running, String> {
     let shell = std::env::var_os("SHELL")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/bin/sh".into());
-    let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+    let (mut reader, writer) = agent_client::process::pipe().map_err(|e| e.to_string())?;
     let mut child = {
         let mut run = std::process::Command::new(&shell);
         run.arg("-c")
@@ -91,8 +91,7 @@ pub fn start(command: &str, folder: &str) -> Result<Running, String> {
             .process_group(0);
         // The command, holding the pipe's writing end, goes at the end
         // of this block, so the output ends when the shell's does.
-        run.spawn()
-            .map_err(|e| format!("{}: {e}", shell.display()))?
+        agent_client::process::spawn(&mut run).map_err(|e| format!("{}: {e}", shell.display()))?
     };
     let started = Instant::now();
     let group = child.id() as i32;

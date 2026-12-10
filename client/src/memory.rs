@@ -1675,35 +1675,36 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     ] {
         command.env_remove(key);
     }
-    let out = command
-        .arg("-C")
-        .arg(root)
-        // The person's own git settings must not sign, run hooks, change
-        // line endings or fail for want of a name here.
-        .args([
-            "-c",
-            "user.name=Agent memory",
-            "-c",
-            "user.email=memory@localhost",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.eol=lf",
-            // Nor their ignore or attribute rules: every fact is kept, byte
-            // for byte.
-            "-c",
-            "core.excludesFile=/dev/null",
-            "-c",
-            "core.attributesFile=/dev/null",
-        ])
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("memory_failed: git: {e}"))?;
+    let out = crate::process::output(
+        command
+            .arg("-C")
+            .arg(root)
+            // The person's own git settings must not sign, run hooks, change
+            // line endings or fail for want of a name here.
+            .args([
+                "-c",
+                "user.name=Agent memory",
+                "-c",
+                "user.email=memory@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
+                // Nor their ignore or attribute rules: every fact is kept, byte
+                // for byte.
+                "-c",
+                "core.excludesFile=/dev/null",
+                "-c",
+                "core.attributesFile=/dev/null",
+            ])
+            .args(args)
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("memory_failed: git: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "memory_failed: git {}: {}",
@@ -2692,12 +2693,13 @@ mod tests {
         let root = temp("scope-root");
         let repo = temp("scope-repo");
         let git = |dir: &Path, line: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(line)
-                .output()
-                .unwrap();
+            let out = crate::process::output(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(line),
+            )
+            .unwrap();
             assert!(
                 out.status.success(),
                 "{line:?}: {}",

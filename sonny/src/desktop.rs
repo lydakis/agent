@@ -902,11 +902,12 @@ mod tests {
         };
         for line in SKILL_LINES {
             let args = args(line).unwrap();
-            let out = std::process::Command::new(&program)
-                .args(&args)
-                .current_dir("/")
-                .output()
-                .unwrap();
+            let out = agent_client::process::output(
+                std::process::Command::new(&program)
+                    .args(&args)
+                    .current_dir("/"),
+            )
+            .unwrap();
             let said = String::from_utf8_lossy(&out.stdout);
             assert!(
                 out.status.code() != Some(2) && !said.contains("\"message\":\"error:"),

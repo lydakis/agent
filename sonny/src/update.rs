@@ -263,13 +263,14 @@ fn run(program: &Path, args: &[&str]) -> Result<(), String> {
         .chain(args.iter().map(|arg| (*arg).to_owned()))
         .collect::<Vec<_>>()
         .join(" ");
-    let status = std::process::Command::new(program)
-        .args(args)
-        .current_dir("/")
-        // `brew update` ran just before, when it is brew.
-        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-        .status()
-        .map_err(|e| format!("`{shown}`: {e}"))?;
+    let status = agent_client::process::status(
+        std::process::Command::new(program)
+            .args(args)
+            .current_dir("/")
+            // `brew update` ran just before, when it is brew.
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1"),
+    )
+    .map_err(|e| format!("`{shown}`: {e}"))?;
     match status.success() {
         true => Ok(()),
         false => Err(format!("`{shown}` failed with {status}")),
@@ -284,14 +285,14 @@ fn brew(prefix: &Path) -> Result<Option<PathBuf>, String> {
     // The tap is a repository of its own, which only an update reads again:
     // a release made since the last one is not seen without it.
     run(&brew, &["update", "--quiet"])?;
-    let outdated = std::process::Command::new(&brew)
-        .args(["outdated", "--json=v2"])
-        .args(FORMULAS)
-        .current_dir("/")
-        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("{}: {e}", brew.display()))?;
+    let outdated = agent_client::process::output(
+        std::process::Command::new(&brew)
+            .args(["outdated", "--json=v2"])
+            .args(FORMULAS)
+            .current_dir("/")
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1"),
+    )
+    .map_err(|e| format!("{}: {e}", brew.display()))?;
     // A listing brew could not give is no proof of being current: the
     // upgrade itself then says what is behind.
     let listed: Option<serde_json::Value> = serde_json::from_slice(&outdated.stdout).ok();
@@ -319,14 +320,14 @@ fn brew(prefix: &Path) -> Result<Option<PathBuf>, String> {
 fn nightly(prefix: &Path) -> Result<Option<PathBuf>, String> {
     let brew = brew_at(prefix);
     println!("Checking for a new release...");
-    let main = std::process::Command::new("git")
-        .args(["ls-remote", REPO, "refs/heads/main"])
-        .current_dir("/")
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|out| out.split_whitespace().next().map(str::to_owned));
+    let main = agent_client::process::output(
+        std::process::Command::new("git")
+            .args(["ls-remote", REPO, "refs/heads/main"])
+            .current_dir("/"),
+    )
+    .ok()
+    .and_then(|out| String::from_utf8(out.stdout).ok())
+    .and_then(|out| out.split_whitespace().next().map(str::to_owned));
     if let (Some(main), Some(built)) = (&main, option_env!("SONNY_COMMIT"))
         && !built.is_empty()
         && main.starts_with(built)
@@ -429,12 +430,13 @@ pub(crate) fn link_release(prefix: &Path, name: &str) -> Result<PathBuf, String>
 /// The latest release's version: where its page redirects, as install.sh
 /// finds it.
 pub(crate) fn latest_release() -> Result<String, String> {
-    let out = std::process::Command::new("curl")
-        .args(["-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}"])
-        .arg(format!("{REPO}/releases/latest"))
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to check for a new release: curl: {e}"))?;
+    let out = agent_client::process::output(
+        std::process::Command::new("curl")
+            .args(["-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}"])
+            .arg(format!("{REPO}/releases/latest"))
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("Failed to check for a new release: curl: {e}"))?;
     let url = String::from_utf8_lossy(&out.stdout);
     let version = url.rsplit_once("/v").map(|(_, version)| version.trim());
     match version {
@@ -478,13 +480,14 @@ impl From<Unfetched> for String {
 
 /// `url` downloaded to `to` with curl, as install.sh downloads.
 fn download(url: &str, to: &Path) -> Result<(), Unfetched> {
-    let fetched = std::process::Command::new("curl")
-        .args(["-fsSL", "-o"])
-        .arg(to)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .status()
-        .map_err(|e| Unfetched::Unreachable(format!("curl: {e}")))?;
+    let fetched = agent_client::process::status(
+        std::process::Command::new("curl")
+            .args(["-fsSL", "-o"])
+            .arg(to)
+            .arg(url)
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| Unfetched::Unreachable(format!("curl: {e}")))?;
     match fetched.success() {
         true => Ok(()),
         false => Err(Unfetched::Unreachable(format!("could not download {url}"))),
@@ -500,13 +503,14 @@ fn fetch_in(work: &Path, opt: &Path, name: &str, version: &str) -> Result<(), Un
     let bundles = attestations(work, &url, &digest)?;
     attested(&bundles, &format!("{name}.tar.gz"), &digest).map_err(Unfetched::Rejected)?;
     println!("Checked the release workflow's build attestation");
-    let unpacked = std::process::Command::new("tar")
-        .arg("-xzf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(work)
-        .status()
-        .map_err(|e| Unfetched::Unreachable(format!("tar: {e}")))?;
+    let unpacked = agent_client::process::status(
+        std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(work),
+    )
+    .map_err(|e| Unfetched::Unreachable(format!("tar: {e}")))?;
     let laid_out = |rest: &str| {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(work.join(name).join(rest))
@@ -1017,14 +1021,15 @@ fn now_ms() -> u64 {
 
 /// The release `agent --version` names, else this Sonny's.
 fn agent_version(agent: &Path) -> String {
-    std::process::Command::new(agent)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|out| out.split_whitespace().nth(1).map(str::to_owned))
-        .unwrap_or_else(|| VERSION.to_owned())
+    agent_client::process::output(
+        std::process::Command::new(agent)
+            .arg("--version")
+            .stdin(std::process::Stdio::null()),
+    )
+    .ok()
+    .and_then(|out| String::from_utf8(out.stdout).ok())
+    .and_then(|out| out.split_whitespace().nth(1).map(str::to_owned))
+    .unwrap_or_else(|| VERSION.to_owned())
 }
 
 /// One update at a time, by a lock on `~/.agent/sonny/update.lock`, which

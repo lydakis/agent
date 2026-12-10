@@ -5175,10 +5175,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sonny-fifo-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("pipe");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
+        let made =
+            agent_client::process::status(std::process::Command::new("mkfifo").arg(&fifo)).unwrap();
         assert!(made.success());
         assert_eq!(current(&fifo), None);
         assert_eq!(current(&dir), None);

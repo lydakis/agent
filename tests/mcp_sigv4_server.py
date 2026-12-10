@@ -13,7 +13,9 @@ the first. It speaks the protocols that open with `initialize`, and refuses
 any other request without a session with 400, as such servers do. With
 $MCP_ERA=newer it speaks protocol 2026-07-28 alone: it answers
 `server/discover`, refuses `initialize`, and takes requests of that
-protocol without a session. Each request is appended to $MCP_SIGNED,
+protocol without a session. With $MCP_ERA=older it refuses `server/discover`
+with the error that refuses a protocol version, naming only those that
+open with `initialize`, and is otherwise as unset. Each request is appended to $MCP_SIGNED,
 when set, as a JSON line: the HTTP method, the JSON-RPC method, the key id
 that signed it, whether its signature held, and its `Mcp-Name` and
 `MCP-Protocol-Version` headers. It serves on a free port of 127.0.0.1 and
@@ -177,6 +179,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       or self.headers.get('MCP-Protocol-Version') != '2026-07-28'):
             self.reply(400, {'jsonrpc': '2.0', 'id': message.get('id'), 'error': {
                 'code': -32022, 'message': 'Unsupported protocol version', 'data': {'supported': ['2026-07-28']}}})
+            return
+        if os.environ.get('MCP_ERA') == 'older' and message.get('method') == 'server/discover':
+            self.reply(400, {'jsonrpc': '2.0', 'id': message.get('id'), 'error': {
+                'code': -32022, 'message': 'Unsupported protocol version',
+                'data': {'supported': ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']}}})
             return
         if newer:
             pass  # Each request whole, no session.
