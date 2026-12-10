@@ -289,8 +289,17 @@ fn kept(
     let (provider, binding) = current.get(name).zip(bindings.get(name))?;
     match binding.get("instances") {
         Some(each) => {
-            let (_, provider) =
-                (provider.bound_instances().into_iter()).find(|(bound, _)| *bound == instance)?;
+            // A named singleton is advertised under its account too, but
+            // the runtime uses the provider directly until it has a peer.
+            let provider = if each.as_object()?.len() == 1 {
+                provider
+            } else {
+                provider
+                    .bound_instances()
+                    .into_iter()
+                    .find(|(bound, _)| *bound == instance)?
+                    .1
+            };
             Some((provider.clone(), each.get(instance)?.clone()))
         }
         None => Some((provider.clone(), binding.clone())),

@@ -227,6 +227,8 @@ fn handing(fd: i32) -> bool {
         // SAFETY: a zeroed sockaddr_storage and its length, for the call.
         let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: both pointers refer to live writable values. The supplied
+        // length is the full capacity of the sockaddr_storage buffer.
         let got = unsafe {
             libc::getsockname(
                 fd,

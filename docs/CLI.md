@@ -1,6 +1,6 @@
 # CLI contract
 
-`agent` is a flat-verb CLI built for programs first: every command outputs JSON by default, uses stable exit codes, and reports structured errors with actionable hints. Add `--pretty` to any client command for a readable terminal view.
+`agent` is a flat-verb CLI built for programs first: every command outputs JSON by default, uses stable exit codes, and reports structured errors with actionable hints. Commands that list `--pretty` in their help can render a readable terminal view.
 
 [Commands](#commands-at-a-glance) · [Output & exit codes](#output-and-status) · [Running & delivery](#running-and-delivery) · [Creating bots](#creating-bots) · [Inspecting & approvals](#inspecting-waiting-and-approvals) · [Companions](#companions) · [Daemon & environment](#connection-and-startup)
 
@@ -11,9 +11,10 @@ All named bots use the same flat verbs. There is no parent/child command hierarc
 | Group | Commands |
 | --- | --- |
 | **Run & converse** | `run`, `fork`, `follow`, `wait`, `interrupt` |
-| **Inspect & audit** | `ls`, `inspect`, `turns`, `usage`, `audit`, `ps`, `stop`, `held`, `retry`, `models`, `stats` |
+| **Inspect & audit** | `ls`, `inspect`, `turns`, `messages`, `usage`, `audit`, `ps`, `stop`, `held`, `retry`, `models`, `stats` |
 | **Approvals** | `approvals`, `answer` |
-| **Lifecycle & daemon** | `rm`, `prune`, `companion`, `start`, `shutdown`, `serve`, `sandbox`, `tool`, `login` |
+| **Bot lifecycle & storage** | `close`, `rm`, `compact`, `prune`, `store` |
+| **Daemon & tools** | `companion`, `start`, `shutdown`, `pause`, `resume`, `pauses`, `serve`, `sandbox`, `tool`, `login` |
 
 Run `agent --help`, `agent COMMAND --help`, or `agent help COMMAND` (`-h` works too). `agent --help` gives each command in one line; a command's own help lists its flags, and `run --help` lists a new bot's settings apart, after the everyday flags. Help writes to stdout and exits `0` without opening a store or connecting to a daemon.
 
@@ -23,10 +24,11 @@ Run `agent --help`, `agent COMMAND --help`, or `agent help COMMAND` (`-h` works 
 - Long flags accept `--flag VALUE` or `--flag=VALUE`.
 - `--` ends option parsing (`agent run -- --help` sends the literal prompt `--help`). Use `--instructions=--example` for a flag-like value.
 - Bot selection uses `--bot NAME` (`--source NAME --bot DESTINATION` for `fork`). `--all` selects all bots for `follow`; `--any` selects first-completion behavior for `wait`. `follow --all --bot NAME` is an error.
+- On commands that accept `--bot-id N`, pair it with `--bot NAME` to pin one existing bot. Creation, bulk close selectors and positional wait handles cannot take an identity guard.
 - Prompts and wait handles are positional operands; a prompt of `-` reads stdin.
-- **Duration flags require units** (`500ms`, `30s`, `5m`, `1h`, `7d`, or bare `0`; a bare number is refused, so no flag guesses a unit): `--timeout`, `--approval-hold`, `--grace`, `--stall-timeout`, `--idle-exit`, `--attach-wait`, `--since`, `--bucket`, `--older-than`, `--hold`. `--stall-timeout` and `--idle-exit` count whole seconds. The protocol keeps its own units (`timeout_ms`, `grace_ms`, `approval_hold_ms`).
+- **Duration flags require units** (`500ms`, `30s`, `5m`, `1h`, `7d`, or bare `0`; a bare number is refused, so no flag guesses a unit): `--timeout`, `--approval-hold`, `--grace`, `--stall-timeout`, `--idle-exit`, `--attach-wait`, `--since`, `--bucket`, `--older-than`, `--hold`, `--expires`, `--no-turn-since`, `--await-owner`. `--stall-timeout`, `--idle-exit` and `--await-owner` count whole seconds. The protocol keeps its own units (`timeout_ms`, `grace_ms`, `approval_hold_ms`).
 - `--after` is an exclusive event cursor for `follow` and an exclusive turn ID for `turns`. `--checkpoint` is a history node ID.
-- Unknown flags, flags belonging to another command, unexpected operands, and repeated singleton flags are usage errors (exit `2`). `--provider`, `--image`, `--writable`, `--unix-socket`, `--domain`, `--quote`, `--shell-exclude`, and `--env` are repeatable.
+- Unknown flags, flags belonging to another command, unexpected operands, and repeated singleton flags are usage errors (exit `2`). `--provider`, `--image`, `--writable`, `--unix-socket`, `--domain`, `--quote`, `--env` and `--env-var` are repeatable. The daemon also accepts repeated `--shell-exclude`, `--protect`, `--protect-existing`, `--protect-path`, `--wall`, `--unreadable`, `--own-copy`, `--own-copy-file` and `--fallbacks` options.
 - Listings read only what they print: `--limit N` stops `ls`, `turns`, and `approvals` after N entries, and every filter runs in the daemon.
 
 ## Output and status
@@ -34,7 +36,7 @@ Run `agent --help`, `agent COMMAND --help`, or `agent help COMMAND` (`-h` works 
 | Command type | Default output | `--pretty` output |
 | --- | --- | --- |
 | `run`, `follow` | JSON Lines (one event per line) | Rendered stream (text, tool rows, diffs) |
-| `ls`, `turns`, `audit` | Compact JSON array | Aligned table / one-line rows |
+| `ls`, `turns`, `messages`, `audit` listings, `approvals`, `models` | Compact JSON array | Readable rows |
 | Other client commands | Compact JSON object | Indented JSON (detached submission handles included) |
 | `serve` | Long-running daemon (no reply) | Rejected |
 
@@ -119,7 +121,7 @@ Without the flag, `AGENT_DELIVERY` applies, then `steer` (`queue` with `--worksp
 
 ## Creating bots
 
-The flags below configure a new bot (`run --new`) and are rejected when continuing an existing bot (instructions, tools, and token budget apply to new identities only). A `fork` takes none of them: it is an exact copy of its source, instructions, tools, and gates included.
+The flags below configure a new bot (`run --new`). A fork inherits its source's instructions, tools and gates. Use `--allow LIST` to restrict which of those tools the fork may call, or `--allow ''` to allow none. A fork also accepts its own workspace, token budget and idle expiry (`--expires DURATION`). To create a fork and send its first prompt in one command, use `agent run --fork SOURCE --bot DESTINATION -- PROMPT`.
 
 ### Instructions, policy, and profiles
 
@@ -178,6 +180,10 @@ A model's context window, which sets where its bots compact unless they set `--c
 - **`ls`** `[--limit N] [--name GLOB] [--active] [--created-by BOT]`: `--name` keeps the bots whose name matches (`'project.*'`, `'*.lead'`; SQLite GLOB, case-sensitive), `--active` those with a turn running, and `--created-by` those that bot made (by its id, so a later bot of the same name lists none of an earlier one's). The daemon filters, so none of them pages through every bot.
 - **`inspect`** `--bot NAME [--bot-id N]`: Prints one bot's whole record: the fields of its `ls` row plus its instructions, settings, and compaction. It changes nothing, so it is safe to repeat; with `--bot-id N`, a bot that no longer holds that identity is `bot_not_found`.
 - **`turns`** `--bot NAME [--newest] [--after TURN] [--limit N]`: `--newest` lists newest first, read from the end, so `turns --bot NAME --newest --limit 3` is a bot's last three turns.
+- `messages --bot NAME|GLOB` lists each message with its number, status and the turn that took it. Use `--from person,bot,client` to choose sender types, `--since DURATION` to set a time window, and `--newest --limit N` for the most recent messages.
+- `close --bot NAME` closes a bot and keeps its history. Use `close NAME...` for several bots or quote a pattern such as `close --bot 'shop.*' --no-turn-since 1h` to close matching open bots that have been idle that long. The reply lists each closure and refusal.
+- `compact --bot NAME` requests a summary before the bot's next model call. A request already pending returns `duplicate: true`. See [compaction](RUST_PROTOTYPE.md#compaction).
+- `pause --reason TEXT` parks running turns across the daemon. The pause survives a restart. `resume` lifts it, and `pauses --newest --limit N` lists recent pauses with their reasons and the bots they parked.
 - **`follow`** `--bot NAME | --all [--after CURSOR | --since DURATION]`: `--bot` replays and follows the selected current turn to its end; an idle bot returns after replay. `--all` stays connected for future work. `--since 1h` replays from the first event written an hour ago or later instead of from a cursor; it conflicts with `--after`.
 - **`wait`** `HANDLE... | --bot NAME [--bot-id N] [--any] [--timeout DURATION]`:
   - Normally requires all handles to resolve without errors. With `--any`, one resolved successful handle suffices and the remaining handles stay valid. An errored first result, or a timeout with no resolved result, exits `1`; completed successful handles can still exit `0`.
@@ -243,7 +249,7 @@ Every client command accepts `--store` and `--socket`:
 ### Starting, upgrading, and stopping the daemon
 
 - **`start`** `[--replace]` starts the daemon if none is running, with the same startup as `run`, and prints the running daemon's ready line with `socket`, the absolute path it answered on, added; a caller that ran `start` over SSH forwards that path. The ready line names the daemon's release as `version` beside its `protocol`, so after an upgrade `start` shows which build serves.
-- **Auto-spawn:** `run`, `start`, and `stats` start the daemon (so `stats` answers on a fresh install); `turns`, `rm`, `prune`, `approvals`, and `answer` may restart it only for an existing store (`store_not_found` otherwise). Other client commands require an already running daemon. These commands accept the startup provider/limit flags shown in help, and `--no-spawn` to require an already running daemon.
+- `run`, `start`, `stats`, `pause`, `resume`, `retry`, `companion` and `models --discover` can start a daemon on a fresh store. Commands that inspect or manage stored records, such as `inspect`, `messages`, `approvals` and `close`, can restart the daemon if the store exists. An ordinary `ls`, `wait`, `follow`, `fork`, `interrupt`, `ps` or `stop` requires a running daemon. For commands that accept `--no-spawn`, the flag requires a running daemon.
 - **Inside a bot's turn:** An `agent` command run from inside a bot's turn never starts a daemon on the store that turn runs on, which its shell inherits as `AGENT_STORE`, and never replaces the daemon there: with that daemon down, it is `daemon_unavailable`, so a build of the bot's own never takes the person's store. On a `--store` of the bot's own it starts one as anyone would. An agent's shell runs the `agent` of the daemon serving it (`AGENT_BIN`), so an upgrade's handover is started from outside any agent's turn.
 - **Startup flags:** Startup flags configure a newly started daemon. A running daemon is never reconfigured: a stated startup flag it does not match fails the command with `daemon_configuration_mismatch` naming the difference. Comparison uses effective limits: `--idle-exit 0` means disabled.
 - **Upgrades:** When the daemon holding the socket speaks another protocol, `start` still prints its ready line and then fails with `daemon_protocol_mismatch`, so a caller can tell an older daemon from a newer one. An older one that names its pid is replaced instead, by every command that may start the daemon (not with `--no-spawn`, and not from inside a bot's turn, where `AGENT_BOT_ID` is set, since that turn is one it would wait on):
@@ -259,6 +265,7 @@ Every client command accepts `--store` and `--socket`:
 ### Providers, credentials, and hot reload
 
 - **Provider resolution:** With no `--provider`, a started daemon takes `AGENT_PROVIDER` (the same specs, separated by whitespace), else `provider` in `~/.agent/config.toml` (the same), else the providers whose key variable is set; a running daemon is not checked against either. With none of them, starting fails with `provider_required`.
+- An explicit `--provider NAME@ACCOUNT` must match an account the running daemon advertises. This check also applies when it serves a single account. A mismatch fails with `daemon_configuration_mismatch` before submission.
 - **Keys file (`~/.agent/keys/env`):** A daemon `agent` starts gets the `KEY=VALUE` lines of this file over `agent`'s own environment (an empty value unsets the name), so it has the same keys whoever starts it: Sonny, an automation's check, a script, or cron. The file is read only then, never for a command a running daemon answers. As Codex keeps `~/.codex/.env` from setting `CODEX_` names, names starting `AGENT_` (any case) are passed over: they are Agent's own settings. A key there names its provider as one in the environment would.
 - **Unresolved keys:** A provider whose key variable is unset or blank when the daemon starts (or when a config change binds it) does not stop the daemon, as Codex starts without one: its `ready.providers` entry carries `unresolved` with `provider_key_unavailable`, whose detail names the variable first, then the provider and the keys file, and each of its calls fails with that error before anything is sent. Its other providers serve as usual. A turn that meets it is held, as on a refused key, until the daemon restarts with the key set.
 - **Small `/tmp`:** On a machine whose `/tmp` is small (a RAM disk, say), make a folder and put `TMPDIR=/that/folder` in the keys file: the daemon and every tool shell, which inherit its environment, then write temporary files there, and a sandboxed command may write it as it may `/tmp`.
