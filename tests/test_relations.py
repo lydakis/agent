@@ -10,7 +10,8 @@ from contextlib import closing
 from pathlib import Path
 
 from tests.test_answered import EXEC, START
-from tests.test_runtime import ModelFixture, SwitchFamilyTests
+from tests import test_runtime
+from tests.test_runtime import ModelFixture
 
 
 def entries(client, bot):
@@ -566,8 +567,8 @@ class FlagTests(ModelFixture):
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class RelationSwitchTests(unittest.TestCase):
-    start = SwitchFamilyTests.start
-    run_turn = SwitchFamilyTests.run_turn
+    start = test_runtime.SwitchFamilyTests.start
+    run_turn = test_runtime.SwitchFamilyTests.run_turn
 
     def test_a_relation_follows_its_entry_to_the_other_family_and_back(self):
         client, openai, anthropic, path = self.start()
