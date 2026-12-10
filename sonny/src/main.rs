@@ -3644,7 +3644,7 @@ type Connected = (Arc<Client>, agent_client::Events, Companions);
 const UPGRADED: &str = "Sonny was upgraded; reopen this window";
 
 /// Whether `error` met a daemon on a newer protocol than this Sonny's.
-fn newer_daemon(error: &agent_client::Error) -> bool {
+pub(crate) fn newer_daemon(error: &agent_client::Error) -> bool {
     error.code == "daemon_protocol_mismatch"
         && (error.facts.as_ref())
             .and_then(|facts| facts.get("protocol")?.as_u64())
