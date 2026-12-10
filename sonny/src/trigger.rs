@@ -4376,7 +4376,7 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
         settle(places, trigger, &ended, kept);
     };
     // The send, for `why`, and what comes of it on disk with `kept`.
-    let send = |why: &str, kept: Kept| {
+    let send = |why: &str, kept: Kept, tick: bool| {
         if ended(self::now()) {
             return ends_now(&kept);
         }
@@ -4392,18 +4392,18 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
             Ok(None) => return ends_now(&kept),
             Ok(Some(outcome)) | Err(outcome) => outcome,
         };
-        let redo = redo(trigger, why, &kept);
+        let redo = redo(trigger, why, &kept, tick);
         if !again(places, trigger, ask, &mut outcome, Some(&redo)) {
             settle(places, trigger, &named(outcome), &kept);
         }
     };
     // Run again after a newer daemon turned it away: its time, its commit
     // and its `--if` were settled then, and what is left is the send.
-    if let Some((why, kept)) = ask
+    if let Some(why) = ask
         .filter(|ask| ask.again)
-        .and_then(|ask| redone(ask, trigger))
+        .and_then(|ask| redone(ask, trigger, &mut kept))
     {
-        return send(&why, kept);
+        return send(&why, kept, false);
     }
     // Its schedule came its last time but its end did not go (launchd
     // would not unload it): it ends now, sending nothing more.
@@ -4531,22 +4531,23 @@ fn fire(places: &Places, trigger: &Trigger, ask: Option<&Asked>) {
             return;
         }
     }
-    send(&why, kept);
+    send(&why, kept, !asked);
 }
 
 /// What a fire turned away by a newer daemon leaves its run again
-/// ([`redone`]): why it sends, and what it kept (the tick its time
-/// counted, the commit it saw, what its `--if` said), for the trigger as
-/// it was then.
-fn redo(trigger: &Trigger, why: &str, kept: &Kept) -> Value {
+/// ([`redone`]): why it sends, whether its time counted a tick, the commit
+/// it saw and what its `--if` said, for the trigger as it was then.
+fn redo(trigger: &Trigger, why: &str, kept: &Kept, tick: bool) -> Value {
     json!({"store_id": trigger.store_id, "generation": trigger.generation, "why": why,
-        "ticks": kept.ticks, "sent": kept.sent, "head": kept.seen.head,
-        "seen_at": kept.seen.at, "checked": kept.checked})
+        "tick": tick, "head": kept.seen.head, "seen_at": kept.seen.at,
+        "checked": kept.checked})
 }
 
-/// The send a fire run again redoes, from its ask ([`redo`]): none for one
-/// whose trigger changed since, which fires as any.
-fn redone(ask: &Asked, trigger: &Trigger) -> Option<(String, Kept)> {
+/// The send a fire run again redoes, from its ask ([`redo`]), and what that
+/// fire settled added to `kept`, as it is now: its tick, and its commit and
+/// check unless a fire since saw a later one. None for one whose trigger
+/// changed since, which fires as any.
+fn redone(ask: &Asked, trigger: &Trigger, kept: &mut Kept) -> Option<String> {
     let redo = std::fs::read(&ask.path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -4554,7 +4555,18 @@ fn redone(ask: &Asked, trigger: &Trigger) -> Option<(String, Kept)> {
             redo["store_id"] == trigger.store_id.as_str()
                 && redo["generation"] == trigger.generation.as_str()
         })?;
-    Some((redo["why"].as_str()?.to_owned(), Kept::of(&redo)))
+    let why = redo["why"].as_str()?.to_owned();
+    let then = Kept::of(&redo);
+    if redo["tick"] == true {
+        kept.ticks += 1;
+    }
+    if then.seen.at > kept.seen.at {
+        kept.seen = then.seen;
+    }
+    if then.checked["checked_ms"].as_i64() > kept.checked["checked_ms"].as_i64() {
+        kept.checked = then.checked;
+    }
+    Some(why)
 }
 
 /// A fire that met a daemon newer than this Sonny ran nothing: Sonny was
@@ -6709,14 +6721,28 @@ pub(crate) mod tests {
             again.len() == 1 && again[0].starts_with("again.wake."),
             "{again:?}"
         );
-        // Run again, it is the new Sonny's: it sends, and counts its tick.
+        // A `fire NAME` the new Sonny runs first sends, its row written.
         protocol.store(agent_client::PROTOCOL, SeqCst);
-        let asked = fire_next().unwrap();
-        assert_eq!((asked.again, asked.kind), (true, Ask::Wake));
+        let first = ask(&w.places, &s.name, Ask::Fire).unwrap();
+        assert_eq!(fire_next().unwrap().name(), first);
         assert_eq!(submits.load(SeqCst), 1);
         let row = &w.rows()[0];
+        assert_eq!(
+            (&row["sent"], &row["ticks"]),
+            (&json!(1), &json!(0)),
+            "{row}"
+        );
+        // Run again, it sends, and adds its tick to the row as it is now.
+        let asked = fire_next().unwrap();
+        assert_eq!((asked.again, asked.kind), (true, Ask::Wake));
+        assert_eq!(submits.load(SeqCst), 2);
+        let row = &w.rows()[0];
         assert_eq!(row["last"]["outcome"], "sent", "{row}");
-        assert_eq!(row["ticks"], 1, "{row}");
+        assert_eq!(
+            (&row["sent"], &row["ticks"]),
+            (&json!(2), &json!(1)),
+            "{row}"
+        );
         assert!(queued().is_empty());
         // Run again only once: one that meets a newer daemon again fails.
         protocol.store(agent_client::PROTOCOL + 1, SeqCst);
@@ -6735,7 +6761,7 @@ pub(crate) mod tests {
         protocol.store(agent_client::PROTOCOL, SeqCst);
         let asked = fire_next().unwrap();
         assert_eq!((asked.name(), asked.kind), (file.clone(), Ask::Fire));
-        assert_eq!(submits.load(SeqCst), 2);
+        assert_eq!(submits.load(SeqCst), 3);
         assert_eq!(w.rows()[0]["last"]["ask"], file);
         let receipt = std::fs::read(w.places.receipt(&s.name, &file)).unwrap();
         let receipt: Value = serde_json::from_slice(&receipt).unwrap();
