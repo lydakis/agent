@@ -191,12 +191,22 @@ struct Asked {
     rows: bool,
 }
 
+fn sorted_map<S: serde::Serializer>(
+    map: &HashMap<String, usize>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::Serialize;
+    let sorted: BTreeMap<&String, &usize> = map.iter().collect();
+    sorted.serialize(serializer)
+}
+
 /// What the window that follows tells the others: every project's agents
 /// that need the person, in the order **Projects** lists their projects,
 /// each with the agents above it, and the questions open.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Shared {
     /// Each project's place in **Projects**, by name.
+    #[serde(serialize_with = "sorted_map")]
     pub order: HashMap<String, usize>,
     /// Each agent with its project's place and its project.
     pub agents: Vec<(usize, String, String)>,
@@ -588,12 +598,20 @@ async fn lead(socket: &Path, store: &Path, told: &Path, tell: &watch::Sender<Sha
     tokio::pin!(reported);
     // What needs the person, written out once each time it changes and
     // that line sent to every window, not written out again for each.
+    // Identical serialized snapshots are skipped so subscribers never wake
+    // or receive duplicate Waiting lines.
     let mut shared = tell.subscribe();
     let (lines, _) = watch::channel(waiting_line(&shared.borrow_and_update()));
     let writing = async {
         while shared.changed().await.is_ok() {
             let line = waiting_line(&shared.borrow_and_update());
-            lines.send_replace(line);
+            lines.send_if_modified(|last| {
+                if *last == line {
+                    return false;
+                }
+                *last = line;
+                true
+            });
         }
     };
     tokio::pin!(writing);
@@ -732,31 +750,23 @@ async fn reported_here(book: &Book, here: &Here) {
 }
 
 /// A problem `agent` reported, told to every window of `store` through
-/// the one that follows: none, when no window is open. Waits on nothing
-/// long: a window that does not answer at once is let go.
+/// the one that follows: none, when no window is open. Writes a single
+/// non-subscribing line without reading any `Waiting` snapshot. Waits on
+/// nothing long: a window that does not answer at once is let go.
 pub fn report(store: &Path, agent: &str, fresh: bool) {
-    use std::io::{BufRead, Write};
+    use std::io::Write;
     let (_, told) = beside(store);
-    let Ok(stream) = std::os::unix::net::UnixStream::connect(&told) else {
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&told) else {
         return;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    // What needs the person comes first: once it has, the window reads
-    // what this says before writing to it again.
-    let mut first = String::new();
-    if std::io::BufReader::new(&stream)
-        .read_line(&mut first)
-        .is_err()
-    {
-        return;
-    }
     let line = Line::Reported(Reported {
         agent: agent.to_owned(),
         fresh,
     });
     let line = serde_json::to_string(&line).unwrap_or_default();
-    let _ = (&stream).write_all(format!("{line}\n").as_bytes());
+    let _ = stream.write_all(format!("{line}\n").as_bytes());
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 /// A line to a window that connected.
@@ -776,19 +786,54 @@ fn waiting_line(shared: &Shared) -> Arc<str> {
 
 /// What needs the person, to a window that connected: now, and again each
 /// time it changes, one line each ([`waiting_line`]); and every agent's
-/// row while it asks.
+/// row while it asks. A tool host that sends [`Line::Reported`] first is
+/// write-only and receives no `Waiting` snapshot.
 async fn tell_on(stream: UnixStream, mut shared: watch::Receiver<Arc<str>>, book: Arc<Book>) {
     let (read, mut write) = stream.into_split();
     let mut asks = BufReader::new(read).lines();
+    // Wait for the client's first line before sending a `Waiting` snapshot:
+    // a tool host reporting a problem sends `Line::Reported` and exits
+    // without subscribing, while a window opens with `Asked { rows }`.
+    let initial_rows = loop {
+        let Ok(Some(first)) = asks.next_line().await else {
+            return;
+        };
+        if let Ok(Line::Reported(said)) = serde_json::from_str(&first) {
+            let _ = book.reported.send(Arc::new(said));
+            while let Ok(Some(next)) = asks.next_line().await {
+                if let Ok(Line::Reported(said)) = serde_json::from_str(&next) {
+                    let _ = book.reported.send(Arc::new(said));
+                }
+            }
+            return;
+        }
+        if let Ok(Asked { rows }) = serde_json::from_str(&first) {
+            break rows;
+        }
+    };
     let mut rows: Option<(Asking<'_>, broadcast::Receiver<Arc<Moved>>, u64)> = None;
+    if initial_rows {
+        let (asking, kept, moved) = book.ask();
+        let at = kept.as_ref().map_or(0, |kept| kept.version);
+        if let Some(kept) = kept
+            && !write_line(&mut write, &Line::Rows(kept)).await
+        {
+            return;
+        }
+        rows = Some((asking, moved, at));
+    }
     let mut reported = book.reported.subscribe();
     let mut told = false;
+    let mut last_waiting: Option<Arc<str>> = None;
     loop {
         if !told {
             told = true;
             let line = shared.borrow_and_update().clone();
-            if write.write_all(line.as_bytes()).await.is_err() {
-                return;
+            if last_waiting.as_ref() != Some(&line) {
+                if write.write_all(line.as_bytes()).await.is_err() {
+                    return;
+                }
+                last_waiting = Some(line);
             }
         }
         tokio::select! {
@@ -858,8 +903,15 @@ async fn hear(stream: UnixStream, tell: &watch::Sender<Shared>, here: &Here) {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     let mut wanted = here.wanted.clone();
-    wanted.mark_changed();
-    let mut asked = Wish::default();
+    let mut asked = *wanted.borrow_and_update();
+    let first = serde_json::to_string(&Asked { rows: asked.yes }).unwrap_or_default();
+    if write
+        .write_all(format!("{first}\n").as_bytes())
+        .await
+        .is_err()
+    {
+        return;
+    }
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -2984,5 +3036,105 @@ mod tests {
         }
         drop(wish);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn report_connection_receives_no_waiting_snapshot_and_waiting_deduplicates() {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(crate::unique("elsewhere-opt"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("told.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let book = Arc::new(Book::new());
+        let mut initial = Shared::default();
+        initial.order.insert("alpha".into(), 0);
+        initial.order.insert("beta".into(), 1);
+        let (lines_tx, lines_rx) = watch::channel(waiting_line(&initial));
+        let server = tokio::spawn({
+            let book = book.clone();
+            async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    tokio::spawn(tell_on(stream, lines_rx.clone(), book.clone()));
+                }
+            }
+        });
+
+        // 1. Write-only report connection receives 0 bytes (no Waiting snapshot).
+        let mut reported_rx = book.reported.subscribe();
+        let mut reporter = UnixStream::connect(&sock).await.unwrap();
+        let msg = serde_json::to_string(&Line::Reported(Reported {
+            agent: "alpha.fix".into(),
+            fresh: true,
+        }))
+        .unwrap();
+        reporter
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+        reporter.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        reporter.read_to_end(&mut reply).await.unwrap();
+        assert!(
+            reply.is_empty(),
+            "report() must not receive a Waiting snapshot, got {} bytes",
+            reply.len()
+        );
+        let got = tokio::time::timeout(Duration::from_secs(2), reported_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *got,
+            Reported {
+                agent: "alpha.fix".into(),
+                fresh: true
+            }
+        );
+
+        // 2. Subscriber receives initial Waiting once, skips identical
+        // snapshots, and receives a genuinely changed Waiting snapshot.
+        let mut sub = UnixStream::connect(&sock).await.unwrap();
+        sub.write_all(b"{\"rows\":false}\n").await.unwrap();
+        let mut reader = BufReader::new(sub).lines();
+        let first = tokio::time::timeout(Duration::from_secs(2), reader.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Line>(&first),
+            Ok(Line::Waiting(_))
+        ));
+        // Send an identical snapshot (even with a freshly built HashMap).
+        let mut same = Shared::default();
+        same.order.insert("beta".into(), 1);
+        same.order.insert("alpha".into(), 0);
+        lines_tx.send_replace(waiting_line(&same));
+        let dup = tokio::time::timeout(Duration::from_millis(100), reader.next_line()).await;
+        assert!(
+            dup.is_err(),
+            "identical Waiting snapshot must not be re-sent"
+        );
+        // Send a changed snapshot: subscriber receives it immediately.
+        let mut changed = same;
+        changed
+            .agents
+            .push((0, "alpha".into(), "alpha.lead".into()));
+        lines_tx.send_replace(waiting_line(&changed));
+        let second = tokio::time::timeout(Duration::from_secs(2), reader.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match serde_json::from_str::<Line>(&second).unwrap() {
+            Line::Waiting(shared) => assert_eq!(shared.agents.len(), 1),
+            _ => panic!("expected updated Waiting line"),
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

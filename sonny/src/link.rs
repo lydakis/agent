@@ -14,13 +14,14 @@
 //! agent's gate there. What a call asks to confirm comes back up the link
 //! to that gate.
 //!
-//! Each side speaks JSON, one object a line. Down the SSH session, each
-//! call carries the number the server gave it.
+//! Each side speaks length-prefixed binary frames (`PROTOCOL = 2`,
+//! [`codec`]), with optional zstd compression and raw binary attachments.
+//! Down the SSH session, each call carries the number the server gave it.
 mod codec;
 pub mod voice;
 
 use crate::exec::Steps;
-use codec::Frame;
+use codec::{EncodedFrame, Frame, Payload};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -32,7 +33,34 @@ use tokio::sync::{mpsc, oneshot};
 
 /// What the two ends of a link speak: one that speaks another is refused,
 /// so both run a Sonny built from the same commit, or near it.
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
+
+/// A decoded link message: JSON metadata plus an optional raw binary
+/// attachment carried without base64 on the wire.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Message {
+    pub(crate) value: Value,
+    pub(crate) bin: Vec<u8>,
+}
+
+impl Message {
+    pub(crate) fn json(value: Value) -> Self {
+        Self {
+            value,
+            bin: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_bin(value: Value, bin: Vec<u8>) -> Self {
+        Self { value, bin }
+    }
+}
+
+impl From<Value> for Message {
+    fn from(value: Value) -> Self {
+        Self::json(value)
+    }
+}
 
 /// How long a machine has to take a call before it counts as not
 /// connected, and a connection to prove itself.
@@ -46,10 +74,10 @@ const SILENT: Duration = Duration::from_secs(45);
 const BACKOFF: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const HEALTHY: Duration = Duration::from_secs(60);
-/// The largest line either end reads: a file opened there, as base64.
+/// The largest frame either end reads (both wire and uncompressed).
 pub(crate) const LINE_BYTES: usize = 48 << 20;
 /// The most bytes of payloads either end holds queued to send: the
-/// longest line. Lines up to `SMALL` go ahead of them, whatever waits.
+/// longest frame. Frames up to `SMALL` go ahead of them, whatever waits.
 const QUEUED_BYTES: usize = LINE_BYTES;
 const SMALL: usize = 64 << 10;
 /// Room for two maximum-sized transfers in each direction. A forwarded
@@ -456,9 +484,9 @@ fn unknown(machine: &str, how: &str) -> Failed {
     )
 }
 
-/// A line of JSON from `reader`, at most `max` bytes; none at its end.
+/// One JSON message from `reader`, at most `max` bytes; none at its end.
 /// `heard`, when given, is set to when the last of its bytes came, so a
-/// line that takes long to come still says the other end is there.
+/// frame that takes long to come still says the other end is there.
 async fn line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max: usize,
@@ -466,7 +494,7 @@ async fn line<R: AsyncBufRead + Unpin>(
 ) -> std::io::Result<Option<Value>> {
     Ok(receive(reader, max, heard)
         .await?
-        .map(|(value, _slot)| value))
+        .map(|(msg, _slot)| msg.value))
 }
 
 async fn receive<R: AsyncBufRead + Unpin>(
@@ -474,8 +502,8 @@ async fn receive<R: AsyncBufRead + Unpin>(
     max: usize,
     heard: Option<&AtomicU64>,
 ) -> std::io::Result<Option<Received>> {
-    match read_line(reader, max, heard, &INCOMING, None).await? {
-        Some(bytes) => bytes.decode(heard).await.map(Some),
+    match read_frame(reader, max, heard, &INCOMING, None).await? {
+        Some(wire) => wire.decode(max, heard, &INCOMING).await.map(Some),
         None => Ok(None),
     }
 }
@@ -483,49 +511,231 @@ async fn receive<R: AsyncBufRead + Unpin>(
 // Reserve a bulk input slot before growing past SMALL. If a decode is
 // cancelled its worker keeps the reservation until it drops the bytes.
 pub(crate) type BulkSlot = tokio::sync::SemaphorePermit<'static>;
-pub(crate) type Received = (Value, Option<BulkSlot>);
+pub(crate) type Received = (Message, Option<BulkSlot>);
 // A relay must be able to drain SSH replies even while local uploads
 // wait to be forwarded in the other direction.
 static INCOMING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
 static LOCAL_CALLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
-struct WireLine {
-    bytes: Vec<u8>,
+
+struct WireFrame {
+    flags: u8,
+    /// For JSON frames (`0x00`/`0x01`): the wire payload bytes.
+    /// For binary frames (`0x02`/`0x03`): the JSON metadata bytes.
+    meta: Vec<u8>,
+    /// For binary frames (`0x02`/`0x03`): the wire attachment bytes.
+    body: Vec<u8>,
     slot: Option<BulkSlot>,
 }
 
-impl WireLine {
-    async fn decode(self, heard: Option<&AtomicU64>) -> std::io::Result<Received> {
-        let Self { bytes, slot } = self;
-        if slot.is_some()
-            && let Some(heard) = heard
-        {
-            heard.store(u64::MAX, Ordering::Relaxed);
+/// A frame passing through `sonny link serve`: its metadata is parsed so
+/// the relay can attach or remove `"id"` and track `ack`/`done`, while a
+/// binary attachment (`0x02` or `0x03`) stays untouched in its wire form.
+enum RelayBody {
+    Json,
+    Binary { flags: u8, body: Vec<u8> },
+}
+
+struct RelayFrame {
+    value: Value,
+    body: RelayBody,
+    slot: Option<BulkSlot>,
+}
+
+impl RelayFrame {
+    #[cfg(test)]
+    fn json(value: Value) -> Self {
+        Self {
+            value,
+            body: RelayBody::Json,
+            slot: None,
         }
-        let large = slot.is_some();
-        let parse = move || Ok((serde_json::from_slice(&bytes)?, slot));
-        let result = if large {
-            codec::work(parse).await
-        } else {
-            parse()
+    }
+
+    #[cfg(test)]
+    fn binary(value: Value, bin: Vec<u8>) -> Self {
+        Self {
+            value,
+            body: RelayBody::Binary {
+                flags: codec::FLAG_BINARY,
+                body: bin,
+            },
+            slot: None,
+        }
+    }
+
+    fn into_parts(self) -> (Payload, Option<BulkSlot>) {
+        let payload = match self.body {
+            RelayBody::Json => Payload::Owned(Message::json(self.value)),
+            RelayBody::Binary { flags, body } => Payload::RelayBinary {
+                value: self.value,
+                flags,
+                body,
+            },
+        };
+        (payload, self.slot)
+    }
+}
+
+async fn acquire_slot(
+    slots: &'static tokio::sync::Semaphore,
+    heard: Option<&AtomicU64>,
+) -> BulkSlot {
+    if let Some(heard) = heard {
+        heard.store(u64::MAX, Ordering::Relaxed);
+    }
+    let permit = slots.acquire_many(LINE_BYTES as u32).await.unwrap();
+    if let Some(heard) = heard {
+        heard.store(now_ms(), Ordering::Relaxed);
+    }
+    permit
+}
+
+impl WireFrame {
+    async fn decode(
+        self,
+        max: usize,
+        heard: Option<&AtomicU64>,
+        slots: &'static tokio::sync::Semaphore,
+    ) -> std::io::Result<Received> {
+        let Self {
+            flags,
+            meta,
+            body,
+            mut slot,
+        } = self;
+        let mark_busy = |heard: Option<&AtomicU64>| {
+            if let Some(heard) = heard {
+                heard.store(u64::MAX, Ordering::Relaxed);
+            }
+        };
+        let result = match flags {
+            codec::FLAG_JSON => {
+                let large = slot.is_some() || meta.len() > SMALL;
+                if large {
+                    mark_busy(heard);
+                    codec::work(move || Ok((Message::json(serde_json::from_slice(&meta)?), slot)))
+                        .await
+                } else {
+                    Ok((Message::json(serde_json::from_slice(&meta)?), slot))
+                }
+            }
+            codec::FLAG_JSON_ZSTD => {
+                let limit = max.saturating_sub(codec::HEADER_BYTES);
+                if slot.is_none()
+                    && let Some(raw) = codec::try_decompress_small(&meta, limit)?
+                {
+                    Ok((Message::json(serde_json::from_slice(&raw)?), None))
+                } else {
+                    if slot.is_none() {
+                        slot = Some(acquire_slot(slots, heard).await);
+                    }
+                    mark_busy(heard);
+                    codec::work(move || {
+                        let raw = codec::decompress_bounded(&meta, limit)?;
+                        Ok((Message::json(serde_json::from_slice(&raw)?), slot))
+                    })
+                    .await
+                }
+            }
+            codec::FLAG_BINARY => {
+                if meta.len() > SMALL {
+                    mark_busy(heard);
+                    codec::work(move || {
+                        Ok((
+                            Message::with_bin(serde_json::from_slice(&meta)?, body),
+                            slot,
+                        ))
+                    })
+                    .await
+                } else {
+                    Ok((
+                        Message::with_bin(serde_json::from_slice(&meta)?, body),
+                        slot,
+                    ))
+                }
+            }
+            codec::FLAG_BINARY_ZSTD => {
+                let limit =
+                    max.saturating_sub(codec::HEADER_BYTES + codec::META_LEN_BYTES + meta.len());
+                if slot.is_none()
+                    && meta.len() <= SMALL
+                    && let Some(bin) = codec::try_decompress_small(&body, limit)?
+                {
+                    Ok((Message::with_bin(serde_json::from_slice(&meta)?, bin), None))
+                } else {
+                    if slot.is_none() {
+                        slot = Some(acquire_slot(slots, heard).await);
+                    }
+                    mark_busy(heard);
+                    codec::work(move || {
+                        let value = serde_json::from_slice(&meta)?;
+                        let bin = codec::decompress_bounded(&body, limit)?;
+                        Ok((Message::with_bin(value, bin), slot))
+                    })
+                    .await
+                }
+            }
+            _ => Err(codec::invalid_frame("unknown link frame flags")),
         };
         if let Some(heard) = heard {
             heard.store(now_ms(), Ordering::Relaxed);
         }
         result
     }
+
+    /// Decode only what `sonny link serve` needs to route the frame.
+    /// Binary attachments (`0x02` and `0x03`) are forwarded untouched without
+    /// decompressing, re-compressing, or copying their payload bytes.
+    async fn into_relay(
+        self,
+        max: usize,
+        heard: Option<&AtomicU64>,
+        slots: &'static tokio::sync::Semaphore,
+    ) -> std::io::Result<RelayFrame> {
+        if matches!(self.flags, codec::FLAG_BINARY | codec::FLAG_BINARY_ZSTD) {
+            let Self {
+                flags,
+                meta,
+                body,
+                slot,
+            } = self;
+            let value = if meta.len() > SMALL {
+                if let Some(heard) = heard {
+                    heard.store(u64::MAX, Ordering::Relaxed);
+                }
+                let parsed = codec::work(move || Ok(serde_json::from_slice(&meta)?)).await;
+                if let Some(heard) = heard {
+                    heard.store(now_ms(), Ordering::Relaxed);
+                }
+                parsed?
+            } else {
+                serde_json::from_slice(&meta)?
+            };
+            return Ok(RelayFrame {
+                value,
+                body: RelayBody::Binary { flags, body },
+                slot,
+            });
+        }
+        let (msg, slot) = self.decode(max, heard, slots).await?;
+        Ok(RelayFrame {
+            value: msg.value,
+            body: RelayBody::Json,
+            slot,
+        })
+    }
 }
 
-async fn read_line<R: AsyncBufRead + Unpin>(
+async fn read_exact_paced<R: AsyncBufRead + Unpin>(
     reader: &mut R,
-    max: usize,
+    buf: &mut [u8],
     heard: Option<&AtomicU64>,
-    slots: &'static tokio::sync::Semaphore,
     idle: Option<Duration>,
-) -> std::io::Result<Option<WireLine>> {
-    let mut slot = None;
-    let mut read = Vec::new();
+    eof_at_start: bool,
+) -> std::io::Result<bool> {
+    let mut got = 0;
     let mut since_yield = 0;
-    loop {
+    while got < buf.len() {
         let available = match idle {
             Some(idle) => tokio::time::timeout(idle, reader.fill_buf()).await??,
             None => reader.fill_buf().await?,
@@ -534,45 +744,96 @@ async fn read_line<R: AsyncBufRead + Unpin>(
             heard.store(now_ms(), Ordering::Relaxed);
         }
         if available.is_empty() {
-            return match read.is_empty() {
-                true => Ok(None),
+            return match eof_at_start && got == 0 {
+                true => Ok(false),
                 false => Err(std::io::ErrorKind::UnexpectedEof.into()),
             };
         }
-        let available = &available[..available.len().min(SMALL)];
-        let (taken, ended) = match available.iter().position(|&b| b == b'\n') {
-            Some(n) => (n + 1, true),
-            None => (available.len(), false),
-        };
-        if taken > max - read.len() {
-            return Err(codec::too_long());
-        }
-        if read.len() + taken > SMALL && slot.is_none() {
-            if let Some(heard) = heard {
-                heard.store(u64::MAX, Ordering::Relaxed);
-            }
-            slot = Some(slots.acquire_many(LINE_BYTES as u32).await.unwrap());
-            if let Some(heard) = heard {
-                heard.store(now_ms(), Ordering::Relaxed);
-            }
-            read.reserve_exact(max - read.len());
-        }
-        read.extend_from_slice(&available[..taken]);
-        reader.consume(taken);
-        if ended {
-            return Ok(Some(WireLine { bytes: read, slot }));
-        }
-        since_yield += taken;
+        let take = available.len().min(buf.len() - got).min(SMALL);
+        buf[got..got + take].copy_from_slice(&available[..take]);
+        reader.consume(take);
+        got += take;
+        since_yield += take;
         if since_yield >= 256 << 10 {
             tokio::task::yield_now().await;
             since_yield = 0;
         }
     }
+    Ok(true)
 }
 
-/// The lines of JSON from `reader`, each at most `max` bytes, read by a
-/// task of their own: a line half read is never lost to a `select!` that
-/// took another branch. They end at the reader's end or its first fault.
+async fn read_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+    heard: Option<&AtomicU64>,
+    slots: &'static tokio::sync::Semaphore,
+    idle: Option<Duration>,
+) -> std::io::Result<Option<WireFrame>> {
+    let mut header = [0u8; codec::HEADER_BYTES];
+    if !read_exact_paced(reader, &mut header, heard, idle, true).await? {
+        return Ok(None);
+    }
+    let flags = header[0];
+    if flags > codec::FLAG_BINARY_ZSTD {
+        return Err(codec::invalid_frame("unknown link frame flags"));
+    }
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len > max.saturating_sub(codec::HEADER_BYTES) {
+        return Err(codec::too_long());
+    }
+    let slot = if codec::HEADER_BYTES + len > SMALL {
+        Some(acquire_slot(slots, heard).await)
+    } else {
+        None
+    };
+    match flags {
+        codec::FLAG_JSON | codec::FLAG_JSON_ZSTD => {
+            if flags == codec::FLAG_JSON_ZSTD && len == 0 {
+                return Err(codec::invalid_frame("empty compressed link frame"));
+            }
+            let mut meta = vec![0u8; len];
+            read_exact_paced(reader, &mut meta, heard, idle, false).await?;
+            Ok(Some(WireFrame {
+                flags,
+                meta,
+                body: Vec::new(),
+                slot,
+            }))
+        }
+        codec::FLAG_BINARY | codec::FLAG_BINARY_ZSTD => {
+            if len < codec::META_LEN_BYTES {
+                return Err(codec::invalid_frame("truncated binary link frame header"));
+            }
+            let mut meta_len_bytes = [0u8; codec::META_LEN_BYTES];
+            read_exact_paced(reader, &mut meta_len_bytes, heard, idle, false).await?;
+            let meta_len = u32::from_be_bytes(meta_len_bytes) as usize;
+            if meta_len > len - codec::META_LEN_BYTES {
+                return Err(codec::invalid_frame(
+                    "binary link frame metadata exceeds payload length",
+                ));
+            }
+            let body_len = len - codec::META_LEN_BYTES - meta_len;
+            if flags == codec::FLAG_BINARY_ZSTD && body_len == 0 {
+                return Err(codec::invalid_frame("empty compressed link attachment"));
+            }
+            let mut meta = vec![0u8; meta_len];
+            read_exact_paced(reader, &mut meta, heard, idle, false).await?;
+            let mut body = vec![0u8; body_len];
+            read_exact_paced(reader, &mut body, heard, idle, false).await?;
+            Ok(Some(WireFrame {
+                flags,
+                meta,
+                body,
+                slot,
+            }))
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// The frames from `reader`, each at most `max` bytes, read by a task of
+/// their own: a frame half read is never lost to a `select!` that took
+/// another branch. They end at the reader's end or its first fault.
 fn lines<R: AsyncBufRead + Unpin + Send + 'static>(
     mut reader: R,
     max: usize,
@@ -596,13 +857,46 @@ fn lines<R: AsyncBufRead + Unpin + Send + 'static>(
     rx
 }
 
-/// What one end sends down the link. Lines of `SMALL` bytes or fewer, the
+/// Relay frame reader for `sonny link serve`: binary attachments stay in
+/// their wire form instead of being decoded and re-encoded.
+fn relay_lines<R: AsyncBufRead + Unpin + Send + 'static>(
+    mut reader: R,
+    max: usize,
+    heard: Option<Arc<AtomicU64>>,
+    slots: &'static tokio::sync::Semaphore,
+) -> mpsc::Receiver<std::io::Result<RelayFrame>> {
+    let (tx, rx) = mpsc::channel(4);
+    tokio::spawn(async move {
+        loop {
+            let read = match read_frame(&mut reader, max, heard.as_deref(), slots, None).await {
+                Ok(Some(wire)) => wire
+                    .into_relay(max, heard.as_deref(), slots)
+                    .await
+                    .map(Some),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+            let ended = !matches!(read, Ok(Some(_)));
+            let sent = match read {
+                Ok(Some(frame)) => tx.send(Ok(frame)).await,
+                Ok(None) => return,
+                Err(e) => tx.send(Err(e)).await,
+            };
+            if ended || sent.is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// What one end sends down the link. Frames of `SMALL` bytes or fewer, the
 /// pings, asks, verdicts and cancels, go first; longer ones, calls and
 /// their answers, wait for room once `QUEUED_BYTES` are queued, so a slow
 /// link holds what is queued for it to that, and its pings and cancels
-/// wait behind at most the one line being written.
+/// wait behind at most the one frame being written.
 ///
-/// A long call keeps its place behind the long lines before it, so its
+/// A long call keeps its place behind the long frames before it, so its
 /// cancel, which would go ahead of it, takes it out of the queue instead
 /// while it waits there.
 #[derive(Clone)]
@@ -615,24 +909,24 @@ struct Out {
     held: Held,
 }
 
-/// A short line queued, the gate it waits at, if a call's, and the count
+/// A short frame queued, the gate it waits at, if a call's, and the count
 /// of a stream's bytes not yet written, if a stream's, which it leaves once
 /// it is written.
-type Short = (Vec<u8>, Option<Gate>, Option<Queued>);
+type Short = (EncodedFrame, Option<Gate>, Option<Queued>);
 /// A stream's bytes queued and not yet written.
 type Queued = Arc<std::sync::atomic::AtomicUsize>;
-/// A long line queued: the call it is, if one, the room it holds, and the
+/// A long frame queued: the call it is, if one, the room it holds, and the
 /// gate it waits at.
 type Long = (
     Option<u64>,
-    Vec<u8>,
+    EncodedFrame,
     tokio::sync::OwnedSemaphorePermit,
     Option<Gate>,
 );
 
-/// What a call's line waits on before it is written, so that whoever made
+/// What a call's frame waits on before it is written, so that whoever made
 /// the call hears it may be sent before it may be read at the other end:
-/// asked with a sender for the go-ahead, the line is written only on a
+/// asked with a sender for the go-ahead, the frame is written only on a
 /// yes, and `written` is told once it is.
 struct Gate {
     ready: oneshot::Sender<oneshot::Sender<bool>>,
@@ -640,7 +934,7 @@ struct Gate {
 }
 
 /// The call's side of its gate: asked for the go-ahead, then told the
-/// line is written.
+/// frame is written.
 struct Gated {
     ready: oneshot::Receiver<oneshot::Sender<bool>>,
     written: oneshot::Receiver<()>,
@@ -667,40 +961,82 @@ impl Out {
         (out, writing)
     }
 
-    /// Send `value`: at once when small, else once there is room.
-    async fn send(&self, value: Value) -> std::io::Result<()> {
-        self.queue(None, value, None).await
+    /// Send `msg`: at once when small, else once there is room.
+    async fn send(&self, msg: impl Into<Message>) -> std::io::Result<()> {
+        self.queue(None, Payload::Owned(msg.into()), None).await
     }
 
-    /// Send call `id`, `value`, as `send` does, for `cancel` to take back
-    /// while it waits: its gate, which asks before the line is written and
+    /// Send a relayed frame without re-encoding binary attachments.
+    async fn send_relay(&self, frame: RelayFrame) -> std::io::Result<()> {
+        let (payload, slot) = frame.into_parts();
+        self.queue(None, payload, slot).await
+    }
+
+    /// Send call `id`, `msg`, as `send` does, for `cancel` to take back
+    /// while it waits: its gate, which asks before the frame is written and
     /// tells once it is.
-    async fn call(&self, id: u64, value: Value) -> std::io::Result<Gated> {
+    #[cfg(test)]
+    async fn call(&self, id: u64, msg: impl Into<Message>) -> std::io::Result<Gated> {
+        self.call_payload(id, Payload::Owned(msg.into()), None)
+            .await
+    }
+
+    async fn call_relay(&self, id: u64, frame: RelayFrame) -> std::io::Result<Gated> {
+        let (payload, slot) = frame.into_parts();
+        self.call_payload(id, payload, slot).await
+    }
+
+    async fn call_payload(
+        &self,
+        id: u64,
+        payload: Payload,
+        slot: Option<BulkSlot>,
+    ) -> std::io::Result<Gated> {
         let (ready, asked) = oneshot::channel();
         let (written, told) = oneshot::channel();
         let gate = Gate { ready, written };
-        self.queue(Some((id, gate)), value, None).await?;
+        self.queue(Some((id, gate)), payload, slot).await?;
         Ok(Gated {
             ready: asked,
             written: told,
         })
     }
 
-    async fn queue<T: std::borrow::Borrow<Value> + Send + 'static>(
+    async fn queue(
         &self,
         call: Option<(u64, Gate)>,
-        value: T,
+        payload: Payload,
         slot: Option<BulkSlot>,
     ) -> std::io::Result<()> {
         let (id, gate) = call.unzip();
-        match Frame::prepare(value)? {
-            Frame::Small(line) => {
+        match Frame::prepare(payload)? {
+            Frame::Small(frame) => {
                 self.small
-                    .send((line, gate, None))
+                    .send((frame, gate, None))
                     .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
             }
+            Frame::ReadyLarge(frame) => {
+                let _order = self.encoding.lock().await;
+                let need = frame.capacity().min(QUEUED_BYTES);
+                let room = self
+                    .room
+                    .clone()
+                    .acquire_many_owned(need as u32)
+                    .await
+                    .unwrap();
+                drop(slot);
+                if let Some(id) = id {
+                    self.held.lock().unwrap().insert(id, false);
+                }
+                if self.large.send((id, frame, room, gate)).is_err() {
+                    if let Some(id) = id {
+                        self.held.lock().unwrap().remove(&id);
+                    }
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+            }
             Frame::Large {
-                value,
+                payload,
                 initial,
                 reserve,
             } => {
@@ -713,13 +1049,13 @@ impl Out {
                     .acquire_many_owned(reserve as u32)
                     .await
                     .unwrap();
-                let (line, (mut room, _slot)) =
-                    codec::large(value, initial, reserve, (room, slot)).await?;
-                drop(room.split(reserve - line.capacity()));
+                let (frame, (mut room, _slot)) =
+                    codec::large(payload, initial, reserve, (room, slot)).await?;
+                drop(room.split(reserve.saturating_sub(frame.capacity())));
                 if let Some(id) = id {
                     self.held.lock().unwrap().insert(id, false);
                 }
-                if self.large.send((id, line, room, gate)).is_err() {
+                if self.large.send((id, frame, room, gate)).is_err() {
                     if let Some(id) = id {
                         self.held.lock().unwrap().remove(&id);
                     }
@@ -742,22 +1078,23 @@ impl Out {
 
     /// A fixed-size control message goes ahead of queued payloads.
     fn tell(&self, value: &Value) {
-        let _ = self.small.send((encode_line(value, 0), None, None));
+        let _ = self.small.send((codec::encode_control(value), None, None));
     }
 
-    /// Send a line of a live stream, such as a mic's audio, ahead of
-    /// payloads as a small line goes, unless the stream already has `most`
+    /// Send a frame of a live stream, such as a mic's audio, ahead of
+    /// payloads as a small frame goes, unless the stream already has `most`
     /// bytes queued and not yet written: then it is dropped, as live audio
     /// that falls behind is, and `false` said.
-    fn stream(&self, value: &Value, queued: &Queued, most: usize) -> std::io::Result<bool> {
+    fn stream(&self, msg: Message, queued: &Queued, most: usize) -> std::io::Result<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        let line = encode_line(value, 0);
-        if queued.load(Relaxed) + line.len() > most {
+        let frame = codec::encode_inline(msg)?;
+        let bytes = frame.wire_len();
+        if queued.load(Relaxed) + bytes > most {
             return Ok(false);
         }
-        queued.fetch_add(line.len(), Relaxed);
+        queued.fetch_add(bytes, Relaxed);
         (self.small)
-            .send((line, None, Some(queued.clone())))
+            .send((frame, None, Some(queued.clone())))
             .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
         Ok(true)
     }
@@ -772,22 +1109,14 @@ impl Out {
             hello["hello"]["away"] = away.clone();
         }
         let hello = Arc::new(hello);
-        self.queue(None, hello.clone(), None)
+        self.queue(None, Payload::Shared(hello.clone()), None)
             .await
             .map_err(|e| e.to_string())?;
         Ok(hello)
     }
 }
 
-/// One complete wire line, including the byte counted for its newline.
-fn encode_line(value: &Value, capacity: usize) -> Vec<u8> {
-    let mut line = Vec::with_capacity(capacity);
-    serde_json::to_writer(&mut line, value).expect("JSON value written to memory");
-    line.push(b'\n');
-    line
-}
-
-/// Write the lines given, the small ones first, until the writer fails.
+/// Write the frames given, the small ones first, until the writer fails.
 async fn write_out<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut smalls: mpsc::UnboundedReceiver<Short>,
@@ -795,16 +1124,16 @@ async fn write_out<W: AsyncWrite + Unpin>(
     held: Held,
 ) {
     loop {
-        // The room a long line holds is given back once it is written.
-        let (text, _room, written, queued) = tokio::select! {
+        // The room a long frame holds is given back once it is written.
+        let (frame, _room, written, queued) = tokio::select! {
             biased;
-            Some((text, written, queued)) = smalls.recv() => (text, None, written, queued),
-            Some((call, text, room, written)) = larges.recv() => {
+            Some((frame, written, queued)) = smalls.recv() => (frame, None, written, queued),
+            Some((call, frame, room, written)) = larges.recv() => {
                 let let_go = call.is_some_and(|id| held.lock().unwrap().remove(&id) == Some(true));
                 if let_go {
                     continue;
                 }
-                (text, Some(room), written, None)
+                (frame, Some(room), written, None)
             }
             else => return,
         };
@@ -820,11 +1149,12 @@ async fn write_out<W: AsyncWrite + Unpin>(
             }
             None => None,
         };
-        if write_line(&mut writer, &text).await.is_err() {
+        let bytes = frame.wire_len();
+        if write_frame(&mut writer, &frame).await.is_err() {
             return;
         }
         if let Some(queued) = queued {
-            queued.fetch_sub(text.len(), std::sync::atomic::Ordering::Relaxed);
+            queued.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(written) = gate {
             let _ = written.send(());
@@ -832,14 +1162,23 @@ async fn write_out<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &[u8]) -> std::io::Result<()> {
-    writer.write_all(line).await?;
+async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &EncodedFrame,
+) -> std::io::Result<()> {
+    writer.write_all(&frame.head).await?;
+    if !frame.body.is_empty() {
+        writer.write_all(&frame.body).await?;
+    }
     writer.flush().await
 }
 
-async fn send<W: AsyncWrite + Unpin>(writer: &mut W, value: Value) -> std::io::Result<()> {
-    let (line, _slot) = socket_frame(value, None).await?;
-    write_line(writer, &line).await
+async fn send<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: impl Into<Message>,
+) -> std::io::Result<()> {
+    let (frame, _slot) = socket_frame(Payload::Owned(msg.into()), None).await?;
+    write_frame(writer, &frame).await
 }
 
 pub(crate) async fn output_slot() -> BulkSlot {
@@ -848,13 +1187,22 @@ pub(crate) async fn output_slot() -> BulkSlot {
 }
 
 async fn socket_frame(
-    value: Value,
+    payload: Payload,
     slot: Option<BulkSlot>,
-) -> std::io::Result<(Vec<u8>, Option<BulkSlot>)> {
-    match Frame::prepare(value)? {
-        Frame::Small(line) => Ok((line, None)),
+) -> std::io::Result<(EncodedFrame, Option<BulkSlot>)> {
+    match Frame::prepare(payload)? {
+        Frame::Small(frame) => Ok((frame, None)),
+        Frame::ReadyLarge(frame) => {
+            let mut slot = match slot {
+                Some(slot) => slot,
+                None => output_slot().await,
+            };
+            let release = slot.num_permits().saturating_sub(frame.capacity());
+            drop(slot.split(release));
+            Ok((frame, Some(slot)))
+        }
         Frame::Large {
-            value,
+            payload,
             initial,
             reserve,
         } => {
@@ -862,9 +1210,10 @@ async fn socket_frame(
                 Some(slot) => slot,
                 None => output_slot().await,
             };
-            let (line, mut slot) = codec::large(value, initial, reserve, slot).await?;
-            drop(slot.split(slot.num_permits() - line.capacity()));
-            Ok((line, Some(slot)))
+            let (frame, mut slot) = codec::large(payload, initial, reserve, slot).await?;
+            let release = slot.num_permits().saturating_sub(frame.capacity());
+            drop(slot.split(release));
+            Ok((frame, Some(slot)))
         }
     }
 }
@@ -913,16 +1262,19 @@ fn id_in(file: &Path) -> Option<String> {
 }
 
 /// A call's end as the link carries it.
-fn done(answer: Result<Value, Failed>) -> Value {
+fn done(answer: Result<Message, Failed>) -> Message {
     let mut reply = json!({});
     match answer {
-        Ok(output) => reply["done"]["output"] = output,
+        Ok(Message { value, bin }) => {
+            reply["done"]["output"] = value;
+            Message::with_bin(reply, bin)
+        }
         Err((code, detail)) => {
             reply["done"]["error"] = json!({"code": code});
             reply["done"]["error"]["detail"] = Value::String(detail);
+            Message::json(reply)
         }
     }
-    reply
 }
 
 /// The answer to a call past the `most` that `machine` runs at once.
@@ -965,13 +1317,18 @@ pub async fn call(
     payload: Value,
     steps: Option<&Steps>,
 ) -> Result<Value, Failed> {
-    Ok(call_admitted(machine, tool, payload, steps, None).await?.0)
+    Ok(
+        call_admitted(machine, tool, Message::json(payload), steps, None)
+            .await?
+            .0
+            .value,
+    )
 }
 
 pub(crate) async fn call_admitted(
     machine: &str,
     tool: &str,
-    payload: Value,
+    payload: Message,
     steps: Option<&Steps>,
     slot: Option<BulkSlot>,
 ) -> Result<Received, Failed> {
@@ -984,7 +1341,7 @@ async fn call_in(
     dir: &Path,
     machine: &str,
     tool: &str,
-    payload: Value,
+    payload: Message,
     steps: Option<&Steps>,
     slot: Option<BulkSlot>,
 ) -> Result<Received, Failed> {
@@ -1017,15 +1374,18 @@ async fn call_in(
                 ),
             });
         };
-        sent |= said.get("sent").is_some();
-        if said.get("ack").is_some() {
+        sent |= said.value.get("sent").is_some();
+        if said.value.get("ack").is_some() {
             (sent, taken) = (true, true);
         }
-        if said.get("done").is_some() {
-            return Ok((ended(&mut said["done"])?, slot));
+        if said.value.get("done").is_some() {
+            return Ok((
+                Message::with_bin(ended(&mut said.value["done"])?, said.bin),
+                slot,
+            ));
         }
         drop(slot); // An approval can wait indefinitely.
-        if let Some(asked) = said.get_mut("ask") {
+        if let Some(asked) = said.value.get_mut("ask") {
             let verdict = match steps {
                 Some(steps) => {
                     let parameters = asked
@@ -1045,7 +1405,11 @@ async fn call_in(
                 None => Err(format!("{tool} asks no approval")),
             };
             let mut answer = json!({});
-            answer["seq"] = said.get_mut("seq").map(Value::take).unwrap_or_default();
+            answer["seq"] = said
+                .value
+                .get_mut("seq")
+                .map(Value::take)
+                .unwrap_or_default();
             match verdict {
                 Ok(step) => answer["verdict"]["allowed"] = Value::String(step),
                 Err(why) => answer["verdict"]["refused"] = Value::String(why),
@@ -1053,7 +1417,7 @@ async fn call_in(
             // A link gone meanwhile ends the next read, which says how.
             let _ = send(&mut write, answer).await;
         }
-        if let (Some(ran), Some(steps)) = (said.get("ran"), steps)
+        if let (Some(ran), Some(steps)) = (said.value.get("ran"), steps)
             && let Some(step) = ran["step"].as_str()
         {
             steps.ran(step.to_owned(), ran["failed"] == true).await;
@@ -1068,7 +1432,7 @@ async fn connect(
     dir: &Path,
     machine: &str,
     tool: &str,
-    payload: Value,
+    payload: Message,
     slot: Option<BulkSlot>,
 ) -> Result<
     (
@@ -1093,8 +1457,8 @@ async fn connect(
     // Do not start the local proof/read deadlines while waiting for a worker
     // or an output slot. Once connected, this caller has its full frame.
     let mut called = json!({"call": {"tool": tool}});
-    called["call"]["payload"] = payload;
-    let frame = socket_frame(called, slot)
+    called["call"]["payload"] = payload.value;
+    let frame = socket_frame(Payload::Owned(Message::with_bin(called, payload.bin)), slot)
         .await
         .map_err(|e| ("link_refused", e.to_string()))?;
     let socket = dir.join(format!("{machine}.sock"));
@@ -1120,10 +1484,13 @@ async fn connect(
         .create_new(true)
         .open(proofs.join(&challenge))
         .map_err(|e| ("link_refused", format!("{}: {e}", proofs.display())))?;
-    write_line(&mut write, &encode_line(&json!({"proof": challenge}), 0))
-        .await
-        .map_err(gone)?;
-    write_line(&mut write, &frame.0).await.map_err(gone)?;
+    write_frame(
+        &mut write,
+        &codec::encode_control(&json!({"proof": challenge})),
+    )
+    .await
+    .map_err(gone)?;
+    write_frame(&mut write, &frame.0).await.map_err(gone)?;
     drop(frame);
     Ok((read, write))
 }
@@ -1139,7 +1506,7 @@ pub fn open(target: &str) -> Result<String, String> {
         return Err("no machine linked here is connected".into());
     }
     let payload = match target.starts_with("https://") || target.starts_with("http://") {
-        true => json!({"url": target}),
+        true => Message::json(json!({"url": target})),
         false => {
             let path = Path::new(target.strip_prefix("file://").unwrap_or(target));
             let name = path
@@ -1159,9 +1526,7 @@ pub fn open(target: &str) -> Result<String, String> {
             if bytes.len() > OPEN_BYTES {
                 return Err(format!("{name} is more than {} MB", OPEN_BYTES >> 20));
             }
-            use base64::Engine;
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            json!({"file": {"name": name, "data": data}})
+            Message::with_bin(json!({"file": {"name": name}}), bytes)
         }
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1177,10 +1542,17 @@ pub fn open(target: &str) -> Result<String, String> {
             }
         };
         let mut why = String::new();
-        for machine in connected {
+        let total = connected.len();
+        let mut payload = Some(payload);
+        for (idx, machine) in connected.into_iter().enumerate() {
             // Which it is going to, for a window that stops waiting.
             let _ = tx.send(Ok(Err(machine.name.clone())));
-            match runtime.block_on(call(&machine.name, "open", payload.clone(), None)) {
+            let msg = if idx + 1 == total {
+                payload.take().unwrap()
+            } else {
+                payload.as_ref().unwrap().clone()
+            };
+            match runtime.block_on(call_admitted(&machine.name, "open", msg, None, None)) {
                 Ok(_) => {
                     let _ = tx.send(Ok(Ok(machine.name)));
                     return;
@@ -1223,7 +1595,7 @@ fn viewed(name: &str) -> bool {
 // ---- `sonny link serve`: the end on the machine that borrows ----
 
 /// The calls in flight down the link, by number, each to its connection.
-type Waiting = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Received>>>>;
+type Waiting = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<RelayFrame>>>>;
 
 /// How the lender stands: unknown until it says hello, then its protocol
 /// matched or why not.
@@ -1256,20 +1628,21 @@ async fn serve(machine: String) -> Result<(), String> {
     let waiting: Waiting = Arc::default();
     let ready: Ready = Arc::default();
     let next = Arc::new(AtomicU64::new(1));
-    // When the lender last sent a byte: a ping a `PING`, or a line long
+    // When the lender last sent a byte: a ping a `PING`, or a frame long
     // in coming.
     let heard = Arc::new(AtomicU64::new(now_ms()));
-    let mut stdin = lines(
+    let mut stdin = relay_lines(
         BufReader::new(tokio::io::stdin()),
         LINE_BYTES,
         Some(heard.clone()),
+        &INCOMING,
     );
     let mut told: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let why = loop {
         tokio::select! {
             said = stdin.recv() => {
-                let (mut said, slot) = match said {
+                let mut said = match said {
                     Some(Ok(said)) => said,
                     Some(Err(e)) => break format!("its SSH session ended: {e}"),
                     None => break "its SSH session ended".to_owned(),
@@ -1278,7 +1651,7 @@ async fn serve(machine: String) -> Result<(), String> {
                     told = Some(Instant::now());
                     let _ = replace(&dir.join(format!("{machine}.seen")), &now_ms().to_string());
                 }
-                if let Some(hello) = said.get_mut("hello") {
+                if let Some(hello) = said.value.get_mut("hello") {
                     let matched = match hello["protocol"].as_u64() {
                         Some(PROTOCOL) => Ok(()),
                         other => Err(format!(
@@ -1295,6 +1668,7 @@ async fn serve(machine: String) -> Result<(), String> {
                         // is the machine the person is at.
                         let mut lent = hello.get_mut("lends").map(Value::take).unwrap_or_default();
                         let away = hello.get_mut("away").map(Value::take);
+                        let slot = said.slot;
                         let (dir, machine) = (dir.clone(), machine.clone());
                         codec::work(move || {
                             let _slot = slot;
@@ -1317,11 +1691,11 @@ async fn serve(machine: String) -> Result<(), String> {
                     *ready.lock().unwrap() = Some(matched);
                     continue;
                 }
-                let Some(id) = said["id"].as_u64() else { continue };
+                let Some(id) = said.value["id"].as_u64() else { continue };
                 let to = waiting.lock().unwrap().get(&id).cloned();
                 if let Some(to) = to {
-                    said.as_object_mut().map(|said| said.remove("id"));
-                    let _ = to.send((said, slot));
+                    said.value.as_object_mut().map(|meta| meta.remove("id"));
+                    let _ = to.send(said);
                 }
             }
             accepted = listener.accept() => {
@@ -1409,9 +1783,9 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let challenge = nonce();
-    write_line(
+    write_frame(
         &mut write,
-        &encode_line(&json!({"challenge": challenge}), 0),
+        &codec::encode_control(&json!({"challenge": challenge})),
     )
     .await?;
     let proof = tokio::time::timeout(ACK, line(&mut read, 1024, None)).await;
@@ -1443,10 +1817,14 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
         // A caller writes its request before reading the refusal. Drain it
         // without allocating a payload or cutting the socket out from under it.
         let drain = async {
-            let mut left = LINE_BYTES;
+            let mut header = [0u8; codec::HEADER_BYTES];
+            tokio::io::AsyncReadExt::read_exact(&mut read, &mut header).await?;
+            let mut left = (u32::from_be_bytes([header[1], header[2], header[3], header[4]])
+                as usize)
+                .min(LINE_BYTES);
             while left > 0 {
                 let buf = read.fill_buf().await?;
-                if buf.is_empty() || buf.contains(&b'\n') {
+                if buf.is_empty() {
                     break;
                 }
                 let n = left.min(buf.len());
@@ -1461,8 +1839,8 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
     // Acknowledge local admission before waiting for input capacity. Only
     // time waiting for the caller's bytes counts against its read deadline.
     let bytes = async {
-        write_line(&mut write, b"{\"queued\":true}\n").await?;
-        read_line(&mut read, LINE_BYTES, None, &LOCAL_CALLS, Some(ACK)).await
+        write_frame(&mut write, &codec::encode_control(&json!({"queued": true}))).await?;
+        read_frame(&mut read, LINE_BYTES, None, &LOCAL_CALLS, Some(ACK)).await
     }
     .await;
     let bytes = match bytes {
@@ -1472,16 +1850,21 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
             return other.map(|_| ());
         }
     };
-    let mut read = lines(read, LINE_BYTES, None);
+    let mut read = relay_lines(read, LINE_BYTES, None, &LOCAL_CALLS);
     let mut queued = true;
     let mut early = Vec::new();
     let mut gated = None;
     {
         let sending = async {
-            let (mut called, _slot) = bytes.decode(None).await?;
+            let mut relay = bytes.into_relay(LINE_BYTES, None, &LOCAL_CALLS).await?;
             let mut call = json!({"id": id});
-            call["call"] = called.get_mut("call").map(Value::take).unwrap_or_default();
-            out.call(id, call).await
+            call["call"] = relay
+                .value
+                .get_mut("call")
+                .map(Value::take)
+                .unwrap_or_default();
+            relay.value = call;
+            out.call_relay(id, relay).await
         };
         tokio::pin!(sending);
         loop {
@@ -1510,9 +1893,9 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
         waiting.lock().unwrap().remove(&id);
         return Ok(());
     }
-    for (mut said, _slot) in early {
-        said["id"] = json!(id);
-        if out.send(said).await.is_err() {
+    for mut said in early {
+        said.value["id"] = json!(id);
+        if out.send_relay(said).await.is_err() {
             waiting.lock().unwrap().remove(&id);
             out.cancel(id);
             return Ok(());
@@ -1544,7 +1927,7 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
             asked = async { ready.as_mut().unwrap().await }, if ready.is_some() => {
                 ready = None;
                 if let Ok(go) = asked {
-                    let told = write_line(&mut write, b"{\"sent\":true}\n").await.is_ok();
+                    let told = write_frame(&mut write, &codec::encode_control(&json!({"sent": true}))).await.is_ok();
                     let _ = go.send(told);
                     if !told {
                         break false;
@@ -1566,17 +1949,18 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
                 }
             }
             said = from.recv() => {
-                let Some((said, slot)) = said else { break false };
-                let finished = said.get("done").is_some();
-                if said.get("ack").is_some() || finished {
+                let Some(said) = said else { break false };
+                let finished = said.value.get("done").is_some();
+                if said.value.get("ack").is_some() || finished {
                     taken = true;
                     sent.get_or_insert_with(now_ms);
                 }
                 // Move the input reservation through encoding. A stalled local
                 // reader holds only its wire bytes, leaving room for replies
                 // and approvals going to other callers.
-                let Ok((line, _room)) = socket_frame(said, slot).await else { break false };
-                if write_line(&mut write, &line).await.is_err() {
+                let (payload, slot) = said.into_parts();
+                let Ok((frame, _room)) = socket_frame(payload, slot).await else { break false };
+                if write_frame(&mut write, &frame).await.is_err() {
                     break false;
                 }
                 if finished {
@@ -1585,9 +1969,9 @@ async fn borrow(stream: tokio::net::UnixStream, link: Session<'_>) -> std::io::R
             }
             said = read.recv() => {
                 match said {
-                    Some(Ok((mut said, _slot))) => {
-                        said["id"] = json!(id);
-                        if out.send(said).await.is_err() { break false; }
+                    Some(Ok(mut said)) => {
+                        said.value["id"] = json!(id);
+                        if out.send_relay(said).await.is_err() { break false; }
                     }
                     _ => break false,
                 }
@@ -2162,7 +2546,7 @@ async fn dial(
     let mut calls: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
     // What else comes down with a call that runs while it streams, as the
     // voice call does, by its number.
-    let mut streams: HashMap<u64, mpsc::UnboundedSender<Value>> = HashMap::new();
+    let mut streams: HashMap<u64, mpsc::UnboundedSender<Message>> = HashMap::new();
     let mut stdout = lines(BufReader::new(stdout), LINE_BYTES, None);
     let mut ping = tokio::time::interval(PING);
     let mut refused = None;
@@ -2193,7 +2577,7 @@ async fn dial(
         tokio::select! {
             said = stdout.recv() => {
                 let Some(Ok((mut said, slot))) = said else { break };
-                if let Some(hello) = said.get("hello") {
+                if let Some(hello) = said.value.get("hello") {
                     if hello["protocol"].as_u64() != Some(PROTOCOL) {
                         refused = Some(format!(
                             "{} runs another Sonny (link protocol {}, here {PROTOCOL}): run the same Sonny on both",
@@ -2212,8 +2596,8 @@ async fn dial(
                     gathering = Some(AbortOnDrop(tokio::spawn(async move { lends(&link, &hub, most).await })));
                     continue;
                 }
-                let Some(id) = said["id"].as_u64() else { continue };
-                if let Some(called) = said.get_mut("call") {
+                let Some(id) = said.value["id"].as_u64() else { continue };
+                if let Some(called) = said.value.get_mut("call") {
                     while running.try_join_next().is_some() {}
                     calls.retain(|_, job| !job.is_finished());
                     streams.retain(|_, stream| !stream.is_closed());
@@ -2223,7 +2607,7 @@ async fn dial(
                         let (out, busy) = (out.clone(), busy(&machine_of(link), most as u64));
                         tokio::spawn(async move {
                             let mut reply = done(Err(busy));
-                            reply["id"] = id.into();
+                            reply.value["id"] = id.into();
                             let _ = out.send(reply).await;
                         });
                         continue;
@@ -2235,8 +2619,14 @@ async fn dial(
                         seq: AtomicU64::new(0),
                     };
                     // Taken, not copied: it may carry a file's whole bytes.
-                    let (called, link, hub, out, key) =
-                        (called.take(), link.clone(), hub.clone(), out.clone(), key.to_owned());
+                    let (called, bin, link, hub, out, key) = (
+                        called.take(),
+                        said.bin,
+                        link.clone(),
+                        hub.clone(),
+                        out.clone(),
+                        key.to_owned(),
+                    );
                     let stream = (called["tool"] == voice::NAME).then(|| {
                         let (to, from) = mpsc::unbounded_channel();
                         streams.insert(id, to);
@@ -2247,33 +2637,33 @@ async fn dial(
                         let answer = match stream {
                             Some(down) => voice::lend(id, &called["payload"], down, &out)
                                 .await
-                                .map(|value| (value, None)),
-                            None => lend(&key, &link, &hub, called, asker, slot).await,
+                                .map(|value| (Message::json(value), None)),
+                            None => lend(&key, &link, &hub, called, bin, asker, slot).await,
                         };
                         let (answer, slot) = match answer {
-                            Ok((value, slot)) => (Ok(value), slot),
+                            Ok((msg, slot)) => (Ok(msg), slot),
                             Err(error) => (Err(error), None),
                         };
                         let mut reply = done(answer);
-                        reply["id"] = id.into();
-                        if let Err(e) = out.queue(None, reply, slot).await {
+                        reply.value["id"] = id.into();
+                        if let Err(e) = out.queue(None, Payload::Owned(reply), slot).await {
                             let mut failed = done(Err(("link_refused", e.to_string())));
-                            failed["id"] = id.into();
+                            failed.value["id"] = id.into();
                             let _ = out.send(failed).await;
                         }
                     });
                     calls.insert(id, job);
-                } else if said.get("cancel").is_some() {
+                } else if said.value.get("cancel").is_some() {
                     streams.remove(&id);
                     if let Some(job) = calls.remove(&id) {
                         job.abort();
                     }
-                } else if said.get("audio").is_some() {
+                } else if said.value.get("audio").is_some() {
                     if let Some(stream) = streams.get(&id) {
                         let _ = stream.send(said);
                     }
-                } else if let Some(seq) = said["seq"].as_u64()
-                    && let Some(verdict) = said.get_mut("verdict")
+                } else if let Some(seq) = said.value["seq"].as_u64()
+                    && let Some(verdict) = said.value.get_mut("verdict")
                     && let Some(waiting) = verdicts.lock().unwrap().remove(&(id, seq))
                 {
                     let _ = waiting.send(verdict.take());
@@ -2473,6 +2863,7 @@ async fn lend(
     link: &agent_client::config::Link,
     hub: &crate::mcp::Hub,
     mut called: Value,
+    bin: Vec<u8>,
     asker: Asker,
     slot: Option<BulkSlot>,
 ) -> Result<Received, Failed> {
@@ -2486,6 +2877,7 @@ async fn lend(
         Some(crate::browser::NAME) => {
             let browsed = crate::browser::lent(
                 &mut payload,
+                bin,
                 key,
                 &link.host,
                 &link.browser_profile,
@@ -2501,7 +2893,7 @@ async fn lend(
         Some(crate::desktop::NAME) => {
             let driven = crate::desktop::lent(&payload, &steps);
             match tokio::time::timeout(left.min(crate::desktop::TIMEOUT), driven).await {
-                Ok(answer) => answer,
+                Ok(answer) => answer.map(Message::json),
                 Err(_) => Err(("timed_out", "the desktop's commands ran out of time".into())),
             }
         }
@@ -2523,16 +2915,21 @@ async fn lend(
             let space = Path::new(key).join(store);
             crate::exec::lent(hub, &bot, input, left, steps, named, &space)
                 .await
+                .map(Message::json)
                 .map_err(|e| ("exec_refused", e))
         }
         Some(TOOL) => match crate::agent_at(&crate::agent_places_here()) {
-            Ok(agent) => lent_tool(&agent, link, &payload, left).await,
+            Ok(agent) => lent_tool(&agent, link, &payload, left)
+                .await
+                .map(Message::json),
             Err(missing) => Err(("tool_refused", missing)),
         },
-        // Its decoding, writing and marking block, so off the runtime the
-        // link's other calls and pings run on.
-        Some("open") => match tokio::task::spawn_blocking(move || opened(&payload)).await {
-            Ok(opened) => opened.map(Value::String).map_err(|e| ("open_refused", e)),
+        // Its writing and marking block, so off the runtime the link's
+        // other calls and pings run on.
+        Some("open") => match tokio::task::spawn_blocking(move || opened(&payload, &bin)).await {
+            Ok(opened) => opened
+                .map(|s| Message::json(Value::String(s)))
+                .map_err(|e| ("open_refused", e)),
             Err(e) => Err(("open_refused", e.to_string())),
         },
         // Reading and converting block, as opening does.
@@ -2565,12 +2962,14 @@ fn lent_agent(key: &str, payload: &Value) -> Result<String, String> {
 /// own window asks, as a drop or Ctrl-V: what an agent there could already
 /// see through the desktop it is lent, so no gate asks again. `missing`
 /// says the file is not here, for the next machine to be asked.
-fn handed(payload: &Value) -> Result<Value, String> {
-    use base64::Engine;
+fn handed(payload: &Value) -> Result<Message, String> {
     if payload["clipboard"] == true {
         return Ok(match crate::attach::clipboard()? {
-            Some(picture) => json!({"picture": crate::attach::to_json(&picture)}),
-            None => json!({"none": true}),
+            Some(picture) => {
+                let (meta, bin) = crate::attach::to_link(picture);
+                Message::with_bin(json!({"picture": meta}), bin)
+            }
+            None => Message::json(json!({"none": true})),
         });
     }
     let path = Path::new(payload["path"].as_str().unwrap_or_default());
@@ -2579,7 +2978,9 @@ fn handed(payload: &Value) -> Result<Value, String> {
     }
     let found = match std::fs::metadata(path) {
         Ok(found) => found,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"missing": true})),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Message::json(json!({"missing": true})));
+        }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     if !found.is_file() {
@@ -2587,14 +2988,23 @@ fn handed(payload: &Value) -> Result<Value, String> {
     }
     if payload["picture"] == true {
         let picture = crate::attach::load(path)?;
-        return Ok(json!({"picture": crate::attach::to_json(&picture)}));
+        let (meta, bin) = crate::attach::to_link(picture);
+        return Ok(Message::with_bin(json!({"picture": meta}), bin));
     }
     let name = path.display();
     if found.len() > OPEN_BYTES as u64 {
         return Err(format!("{name} is more than {} MB", OPEN_BYTES >> 20));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
-    Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(found.len() as usize);
+    (std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?)
+        .take(OPEN_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{name}: {e}"))?;
+    if bytes.len() > OPEN_BYTES {
+        return Err(format!("{name} is more than {} MB", OPEN_BYTES >> 20));
+    }
+    Ok(Message::with_bin(json!({"file": true}), bytes))
 }
 
 /// Whether a machine linked here that hands over files is connected.
@@ -2666,7 +3076,7 @@ impl Unhanded {
 /// has it: its answer, or why none did. A machine whose calls are all
 /// taken is asked again until one frees. Blocks while it waits, on a
 /// thread of its own.
-fn hand(payload: Value, asked: Vec<String>) -> Result<Value, Unhanded> {
+fn hand(payload: Value, asked: Vec<String>) -> Result<Message, Unhanded> {
     if asked.is_empty() {
         return Err(Unhanded::Failed(
             "no machine linked here is connected".into(),
@@ -2680,9 +3090,15 @@ fn hand(payload: Value, asked: Vec<String>) -> Result<Value, Unhanded> {
         for machine in &asked {
             let until = Instant::now() + BUSY_WAIT;
             loop {
-                match runtime.block_on(call(machine, "file", payload.clone(), None)) {
-                    Ok(answer) if answer["missing"] == true => break,
-                    Ok(answer) => return Ok(answer),
+                match runtime.block_on(call_admitted(
+                    machine,
+                    "file",
+                    Message::json(payload.clone()),
+                    None,
+                    None,
+                )) {
+                    Ok((answer, _slot)) if answer.value["missing"] == true => break,
+                    Ok((answer, _slot)) => return Ok(answer),
                     Err(("not_connected", _)) => break,
                     Err(("link_busy", _)) if Instant::now() < until => {
                         std::thread::sleep(BUSY_AGAIN)
@@ -2704,7 +3120,8 @@ fn hand(payload: Value, asked: Vec<String>) -> Result<Value, Unhanded> {
 pub fn picture(path: &str) -> Result<crate::attach::Picture, String> {
     let asked = json!({"path": path, "picture": true});
     let answer = hand(asked, handers(false)).map_err(|why| why.dropped(path))?;
-    crate::attach::from_json(&answer["picture"]).map_err(|why| Unhanded::Failed(why).dropped(path))
+    crate::attach::from_link(&answer.value["picture"], answer.bin)
+        .map_err(|why| Unhanded::Failed(why).dropped(path))
 }
 
 /// The picture on the clipboard of a machine linked here, if it holds one.
@@ -2715,25 +3132,21 @@ pub fn clipboard() -> Result<Option<crate::attach::Picture>, String> {
         Unhanded::Nowhere(asked) => format!("not on {}", asked.join(" or ")),
         Unhanded::Failed(why) => why,
     })?;
-    match answer["none"] == true {
+    match answer.value["none"] == true {
         true => Ok(None),
-        false => crate::attach::from_json(&answer["picture"]).map(Some),
+        false => crate::attach::from_link(&answer.value["picture"], answer.bin).map(Some),
     }
 }
 
 /// A file dropped from a machine linked here, at `path` there, copied to
 /// `to` here for the agent to read; or why not, said of the file.
 pub fn copy(path: &str, to: &Path) -> Result<(), String> {
-    use base64::Engine;
     let failed = |why: String| Unhanded::Failed(why).dropped(path);
     let answer = hand(json!({"path": path}), handers(false)).map_err(|why| why.dropped(path))?;
-    let bytes = (base64::engine::general_purpose::STANDARD)
-        .decode(answer["data"].as_str().unwrap_or_default())
-        .map_err(|e| failed(e.to_string()))?;
     if let Some(dir) = to.parent() {
         private(dir).map_err(|e| failed(e.to_string()))?;
     }
-    std::fs::write(to, bytes).map_err(|e| failed(format!("{}: {e}", to.display())))
+    std::fs::write(to, answer.bin).map_err(|e| failed(format!("{}: {e}", to.display())))
 }
 
 /// Where a file dropped from another machine is kept here, by its name
@@ -2780,7 +3193,7 @@ fn bounded(name: &str, most: usize) -> String {
 
 /// Open what another machine sent: a web address in the browser, or a file
 /// a viewer shows, kept in Sonny's folder and marked as downloaded.
-fn opened(payload: &Value) -> Result<String, String> {
+fn opened(payload: &Value, bytes: &[u8]) -> Result<String, String> {
     if let Some(url) = payload["url"].as_str() {
         if !url.starts_with("https://") && !url.starts_with("http://") {
             return Err("only web addresses open here".into());
@@ -2803,10 +3216,6 @@ fn opened(payload: &Value) -> Result<String, String> {
     if name.is_empty() || !viewed(&name) {
         return Err(format!("{name} is not a file a viewer opens"));
     }
-    use base64::Engine;
-    let data = payload["file"]["data"].as_str().unwrap_or_default();
-    let bytes =
-        (base64::engine::general_purpose::STANDARD.decode(data)).map_err(|e| e.to_string())?;
     if bytes.len() > OPEN_BYTES {
         return Err(format!("{name} is more than {} MB", OPEN_BYTES >> 20));
     }
@@ -3477,19 +3886,13 @@ mod tests {
 
     #[test]
     fn a_file_dropped_from_here_is_handed_over_whole_and_one_not_here_is_missing() {
-        use base64::Engine;
         let dir = scratch("handed");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("report final.pdf");
         std::fs::write(&file, b"%PDF").unwrap();
         let handed_over = handed(&json!({"path": file.to_str().unwrap()})).unwrap();
-        let data = handed_over["data"].as_str().unwrap();
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .unwrap(),
-            b"%PDF"
-        );
+        assert_eq!(handed_over.value, json!({"file": true}));
+        assert_eq!(handed_over.bin, b"%PDF");
         let png = resvg::tiny_skia::Pixmap::new(3, 3)
             .unwrap()
             .encode_png()
@@ -3498,13 +3901,16 @@ mod tests {
         std::fs::write(&shot, &png).unwrap();
         let picture = handed(&json!({"path": shot.to_str().unwrap(), "picture": true})).unwrap();
         assert_eq!(
-            crate::attach::from_json(&picture["picture"]).unwrap().data,
+            crate::attach::from_link(&picture.value["picture"], picture.bin)
+                .unwrap()
+                .data,
             png
         );
         // Not here: the next machine is asked.
         let gone = dir.join("gone.pdf");
         let missing = handed(&json!({"path": gone.to_str().unwrap()})).unwrap();
-        assert_eq!(missing, json!({"missing": true}));
+        assert_eq!(missing.value, json!({"missing": true}));
+        assert!(missing.bin.is_empty());
         // Only a whole path, and only a file.
         assert!(handed(&json!({"path": "report final.pdf"})).is_err());
         assert!(handed(&json!({"path": dir.to_str().unwrap()})).is_err());
@@ -3588,9 +3994,9 @@ mod tests {
         assert!(!viewed("run.command"));
         assert!(!viewed("app.html"));
         assert!(!viewed("noext"));
-        assert!(opened(&json!({"url": "file:///etc/passwd"})).is_err());
-        assert!(opened(&json!({"url": "javascript:alert(1)"})).is_err());
-        assert!(opened(&json!({"file": {"name": "x.sh", "data": ""}})).is_err());
+        assert!(opened(&json!({"url": "file:///etc/passwd"}), &[]).is_err());
+        assert!(opened(&json!({"url": "javascript:alert(1)"}), &[]).is_err());
+        assert!(opened(&json!({"file": {"name": "x.sh"}}), &[]).is_err());
     }
 
     #[test]
@@ -3602,22 +4008,41 @@ mod tests {
     #[test]
     fn an_error_comes_back_with_its_code_or_one_of_ours() {
         assert_eq!(
-            ended(&mut done(Err(("timed_out", "slow".into())))["done"]),
+            ended(&mut done(Err(("timed_out", "slow".into()))).value["done"]),
             Err(("timed_out", "slow".into()))
         );
         let mut made_up = json!({"error": {"code": "anything", "detail": "x"}});
         assert_eq!(ended(&mut made_up), Err(("link_refused", "x".into())));
-        assert_eq!(ended(&mut done(Ok(json!("hi")))["done"]), Ok(json!("hi")));
+        assert_eq!(
+            ended(&mut done(Ok(Message::json(json!("hi")))).value["done"]),
+            Ok(json!("hi"))
+        );
+    }
+
+    /// Deterministic incompressible bytes (xorshift64) for tests that need
+    /// a payload whose wire size stays large without compressing away.
+    fn incompressible(len: usize, mut seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let chunk = seed.to_le_bytes();
+            let take = (len - out.len()).min(chunk.len());
+            out.extend_from_slice(&chunk[..take]);
+        }
+        out
     }
 
     #[tokio::test]
     async fn a_line_that_comes_in_pieces_is_read_whole_whatever_else_wakes() {
         let (mut write, read) = tokio::io::duplex(64);
         let mut said = lines(BufReader::new(read), 1024, None);
+        let wire = codec::encode_control(&json!({"a": 1})).to_bytes();
         tokio::spawn(async move {
-            write.write_all(b"{\"a\":").await.unwrap();
+            write.write_all(&wire[..7]).await.unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
-            write.write_all(b"1}\n").await.unwrap();
+            write.write_all(&wire[7..]).await.unwrap();
         });
         let mut tick = tokio::time::interval(Duration::from_millis(5));
         let got = loop {
@@ -3626,7 +4051,7 @@ mod tests {
                 _ = tick.tick() => {}
             }
         };
-        assert_eq!(got.unwrap().unwrap().0, json!({"a": 1}));
+        assert_eq!(got.unwrap().unwrap().0.value, json!({"a": 1}));
         assert!(said.recv().await.is_none());
     }
 
@@ -3634,9 +4059,14 @@ mod tests {
     async fn small_lines_go_ahead_of_long_ones_and_long_ones_wait_for_room() {
         let (write, read) = tokio::io::duplex(1024);
         let (out, _writing) = Out::to(write);
-        let long =
-            |n: usize| json!({"id": n, "done": {"output": "x".repeat(QUEUED_BYTES * 2 / 3)}});
-        // Hold the writer at a gate until both lanes have lines to choose from.
+        let blob = incompressible(QUEUED_BYTES * 2 / 3, 0x9e37_79b9_7f4a_7c15);
+        let long = |n: usize| {
+            Message::with_bin(
+                json!({"id": n, "done": {"output": {"file": true}}}),
+                blob.clone(),
+            )
+        };
+        // Hold the writer at a gate until both lanes have frames to choose from.
         let gate = out
             .call(0, json!({"id": 0}))
             .await
@@ -3650,16 +4080,22 @@ mod tests {
         // A second long one finds no room until the first is written.
         let second = {
             let out = out.clone();
-            tokio::spawn(async move { out.send(long(2)).await })
+            let msg = long(2);
+            tokio::spawn(async move { out.send(msg).await })
         };
         gate.send(false).unwrap();
         let mut said = lines(BufReader::new(read), LINE_BYTES, None);
-        assert_eq!(said.recv().await.unwrap().unwrap().0["id"], 9);
-        assert_eq!(said.recv().await.unwrap().unwrap().0, json!({"ping": true}));
+        assert_eq!(said.recv().await.unwrap().unwrap().0.value["id"], 9);
+        assert_eq!(
+            said.recv().await.unwrap().unwrap().0.value,
+            json!({"ping": true})
+        );
         assert!(!second.is_finished());
-        assert_eq!(said.recv().await.unwrap().unwrap().0["id"], 1);
+        let first = said.recv().await.unwrap().unwrap().0;
+        assert_eq!(first.value["id"], 1);
+        assert_eq!(first.bin.len(), blob.len());
         second.await.unwrap().unwrap();
-        assert_eq!(said.recv().await.unwrap().unwrap().0["id"], 2);
+        assert_eq!(said.recv().await.unwrap().unwrap().0.value["id"], 2);
     }
 
     #[test]
@@ -3712,12 +4148,15 @@ mod tests {
         let mut pending = Vec::new();
         for _ in 0..8 {
             let slot = SLOTS.try_acquire_many(LINE_BYTES as u32).unwrap();
-            let (line, room) = socket_frame(Value::String("x".repeat(SMALL)), Some(slot))
-                .await
-                .unwrap();
+            let (frame, room) = socket_frame(
+                Payload::Owned(Message::json(Value::String("x".repeat(SMALL)))),
+                Some(slot),
+            )
+            .await
+            .unwrap();
             let room = room.unwrap();
-            assert_eq!(room.num_permits(), line.capacity());
-            pending.push((line, room));
+            assert_eq!(room.num_permits(), frame.capacity());
+            pending.push((frame, room));
         }
         drop(pending);
         assert_eq!(SLOTS.available_permits(), BULK_BYTES);
@@ -3726,23 +4165,29 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_consumer_bounds_large_reads_while_small_lines_still_pass() {
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_BYTES);
-        let wire = encode_line(&Value::String("x".repeat(SMALL)), 0);
+        let wire = codec::encode_inline(Message::with_bin(
+            json!({"file": true}),
+            incompressible(SMALL + 1024, 0x1234_5678_9abc_def0),
+        ))
+        .unwrap()
+        .to_bytes();
+        let small = codec::encode_control(&json!({})).to_bytes();
         let mut held = Vec::new();
         for _ in 0..2 {
-            let bytes = read_line(&mut wire.as_slice(), LINE_BYTES, None, &SLOTS, None)
+            let bytes = read_frame(&mut wire.as_slice(), LINE_BYTES, None, &SLOTS, None)
                 .await
                 .unwrap()
                 .unwrap();
-            held.push(bytes.decode(None).await.unwrap());
+            held.push(bytes.decode(LINE_BYTES, None, &SLOTS).await.unwrap());
         }
         // All readers share the same test input. Each pauses before it
-        // allocates a full line while the first two consumers hold theirs.
+        // allocates a full frame while the first two consumers hold theirs.
         let mut reads = Vec::new();
         for _ in 0..64 {
             let mut bytes = wire.as_slice();
             let mut read =
                 Box::pin(
-                    async move { read_line(&mut bytes, LINE_BYTES, None, &SLOTS, None).await },
+                    async move { read_frame(&mut bytes, LINE_BYTES, None, &SLOTS, None).await },
                 );
             tokio::select! {
                 biased;
@@ -3752,7 +4197,7 @@ mod tests {
             reads.push(read);
         }
         assert!(
-            read_line(&mut b"{}\n".as_slice(), LINE_BYTES, None, &SLOTS, None)
+            read_frame(&mut small.as_slice(), LINE_BYTES, None, &SLOTS, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -3796,21 +4241,24 @@ mod tests {
         }
         let mut said = lines(BufReader::new(read), LINE_BYTES, None);
         assert_eq!(
-            said.recv().await.unwrap().unwrap().0,
+            said.recv().await.unwrap().unwrap().0.value,
             json!({"id": 6, "call": {}})
         );
         assert_eq!(
-            said.recv().await.unwrap().unwrap().0,
+            said.recv().await.unwrap().unwrap().0.value,
             json!({"id": 6, "cancel": true})
         );
-        assert_eq!(said.recv().await.unwrap().unwrap().0["id"], 1);
+        assert_eq!(said.recv().await.unwrap().unwrap().0.value["id"], 1);
         out.tell(&json!({"ping": true}));
-        assert_eq!(said.recv().await.unwrap().unwrap().0, json!({"ping": true}));
+        assert_eq!(
+            said.recv().await.unwrap().unwrap().0.value,
+            json!({"ping": true})
+        );
         assert!(out.held.lock().unwrap().is_empty());
     }
 
     /// A host's end of a link to machine `m`, in a folder of its own: the
-    /// lines its session sends the machine, which take `room` bytes unread,
+    /// frames its session sends the machine, which take `room` bytes unread,
     /// the calls waiting on the machine, and the session's connection.
     struct Lab {
         dir: PathBuf,
@@ -3867,6 +4315,22 @@ mod tests {
         fn call(&self, payload: Value) -> tokio::task::JoinHandle<Result<Value, Failed>> {
             let dir = self.dir.clone();
             tokio::spawn(async move {
+                call_in(
+                    &dir,
+                    "m",
+                    crate::browser::NAME,
+                    Message::json(payload),
+                    None,
+                    None,
+                )
+                .await
+                .map(|reply| reply.0.value)
+            })
+        }
+
+        fn call_msg(&self, payload: Message) -> tokio::task::JoinHandle<Result<Message, Failed>> {
+            let dir = self.dir.clone();
+            tokio::spawn(async move {
                 call_in(&dir, "m", crate::browser::NAME, payload, None, None)
                     .await
                     .map(|reply| reply.0)
@@ -3893,16 +4357,24 @@ mod tests {
     async fn large_payloads_cross_the_local_socket_and_link_in_both_directions() {
         let mut lab = Lab::new(true);
         let data = "é\n\"".repeat(SMALL);
-        let call = lab.call(json!({"uploads": [{"data": data}]}));
+        let call = lab.call_msg(Message::with_bin(
+            json!({"uploads": [{"path": "a.txt", "name": "a.txt", "offset": 0, "len": data.len()}]}),
+            data.as_bytes().to_vec(),
+        ));
         let sent = lab.machine.recv().await.unwrap().unwrap().0;
-        assert_eq!(sent["call"]["tool"], crate::browser::NAME);
-        assert_eq!(sent["call"]["payload"]["uploads"][0]["data"], data.as_str());
-        let id = sent["id"].as_u64().unwrap();
+        assert_eq!(sent.value["call"]["tool"], crate::browser::NAME);
+        assert_eq!(sent.bin, data.as_bytes());
+        let id = sent.value["id"].as_u64().unwrap();
         let to = lab.waiting.lock().unwrap()[&id].clone();
-        to.send((done(Ok(json!({"files": [{"data": data}]}))), None))
+        let reply_msg = done(Ok(Message::with_bin(
+            json!({"files": [{"path": "a.txt", "offset": 0, "len": data.len()}]}),
+            data.as_bytes().to_vec(),
+        )));
+        to.send(RelayFrame::binary(reply_msg.value, reply_msg.bin))
             .unwrap();
         let answer = call.await.unwrap().unwrap();
-        assert_eq!(answer["files"][0]["data"], data.as_str());
+        assert_eq!(answer.value["files"][0]["path"], "a.txt");
+        assert_eq!(answer.bin, data.as_bytes());
     }
 
     fn frame_of(bytes: &[u8]) -> Vec<u8> {
@@ -3922,8 +4394,6 @@ mod tests {
 
     #[tokio::test]
     async fn voice_goes_down_the_link_as_lines_and_comes_back_as_frames() {
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD;
         let mut lab = Lab::new(true);
         let (mut mic, stdin) = tokio::io::duplex(1 << 16);
         let (stdout, mut speaker) = tokio::io::duplex(1 << 16);
@@ -3940,27 +4410,25 @@ mod tests {
         });
         let sent = lab.machine.recv().await.unwrap().unwrap().0;
         assert_eq!(
-            sent["call"],
+            sent.value["call"],
             json!({"tool": "voice", "payload": {"name": "lead", "microphone": "USB Mic"}})
         );
-        let id = sent["id"].as_u64().unwrap();
+        let id = sent.value["id"].as_u64().unwrap();
         let to = lab.waiting.lock().unwrap()[&id].clone();
-        to.send((json!({"ack": true}), None)).unwrap();
-        // The mic's frames go up the link, kind byte and all.
+        to.send(RelayFrame::json(json!({"ack": true}))).unwrap();
+        // The mic's frames go up the link as binary attachments, kind byte and all.
         mic.write_all(&frame_of(&[1, 5, 0])).await.unwrap();
         let up = lab.machine.recv().await.unwrap().unwrap().0;
-        assert_eq!(up["id"], id);
-        assert_eq!(
-            b64.decode(up["audio"].as_str().unwrap()).unwrap(),
-            [1, 5, 0]
-        );
+        assert_eq!(up.value["id"], id);
+        assert_eq!(up.value["audio"], true);
+        assert_eq!(up.bin, [1, 5, 0]);
         // What the machine says comes back as frames.
-        to.send((json!({"audio": b64.encode([1, 9, 9])}), None))
+        to.send(RelayFrame::binary(json!({"audio": true}), vec![1, 9, 9]))
             .unwrap();
         assert_eq!(frame_from(&mut speaker).await, [1, 9, 9]);
         // The machine refusing ends it, said to the helper as the link's.
         let refused = done(Err(("voice_refused", "no helper there".into())));
-        to.send((refused, None)).unwrap();
+        to.send(RelayFrame::json(refused.value)).unwrap();
         let failed = frame_from(&mut speaker).await;
         assert_eq!(failed[0], 0);
         let said: Value = serde_json::from_slice(&failed[1..]).unwrap();
@@ -3976,8 +4444,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_frame_half_read_when_the_machine_speaks_goes_up_whole() {
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD;
         let mut lab = Lab::new(true);
         let (mut mic, stdin) = tokio::io::duplex(1 << 16);
         let (stdout, mut speaker) = tokio::io::duplex(1 << 16);
@@ -3986,22 +4452,20 @@ mod tests {
             voice::borrow_in(&dir, "m", json!({}), stdin, stdout).await;
         });
         let sent = lab.machine.recv().await.unwrap().unwrap().0;
-        let id = sent["id"].as_u64().unwrap();
+        let id = sent.value["id"].as_u64().unwrap();
         let to = lab.waiting.lock().unwrap()[&id].clone();
-        to.send((json!({"ack": true}), None)).unwrap();
+        to.send(RelayFrame::json(json!({"ack": true}))).unwrap();
         // The mic's frame comes in two writes, the machine speaking between.
         let whole = frame_of(&[1, 2, 3, 4, 5, 6]);
         mic.write_all(&whole[..6]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        to.send((json!({"audio": b64.encode([1, 9])}), None))
+        to.send(RelayFrame::binary(json!({"audio": true}), vec![1, 9]))
             .unwrap();
         assert_eq!(frame_from(&mut speaker).await, [1, 9]);
         mic.write_all(&whole[6..]).await.unwrap();
         let up = lab.machine.recv().await.unwrap().unwrap().0;
-        assert_eq!(
-            b64.decode(up["audio"].as_str().unwrap()).unwrap(),
-            [1, 2, 3, 4, 5, 6]
-        );
+        assert_eq!(up.value["audio"], true);
+        assert_eq!(up.bin, [1, 2, 3, 4, 5, 6]);
     }
 
     #[tokio::test]
@@ -4011,18 +4475,19 @@ mod tests {
         let (writer, mut far) = tokio::io::duplex(64);
         let (out, _writing) = Out::to(writer);
         let queued: Queued = Arc::default();
-        let line = json!({"id": 1, "audio": "x".repeat(200)});
+        let chunk = incompressible(200, 0xfeed_face_cafe_babe);
+        let audio = || Message::with_bin(json!({"id": 1, "audio": true}), chunk.clone());
         let most = 4096;
         let mut sent = 0;
-        while out.stream(&line, &queued, most).unwrap() {
+        while out.stream(audio(), &queued, most).unwrap() {
             sent += 1;
             assert!(
                 sent < 1000,
-                "a stream nobody reads never stops taking lines"
+                "a stream nobody reads never stops taking frames"
             );
         }
         assert!(queued.load(Relaxed) <= most);
-        // Control lines still go, ahead of nothing they wait on.
+        // Control frames still go, ahead of nothing they wait on.
         out.tell(&json!({"id": 2, "cancel": true}));
         // Once the link catches up, the stream sends again.
         let mut taken = Vec::new();
@@ -4031,12 +4496,13 @@ mod tests {
             let n = far.read(&mut buf).await.unwrap();
             taken.extend_from_slice(&buf[..n]);
         }
-        assert!(out.stream(&line, &queued, most).unwrap());
-        let lines = taken
-            .split(|b| *b == b'\n')
-            .filter(|l| !l.is_empty())
-            .count();
-        assert!(lines >= sent, "{lines} lines written of {sent} sent");
+        assert!(out.stream(audio(), &queued, most).unwrap());
+        let mut cursor = taken.as_slice();
+        let mut decoded = 0;
+        while let Ok(Some(_)) = receive(&mut cursor, LINE_BYTES, None).await {
+            decoded += 1;
+        }
+        assert!(decoded >= sent, "{decoded} frames written of {sent} sent");
     }
 
     #[tokio::test]
@@ -4055,9 +4521,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lent_voice_runs_the_helper_and_carries_its_frames_both_ways() {
-        use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
-        let b64 = base64::engine::general_purpose::STANDARD;
         let dir = std::env::temp_dir().join(format!("sl-{}", &nonce()[..8]));
         private(&dir).unwrap();
         // A helper that says back what it hears, and keeps what it was
@@ -4079,10 +4543,14 @@ mod tests {
             let payload = json!({"name": "lead", "microphone": "USB Mic"});
             voice::lend_with(&program, 4, &payload, down, &out).await
         });
-        to.send(json!({"id": 4, "audio": b64.encode([1, 2, 3])}))
-            .unwrap();
-        let line = up.recv().await.unwrap().unwrap().0;
-        assert_eq!(line, json!({"id": 4, "audio": b64.encode([1, 2, 3])}));
+        to.send(Message::with_bin(
+            json!({"id": 4, "audio": true}),
+            vec![1, 2, 3],
+        ))
+        .unwrap();
+        let msg = up.recv().await.unwrap().unwrap().0;
+        assert_eq!(msg.value, json!({"id": 4, "audio": true}));
+        assert_eq!(msg.bin, [1, 2, 3]);
         assert_eq!(
             std::fs::read_to_string(dir.join("sonny-voice.name")).unwrap(),
             "lead|USB Mic|"
@@ -4098,7 +4566,8 @@ mod tests {
     async fn local_input_admission_does_not_start_the_remote_ack_deadline() {
         let mut lab = Lab::new(true);
         let slots = LOCAL_CALLS.acquire_many(BULK_BYTES as u32).await.unwrap();
-        let call = lab.call(Value::String("x".repeat(SMALL)));
+        let blob = incompressible(SMALL + 1024, 0xabcd_ef01_2345_6789);
+        let call = lab.call_msg(Message::with_bin(json!({"file": true}), blob));
         tokio::time::timeout(ACK, async {
             while lab.waiting.lock().unwrap().is_empty() {
                 tokio::task::yield_now().await;
@@ -4110,11 +4579,11 @@ mod tests {
         assert!(!call.is_finished());
         drop(slots);
         let (sent, _slot) = lab.machine.recv().await.unwrap().unwrap();
-        let id = sent["id"].as_u64().unwrap();
+        let id = sent.value["id"].as_u64().unwrap();
         lab.waiting.lock().unwrap()[&id]
-            .send((done(Ok(json!("ok"))), None))
+            .send(RelayFrame::json(done(Ok(Message::json(json!("ok")))).value))
             .unwrap();
-        assert_eq!(call.await.unwrap().unwrap(), "ok");
+        assert_eq!(call.await.unwrap().unwrap().value, "ok");
     }
 
     #[tokio::test]
@@ -4122,7 +4591,7 @@ mod tests {
         let mut lab = Lab::new(true);
         let call = lab.call(json!({}));
         let sent = lab.machine.recv().await.unwrap().unwrap().0;
-        assert_eq!(sent["id"], 1);
+        assert_eq!(sent.value["id"], 1);
         let started = Instant::now();
         let (code, detail) = ended_by(call).await;
         assert_eq!(code, "tool_outcome_unknown", "{detail}");
@@ -4130,12 +4599,12 @@ mod tests {
         assert!(started.elapsed() < ACK + Duration::from_secs(2));
         // Should it reach the machine yet, it is not to run.
         let cancel = lab.machine.recv().await.unwrap().unwrap().0;
-        assert_eq!(cancel, json!({"id": 1, "cancel": true}));
+        assert_eq!(cancel.value, json!({"id": 1, "cancel": true}));
     }
 
     #[tokio::test]
     async fn a_link_gone_before_the_call_is_sent_is_not_connected_and_after_unknown() {
-        // A long call waits for room behind other long lines: never written.
+        // A long call waits for room behind other long frames: never written.
         let lab = Lab::new(true);
         let full = lab.out.room.clone().acquire_many_owned(QUEUED_BYTES as u32);
         let _full = full.await.unwrap();
@@ -4161,7 +4630,7 @@ mod tests {
         let call = lab.call(json!({}));
         lab.machine.recv().await.unwrap().unwrap();
         let to = lab.waiting.lock().unwrap().get(&1).cloned().unwrap();
-        to.send((json!({"ack": true}), None)).unwrap();
+        to.send(RelayFrame::json(json!({"ack": true}))).unwrap();
         // Long past `ACK`: a machine that took the call is waited for.
         tokio::time::sleep(ACK + Duration::from_secs(1)).await;
         assert!(!call.is_finished());
@@ -4182,14 +4651,212 @@ mod tests {
 
     #[tokio::test]
     async fn a_line_too_long_is_refused_and_one_at_its_end_is_none() {
-        let mut short: &[u8] = b"{\"a\":1}\n";
+        let short_bytes = codec::encode_control(&json!({"a": 1})).to_bytes();
+        let mut short = short_bytes.as_slice();
         assert_eq!(
             line(&mut short, 100, None).await.unwrap(),
             Some(json!({"a": 1}))
         );
         assert_eq!(line(&mut short, 100, None).await.unwrap(), None);
-        let mut long: &[u8] = b"{\"a\":\"0123456789\"}\n";
+        let long_bytes = codec::encode_control(&json!({"a": "0123456789"})).to_bytes();
+        let mut long = long_bytes.as_slice();
         assert!(line(&mut long, 8, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wire_bytes_shrink_on_text_png_and_voice_payloads() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+
+        // 1. Compressible text/code `open`/`file` transfer shrinks by >65%.
+        let code = r#"
+pub async fn handle_request(req: Request, state: &AppState) -> Result<Response, Error> {
+    let user = state.authenticate(&req).await?;
+    let items = state.store.list_items(&user.id, req.limit).await?;
+    Ok(Response::json(items))
+}
+"#
+        .repeat(400); // ~96 KiB of realistic Rust source
+        let v1_open = serde_json::to_vec(
+            &json!({"call": {"tool": "open", "payload": {"file": {"name": "handler.txt", "data": b64.encode(code.as_bytes())}}}}),
+        )
+        .unwrap()
+        .len()
+            + 1;
+        let (v2_open, _) = socket_frame(
+            Payload::Owned(Message::with_bin(
+                json!({"call": {"tool": "open", "payload": {"file": {"name": "handler.txt"}}}}),
+                code.as_bytes().to_vec(),
+            )),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(v2_open.flags(), codec::FLAG_BINARY_ZSTD);
+        let text_saving = 1.0 - (v2_open.wire_len() as f64 / v1_open as f64);
+        assert!(
+            text_saving > 0.65,
+            "expected >65% wire reduction on text/code open, got {:.1}% (v1={}, v2={})",
+            text_saving * 100.0,
+            v1_open,
+            v2_open.wire_len()
+        );
+        // Round-trip verify.
+        let bytes = v2_open.to_bytes();
+        let decoded = receive(&mut bytes.as_slice(), LINE_BYTES, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(decoded.bin, code.as_bytes());
+
+        // 2. Already-compressed PNG `file` transfer shrinks by >=24% (base64
+        // eliminated, no double-compression bloat).
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&incompressible(128 << 10, 0x55aa_1234_9876_fedc));
+        let v1_file = serde_json::to_vec(&json!({"done": {"output": {"data": b64.encode(&png)}}}))
+            .unwrap()
+            .len()
+            + 1;
+        let (v2_file, _) = socket_frame(
+            Payload::Owned(done(Ok(Message::with_bin(
+                json!({"file": true}),
+                png.clone(),
+            )))),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(v2_file.flags(), codec::FLAG_BINARY);
+        let png_saving = 1.0 - (v2_file.wire_len() as f64 / v1_file as f64);
+        assert!(
+            png_saving >= 0.24,
+            "expected >=24% wire reduction on PNG file, got {:.1}% (v1={}, v2={})",
+            png_saving * 100.0,
+            v1_file,
+            v2_file.wire_len()
+        );
+        let bytes = v2_file.to_bytes();
+        let decoded = receive(&mut bytes.as_slice(), LINE_BYTES, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(decoded.bin, png);
+
+        // 3. Remote voice PCM frame shrinks by >=23.5% (base64 eliminated:
+        // 1388 B -> 1055 B = 24.0% on incompressible 32 ms PCM).
+        let mut pcm = Vec::with_capacity(1 + 1024);
+        pcm.push(1u8); // SOUND kind byte
+        for i in 0..512i32 {
+            // Smooth 440 Hz-like 16-bit PCM waveform (512 samples = 32 ms @ 16 kHz).
+            let sample = (((i as f64) * 0.17).sin() * 12_000.0) as i16;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        let v1_voice = serde_json::to_vec(&json!({"id": 1, "audio": b64.encode(&pcm)}))
+            .unwrap()
+            .len()
+            + 1;
+        let v2_voice = codec::encode_inline(Message::with_bin(
+            json!({"id": 1, "audio": true}),
+            pcm.clone(),
+        ))
+        .unwrap();
+        let voice_saving = 1.0 - (v2_voice.wire_len() as f64 / v1_voice as f64);
+        assert!(
+            voice_saving >= 0.235,
+            "expected >=23.5% wire reduction on voice frame, got {:.1}% (v1={}, v2={})",
+            voice_saving * 100.0,
+            v1_voice,
+            v2_voice.wire_len()
+        );
+        let bytes = v2_voice.to_bytes();
+        let decoded = receive(&mut bytes.as_slice(), LINE_BYTES, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(decoded.value, json!({"id": 1, "audio": true}));
+        assert_eq!(decoded.bin, pcm);
+    }
+
+    #[tokio::test]
+    async fn malformed_and_oversized_frames_and_zstd_bombs_are_rejected() {
+        // Unknown flags byte.
+        let bad_flags = [0x09u8, 0, 0, 0, 2, b'{', b'}'];
+        assert!(
+            receive(&mut bad_flags.as_slice(), 1024, None)
+                .await
+                .is_err()
+        );
+
+        // Truncated binary frame header (len < 4).
+        let trunc_bin = [codec::FLAG_BINARY, 0, 0, 0, 2, 0, 0];
+        assert!(
+            receive(&mut trunc_bin.as_slice(), 1024, None)
+                .await
+                .is_err()
+        );
+
+        // Binary meta_len > payload length.
+        let bad_meta_len = [codec::FLAG_BINARY, 0, 0, 0, 6, 0, 0, 0, 99, b'{', b'}'];
+        assert!(
+            receive(&mut bad_meta_len.as_slice(), 1024, None)
+                .await
+                .is_err()
+        );
+
+        // Empty compressed JSON / empty compressed attachment.
+        let empty_zstd_json = [codec::FLAG_JSON_ZSTD, 0, 0, 0, 0];
+        assert!(
+            receive(&mut empty_zstd_json.as_slice(), 1024, None)
+                .await
+                .is_err()
+        );
+        let empty_zstd_bin = [codec::FLAG_BINARY_ZSTD, 0, 0, 0, 6, 0, 0, 0, 2, b'{', b'}'];
+        assert!(
+            receive(&mut empty_zstd_bin.as_slice(), 1024, None)
+                .await
+                .is_err()
+        );
+
+        // Corrupt zstd stream.
+        let corrupt_zstd = [codec::FLAG_JSON_ZSTD, 0, 0, 0, 4, 0xde, 0xad, 0xbe, 0xef];
+        assert!(
+            receive(&mut corrupt_zstd.as_slice(), 1024, None)
+                .await
+                .is_err()
+        );
+
+        // Zstd decompression bomb on FLAG_JSON_ZSTD: small wire payload, huge decompressed.
+        let huge_json = format!("\"{}\"", "a".repeat(256 << 10));
+        let bomb_json = zstd::bulk::compress(huge_json.as_bytes(), 3).unwrap();
+        assert!(bomb_json.len() < 1024);
+        let mut frame = Vec::with_capacity(codec::HEADER_BYTES + bomb_json.len());
+        frame.push(codec::FLAG_JSON_ZSTD);
+        frame.extend_from_slice(&(bomb_json.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&bomb_json);
+        assert!(
+            receive(&mut frame.as_slice(), 32 << 10, None)
+                .await
+                .is_err()
+        );
+
+        // Zstd decompression bomb on FLAG_BINARY_ZSTD.
+        let bomb_bin = zstd::bulk::compress(&vec![0u8; 256 << 10], 3).unwrap();
+        let meta = br#"{"file":true}"#;
+        let payload_len = codec::META_LEN_BYTES + meta.len() + bomb_bin.len();
+        let mut frame = Vec::with_capacity(codec::HEADER_BYTES + payload_len);
+        frame.push(codec::FLAG_BINARY_ZSTD);
+        frame.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        frame.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        frame.extend_from_slice(meta);
+        frame.extend_from_slice(&bomb_bin);
+        assert!(
+            receive(&mut frame.as_slice(), 32 << 10, None)
+                .await
+                .is_err()
+        );
     }
 
     fn built(version: &str, commit: Option<&str>, installed: &str) -> Value {

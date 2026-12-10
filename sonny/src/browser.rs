@@ -687,50 +687,48 @@ fn carried_file(path: &str) -> Result<PathBuf, String> {
 }
 
 /// The most bytes of files one call over a link carries back: with its
-/// pictures, as base64, they fit in the longest line a link reads.
+/// pictures and metadata, they fit in the longest frame a link reads.
 const CARRIED_BYTES: usize = 30 << 20;
 
 /// The files `uploads` names, as [`checked`] found them in `reach`, read
 /// on the agent's machine to go with a call over a link: each once, as
-/// `{"path", "name", "data"}`, up to [`CARRIED_BYTES`] together. What was
-/// opened is judged, not the path, so a link put in the way since the
+/// `{"path", "name", "offset", "len"}` with raw bytes concatenated into
+/// the frame's binary attachment, up to [`CARRIED_BYTES`] together. What
+/// was opened is judged, not the path, so a link put in the way since the
 /// check leads nowhere a confined agent's browser would not read here: it
 /// is a file, not in a folder kept from agents, and inside the agent's.
 fn sent_uploads(
     uploads: &[(String, String)],
     reach: &Reach,
     hidden: &[PathBuf],
-) -> Result<Vec<Value>, String> {
-    use base64::Engine;
+) -> Result<(Vec<Value>, Vec<u8>), String> {
     use std::io::Read;
     let mut sent: Vec<Value> = Vec::new();
-    let mut sent_bytes = 0;
+    let mut bin: Vec<u8> = Vec::new();
     for (path, file) in uploads {
         if sent.iter().any(|part| part["path"] == path.as_str()) {
             continue;
         }
         let opened = opened_input(path, file, reach, hidden)?;
         // Never more read than the call may still carry, and one byte.
-        let room = CARRIED_BYTES - sent_bytes;
-        let mut bytes = Vec::new();
-        (opened.take(room as u64 + 1).read_to_end(&mut bytes))
+        let room = CARRIED_BYTES - bin.len();
+        let offset = bin.len();
+        let read = opened
+            .take(room as u64 + 1)
+            .read_to_end(&mut bin)
             .map_err(|e| format!("{path}: {e}"))?;
-        if bytes.len() > room {
+        if read > room {
             return Err(format!(
                 "{path}: a call carries {} MB of files to upload at most",
                 CARRIED_BYTES >> 20
             ));
         }
-        sent_bytes += bytes.len();
         let name = (Path::new(file).file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let mut part = json!({"path": path, "name": name});
-        part["data"] = Value::String(data);
-        sent.push(part);
+        sent.push(json!({"path": path, "name": name, "offset": offset, "len": read}));
     }
-    Ok(sent)
+    Ok((sent, bin))
 }
 
 /// `file`, what the agent named `path`, as [`checked`] found it in
@@ -874,12 +872,29 @@ fn staged_file(
     }
 }
 
+/// Extract the raw byte slice referenced by `part["offset"]` and
+/// `part["len"]` from a binary frame attachment.
+fn bin_slice<'a>(part: &Value, bin: &'a [u8]) -> Result<&'a [u8], String> {
+    let offset = part["offset"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| "missing binary offset".to_owned())?;
+    let len = part["len"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| "missing binary length".to_owned())?;
+    let end = offset
+        .checked_add(len)
+        .filter(|&end| end <= bin.len())
+        .ok_or_else(|| "binary attachment slice out of bounds".to_owned())?;
+    Ok(&bin[offset..end])
+}
+
 /// The files another machine's agent sent with a call for its `upload`s
 /// ([`sent_uploads`]), each written here to a folder of Sonny's own,
 /// under the name it has there, which the page is given with it: each as
 /// the agent's commands name it, with the file that holds it.
-fn stage_uploads(sent: &Value) -> Result<Vec<(String, PathBuf)>, String> {
-    use base64::Engine;
+fn stage_uploads(sent: &Value, bin: &[u8]) -> Result<Vec<(String, PathBuf)>, String> {
     use std::io::Write;
     let mut staged: Vec<(String, PathBuf)> = Vec::new();
     let staging = (|| {
@@ -890,10 +905,8 @@ fn stage_uploads(sent: &Value) -> Result<Vec<(String, PathBuf)>, String> {
             if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
                 return Err(format!("{path}: {name:?} is not a file's name"));
             }
-            let bytes = (base64::engine::general_purpose::STANDARD)
-                .decode(part["data"].as_str().unwrap_or_default())
-                .map_err(|e| format!("{path}: {e}"))?;
-            let file = staged_file(path, name, |opened| opened.write_all(&bytes))?;
+            let bytes = bin_slice(part, bin).map_err(|e| format!("{path}: {e}"))?;
+            let file = staged_file(path, name, |opened| opened.write_all(bytes))?;
             staged.push((path.to_owned(), file));
         }
         Ok(())
@@ -1963,14 +1976,14 @@ pub async fn answer(
             Ok(allowed) => allowed,
             Err(why) => return Ok(Value::String(why)),
         };
-        let (sent, slot) = if uploads.is_empty() {
-            (Vec::new(), None)
+        let (sent, bin, slot) = if uploads.is_empty() {
+            (Vec::new(), Vec::new(), None)
         } else {
             let slot = crate::link::output_slot().await;
             let reach = reach.clone();
             let read = tokio::task::spawn_blocking(move || {
                 sent_uploads(&uploads, &reach, &agent_client::hidden::known())
-                    .map(|sent| (sent, Some(slot)))
+                    .map(|(sent, bin)| (sent, bin, Some(slot)))
             })
             .await
             .map_err(|e| e.to_string())
@@ -1987,9 +2000,9 @@ pub async fn answer(
         };
         let mut lent = json!({"commands": lines, "bot": call["bot"], "bot_id": record["bot_id"],
             "store": client.store().unwrap_or_default(), "carry": true});
-        // Moved in, not copied: `json!` would copy its bytes on this thread.
         lent["uploads"] = Value::Array(sent);
-        let answer = crate::link::call_admitted(machine, NAME, lent, Some(&steps), slot).await;
+        let msg = crate::link::Message::with_bin(lent, bin);
+        let answer = crate::link::call_admitted(machine, NAME, msg, Some(&steps), slot).await;
         if let Some(step) = allowed {
             steps.ran(step, answer.is_err()).await;
         }
@@ -2031,15 +2044,18 @@ pub async fn answer(
     let owner = crate::side_copy(&record).unwrap_or(bot);
     Ok(drive(&lines, &reach, &session, owner, Browser::Own, &steps)
         .await?
-        .0)
+        .0
+        .value)
 }
 
 /// Answer a `browser` call the agent `bot` of the machine `from` made over
 /// a link: its commands run here, as for an agent with no folder here, in
 /// a browser started from `profile`, with that agent's gate asked what
 /// agent-browser confirms.
+#[allow(clippy::too_many_arguments)]
 pub async fn lent(
     payload: &mut Value,
+    bin: Vec<u8>,
     key: &str,
     from: &str,
     profile: &str,
@@ -2076,7 +2092,7 @@ pub async fn lent(
         let (uploads, session) = (payload["uploads"].take(), session.clone());
         move || {
             let _slot = slot;
-            let staged = stage_uploads(&uploads)?;
+            let staged = stage_uploads(&uploads, &bin)?;
             hold_uploads(&session, &staged);
             Ok(staged)
         }
@@ -3233,7 +3249,7 @@ async fn drive(
     // allow first, as a command of its that would reach it is.
     let allowed = match offline(reach, lines, steps).await {
         Ok(step) => step,
-        Err(why) => return Ok((Value::String(why), None)),
+        Err(why) => return Ok((crate::link::Message::json(Value::String(why)), None)),
     };
     // A link's Chrome, found or started under the session's lock, as the
     // session takes a tab in it, so its own close in another call never
@@ -3488,23 +3504,23 @@ async fn drive(
     }
     let text = text.trim_end().to_owned();
     if parts.is_empty() {
-        return Ok((Value::String(text), None));
+        return Ok((crate::link::Message::json(Value::String(text)), None));
     }
     if !text.is_empty() {
         parts.push(json!({"type": "text", "text": text}));
     }
-    // Over a link, the whole answer is one line of it: past the longest
-    // line, the other end would drop the link, not land the files.
+    // Over a link, the whole answer is one frame of it: past the longest
+    // frame, the other end would drop the link, not land the files.
     if saves.0.is_empty() {
-        return Ok((Value::Array(parts), None));
+        return Ok((crate::link::Message::json(Value::Array(parts)), None));
     }
     // The commands and their gates are finished. The saved files stay on
     // disk until there is room to materialize this reply.
     drop(policy);
     let slot = crate::link::output_slot().await;
     tokio::task::spawn_blocking(move || {
-        saves.fill(&mut parts);
-        fitted(parts, ANSWER_BYTES).map(|value| (value, Some(slot)))
+        let files = saves.fill(&mut parts);
+        fitted(parts, files, ANSWER_BYTES).map(|msg| (msg, Some(slot)))
     })
     .await
     .map_err(|e| ("browser_refused", e.to_string()))?
@@ -3515,10 +3531,10 @@ async fn drive(
 struct PendingSaves(Vec<(usize, String, PathBuf)>);
 
 impl PendingSaves {
-    fn fill(mut self, parts: &mut [Value]) {
-        use base64::Engine;
+    fn fill(mut self, parts: &mut [Value]) -> Vec<(usize, String, Vec<u8>)> {
         use std::io::Read;
         let mut room = CARRIED_BYTES;
+        let mut files = Vec::new();
         for (index, path, file) in self.0.drain(..) {
             let mut bytes = Vec::new();
             let read = std::fs::File::open(&file)
@@ -3527,10 +3543,7 @@ impl PendingSaves {
             let why = match read {
                 Ok(n) if n <= room => {
                     room -= n;
-                    let mut part = json!({"type": "file", "path": path});
-                    part["data"] =
-                        Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
-                    parts[index] = part;
+                    files.push((index, path, bytes));
                     continue;
                 }
                 Ok(_) => format!("a call carries back {} MB at most", CARRIED_BYTES >> 20),
@@ -3538,6 +3551,7 @@ impl PendingSaves {
             };
             parts[index] = json!({"type":"text", "text":format!("{path}: not saved: {why}")});
         }
+        files
     }
 }
 
@@ -3558,31 +3572,37 @@ impl Drop for PendingSaves {
 /// what carries it.
 const ANSWER_BYTES: usize = crate::link::LINE_BYTES - (64 << 10);
 
-/// `parts`, an answer carrying files back over a link, within `most`
-/// bytes as JSON: the last files it carries left out until it fits, each
-/// said not saved.
-fn fitted(mut parts: Vec<Value>, most: usize) -> Result<Value, &'static str> {
-    // Count metadata and text once. File and image data are Sonny's own
-    // standard base64 strings: each byte adds one unescaped JSON byte.
-    let mut files = Vec::new();
+/// `parts` plus raw saved `files`, an answer carrying files back over a
+/// link, within `most` bytes (JSON metadata + raw binary attachment): the
+/// last files it carries are left out until it fits, each said not saved.
+fn fitted(
+    mut parts: Vec<Value>,
+    saved: Vec<(usize, String, Vec<u8>)>,
+    most: usize,
+) -> Result<crate::link::Message, &'static str> {
+    // Assign each saved file its offset in the concatenated binary attachment.
+    // Because omitted files are always dropped from the end, earlier offsets
+    // stay exact without recomputing metadata.
+    let mut offset = 0usize;
+    let mut files = Vec::with_capacity(saved.len());
+    for (index, path, bytes) in saved {
+        let len = bytes.len();
+        parts[index] = json!({"type": "file", "path": path, "offset": offset, "len": len});
+        offset += len;
+        files.push((index, bytes, 0usize));
+    }
     let mut size = 1; // '['; each part's byte below pays for its comma or ']'.
-    for (index, part) in parts.iter_mut().enumerate() {
-        let data = part
-            .get_mut("data")
-            .map(|field| std::mem::replace(field, Value::String(String::new())));
-        let mut bytes = json_bytes(part) + 1;
-        if let Some(data) = data {
-            bytes += data.as_str().expect("browser part has base64 data").len();
-            part["data"] = data;
-        }
+    for (index, part) in parts.iter().enumerate() {
+        let bytes = json_bytes(part) + 1;
         size += bytes;
-        if part["type"] == "file" {
-            files.push((index, bytes));
+        if let Some(entry) = files.iter_mut().find(|(i, _, _)| *i == index) {
+            entry.2 = bytes + entry.1.len();
+            size += entry.1.len();
         }
     }
     let mut omitted = Vec::new();
     while size > most {
-        let (index, bytes) = files
+        let (index, _raw, bytes) = files
             .pop()
             .ok_or("browser answer and its omitted-file notices exceed the link limit")?;
         let part = parts[index].take();
@@ -3607,7 +3627,12 @@ fn fitted(mut parts: Vec<Value>, most: usize) -> Result<Value, &'static str> {
         part["text"] = Value::String(omitted.join("\n"));
         parts.push(part);
     }
-    Ok(Value::Array(parts))
+    let total_bin: usize = files.iter().map(|(_, bytes, _)| bytes.len()).sum();
+    let mut bin = Vec::with_capacity(total_bin);
+    for (_, bytes, _) in files {
+        bin.extend_from_slice(&bytes);
+    }
+    Ok(crate::link::Message::with_bin(Value::Array(parts), bin))
 }
 
 fn json_bytes(value: &impl serde::Serialize) -> usize {
@@ -3659,9 +3684,14 @@ fn carried(session: &str, command: &Checked, ok: bool) -> Vec<(String, PathBuf)>
 /// `answer`, from another machine, with the files it carried back written
 /// where this agent named them, as far as its own reach lets it write
 /// them, and taken out of it: what it says, as a call here would.
-async fn landed(answer: Value, reach: &Reach, slot: Option<crate::link::BulkSlot>) -> Value {
-    let Value::Array(parts) = answer else {
-        return answer;
+async fn landed(
+    answer: crate::link::Message,
+    reach: &Reach,
+    slot: Option<crate::link::BulkSlot>,
+) -> Value {
+    let crate::link::Message { value, bin } = answer;
+    let Value::Array(parts) = value else {
+        return value;
     };
     if !parts.iter().any(|part| part["type"] == "file") {
         return Value::Array(parts);
@@ -3677,10 +3707,11 @@ async fn landed(answer: Value, reach: &Reach, slot: Option<crate::link::BulkSlot
                 continue;
             }
             let path = part["path"].as_str().unwrap_or_default();
-            if let Err(e) = reach
-                .output(path)
-                .and_then(|file| land(&reach, &file, &part["data"]))
-            {
+            if let Err(e) = bin_slice(&part, &bin).and_then(|bytes| {
+                reach
+                    .output(path)
+                    .and_then(|file| land(&reach, &file, bytes))
+            }) {
                 unsaved.push(format!("{path}: not saved: {e}"));
             }
         }
@@ -3702,16 +3733,12 @@ async fn landed(answer: Value, reach: &Reach, slot: Option<crate::link::BulkSlot
         .unwrap_or_else(|e| Value::String(format!("the files saved were not written: {e}")))
 }
 
-/// The base64 `data` written to `file`, a path in one of `reach`'s
-/// folders, as [`opened`] opens it.
-fn land(reach: &Reach, file: &str, data: &Value) -> Result<(), String> {
-    use base64::Engine;
+/// Raw `bytes` written to `file`, a path in one of `reach`'s folders, as
+/// [`opened`] opens it.
+fn land(reach: &Reach, file: &str, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    let bytes = (base64::engine::general_purpose::STANDARD
-        .decode(data.as_str().unwrap_or_default()))
-    .map_err(|e| e.to_string())?;
     opened(reach, file)?
-        .write_all(&bytes)
+        .write_all(bytes)
         .map_err(|e| e.to_string())
 }
 
@@ -4193,23 +4220,31 @@ mod tests {
 
     #[test]
     fn an_answer_over_a_link_leaves_out_the_files_that_would_not_fit() {
-        let file = |path: &str, size: usize| json!({"type": "file", "path": path, "data": "x".repeat(size)});
         let text = json!({"type": "text", "text": "✓ saved"});
-        let parts = vec![text.clone(), file("a.pdf", 600), file("b.pdf", 600)];
-        let fitted = fitted(parts.clone(), 1_000).unwrap();
-        let fitted = fitted.as_array().unwrap();
-        assert_eq!(fitted[0], text);
-        assert_eq!(fitted[1]["path"], "a.pdf");
-        assert_eq!(fitted.len(), 3);
+        let parts = vec![text.clone(), Value::Null, Value::Null];
+        let files = vec![
+            (1, "a.pdf".into(), vec![b'x'; 600]),
+            (2, "b.pdf".into(), vec![b'y'; 600]),
+        ];
+        let msg = fitted(parts.clone(), files.clone(), 1_000).unwrap();
+        let kept = msg.value.as_array().unwrap();
+        assert_eq!(kept[0], text);
+        assert_eq!(kept[1]["path"], "a.pdf");
+        assert_eq!(kept[1]["offset"], 0);
+        assert_eq!(kept[1]["len"], 600);
+        assert_eq!(msg.bin, vec![b'x'; 600]);
+        assert_eq!(kept.len(), 3);
         assert!(
-            fitted[2]["text"]
+            kept[2]["text"]
                 .as_str()
                 .unwrap()
                 .starts_with("b.pdf: not saved")
         );
-        assert!(serde_json::to_vec(fitted).unwrap().len() <= 1_000);
+        assert!(serde_json::to_vec(kept).unwrap().len() + msg.bin.len() <= 1_000);
         // One that fits stays whole.
-        assert_eq!(fitted_all(parts.clone()), Value::Array(parts));
+        let whole = fitted_all(parts, files);
+        assert_eq!(whole.value.as_array().unwrap().len(), 3);
+        assert_eq!(whole.bin.len(), 1_200);
     }
 
     #[test]
@@ -4222,18 +4257,21 @@ mod tests {
             json!({"type":"text","text":"between"}),
             Value::Null,
         ];
-        PendingSaves(vec![
+        let files = PendingSaves(vec![
             (0, "a.pdf".into(), file.clone()),
             (2, "b.pdf".into(), dir.join("missing")),
         ])
         .fill(&mut parts);
+        assert_eq!(files, vec![(0, "a.pdf".into(), b"a".to_vec())]);
+        let msg = fitted(parts, files, ANSWER_BYTES).unwrap();
         assert_eq!(
-            parts[0],
-            json!({"type":"file","path":"a.pdf","data":"YQ=="})
+            msg.value[0],
+            json!({"type":"file","path":"a.pdf","offset":0,"len":1})
         );
-        assert_eq!(parts[1]["text"], "between");
+        assert_eq!(msg.bin, b"a");
+        assert_eq!(msg.value[1]["text"], "between");
         assert!(
-            parts[2]["text"]
+            msg.value[2]["text"]
                 .as_str()
                 .unwrap()
                 .starts_with("b.pdf: not saved:")
@@ -4243,22 +4281,24 @@ mod tests {
     }
 
     #[test]
-    fn omitted_file_names_and_base64_padding_count_toward_the_link_limit() {
+    fn omitted_file_names_and_binary_lengths_count_toward_the_link_limit() {
+        let parts = vec![Value::Null; 3];
         let files: Vec<_> = (0..3)
-            .map(
-                |n| json!({"type":"file", "path": format!("file{n}\""), "data":"YQ==".repeat(100)}),
-            )
+            .map(|n| (n, format!("file{n}\""), vec![b'a'; 300]))
             .collect();
-        let answer = fitted(files.clone(), 700).unwrap();
-        let bytes = serde_json::to_vec(&answer).unwrap().len();
-        assert_eq!(answer.as_array().unwrap().len(), 2);
-        assert_eq!(fitted(files.clone(), bytes).unwrap(), answer);
-        assert_ne!(fitted(files.clone(), bytes - 1).unwrap(), answer);
-        assert!(fitted(files, 10).is_err());
+        let answer = fitted(parts.clone(), files.clone(), 600).unwrap();
+        let bytes = serde_json::to_vec(&answer.value).unwrap().len() + answer.bin.len();
+        assert_eq!(answer.value.as_array().unwrap().len(), 2);
+        assert_eq!(fitted(parts.clone(), files.clone(), bytes).unwrap(), answer);
+        assert_ne!(
+            fitted(parts.clone(), files.clone(), bytes - 1).unwrap(),
+            answer
+        );
+        assert!(fitted(parts, files, 10).is_err());
     }
 
-    fn fitted_all(parts: Vec<Value>) -> Value {
-        fitted(parts, ANSWER_BYTES).unwrap()
+    fn fitted_all(parts: Vec<Value>, files: Vec<(usize, String, Vec<u8>)>) -> crate::link::Message {
+        fitted(parts, files, ANSWER_BYTES).unwrap()
     }
 
     #[test]
@@ -4627,13 +4667,14 @@ mod tests {
             assert!(!staged.exists());
         }
         assert!(!Path::new("/etc/sonny-y").exists());
-        use base64::Engine;
-        let data = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
-        let answer = json!([
-            {"type": "text", "text": "✓ Screenshot saved to shots/page.png"},
-            {"type": "file", "path": "shots/page.png", "data": data("png")},
-            {"type": "file", "path": "/etc/sonny-x", "data": data("no")},
-        ]);
+        let answer = crate::link::Message::with_bin(
+            json!([
+                {"type": "text", "text": "✓ Screenshot saved to shots/page.png"},
+                {"type": "file", "path": "shots/page.png", "offset": 0, "len": 3},
+                {"type": "file", "path": "/etc/sonny-x", "offset": 3, "len": 2},
+            ]),
+            b"pngno".to_vec(),
+        );
         let said = tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(landed(answer, &writer, None));
@@ -4650,14 +4691,7 @@ mod tests {
         assert!(said.contains("/etc/sonny-x: not saved"), "{said}");
         // Never through a link put in a file's place.
         std::os::unix::fs::symlink("/etc/passwd", real.join("trap.png")).unwrap();
-        assert!(
-            land(
-                &writer,
-                &real.join("trap.png").to_string_lossy(),
-                &json!(data("x"))
-            )
-            .is_err()
-        );
+        assert!(land(&writer, &real.join("trap.png").to_string_lossy(), b"x").is_err());
         // Nor through a folder swapped for a link after the check: the
         // write follows no link out of the agent's folder.
         let outside = scratch("land-outside");
@@ -4666,14 +4700,14 @@ mod tests {
         let deeper = writer.output("swapped/deeper/sonny-z").unwrap();
         std::fs::remove_dir(real.join("swapped")).unwrap();
         std::os::unix::fs::symlink(&outside, real.join("swapped")).unwrap();
-        assert!(land(&writer, &file, &json!(data("x"))).is_err());
+        assert!(land(&writer, &file, b"x").is_err());
         assert!(!outside.join("sonny-z").exists());
         // Nor a folder made on the way through one.
-        assert!(land(&writer, &deeper, &json!(data("x"))).is_err());
+        assert!(land(&writer, &deeper, b"x").is_err());
         assert!(!outside.join("deeper").exists());
         // A folder made on the way, where none was, is made inside.
         let file = writer.output("made/deeper/kept.png").unwrap();
-        land(&writer, &file, &json!(data("kept"))).unwrap();
+        land(&writer, &file, b"kept").unwrap();
         assert_eq!(
             std::fs::read_to_string(real.join("made/deeper/kept.png")).unwrap(),
             "kept"
@@ -4681,14 +4715,15 @@ mod tests {
         // One that runs unconfined writes anywhere, its folder made.
         let anywhere = Reach::of(&json!({"workspace": real, "settings": {}}));
         let file = outside.join("free/page.png").to_string_lossy().into_owned();
-        land(&anywhere, &file, &json!(data("free"))).unwrap();
+        land(&anywhere, &file, b"free").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "free");
         // A picture shown stays as it came.
         let shown = json!([{"type": "image", "data": "x"}]);
-        let kept =
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(landed(shown.clone(), &writer, None));
+        let kept = tokio::runtime::Runtime::new().unwrap().block_on(landed(
+            crate::link::Message::json(shown.clone()),
+            &writer,
+            None,
+        ));
         assert_eq!(kept, shown);
     }
 
@@ -4705,13 +4740,16 @@ mod tests {
         // On the agent's machine: checked against its own folder, and read
         // there to go with the call, once however often it is named.
         let command = checked("upload @e1 report.pdf report.pdf", &agent).unwrap();
-        let sent = sent_uploads(&command.uploads, &agent, &[]).unwrap();
+        let (sent, bin) = sent_uploads(&command.uploads, &agent, &[]).unwrap();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["path"], "report.pdf");
         assert_eq!(sent[0]["name"], "report.pdf");
+        assert_eq!(sent[0]["offset"], 0);
+        assert_eq!(sent[0]["len"], 3);
+        assert_eq!(bin, b"pdf");
         // On the browser's: a file of Sonny's own, by the name it had, is
         // what the browser is handed.
-        let staged = stage_uploads(&Value::Array(sent)).unwrap();
+        let staged = stage_uploads(&Value::Array(sent), &bin).unwrap();
         let [(named, file)] = staged.as_slice() else {
             panic!("{staged:?}");
         };
@@ -4763,9 +4801,12 @@ mod tests {
         std::fs::remove_dir_all(others).unwrap();
         // A name that is a path writes nothing outside its folder.
         for name in ["../x", "a/b", "..", ""] {
-            let part = json!([{"path": "x", "name": name, "data": ""}]);
-            assert!(stage_uploads(&part).is_err(), "{name}");
+            let part = json!([{"path": "x", "name": name, "offset": 0, "len": 0}]);
+            assert!(stage_uploads(&part, &[]).is_err(), "{name}");
         }
+        // Out-of-bounds binary slice is rejected cleanly.
+        let oob = json!([{"path": "x", "name": "ok.txt", "offset": 0, "len": 10}]);
+        assert!(stage_uploads(&oob, b"short").is_err());
         // Outside the agent's folder: refused on its own machine, before
         // anything is sent, a link out of it too.
         std::os::unix::fs::symlink("/etc", real.join("out")).unwrap();
