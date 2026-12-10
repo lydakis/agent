@@ -740,8 +740,9 @@ pub enum Asker<'a> {
     /// Waits in line for a place on its pool's full ramp.
     Waits,
     /// A turn's own call, by bot and turn: on a full ramp it parks, and is
-    /// woken when a place frees.
-    Turn(&'a str, i64),
+    /// woken when a place frees. The count is how many times the call was
+    /// sent before and failed.
+    Turn(&'a str, i64, u32),
     /// A call beside a turn's own (its summary): on a full ramp it gives
     /// up for now rather than wait behind its own turn.
     Beside,
@@ -2012,9 +2013,10 @@ impl Provider {
             output,
         };
         let waiter = match (request.asker, self.transport.wake.get()) {
-            (Asker::Turn(bot, turn), Some(wake)) => Some(pace::Waiter {
+            (Asker::Turn(bot, turn, tries), Some(wake)) => Some(pace::Waiter {
                 bot: bot.to_owned(),
                 turn,
+                tries,
                 wake: wake.clone(),
             }),
             _ => None,

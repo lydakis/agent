@@ -4916,7 +4916,7 @@ impl Turn {
                         // be woken when a place frees; one beside it waits.
                         asker: match accounting.beside {
                             true => Asker::Beside,
-                            false => Asker::Turn(self.bot.as_str(), self.turn),
+                            false => Asker::Turn(self.bot.as_str(), self.turn, attempt),
                         },
                         cache_key: Some(&cache_key),
                         items,
