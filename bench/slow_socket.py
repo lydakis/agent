@@ -65,15 +65,50 @@ class SlowSocket:
                 raise
 
     async def relay(self, reader, writer, up_reader, up_writer):
-        ops = {}
+        import struct
+        from bench.socket_client import _WIRE_MAX_FRAME, _ZSTD_CODEC
 
-        def deliver(line):
+        ops = {}
+        hello_zstd = set()
+        framed = asyncio.Event()
+        zstd_decompress = _ZSTD_CODEC()[1] if _ZSTD_CODEC is not None else None
+
+        def deliver(data):
             # The client may have gone while its reply was held.
             if not writer.is_closing():
                 try:
-                    writer.write(line)
+                    writer.write(data)
                 except (ConnectionError, OSError):
                     pass
+
+        def inspect_request_line(line):
+            try:
+                request = json.loads(line)
+            except ValueError:
+                return
+            if isinstance(request, dict) and 'id' in request:
+                key = json.dumps(request['id'])
+                op = request.get('op')
+                ops[key] = op
+                if op == 'renew_approvals':
+                    self.renewals += 1
+                if op == 'hello' and request.get('wire') == 'zstd':
+                    hello_zstd.add(key)
+
+        async def read_frame(stream):
+            try:
+                header = await stream.readexactly(5)
+            except asyncio.IncompleteReadError:
+                return None
+            flags, length = struct.unpack('>BI', header)
+            if flags not in (0, 1) or length > _WIRE_MAX_FRAME:
+                return None
+            try:
+                payload = await stream.readexactly(length) if length else b''
+            except asyncio.IncompleteReadError:
+                return None
+            raw = payload if flags == 0 else (zstd_decompress(payload, _WIRE_MAX_FRAME) if zstd_decompress else b'')
+            return header + payload, raw
 
         async def upward():
             try:
@@ -83,16 +118,23 @@ class SlowSocket:
             up_writer.close()
 
         async def forward_requests():
-            while line := await reader.readline():
-                try:
-                    request = json.loads(line)
-                except ValueError:
-                    request = {}
-                if isinstance(request, dict) and 'id' in request:
-                    ops[json.dumps(request['id'])] = request.get('op')
-                    if request.get('op') == 'renew_approvals':
-                        self.renewals += 1
+            while not framed.is_set():
+                line = await reader.readline()
+                if not line:
+                    return
+                inspect_request_line(line)
+                upgrading = bool(hello_zstd)
                 up_writer.write(line)
+                await up_writer.drain()
+                if upgrading:
+                    # Wait for the daemon's hello reply to flip framed mode before reading further.
+                    await framed.wait()
+            while (frame := await read_frame(reader)) is not None:
+                wire, raw = frame
+                for line in raw.splitlines():
+                    if line:
+                        inspect_request_line(line)
+                up_writer.write(wire)
                 await up_writer.drain()
 
         async def downward():
@@ -103,16 +145,46 @@ class SlowSocket:
             writer.close()
 
         async def forward_replies():
-            while line := await up_reader.readline():
+            while not framed.is_set():
+                line = await up_reader.readline()
+                if not line:
+                    return
                 try:
                     message = json.loads(line)
                 except ValueError:
                     message = {}
-                op = ops.pop(json.dumps(message['id']), None) if 'id' in message else None
+                key = json.dumps(message['id']) if isinstance(message, dict) and 'id' in message else None
+                op = ops.pop(key, None) if key is not None else None
+                switched = key is not None and key in hello_zstd and 'error' not in message
+                if switched:
+                    hello_zstd.discard(key)
+                    writer.write(line)
+                    await writer.drain()
+                    framed.set()
+                    break
                 if op is not None and op != 'renew_approvals' and self.delay_s:
                     self.loop.call_later(self.delay_s, deliver, line)
                 else:
                     writer.write(line)
+                    await writer.drain()
+            while (frame := await read_frame(up_reader)) is not None:
+                wire, raw = frame
+                delay = False
+                for line in raw.splitlines():
+                    if not line:
+                        continue
+                    try:
+                        message = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(message, dict) and 'id' in message:
+                        op = ops.pop(json.dumps(message['id']), None)
+                        if op is not None and op != 'renew_approvals' and self.delay_s:
+                            delay = True
+                if delay:
+                    self.loop.call_later(self.delay_s, deliver, wire)
+                else:
+                    writer.write(wire)
                     await writer.drain()
 
         async with asyncio.TaskGroup() as group:
