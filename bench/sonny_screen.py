@@ -40,12 +40,63 @@ from types import SimpleNamespace
 
 import pyte
 
+import ctypes
+import ctypes.util
+
 from bench.lookout_scale import Bench, Sampler, cpu_seconds
+
+
+def _load_zstd_decompress():
+    """Return a stateless zstd frame decompressor (bytes -> bytes | None), using
+    stdlib compression.zstd, python-zstandard, or system libzstd via ctypes."""
+    try:
+        from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+        return lambda data: _stdlib_zstd.decompress(data)
+    except ImportError:
+        pass
+    try:
+        import zstandard  # type: ignore[import-not-found]
+        dctx = zstandard.ZstdDecompressor()
+        return lambda data: dctx.decompress(data)
+    except ImportError:
+        pass
+    name = ctypes.util.find_library('zstd')
+    if not name:
+        return None
+    try:
+        lib = ctypes.CDLL(name)
+        lib.ZSTD_getFrameContentSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
+        lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        lib.ZSTD_decompress.restype = ctypes.c_size_t
+        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_isError.restype = ctypes.c_uint
+    except (OSError, AttributeError):
+        return None
+    unknown = (1 << 64) - 1
+    error_val = (1 << 64) - 2
+    limit = 16 << 20
+
+    def decompress(data):
+        sz = lib.ZSTD_getFrameContentSize(data, len(data))
+        if sz in (unknown, error_val) or sz > limit:
+            return None
+        out = ctypes.create_string_buffer(sz)
+        n = lib.ZSTD_decompress(out, sz, data, len(data))
+        if lib.ZSTD_isError(n):
+            return None
+        return out.raw[:n]
+
+    return decompress
+
+
+_ZSTD_DECOMPRESS = _load_zstd_decompress()
 
 
 class Tap:
     """A socket in front of the daemon's that counts what its clients ask
-    for, by op, and the bytes and lines the daemon sends back."""
+    for, by op, and the bytes and lines the daemon sends back. Handles both
+    plain NDJSON and connections that upgrade to framed zstd via `hello`."""
 
     def __init__(self, daemon, path):
         self.daemon, self.path = str(daemon), str(path)
@@ -58,24 +109,81 @@ class Tap:
     def serve(self):
         asyncio.set_event_loop(self.loop)
 
-        async def pipe(reader, writer, upward):
+        async def pipe(reader, writer, upward, state):
             try:
                 while line := await reader.readline():
+                    switched = False
                     if upward:
                         self.sent += len(line)
                         try:
-                            op = json.loads(line).get('op', '?')
+                            msg = json.loads(line)
+                            op = msg.get('op', '?')
                         except ValueError:
-                            op = '?'
+                            msg, op = None, '?'
                         self.ops[op] = self.ops.get(op, 0) + 1
                         if os.environ.get('SS_TAP_LOG'):
                             with open(os.environ['SS_TAP_LOG'], 'a') as log:
                                 log.write(line.decode(errors='replace')[:300])
+                        if isinstance(msg, dict) and msg.get('op') == 'hello' and msg.get('wire') == 'zstd':
+                            state['hello_id'] = msg.get('id')
+                            switched = True
                     else:
                         self.read += len(line)
                         self.lines += 1
+                        hello_id = state.get('hello_id')
+                        if hello_id is not None:
+                            try:
+                                msg = json.loads(line)
+                            except ValueError:
+                                msg = None
+                            if isinstance(msg, dict) and msg.get('id') == hello_id and 'error' not in msg:
+                                switched = True
                     writer.write(line)
                     await writer.drain()
+                    if switched:
+                        break
+                else:
+                    return
+
+                while True:
+                    try:
+                        header = await reader.readexactly(5)
+                    except asyncio.IncompleteReadError:
+                        break
+                    flags, length = struct.unpack('>BI', header)
+                    try:
+                        payload = await reader.readexactly(length)
+                    except asyncio.IncompleteReadError:
+                        break
+                    wire_bytes = 5 + length
+                    writer.write(header + payload)
+                    await writer.drain()
+                    if upward:
+                        self.sent += wire_bytes
+                        raw = payload if flags == 0 else (
+                            _ZSTD_DECOMPRESS(payload) if flags == 1 and _ZSTD_DECOMPRESS else None
+                        )
+                        if raw is not None:
+                            for line in raw.splitlines():
+                                try:
+                                    op = json.loads(line).get('op', '?')
+                                except ValueError:
+                                    op = '?'
+                                self.ops[op] = self.ops.get(op, 0) + 1
+                                if os.environ.get('SS_TAP_LOG'):
+                                    with open(os.environ['SS_TAP_LOG'], 'a') as log:
+                                        log.write(line.decode(errors='replace')[:300] + '\n')
+                        else:
+                            self.ops['?'] = self.ops.get('?', 0) + 1
+                    else:
+                        self.read += wire_bytes
+                        if flags == 0:
+                            self.lines += payload.count(b'\n') or 1
+                        elif flags == 1 and _ZSTD_DECOMPRESS:
+                            raw = _ZSTD_DECOMPRESS(payload)
+                            self.lines += (raw.count(b'\n') or 1) if raw is not None else 1
+                        else:
+                            self.lines += 1
             except (ConnectionError, asyncio.LimitOverrunError, ValueError):
                 pass
             finally:
@@ -83,7 +191,11 @@ class Tap:
 
         async def client(reader, writer):
             up_reader, up_writer = await asyncio.open_unix_connection(self.daemon, limit=64 << 20)
-            await asyncio.gather(pipe(reader, up_writer, True), pipe(up_reader, writer, False))
+            state = {'hello_id': None}
+            await asyncio.gather(
+                pipe(reader, up_writer, True, state),
+                pipe(up_reader, writer, False, state),
+            )
 
         async def main():
             await asyncio.start_unix_server(client, self.path, limit=64 << 20)

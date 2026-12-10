@@ -196,3 +196,178 @@ async fn a_label_names_this_connection_and_every_later_one() {
     later.close().await;
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn wire_zstd_negotiates_compresses_requests_and_decodes_coalesced_frames() {
+    use tokio::io::AsyncBufReadExt;
+    let path = std::env::temp_dir().join(format!("ac-zstd-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+
+    let server = tokio::spawn(async move {
+        let (peer, _) = listener.accept().await.unwrap();
+        let (read, mut write) = peer.into_split();
+        let mut reader = tokio::io::BufReader::new(read);
+
+        let ready = serde_json::json!({
+            "event": "ready",
+            "protocol": agent_client::PROTOCOL,
+            "wire": agent_client::wire::WIRE_ZSTD,
+        });
+        write
+            .write_all(format!("{ready}\n").as_bytes())
+            .await
+            .unwrap();
+        // Send an early notification before reading hello (still plain NDJSON).
+        write
+            .write_all(b"{\"event\":\"paused\",\"reason\":\"check\"}\n")
+            .await
+            .unwrap();
+
+        let mut hello_line = String::new();
+        reader.read_line(&mut hello_line).await.unwrap();
+        let hello: serde_json::Value = serde_json::from_str(&hello_line).unwrap();
+        assert_eq!(hello["op"], "hello");
+        assert_eq!(hello["wire"], "zstd");
+        let hello_reply = serde_json::json!({"id": hello["id"], "result": {"wire": "zstd"}});
+        write
+            .write_all(format!("{hello_reply}\n").as_bytes())
+            .await
+            .unwrap();
+        write.flush().await.unwrap();
+
+        // Next request is a large `create` payload; verify it arrives compressed as FLAG_ZSTD!
+        let mut header = [0u8; agent_client::wire::HEADER_LEN];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
+            .await
+            .unwrap();
+        let (flags, wire_len) = agent_client::wire::parse_header(header, 8 * 1024 * 1024).unwrap();
+        assert_eq!(flags, agent_client::wire::FLAG_ZSTD);
+        let mut payload = vec![0u8; wire_len];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut payload)
+            .await
+            .unwrap();
+        let decoded = agent_client::wire::decode_owned(flags, payload, 8 * 1024 * 1024).unwrap();
+        assert!(
+            wire_len * 4 < decoded.len(),
+            "expected >= 75% compression on create request ({} -> {})",
+            decoded.len(),
+            wire_len
+        );
+        let req: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(req["op"], "create");
+
+        // Send a coalesced batch of 100 events + the response in ONE zstd frame.
+        let mut batch = Vec::new();
+        for n in 0..100 {
+            let ev = serde_json::json!({"event": "text_delta", "n": n, "text": "hello world"});
+            batch.extend_from_slice(format!("{ev}\n").as_bytes());
+        }
+        let reply = serde_json::json!({"id": req["id"], "result": {"bot": "Bob", "ok": true}});
+        batch.extend_from_slice(format!("{reply}\n").as_bytes());
+        let frame = agent_client::wire::encode(&batch);
+        assert_eq!(frame[0], agent_client::wire::FLAG_ZSTD);
+        assert!(frame.len() * 4 < batch.len());
+        write.write_all(&frame).await.unwrap();
+
+        // Small request (< 192 B) arrives as FLAG_RAW.
+        let small = agent_client::wire::read_frame_async(&mut reader, 1024 * 1024, 1024 * 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        let req2: serde_json::Value = serde_json::from_slice(&small).unwrap();
+        assert_eq!(req2["op"], "stats");
+        let reply2 = serde_json::json!({"id": req2["id"], "result": {"sessions": 1}});
+        write
+            .write_all(&agent_client::wire::encode(
+                format!("{reply2}\n").as_bytes(),
+            ))
+            .await
+            .unwrap();
+
+        // Keep stream open until client closes.
+        let _ = agent_client::wire::read_frame_async(&mut reader, 1024 * 1024, 1024 * 1024).await;
+    });
+
+    let (client, mut events) = Client::connect(&path).await.unwrap();
+    let early = events.recv().await.unwrap();
+    assert_eq!(early["event"], "paused");
+
+    let instructions =
+        "You are a helpful assistant working on a software repository.\n".repeat(1024);
+    let created = client
+        .request(
+            "create",
+            serde_json::json!({"bot": "Bob", "instructions": instructions}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["bot"], "Bob");
+    for n in 0..100 {
+        let ev = events.recv().await.unwrap();
+        assert_eq!(ev["n"], n);
+    }
+    let stats = client
+        .request("stats", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(stats["sessions"], 1);
+
+    client.close().await;
+    server.await.unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn wire_zstd_client_disconnects_on_decompression_bomb() {
+    use tokio::io::AsyncBufReadExt;
+    let path = std::env::temp_dir().join(format!("ac-bomb-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+
+    let server = tokio::spawn(async move {
+        let (peer, _) = listener.accept().await.unwrap();
+        let (read, mut write) = peer.into_split();
+        let mut reader = tokio::io::BufReader::new(read);
+        let ready = serde_json::json!({
+            "event": "ready",
+            "protocol": agent_client::PROTOCOL,
+            "wire": agent_client::wire::WIRE_ZSTD,
+        });
+        write
+            .write_all(format!("{ready}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut hello_line = String::new();
+        reader.read_line(&mut hello_line).await.unwrap();
+        let hello: serde_json::Value = serde_json::from_str(&hello_line).unwrap();
+        write
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::json!({"id": hello["id"], "result": {"wire": "zstd"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // Send a zstd frame that decompresses past MAX_DAEMON_FRAME (1 MiB).
+        let bomb = vec![b'x'; agent_client::wire::MAX_DAEMON_FRAME + 4096];
+        let bomb_frame = agent_client::wire::encode(&bomb);
+        assert!(bomb_frame.len() < 4096);
+        let _ = write.write_all(&bomb_frame).await;
+    });
+
+    let (client, mut events) = Client::connect(&path).await.unwrap();
+    assert!(events.recv().await.is_none());
+    assert_eq!(
+        client
+            .request("stats", serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        "daemon_disconnected"
+    );
+    server.await.unwrap();
+    std::fs::remove_file(path).unwrap();
+}

@@ -135,6 +135,18 @@ impl Credit {
             self.0 = permit.split(bytes.max(1));
         }
     }
+    /// Split off credit for one line from a multi-line frame.
+    fn split_for(&mut self, bytes: usize) -> Credit {
+        let Some(permit) = &mut self.0 else {
+            return Credit::default();
+        };
+        let take = bytes.max(1).min(permit.num_permits());
+        if take == permit.num_permits() {
+            Credit(self.0.take())
+        } else {
+            Credit(permit.split(take))
+        }
+    }
 }
 
 /// The default budget: a sixteenth of physical memory, at least 64 MiB.
@@ -192,6 +204,37 @@ impl Credits {
             .await
             .ok();
         LINE_LIMIT + 1 - read
+    }
+
+    /// Credit for a framed payload of `bytes` (at most `LINE_LIMIT`). Drops
+    /// any smaller credit before waiting on `main` so readers never deadlock
+    /// holding partial credit.
+    async fn acquire(&self, credit: &mut Credit, bytes: usize) {
+        let Some(pools) = &self.0 else {
+            return;
+        };
+        let need = bytes.clamp(1, LINE_LIMIT + 1);
+        if let Some(permit) = &credit.0
+            && permit.num_permits() >= need
+        {
+            return;
+        }
+        credit.0 = None;
+        if need <= SMALL {
+            let (main, reserve) = (pools.main.clone(), pools.reserve.clone());
+            credit.0 = tokio::select! {
+                biased;
+                Ok(permit) = main.acquire_many_owned(SMALL as u32) => Some(permit),
+                Ok(permit) = reserve.acquire_many_owned(SMALL as u32) => Some(permit),
+            };
+        } else {
+            credit.0 = pools
+                .main
+                .clone()
+                .acquire_many_owned(need as u32)
+                .await
+                .ok();
+        }
     }
 }
 
@@ -291,6 +334,77 @@ impl Sender {
                 }
                 Ok(_) => {}
             }
+        }
+    }
+    /// Read one framed wire message `[flags: u8][len: u32 BE][payload]` under
+    /// input credit: `None` at clean EOF, otherwise the decoded UTF-8 JSONL
+    /// bytes bounded by `LINE_LIMIT` on both wire length and decompressed size.
+    async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
+        &self,
+        reader: &mut R,
+    ) -> Option<(std::io::Result<Vec<u8>>, Credit)> {
+        // No credit is held for a frame that has not begun.
+        match reader.fill_buf().await {
+            Ok([]) => return None,
+            Ok(_) => {}
+            Err(error) => return Some((Err(error), Credit::default())),
+        }
+        let mut header = [0u8; agent_client::wire::HEADER_LEN];
+        if let Err(error) = reader.read_exact(&mut header).await {
+            return Some((Err(error), Credit::default()));
+        }
+        let (flags, wire_len) = match agent_client::wire::parse_header(header, LINE_LIMIT) {
+            Ok(parsed) => parsed,
+            Err(error) => return Some((Err(error), Credit::default())),
+        };
+        if wire_len == 0 {
+            return Some((Ok(Vec::new()), Credit::default()));
+        }
+        let mut credit = Credit::default();
+        self.0.credits.acquire(&mut credit, wire_len).await;
+        let mut payload = vec![0u8; wire_len];
+        if let Err(error) = reader.read_exact(&mut payload).await {
+            return Some((Err(error), credit));
+        }
+        let decoded = if flags == agent_client::wire::FLAG_ZSTD {
+            let upper = zstd::bulk::Decompressor::upper_bound(&payload);
+            if let Some(needed) = upper
+                && needed > LINE_LIMIT
+            {
+                return Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "frame_size_limit",
+                    )),
+                    credit,
+                ));
+            }
+            if payload.len() >= agent_client::wire::OFFLOAD_MIN
+                || upper.is_some_and(|needed| needed >= agent_client::wire::OFFLOAD_MIN)
+            {
+                match tokio::task::spawn_blocking(move || {
+                    agent_client::wire::decode_owned(flags, payload, LINE_LIMIT)
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(std::io::Error::other("wire_decode_failed")),
+                }
+            } else {
+                agent_client::wire::decode_owned(flags, payload, LINE_LIMIT)
+            }
+        } else {
+            agent_client::wire::decode_owned(flags, payload, LINE_LIMIT)
+        };
+        match decoded {
+            Ok(bytes) => {
+                if bytes.len() > wire_len {
+                    self.0.credits.acquire(&mut credit, bytes.len()).await;
+                }
+                credit.trim(bytes.len());
+                Some((Ok(bytes), credit))
+            }
+            Err(error) => Some((Err(error), credit)),
         }
     }
     /// `read_line` from a thread outside the runtime, which `runtime`
@@ -657,40 +771,99 @@ fn renewal(hub: &Hub, session: u64, request: &Request) -> Option<Result<serde_js
     )
 }
 
+/// Forward one parsed request line, answering lease renewals inline.
+/// Returns `false` when the session or service is gone.
+async fn deliver(
+    id: u64,
+    request: Result<Request>,
+    credit: Credit,
+    sender: &Sender,
+    renewals: &Option<(Hub, Output)>,
+) -> bool {
+    // A renewal touches only the hub, so it is answered here and
+    // not behind the session's other requests: a holder with
+    // thousands of calls in flight keeps its tag (Kafka's
+    // heartbeat thread, Kubernetes leases).
+    if let (Some((hub, output)), Ok(request)) = (renewals, &request)
+        && let Some(answer) = renewal(hub, id, request)
+    {
+        if output.try_respond(request.id.clone(), answer).is_err() {
+            output.close();
+            return false;
+        }
+        return true;
+    }
+    sender
+        .send(Inbound::Request(
+            id,
+            request,
+            credit,
+            std::time::Instant::now(),
+        ))
+        .await
+        .is_ok()
+}
+
 pub async fn socket_reader(
     id: u64,
     mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     sender: Sender,
     renewals: Option<(Hub, Output)>,
 ) {
-    while let Some((result, credit)) = sender.read_line(&mut reader).await {
-        match result {
-            Ok(line) if line.len() <= LINE_LIMIT && line.ends_with(b"\n") => {
-                let request = parse(&line);
-                drop(line);
-                // A renewal touches only the hub, so it is answered here and
-                // not behind the session's other requests: a holder with
-                // thousands of calls in flight keeps its tag (Kafka's
-                // heartbeat thread, Kubernetes leases).
-                if let (Some((hub, output)), Ok(request)) = (&renewals, &request)
-                    && let Some(answer) = renewal(hub, id, request)
-                {
-                    if output.try_respond(request.id.clone(), answer).is_err() {
-                        output.close();
+    let mut framed = false;
+    loop {
+        if !framed {
+            let Some((result, credit)) = sender.read_line(&mut reader).await else {
+                break;
+            };
+            match result {
+                Ok(line) if line.len() <= LINE_LIMIT && line.ends_with(b"\n") => {
+                    let request = parse(&line);
+                    drop(line);
+                    if request.as_ref().is_ok_and(super::hello_requests_zstd) {
+                        framed = true;
+                    }
+                    if !deliver(id, request, credit, &sender, &renewals).await {
                         break;
                     }
-                    continue;
                 }
-                if sender
-                    .send(Inbound::Request(
-                        id,
-                        request,
-                        credit,
-                        std::time::Instant::now(),
-                    ))
-                    .await
-                    .is_err()
-                {
+                _ => {
+                    let _ = sender
+                        .send(Inbound::Request(
+                            id,
+                            fail("input_line_limit_or_truncation"),
+                            credit,
+                            std::time::Instant::now(),
+                        ))
+                        .await;
+                    break;
+                }
+            }
+            continue;
+        }
+        let Some((result, mut credit)) = sender.read_frame(&mut reader).await else {
+            break;
+        };
+        match result {
+            Ok(payload) if payload.is_empty() => continue,
+            Ok(payload) if payload.len() <= LINE_LIMIT && payload.ends_with(b"\n") => {
+                let mut rest = &payload[..];
+                let mut alive = true;
+                while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+                    let (line, tail) = rest.split_at(pos + 1);
+                    let line_credit = if tail.is_empty() {
+                        std::mem::take(&mut credit)
+                    } else {
+                        credit.split_for(line.len())
+                    };
+                    let request = parse(line);
+                    if !deliver(id, request, line_credit, &sender, &renewals).await {
+                        alive = false;
+                        break;
+                    }
+                    rest = tail;
+                }
+                if !alive {
                     break;
                 }
             }
@@ -1078,5 +1251,138 @@ mod tests {
         let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(answer["id"], 3);
         drop(inbound);
+    }
+
+    #[tokio::test]
+    async fn hello_wire_zstd_upgrades_reader_including_pipelined_and_large_frames() {
+        let (daemon, client) = tokio::net::UnixStream::pair().unwrap();
+        let (read, _) = daemon.into_split();
+        let (sender, mut inbound) = channel_with(64, 16 << 20);
+        tokio::spawn(socket_reader(1, BufReader::new(read), sender, None));
+        let (_, mut write) = client.into_split();
+
+        // Pipeline plain NDJSON hello + raw frame + zstd frame + multi-line frame + >64 KiB offloaded frame.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(br#"{"id":1,"op":"hello","wire":"zstd"}"#);
+        wire.push(b'\n');
+        let small = br#"{"id":2,"op":"stats"}"#;
+        let mut small_line = small.to_vec();
+        small_line.push(b'\n');
+        wire.extend_from_slice(&agent_client::wire::encode(&small_line));
+
+        let multi = format!(
+            "{}\n{}\n",
+            serde_json::json!({"id": 3, "op": "bots", "name": "a".repeat(300)}),
+            serde_json::json!({"id": 4, "op": "stats"}),
+        );
+        let multi_frame = agent_client::wire::encode(multi.as_bytes());
+        assert_eq!(multi_frame[0], agent_client::wire::FLAG_ZSTD);
+        wire.extend_from_slice(&multi_frame);
+
+        let large = format!(
+            "{}\n",
+            serde_json::json!({"id": 5, "op": "bots", "name": "b".repeat(100_000)})
+        );
+        let large_frame = agent_client::wire::encode(large.as_bytes());
+        assert_eq!(large_frame[0], agent_client::wire::FLAG_ZSTD);
+        wire.extend_from_slice(&large_frame);
+
+        write.write_all(&wire).await.unwrap();
+        drop(write);
+
+        let mut ids = Vec::new();
+        while let Some(msg) = inbound.recv().await {
+            match msg {
+                Inbound::Request(1, Ok(req), ..) => ids.push(req.id),
+                Inbound::Request(1, Err(err), ..) => panic!("unexpected parse error: {err}"),
+                Inbound::Closed(1) => break,
+                _ => panic!("unexpected inbound"),
+            }
+        }
+        assert_eq!(
+            ids,
+            vec![
+                serde_json::json!(1),
+                serde_json::json!(2),
+                serde_json::json!(3),
+                serde_json::json!(4),
+                serde_json::json!(5),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_hello_wire_does_not_switch_reader_to_framed_mode() {
+        let (daemon, client) = tokio::net::UnixStream::pair().unwrap();
+        let (read, _) = daemon.into_split();
+        let (sender, mut inbound) = channel(16);
+        tokio::spawn(socket_reader(1, BufReader::new(read), sender, None));
+        let (_, mut write) = client.into_split();
+        write
+            .write_all(
+                b"{\"id\":1,\"op\":\"hello\",\"wire\":\"gzip\"}\n{\"id\":2,\"op\":\"stats\"}\n",
+            )
+            .await
+            .unwrap();
+        drop(write);
+
+        let mut ids = Vec::new();
+        while let Some(msg) = inbound.recv().await {
+            match msg {
+                Inbound::Request(1, Ok(req), ..) => ids.push(req.id),
+                Inbound::Closed(1) => break,
+                _ => panic!("unexpected inbound"),
+            }
+        }
+        assert_eq!(ids, vec![serde_json::json!(1), serde_json::json!(2)]);
+    }
+
+    #[tokio::test]
+    async fn framed_reader_rejects_oversized_wire_header_and_decompression_bomb() {
+        // 1. Oversized wire length header (> LINE_LIMIT) rejected before reading body.
+        {
+            let (daemon, client) = tokio::net::UnixStream::pair().unwrap();
+            let (read, _) = daemon.into_split();
+            let (sender, mut inbound) = channel(16);
+            tokio::spawn(socket_reader(1, BufReader::new(read), sender, None));
+            let (_, mut write) = client.into_split();
+            let mut wire = b"{\"id\":1,\"op\":\"hello\",\"wire\":\"zstd\"}\n".to_vec();
+            wire.push(agent_client::wire::FLAG_RAW);
+            wire.extend_from_slice(&((LINE_LIMIT as u32) + 1).to_be_bytes());
+            write.write_all(&wire).await.unwrap();
+            drop(write);
+
+            let Some(Inbound::Request(1, Ok(_), ..)) = inbound.recv().await else {
+                panic!("expected hello");
+            };
+            let Some(Inbound::Request(1, Err(err), ..)) = inbound.recv().await else {
+                panic!("expected oversized frame error");
+            };
+            assert_eq!(err.code, "input_line_limit_or_truncation");
+        }
+
+        // 2. Zstd decompression bomb (small wire len, decompressed > LINE_LIMIT).
+        {
+            let (daemon, client) = tokio::net::UnixStream::pair().unwrap();
+            let (read, _) = daemon.into_split();
+            let (sender, mut inbound) = channel(16);
+            tokio::spawn(socket_reader(1, BufReader::new(read), sender, None));
+            let (_, mut write) = client.into_split();
+            let mut wire = b"{\"id\":1,\"op\":\"hello\",\"wire\":\"zstd\"}\n".to_vec();
+            let bomb = vec![b'a'; LINE_LIMIT + 1024];
+            let bomb_frame = agent_client::wire::encode(&bomb);
+            assert!(bomb_frame.len() < 4096);
+            wire.extend_from_slice(&bomb_frame);
+            write.write_all(&wire).await.unwrap();
+            drop(write);
+
+            let Some(Inbound::Request(1, Ok(_), ..)) = inbound.recv().await else {
+                panic!("expected hello");
+            };
+            let Some(Inbound::Request(1, Err(err), ..)) = inbound.recv().await else {
+                panic!("expected bomb rejection");
+            };
+            assert_eq!(err.code, "input_line_limit_or_truncation");
+        }
     }
 }

@@ -704,6 +704,8 @@ struct Connection {
     writer: UnixStream,
     next: u64,
     pending: VecDeque<Value>,
+    lines: VecDeque<String>,
+    framed: bool,
     pub ready: Value,
 }
 
@@ -712,7 +714,7 @@ impl Connection {
         Self::connect_until(socket, Instant::now() + STARTUP_TIMEOUT)
     }
     fn connect_until(socket: &PathBuf, deadline: Instant) -> Result<Self> {
-        let connection = Self::greeted_until(socket, deadline)?;
+        let mut connection = Self::greeted_until(socket, deadline)?;
         if connection.ready["protocol"].as_u64() != Some(agent_client::PROTOCOL) {
             // The greeting goes with the error: `start` shows which daemon
             // holds the socket, and `shutdown` may stop an older one.
@@ -724,7 +726,21 @@ impl Connection {
             return Err(Error::with("daemon_protocol_mismatch", detail)
                 .facts(json!({"ready": connection.ready})));
         }
+        connection.negotiate_wire()?;
         Ok(connection)
+    }
+    /// Upgrade to framed zstd when the daemon advertises it in `ready`.
+    fn negotiate_wire(&mut self) -> Result<()> {
+        if self.ready["wire"].as_str() != Some(agent_client::wire::WIRE_ZSTD) {
+            return Ok(());
+        }
+        if self
+            .request("hello", json!({"wire": agent_client::wire::WIRE_ZSTD}))
+            .is_ok()
+        {
+            self.framed = true;
+        }
+        Ok(())
     }
     /// A connection to whatever daemon holds `socket`, on its protocol.
     fn greeted_until(socket: &PathBuf, deadline: Instant) -> Result<Self> {
@@ -757,6 +773,8 @@ impl Connection {
             writer,
             next: 0,
             pending: VecDeque::new(),
+            lines: VecDeque::new(),
+            framed: false,
             ready: Value::Null,
         };
         connection.ready = connection.read_ready(deadline)?;
@@ -812,11 +830,44 @@ impl Connection {
         }
     }
     fn read_line(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return fail("daemon_disconnected");
+        if let Some(line) = self.lines.pop_front() {
+            return Ok(serde_json::from_str(&line)?);
         }
-        Ok(serde_json::from_str(&line)?)
+        if !self.framed {
+            let mut line = String::new();
+            if self.reader.read_line(&mut line)? == 0 {
+                return fail("daemon_disconnected");
+            }
+            return Ok(serde_json::from_str(&line)?);
+        }
+        loop {
+            let payload = match agent_client::wire::read_frame_sync(
+                &mut self.reader,
+                agent_client::wire::MAX_DAEMON_FRAME,
+                agent_client::wire::MAX_DAEMON_FRAME,
+            ) {
+                Ok(Some(payload)) => payload,
+                Ok(None) | Err(_) => return fail("daemon_disconnected"),
+            };
+            if payload.is_empty() {
+                continue;
+            }
+            if !payload.ends_with(b"\n") {
+                return fail("daemon_disconnected");
+            }
+            let text = String::from_utf8(payload).map_err(|_| Error::new("daemon_disconnected"))?;
+            if !text.as_bytes()[..text.len() - 1].contains(&b'\n') {
+                return Ok(serde_json::from_str(&text)?);
+            }
+            for part in text.split('\n') {
+                if !part.is_empty() {
+                    self.lines.push_back(part.to_owned());
+                }
+            }
+            if let Some(line) = self.lines.pop_front() {
+                return Ok(serde_json::from_str(&line)?);
+            }
+        }
     }
     fn request(&mut self, op: &str, mut params: Value) -> Result<Value> {
         self.next += 1;
@@ -824,7 +875,12 @@ impl Connection {
         params["op"] = json!(op);
         let mut line = serde_json::to_vec(&params)?;
         line.push(b'\n');
-        self.writer.write_all(&line)?;
+        if self.framed {
+            let frame = agent_client::wire::encode(&line);
+            self.writer.write_all(&frame)?;
+        } else {
+            self.writer.write_all(&line)?;
+        }
         loop {
             let message = self.read_line()?;
             if message.get("id").is_some_and(|id| *id == json!(self.next)) {
@@ -4466,6 +4522,8 @@ mod tests {
             reader: BufReader::new(stream),
             next: 0,
             pending: VecDeque::new(),
+            lines: VecDeque::new(),
+            framed: false,
             ready: Value::Null,
         };
         let first = Instant::now() + Duration::from_millis(200);
@@ -5028,6 +5086,8 @@ mod tests {
             reader: BufReader::new(stream),
             next: 0,
             pending: VecDeque::new(),
+            lines: VecDeque::new(),
+            framed: false,
             ready: Value::Null,
         };
         let deadline = Instant::now() + Duration::from_millis(500);

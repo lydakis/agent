@@ -18,6 +18,7 @@ pub mod rules;
 pub mod socket;
 pub mod test_home;
 pub mod watch;
+pub mod wire;
 
 #[cfg(test)]
 test_home!();
@@ -172,6 +173,20 @@ fn hello() -> Option<Vec<u8>> {
     let mut line = hello.to_string().into_bytes();
     line.push(b'\n');
     Some(line)
+}
+/// The `hello` negotiating framed zstd, carrying this process's program and
+/// label when set.
+fn hello_wire() -> Vec<u8> {
+    let mut hello = json!({"id": HELLO, "op": "hello", "wire": wire::WIRE_ZSTD});
+    if let Some(program) = PROGRAM.get() {
+        hello["program"] = json!(program);
+        if let Some(label) = LABEL.get() {
+            hello["label"] = json!(label);
+        }
+    }
+    let mut line = hello.to_string().into_bytes();
+    line.push(b'\n');
+    line
 }
 /// How long the daemon holds a turn on a cause a person can fix before it
 /// fails with it, for a bot that sets no `hold_ms`: five days, as mail is
@@ -469,6 +484,8 @@ pub struct Client {
     /// Set by the reader on its way out. A request made after it can still
     /// be written, but nothing would ever answer; it fails here instead.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this connection upgraded to framed zstd after `hello`.
+    framed: bool,
     /// The store's lineage from `ready`: drawn when the store was made and
     /// kept by a copy, whichever socket its daemon listens on.
     store: Option<String>,
@@ -485,6 +502,83 @@ pub struct Client {
     max_depth: Option<u64>,
     /// Requests this client keeps in flight at once, when bounded.
     in_flight: std::sync::OnceLock<Semaphore>,
+}
+
+/// Read one newline-terminated plain JSON line, stripping trailing `\r?\n`.
+async fn next_plain_line(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    buf: &mut String,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    if reader.read_line(buf).await? == 0 {
+        return Ok(None);
+    }
+    if buf.ends_with('\n') {
+        buf.pop();
+        if buf.ends_with('\r') {
+            buf.pop();
+        }
+    }
+    Ok(Some(std::mem::take(buf)))
+}
+
+/// Route one decoded JSON line to either its waiting request or the event
+/// channel. Returns `false` when the reader should disconnect.
+async fn route_line(
+    line: String,
+    routed: &Pending,
+    events: &mpsc::Sender<Notification>,
+    budget: &Arc<Semaphore>,
+    paced: bool,
+    lagged: &mut bool,
+) -> bool {
+    let Ok(Envelope(id)) = serde_json::from_str::<Envelope>(&line) else {
+        return true;
+    };
+    match id {
+        Some(id) => {
+            let waiting = routed.lock().unwrap().remove(&id);
+            if let Some(sender) = waiting {
+                let _ = sender.send(line);
+            }
+            true
+        }
+        // One line larger than the whole budget never fits,
+        // waited for or not.
+        None if line.len() > QUEUE_BYTES => {
+            *lagged = true;
+            false
+        }
+        None if paced => {
+            let size = line.len() as u32;
+            let Ok(bytes) = budget.clone().acquire_many_owned(size).await else {
+                return false;
+            };
+            let notification = Notification {
+                encoded: line,
+                _bytes: Some(bytes),
+            };
+            events.send(notification).await.is_ok()
+        }
+        None => {
+            let size = line.len() as u32;
+            let Ok(bytes) = budget.clone().try_acquire_many_owned(size) else {
+                *lagged = true;
+                return false;
+            };
+            match events.try_send(Notification {
+                encoded: line,
+                _bytes: Some(bytes),
+            }) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    *lagged = true;
+                    false
+                }
+            }
+        }
+    }
 }
 
 /// The tiers faster than standard the model at `path`, `PROVIDER/MODEL`,
@@ -577,13 +671,17 @@ impl Client {
                 .map_err(unavailable)?,
         };
         let (read, mut write) = stream.into_split();
-        let mut lines = BufReader::new(read).lines();
+        let mut reader = BufReader::new(read);
+        let mut scratch = String::new();
         // A daemon opening its store says it starts, every few seconds,
         // until it is ready: each line gives it the wait again.
         let ready = loop {
-            let greeting = match tokio::time::timeout(Duration::from_secs(5), lines.next_line())
-                .await
-                .map_err(|_| Error::new("daemon_ready_timeout"))??
+            let greeting = match tokio::time::timeout(
+                Duration::from_secs(5),
+                next_plain_line(&mut reader, &mut scratch),
+            )
+            .await
+            .map_err(|_| Error::new("daemon_ready_timeout"))??
             {
                 Some(line) => serde_json::from_str::<Value>(&line)?,
                 None => return Err(Error::new("daemon_disconnected")),
@@ -615,14 +713,44 @@ impl Client {
             error.facts = Some(Box::new(facts.collect()));
             return Err(error);
         }
-        // Named before its first request, unanswered: the reader drops the
-        // reply, as no request waits under its id.
-        if let Some(line) = hello() {
+        let mut early_events = Vec::new();
+        let framed = if ready["wire"].as_str() == Some(wire::WIRE_ZSTD) {
+            let line = hello_wire();
             write
                 .write_all(&line)
                 .await
                 .map_err(|_| Error::new("daemon_disconnected"))?;
-        }
+            loop {
+                let line = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    next_plain_line(&mut reader, &mut scratch),
+                )
+                .await
+                .map_err(|_| Error::new("daemon_ready_timeout"))??
+                {
+                    Some(line) => line,
+                    None => return Err(Error::new("daemon_disconnected")),
+                };
+                if matches!(
+                    serde_json::from_str::<Envelope>(&line),
+                    Ok(Envelope(Some(HELLO)))
+                ) {
+                    let reply: Value = serde_json::from_str(&line)?;
+                    break reply.get("error").is_none();
+                }
+                early_events.push(line);
+            }
+        } else {
+            // Named before its first request, unanswered: the reader drops the
+            // reply, as no request waits under its id.
+            if let Some(line) = hello() {
+                write
+                    .write_all(&line)
+                    .await
+                    .map_err(|_| Error::new("daemon_disconnected"))?;
+            }
+            false
+        };
         let store = ready["store"]["lineage"].as_str().map(str::to_owned);
         let identity = ready["store"]["identity"].as_str().map(str::to_owned);
         let providers = ready["providers"].clone();
@@ -637,51 +765,61 @@ impl Client {
         let gone = closed.clone();
         tokio::spawn(async move {
             let mut lagged = false;
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(Envelope(id)) = serde_json::from_str::<Envelope>(&line) else {
-                    continue;
-                };
-                match id {
-                    Some(id) => {
-                        let waiting = routed.lock().unwrap().remove(&id);
-                        if let Some(sender) = waiting {
-                            let _ = sender.send(line);
-                        }
-                    }
-                    // One line larger than the whole budget never fits,
-                    // waited for or not.
-                    None if line.len() > QUEUE_BYTES => {
-                        lagged = true;
+            let mut alive = true;
+            for line in early_events {
+                if !route_line(line, &routed, &events, &budget, paced, &mut lagged).await {
+                    alive = false;
+                    break;
+                }
+            }
+            if alive && !framed {
+                while let Ok(Some(line)) = next_plain_line(&mut reader, &mut scratch).await {
+                    if !route_line(line, &routed, &events, &budget, paced, &mut lagged).await {
                         break;
                     }
-                    None if paced => {
-                        let size = line.len() as u32;
-                        let Ok(bytes) = budget.clone().acquire_many_owned(size).await else {
-                            break;
-                        };
-                        let notification = Notification {
-                            encoded: line,
-                            _bytes: Some(bytes),
-                        };
-                        if events.send(notification).await.is_err() {
+                }
+            } else if alive {
+                'frames: while let Ok(Some(payload)) = wire::read_frame_async(
+                    &mut reader,
+                    wire::MAX_DAEMON_FRAME,
+                    wire::MAX_DAEMON_FRAME,
+                )
+                .await
+                {
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    if !payload.ends_with(b"\n") {
+                        break;
+                    }
+                    let Ok(mut text) = String::from_utf8(payload) else {
+                        break;
+                    };
+                    if !text.as_bytes()[..text.len() - 1].contains(&b'\n') {
+                        text.pop();
+                        if text.ends_with('\r') {
+                            text.pop();
+                        }
+                        if !route_line(text, &routed, &events, &budget, paced, &mut lagged).await {
                             break;
                         }
-                    }
-                    None => {
-                        let size = line.len() as u32;
-                        let Ok(bytes) = budget.clone().try_acquire_many_owned(size) else {
-                            lagged = true;
-                            break;
-                        };
-                        match events.try_send(Notification {
-                            encoded: line,
-                            _bytes: Some(bytes),
-                        }) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                lagged = true;
-                                break;
+                    } else {
+                        for part in text.split('\n') {
+                            if part.is_empty() {
+                                continue;
+                            }
+                            let part = part.strip_suffix('\r').unwrap_or(part);
+                            if !route_line(
+                                part.to_owned(),
+                                &routed,
+                                &events,
+                                &budget,
+                                paced,
+                                &mut lagged,
+                            )
+                            .await
+                            {
+                                break 'frames;
                             }
                         }
                     }
@@ -697,7 +835,7 @@ impl Client {
                 gone.store(true, std::sync::atomic::Ordering::SeqCst);
                 waiting.clear();
             }
-            drop(lines);
+            drop(reader);
             if lagged {
                 let _ = events
                     .send(Notification { encoded: json!({"event": "follow_lagged", "durable": false, "reason": "client_lagged"}).to_string(), _bytes: None })
@@ -710,6 +848,7 @@ impl Client {
                 pending,
                 next: std::sync::atomic::AtomicU64::new(0),
                 closed,
+                framed,
                 store,
                 identity,
                 providers,
@@ -744,6 +883,11 @@ impl Client {
     pub async fn label(&self, label: &str) -> Result<()> {
         let _ = LABEL.set(label.to_owned());
         let Some(line) = hello() else { return Ok(()) };
+        let payload = if self.framed {
+            wire::encode(&line)
+        } else {
+            line
+        };
         let mut writer = self.writer.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Error::new("daemon_disconnected"));
@@ -753,7 +897,7 @@ impl Client {
             closed: &self.closed,
             complete: false,
         };
-        writer.write_all(&line).await?;
+        writer.write_all(&payload).await?;
         frame.complete = true;
         Ok(())
     }
@@ -880,6 +1024,11 @@ impl Client {
         };
         let mut line = serde_json::to_vec(&params)?;
         line.push(b'\n');
+        let payload = if self.framed {
+            wire::encode(&line)
+        } else {
+            line
+        };
         {
             let mut writer = self.writer.lock().await;
             if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -890,7 +1039,7 @@ impl Client {
                 closed: &self.closed,
                 complete: false,
             };
-            writer.write_all(&line).await?;
+            writer.write_all(&payload).await?;
             frame.complete = true;
         }
         receiver
@@ -1143,6 +1292,7 @@ mod tests {
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framed: false,
             store: None,
             identity: None,
             providers: json!({"work": {"speeds": {"us.openai.gpt-6.1-sol": ["ultrafast"]}}}),
@@ -1188,6 +1338,7 @@ mod tests {
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framed: false,
             store: None,
             identity: None,
             providers: Value::Null,
@@ -1223,6 +1374,7 @@ mod tests {
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framed: false,
             store: None,
             identity: None,
             providers: Value::Null,
@@ -1268,6 +1420,7 @@ mod tests {
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framed: false,
             store: None,
             identity: None,
             providers: Value::Null,
@@ -1348,6 +1501,7 @@ mod tests {
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            framed: false,
             store: None,
             identity: None,
             providers: Value::Null,

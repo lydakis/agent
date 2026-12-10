@@ -26,6 +26,10 @@ pub const MAX_EVENT: usize = 1024 * 1024;
 /// value and the rule are named, survive.
 pub const DETAIL_LIMIT: usize = 4096;
 type Packet = (Bytes, OwnedSemaphorePermit, Option<oneshot::Sender<()>>);
+enum Item {
+    Data(Packet),
+    EnableZstd,
+}
 
 /// A request's result: a value, or a value's JSON as its reader wrote it,
 /// which goes out as written. A page measured as it is read is written as
@@ -82,25 +86,33 @@ impl Frame {
 }
 
 /// What an in-process session was sent, each a JSON line.
-pub struct Lines(mpsc::UnboundedReceiver<Packet>);
+pub struct Lines(mpsc::UnboundedReceiver<Item>);
 impl Lines {
     /// The next line, or `None` once the session's output is gone.
     pub async fn next(&mut self) -> Option<Bytes> {
-        let (bytes, _permit, flushed) = self.0.recv().await?;
-        if let Some(flushed) = flushed {
-            let _ = flushed.send(());
+        loop {
+            match self.0.recv().await? {
+                Item::Data((bytes, _permit, flushed)) => {
+                    if let Some(flushed) = flushed {
+                        let _ = flushed.send(());
+                    }
+                    return Some(bytes);
+                }
+                Item::EnableZstd => {}
+            }
         }
-        Some(bytes)
     }
 }
 
 #[derive(Clone)]
 pub struct Output {
-    sender: mpsc::UnboundedSender<Packet>,
+    sender: mpsc::UnboundedSender<Item>,
     budget: Arc<Semaphore>,
     closed: watch::Sender<bool>,
     /// The session's program and the events delivered to it.
     tally: Arc<Tally>,
+    /// Whether this output drains to a framing-capable socket writer.
+    wire: bool,
 }
 
 /// What `stats` counts of a session as others write to it: the program it
@@ -143,9 +155,9 @@ pub fn bounded(detail: String) -> String {
 }
 
 impl Output {
-    fn channel() -> (Self, mpsc::UnboundedReceiver<Packet>) {
+    fn channel(wire: bool) -> (Self, mpsc::UnboundedReceiver<Item>) {
         // The byte budget bounds it.
-        let (sender, receiver) = mpsc::unbounded_channel::<Packet>();
+        let (sender, receiver) = mpsc::unbounded_channel::<Item>();
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
         let (closed, _) = watch::channel(false);
         (
@@ -154,9 +166,24 @@ impl Output {
                 budget,
                 closed,
                 tally: Arc::default(),
+                wire,
             },
             receiver,
         )
+    }
+
+    /// Whether this output drains to a socket writer that supports framed wire
+    /// encodings.
+    pub fn supports_wire(&self) -> bool {
+        self.wire
+    }
+
+    /// Switch the socket writer to framed zstd mode after all packets already
+    /// queued (including the plain NDJSON `hello` reply) have been flushed.
+    pub fn enable_zstd(&self) -> Result<()> {
+        self.sender
+            .send(Item::EnableZstd)
+            .map_err(|_| Error::new("output_closed"))
     }
 
     /// The program the session named itself as, by its place among the
@@ -179,11 +206,14 @@ impl Output {
     }
 
     pub fn stdout() -> (Self, std::thread::JoinHandle<Result<()>>) {
-        let (output, mut receiver) = Self::channel();
+        let (output, mut receiver) = Self::channel(false);
         let worker = std::thread::spawn(move || {
             let stdout = std::io::stdout();
             let mut writer = stdout.lock();
-            while let Some((bytes, _permit, flushed)) = receiver.blocking_recv() {
+            while let Some(item) = receiver.blocking_recv() {
+                let Item::Data((bytes, _permit, flushed)) = item else {
+                    continue;
+                };
                 // A reader that stopped reading ends the command quietly.
                 if let Err(error) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
                     if error.kind() == std::io::ErrorKind::BrokenPipe {
@@ -203,13 +233,13 @@ impl Output {
     /// A session read inside the daemon: what it would write, line by
     /// line, for a client that is part of it, such as a bot's own tools.
     pub fn in_process() -> (Self, Lines) {
-        let (output, receiver) = Self::channel();
+        let (output, receiver) = Self::channel(false);
         (output, Lines(receiver))
     }
 
     /// Drain to an async writer; the session ends when writing fails.
     pub fn writer<W: AsyncWrite + Unpin + Send + 'static>(mut writer: W) -> Self {
-        let (output, mut receiver) = Self::channel();
+        let (output, mut receiver) = Self::channel(true);
         let mut closed = output.closed.subscribe();
         tokio::spawn(async move {
             tokio::select! {
@@ -222,11 +252,123 @@ impl Output {
                     }
                 } => {}
                 _ = async {
-                    while let Some((bytes, _permit, flushed)) = receiver.recv().await {
-                        if writer.write_all(&bytes).await.is_err() {
+                    let mut framed = false;
+                    let mut pending: Option<Item> = None;
+                    loop {
+                        let item = match pending.take() {
+                            Some(item) => item,
+                            None => match receiver.recv().await {
+                                Some(item) => item,
+                                None => break,
+                            },
+                        };
+                        if !framed {
+                            match item {
+                                Item::EnableZstd => {
+                                    if writer.flush().await.is_err() {
+                                        break;
+                                    }
+                                    framed = true;
+                                }
+                                Item::Data((bytes, _permit, flushed)) => {
+                                    if !bytes.is_empty() && writer.write_all(&bytes).await.is_err() {
+                                        break;
+                                    }
+                                    if let Some(flushed) = flushed {
+                                        let _ = flushed.send(());
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let Item::Data((bytes, permit, flushed)) = item else {
+                            continue;
+                        };
+                        if bytes.is_empty() {
+                            if let Some(flushed) = flushed {
+                                let _ = flushed.send(());
+                            }
+                            continue;
+                        }
+                        let mut permits = Vec::new();
+                        let mut waiters = Vec::new();
+                        if let Some(flushed) = flushed {
+                            waiters.push(flushed);
+                        }
+                        let mut batch: Option<Vec<u8>> = None;
+                        let mut current_len = bytes.len();
+                        if current_len < agent_client::wire::MAX_BATCH {
+                            loop {
+                                match receiver.try_recv() {
+                                    Ok(Item::EnableZstd) => {}
+                                    Ok(Item::Data((next_bytes, next_permit, next_flushed))) => {
+                                        if next_bytes.is_empty() {
+                                            drop(next_permit);
+                                            if let Some(next_flushed) = next_flushed {
+                                                waiters.push(next_flushed);
+                                            }
+                                        } else if current_len + next_bytes.len()
+                                            <= agent_client::wire::MAX_BATCH
+                                        {
+                                            let buf = batch.get_or_insert_with(|| {
+                                                let mut v = Vec::with_capacity(
+                                                    (current_len + next_bytes.len())
+                                                        .min(agent_client::wire::MAX_BATCH),
+                                                );
+                                                v.extend_from_slice(&bytes);
+                                                v
+                                            });
+                                            buf.extend_from_slice(&next_bytes);
+                                            current_len += next_bytes.len();
+                                            permits.push(next_permit);
+                                            if let Some(next_flushed) = next_flushed {
+                                                waiters.push(next_flushed);
+                                            }
+                                        } else {
+                                            pending = Some(Item::Data((
+                                                next_bytes,
+                                                next_permit,
+                                                next_flushed,
+                                            )));
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        let wrote = match batch {
+                            Some(batch) if batch.len() >= agent_client::wire::OFFLOAD_MIN => {
+                                match tokio::task::spawn_blocking(move || {
+                                    agent_client::wire::encode(&batch)
+                                })
+                                .await
+                                {
+                                    Ok(frame) => writer.write_all(&frame).await,
+                                    Err(_) => break,
+                                }
+                            }
+                            Some(batch) => write_framed(&mut writer, &batch).await,
+                            None if bytes.len() >= agent_client::wire::OFFLOAD_MIN => {
+                                match tokio::task::spawn_blocking(move || {
+                                    agent_client::wire::encode(&bytes)
+                                })
+                                .await
+                                {
+                                    Ok(frame) => writer.write_all(&frame).await,
+                                    Err(_) => break,
+                                }
+                            }
+                            None => write_framed(&mut writer, &bytes).await,
+                        };
+                        drop(permits);
+                        drop(permit);
+                        if wrote.is_err() {
                             break;
                         }
-                        if let Some(flushed) = flushed { let _ = flushed.send(()); }
+                        for waiter in waiters {
+                            let _ = waiter.send(());
+                        }
                     }
                 } => {}
             }
@@ -258,7 +400,7 @@ impl Output {
             .await
             .map_err(|_| Error::new("output_closed"))?;
         self.sender
-            .send((Bytes::new(), permit, Some(done)))
+            .send(Item::Data((Bytes::new(), permit, Some(done))))
             .map_err(|_| Error::new("output_closed"))?;
         drained.await.map_err(|_| Error::new("output_closed"))
     }
@@ -344,7 +486,7 @@ impl Output {
             .await
             .map_err(|_| Error::new("output_closed"))?;
         self.sender
-            .send((frame.0.clone(), permit, None))
+            .send(Item::Data((frame.0.clone(), permit, None)))
             .map_err(|_| Error::new("output_closed"))
     }
 
@@ -376,7 +518,7 @@ impl Output {
             .split(frame.cost() as usize)
             .ok_or_else(|| Error::new("output_room"))?;
         self.sender
-            .send((frame.0, permit, None))
+            .send(Item::Data((frame.0, permit, None)))
             .map_err(|_| Error::new("output_closed"))
     }
 
@@ -400,9 +542,26 @@ impl Output {
             .try_acquire_many_owned(frame.cost())
             .map_err(|_| Error::new("output_lagged"))?;
         self.sender
-            .send((frame.0.clone(), permit, None))
+            .send(Item::Data((frame.0.clone(), permit, None)))
             .map_err(|_| Error::new("output_closed"))
     }
+}
+
+/// Write one framed packet inline, using a stack buffer for short raw frames
+/// to avoid heap allocation on small messages.
+async fn write_framed<W: AsyncWrite + Unpin>(writer: &mut W, raw: &[u8]) -> std::io::Result<()> {
+    if raw.len() < agent_client::wire::COMPRESS_MIN {
+        let mut stack = [0u8; agent_client::wire::HEADER_LEN + agent_client::wire::COMPRESS_MIN];
+        stack[0] = agent_client::wire::FLAG_RAW;
+        stack[1..agent_client::wire::HEADER_LEN].copy_from_slice(&(raw.len() as u32).to_be_bytes());
+        stack[agent_client::wire::HEADER_LEN..agent_client::wire::HEADER_LEN + raw.len()]
+            .copy_from_slice(raw);
+        return writer
+            .write_all(&stack[..agent_client::wire::HEADER_LEN + raw.len()])
+            .await;
+    }
+    let frame = agent_client::wire::encode(raw);
+    writer.write_all(&frame).await
 }
 
 /// Budget set aside by [`Output::reserve`] for a few events.
@@ -433,16 +592,24 @@ pub fn encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unwrap_data(item: Item) -> Packet {
+        match item {
+            Item::Data(packet) => packet,
+            Item::EnableZstd => panic!("unexpected EnableZstd item"),
+        }
+    }
+
     #[tokio::test]
     async fn a_frame_sent_to_many_sessions_is_one_copy_charged_to_each() {
         let event = serde_json::json!({"event":"text_delta","data":{"text":"word"}});
         let frame = Frame::encode(&event).unwrap();
-        let (first, mut first_lines) = Output::channel();
-        let (second, mut second_lines) = Output::channel();
+        let (first, mut first_lines) = Output::channel(false);
+        let (second, mut second_lines) = Output::channel(false);
         first.try_send_frame(&frame).unwrap();
         second.send_frame(&frame).await.unwrap();
-        let (a, _held, _) = first_lines.recv().await.unwrap();
-        let (b, _held_too, _) = second_lines.recv().await.unwrap();
+        let (a, _held, _) = unwrap_data(first_lines.recv().await.unwrap());
+        let (b, _held_too, _) = unwrap_data(second_lines.recv().await.unwrap());
         assert_eq!(a.as_ptr(), b.as_ptr());
         assert_eq!(&a[..], &Frame::encode(&event).unwrap().0[..]);
         assert_eq!(first.room(), QUEUE_BYTES - a.len() - PACKET_BYTES);
@@ -471,7 +638,7 @@ mod tests {
     }
     #[tokio::test]
     async fn a_refusal_echoing_a_whole_request_still_fits() {
-        let (output, mut receiver) = Output::channel();
+        let (output, mut receiver) = Output::channel(false);
         let echoed = format!("é{}is not one of low, high", "x".repeat(MAX_EVENT));
         output
             .respond(
@@ -481,7 +648,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (bytes, _, _) = receiver.recv().await.unwrap();
+        let (bytes, _, _) = unwrap_data(receiver.recv().await.unwrap());
         let response = serde_json::from_slice::<Value>(&bytes).unwrap();
         assert_eq!(response["error"], "invalid_effort");
         assert_eq!(response["efforts"], serde_json::json!(["low", "high"]));
@@ -491,7 +658,7 @@ mod tests {
     }
     #[tokio::test]
     async fn oversized_response_is_correlated_and_does_not_close_output() {
-        let (output, mut receiver) = Output::channel();
+        let (output, mut receiver) = Output::channel(false);
         output
             .respond(
                 serde_json::json!(7),
@@ -499,7 +666,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (bytes, permit, _) = receiver.recv().await.unwrap();
+        let (bytes, permit, _) = unwrap_data(receiver.recv().await.unwrap());
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             serde_json::json!({"id":7,"error":"response_size_limit"})
@@ -509,7 +676,7 @@ mod tests {
             .respond(serde_json::json!(8), Ok(serde_json::json!("still here")))
             .await
             .unwrap();
-        let (bytes, _, _) = receiver.recv().await.unwrap();
+        let (bytes, _, _) = unwrap_data(receiver.recv().await.unwrap());
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap()["result"],
             "still here"
@@ -517,7 +684,7 @@ mod tests {
     }
     #[tokio::test]
     async fn many_small_events_fit_where_a_count_of_messages_would_not() {
-        let (output, _receiver) = Output::channel();
+        let (output, _receiver) = Output::channel(false);
         let event = serde_json::json!({"event":"text_delta","bot":"b","data":{"text":"word"}});
         for _ in 0..4096 {
             output.try_send(event.clone()).unwrap();
@@ -529,7 +696,7 @@ mod tests {
     }
     #[tokio::test]
     async fn slow_consumers_hold_byte_budget_until_packets_are_released() {
-        let (output, mut receiver) = Output::channel();
+        let (output, mut receiver) = Output::channel(false);
         let event = serde_json::json!({"text":"x".repeat(750_000)});
         output.send(event.clone()).await.unwrap();
         output.send(event.clone()).await.unwrap();
@@ -555,5 +722,70 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+    #[tokio::test]
+    async fn framed_writer_flushes_hello_plain_then_coalesces_and_compresses_burst() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let (writer, reader) = tokio::io::duplex(256 * 1024);
+        let output = Output::writer(writer);
+        assert!(output.supports_wire());
+        // Plain hello reply before switching to framed zstd.
+        output
+            .try_respond(serde_json::json!(1), Ok(serde_json::json!({"wire":"zstd"})))
+            .unwrap();
+        output.enable_zstd().unwrap();
+        // Burst of 200 events queued before the writer wakes up.
+        let mut expected_raw = Vec::new();
+        for n in 0..200 {
+            let event = serde_json::json!({
+                "event": "text_delta",
+                "bot": format!("project.worker-{}", n % 8),
+                "turn": 17,
+                "cursor": 1000 + n,
+                "data": {"text": "streaming response token"}
+            });
+            expected_raw.extend_from_slice(Frame::encode(&event).unwrap().bytes());
+            output.try_send(event).unwrap();
+        }
+        // Plus one large payload (> OFFLOAD_MIN and > MAX_BATCH) that offloads to spawn_blocking.
+        let big =
+            serde_json::json!({"id": 2, "result": {"body": "abcdef0123456789".repeat(20_000)}});
+        expected_raw.extend_from_slice(Frame::encode(&big).unwrap().bytes());
+        output.try_send(big).unwrap();
+        output.drain().await.unwrap();
+        drop(output);
+
+        let mut reader = BufReader::new(reader);
+        let mut hello_line = String::new();
+        reader.read_line(&mut hello_line).await.unwrap();
+        let hello: Value = serde_json::from_str(&hello_line).unwrap();
+        assert_eq!(hello["id"], 1);
+        assert_eq!(hello["result"]["wire"], "zstd");
+
+        let mut wire_bytes = Vec::new();
+        reader.read_to_end(&mut wire_bytes).await.unwrap();
+        let reduction = 1.0 - (wire_bytes.len() as f64 / expected_raw.len() as f64);
+        assert!(
+            reduction >= 0.75,
+            "expected >= 75% wire reduction, got {:.1}% ({} -> {})",
+            reduction * 100.0,
+            expected_raw.len(),
+            wire_bytes.len()
+        );
+
+        let mut cursor = std::io::Cursor::new(&wire_bytes);
+        let mut decoded = Vec::new();
+        let mut frames = 0usize;
+        while let Some(chunk) =
+            agent_client::wire::read_frame_sync(&mut cursor, MAX_EVENT, MAX_EVENT).unwrap()
+        {
+            frames += 1;
+            decoded.extend_from_slice(&chunk);
+        }
+        assert_eq!(decoded, expected_raw);
+        assert!(
+            frames < 20,
+            "expected burst coalescing into far fewer frames than 201, got {frames}"
+        );
     }
 }

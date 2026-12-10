@@ -1121,10 +1121,13 @@ enum Command {
     /// reviewer, so `stats` counts its requests under it, and, with
     /// `label`, which one, such as the agent a window shows. A bot's own
     /// socket is named `agent` by the daemon and keeps that name. Said
-    /// again, it names the session anew.
+    /// again, it names the session anew. With `wire: "zstd"`, upgrades a
+    /// socket session to framed zstd after the plain NDJSON reply.
     Hello {
-        program: String,
+        #[serde(default)]
+        program: Option<String>,
         label: Option<String>,
+        wire: Option<String>,
     },
     /// Each provider's own model listing, for a client writing its model
     /// list. Asked when requested and kept five minutes; nothing runs on it.
@@ -2979,6 +2982,72 @@ fn forked(created: agent_runtime::store::Bot, duplicate: bool) -> Result<Value> 
     Ok(created)
 }
 
+/// Whether `id` is a valid request id: a u64 or a string up to 128 bytes.
+pub(crate) fn valid_request_id(id: &Value) -> bool {
+    match id {
+        Value::Number(number) => number.is_u64(),
+        Value::String(text) => text.len() <= 128,
+        _ => false,
+    }
+}
+
+/// Validate `Command::Hello` fields. Shared with `session::socket_reader` so
+/// reader framing switches only on requests `Service` will accept.
+pub(crate) fn validate_hello(
+    program: Option<&str>,
+    label: Option<&str>,
+    wire: Option<&str>,
+) -> Result<()> {
+    if let Some(program) = program {
+        let fits = (1..=32).contains(&program.len())
+            && (program.bytes()).all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            && !["unnamed", "agent", "other"].contains(&program);
+        if !fits {
+            return fail_with(
+                "invalid_program",
+                "a program is 1 to 32 of a-z, 0-9 and _, and not unnamed, agent or other",
+            );
+        }
+    } else if wire.is_none() {
+        return fail_with(
+            "invalid_program",
+            "a program is 1 to 32 of a-z, 0-9 and _, and not unnamed, agent or other",
+        );
+    }
+    if let Some(label) = label
+        && (!(1..=128).contains(&label.len()) || label.chars().any(char::is_control))
+    {
+        return fail_with(
+            "invalid_label",
+            "a label is 1 to 128 bytes of text, with no control characters",
+        );
+    }
+    if let Some(wire) = wire
+        && wire != agent_client::wire::WIRE_ZSTD
+    {
+        return fail_with("invalid_wire", "supported wire encoding is zstd");
+    }
+    Ok(())
+}
+
+/// Whether `request` is a valid socket `hello` upgrading the connection to
+/// framed zstd.
+pub(crate) fn hello_requests_zstd(request: &Request) -> bool {
+    if !valid_request_id(&request.id) {
+        return false;
+    }
+    let Command::Hello {
+        program,
+        label,
+        wire: Some(wire),
+    } = &request.command
+    else {
+        return false;
+    };
+    wire == agent_client::wire::WIRE_ZSTD
+        && validate_hello(program.as_deref(), label.as_deref(), Some(wire)).is_ok()
+}
+
 /// A read, a wait, or a lend of a bot's sandbox (a read of the bot), or a
 /// write that only records what its client says: one that waits only for
 /// its own session's queued admissions (`Service::must_settle`).
@@ -3578,6 +3647,9 @@ pub async fn run(config: Configuration) -> Result<()> {
         "tools":registry.names(),"providers":bindings,
         "fallbacks":config.fallbacks.json(),
         "durability":config.durability.label(),"partial_text_durable":false});
+    if config.socket.is_some() {
+        ready["wire"] = json!(agent_client::wire::WIRE_ZSTD);
+    }
     let mut sessions: HashMap<u64, Output> = HashMap::new();
     // The sandboxed bot each session on a bot's own socket answers as.
     let mut callers: HashMap<u64, i64> = HashMap::new();
@@ -4331,13 +4403,19 @@ pub async fn run(config: Configuration) -> Result<()> {
                         }
                         service.chores.count("write", landing);
                     }
-                    let (request_id, result, shutdown, serving) = match request {
+                    let (request_id, result, shutdown, serving, enable_zstd) = match request {
                         Ok(request) => {
                             let allowed = refused.is_none();
                             let shutdown = match request.command {
                                 Command::Shutdown { grace_ms } if allowed => Some(grace_ms),
                                 _ => None,
                             };
+                            let enable_zstd = allowed
+                                && matches!(
+                                    &request.command,
+                                    Command::Hello { wire: Some(wire), .. }
+                                        if wire == agent_client::wire::WIRE_ZSTD
+                                );
                             let admission = matches!(request.command, Command::Create { .. } | Command::Submit { .. });
                             let serves = allowed && matches!(request.command, Command::ServeApprovals { .. });
                             let answered = match &request.command {
@@ -4370,16 +4448,20 @@ pub async fn run(config: Configuration) -> Result<()> {
                             let serving = result.as_ref().ok().filter(|_| serves).and_then(|page| {
                                 Some((page["tag"].as_str()?.to_owned(), page["lease"].as_u64()?))
                             }).or(answered);
-                            (request_id, result, shutdown, serving)
+                            (request_id, result, shutdown, serving, enable_zstd)
                         }
                         // A request that did not parse is answered under its id when it had one.
                         Err(mut error) => {
                             let id = error.facts.as_mut().and_then(|facts| facts.remove("id"));
-                            (id.unwrap_or(Value::Null), Err(error), None, None)
+                            (id.unwrap_or(Value::Null), Err(error), None, None, false)
                         }
                     };
                     let shutdown = shutdown.filter(|_| result.is_ok());
+                    let enable_zstd = enable_zstd && result.is_ok();
                     reply(&mut service, &mut sessions, stdio_owner, id, &output, request_id, result).await?;
+                    if enable_zstd {
+                        let _ = output.enable_zstd();
+                    }
                     // What every session hears of it, such as a pause. One
                     // too far behind to hear it is closed, as a lagging
                     // follower is, and hears it in its next greeting.
@@ -8176,32 +8258,26 @@ impl Service {
                 }
                 (None, None) => Ok(json!({"companions": self.companions.listed()})),
             },
-            Command::Hello { program, label } => {
-                // A short name of its own; the daemon's are its own.
-                let fits = (1..=32).contains(&program.len())
-                    && (program.bytes())
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                    && !["unnamed", "agent", "other"].contains(&program.as_str());
-                if !fits {
-                    return fail_with(
-                        "invalid_program",
-                        "a program is 1 to 32 of a-z, 0-9 and _, and not unnamed, agent or other",
-                    );
-                }
-                if let Some(label) = &label
-                    && (!(1..=128).contains(&label.len()) || label.chars().any(char::is_control))
-                {
-                    return fail_with(
-                        "invalid_label",
-                        "a label is 1 to 128 bytes of text, with no control characters",
-                    );
+            Command::Hello {
+                program,
+                label,
+                wire,
+            } => {
+                validate_hello(program.as_deref(), label.as_deref(), wire.as_deref())?;
+                if wire.is_some() && !output.supports_wire() {
+                    return fail_with("invalid_wire", "wire encoding is only supported on sockets");
                 }
                 // A bot's own socket keeps the daemon's name for it.
-                if output.program() != AGENT {
+                if let Some(program) = program
+                    && output.program() != AGENT
+                {
                     output.name_program(self.commands.place(&program));
                     self.commands.label(session, output, label);
                 }
-                Ok(json!({}))
+                Ok(match wire {
+                    Some(wire) => json!({"wire": wire}),
+                    None => json!({}),
+                })
             }
             Command::Stats => {
                 let (waiting, running, queued, paced, pending_bytes, approvals, held) = store
@@ -13007,8 +13083,9 @@ mod tests {
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         let hello = Command::Hello {
-            program: "window".into(),
+            program: Some("window".into()),
             label: None,
+            wire: None,
         };
         let named = service.dispatch(hello, 1, &output, json!(1), Bound::default());
         named.await.unwrap();
@@ -13078,8 +13155,9 @@ mod tests {
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         let hello = |program: &str| Command::Hello {
-            program: program.into(),
+            program: Some(program.into()),
             label: None,
+            wire: None,
         };
         let named = service.dispatch(hello("window"), 1, &output, json!(1), Bound::default());
         named.await.unwrap();
@@ -13094,8 +13172,9 @@ mod tests {
         assert_eq!(service.commands.name(agent.program()), "agent");
         // A label says which window: the agent it shows.
         let labeled = |label: &str| Command::Hello {
-            program: "window".into(),
+            program: Some("window".into()),
             label: Some(label.into()),
+            wire: None,
         };
         let named = service.dispatch(labeled("shop.lead"), 1, &output, json!(5), Bound::default());
         named.await.unwrap();
@@ -14772,6 +14851,274 @@ mod tests {
         service.complete(bot, id, task, exit).await.unwrap();
         drop(service);
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn socket_wire_zstd_round_trips_and_shrinks_realistic_payloads_by_75_percent() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let dir = scratch("wire-zstd");
+        let store_path = dir.join("state.sqlite");
+        let socket_path = dir.join("daemon.sock");
+        let workspace = dir.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let config = Configuration {
+            store: store_path,
+            socket: Some(socket_path.clone()),
+            providers: vec![ProviderSpec::parse("openai=responses,http://127.0.0.1:9").unwrap()],
+            max_processes: None,
+            max_lasting: None,
+            max_active: None,
+            max_connecting: None,
+            max_pending: None,
+            max_pending_bytes: None,
+            max_input_bytes: None,
+            max_readers: Some(2),
+            max_load: None,
+            stall_timeout: None,
+            idle_exit: None,
+            await_owner: None,
+            shell_excludes: Vec::new(),
+            protected: Vec::new(),
+            protected_existing: Vec::new(),
+            protected_paths: Vec::new(),
+            walled: Vec::new(),
+            unreadable: Vec::new(),
+            own_copies: Vec::new(),
+            own_copy_files: Vec::new(),
+            fallbacks: Arc::new(agent_runtime::provider::Fallbacks::parse(Vec::new()).unwrap()),
+            models: None,
+            provider_config: None,
+            max_depth: None,
+            max_restarts: None,
+            durability: agent_runtime::store::Durability::Normal,
+        };
+        let daemon = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run(config))
+        });
+
+        // Wait until the socket is ready.
+        let (client, mut events) = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match agent_client::Client::connect(&socket_path).await {
+                    Ok(pair) => break pair,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(err) => panic!("failed to connect to test daemon: {err}"),
+                }
+            }
+        };
+
+        // Follow live events on the zstd-upgraded agent_client::Client.
+        client
+            .request("follow", json!({"bot": "*", "after": 0}))
+            .await
+            .unwrap();
+        let live = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(live["event"], "follow_live");
+
+        // Create 40 bots with realistic instructions via framed zstd requests.
+        let instructions =
+            "You are a focused worker handling repository maintenance and verification.\n"
+                .repeat(40);
+        for n in 0..40 {
+            let name = format!("project.worker-{n:02}");
+            let created = client
+                .request(
+                    "create",
+                    json!({
+                        "bot": name,
+                        "model": "openai/synthetic-model",
+                        "workspace": workspace.to_str().unwrap(),
+                        "instructions": instructions,
+                        "tools": ["shell", "read", "write", "edit"],
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(created["name"], name);
+        }
+        // Drain the 40 live `created` events delivered over framed zstd.
+        let mut seen_created = 0usize;
+        while seen_created < 40 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev["event"] == "created" {
+                seen_created += 1;
+            }
+        }
+        let inspected = client
+            .request("inspect", json!({"bot": "project.worker-00"}))
+            .await
+            .unwrap();
+        assert_eq!(inspected["instructions"], instructions);
+
+        // 1. Plain NDJSON client continues working identically without negotiating wire.
+        let plain_stream = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        let (plain_read, mut plain_write) = plain_stream.into_split();
+        let mut plain_reader = BufReader::new(plain_read);
+        let mut ready_line = String::new();
+        plain_reader.read_line(&mut ready_line).await.unwrap();
+        let ready: Value = serde_json::from_str(&ready_line).unwrap();
+        assert_eq!(ready["event"], "ready");
+        assert_eq!(ready["wire"], agent_client::wire::WIRE_ZSTD);
+
+        plain_write
+            .write_all(b"{\"id\":1,\"op\":\"bots\",\"limit\":100}\n")
+            .await
+            .unwrap();
+        let mut plain_bots_line = String::new();
+        plain_reader.read_line(&mut plain_bots_line).await.unwrap();
+        let plain_bots: Value = serde_json::from_str(&plain_bots_line).unwrap();
+        assert_eq!(plain_bots["result"]["bots"].as_array().unwrap().len(), 40);
+
+        plain_write
+            .write_all(b"{\"id\":2,\"op\":\"follow\",\"bot\":\"*\",\"after\":0}\n")
+            .await
+            .unwrap();
+        let mut plain_replay_bytes = 0usize;
+        let mut plain_replay_events = Vec::new();
+        let mut plain_saw_reply = false;
+        let mut plain_saw_live = false;
+        while !(plain_saw_reply && plain_saw_live) {
+            let mut line = String::new();
+            plain_reader.read_line(&mut line).await.unwrap();
+            plain_replay_bytes += line.len();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("id") == Some(&json!(2)) {
+                assert!(msg.get("result").is_some(), "follow failed: {msg}");
+                plain_saw_reply = true;
+            } else {
+                if msg["event"] == "follow_live" {
+                    plain_saw_live = true;
+                }
+                plain_replay_events.push(msg);
+            }
+        }
+        assert!(plain_replay_events.len() >= 41);
+
+        // 2. Raw framed zstd client: measure exact wire bytes vs plain NDJSON bytes.
+        let zstd_stream = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        let (zstd_read, mut zstd_write) = zstd_stream.into_split();
+        let mut zstd_reader = BufReader::new(zstd_read);
+        let mut zstd_ready = String::new();
+        zstd_reader.read_line(&mut zstd_ready).await.unwrap();
+        zstd_write
+            .write_all(b"{\"id\":1,\"op\":\"hello\",\"wire\":\"zstd\"}\n")
+            .await
+            .unwrap();
+        let mut hello_reply = String::new();
+        zstd_reader.read_line(&mut hello_reply).await.unwrap();
+        let hello_reply: Value = serde_json::from_str(&hello_reply).unwrap();
+        assert_eq!(hello_reply["result"]["wire"], "zstd");
+
+        async fn read_framed_messages(
+            reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        ) -> (usize, u8, Vec<Value>) {
+            let mut header = [0u8; agent_client::wire::HEADER_LEN];
+            reader.read_exact(&mut header).await.unwrap();
+            let (flags, wire_len) =
+                agent_client::wire::parse_header(header, agent_client::wire::MAX_DAEMON_FRAME)
+                    .unwrap();
+            let mut payload = vec![0u8; wire_len];
+            reader.read_exact(&mut payload).await.unwrap();
+            let decoded = agent_client::wire::decode_owned(
+                flags,
+                payload,
+                agent_client::wire::MAX_DAEMON_FRAME,
+            )
+            .unwrap();
+            let text = String::from_utf8(decoded).unwrap();
+            let messages = text
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect();
+            (agent_client::wire::HEADER_LEN + wire_len, flags, messages)
+        }
+
+        zstd_write
+            .write_all(&agent_client::wire::encode(
+                b"{\"id\":2,\"op\":\"bots\",\"limit\":100}\n",
+            ))
+            .await
+            .unwrap();
+        let (bots_wire_len, bots_flags, bots_msgs) = read_framed_messages(&mut zstd_reader).await;
+        assert_eq!(bots_flags, agent_client::wire::FLAG_ZSTD);
+        assert_eq!(bots_msgs.len(), 1);
+        assert_eq!(bots_msgs[0]["result"], plain_bots["result"]);
+        let bots_reduction = 1.0 - (bots_wire_len as f64 / plain_bots_line.len() as f64);
+        assert!(
+            bots_reduction >= 0.75,
+            "expected >= 75% wire reduction on bots, got {:.1}% ({} -> {})",
+            bots_reduction * 100.0,
+            plain_bots_line.len(),
+            bots_wire_len
+        );
+
+        zstd_write
+            .write_all(&agent_client::wire::encode(
+                b"{\"id\":3,\"op\":\"follow\",\"bot\":\"*\",\"after\":0}\n",
+            ))
+            .await
+            .unwrap();
+        let mut replay_wire_bytes = 0usize;
+        let mut framed_replay_events = Vec::new();
+        let mut framed_saw_reply = false;
+        let mut framed_saw_live = false;
+        while !(framed_saw_reply && framed_saw_live) {
+            let (wire_len, _flags, msgs) = read_framed_messages(&mut zstd_reader).await;
+            replay_wire_bytes += wire_len;
+            for msg in msgs {
+                if msg.get("id") == Some(&json!(3)) {
+                    assert!(msg.get("result").is_some(), "framed follow failed: {msg}");
+                    framed_saw_reply = true;
+                } else {
+                    if msg["event"] == "follow_live" {
+                        framed_saw_live = true;
+                    }
+                    framed_replay_events.push(msg);
+                }
+            }
+        }
+        assert_eq!(framed_replay_events, plain_replay_events);
+        let replay_reduction = 1.0 - (replay_wire_bytes as f64 / plain_replay_bytes as f64);
+        assert!(
+            replay_reduction >= 0.75,
+            "expected >= 75% wire reduction on follow replay, got {:.1}% ({} -> {})",
+            replay_reduction * 100.0,
+            plain_replay_bytes,
+            replay_wire_bytes
+        );
+
+        // Shut down daemon cleanly via the zstd client.
+        client.request("shutdown", json!({})).await.unwrap();
+        client.close().await;
+        drop(plain_write);
+        drop(plain_reader);
+        drop(zstd_write);
+        drop(zstd_reader);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || daemon.join().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

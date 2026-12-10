@@ -3,10 +3,13 @@
 Controllers live in the benchmark observer, outside the measured target tree.
 The target includes the daemon and its tool descendants, not CLI processes.
 """
+import ctypes
+import ctypes.util
 import json
 from pathlib import Path
 import queue
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -14,6 +17,106 @@ import time
 
 from .runtime_client import Client, number, serve_args
 from .targets import clean_env
+
+_WIRE_COMPRESS_MIN = 192
+_WIRE_MAX_FRAME = 8 << 20
+
+
+def _load_zstd_codec():
+    """Return a factory () -> (compress, decompress) for level-1 zstd frames,
+    using stdlib compression.zstd, python-zstandard, or system libzstd."""
+    try:
+        from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+
+        def _make_stdlib():
+            def compress(data):
+                return _stdlib_zstd.compress(data, level=1)
+
+            def decompress(data, limit):
+                out = _stdlib_zstd.decompress(data)
+                if len(out) > limit:
+                    raise ValueError('zstd frame exceeds limit')
+                return out
+
+            return compress, decompress
+
+        return _make_stdlib
+    except ImportError:
+        pass
+    try:
+        import zstandard as _zstandard  # type: ignore[import-not-found]
+
+        def _make_zstandard():
+            cctx = _zstandard.ZstdCompressor(level=1)
+            dctx = _zstandard.ZstdDecompressor()
+            return cctx.compress, lambda data, limit: dctx.decompress(data, max_output_size=limit)
+
+        return _make_zstandard
+    except ImportError:
+        pass
+    name = ctypes.util.find_library('zstd')
+    if not name:
+        return None
+    try:
+        lib = ctypes.CDLL(name)
+        lib.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_compressBound.restype = ctypes.c_size_t
+        lib.ZSTD_compress.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+        ]
+        lib.ZSTD_compress.restype = ctypes.c_size_t
+        lib.ZSTD_getFrameContentSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
+        lib.ZSTD_decompress.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        lib.ZSTD_decompress.restype = ctypes.c_size_t
+        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_isError.restype = ctypes.c_uint
+    except (OSError, AttributeError):
+        return None
+    unknown = (1 << 64) - 1
+    error_val = (1 << 64) - 2
+
+    def compress(data):
+        cap = lib.ZSTD_compressBound(len(data))
+        out = ctypes.create_string_buffer(cap)
+        n = lib.ZSTD_compress(out, cap, data, len(data), 1)
+        if lib.ZSTD_isError(n):
+            raise ValueError('zstd compress error')
+        return out.raw[:n]
+
+    def decompress(data, limit):
+        sz = lib.ZSTD_getFrameContentSize(data, len(data))
+        if sz in (unknown, error_val) or sz > limit:
+            raise ValueError('invalid or oversized zstd frame')
+        out = ctypes.create_string_buffer(sz)
+        n = lib.ZSTD_decompress(out, sz, data, len(data))
+        if lib.ZSTD_isError(n):
+            raise ValueError('zstd decompress error')
+        return out.raw[:n]
+
+    return lambda: (compress, decompress)
+
+
+_ZSTD_CODEC = _load_zstd_codec()
+
+
+def _read_exact(stream, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            return None if not buf else (_ for _ in ()).throw(EOFError('truncated wire frame'))
+        buf.extend(chunk)
+    return bytes(buf)
 
 
 class Connection:
@@ -25,30 +128,78 @@ class Connection:
         self.socket = socket.socket(socket.AF_UNIX)
         try:
             self.socket.connect(str(path))
-            self.reader = self.socket.makefile('r')
+            self.reader = self.socket.makefile('rb')
         except BaseException:
             self.socket.close()
             raise
         self.queue, self.saved, self.durable = queue.Queue(), [], []
         self.next_id = 0
+        self.framed = False
+        self._compress = None
+        self._decompress = None
+        self.worker = None
+
+        try:
+            self.socket.settimeout(5)
+            while True:
+                line = self.reader.readline()
+                if not line:
+                    raise EOFError('daemon disconnected before ready')
+                event = json.loads(line)
+                if event.get('event') == 'ready':
+                    self.ready = event
+                    break
+                self.record(event)
+            if _ZSTD_CODEC is not None and self.ready.get('wire') == 'zstd':
+                self.next_id += 1
+                hello_id = self.next_id
+                self.socket.sendall(
+                    (json.dumps({'id': hello_id, 'op': 'hello', 'wire': 'zstd'}) + '\n').encode()
+                )
+                while True:
+                    line = self.reader.readline()
+                    if not line:
+                        raise EOFError('daemon disconnected during hello')
+                    event = json.loads(line)
+                    if event.get('id') == hello_id:
+                        if 'error' not in event:
+                            self.framed = True
+                            self._compress, self._decompress = _ZSTD_CODEC()
+                        break
+                    self.record(event)
+            self.socket.settimeout(None)
+        except Exception:
+            self.close()
+            raise
 
         def read():
             try:
-                for line in self.reader:
-                    event = json.loads(line)
-                    self.record(event)
-            except (OSError, ValueError):
+                if not self.framed:
+                    for line in self.reader:
+                        event = json.loads(line)
+                        self.record(event)
+                else:
+                    while True:
+                        header = _read_exact(self.reader, 5)
+                        if header is None:
+                            break
+                        flags, length = struct.unpack('>BI', header)
+                        if flags not in (0, 1) or length > _WIRE_MAX_FRAME:
+                            break
+                        payload = _read_exact(self.reader, length) if length else b''
+                        if payload is None:
+                            break
+                        raw = payload if flags == 0 else self._decompress(payload, _WIRE_MAX_FRAME)
+                        for line in raw.splitlines():
+                            if line:
+                                self.record(json.loads(line))
+            except (OSError, ValueError, EOFError):
                 pass
             finally:
                 self.queue.put(None)
 
         self.worker = threading.Thread(target=read, daemon=True)
         self.worker.start()
-        try:
-            self.ready = self.receive(lambda e: e.get('event') == 'ready')
-        except Exception:
-            self.close()
-            raise
 
     def record(self, event):
         if self.retain_durable and 'cursor' in event and event.get('event') != 'follow_live':
@@ -56,6 +207,13 @@ class Connection:
         if event.get('event') == 'turn_finished':
             event['_received_at'] = time.monotonic()
         self.queue.put(event)
+
+    def _encode_wire(self, raw):
+        if len(raw) >= _WIRE_COMPRESS_MIN:
+            packed = self._compress(raw)
+            if len(packed) < len(raw):
+                return struct.pack('>BI', 1, len(packed)) + packed
+        return struct.pack('>BI', 0, len(raw)) + raw
 
     def request(self, op, **params):
         if op == 'submit':
@@ -69,7 +227,8 @@ class Connection:
             if getattr(self, 'settings', None):
                 params.setdefault('settings', self.settings)
         self.next_id += 1
-        self.socket.sendall((json.dumps(dict(id=self.next_id, op=op, **params)) + '\n').encode())
+        raw = (json.dumps(dict(id=self.next_id, op=op, **params)) + '\n').encode()
+        self.socket.sendall(self._encode_wire(raw) if self.framed else raw)
         return self.receive(lambda e: e.get('id') == self.next_id)
 
     def close(self):
@@ -77,7 +236,8 @@ class Connection:
             self.socket.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        self.worker.join(timeout=2)
+        if self.worker is not None:
+            self.worker.join(timeout=2)
         self.reader.close()
         self.socket.close()
 
