@@ -88,6 +88,52 @@ class StorageProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'raw artifacts'):
                 list(export(path))
 
+    def test_packed_nodes_are_measured_and_exported_as_their_original_bytes(self):
+        try:
+            from compression import zstd
+        except ImportError:
+            try:
+                import zstandard as zstd
+            except ImportError:
+                self.skipTest('packed node decoding needs Python 3.14 or zstandard')
+        text = 'history ' * 256
+        item = json.dumps({'role': 'user', 'content': [{'text': text}]}).encode()
+        packed = zstd.compress(item)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.sqlite'
+            with sqlite3.connect(path) as db:
+                db.executescript('''CREATE TABLE nodes(id INTEGER, item BLOB, packed INTEGER);
+                    CREATE TABLE messages(id INTEGER, text TEXT, node INTEGER);
+                    CREATE TABLE retained_turns(turn INTEGER);
+                    CREATE TABLE artifacts(turn INTEGER,call_id TEXT,stream TEXT,data BLOB,raw_bytes INTEGER,file TEXT);
+                    CREATE TABLE events(id INTEGER); CREATE TABLE compactions(node INTEGER);''')
+                db.execute('INSERT INTO nodes VALUES (1,?,?)', (packed, len(item)))
+                db.execute('INSERT INTO messages VALUES (1,?,1)', (text,))
+            self.assertEqual(list(export(path)), [('node', item), ('prompt', text.encode())])
+            result = profile(path)
+            self.assertEqual(result['node_payloads'], [dict(kind='user', rows=1, bytes=len(item))])
+            self.assertEqual(result['stored_node_bytes'], len(packed))
+            self.assertEqual(result['duplicate_prompt_bytes'], len(text))
+            self.assertEqual(result['payload_bytes']['nodes'], len(item))
+
+    def test_file_backed_artifacts_have_unknown_size_and_cannot_be_exported_as_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.sqlite'
+            with sqlite3.connect(path) as db:
+                db.executescript("""CREATE TABLE nodes(id INTEGER, item BLOB, packed INTEGER);
+                    CREATE TABLE messages(id INTEGER, text TEXT, node INTEGER);
+                    CREATE TABLE retained_turns(turn INTEGER);
+                    CREATE TABLE artifacts(turn INTEGER,call_id TEXT,stream TEXT,data BLOB,raw_bytes INTEGER,file TEXT);
+                    CREATE TABLE events(id INTEGER); CREATE TABLE compactions(node INTEGER);
+                    INSERT INTO artifacts VALUES (1,'call','stdout',x'',0,'outside');""")
+            result = profile(path)
+            self.assertEqual(result['file_backed_artifacts'], 1)
+            self.assertIsNone(result['payload_bytes']['artifacts'])
+            corpus = Path(directory) / 'corpus.sqlite'
+            with self.assertRaisesRegex(ValueError, 'file-backed'):
+                create(corpus, export(path))
+            self.assertFalse(corpus.exists())
+
     def test_corpus_is_deterministic_and_refuses_overwrite(self):
         for kind in ('repeated', 'varied', 'entropy'):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:

@@ -13,7 +13,8 @@
 // waits too, as a disk whose queue is full holds a writer; writes to pipes
 // and sockets do not, nor SQLite's, which uses pwrite(2).
 //
-//   cc -O2 -shared -fPIC -o slow_sync.so slow_sync.c -ldl
+//   Linux: cc -O2 -shared -fPIC -o slow_sync.so slow_sync.c -ldl
+//   macOS: cc -O2 -dynamiclib -o slow_sync.dylib slow_sync.c (fsync only)
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -53,6 +54,19 @@ static void wait_out(void) {
     }
 }
 
+#ifdef __APPLE__
+// SQLite syncs each WAL commit with fsync on macOS. Calls from the
+// interposing library itself still go to the original implementation.
+static int slow_fsync(int fd) {
+    wait_out();
+    return fsync(fd);
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { int (*replacement)(int); int (*original)(int); } sync_hook = {
+    slow_fsync, fsync
+};
+#else
 static int writes(void) {
     static int on = -1;
     if (on < 0) {
@@ -84,7 +98,7 @@ int fdatasync(int fd) {
     static int (*real)(__VA_ARGS__);                                           \
     if (!real) real = (int (*)(__VA_ARGS__))dlsym(RTLD_NEXT, name);           \
     mode_t mode = 0;                                                           \
-    if (flags & (O_CREAT | O_TMPFILE)) {                                       \
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {               \
         va_list given;                                                         \
         va_start(given, flags);                                                \
         mode = va_arg(given, mode_t);                                          \
@@ -157,3 +171,4 @@ ssize_t writev(int fd, const struct iovec *slices, int count) {
     if (file_writes() && fstat(fd, &found) == 0 && S_ISREG(found.st_mode)) wait_out();
     return real(fd, slices, count);
 }
+#endif

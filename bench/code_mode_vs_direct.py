@@ -65,8 +65,13 @@ class Feed(Pipe):
         request, _ = self.send(op, **params)
         deadline = time.monotonic() + timeout
         while True:
-            item = self.feed.get(timeout=max(0.01, deadline - time.monotonic()))
-            if item is not None and item[1].get('id') == request:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise queue.Empty
+            item = self.feed.get(timeout=remaining)
+            if item is None:
+                raise EOFError('daemon closed before replying')
+            if item[1].get('id') == request:
                 return item[1]
 
 

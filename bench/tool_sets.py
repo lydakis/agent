@@ -24,7 +24,6 @@ tool sets runs too, so this screen compares a build with sets against main).
 import argparse
 import json
 import platform
-import shutil
 import statistics
 import time
 from datetime import datetime, timezone
@@ -163,8 +162,6 @@ def main():
     parser.add_argument('--active', type=int, default=30)
     parser.add_argument('--mode', choices=('sets', 'own'), default='sets')
     args = parser.parse_args()
-    if args.out.exists():
-        shutil.rmtree(args.out)
     args.out.mkdir(parents=True)
     _, url = start()
     rows = [run(args.binary.resolve(), args.out, n, min(args.active, n), args.mode, url) for n in args.bots]

@@ -58,7 +58,6 @@ class Model(http.server.BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(length))
         users = [i for i in request['input'] if i.get('role') == 'user']
         user = users[-1]['content'][0]['text'] if users else ''
-        last = request['input'][-1]
         done = sum(1 for i in request['input'] if i.get('type') == 'function_call_output'
                    and i.get('call_id', '').startswith('t' + str(len(users)) + '-'))
         if user.startswith('[compaction request]') or 'summar' in (request.get('instructions') or '')[:200].lower() and not user.startswith(('run:', 'ask:')):

@@ -29,6 +29,7 @@ import pty
 import shutil
 import struct
 import subprocess
+import tempfile
 import termios
 import sys
 import threading
@@ -273,13 +274,11 @@ def start_model(out):
 
 def run(bin_dir, out, minutes, every, window, saves, open_window, edit_rule=None):
     out = Path(out).resolve()
-    if out.exists():
-        shutil.rmtree(out)
     out.mkdir(parents=True)
     server, url = start_model(out)
-    root = Path.home() / '.lead-cache' / out.name
-    if root.exists():
-        shutil.rmtree(root)
+    scratch = Path.home() / '.lead-cache'
+    scratch.mkdir(exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix='run-', dir=scratch))
     home, repo = root / 'h', root / 'shop'
     (home / '.agent').mkdir(parents=True)
     (root / 'gitconfig').write_text('[user]\n\tname = Eval\n\temail = eval@example.com\n'

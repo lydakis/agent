@@ -27,30 +27,7 @@ from pathlib import Path
 
 import subprocess
 
-from bench import lookout_scale
-from bench.lookout_scale import Bench, Sampler
-
-
-def cpu_seconds(pid):
-    """A process's CPU seconds: from /proc on Linux, from `ps` on macOS."""
-    if Path('/proc').is_dir():
-        return proc_cpu_seconds(pid)
-    try:
-        text = subprocess.run(['ps', '-o', 'time=', '-p', str(pid)], capture_output=True,
-                              text=True, check=True).stdout.strip()
-    except (subprocess.CalledProcessError, OSError):
-        return 0.0
-    # [[dd-]hh:]mm:ss.ss
-    days, _, clock = text.rpartition('-')
-    seconds = 0.0
-    for part in clock.split(':'):
-        seconds = seconds * 60 + float(part)
-    return seconds + (int(days) * 86400 if days else 0)
-
-
-proc_cpu_seconds = lookout_scale.cpu_seconds
-# The samplers count CPU this way on either system.
-lookout_scale.cpu_seconds = cpu_seconds
+from bench.lookout_scale import Bench, Sampler, cpu_seconds, rss_mib
 
 
 class Follows(Bench):
@@ -175,9 +152,7 @@ def memory(pid):
     has in (file), which depend on which binary file was written last."""
     if not Path('/proc').is_dir():
         # macOS tells resident size whole.
-        rss = subprocess.run(['ps', '-o', 'rss=', '-p', str(pid)], capture_output=True,
-                             text=True).stdout.strip()
-        return {'rss_mib': round(int(rss or 0) / 1024, 1)}
+        return {'rss_mib': round(rss_mib(pid), 1)}
     status = Path(f'/proc/{pid}/status').read_text()
     kib = {line.split(':')[0]: int(line.split()[1]) for line in status.splitlines()
            if line.startswith(('RssAnon', 'RssFile'))}

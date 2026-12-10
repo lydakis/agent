@@ -59,7 +59,7 @@ def run(binary, agents, rounds, arm):
                 create(f'f{n}')
             lead = create('lead', declare=[ASK])
             task = create('task', lead)
-            docs = create('docs', lead)
+            create('docs', lead)
             create('helper', task, approve=['shell'], approver='auto', settings={'approval_hold_ms': 2000})
             assert 'result' in control.request('follow', bot='*', after=0)
 

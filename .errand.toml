@@ -2,7 +2,7 @@
 # machine you own. Runs stay explicit (select a profile); nothing is applied
 # back to this checkout unless asked.
 #
-#   errand --profile cabal -- sh -c 'cargo build --release --locked && cargo test'
+#   errand --profile cabal -- sh -c 'cargo build --release --locked --workspace --bins && cargo test --locked --workspace'
 #   errand --profile cabal -- sh -c 'AGENT_TEST_RUNTIME=1 .local/venv/bin/python -m unittest discover -s tests'
 #
 # The build tree and the Python venv are named runner caches at their usual

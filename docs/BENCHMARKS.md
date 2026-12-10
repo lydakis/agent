@@ -68,6 +68,16 @@ The custom command must implement the binary fixture contract below.
 For standalone startup timing use Hyperfine instead. Profiling should be a
 separate run, since profilers change execution cost and latency.
 
+### Reusing a Sonny benchmark seed
+
+Sonny benchmark seeds keep each agent's absolute project path. Runs that use
+the same scratch path take turns. Keep the seed and results under `.local/`.
+The projects, switch, usage, and hub benchmarks share `/tmp/projects-open`.
+UI loads, held-window, lead-switch, and margin catch-up share `/tmp/ui-loads`.
+If a benchmark reports that its scratch path is occupied, wait for the active
+run. If none is running, inspect the directory and move it aside before retrying.
+A UI seed created under an older scratch path needs a fresh `--seeds` directory.
+
 ## Real-engine adapters
 
 Install Pi's pinned packages with Node.js 22.19 or later and pnpm. The Codex adapter
@@ -968,10 +978,13 @@ done
 Add `--codec lz4` to compare LZ4 instead of zlib in the isolated screen.
 For a synthetic store containing raw artifacts, replace `--profile` with
 `--store PATH` to export its node, inline prompt, and artifact bytes into a
-separate corpus. The exporter rejects compressed artifacts instead of silently
-benchmarking their encoded representation; use decoded protocol output for
-that corpus. The profiler supports both formats and distinguishes logical
-artifact bytes from `stored_artifact_bytes`.
+separate corpus. The exporter and profiler decode packed history nodes with
+Python 3.14 or the `zstandard` module. The profiler reports logical node bytes
+and `stored_node_bytes` separately. Use decoded protocol output to build a
+corpus from compressed or file-backed artifacts. The profiler counts the bytes
+held in SQLite as `stored_artifact_bytes` and reports logical artifact bytes
+when all artifacts are stored in SQLite. A file-backed artifact makes the
+logical total unknown.
 The native screen verifies every byte after reopening for both raw and
 compressed storage. It reports repeated write CPU/wall time, final checkpoint
 time, disk bytes, and identical bounded partial reads; it deletes its temporary

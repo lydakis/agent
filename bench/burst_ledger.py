@@ -150,8 +150,12 @@ class Recorder:
         # the new daemon's stream would repeat what is already written.
         self.file = open(path, mode)
         self.cursor = after
-        self.process = subprocess.Popen([str(agent), 'follow', '--all', '--after', str(after)], env=env,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        try:
+            self.process = subprocess.Popen([str(agent), 'follow', '--all', '--after', str(after)], env=env,
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except BaseException:
+            self.file.close()
+            raise
         self.thread = threading.Thread(target=self.read, daemon=True)
         self.thread.start()
 
@@ -173,7 +177,11 @@ class Recorder:
             self.process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.process.kill()
+            self.process.wait(timeout=5)
         self.thread.join(timeout=5)
+        if self.thread.is_alive():
+            raise RuntimeError('Follow output did not close when the process exited')
+        self.process.stdout.close()
         self.file.close()
 
 
@@ -273,7 +281,8 @@ def lead_view(acp_log):
     the person, each with when."""
     from . import role_eval  # which imports this module
     notes, calls, said, chunks = [], [], [], {}
-    rows = [json.loads(line) for line in open(acp_log)]
+    with open(acp_log) as log:
+        rows = [json.loads(line) for line in log]
     theirs, started, sessions = role_eval.prompted(rows), set(), role_eval.lead_sessions(rows)
     for row in rows:
         m = row.get('m') or {}
@@ -348,31 +357,32 @@ def agents(events_path):
     found = {}
     if not Path(events_path).exists():
         return found
-    for line in open(events_path):
-        e = json.loads(line)
-        bot = e.get('bot')
-        if not bot:
-            continue
-        a = found.setdefault(bot, {'turns': {}, 'rounds': 0, 'input_tokens': 0, 'cached_input_tokens': 0,
-                                   'output_tokens': 0, 'errors': [], 'deleted': False, 'aside': {}})
-        data = e.get('data') or {}
-        if e['event'] == 'turn_finished':
-            status = data.get('status', '?')
-            a['turns'][status] = a['turns'].get(status, 0) + 1
-            if data.get('error'):
-                a['errors'].append(data['error'])
-        elif e['event'] == 'usage':
-            a['rounds'] += 1
-            for k in ('input_tokens', 'cached_input_tokens', 'output_tokens'):
-                a[k] += data.get(k) or 0
-            # A round beside the turn's own work, such as a compaction's
-            # summary: its rounds and input by what it was for.
-            if data.get('purpose'):
-                side = a['aside'].setdefault(data['purpose'], {'rounds': 0, 'input_tokens': 0})
-                side['rounds'] += 1
-                side['input_tokens'] += data.get('input_tokens') or 0
-        elif e['event'] == 'deleted':
-            a['deleted'] = True
+    with open(events_path) as events:
+        for line in events:
+            e = json.loads(line)
+            bot = e.get('bot')
+            if not bot:
+                continue
+            a = found.setdefault(bot, {'turns': {}, 'rounds': 0, 'input_tokens': 0, 'cached_input_tokens': 0,
+                                       'output_tokens': 0, 'errors': [], 'deleted': False, 'aside': {}})
+            data = e.get('data') or {}
+            if e['event'] == 'turn_finished':
+                status = data.get('status', '?')
+                a['turns'][status] = a['turns'].get(status, 0) + 1
+                if data.get('error'):
+                    a['errors'].append(data['error'])
+            elif e['event'] == 'usage':
+                a['rounds'] += 1
+                for k in ('input_tokens', 'cached_input_tokens', 'output_tokens'):
+                    a[k] += data.get(k) or 0
+                # A round beside the turn's own work, such as a compaction's
+                # summary: its rounds and input by what it was for.
+                if data.get('purpose'):
+                    side = a['aside'].setdefault(data['purpose'], {'rounds': 0, 'input_tokens': 0})
+                    side['rounds'] += 1
+                    side['input_tokens'] += data.get('input_tokens') or 0
+            elif e['event'] == 'deleted':
+                a['deleted'] = True
     return found
 
 
@@ -381,15 +391,16 @@ def unkept(lookout_log, lead):
     most it said were waiting after a note."""
     dropped, waiting = 0, 0
     if Path(lookout_log).exists():
-        for line in open(lookout_log):
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if row.get('lead') != lead:
-                continue
-            dropped += 'skipped' in row and 'source' in row
-            waiting = max(waiting, row.get('waiting') or 0)
+        with open(lookout_log) as log:
+            for line in log:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get('lead') != lead:
+                    continue
+                dropped += 'skipped' in row and 'source' in row
+                waiting = max(waiting, row.get('waiting') or 0)
     return {'not_kept': dropped, 'most_waiting': waiting}
 
 

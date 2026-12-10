@@ -6,11 +6,16 @@ store without changing it. Corpus files can contain source transcript data:
 keep them in the ignored local directory. Reports contain only aggregates.
 """
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import random
 import sqlite3
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.storage_profile import file_backed_artifacts, source_nodes  # noqa: E402
 
 
 def synthetic(profile, count):
@@ -36,12 +41,15 @@ def synthetic(profile, count):
 
 
 def export(store):
-    with sqlite3.connect(Path(store).resolve().as_uri() + '?mode=ro', uri=True) as db:
+    with closing(sqlite3.connect(Path(store).resolve().as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
+        if file_backed_artifacts(db):
+            raise ValueError('corpus export cannot read file-backed artifacts from the store; export through the artifact protocol')
         if db.execute('SELECT EXISTS(SELECT 1 FROM artifacts WHERE raw_bytes>0)').fetchone()[0]:
             raise ValueError('corpus export requires raw artifacts; export decoded bytes through the artifact protocol first')
+        source_nodes(db)
         for kind, query in (
-                ('node', 'SELECT item FROM nodes ORDER BY id'),
+                ('node', 'SELECT item FROM source_nodes ORDER BY id'),
                 ('prompt', 'SELECT CAST(text AS BLOB) FROM messages ORDER BY id'),
                 ('artifact', 'SELECT data FROM artifacts ORDER BY turn,call_id,stream')):
             for (data,) in db.execute(query):
@@ -54,16 +62,20 @@ def create(path, records):
     with path.open('xb'):
         pass
     digest, count, size = hashlib.sha256(), 0, 0
-    with sqlite3.connect(path) as db:
-        db.execute('CREATE TABLE payloads(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,data BLOB NOT NULL)')
-        for count, (kind, data) in enumerate(records, 1):
-            kind_bytes = kind.encode()
-            digest.update(len(kind_bytes).to_bytes(8, 'little'))
-            digest.update(kind_bytes)
-            digest.update(len(data).to_bytes(8, 'little'))
-            digest.update(data)
-            size += len(data)
-            db.execute('INSERT INTO payloads VALUES (?,?,?)', (count, kind, data))
+    try:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE payloads(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,data BLOB NOT NULL)')
+            for count, (kind, data) in enumerate(records, 1):
+                kind_bytes = kind.encode()
+                digest.update(len(kind_bytes).to_bytes(8, 'little'))
+                digest.update(kind_bytes)
+                digest.update(len(data).to_bytes(8, 'little'))
+                digest.update(data)
+                size += len(data)
+                db.execute('INSERT INTO payloads VALUES (?,?,?)', (count, kind, data))
+    except BaseException:
+        path.unlink()
+        raise
     return {'records': count, 'payload_bytes': size, 'sha256': digest.hexdigest()}
 
 
