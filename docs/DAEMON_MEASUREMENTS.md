@@ -17078,3 +17078,11 @@ lead's newest reply, and daemon CPU per switch:
 - Switching to the lead with many asks is five to six times faster, and
   the daemon spends a tenth of the CPU on it. Every other lead is even or
   faster.
+
+### Store test
+
+`tests/test_release_stores.py` with the 0.12.10 fixture
+(`tests/fixtures/store-v0.12.10.sql`, made from the published daemon) and
+0.12.9's: each opens on main, runs, goes down with `store_down.py` and
+opens on its release. It passes. 0.12.8's fixture goes, keeping the last
+two releases'.
