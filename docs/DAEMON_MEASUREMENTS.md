@@ -16875,34 +16875,47 @@ Observations:
 
 ## A refused call keeps its place in line, 2026-12-10
 
-Measured in a 4-CPU cloud container: main at 105f936 against this change,
-release builds, one run a side, one after the other. `bench.pace_fairness`
-plays Bedrock with `bench.streaming_model`: no rate-limit headers, a
-tokens-per-minute quota charged a call's input and its reserve when it
-starts and settled to input and ten times its output when it ends. 100
-small agents (a history of about 500 tokens) take one-call turns back to
-back; one lead with a history of about 100,000 tokens takes a turn 5 s
-after its last one ends. 300 s measured after 20 s of warm-up.
+Measured in a 4-CPU cloud container: main at 105f936 against this change
+(17b1ad1, whose pacer is the merged head's), release builds, one run a
+side, one after the other. `bench.pace_fairness` plays Bedrock with
+`bench.streaming_model`: no rate-limit headers, a tokens-per-minute quota
+charged a call's input and its reserve when it starts and settled to input
+and ten times its output when it ends. 100 small agents (about 500 tokens
+of instructions, and as context only their newest message and the reply
+before it, so their calls stay one size) take one-call turns back to back;
+one lead with a history of about 100,000 tokens takes a turn 5 s after its
+last one ends. 300 s measured after 20 s of warm-up. The control's lead is
+one more small agent (`--lead-bytes 0`).
 
-| Run | Quota/min, reserve | Side | Lead turns | Lead turn, s | Lead refused/sent | Small turns | Small p50 / p95 / max, s |
-| --- | --- | --- | ---: | --- | ---: | ---: | --- |
-| tight | 600,000, 4,000 | main | 0 (one open all 300 s) | | 10/11 | 908 | 31.9 / 39.4 / 131.7 |
-| | | this change | 6 | 18.6 to 49.7 | 6/13 | 800 | 38.9 / 51.3 / 84.8 |
-| big | 1,000,000, 4,000 | main, 2026-12-09 | 4 (one open 77 s) | 14 to 94 | 8/13 | 1,179 | 26 / 32 / 52 |
-| | | this change | 8 | 21.2 to 37.8 | 7/16 | 1,084 | 28.3 / 37.7 / 41.1 |
-| same size (lead history 1,000 tokens) | 1,000,000, 4,000 | main | 10 | 14.2 to 31.7 | 0 | 1,254 | 24.1 / 32.1 / 58.4 |
-| | | this change | 10 | 15.5 to 31.2 | 0 | 1,241 | 24.6 / 31.5 / 34.4 |
-| realistic reserve | 3,000,000, 64,000 | main, 2026-12-09 | 18 | 7 to 18 | 2/21 | 2,838 | 10 / 17 / 26 |
-| | | this change | 19 | 5.8 to 17.5 | 1/21 | 2,822 | 10.2 / 16.4 / 20.1 |
+| Run | Quota/min, reserve | Side | Lead turns | Lead turn, s | Lead refused/sent | Small turns | Small p50 / p95 / max, s | Quota served, M tokens |
+| --- | --- | --- | ---: | --- | ---: | ---: | --- | ---: |
+| tight | 600,000, 4,000 | main | 5 (one open 49 s) | 19.1 to 56.3 | 5/11 | 1,160 | 25.2 / 33.6 / 48.9 | 3.62 |
+| | | this change | 8 | 17.4 to 34.8 | 7/16 | 1,066 | 28.7 / 35.1 / 55.4 | 3.76 |
+| big | 1,000,000, 4,000 | main | 12 | 12.5 to 41.7 | 3/16 | 1,766 | 15.7 / 25.5 / 37.5 | 6.22 |
+| | | this change | 13 | 11.2 to 21.2 | 5/19 | 1,725 | 17.2 / 21.5 / 25.8 | 6.22 |
+| control | 1,000,000, 4,000 | main | 16 | 9.8 to 20.1 | 0 | 2,245 | 13.0 / 18.2 / 26.2 | 6.08 |
+| | | this change | 17 | 7.7 to 19.2 | 0 | 2,281 | 12.9 / 17.8 / 21.7 | 6.11 |
 
-On main a call refused for pace handed its place on and went to the back
-of the line when it came back, about 100 turns, so the lead's big call,
-the first refused whenever the quota ran short, could wait the whole line
-again after every refusal: none of its turns finished in 300 s at the
-tight quota. With the change it goes first for its first three tries.
-The quota served is the same on both sides (input plus ten times output,
-3.76 against 3.67 million tokens tight, 6.22 against 6.22 same size); the
-small agents' fewer turns are the tokens the lead's turns took, one lead
-turn costing about as much as 50 small ones. With calls of one size, or a
-reserve that narrows the gap between them, nothing changes. The 2026-12-09
-main rows were measured on 1a9e308, whose pacer is the same as 105f936's.
+On main a call refused for pace hands its place on and goes to the back of
+the line when it comes back, about 100 turns. The lead's call, many times
+the others', is the one refused whenever the quota runs short, so it waits
+the line again after each refusal: its slowest turns took 42 to 56 s, and
+one was still open at the end of the tight run. With the change it goes
+first for its first three tries: its slowest turn took 21 s at the normal
+quota and 35 s at the tight one, and it finished more turns. The quota
+served is the same within 4%; the small agents' fewer turns are the
+tokens the lead's extra turns took, one lead turn costing about as much
+as 50 small ones. With calls of one size nothing changes.
+
+The gap grows as the small agents' histories do. A first run of the
+bench, which let every small agent keep its whole history (from about 500
+tokens to about 2,500 by the end), so that calls grew with the turns each
+side finished, saw the lead finish no turn at all in 300 s at the tight
+quota on main, against 6 with the change.
+
+The Perf workflow's matched screen (`bench.perf_gate`, base against head,
+alternating rounds) on this pull request counted the same store work per
+turn and warned on nothing: admission, completion, footprint, lifecycle
+and Sonny within its bounds. The change adds one number to a call's place
+in line and a branch taken only on a full ramp, which those benches never
+reach.

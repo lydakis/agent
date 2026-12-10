@@ -2,7 +2,8 @@
 `bench.streaming_model` playing Bedrock (no rate-limit headers, quota
 charged input + reserve at a call's start and settled at its end); one
 'lead' bot with a big history, the person's agent, takes a turn
---lead-gap seconds after its last one ends. Reports each side's turn
+--lead-gap seconds after its last one ends (--lead-bytes 0: a lead the
+size of the others, the control). Reports each side's turn
 latency and the lead's retries, refusals, parks and holds.
 
 Run from the repo root after `cargo build --release --bin agent`:
@@ -23,7 +24,7 @@ async def run(a):
     mock_cmd = [sys.executable, str(HERE / 'streaming_model.py'), '--stats', str(out / 'mock.json'),
                 '--ttft-ms', str(a.ttft_ms), '--tokens', str(a.tokens), '--tps', str(a.tps),
                 '--tpm', str(a.tpm), '--charge-output', str(a.reserve), '--burn', str(a.burn),
-                '--no-headers', '--jitter', '0.5', '--big-bytes', str(a.lead_bytes // 2)]
+                '--no-headers', '--jitter', '0.5', '--big-bytes', str(a.lead_bytes // 2 or 1 << 20)]
     if a.no_retry_after:
         mock_cmd.append('--no-retry-after')
     mock = subprocess.Popen(mock_cmd, stdout=subprocess.PIPE, text=True)
@@ -47,10 +48,14 @@ async def run(a):
                 await asyncio.sleep(.02)
         workers = [f'w{i}' for i in range(a.bots)]
         small = 'Test agent. ' + 'x' * a.worker_bytes
-        big = 'Lead agent.'
-        futs = [ctl.send('create', bot=b, workspace=str(ws), model='openai/mock', instructions=small, tools=['echo'])
-                for b in workers]
-        futs.append(ctl.send('create', bot='lead', workspace=str(ws), model='openai/mock', instructions=big, tools=['echo']))
+        # A worker's calls stay one size: its context is its newest message
+        # and the reply before it. The lead keeps its whole history, the
+        # big seed included; with no seed it is one more worker.
+        bounded = {'context_items': 2}
+        futs = [ctl.send('create', bot=b, workspace=str(ws), model='openai/mock', instructions=small,
+                         tools=['echo'], settings=bounded) for b in workers]
+        lead = dict(instructions='Lead agent.') if a.lead_bytes else dict(instructions=small, settings=bounded)
+        futs.append(ctl.send('create', bot='lead', workspace=str(ws), model='openai/mock', tools=['echo'], **lead))
         for r in await asyncio.gather(*futs):
             assert 'result' in r, r
         fire = await Conn.open(sock)
@@ -90,14 +95,16 @@ async def run(a):
             else:
                 submit(bot)
         # The lead's history: one big message answered before the storm.
-        seeded = asyncio.get_running_loop().create_future()
-        def seed_done(m):
-            if m.get('bot') == 'lead' and m.get('event') == 'turn_finished' and not seeded.done():
-                seeded.set_result(m['data'])
-        fire.on_event = seed_done
-        r = await ctl.request('submit', bot='lead', request_id='seed', prompt='z' * a.lead_bytes, delivery='reject')
-        assert 'result' in r, r
-        print('seeded', await asyncio.wait_for(seeded, 60), flush=True)
+        if a.lead_bytes:
+            seeded = asyncio.get_running_loop().create_future()
+            def seed_done(m):
+                if m.get('bot') == 'lead' and m.get('event') == 'turn_finished' and not seeded.done():
+                    seeded.set_result(m['data'])
+            fire.on_event = seed_done
+            r = await ctl.request('submit', bot='lead', request_id='seed', prompt='z' * a.lead_bytes,
+                                  delivery='reject')
+            assert 'result' in r, r
+            print('seeded', await asyncio.wait_for(seeded, 60), flush=True)
         fire.on_event = on_event
         for b in workers:
             submit(b)
