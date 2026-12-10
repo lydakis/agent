@@ -16997,6 +16997,96 @@ and Sonny within its bounds. The change adds one number to a call's place
 in line and a branch taken only on a full ramp, which those benches never
 reach.
 
+## Release 0.12.10 against 0.12.9
+
+0.12.10 is a patch release. It holds every pull request since 0.12.9
+(#1679 to #1691). The protocol moves from 122 to 123 and the schema from
+125 to 126 (#1688, daemon flags).
+
+This measures v0.12.9 (2ef6c5b) against the v0.12.10 commit (cda5b68),
+with the same setup as "Release 0.12.9 against 0.12.8": release builds
+(glibc) on one 4-core Linux container, each side built with `cargo build
+--release --locked --bin agent`, then `-p sonny --bin sonny`, in its own
+worktree and target folder; each side its own daemon and Sonny, with its
+own 10,000-agent seed; base and head alternated, binaries copied fresh and
+the page cache dropped before each run.
+
+### Low end
+
+`bench.ends --end low`, six rounds a side.
+
+| Measure | 0.12.9 | 0.12.10 |
+| --- | ---: | ---: |
+| window start, s | 0.031 / 0.036 / 0.028 / 0.036 / 0.039 / 0.032 | 0.029 / 0.032 / 0.033 / 0.036 / 0.028 / 0.039 |
+| key p99, ms | 1.6 / 1 / 1.34 / 0.98 / 1.47 / 1.26 | 1 / 1 / 1.08 / 1.12 / 1.32 / 1.04 |
+| turn p50, ms | 43.98 / 44 / 44.63 / 44.15 / 45.05 / 44.38 | 44.02 / 43.99 / 43.96 / 44.2 / 44.15 / 44.04 |
+| turn p99, ms | 46.5 / 59.66 / 48.26 / 52.04 / 48.08 / 48.46 | 45.26 / 47.89 / 48 / 48.22 / 52.18 / 45.81 |
+| idle daemon PSS, MiB | 17.7 / 18.9 / 19 / 18.8 / 18.7 / 18.4 | 18.7 / 18.6 / 18.7 / 18.2 / 18.9 / 18.7 |
+| idle window PSS, MiB | 16.6 / 16.4 / 16.3 / 16.3 / 16.5 / 16.5 | 16.5 / 16.9 / 16.7 / 17.2 / 16.7 / 16.4 |
+| idle window wakeups, /s | 4.6 / 4.6 / 4.6 / 4.6 / 4.5 / 4.6 | 4.5 / 4.6 / 4.5 / 4.5 / 4.6 / 4.6 |
+
+- Even. Window start is 34 and 33 ms at the median, key p99 1.30
+  and 1.06 ms. Turn p50 is 44.27 and 44.03 ms, turn p99 48.4 and 48.0 ms.
+- Idle daemon PSS is 18.75 and 18.7 MiB, idle window PSS 16.45 and 16.7
+  MiB, wakeups 4.6 and 4.55 a second.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, three rounds a side.
+
+| Measure | 0.12.9 | 0.12.10 |
+| --- | ---: | ---: |
+| turns finished | 9703 / 9529 / 9421 | 9845 / 9398 / 9465 |
+| scripts finished | 1211 / 1191 / 1180 | 1269 / 1177 / 1186 |
+| windows CPU, % | 4.59 / 3.85 / 4.44 | 4.04 / 4.63 / 4.44 |
+| windows PSS, MiB | 154.8 / 154.4 / 155.2 | 155.5 / 155.6 / 156 |
+| daemon CPU, % | 151.46 / 149.11 / 150 | 148.61 / 150.94 / 150.42 |
+| daemon PSS, MiB | 37.9 / 37.4 / 36.5 | 38.3 / 38 / 37 |
+| key p50, ms | 1.38 / 0.76 / 1.12 | 0.96 / 1.42 / 1.03 |
+| key p99, ms | 11.86 / 6.26 / 12.4 | 14.45 / 8.45 / 11.99 |
+| window start p50, ms | 20.7 / 22.86 / 18.93 | 21.73 / 16.36 / 17.31 |
+| window start p99, ms | 49.69 / 48.79 / 49.47 | 47.84 / 49.72 / 67.72 |
+
+- Even. Turns finished are 9,529 and 9,465 at the median, scripts 1,191
+  and 1,186, each side's rounds inside the other's range. Daemon CPU is
+  150.0 and 150.4%, windows CPU 4.44% on both.
+- Windows PSS over 32 windows is 154.8 and 155.6 MiB, daemon PSS 37.4 and
+  38.0 MiB.
+- Key p50 is 1.12 and 1.03 ms, p99 11.86 and 11.99 ms; window start p50
+  20.7 and 17.3 ms, p99 49.5 and 49.7 ms.
+
+An earlier run on main with #1683, #1687, #1688 and #1689 merged in
+(six low and three high rounds) read the same: even at both ends.
+
+### Lead switch with asks
+
+`bench.lead_switch --sizes 50,5000 --rounds 2` (#1686: p1.lead holds
+1,705 settled and 130 open asks; `busy_` laps run with three other
+windows on `/sky`), v0.12.9 against main at 671b074 (the release commit
+less #1687, which changes only the pacer). Median ms from Enter to the
+lead's newest reply, and daemon CPU per switch:
+
+| Agents | Step | 0.12.9 | 0.12.10 | daemon CPU, ms |
+| --- | --- | ---: | ---: | --- |
+| 50 | asks lead, new / again | 412 / 462 | 74 / 68 | 1,210 / 1,220 → 100 / 90 |
+| 50 | asks lead busy, new / again | 488 / 409 | 86 / 64 | 1,120 / 825 → 90 / 70 |
+| 5,000 | asks lead, new / again | 528 / 360 | 123 / 71 | 1,655 / 1,120 → 300 / 130 |
+| 5,000 | asks lead busy, new / again | 499 / 421 | 85 / 78 | 1,380 / 870 → 170 / 65 |
+| 50 | other leads | 64-84 | 48-63 | 40-450 → 20-60 |
+| 5,000 | other leads | 61-87 | 57-72 | 50-560 → 30-150 |
+
+- Switching to the lead with many asks is five to six times faster, and
+  the daemon spends a tenth of the CPU on it. Every other lead is even or
+  faster.
+
+### Store test
+
+`tests/test_release_stores.py` with the 0.12.10 fixture
+(`tests/fixtures/store-v0.12.10.sql`, made from the published daemon) and
+0.12.9's: each opens on main, runs, goes down with `store_down.py` and
+opens on its release. It passes. 0.12.8's fixture goes, keeping the last
+two releases'.
+
 ## Compressed request bodies to OpenAI and Anthropic, 2026-12-10
 
 What it optimizes: the time a long request takes to reach OpenAI's or
