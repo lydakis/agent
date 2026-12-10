@@ -9390,6 +9390,11 @@ impl Database {
         ended: Option<AfterTurn>,
     ) -> Result<Value> {
         let bot = self.inspect(name)?;
+        // A summary that lands as the bot is deleted has no view to start:
+        // the deletion cleared it, and frees the nodes a summary would name.
+        if bot.status == "deleting" {
+            return fail_with("compaction_stale", "the bot is being deleted");
+        }
         if let Some(ended) = ended
             && (bot.compaction != ended.base || bot.summary_setup() != ended.setup)
         {
