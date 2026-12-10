@@ -292,7 +292,7 @@ The [documentation index](docs/README.md) groups guides by task. Start here:
   [runtime investigation](docs/RUNTIMES.md).
 - **Very long conversations:** [long histories](docs/LONG_HISTORY.md) and
   [storage growth](docs/STORAGE_GROWTH.md).
-- **What's next:** the [roadmap](docs/NEXT.md).
+- The [investigation queue](docs/NEXT.md) records open questions and completed experiments.
 
 ## License
 
