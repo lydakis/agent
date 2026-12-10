@@ -54,6 +54,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.project_workspace import project_workspace  # noqa: E402
 from bench.socket_client import Connection  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
 
@@ -361,11 +362,12 @@ def main():
     parser.add_argument('--dotted', action='store_true',
                         help="name each agent as its folder's project's, PROJECT.NAME, as Sonny names them")
     args = parser.parse_args()
+    with project_workspace(args.seed, args.out, Path('/tmp/ends-work')) as work:
+        run(args, work)
+
+
+def run(args, work):
     agent, sonny = (str(Path(p).resolve()) for p in (args.agent, args.sonny))
-    # One fixed place, so a seed's folders are where its agents say.
-    work = Path('/tmp/ends-work')
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir()
     home, store, sock = work / 'home', work / 'state.sqlite', work / 'd.sock'
     (home / '.agent').mkdir(parents=True)
     server, url = start()
@@ -624,7 +626,6 @@ def main():
             daemon.terminate()
             daemon.wait(30)
         server.shutdown()
-        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == '__main__':

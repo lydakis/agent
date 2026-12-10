@@ -11,13 +11,12 @@ after a restart. Last, 32 of the bots take a text turn each, and the store
 time those turns spent is reported per turn: every write of a bot's row
 rewrites all of it.
 
-    .local/venv/bin/python -m bench.bot_listing --binary target/release/agent \
+    .local/venv/bin/python -m bench.bot_listing --binary .local/target/release/agent \
         --bots 1000 5000 10000 --out .local/bench/bot-listing
 """
 import argparse
 import json
 import platform
-import shutil
 import statistics
 import time
 from datetime import datetime, timezone
@@ -146,8 +145,6 @@ def main():
     parser.add_argument('--instructions-bytes', type=int, default=35_000)
     parser.add_argument('--repeat', type=int, default=20)
     args = parser.parse_args()
-    if args.out.exists():
-        shutil.rmtree(args.out)
     args.out.mkdir(parents=True)
     _, url = start()
     rows = [run(args.binary.resolve(), args.out, n, args.instructions_bytes, args.repeat, url) for n in args.bots]

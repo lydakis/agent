@@ -23,8 +23,12 @@ class Connection:
     def __init__(self, path, *, retain_durable=True):
         self.retain_durable = retain_durable
         self.socket = socket.socket(socket.AF_UNIX)
-        self.socket.connect(str(path))
-        self.reader = self.socket.makefile('r')
+        try:
+            self.socket.connect(str(path))
+            self.reader = self.socket.makefile('r')
+        except BaseException:
+            self.socket.close()
+            raise
         self.queue, self.saved, self.durable = queue.Queue(), [], []
         self.next_id = 0
 

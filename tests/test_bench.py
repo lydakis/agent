@@ -1,20 +1,137 @@
 import unittest
 import os
+import queue
+import socket
+import subprocess
+import sys
+import tempfile
 from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import psutil
 
-from bench import lead_cache
+from bench import lead_cache, lookout_scale
+from bench.project_workspace import project_workspace
 from bench.events import Events
 from bench.processes import Process, Tree
 from bench.report import compare
+from bench.runtime_client import Client
+from bench.slow_socket import SlowSocket
+from bench.socket_client import Connection
 from bench.profiles import profile
 from bench.targets import clean_env
 from tests.test_runtime import ModelFixture
 
 
+class ClientTests(unittest.TestCase):
+    def test_a_failed_socket_connection_releases_its_descriptor(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as client:
+            with patch('bench.socket_client.socket.socket', return_value=client):
+                with self.assertRaises(OSError):
+                    Connection(Path(directory) / 'missing.sock')
+            self.assertEqual(client.fileno(), -1)
+
+    def test_closing_a_slow_socket_disconnects_both_ends_of_an_active_session(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+            daemon = str(Path(directory) / 'daemon.sock')
+            with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as client:
+                listener.settimeout(2)
+                client.settimeout(2)
+                listener.bind(daemon)
+                listener.listen()
+                slow = SlowSocket(daemon, Path(directory) / 'slow.sock', delay_s=60)
+                try:
+                    client.connect(str(slow.path))
+                    with (listener.accept()[0] as upstream, upstream.makefile('rb') as requests,
+                          client.makefile('rb') as replies):
+                        upstream.settimeout(2)
+                        client.sendall(b'{"id":1,"op":"stats"}\n')
+                        self.assertEqual(requests.readline(), b'{"id":1,"op":"stats"}\n')
+                        upstream.sendall(b'{"id":1}\n{"event":"ready"}\n')
+                        self.assertEqual(replies.readline(), b'{"event":"ready"}\n')
+                        slow.close()
+                        self.assertEqual(replies.read(1), b'')
+                        self.assertEqual(requests.read(1), b'')
+                finally:
+                    slow.close()
+
+    def test_unrelated_events_cannot_extend_a_request_deadline(self):
+        client = SimpleNamespace(queue=queue.Queue(), saved=[])
+        client.queue.put({"event": "text_delta"})
+        client.queue.put({"id": 1})
+        with patch("bench.runtime_client.time.monotonic", side_effect=[0, 0, 2]):
+            with self.assertRaises(queue.Empty):
+                Client.receive(client, lambda item: item.get("id") == 1, timeout=1)
+        self.assertEqual(Client.receive(client, lambda item: item.get("id") == 1), {"id": 1})
+        self.assertEqual(client.saved, [{"event": "text_delta"}])
+
+
+class OutputTests(unittest.TestCase):
+    def test_project_seed_workspace_is_exclusive_and_preserves_existing_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixed = root / 'projects-open'
+            seed, out = root / 'seed', root / 'out'
+            with project_workspace(seed, out, fixed) as work:
+                self.assertEqual(work, fixed)
+                (work / 'keep').write_text('existing')
+                with self.assertRaisesRegex(SystemExit, 'occupied'):
+                    with project_workspace(seed, out, fixed):
+                        self.fail('second run acquired the same workspace')
+                self.assertEqual((work / 'keep').read_text(), 'existing')
+            self.assertFalse(fixed.exists())
+            with self.assertRaisesRegex(SystemExit, 'outside'):
+                with project_workspace(seed, fixed / 'out', fixed):
+                    self.fail('would remove the result at cleanup')
+            self.assertFalse(fixed.exists())
+
+    def test_unseeded_project_runs_get_distinct_workspaces(self):
+        with project_workspace(None, 'out') as first:
+            with project_workspace(None, 'out') as second:
+                self.assertNotEqual(second, first)
+            self.assertTrue(first.is_dir())
+            self.assertFalse(second.exists())
+        self.assertFalse(first.exists())
+
+    def test_lookout_refuses_an_existing_store_before_starting_its_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / 'state.sqlite').write_bytes(b'existing store')
+            with patch.object(subprocess, 'Popen', side_effect=AssertionError('started on existing output')):
+                with self.assertRaisesRegex(FileExistsError, 'output directory'):
+                    lookout_scale.Bench(SimpleNamespace(out=out, judge_ms=0))
+            self.assertEqual(list(out.iterdir()), [out / 'state.sqlite'])
+            self.assertEqual((out / 'state.sqlite').read_bytes(), b'existing store')
+
+    def test_reusing_a_benchmark_output_directory_preserves_its_contents(self):
+        for module, args in [('tool_sets', ['--binary', 'missing', '--out']),
+                             ('bot_listing', ['--binary', 'missing', '--out']),
+                             ('store_shrink', ['missing', 'missing-fixture']),
+                             ('lead_cache', ['run', '--bin', 'missing', '--out'])]:
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / 'output'
+                out.mkdir()
+                previous = out / 'previous-results'
+                previous.write_bytes(b'previous run')
+                result = subprocess.run([sys.executable, '-m', f'bench.{module}', *args, str(out)],
+                                        env=dict(clean_env(), HOME=directory), capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(previous.exists())
+                self.assertEqual(previous.read_bytes(), b'previous run')
+
+
 class ProcessTests(unittest.TestCase):
+    def test_lookout_samples_live_process_cpu_and_resident_memory(self):
+        pid = os.getpid()
+        sampler = lookout_scale.Sampler(pid)
+        self.assertGreater(lookout_scale.cpu_seconds(pid), 0)
+        stats = sampler.done()
+        self.assertGreater(stats['peak_rss_mib'], 0)
+        if sys.platform != 'linux':
+            self.assertIsNone(stats['new_sockets'])
+
     def test_detailed_memory_is_opt_in_and_never_substitutes_missing_values(self):
         rows = [Process(10, 1, 10, 100, .2, 'a'), Process(11, 10, 10, 200, .1, 'b')]
         with patch('bench.processes.detailed_memory', side_effect=[(60, 30), (80, 40)]) as measure:

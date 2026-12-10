@@ -27,7 +27,6 @@ DAY_MS = 24 * 60 * 60 * 1000
 
 
 def prepare(fixture, out, in_place=False):
-    shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     store = Path(fixture) if in_place else out / 'store.sqlite'
     if not in_place:
@@ -67,7 +66,7 @@ def main():
     p.add_argument('--control', type=float, default=0,
                    help='keep the agents working this many seconds in place of the shrink')
     a = p.parse_args()
-    out = Path(a.out)
+    out = Path(a.out).resolve()
     store = prepare(a.fixture, out, a.in_place)
     server, url = coding_model.start(str(Path(__file__).resolve().parent.parent / 'src'))
     work = out / 'ws'

@@ -24,7 +24,7 @@ replay pages, turns run on one agent of each project, so live events cross
 the hand-off; every subscriber's durable cursors must then be exactly the
 store's for its selector, in order, none missing and none twice.
 
-    python -m bench.pattern_replay --agent target/release/agent --out replay.json
+    python -m bench.pattern_replay --agent .local/target/release/agent --out replay.json
 """
 import argparse
 import json
@@ -34,6 +34,7 @@ import sqlite3
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -87,9 +88,7 @@ def main():
     parser.add_argument('--live-turns', type=int, default=3, help='turns per project while replaying')
     args = parser.parse_args()
     agent = str(Path(args.agent).resolve())
-    work = Path('/tmp/pattern-replay')
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir()
+    work = Path(tempfile.mkdtemp(prefix='pattern-replay-', dir='/tmp'))
     home, store, sock, seed = work / 'home', work / 'state.sqlite', work / 'd.sock', work / 'seed.sqlite'
     (home / '.agent').mkdir(parents=True)
     folder = work / 'w'

@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -404,14 +405,26 @@ class DaemonTests(ModelFixture):
             self.assertEqual(everyone.finished(turn)['data']['status'], 'completed')
         self.assertEqual(len([e for e in everyone.durable if e['event'] == 'turn_finished']), 9)
 
-    def test_a_request_waiting_for_admissions_holds_only_its_own_session(self):
-        # A disk whose syncs take as long as a file says (bench/held).
-        shim, held = self.path/'slow_sync.so', self.path/'sync-ms'
-        source = Path(__file__).resolve().parents[1]/'bench/held/slow_sync.c'
-        subprocess.run(['cc', '-O2', '-shared', '-fPIC', '-o', str(shim), str(source), '-ldl'], check=True)
+    def slow_sync(self):
+        source = Path(__file__).resolve().parents[1] / 'bench/held/slow_sync.c'
+        if sys.platform == 'darwin':
+            shim = self.path / 'slow_sync.dylib'
+            subprocess.run(['cc', '-O2', '-dynamiclib', '-o', shim, source], check=True)
+            preload = 'DYLD_INSERT_LIBRARIES'
+        elif sys.platform == 'linux':
+            shim = self.path / 'slow_sync.so'
+            subprocess.run(['cc', '-O2', '-shared', '-fPIC', '-o', shim, source, '-ldl'], check=True)
+            preload = 'LD_PRELOAD'
+        else:
+            self.skipTest('the slow-sync fixture requires Linux or macOS')
+        held = self.path / 'sync-ms'
         held.write_text('0')
+        return held, {**clean_env(), preload: str(shim), 'SLOW_SYNC_FILE': str(held)}
+
+    def test_a_request_waiting_for_admissions_holds_only_its_own_session(self):
+        held, env = self.slow_sync()
         client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo',
-                              env={**clean_env(), 'LD_PRELOAD': str(shim), 'SLOW_SYNC_FILE': str(held)})
+                              env=env)
         self.addCleanup(client.close)
         for bot in ('Ann', 'Bob'):
             self.assertIn('result', client.request('create', bot=bot, workspace=str(self.path), tools=['echo']))
@@ -440,13 +453,9 @@ class DaemonTests(ModelFixture):
             self.assertIn('result', reply, reply)
 
     def test_a_claim_on_a_slow_disk_holds_only_the_requests_that_look_at_its_turn(self):
-        # A disk whose syncs take as long as a file says (bench/held).
-        shim, held = self.path/'slow_sync.so', self.path/'sync-ms'
-        source = Path(__file__).resolve().parents[1]/'bench/held/slow_sync.c'
-        subprocess.run(['cc', '-O2', '-shared', '-fPIC', '-o', str(shim), str(source), '-ldl'], check=True)
-        held.write_text('0')
+        held, env = self.slow_sync()
         client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo',
-                              env={**clean_env(), 'LD_PRELOAD': str(shim), 'SLOW_SYNC_FILE': str(held)})
+                              env=env)
         self.addCleanup(client.close)
         # Bob's call waits for a person's verdict, so his turn parks.
         self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'],
@@ -507,13 +516,9 @@ class DaemonTests(ModelFixture):
         self.assertEqual(counted['result']['waiting_turns'], 0)
 
     def test_work_set_aside_for_a_claim_never_strands_behind_the_admissions_it_waited_on(self):
-        # A disk whose syncs take as long as a file says (bench/held).
-        shim, held = self.path/'slow_sync.so', self.path/'sync-ms'
-        source = Path(__file__).resolve().parents[1]/'bench/held/slow_sync.c'
-        subprocess.run(['cc', '-O2', '-shared', '-fPIC', '-o', str(shim), str(source), '-ldl'], check=True)
-        held.write_text('0')
+        held, env = self.slow_sync()
         client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo',
-                              env={**clean_env(), 'LD_PRELOAD': str(shim), 'SLOW_SYNC_FILE': str(held)})
+                              env=env)
         self.addCleanup(client.close)
         # Bob's call waits for a person's verdict, so his turn parks.
         self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'],
@@ -560,12 +565,9 @@ class DaemonTests(ModelFixture):
         self.assertIn('result', late.receive(is_reply, timeout=2))
 
     def test_a_stdio_daemon_stopped_while_a_request_waits_for_a_claim_exits(self):
-        shim, held = self.path/'slow_sync.so', self.path/'sync-ms'
-        source = Path(__file__).resolve().parents[1]/'bench/held/slow_sync.c'
-        subprocess.run(['cc', '-O2', '-shared', '-fPIC', '-o', str(shim), str(source), '-ldl'], check=True)
-        held.write_text('0')
+        held, env = self.slow_sync()
         client = Client(self.binary, self.path/'state.db', self.url, 'shell',
-                        env={**clean_env(), 'LD_PRELOAD': str(shim), 'SLOW_SYNC_FILE': str(held)})
+                        env=env)
         self.addCleanup(lambda: client.close(kill=True))
         self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path), approve=['shell'],
                                                approver='manual', settings={'approval_hold_ms': 100}))

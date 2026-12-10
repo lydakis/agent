@@ -4,15 +4,54 @@ Run against snapshots at successive workload boundaries to separate retained
 working sets from accumulating history. No writes, VACUUM, or checkpointing.
 """
 import argparse
+from contextlib import closing
 import json
 import sqlite3
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.store_packing import columns  # noqa: E402
+
+
+def source_nodes(db):
+    """Expose the original node bytes for both the profiler and corpus exporter."""
+    item = 'item'
+    if 'packed' in columns(db, 'nodes') and db.execute(
+            'SELECT EXISTS(SELECT 1 FROM nodes WHERE packed IS NOT NULL)').fetchone()[0]:
+        try:
+            from compression import zstd
+        except ImportError:
+            try:
+                import zstandard
+            except ImportError:
+                raise ValueError('packed nodes need Python 3.14 or the zstandard module') from None
+            decompress = zstandard.ZstdDecompressor().decompress
+        else:
+            decompress = zstd.decompress
+
+        def unpack(data, size):
+            raw = decompress(data)
+            if len(raw) != size:
+                raise ValueError('packed node length mismatch')
+            return raw
+
+        db.create_function('unpack_node', 2, unpack, deterministic=True)
+        item = 'CASE WHEN packed IS NULL THEN item ELSE unpack_node(item, packed) END'
+    db.execute(f'CREATE TEMP VIEW source_nodes AS SELECT id, {item} AS item FROM nodes')
+
+
+def file_backed_artifacts(db):
+    if 'file' not in columns(db, 'artifacts'):
+        return 0
+    return db.execute('SELECT count(*) FROM artifacts WHERE file IS NOT NULL').fetchone()[0]
 
 
 def profile(path):
     path = Path(path).resolve()
-    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
+        source_nodes(db)
         page_size = db.execute('PRAGMA page_size').fetchone()[0]
         result = {
             'schema': 'storage_profile_v1',
@@ -29,17 +68,22 @@ def profile(path):
         result['node_payloads'] = [dict(kind=kind, rows=count, bytes=size) for kind, count, size in db.execute(
             "SELECT coalesce(json_extract(CAST(item AS TEXT),'$.type'),"
             "json_extract(CAST(item AS TEXT),'$.role'),'other'),count(*),sum(length(item)) "
-            'FROM nodes GROUP BY 1')]
+            'FROM source_nodes GROUP BY 1')]
+        result['stored_node_bytes'] = db.execute('SELECT coalesce(sum(length(item)),0) FROM nodes').fetchone()[0]
         result['stored_artifact_bytes'] = db.execute('SELECT coalesce(sum(length(data)),0) FROM artifacts').fetchone()[0]
-        result['payload_bytes'] = dict(zip(('nodes', 'message_texts', 'artifacts'), db.execute(
-            'SELECT (SELECT coalesce(sum(length(item)),0) FROM nodes),'
-            '(SELECT coalesce(sum(length(CAST(text AS BLOB))),0) FROM messages),'
-            '(SELECT coalesce(sum(CASE WHEN raw_bytes>0 THEN raw_bytes ELSE length(data) END),0) FROM artifacts)').fetchone()))
+        result['file_backed_artifacts'] = file_backed_artifacts(db)
+        result['payload_bytes'] = {
+            'nodes': sum(group['bytes'] for group in result['node_payloads']),
+            'message_texts': db.execute('SELECT coalesce(sum(length(CAST(text AS BLOB))),0) FROM messages').fetchone()[0],
+            'artifacts': None if result['file_backed_artifacts'] else db.execute(
+                'SELECT coalesce(sum(CASE WHEN raw_bytes>0 THEN raw_bytes ELSE length(data) END),0) FROM artifacts'
+            ).fetchone()[0],
+        }
         # Count only exact duplicate text: a message whose words its own
         # item holds too, not all messages or guessed JSON overhead.
         result['duplicate_prompt_bytes'] = db.execute(
             "SELECT coalesce(sum(length(CAST(m.text AS BLOB))),0) FROM messages m "
-            "JOIN nodes n ON n.id=m.node "
+            "JOIN source_nodes n ON n.id=m.node "
             "WHERE json_extract(CAST(n.item AS TEXT),'$.role')='user' AND m.text=coalesce("
             "json_extract(CAST(n.item AS TEXT),'$.content[0].text'),"
             "json_extract(CAST(n.item AS TEXT),'$.content'))").fetchone()[0]

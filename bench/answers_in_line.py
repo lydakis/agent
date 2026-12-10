@@ -40,6 +40,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench.ends import connect, need  # noqa: E402
 from bench.lookout_scale import cpu_seconds  # noqa: E402
+from bench.project_workspace import project_workspace  # noqa: E402
 from bench.sonny_screen import Screen, Tap  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
 
@@ -283,12 +284,14 @@ def main():
     parser.add_argument('--seed')
     parser.add_argument('--out', required=True)
     args = parser.parse_args()
+    with project_workspace(args.seed, args.out, Path('/tmp/answers-in-line')) as work:
+        rounds(args, work)
+
+
+def rounds(args, work):
     resolve = lambda p: str(Path(p).resolve())  # noqa: E731
     sides = {'main': (resolve(args.main_agent), resolve(args.main_sonny)),
              'branch': (resolve(args.agent), resolve(args.sonny))}
-    work = Path('/tmp/answers-in-line')
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir()
     env = {'PATH': os.environ['PATH'], 'TERM': 'xterm-256color', 'LANG': 'en_US.UTF-8',
            **{k: v for k, v in os.environ.items() if k.startswith('MALLOC_')}}
     (work / 'p0/.agents').mkdir(parents=True)

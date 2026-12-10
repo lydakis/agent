@@ -19,7 +19,8 @@ companions in a bot's path: `sonny lookout` and `sonny approver`. Phases:
 Run from the repo root after `cargo build --release --workspace --bins`:
     python3 -m bench.lookout_scale --projects 10 --tasks 10 --out /tmp/x
 The model runs as its own process (`--model PORTFILE`), so its CPU is not
-counted against the companions.
+counted against the companions. macOS CPU and RSS sampling uses psutil.
+Only Linux reports changes in the set of socket descriptors.
 """
 import argparse
 import asyncio
@@ -210,6 +211,10 @@ class Conn:
 
 
 def cpu_seconds(pid):
+    if sys.platform != 'linux':
+        import psutil
+        times = psutil.Process(pid).cpu_times()
+        return times.user + times.system
     try:
         fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
         return (int(fields[11]) + int(fields[12])) / TICK
@@ -218,6 +223,9 @@ def cpu_seconds(pid):
 
 
 def rss_mib(pid):
+    if sys.platform != 'linux':
+        import psutil
+        return psutil.Process(pid).memory_info().rss / 2**20
     try:
         return int(Path(f'/proc/{pid}/statm').read_text().split()[1]) * PAGE / 2**20
     except (FileNotFoundError, ProcessLookupError):
@@ -246,14 +254,15 @@ class Sampler:
     def __init__(self, pid):
         self.pid, self.peak, self.stop = pid, 0.0, threading.Event()
         self.start_cpu, self.start = cpu_seconds(pid), time.monotonic()
-        self.first = sockets(pid)
-        self.seen = set(self.first)
+        self.first = sockets(pid) if sys.platform == 'linux' else None
+        self.seen = set()
         threading.Thread(target=self.watch, daemon=True).start()
 
     def watch(self):
         while not self.stop.wait(.25):
             self.peak = max(self.peak, rss_mib(self.pid))
-            self.seen |= sockets(self.pid)
+            if self.first is not None:
+                self.seen |= sockets(self.pid)
 
     def done(self):
         self.stop.set()
@@ -261,7 +270,8 @@ class Sampler:
         cpu = cpu_seconds(self.pid) - self.start_cpu
         return {'cpu_s': round(cpu, 2), 'cpu_pct': round(100 * cpu / elapsed, 1),
                 'peak_rss_mib': round(max(self.peak, rss_mib(self.pid)), 1),
-                'seconds': round(elapsed, 1), 'new_sockets': len(self.seen - self.first)}
+                'seconds': round(elapsed, 1),
+                'new_sockets': len(self.seen - self.first) if self.first is not None else None}
 
 
 class Bench:
@@ -270,10 +280,13 @@ class Bench:
         root = Path(__file__).resolve().parents[1]
         self.agent = Path(getattr(args, 'agent', None) or root / '.local/target/release/agent').resolve()
         self.sonny = Path(getattr(args, 'sonny', None) or root / '.local/target/release/sonny').resolve()
-        self.out = Path(args.out)
+        self.out = Path(args.out).resolve()
         self.out.mkdir(parents=True, exist_ok=True)
+        if any(self.out.iterdir()):
+            raise FileExistsError(f'benchmark output directory must be empty: {self.out}')
         self.home = self.out / 'home'
-        (self.home / '.agent').mkdir(parents=True, exist_ok=True)
+        self.home.mkdir()
+        (self.home / '.agent').mkdir()
         self.store = self.out / 'state.sqlite'
         self.tmp = Path(tempfile.mkdtemp(prefix='ls-', dir='/tmp'))
         self.socket = self.tmp / 'd.sock'

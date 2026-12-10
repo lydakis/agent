@@ -89,7 +89,10 @@ class Client:
                 return self.saved.pop(index)
         deadline = time.monotonic() + timeout
         while True:
-            message = self.queue.get(timeout=max(.01, deadline - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise queue.Empty
+            message = self.queue.get(timeout=remaining)
             if message is None:
                 raise AssertionError('runtime exited before expected response')
             if predicate(message):
