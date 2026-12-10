@@ -820,4 +820,90 @@ mod tests {
         assert_eq!(parse("file:///etc/passwd").unwrap_err().code, "invalid_url");
         assert_eq!(parse("example.com").unwrap_err().code, "invalid_url");
     }
+
+    #[tokio::test]
+    async fn web_fetch_decompresses_gzip_zstd_and_brotli_responses() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let raw_html = format!(
+            "<html><head><title>Compressed</title></head><body><p>{}</p></body></html>",
+            "hello compressed world ".repeat(40)
+        );
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(raw_html.as_bytes()).unwrap();
+        let gzip_bytes = gz.finish().unwrap();
+        assert!(gzip_bytes.len() < raw_html.len());
+
+        let zstd_bytes = zstd::stream::encode_all(raw_html.as_bytes(), 3).unwrap();
+        assert!(zstd_bytes.len() < raw_html.len());
+
+        // Real Brotli-compressed `raw_html` (991 bytes -> 62 bytes).
+        let br_bytes: Vec<u8> = vec![
+            27, 222, 3, 64, 140, 148, 170, 211, 171, 30, 26, 123, 131, 83, 62, 109, 58, 57, 96,
+            253, 254, 206, 65, 28, 249, 151, 176, 231, 54, 54, 29, 83, 107, 133, 118, 34, 63, 162,
+            241, 84, 84, 217, 82, 91, 141, 211, 129, 236, 9, 204, 98, 176, 85, 106, 149, 248, 157,
+            4, 195, 226, 112, 25,
+        ];
+        assert!(br_bytes.len() < raw_html.len());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gz_serve = gzip_bytes.clone();
+        let zstd_serve = zstd_bytes.clone();
+        let br_serve = br_bytes.clone();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                loop {
+                    let mut tmp = [0u8; 4096];
+                    let n = socket.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let lower = head.to_ascii_lowercase();
+                let accept = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("accept-encoding:"))
+                    .expect("Accept-Encoding header");
+                assert!(accept.contains("gzip"), "{accept}");
+                assert!(accept.contains("br"), "{accept}");
+                assert!(accept.contains("zstd"), "{accept}");
+
+                let first = head.lines().next().unwrap_or("");
+                let (enc, body): (&str, &[u8]) = if first.contains(" /gzip ") {
+                    ("gzip", &gz_serve)
+                } else if first.contains(" /zstd ") {
+                    ("zstd", &zstd_serve)
+                } else {
+                    ("br", &br_serve)
+                };
+                let resp_head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-encoding: {enc}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(resp_head.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            }
+        });
+
+        let domains = std::collections::BTreeMap::new();
+        for path in ["/gzip", "/zstd", "/br"] {
+            let page = fetch(
+                Url::parse(&format!("http://{addr}{path}")).unwrap(),
+                &domains,
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.title.as_deref(), Some("Compressed"), "{path}");
+            assert!(page.text.contains("hello compressed world"), "{path}");
+        }
+    }
 }

@@ -652,7 +652,44 @@ pub struct Provider {
     /// and which of them this one calls on.
     instances: Option<Arc<instances::Instances>>,
     at: usize,
+    /// Explicit outbound HTTP request body encoding override; `None` falls
+    /// back to `AGENT_PROVIDER_REQUEST_ENCODING` and then the endpoint default.
+    request_encoding: Option<Option<RequestEncoding>>,
 }
+
+/// Compression encoding for outbound HTTP POST completion requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestEncoding {
+    Zstd,
+    Gzip,
+}
+
+impl RequestEncoding {
+    pub fn header_value(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Gzip => "gzip",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Option<Self>> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "zstd" => Some(Some(Self::Zstd)),
+            "gzip" => Some(Some(Self::Gzip)),
+            "none" | "identity" | "off" => Some(None),
+            _ => None,
+        }
+    }
+}
+
+/// Minimum uncompressed HTTP POST body size to compress; smaller payloads
+/// stay zero-copy streamed.
+const COMPRESS_MIN_BYTES: usize = 2048;
+/// Bodies at or above this size compress on Tokio's blocking pool so encoding
+/// never stalls the `current_thread` runtime thread.
+const COMPRESS_OFFLOAD_BYTES: usize = 16 * 1024;
+/// Compression level for both zstd (matches Codex/store) and gzip (fast).
+const COMPRESS_LEVEL: i32 = 3;
 
 /// Faster tiers cooling down after the provider refused them for capacity,
 /// by model: until when, and how many refusals in a row climbed the ladder
@@ -1173,7 +1210,55 @@ impl Provider {
             cooling: Arc::default(),
             instances: None,
             at: 0,
+            request_encoding: None,
         })
+    }
+    /// Override outbound HTTP request body compression (`Some(encoding)` to
+    /// enable, `None` to force uncompressed).
+    pub fn with_request_encoding(mut self, encoding: Option<RequestEncoding>) -> Self {
+        self.request_encoding = Some(encoding);
+        self
+    }
+    /// Outbound HTTP POST request body encoding for this provider, if any.
+    ///
+    /// - OpenAI / ChatGPT (`api.openai.com`) defaults to `zstd` (level 3).
+    /// - Anthropic (`api.anthropic.com`) defaults to `gzip` (level 3).
+    /// - Bedrock, OpenRouter, loopback mocks, and custom URLs stay uncompressed
+    ///   by default.
+    /// - `with_request_encoding` or `AGENT_PROVIDER_REQUEST_ENCODING` (`zstd`,
+    ///   `gzip`, or `none`) overrides the default on non-payload-signed
+    ///   endpoints.
+    pub fn request_encoding(&self) -> Option<RequestEncoding> {
+        // Payload-signed AWS endpoints (Bedrock Runtime) sign the uncompressed
+        // body digest and do not accept Content-Encoding.
+        if self.aws.as_ref().is_some_and(|aws| aws::signs_payload(aws)) {
+            return None;
+        }
+        if let Some(explicit) = self.request_encoding {
+            return explicit;
+        }
+        if let Some(override_encoding) = std::env::var("AGENT_PROVIDER_REQUEST_ENCODING")
+            .ok()
+            .and_then(|value| RequestEncoding::parse(&value))
+        {
+            return override_encoding;
+        }
+        self.default_request_encoding()
+    }
+    fn default_request_encoding(&self) -> Option<RequestEncoding> {
+        if self.bedrock || self.aws.is_some() {
+            return None;
+        }
+        let host = self.url.host_str()?;
+        match self.family {
+            Family::Responses if host.eq_ignore_ascii_case("api.openai.com") => {
+                Some(RequestEncoding::Zstd)
+            }
+            Family::Anthropic if host.eq_ignore_ascii_case("api.anthropic.com") => {
+                Some(RequestEncoding::Gzip)
+            }
+            _ => None,
+        }
     }
     /// The name this provider is bound to, which the model paths a bot's
     /// `speeds` names start with.
@@ -1837,6 +1922,42 @@ impl Provider {
         (reqwest::Body::wrap_stream(framed(prefix, items)), len)
     }
 
+    /// Build the HTTP request body and exact wire `Content-Length`, compressing
+    /// with `request_encoding()` when the uncompressed body is at least
+    /// `COMPRESS_MIN_BYTES`. Bodies at or above `COMPRESS_OFFLOAD_BYTES` are
+    /// compressed on Tokio's blocking pool so the `current_thread` runtime
+    /// thread is never blocked. Falls back to raw streaming if compression
+    /// does not shrink the body.
+    async fn encoded_body(
+        &self,
+        prefix: Bytes,
+        items: &Items,
+    ) -> Result<(reqwest::Body, usize, Option<RequestEncoding>)> {
+        let raw_len = prefix.len() + items.bytes + 2;
+        let Some(encoding) = self
+            .request_encoding()
+            .filter(|_| raw_len >= COMPRESS_MIN_BYTES)
+        else {
+            let (body, len) = self.body(prefix, items);
+            return Ok((body, len, None));
+        };
+        let compressed = if raw_len >= COMPRESS_OFFLOAD_BYTES {
+            compress_stream_blocking(encoding, raw_len, framed(prefix.clone(), items)).await?
+        } else {
+            compress_stream_inline(encoding, raw_len, framed(prefix.clone(), items)).await?
+        };
+        match compressed {
+            Some(bytes) => {
+                let len = bytes.len();
+                Ok((reqwest::Body::from(bytes), len, Some(encoding)))
+            }
+            None => {
+                let (body, len) = self.body(prefix, items);
+                Ok((body, len, None))
+            }
+        }
+    }
+
     /// The input a request of `bytes` reserves beside `output`: about a
     /// token per four bytes, or for a provider that leaves cache reads out
     /// of its limits, the share of that its model's calls have been counting.
@@ -2066,7 +2187,7 @@ impl Provider {
         }
         let (cache_key, route, sent) = (request.cache_key, request.route, request.sent);
         let effort_marks = request.effort_marks;
-        let (body, len) = self.body(prefix, &request.items);
+        let (body, len, encoding) = self.encoded_body(prefix, &request.items).await?;
         // The lease lives until this function returns, stream included.
         let (client, _lease) = self.transport.lease();
         // A token can expire while pacing or waiting for admission. Read it
@@ -2081,6 +2202,9 @@ impl Provider {
             .header("content-length", len)
             .header("accept", "text/event-stream")
             .body(body);
+        if let Some(encoding) = encoding {
+            http = http.header("content-encoding", encoding.header_value());
+        }
         http = match (self.family, key) {
             (Family::Responses, Some(key)) => http.bearer_auth(key),
             (Family::Anthropic, key) => self.anthropic_headers(http, key, effort_marks),
@@ -2660,6 +2784,151 @@ fn framed(
         .chain(items.stream())
         .chain(stream::iter([Ok(Bytes::from_static(b"]}"))]))
         .filter(|chunk| std::future::ready(!matches!(chunk, Ok(bytes) if bytes.is_empty())))
+}
+
+/// Bounded `Vec<u8>` writer that stops encoding as soon as compressed output
+/// would reach or exceed the uncompressed length, so incompressible bodies
+/// never grow past `limit` and cleanly fall back to raw streaming.
+struct LimitedVec {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl LimitedVec {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity((limit / 4).min(64 * 1024)),
+            limit,
+        }
+    }
+}
+
+impl std::io::Write for LimitedVec {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if self.buf.len().saturating_add(data.len()) >= self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "compressed_exceeds_raw",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum BodyEncoder {
+    Zstd(zstd::stream::write::Encoder<'static, LimitedVec>),
+    Gzip(flate2::write::GzEncoder<LimitedVec>),
+}
+
+impl BodyEncoder {
+    fn new(encoding: RequestEncoding, raw_len: usize) -> std::io::Result<Self> {
+        let out = LimitedVec::new(raw_len);
+        match encoding {
+            RequestEncoding::Zstd => Ok(Self::Zstd(zstd::stream::write::Encoder::new(
+                out,
+                COMPRESS_LEVEL,
+            )?)),
+            RequestEncoding::Gzip => Ok(Self::Gzip(flate2::write::GzEncoder::new(
+                out,
+                flate2::Compression::new(COMPRESS_LEVEL as u32),
+            ))),
+        }
+    }
+
+    fn write_all(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        match self {
+            Self::Zstd(enc) => enc.write_all(chunk),
+            Self::Gzip(enc) => enc.write_all(chunk),
+        }
+    }
+
+    fn finish(self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Zstd(enc) => enc.finish().map(|v| v.buf),
+            Self::Gzip(enc) => enc.finish().map(|v| v.buf),
+        }
+    }
+}
+
+async fn compress_stream_inline(
+    encoding: RequestEncoding,
+    raw_len: usize,
+    stream: impl Stream<Item = std::io::Result<Bytes>>,
+) -> Result<Option<Vec<u8>>> {
+    let mut stream = std::pin::pin!(stream);
+    let mut encoder = BodyEncoder::new(encoding, raw_len)
+        .map_err(|e| Error::with("provider_compress_failed", e.to_string()))?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| Error::new(&e.to_string()))?;
+        match encoder.write_all(&chunk) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WriteZero => return Ok(None),
+            Err(e) => return Err(Error::with("provider_compress_failed", e.to_string())),
+        }
+    }
+    match encoder.finish() {
+        Ok(out) if out.len() < raw_len => Ok(Some(out)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::WriteZero => Ok(None),
+        Err(e) => Err(Error::with("provider_compress_failed", e.to_string())),
+    }
+}
+
+async fn compress_stream_blocking(
+    encoding: RequestEncoding,
+    raw_len: usize,
+    stream: impl Stream<Item = std::io::Result<Bytes>>,
+) -> Result<Option<Vec<u8>>> {
+    let mut stream = std::pin::pin!(stream);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+    let handle = tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<u8>>> {
+        let mut encoder = BodyEncoder::new(encoding, raw_len)?;
+        while let Some(chunk) = rx.blocking_recv() {
+            match encoder.write_all(&chunk) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WriteZero => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        match encoder.finish() {
+            Ok(out) if out.len() < raw_len => Ok(Some(out)),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::WriteZero => Ok(None),
+            Err(e) => Err(e),
+        }
+    });
+    let mut stream_err = None;
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(chunk) => {
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                stream_err = Some(e);
+                break;
+            }
+        }
+    }
+    drop(tx);
+    if let Some(e) = stream_err {
+        let _ = handle.await;
+        return Err(Error::new(&e.to_string()));
+    }
+    handle
+        .await
+        .map_err(|_| Error::new("provider_compress_failed"))?
+        .map_err(|e| Error::with("provider_compress_failed", e.to_string()))
 }
 
 /// A `response.create` event: the request fields, the continuation if any,
@@ -6366,5 +6635,487 @@ mod tests {
                 "{wrong}"
             );
         }
+    }
+
+    #[test]
+    fn request_encoding_defaults_match_provider_and_respect_overrides() {
+        assert_eq!(
+            RequestEncoding::parse("zstd"),
+            Some(Some(RequestEncoding::Zstd))
+        );
+        assert_eq!(
+            RequestEncoding::parse(" ZSTD "),
+            Some(Some(RequestEncoding::Zstd))
+        );
+        assert_eq!(
+            RequestEncoding::parse("gzip"),
+            Some(Some(RequestEncoding::Gzip))
+        );
+        assert_eq!(RequestEncoding::parse("none"), Some(None));
+        assert_eq!(RequestEncoding::parse("identity"), Some(None));
+        assert_eq!(RequestEncoding::parse("off"), Some(None));
+        assert_eq!(RequestEncoding::parse("br"), None);
+
+        let transport = Transport::new(64, 1).unwrap();
+        let openai = Provider::new(
+            transport.clone(),
+            Family::Responses,
+            "https://api.openai.com/v1",
+            Some("k".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            openai.default_request_encoding(),
+            Some(RequestEncoding::Zstd)
+        );
+        assert_eq!(
+            openai
+                .clone()
+                .with_request_encoding(None)
+                .request_encoding(),
+            None
+        );
+        assert_eq!(
+            openai
+                .clone()
+                .with_request_encoding(Some(RequestEncoding::Gzip))
+                .request_encoding(),
+            Some(RequestEncoding::Gzip)
+        );
+
+        let dir = login::tests::temp("encoding-chatgpt");
+        let path = dir.join("chatgpt.json");
+        login::tests::save(&path, "token");
+        let chatgpt = Provider::new(
+            transport.clone(),
+            Family::Responses,
+            "https://api.openai.com/v1",
+            None,
+        )
+        .unwrap()
+        .with_login(Arc::new(login::Login::open(&path).unwrap()))
+        .unwrap();
+        assert_eq!(
+            chatgpt.default_request_encoding(),
+            Some(RequestEncoding::Zstd)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let anthropic = Provider::new(
+            transport.clone(),
+            Family::Anthropic,
+            "https://api.anthropic.com/v1",
+            Some("k".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            anthropic.default_request_encoding(),
+            Some(RequestEncoding::Gzip)
+        );
+
+        // Bedrock, OpenRouter, custom gateways, and loopback stay uncompressed by default.
+        for (family, url) in [
+            (
+                Family::Anthropic,
+                "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1",
+            ),
+            (
+                Family::Responses,
+                "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+            ),
+            (Family::Responses, "https://openrouter.ai/api/v1"),
+            (Family::Responses, "https://gateway.example.test/v1"),
+            (Family::Anthropic, "http://127.0.0.1:8080/v1"),
+        ] {
+            let p = Provider::new(transport.clone(), family, url, Some("k".into())).unwrap();
+            assert_eq!(p.default_request_encoding(), None, "{url}");
+            assert_eq!(
+                p.clone()
+                    .with_request_encoding(Some(RequestEncoding::Gzip))
+                    .request_encoding(),
+                Some(RequestEncoding::Gzip),
+                "{url}"
+            );
+        }
+
+        // Payload-signed Bedrock Runtime never compresses even with an override,
+        // because SigV4 signs the raw JSON body digest.
+        let runtime = Provider::new(
+            transport,
+            Family::Anthropic,
+            "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1",
+            None,
+        )
+        .unwrap()
+        .with_aws(Arc::new(aws::Aws::new(
+            "us-east-1".into(),
+            "bedrock",
+            None,
+            None,
+            Vec::new(),
+        )))
+        .unwrap()
+        .with_request_encoding(Some(RequestEncoding::Gzip));
+        assert_eq!(runtime.request_encoding(), None);
+    }
+
+    #[tokio::test]
+    async fn http_request_compression_zstd_and_gzip_roundtrip_and_fallbacks() {
+        use std::io::Read;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_capture_server(
+            family: Family,
+        ) -> (String, tokio::sync::oneshot::Receiver<(String, Vec<u8>)>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let header_end = loop {
+                    let mut tmp = [0u8; 4096];
+                    let n = socket.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().unwrap())
+                    })
+                    .expect("content-length header");
+                let mut body = buf[header_end..].to_vec();
+                while body.len() < content_length {
+                    let mut tmp = [0u8; 4096];
+                    let n = socket.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                body.truncate(content_length);
+                let _ = tx.send((head, body));
+                let sse = match family {
+                    Family::Responses => concat!(
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",",
+                        "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",",
+                        "\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],",
+                        "\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+                    ),
+                    Family::Anthropic => concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",",
+                        "\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+            (format!("http://{addr}/v1"), rx)
+        }
+
+        let header = |head: &str, name: &str| -> Option<String> {
+            head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+            })
+        };
+
+        let tools = none();
+        let make_request = |family: Family, text: &str| -> Request<'_> {
+            let item = Bytes::from(family.user_item(text).unwrap());
+            let len = item.len();
+            Request {
+                model: "m",
+                instructions: "test",
+                reasoning: None,
+                tools: &tools,
+                allow_tool_calls: true,
+                output_schema: None,
+                web_search: false,
+                fallback_credit: None,
+                effort_marks: false,
+                asker: Asker::Waits,
+                cache_key: None,
+                items: Items::new(len, move || stream::iter([Ok(item.clone())]).boxed()),
+                chain: None,
+                route: None,
+                sent: None,
+            }
+        };
+
+        let transport = Transport::new(64, 1).unwrap();
+
+        // 1) OpenAI/Responses zstd: inline (4 KiB) and offloaded spawn_blocking (24 KiB).
+        for size in [4096, 24 * 1024] {
+            let text = "compressible responses payload ".repeat(size / 31 + 1);
+            let (url, rx) = spawn_capture_server(Family::Responses).await;
+            let provider =
+                Provider::new(transport.clone(), Family::Responses, &url, Some("k".into()))
+                    .unwrap()
+                    .with_request_encoding(Some(RequestEncoding::Zstd));
+            let completion = provider
+                .complete(make_request(Family::Responses, &text), |_| async { Ok(()) })
+                .await
+                .unwrap();
+            assert_eq!(completion.items.len(), 1);
+            let (head, wire) = rx.await.unwrap();
+            assert_eq!(header(&head, "content-encoding").as_deref(), Some("zstd"));
+            let decoded = zstd::stream::decode_all(&wire[..]).unwrap();
+            assert!(wire.len() < decoded.len());
+            let parsed: Value = serde_json::from_slice(&decoded).unwrap();
+            assert_eq!(parsed["model"], "m");
+            assert_eq!(parsed["input"][1]["content"][0]["text"], text);
+        }
+
+        // 2) Anthropic gzip: inline (4 KiB) and offloaded spawn_blocking (24 KiB).
+        for size in [4096, 24 * 1024] {
+            let text = "compressible anthropic payload ".repeat(size / 31 + 1);
+            let (url, rx) = spawn_capture_server(Family::Anthropic).await;
+            let provider =
+                Provider::new(transport.clone(), Family::Anthropic, &url, Some("k".into()))
+                    .unwrap()
+                    .with_request_encoding(Some(RequestEncoding::Gzip));
+            let completion = provider
+                .complete(make_request(Family::Anthropic, &text), |_| async { Ok(()) })
+                .await
+                .unwrap();
+            assert_eq!(completion.items.len(), 1);
+            let (head, wire) = rx.await.unwrap();
+            assert_eq!(header(&head, "content-encoding").as_deref(), Some("gzip"));
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(&wire[..])
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert!(wire.len() < decoded.len());
+            let parsed: Value = serde_json::from_slice(&decoded).unwrap();
+            assert_eq!(parsed["model"], "m");
+            assert_eq!(parsed["messages"][0]["content"][0]["text"], text);
+        }
+
+        // 3) Small body (< 2048 bytes) stays uncompressed even when encoding is enabled.
+        {
+            let (url, rx) = spawn_capture_server(Family::Responses).await;
+            let provider =
+                Provider::new(transport.clone(), Family::Responses, &url, Some("k".into()))
+                    .unwrap()
+                    .with_request_encoding(Some(RequestEncoding::Zstd));
+            provider
+                .complete(make_request(Family::Responses, "small"), |_| async {
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (head, wire) = rx.await.unwrap();
+            assert_eq!(header(&head, "content-encoding"), None);
+            let parsed: Value = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(parsed["input"][1]["content"][0]["text"], "small");
+        }
+
+        // 4) Loopback/custom URL stays uncompressed by default (without explicit override).
+        {
+            let text = "default uncompressed on loopback ".repeat(120);
+            let (url, rx) = spawn_capture_server(Family::Responses).await;
+            let provider =
+                Provider::new(transport.clone(), Family::Responses, &url, Some("k".into()))
+                    .unwrap();
+            provider
+                .complete(make_request(Family::Responses, &text), |_| async { Ok(()) })
+                .await
+                .unwrap();
+            let (head, wire) = rx.await.unwrap();
+            assert_eq!(header(&head, "content-encoding"), None);
+            let parsed: Value = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(parsed["input"][1]["content"][0]["text"], text);
+        }
+
+        // 5) Incompressible payload falls back to uncompressed raw streaming.
+        {
+            // High-entropy pseudo-random bytes that cannot shrink under zstd or gzip.
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut raw = vec![0u8; 20 * 1024];
+            for byte in &mut raw {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = (state & 0xff) as u8;
+            }
+            let prefix = Bytes::from_static(b"{\"input\":[");
+            let item = Bytes::from(raw);
+            let len = item.len();
+            let items = Items::new(len, move || stream::iter([Ok(item.clone())]).boxed());
+            for enc in [RequestEncoding::Zstd, RequestEncoding::Gzip] {
+                let provider = Provider::new(
+                    transport.clone(),
+                    Family::Responses,
+                    "http://127.0.0.1:1/v1",
+                    None,
+                )
+                .unwrap()
+                .with_request_encoding(Some(enc));
+                let (_, wire_len, used) =
+                    provider.encoded_body(prefix.clone(), &items).await.unwrap();
+                assert_eq!(used, None, "expected uncompressed fallback for {enc:?}");
+                assert_eq!(wire_len, prefix.len() + len + 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gzip_chunked_sse_streams_incrementally_before_next_event_is_sent() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (got_first_tx, got_first_rx) = tokio::sync::oneshot::channel::<()>();
+        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel::<String>();
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let header_end = loop {
+                let mut tmp = [0u8; 4096];
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let _ = accept_tx.send(head);
+
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      content-type: text/event-stream\r\n\
+                      content-encoding: gzip\r\n\
+                      transfer-encoding: chunked\r\n\
+                      connection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(
+                b"event: response.output_text.delta\n\
+                  data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"first\"}\n\n",
+            )
+            .unwrap();
+            gz.flush().unwrap();
+            let chunk1 = std::mem::take(gz.get_mut());
+            assert!(!chunk1.is_empty());
+            socket
+                .write_all(format!("{:x}\r\n", chunk1.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&chunk1).await.unwrap();
+            socket.write_all(b"\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+
+            // Do NOT send event #2 until the client proves it already decoded
+            // and delivered event #1 from the compressed stream.
+            tokio::time::timeout(Duration::from_secs(5), got_first_rx)
+                .await
+                .expect("first SSE event must arrive before server sends second event")
+                .unwrap();
+
+            gz.write_all(
+                b"event: response.output_text.delta\n\
+                  data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"second\"}\n\n\
+                  event: response.completed\n\
+                  data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_gz\",\"status\":\"completed\",\
+                  \"output\":[{\"type\":\"message\",\"role\":\"assistant\",\
+                  \"content\":[{\"type\":\"output_text\",\"text\":\"firstsecond\"}]}],\
+                  \"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+            )
+            .unwrap();
+            let chunk2 = gz.finish().unwrap();
+            socket
+                .write_all(format!("{:x}\r\n", chunk2.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&chunk2).await.unwrap();
+            socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let transport = Transport::new(64, 1).unwrap();
+        let provider = Provider::new(
+            transport,
+            Family::Responses,
+            &format!("http://{addr}/v1"),
+            None,
+        )
+        .unwrap();
+        let tools = none();
+        let request = Request {
+            model: "m",
+            instructions: "",
+            reasoning: None,
+            tools: &tools,
+            allow_tool_calls: true,
+            output_schema: None,
+            web_search: false,
+            fallback_credit: None,
+            effort_marks: false,
+            asker: Asker::Waits,
+            cache_key: None,
+            items: Items::empty(),
+            chain: None,
+            route: None,
+            sent: None,
+        };
+        let mut notify = Some(got_first_tx);
+        let mut seen = Vec::new();
+        let completion = provider
+            .complete(request, |delta| {
+                if let Delta::Text(_, text) = delta {
+                    if text == "first"
+                        && let Some(tx) = notify.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    seen.push(text);
+                }
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, vec!["first", "second"]);
+        assert_eq!(completion.items.len(), 1);
+        let item: Value = serde_json::from_slice(&completion.items[0]).unwrap();
+        assert_eq!(item["content"][0]["text"], "firstsecond");
+
+        let head = accept_rx.await.unwrap().to_ascii_lowercase();
+        let accept_encoding = head
+            .lines()
+            .find_map(|l| l.strip_prefix("accept-encoding:"))
+            .expect("client must advertise Accept-Encoding");
+        assert!(accept_encoding.contains("gzip"), "{accept_encoding}");
+        assert!(accept_encoding.contains("br"), "{accept_encoding}");
+        assert!(accept_encoding.contains("zstd"), "{accept_encoding}");
     }
 }

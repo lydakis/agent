@@ -17086,3 +17086,43 @@ lead's newest reply, and daemon CPU per switch:
 0.12.9's: each opens on main, runs, goes down with `store_down.py` and
 opens on its release. It passes. 0.12.8's fixture goes, keeping the last
 two releases'.
+
+## Provider HTTP request and response compression, 2026-12-10
+
+Outbound HTTP POST bodies to `api.openai.com` (`zstd` level 3) and
+`api.anthropic.com` (`gzip` level 3) now compress when at least 2 KiB
+uncompressed, while inbound `reqwest` responses advertise and stream-decode
+`gzip`, `br`, and `zstd` across completion SSE streams, `/v1/models`, and
+`web_fetch`. Bedrock and custom/loopback URLs stay uncompressed by default
+(`AGENT_PROVIDER_REQUEST_ENCODING` overrides on non-payload-signed
+endpoints). Bodies at or above 16 KiB compress on Tokio's blocking pool so
+the `current_thread` runtime thread is never stalled, and `LimitedVec` aborts
+encoding as soon as output reaches the raw length so incompressible payloads
+fall back to raw streaming. No per-bot state or store work is added.
+
+Matched screen against `origin/main` (`6a35871`), two alternating rounds of
+`bench.admission_burst --repeat 3`, `bench.completion_burst --repeat 3`,
+`bench.footprint --repeat 1`, and
+`bench.lifecycle --transport socket --agents 32 --mode echo --tools echo,shell,read,write,edit --repeat 1`,
+compared with `bench.perf_gate`:
+
+| Bench | Measure | Base (`6a35871`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 91.806 | 90.813 | -1.1% |
+| admission | burst submit p99, ms | 21.162 | 16.975 | -19.8% |
+| completion | release to terminal p99, ms | 43.722 | 38.448 | -12.1% |
+| footprint | idle RSS, MiB | 17.785 | 18.5 | +4.0% |
+| footprint | per idle bot, KiB | 2.386 | 2.286 | -4.2% |
+| footprint | RSS after a turn each, MiB | 30.027 | 30.352 | +1.1% |
+| footprint | CPU per turn, ms | 1.642 | 1.59 | -3.1% |
+| footprint | written to disk per turn, KiB | 40.94 | 43.3 | +5.8% |
+| lifecycle | CPU, s | 1.295 | 1.38 | +6.6% |
+| lifecycle | p95 turn, ms | 698.454 | 694.878 | -0.5% |
+| lifecycle | peak RSS, MiB | 27.559 | 27.961 | +1.5% |
+
+- Store operation counts matched identically on every bench (`0` failures, `0`
+  warnings).
+- Idle RSS rose by 0.72 MiB (+4.0%) and the release `agent` binary grew by
+  345 KiB (28.79 MiB → 29.15 MiB) for `reqwest`'s `gzip`/`brotli`/`zstd`
+  decoders and `flate2`. Per-idle-bot memory is unchanged (2.39 → 2.29 KiB).
+

@@ -894,4 +894,73 @@ mod tests {
             "invalid_provider_response"
         );
     }
+
+    #[tokio::test]
+    async fn models_listing_decompresses_gzip_and_zstd_responses() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let raw_json = serde_json::to_vec(&json!({
+            "object": "list",
+            "data": (0..30).map(|i| json!({
+                "id": format!("model-{i:02}"),
+                "object": "model",
+                "created": i,
+                "owned_by": "synthetic"
+            })).collect::<Vec<_>>()
+        }))
+        .unwrap();
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&raw_json).unwrap();
+        let gzip_bytes = gz.finish().unwrap();
+        let zstd_bytes = zstd::stream::encode_all(&raw_json[..], 3).unwrap();
+        assert!(gzip_bytes.len() < raw_json.len());
+        assert!(zstd_bytes.len() < raw_json.len());
+
+        for (encoding, wire) in [("gzip", gzip_bytes), ("zstd", zstd_bytes)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                loop {
+                    let mut tmp = [0u8; 4096];
+                    let n = socket.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let lower = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                let accept = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("accept-encoding:"))
+                    .expect("Accept-Encoding header");
+                assert!(accept.contains(encoding), "{accept}");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: {encoding}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    wire.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&wire).await.unwrap();
+            });
+
+            let transport = Transport::new(64, 1).unwrap();
+            let provider = Provider::new(
+                transport,
+                Family::Responses,
+                &format!("http://{addr}/v1"),
+                Some("k".into()),
+            )
+            .unwrap();
+            let listed = provider.models().await.unwrap();
+            let parsed: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+            assert_eq!(parsed.len(), 30);
+            assert_eq!(parsed[0]["id"], "model-29");
+        }
+    }
 }
