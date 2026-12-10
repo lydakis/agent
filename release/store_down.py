@@ -8,6 +8,11 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    126 -> 125  relations no longer raise or lower flags: which flag each
+                raised or lowered is written to STORE.flags.jsonl beside
+                the store, which the daemon reads back when it brings the
+                store forward again; each bot's flags raised now go, and
+                Sonny raises its own again from its relations
     125 -> 124  messages no longer say their words were spoken: the
                 model has read it already, and a client draws them as
                 typed
@@ -92,7 +97,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 125
+NEWEST = 126
 OLDEST = 106
 
 
@@ -146,6 +151,32 @@ def unpacked_file():
     except ImportError:
         return None
     return lambda path: zstandard.open(path, "rb")
+
+
+def back_126(conn):
+    """Relations no longer raise or lower flags: which flag each one
+    raised or lowered leaves the store for STORE.flags.jsonl beside it,
+    one relation a line, with the store's permissions, and the daemon
+    puts them back when it takes the store to 126 again (src/store/db.rs,
+    migrate_flags). Written beside it as STORE.flags.jsonl.partial, which
+    `down` puts in place before the store commits. The flags each bot
+    holds raised now go: the daemon raises them again from those
+    relations."""
+    store = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
+    partial = f"{store}.flags.jsonl.partial"
+    if os.path.lexists(partial):
+        os.unlink(partial)
+    with private(partial, store) as out:
+        for (id, flag, raised, applied) in conn.execute(
+            "SELECT id,flag,raised,applied FROM relations WHERE flag IS NOT NULL ORDER BY id"
+        ):
+            line = {"id": id, "flag": flag, "raised": raised, "applied": applied}
+            out.write((json.dumps(line) + "\n").encode())
+        out.flush()
+        os.fsync(out.fileno())
+    run(conn, "DROP TABLE flags; DROP INDEX relations_flag; DROP INDEX relations_applied")
+    for column in ("flag", "raised", "applied"):
+        run(conn, f"ALTER TABLE relations DROP COLUMN {column}")
 
 
 def back_125(conn):
@@ -546,7 +577,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):
@@ -567,11 +598,11 @@ def back_up(conn, store, copy):
         raise
 
 
-def publish_relations(store):
-    """The relations' file put in place and kept through a power loss,
-    before the store lets go of them: a crash on either side of the
-    commit leaves them in the store or in the file."""
-    os.replace(f"{store}.relations.jsonl.partial", f"{store}.relations.jsonl")
+def publish_relations(store, kept="relations"):
+    """The relations' file (or the flags') put in place and kept through
+    a power loss, before the store lets go of them: a crash on either
+    side of the commit leaves them in the store or in the file."""
+    os.replace(f"{store}.{kept}.jsonl.partial", f"{store}.{kept}.jsonl")
     directory = os.open(os.path.dirname(store), os.O_RDONLY)
     try:
         os.fsync(directory)
@@ -608,6 +639,11 @@ def down(store, to, dry=False):
                 if broken:
                     raise SystemExit(f"foreign keys broken in {sorted({row[0] for row in broken})}")
                 conn.execute(f"PRAGMA user_version={int(to)}")
+                if not dry and to < 126 <= at:
+                    publish_relations(store, "flags")
+                    # Sonny's record of raising its flags from what its
+                    # relations said: forward again raises them again.
+                    forget(f"{store}.sonny-migrated", "ask-flags")
                 if not dry and to < 124 <= at:
                     publish_relations(store)
                     # Sonny's record of writing what its histories said
@@ -627,9 +663,10 @@ def down(store, to, dry=False):
                 raise
             finally:
                 # A file the store did not let go of the relations for.
-                partial = f"{store}.relations.jsonl.partial"
-                if to < 124 <= at and os.path.exists(partial):
-                    os.unlink(partial)
+                for kept, schema in (("relations", 124), ("flags", 126)):
+                    partial = f"{store}.{kept}.jsonl.partial"
+                    if to < schema <= at and os.path.exists(partial):
+                        os.unlink(partial)
             # Sonny's record of moving its agents onto tool sets, beside
             # the store, goes with the sets, so forward again moves them
             # again.

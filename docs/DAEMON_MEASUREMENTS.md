@@ -16828,3 +16828,47 @@ high rounds) read the same: even at both ends.
 0.12.8's: each opens on main, runs, goes down with `store_down.py` and
 opens on its release. It passes. 0.12.7's fixture goes, keeping the last
 two releases'.
+
+## Flags (schema 126, protocol 123), 2026-12-10
+
+A relation may raise or lower a named flag on the entry it is about, and
+the daemon keeps each bot's flags raised now (`flags`), so `flagged` reads
+what is open without reading every relation that opened or settled it.
+Sonny raises `sonny.ask` with each question and lowers it with its answer
+or close; its windows, Projects and `/sky` read open questions from
+`flagged`. A store that never had flags gets them once, in the
+background: one read of every ask relation and of every flag, the
+differences raised or lowered, and the agents that changed read again.
+
+Release builds of 0.12.8, 0.12.9 and the branch, on a copy of
+`bench/lead_switch.py`'s 5,000-agent store with 400,000 settled ask
+relations, 400,000 other relations, 2,000 forks and 130 open questions on
+`p1.lead`. The branch's store had its flags raised beforehand (the step
+below). Switch: `p1.lead` from **Projects** while three other windows sit
+on `/sky`. Times in ms unless marked.
+
+| step | measure | 0.12.8 | 0.12.9 | branch |
+| --- | --- | --- | --- | --- |
+| switch, busy | to the conversation | 32-52 | 292-2,382 | 31-41 |
+| `/sky` | drawn | 505 | 12,268 | 625 |
+| `/sky` | daemon CPU | 6.5 s | 9.9 s | 0.35 s |
+| open | to the conversation | 36 | 46 | 40 |
+| open | settled | 10.6 s | 8.9 s | 1.6 s |
+| open | daemon CPU / MiB read | 7.2 s / 43 | 6.2 s / 84 | 0.6 s / 8 |
+| Projects | listed | 2.5 | 2.6 | 2.4 |
+
+At 50 agents a switch takes 26-27 ms on all three (new, again and back).
+
+Observations:
+
+- **Reads.** `flagged` reads the flags table by its `(flag, relation,
+  bot_id)` index and each row's relation by id: 0.5 ms for every flag of
+  the 400,000-relation store. Every statement's plan in
+  `bench/query_plans.py` uses an index.
+- **One-time flags.** Raising the 340 open questions' flags on that store
+  took 6.2 s from the window's start, in the background. A first version
+  read each agent's ask relations and flags one agent at a time, twice
+  (15 to 25 s).
+- **Forks.** A fork at its source's newest entry copies the source's
+  flags; one further back folds the flagged relations its history holds,
+  in the order they were raised and lowered.
