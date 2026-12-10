@@ -879,7 +879,8 @@ fn check_daemon(options: &Options, ready: &Value) -> Result<()> {
             let instance = requested.instance();
             let running = match running.get("instances") {
                 Some(each) => &each[&instance],
-                None => running,
+                None if requested.account.is_none() => running,
+                None => &Value::Null,
             };
             if running.is_null() {
                 differences.push(format!("--provider {instance}: not registered"));
@@ -2137,16 +2138,25 @@ fn workspace(options: &Options) -> Result<String> {
 }
 
 fn run(options: &Options) -> Result<i32> {
-    let mut prompt = options.positional.join(" ");
-    if prompt == "-" || (prompt.is_empty() && !std::io::stdin().is_terminal()) {
-        prompt.clear();
-        std::io::stdin().read_to_string(&mut prompt)?;
+    let mut words = options.positional.join(" ").into_bytes();
+    if words == b"-" || (words.is_empty() && !std::io::stdin().is_terminal()) {
+        words.clear();
+        std::io::stdin()
+            .take(agent_client::PROMPT_BYTES as u64 + 1)
+            .read_to_end(&mut words)?;
     }
+    if words.len() > agent_client::PROMPT_BYTES {
+        return fail_with(
+            "prompt_limit",
+            format!("prompt may be up to {} bytes", agent_client::PROMPT_BYTES),
+        );
+    }
+    let prompt = std::str::from_utf8(&words)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     if prompt.trim().is_empty() {
         return fail_with("usage", "run needs a prompt");
     }
     let from = author()?;
-    let mut connection = ensure_daemon(options)?;
     // A named bot is continued, never silently replaced: an unknown name is an
     // error unless --new asks for creation. No name means a fresh identity.
     let created = options.new || options.bot.is_none();
@@ -2196,12 +2206,37 @@ fn run(options: &Options) -> Result<i32> {
             );
         }
     };
+    // Unsaid, a message steers: it joins the running turn at its next
+    // round, or starts one, as the person's own words do. A folder or a
+    // turn cap belongs to a turn of its own, which a steer may not be, so
+    // with either it queues instead.
+    let delivery = options.delivery.as_deref().unwrap_or(
+        match options.workspace.is_some() || options.turn_budget_tokens.is_some() {
+            true => "queue",
+            false => "steer",
+        },
+    );
+    agent_runtime::store::Delivery::requested(delivery)?;
+    if options.attach_wait_ms.is_some() && delivery != "attach" {
+        return fail_with("usage", "--attach-wait needs --delivery attach");
+    }
+    // How long an attached message waits is the client's to say, as its
+    // delivery is: the flag, then config.toml, then a day.
+    let wait_ms = match (delivery, options.attach_wait_ms) {
+        ("attach", Some(ms)) => Some(ms).filter(|&ms| ms > 0),
+        ("attach", None) => config()?.attach_wait(),
+        _ => None,
+    };
+    let images = images(&options.images)?;
+    let mut connection = ensure_daemon(options)?;
     // One key for the creation and the submission, so resending the same
     // command gets the bot and the turn it made the first time.
     let request_id = options.request_id.clone().unwrap_or_else(|| unique("run"));
-    if let Some(source) = &options.fork {
+    // A name may be reused between this request and submit. Carry the
+    // identity that was actually inspected, created or forked.
+    let bot_id = if let Some(source) = &options.fork {
         // The copy keeps its source's model, instructions, tools and folder.
-        make_fork(options, &mut connection, source, &bot, Some(&request_id))?;
+        make_fork(options, &mut connection, source, &bot, Some(&request_id))?["bot_id"].as_i64()
     } else if created {
         // The client chooses; the bot retains. Nothing about a bot comes
         // from the daemon or from whichever client connects later.
@@ -2422,11 +2457,11 @@ fn run(options: &Options) -> Result<i32> {
             }
             create.as_object_mut().expect("object").extend(gate);
         }
-        connection.request("create", create)?;
+        connection.request("create", create)?["bot_id"].as_i64()
     } else {
         // Gates are the bot's own, set when it was made: a bot gated for
         // `auto` gets its approver back, as after a daemon restart.
-        let record = connection.request("inspect", json!({"bot":bot}))?;
+        let record = connection.request("inspect", json!({"bot":bot,"bot_id":options.bot_id}))?;
         if answered_by_auto(&record) {
             require_approver(&mut connection)?;
         }
@@ -2454,36 +2489,9 @@ fn run(options: &Options) -> Result<i32> {
                 )?;
             }
         }
+        record["bot_id"].as_i64()
     }
-    // Existing bots keep their model, effort and speed unless --model,
-    // --effort or --speed overrides them for this turn. AGENT_MODEL,
-    // AGENT_EFFORT and AGENT_SPEED are only creation defaults, including
-    // in a peer's shell.
-    let images = options
-        .images
-        .iter()
-        .map(|path| image(path))
-        .collect::<Result<Vec<_>>>()?;
-    // Unsaid, a message steers: it joins the running turn at its next
-    // round, or starts one, as the person's own words do. A folder or a
-    // turn cap belongs to a turn of its own, which a steer may not be, so
-    // with either it queues instead.
-    let delivery = options.delivery.as_deref().unwrap_or(
-        match options.workspace.is_some() || options.turn_budget_tokens.is_some() {
-            true => "queue",
-            false => "steer",
-        },
-    );
-    if options.attach_wait_ms.is_some() && delivery != "attach" {
-        return fail_with("usage", "--attach-wait needs --delivery attach");
-    }
-    // How long an attached message waits is the client's to say, as its
-    // delivery is: the flag, then config.toml, then a day.
-    let wait_ms = match (delivery, options.attach_wait_ms) {
-        ("attach", Some(ms)) => Some(ms).filter(|&ms| ms > 0),
-        ("attach", None) => config()?.attach_wait(),
-        _ => None,
-    };
+    .ok_or_else(|| Error::new("daemon_protocol_mismatch"))?;
     // Live before the turn can start: text deltas go only to live
     // followers, so a follow sent after the submit could miss a fast
     // answer, whole or its start, while its replay caught up.
@@ -2494,7 +2502,7 @@ fn run(options: &Options) -> Result<i32> {
     let submitted = connection
         .request(
             "submit",
-            json!({"bot":bot,"bot_id":options.bot_id,"request_id":request_id,"prompt":prompt,
+            json!({"bot":bot,"bot_id":bot_id,"request_id":request_id,"prompt":prompt,
                 "images":(!images.is_empty()).then_some(images),
                 "workspace":options.workspace.as_ref().and(workspace.as_ref()),
                 "model":if created { Value::Null } else { json!(options.model) },
@@ -2585,32 +2593,53 @@ fn follow_live(connection: &mut Connection, bot: &str) -> Result<Value> {
     }
 }
 
-/// `run --image PATH`: the file as the daemon takes a picture, its media
-/// type from its name.
-fn image(path: &str) -> Result<agent_runtime::codec::Image> {
+/// Read the prompt's pictures within the same total the daemon accepts,
+/// including files that grow while the command reads them.
+fn images(paths: &[String]) -> Result<Vec<agent_runtime::codec::Image>> {
+    use agent_runtime::codec::{IMAGES, IMAGES_BYTES, Image};
     use base64::Engine;
-    let ext = std::path::Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase);
-    let media_type = match ext.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        _ => {
-            return fail_with(
-                "usage",
-                format!("--image {path}: name a .png, .jpg, .jpeg, .gif or .webp file"),
-            );
-        }
-    };
-    let data = std::fs::read(path)
-        .map_err(|error| Error::with("image_unreadable", format!("--image {path}: {error}")))?;
-    Ok(agent_runtime::codec::Image {
-        media_type: media_type.into(),
-        data: base64::engine::general_purpose::STANDARD.encode(data),
-    })
+    if paths.len() > IMAGES {
+        return fail_with(
+            "image_limit",
+            format!("a prompt may carry up to {IMAGES} images"),
+        );
+    }
+    let mut remaining = IMAGES_BYTES;
+    let mut images = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        let media_type = match ext.as_deref() {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("gif") => "image/gif",
+            Some("webp") => "image/webp",
+            _ => {
+                return fail_with(
+                    "usage",
+                    format!("--image {path}: name a .png, .jpg, .jpeg, .gif or .webp file"),
+                );
+            }
+        };
+        let mut data = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(remaining as u64 + 1).read_to_end(&mut data))
+            .map_err(|error| Error::with("image_unreadable", format!("--image {path}: {error}")))?;
+        remaining = remaining.checked_sub(data.len()).ok_or_else(|| {
+            Error::with(
+                "image_limit",
+                format!("a prompt's images may be up to {IMAGES_BYTES} bytes together, decoded"),
+            )
+        })?;
+        Image::check_signature(media_type, &data, index)?;
+        images.push(Image {
+            media_type: media_type.into(),
+            data: base64::engine::general_purpose::STANDARD.encode(data),
+        });
+    }
+    Ok(images)
 }
 /// A busy bot's refusal, with the ways past it as flags to copy: callers,
 /// models included, do not act on a description of them. The daemon names

@@ -725,6 +725,45 @@ class SocketAndCliTests(ModelFixture):
         providers = {b['name']: b['provider'] for b in listed}
         self.assertEqual((providers['Bob'], providers['Inherited']), ('openai', 'peer'))
 
+    def test_attach_checks_the_account_even_with_one_instance(self):
+        def start(account, check=True):
+            provider = f'openai{account}=responses,{self.url}'
+            return self.agent('start', '--store', str(self.store), '--provider', provider, check=check)
+        ready = json.loads(start('@A').stdout)
+        self.assertEqual(list(ready['providers']['openai']['instances']), ['openai@A'])
+        self.assertEqual(json.loads(start('@A').stdout)['pid'], ready['pid'])
+        for account in ('@B', ''):
+            refused = start(account, check=False)
+            self.assertEqual(json.loads(refused.stderr)['error'], 'daemon_configuration_mismatch')
+        self.shutdown()
+        start('')
+        refused = start('@A', check=False)
+        self.assertEqual(json.loads(refused.stderr)['error'], 'daemon_configuration_mismatch')
+
+    def test_invalid_input_never_starts_a_daemon(self):
+        large = self.path / 'large.png'
+        with large.open('wb') as out:
+            out.write(b'\x89PNG\r\n\x1a\n')
+            out.truncate(3 << 20)
+        invalid = self.path / 'not-a-picture.gif'
+        invalid.write_bytes(b'wrong type')
+        for flags, code in [
+            (['--delivery', 'queue', '--attach-wait', '1s'], 'usage'),
+            (['--image', 'missing.png'], 'image_unreadable'),
+            (['--image', str(invalid)], 'invalid_image'),
+            (['--image', str(large)] * 2, 'image_limit'),
+            (['--image', 'missing.png'] * 21, 'image_limit'),
+        ]:
+            with self.subTest(flags=flags[:2], code=code):
+                refused = self.agent('run', *self.common, '--new', '--bot', 'Bob', *flags, 'look', check=False)
+                self.assertEqual(json.loads(refused.stderr)['error'], code, refused)
+                self.assertFalse(self.store.exists(), 'local validation started a daemon')
+        # A multibyte character crosses the byte limit while reading stdin.
+        refused = self.agent('run', *self.common, '--new', '--bot', 'Bob', '-', check=False,
+                             stdin='x' * ((1 << 20) - 1) + '猫')
+        self.assertEqual(json.loads(refused.stderr)['error'], 'prompt_limit')
+        self.assertFalse(self.store.exists(), 'an oversized prompt created a bot')
+
     def test_attach_refuses_a_running_daemon_with_a_different_configuration(self):
         self.agent('run', *self.common, '--new', '--bot', 'Bob', 'p0')
         def attempt(*flags):
@@ -938,6 +977,9 @@ class SocketAndCliTests(ModelFixture):
         for name in ('shop.fix', 'shop.look', 'web.lead'):
             self.agent('run', *self.common, '--new', '--bot', name, 'hi')
         store = ['--store', str(self.store)]
+        with closing(Connection(self.socket)) as client:
+            refused = client.request('close', names=['shop.fix'], bot_id=987)
+            self.assertEqual(refused.get('error'), 'invalid_close_selector', refused)
         # A pattern with no turn for an hour: none yet, all ran just now.
         quiet = json.loads(self.agent('close', *store, '--bot', 'shop.*', '--no-turn-since', '1h').stdout)
         self.assertEqual(quiet, {'closed': [], 'refused': []})
@@ -1864,11 +1906,13 @@ class CliTests(ModelFixture):
                                             request = json.loads(line)
                                             ops.append(request['op'])
                                             if request['op'] == 'inspect':
-                                                send(dict(id=request['id'], result=dict(name='Bob', gates=[])))
+                                                self.assertEqual(request.get('bot_id'), 42 if pretty else None)
+                                                send(dict(id=request['id'], result=dict(name='Bob', bot_id=42, gates=[])))
                                             elif request['op'] == 'follow':
                                                 self.assertIn('since_ms', request)
                                                 send(dict(id=request['id'], result=dict(following='Bob', after=3)), live)
                                             elif request['op'] == 'submit':
+                                                self.assertEqual(request.get('bot_id'), 42)
                                                 # The turn ran and ended before its submit's reply.
                                                 send(*earlier, *fast,
                                                      dict(id=request['id'], result=dict(message=8, turn=8, cursor=5, status='accepted')))
@@ -1879,7 +1923,7 @@ class CliTests(ModelFixture):
                     worker = threading.Thread(target=serve)
                     worker.start()
                     try:
-                        result = subprocess.run([str(self.binary), 'run', *(['--pretty'] if pretty else []),
+                        result = subprocess.run([str(self.binary), 'run', *(['--pretty', '--bot-id', '42'] if pretty else []),
                                                  '--bot', 'Bob', '--store', str(Path(directory)/'state.db'),
                                                  '--socket', str(path), '--no-spawn', 'hi'],
                                                 env=clean_env(), capture_output=True, text=True, timeout=5)

@@ -17,7 +17,7 @@ mod writes;
 use actives::{Actives, Slot};
 use agent_runtime::{
     Error, Result,
-    codec::{Family, split_model},
+    codec::{Family, IMAGES, IMAGES_BYTES, split_model},
     fail, fail_with,
     output::{self, Output},
     provider::{Listed, Provider, STREAMS_PER_CONNECTION, Transport},
@@ -1742,7 +1742,7 @@ impl ProviderSpec {
     /// its key is read from on any other. Beside a `KEY_ENV`, the account
     /// only names the instance, as for several Bedrock API keys.
     /// `chatgpt` at its default endpoint without a key variable spends the
-    /// ChatGPT plan through `~/.agent/chatgpt.json`, as `agent login chatgpt`
+    /// ChatGPT plan through `~/.agent/keys/chatgpt.json`, as `agent login chatgpt`
     /// saved it; the login never goes to a caller-chosen URL.
     /// `bedrock` (Claude) defaults to Bedrock runtime, where cross-region
     /// inference profiles (`global.anthropic.…`) route to whichever region
@@ -2177,14 +2177,9 @@ fn settle_step(handles: &Handles, bot: &str, turn: i64, stepped: Stepped) -> Opt
         Step::Pending { .. } => None,
     }
 }
-/// The most bytes a prompt's pictures may have together, decoded: what
-/// Anthropic takes for one image, so one alone always fits.
-const IMAGES_BYTES: usize = 5 << 20;
 /// The most turns one prompt may quote; their words are bounded with its
 /// own.
 const MAX_QUOTES: usize = agent_runtime::store::Database::QUOTES;
-/// The most pictures one prompt, or one tool result, may carry.
-const IMAGES: usize = 20;
 
 /// What a budget counts, which only a budget can name.
 fn counts(
@@ -2226,15 +2221,7 @@ fn check_images(images: &[&agent_runtime::codec::Image], carrier: &str) -> Resul
         let data = base64::engine::general_purpose::STANDARD
             .decode(&image.data)
             .map_err(|_| invalid("data must be standard base64"))?;
-        let signature = match image.media_type.as_str() {
-            "image/png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
-            "image/jpeg" => data.starts_with(b"\xff\xd8\xff"),
-            "image/gif" => data.starts_with(b"GIF8"),
-            _ => data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"),
-        };
-        if !signature {
-            return Err(invalid(&format!("data is not {}", image.media_type)));
-        }
+        agent_runtime::codec::Image::check_signature(&image.media_type, &data, at)?;
         bytes += data.len();
     }
     if bytes > IMAGES_BYTES {
@@ -3225,14 +3212,15 @@ type Instances = Vec<(String, Provider, Value)>;
 /// The provider a name binds over its instances, each bound by itself and
 /// named as its spec names it, in the order given, and its binding as
 /// `ready.providers` reports it: the first instance's, with every
-/// instance's under `instances` when there are several.
+/// instance's under `instances` when there are several or one named account.
 fn over_instances(bound: Instances) -> Result<(Provider, Value)> {
-    let mut binding = bound.first().map(|(_, _, binding)| binding.clone());
-    if let (Some(Value::Object(first)), true) = (&mut binding, bound.len() > 1) {
+    let (name, _, first) = bound.first().ok_or_else(|| Error::new("no_providers"))?;
+    let mut binding = first.clone();
+    if bound.len() > 1 || name.contains('@') {
         let each: serde_json::Map<String, Value> = (bound.iter())
             .map(|(name, _, binding)| (name.clone(), binding.clone()))
             .collect();
-        first.insert("instances".into(), Value::Object(each));
+        binding["instances"] = Value::Object(each);
     }
     let provider = Provider::over(
         bound
@@ -3240,7 +3228,7 @@ fn over_instances(bound: Instances) -> Result<(Provider, Value)> {
             .map(|(name, provider, _)| (name, provider))
             .collect(),
     )?;
-    Ok((provider, binding.unwrap_or_default()))
+    Ok((provider, binding))
 }
 
 /// Why a provider's calls fail: `env`, the key variable its spec names,
@@ -7622,7 +7610,7 @@ impl Service {
                     )
                 };
                 if bot.is_some() == names.is_some()
-                    || (bot_id.is_some() && pattern)
+                    || (bot_id.is_some() && !one)
                     || (!pattern
                         && (no_turn_since_ms.is_some() || after.is_some() || limit.is_some()))
                 {
