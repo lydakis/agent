@@ -16829,7 +16829,7 @@ high rounds) read the same: even at both ends.
 opens on its release. It passes. 0.12.7's fixture goes, keeping the last
 two releases'.
 
-## Going to a lead that holds asks, 0.12.8, 0.12.9 and main, 2026-12-10
+## Going to a lead that holds asks: 0.12.8, 0.12.9 and the open-question flags, 2026-12-10
 
 0.12.9 made switching to a lead slow on a store with many asks (#1676 read
 every relation of the lead's asks, and each open one whole, before the
@@ -16843,43 +16843,55 @@ other rich leads have two open and one answered. The 1,705 and the 72 are
 George's 0.12.9 store (1,705 asks on one lead, 3,068 over 73 agents). Then
 every lap runs again (`busy_…`) while three other windows sit on `/sky`.
 
-Release builds of v0.12.8 (bdf6c19) and v0.12.9 (2ef6c5b), each built
-with `cargo build --release --locked --bin agent`, then `-p sonny --bin
-sonny`, in its own worktree, on one 4-core Linux container; two rounds at
-each size, alternating which goes first, six laps a round. Main (105f936)
-is v0.12.9 with test and fixture changes only (#1679, #1680), so v0.12.9
-stands for it. Median ms from Enter in Projects to the lead's newest reply
-drawn, and the daemon's CPU for the step:
+Release builds of v0.12.8 (bdf6c19), v0.12.9 (2ef6c5b) and the
+open-question flags (#1688 at 3732507, schema 126, protocol 123), each
+built with `cargo build --release --locked --bin agent`, then `-p sonny
+--bin sonny`, in its own worktree, on one 4-core Linux container; two
+rounds at each size, the order of the three turned each round, six laps a
+round, on one seed made by v0.12.8. Main (105f936) is v0.12.9 with test
+and fixture changes only (#1679, #1680), so v0.12.9 stands for it. Each
+run starts on a fresh copy of the seed, a store from before the flags, so
+on #1688 `asks_new` comes a few seconds after the window starts, while
+its one-time flag step may still run, and `asks_again` after it. Median
+ms from Enter in Projects to the lead's newest reply drawn, then the
+daemon's CPU for the step, until the window and the daemon are quiet:
 
-| Agents | Step | 0.12.8 | 0.12.9 | daemon CPU, ms 0.12.8 | 0.12.9 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 50 | asks_new | 33.6 | 163.1 | 100 | 495 |
-| 50 | asks_again | 31.2 | 189.2 | 70 | 550 |
-| 50 | busy_asks_new | 31.1 | 201.3 | 75 | 505 |
-| 50 | busy_asks_again | 31.8 | 169.1 | 20 | 350 |
-| 50 | lead_new | 25.9 | 30.6 | | |
-| 50 | lead_back | 27.0 | 31.8 | | |
-| 5000 | asks_new | 47.8 | 184.4 | 545 | 620 |
-| 5000 | asks_again | 35.0 | 232.5 | 75 | 740 |
-| 5000 | busy_asks_new | 51.7 | 231.6 | 115 | 575 |
-| 5000 | busy_asks_again | 35.5 | 242.0 | 15 | 520 |
-| 5000 | lead_new | 35.4 | 33.3 | | |
-| 5000 | lead_back | 35.9 | 35.1 | | |
-| 10000 | asks_new | 37.0 | 188.2 | 725 | 625 |
-| 10000 | asks_again | 39.7 | 192.5 | 90 | 570 |
-| 10000 | busy_asks_new | 39.5 | 214.7 | 85 | 570 |
-| 10000 | busy_asks_again | 36.1 | 174.9 | 30 | 380 |
-| 10000 | lead_new | 35.7 | 35.1 | | |
-| 10000 | lead_back | 34.8 | 37.0 | | |
+| Agents | Step | 0.12.8 | 0.12.9 | #1688 | CPU 0.12.8 | CPU 0.12.9 | CPU #1688 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | asks_new | 40.0 | 223.6 | 42.1 | 140 | 675 | 420 |
+| 50 | asks_again | 35.4 | 227.5 | 42.8 | 95 | 615 | 385 |
+| 50 | busy_asks_new | 46.0 | 204.4 | 42.0 | 95 | 510 | 365 |
+| 50 | busy_asks_again | 30.5 | 225.1 | 40.2 | 15 | 495 | 315 |
+| 50 | lead_new | 28.3 | 41.8 | 29.9 | 85 | 205 | 135 |
+| 50 | lead_back | 31.1 | 36.2 | 29.8 | 85 | 200 | 115 |
+| 5,000 | asks_new | 34.1 | 211.3 | 37.2 | 385 | 685 | 405 |
+| 5,000 | asks_again | 36.6 | 188.1 | 41.8 | 75 | 605 | 445 |
+| 5,000 | busy_asks_new | 43.4 | 264.2 | 43.8 | 80 | 695 | 465 |
+| 5,000 | busy_asks_again | 34.5 | 194.3 | 37.5 | 25 | 420 | 275 |
+| 5,000 | lead_new | 28.8 | 34.3 | 33.9 | 110 | 250 | 185 |
+| 5,000 | lead_back | 29.3 | 37.3 | 30.6 | 70 | 210 | 140 |
+| 10,000 | asks_new | 45.1 | 334.5 | 50.8 | 825 | 15,490 | 570 |
+| 10,000 | asks_again | 44.0 | 198.6 | 43.3 | 100 | 595 | 475 |
+| 10,000 | busy_asks_new | 48.0 | 238.9 | 66.7 | 110 | 710 | 590 |
+| 10,000 | busy_asks_again | 35.8 | 303.9 | 46.7 | 20 | 595 | 305 |
+| 10,000 | lead_new | 33.0 | 35.6 | 35.0 | 145 | 280 | 180 |
+| 10,000 | lead_back | 35.4 | 37.9 | 41.7 | 90 | 235 | 205 |
 
-- The bench now shows the regression: going to the lead with asks takes
-  163 to 242 ms on 0.12.9 against 31 to 52 ms on 0.12.8, at every size,
-  idle and busy, with no round overlapping. Every switch to it costs the
-  daemon 350 to 740 ms of CPU on 0.12.9; on 0.12.8 only the first does
-  (545 and 725 ms at 5,000 and 10,000 agents, its newest 400 entries read
-  once), then 15 to 90 ms.
-- Leads without many asks are even: `lead_new` and `lead_back` 26 to 37
-  ms on both.
+- The bench shows the regression and the fix's recovery. Going to the
+  lead with asks takes 188 to 335 ms on 0.12.9 against 30 to 48 ms on
+  0.12.8, at every size, idle and busy; on #1688 it is 37 to 67 ms,
+  within 10 ms of 0.12.8 at 50 and 5,000 agents and up to 19 ms behind at
+  10,000.
+- The daemon's CPU is the other half. On 0.12.9 every switch to the lead
+  costs 420 to 710 ms of it, and the first at 10,000 agents 13.6 and 17.4
+  s (the window and Projects reading every ask in the store). On #1688 it
+  is 275 to 590 ms each switch, against 15 to 110 ms on 0.12.8 after its
+  first (140, 385 and 825 ms at 50, 5,000 and 10,000 agents, its newest
+  400 entries read once). The window no longer waits on that work, but the daemon
+  still does it on every visit to a lead with 130 open questions.
+- Leads without many asks draw even on all three: `lead_new` and
+  `lead_back` 28 to 42 ms. The daemon spends 70 to 145 ms on such a switch
+  on 0.12.8, 200 to 280 ms on 0.12.9 and 115 to 205 ms on #1688.
 - What the seed holds decides the size of it. In trial runs at 5,000
   agents (one round), with 10 open asks on `p1.lead` in place of 130 the
   switch read 51 to 58 ms on 0.12.8 and 97 to 109 ms on 0.12.9; 100,000
