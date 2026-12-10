@@ -10,6 +10,7 @@
 //! moves while the page is open. The file is read off the screen thread
 //! as the page opens, and again only when a report comes
 //! ([`View::again`]), never on a timer.
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -195,15 +196,28 @@ impl View {
             return;
         }
         let mut came = Vec::new();
-        for report in reports {
-            let known = (self.reports.iter_mut())
-                .find(|kept| kept.agent == report.agent && kept.problem == report.problem);
-            match known {
-                Some(kept) => *kept = report,
-                None => {
-                    self.reports.push(report);
-                    came.push(self.reports.len() - 1);
-                }
+        // Keep each report in its original slot, which the pick and page
+        // refer to. Borrow the keys for this read before replacing the rows.
+        let mut slots = HashMap::with_capacity(reports.len());
+        for (at, report) in self.reports.iter().enumerate() {
+            slots.entry((&report.agent, &report.problem)).or_insert(at);
+        }
+        let mut updates = Vec::with_capacity(reports.len());
+        for report in &reports {
+            let at = slots
+                .entry((&report.agent, &report.problem))
+                .or_insert_with(|| {
+                    let at = self.reports.len() + came.len();
+                    came.push(at);
+                    at
+                });
+            updates.push(*at);
+        }
+        for (at, report) in updates.into_iter().zip(reports) {
+            if at == self.reports.len() {
+                self.reports.push(report);
+            } else {
+                self.reports[at] = report;
             }
         }
         came.sort_by_key(|at| std::cmp::Reverse(self.reports[*at].last_ms));

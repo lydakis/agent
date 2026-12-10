@@ -1034,7 +1034,8 @@ class AcpTests(ModelFixture):
         database = forms[0]['params']
         self.assertEqual(database['mode'], 'form')
         # As its card in a window says it, in its order.
-        self.assertEqual(database['message'], 'Which database?\n\nIt decides the schema.\n\nWaits for your pick.')
+        self.assertRegex(database['message'], r'^Which database\?\n\nIt decides the schema\.\n\n'
+                                              r'Waits for your pick; a reminder at (?:tomorrow )?\d\d:\d\d\.$')
         self.assertNotIn('toolCallId', database)
         pick = database['requestedSchema']['properties']['pick']
         self.assertNotIn('required', database['requestedSchema'])
@@ -1119,6 +1120,10 @@ class AcpTests(ModelFixture):
         question the lead's tasks put, in the task's subagent session: one
         still open from before it came, asked live, and from a task the
         lead starts since; a pick answers it in that task."""
+        # Without a reminder set, the form says only that it waits.
+        config = self.path / '.agent' / 'config.toml'
+        config.parent.mkdir(exist_ok=True)
+        config.write_text('[sonny]\nask_wait_minutes = 0\n')
         repo = self.repo()
         made = {'workspace': str(repo), 'model': 'openai/synthetic-model'}
         self.daemon.request('create', bot='calc.lead', instructions='Lead.', sets=LEAD, **made)

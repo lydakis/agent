@@ -875,6 +875,49 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
 }
 
 #[tokio::test]
+async fn sonic_continuation_history_counts_the_formatted_words_against_its_byte_limit() {
+    use crate::session::{HISTORY_BYTES, TALK_HEADER};
+
+    let mut mock = mock(None).await;
+    let run = run(&mock, Timing::default());
+    run.mic(0).await;
+    let mut first = mock.take().await;
+    setup(&mut first).await;
+    for text in ["old", "new"] {
+        run.window
+            .send(FromWindow::Inject { text: text.into() })
+            .unwrap();
+        loop {
+            if first.next_not_audio().await["event"]["textInput"]["content"] == text {
+                break;
+            }
+        }
+    }
+    let latest = format!("\n\n{TALK_HEADER}\n\nUser:\nnew");
+    let context = "x".repeat(HISTORY_BYTES - latest.len());
+    run.window
+        .send(FromWindow::Name {
+            name: "next".into(),
+            context,
+        })
+        .unwrap();
+    let mut second = mock.take().await;
+    let events = setup(&mut second).await;
+    let history = &told_blocks(&events)[1].2;
+    assert_eq!(history.len(), HISTORY_BYTES);
+    assert!(history.ends_with(&latest));
+    run.window
+        .send(FromWindow::Name {
+            name: "last".into(),
+            context: format!("{}é", "x".repeat(HISTORY_BYTES - 1)),
+        })
+        .unwrap();
+    let mut third = mock.take().await;
+    let events = setup(&mut third).await;
+    assert_eq!(told_blocks(&events)[1].2.len(), HISTORY_BYTES - 1);
+}
+
+#[tokio::test]
 async fn a_refused_connection_ends_the_session_with_bedrock_s_error_type() {
     for (status, kind, code) in [
         (403, "AccessDeniedException", "access_denied"),

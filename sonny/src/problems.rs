@@ -124,7 +124,7 @@ pub fn read(store: &Path) -> Result<(Vec<Report>, Seen), String> {
 /// beside `store`, under the lock the reports are kept under.
 pub fn see(store: &Path, reports: &[(String, String, i64)]) -> Result<(), String> {
     let file = file(store);
-    let _one = crate::pinned::lock(&file);
+    let _one = crate::pinned::lock(&file)?;
     let mut seen = seen_in(&file)?;
     for (agent, problem, at) in reports {
         let was = seen.entry((agent.clone(), problem.clone())).or_insert(*at);
@@ -186,7 +186,7 @@ pub async fn answer(
 /// reach the file one at a time, read to replace, under the lock beside it.
 /// Whether it is the first new one: none was new before it.
 fn keep(file: &Path, mut report: Value, now_ms: i64) -> Result<bool, String> {
-    let _one = crate::pinned::lock(file);
+    let _one = crate::pinned::lock(file)?;
     let mut lines = lines_of(file)?;
     let seen = seen_in(file)?;
     let fresh = !(lines.iter())
@@ -305,6 +305,19 @@ mod tests {
             .find(|line| line["agent"] == "shop.all")
             .unwrap();
         assert_eq!(all["count"], 16);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reports_and_read_marks_require_their_lock() {
+        let dir = std::env::temp_dir().join(crate::unique("problems-lock"));
+        let store = dir.join("state.sqlite");
+        let file = file(&store);
+        std::fs::create_dir_all(dir.join("state.sqlite.problems.lock")).unwrap();
+        assert!(keep(&file, json!({"agent": "shop.fix", "problem": "No disk"}), 1).is_err());
+        assert!(see(&store, &[("shop.fix".into(), "No disk".into(), 1)]).is_err());
+        assert!(!file.exists());
+        assert!(!seen_file(&file).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
