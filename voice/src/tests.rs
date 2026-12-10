@@ -1701,16 +1701,25 @@ async fn muted_with_no_mic_frames_keeps_sonic_alive_via_silence_filler() {
             state: State::Muted
         }
     );
-    // Audio half emits zero frames while muted; advance 5 seconds, then unmute
-    // and send a sentinel frame so HTTP/2 delivers every silence filler frame.
-    for _ in 0..5 {
-        tokio::time::advance(Duration::from_secs(1)).await;
+    // Audio half emits zero frames while muted; advance paused time in small
+    // steps and drain silence frames as they arrive so HTTP/2's 64 KiB initial
+    // stream window never blocks the session loop before unmuting.
+    let mut frames = 0usize;
+    for _ in 0..40 {
+        tokio::time::advance(Duration::from_millis(64)).await;
         tokio::task::yield_now().await;
+        while let Ok(event) = first.events.try_recv() {
+            if let Some(audio) = event["event"]["audioInput"]["content"].as_str() {
+                let pcm = crate::audio::from_bytes(&B64.decode(audio).unwrap());
+                assert_eq!(pcm.len(), MIC_FRAME);
+                assert!(pcm.iter().all(|&s| s == 0));
+                frames += 1;
+            }
+        }
     }
     run.window.send(FromWindow::Mute { on: false }).unwrap();
     assert_eq!(run.heard_by_audio().await, ToAudio::Mute(false));
     run.mic(7).await;
-    let mut frames = 0usize;
     let sentinel = loop {
         let audio = first.next_audio().await;
         let pcm = crate::audio::from_bytes(&audio);
@@ -1721,9 +1730,9 @@ async fn muted_with_no_mic_frames_keeps_sonic_alive_via_silence_filler() {
         frames += 1;
     };
     assert_eq!(sentinel, vec![7; MIC_FRAME]);
-    // 5 seconds of silence at 32 ms/frame is ~125-156 frames.
+    // ~2.56 seconds of silence at 32 ms/frame after 1s stall threshold is ~40+ frames.
     assert!(
-        frames >= 100,
+        frames >= 30,
         "expected silence frames while muted, got {frames}"
     );
 }
