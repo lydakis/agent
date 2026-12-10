@@ -54,7 +54,7 @@ impl Step {
 /// `sonny/upgrades` and a row here, named in its feature's history.
 pub const STEPS: &[Step] = &[
     // Personal voice profiles were installed one .agent too deep. A profile
-    // in either directory can hold the person's edits (0.13.0).
+    // in either directory can hold the person's edits (0.12.11).
     Step {
         id: "voice-profile-location",
         text: include_str!("../upgrades/voice-profile-location.md"),
@@ -62,7 +62,7 @@ pub const STEPS: &[Step] = &[
             agent_client::config::home()
                 .is_none_or(|agent| matches!(agent.join(".agents/voice").try_exists(), Ok(false)))
         },
-        retire: "0.15.0",
+        retire: "0.14.0",
     },
 ];
 
