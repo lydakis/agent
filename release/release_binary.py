@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Fetch a published release's Linux daemon, checked against its checksum.
+"""Fetch a published release's daemon, checked against its checksum.
 
     release_binary.py TAG [TAG ...] --into DIR
 
-writes DIR/TAG/agent for each tag: the `agent` from that release's static
-Linux build of Sonny for this machine's architecture, after its tarball
+writes DIR/TAG/OS-ARCH/agent for each tag: the `agent` from that release's
+build of Sonny for this machine's OS and architecture, after its tarball
 matches the `.sha256` published beside it. Prints each path.
 """
 
@@ -12,9 +12,11 @@ import hashlib
 import io
 import platform
 import re
+import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -38,23 +40,28 @@ def fetch(tag, into):
     """The path of `tag`'s daemon under `into`, downloaded once."""
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise SystemExit(f"expected a release tag such as v0.10.2, not {tag!r}")
-    target = Path(into) / tag / "agent"
+    machine = ARCHITECTURES.get(platform.machine().lower())
+    if sys.platform not in ("linux", "darwin") or machine is None:
+        raise SystemExit("releases publish Linux and macOS x86_64 and aarch64 builds; pass --binary")
+    host = f"{sys.platform}-{machine}"
+    target = Path(into) / tag / host / "agent"
     if target.is_file():
         return target
-    machine = ARCHITECTURES.get(platform.machine().lower())
-    if sys.platform != "linux" or machine is None:
-        raise SystemExit("releases publish Linux x86_64 and aarch64 builds only; pass --binary")
-    name = f"sonny-{tag[1:]}-linux-{machine}"
+    name = f"sonny-{tag[1:]}-{host}"
     tarball = download(f"{REPOSITORY}/{tag}/{name}.tar.gz")
     expected = download(f"{REPOSITORY}/{tag}/{name}.tar.gz.sha256").split()[0].decode()
     if hashlib.sha256(tarball).hexdigest() != expected:
         raise SystemExit(f"{name}.tar.gz does not match its published checksum")
-    with tarfile.open(fileobj=io.BytesIO(tarball)) as archive:
-        member = archive.getmember(f"{name}/libexec/agent")
-        data = archive.extractfile(member).read()
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    # Publish only a complete executable: other callers may reuse it at once.
+    with tempfile.TemporaryDirectory(dir=target.parent) as stage:
+        ready = Path(stage) / "agent"
+        with tarfile.open(fileobj=io.BytesIO(tarball)) as archive:
+            member = archive.getmember(f"{name}/libexec/agent")
+            with archive.extractfile(member) as source, ready.open("wb") as output:
+                shutil.copyfileobj(source, output)
+        ready.chmod(ready.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        ready.replace(target)
     return target
 
 

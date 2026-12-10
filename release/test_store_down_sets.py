@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import unittest
+from unittest.mock import patch
 
 import store_down
 
@@ -22,6 +23,7 @@ def kept(conn, tools):
 class BackFromSets(unittest.TestCase):
     def setUp(self):
         self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(self.conn.close)
         self.conn.executescript(
             "CREATE TABLE tool_lists(digest TEXT PRIMARY KEY, tools TEXT NOT NULL);"
             "CREATE TABLE tool_sets(name TEXT PRIMARY KEY, digest TEXT NOT NULL,"
@@ -121,8 +123,15 @@ class SonnysRecord(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
             record = os.path.join(folder, "state.sqlite.sonny-migrated")
+            before = "cleanup-moved\ntool-sets\nstart-gone\n"
             with open(record, "w") as f:
-                f.write("cleanup-moved\ntool-sets\nstart-gone\n")
+                f.write(before)
+            with patch.object(os, "fsync", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    store_down.forget(record, "tool-sets")
+            with open(record) as f:
+                self.assertEqual(f.read(), before)
+            self.assertEqual(os.listdir(folder), [os.path.basename(record)])
             store_down.forget(record, "tool-sets")
             with open(record) as f:
                 self.assertEqual(f.read(), "cleanup-moved\nstart-gone\n")

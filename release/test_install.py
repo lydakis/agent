@@ -1,6 +1,4 @@
-"""The installer against a local release, with no package changes: on Linux,
-and as on a Mac, by a `uname` that says Darwin and an `mv` that takes the
-Mac's -h."""
+"""The installer against a local release on Linux and macOS, with no package changes."""
 import hashlib
 import io
 import os
@@ -15,8 +13,9 @@ import unittest
 INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is for Linux")
+@unittest.skipUnless(sys.platform in ("linux", "darwin"), "the installer is for Linux and macOS")
 class InstallTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires GNU mv")
     def test_a_release_that_cannot_run_leaves_the_installed_one_and_a_reinstall_replaces_it(self):
         self.install("linux")
 
@@ -44,13 +43,13 @@ class InstallTests(unittest.TestCase):
                 Path(str(archive) + ".sha256").write_text(f"{digest}  {archive.name}\n")
 
             tools_made = [("curl", 'cp "$RELEASE/${4##*/}" "$3"\n'), ("gh", "exit 1\n")]
-            if os_name == "darwin":
-                tools_made += [
-                    ("uname", '[ "$1" = -s ] && echo Darwin || exec /bin/uname "$@"\n'),
-                    # The Mac's mv: -h, never GNU's -T.
-                    ("mv", 'case "$1" in -T*) exit 64;; -hf) shift; exec /bin/mv -Tf "$@";; esac\n'
-                           'exec /bin/mv "$@"\n'),
-                ]
+            # Fail only the rename that installs the staged bundle.
+            mv = 'case "$1" in */.sonny-install.*/sonny-*) [ -f "$RELEASE/fail-rename" ] && exit 1;; esac\n'
+            if os_name == "darwin" and sys.platform == "linux":
+                tools_made.append(("uname", '[ "$1" = -s ] && echo Darwin || exec /bin/uname "$@"\n'))
+                # Emulate the Mac's mv with GNU mv.
+                mv += 'case "$1" in -T*) exit 64;; -hf) shift; exec /bin/mv -Tf "$@";; esac\n'
+            tools_made.append(("mv", mv + 'exec /bin/mv "$@"\n'))
             for tool, script in tools_made:
                 (tools / tool).write_text("#!/bin/sh\n" + script)
                 (tools / tool).chmod(0o755)
@@ -74,6 +73,11 @@ class InstallTests(unittest.TestCase):
             self.assertIn("installed Sonny is kept", refused.stdout)
             self.assertEqual(installed(), "old")
             bundle("repaired")
+            failure = root / "fail-rename"
+            failure.touch()
+            self.assertNotEqual(run().returncode, 0)
+            self.assertEqual(installed(), "old")
+            failure.unlink()
             again = run()
             self.assertEqual(again.returncode, 0, again.stdout)
             self.assertEqual(installed(), "repaired")

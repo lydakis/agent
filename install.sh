@@ -95,6 +95,17 @@ move_link() {
     esac
 }
 
+cleanup_install() {
+    if { [ -e "$work/replaced" ] || [ -L "$work/replaced" ]; } &&
+       [ ! -e "$prefix/opt/$name" ] && [ ! -L "$prefix/opt/$name" ]; then
+        if ! mv "$work/replaced" "$prefix/opt/$name"; then
+            echo "install.sh: could not restore the previous bundle; it is at $work/replaced" >&2
+            return
+        fi
+    fi
+    rm -rf "$work" "$link"
+}
+
 main() {
     case "$(uname -s)" in
         Linux) os=linux ;;
@@ -136,7 +147,8 @@ main() {
     # Unpacked beside where it goes, so putting it in place is a rename.
     work=$(mktemp -d "$prefix/opt/.sonny-install.XXXXXX")
     link="$prefix/bin/.sonny.$$"
-    trap 'rm -rf "$work" "$link"' EXIT
+    trap cleanup_install EXIT
+    trap 'exit 1' HUP INT TERM
     echo "Downloading $name"
     curl -fsSL -o "$work/$name.tar.gz" "$url" || fail "could not download $url"
     curl -fsSL -o "$work/$name.tar.gz.sha256" "$url.sha256" || fail "could not download $url.sha256"

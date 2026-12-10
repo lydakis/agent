@@ -88,6 +88,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -603,7 +604,11 @@ def publish_relations(store, kept="relations"):
     a power loss, before the store lets go of them: a crash on either
     side of the commit leaves them in the store or in the file."""
     os.replace(f"{store}.{kept}.jsonl.partial", f"{store}.{kept}.jsonl")
-    directory = os.open(os.path.dirname(store), os.O_RDONLY)
+    sync_parent(store)
+
+
+def sync_parent(path):
+    directory = os.open(Path(path).parent, os.O_RDONLY)
     try:
         os.fsync(directory)
     finally:
@@ -639,11 +644,12 @@ def down(store, to, dry=False):
                 if broken:
                     raise SystemExit(f"foreign keys broken in {sorted({row[0] for row in broken})}")
                 conn.execute(f"PRAGMA user_version={int(to)}")
+                markers = []
                 if not dry and to < 126 <= at:
                     publish_relations(store, "flags")
                     # Sonny's record of raising its flags from what its
                     # relations said: forward again raises them again.
-                    forget(f"{store}.sonny-migrated", "ask-flags")
+                    markers.append("ask-flags")
                 if not dry and to < 124 <= at:
                     publish_relations(store)
                     # Sonny's record of writing what its histories said
@@ -653,9 +659,13 @@ def down(store, to, dry=False):
                     # again writes them. Forgotten before the commit: a
                     # store that stays at 124 only has them written again,
                     # by the same request IDs.
-                    forget(f"{store}.sonny-migrated", "ask-relations")
-                    forget(f"{store}.sonny-migrated", "reaction-relations")
-                    forget(f"{store}.sonny-migrated", "margin-relations")
+                    markers.extend(("ask-relations", "reaction-relations", "margin-relations"))
+                if not dry and to < 121 <= at:
+                    # Returning forward moves the agents onto tool sets again.
+                    # Keep the sets if we cannot clear Sonny's marker.
+                    markers.append("tool-sets")
+                if markers:
+                    forget(f"{store}.sonny-migrated", *markers)
                 conn.execute("ROLLBACK" if dry else "COMMIT")
             except BaseException:
                 if conn.in_transaction:
@@ -667,11 +677,6 @@ def down(store, to, dry=False):
                     partial = f"{store}.{kept}.jsonl.partial"
                     if to < schema <= at and os.path.exists(partial):
                         os.unlink(partial)
-            # Sonny's record of moving its agents onto tool sets, beside
-            # the store, goes with the sets, so forward again moves them
-            # again.
-            if not dry and to < 121 <= at:
-                forget(f"{store}.sonny-migrated", "tool-sets")
             return at
         finally:
             conn.close()
@@ -679,16 +684,23 @@ def down(store, to, dry=False):
         lock.close()
 
 
-def forget(record, line):
-    """`record`, a file of lines, without `line`; nothing when it has none."""
+def forget(record, *markers):
+    """Replace the record after all remaining lines have reached disk."""
     try:
         with open(record) as f:
             lines = f.read().splitlines()
     except FileNotFoundError:
         return
-    if line in lines:
-        with open(record, "w") as f:
-            f.write("".join(f"{kept}\n" for kept in lines if kept != line))
+    if not any(marker in lines for marker in markers):
+        return
+    with tempfile.TemporaryDirectory(dir=Path(record).parent) as stage:
+        updated = Path(stage) / "record"
+        with private(updated, record) as f:
+            f.write("".join(f"{kept}\n" for kept in lines if kept not in markers).encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(updated, record)
+        sync_parent(record)
 
 
 def private(path, like):
@@ -719,11 +731,9 @@ def restore(store, copy, dry=False):
             raise SystemExit("a packed copy needs Python 3.14 or later, or the zstandard module")
     else:
         opener = lambda path: open(path, "rb")  # noqa: E731
-    lock = store_lift_yields.held(store)
-    partial = store + ".restore.partial"
-    try:
-        if os.path.isfile(partial) and not os.path.islink(partial):
-            os.unlink(partial)
+    with store_lift_yields.held(store), tempfile.TemporaryDirectory(
+            dir=os.path.dirname(store), prefix=".agent-restore-") as stage:
+        partial = os.path.join(stage, "store.sqlite")
         with private(partial, store) as out:
             with opener(copy) as source:
                 shutil.copyfileobj(source, out, 1 << 20)
@@ -746,7 +756,7 @@ def restore(store, copy, dry=False):
         conn = sqlite3.connect(store, isolation_level=None)
         try:
             was = conn.execute("PRAGMA user_version").fetchone()[0]
-            aside = f"{store}.schema-{was}.{int(time.time())}.backup"
+            aside = f"{store}.schema-{was}.{time.time_ns()}.backup"
             back_up(conn, store, aside)
             # Everything the log holds goes into the file it copies, so no
             # log is left to be read into the copy that replaces it.
@@ -761,10 +771,6 @@ def restore(store, copy, dry=False):
                 os.unlink(sidecar)
         os.replace(partial, store)
         return at, aside
-    finally:
-        if os.path.isfile(partial) and not os.path.islink(partial):
-            os.unlink(partial)
-        lock.close()
 
 
 def main(argv):
