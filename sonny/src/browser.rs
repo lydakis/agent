@@ -2126,7 +2126,38 @@ struct LinkChrome {
     /// The sessions with a tab in it: each that called since it started,
     /// until it closes its own.
     tabs: std::collections::HashSet<String>,
+    /// The address of the Chrome running on it, as last found.
+    url: Option<String>,
+    /// The person's `Cookies` that Chrome took a copy of, and when it
+    /// started: none when it took none of theirs.
+    copied: Option<(PathBuf, std::time::SystemTime)>,
+    /// The sessions told since it started that the person's sign-ins
+    /// changed after.
+    told: std::collections::HashSet<String>,
 }
+
+impl LinkChrome {
+    /// Whether `session` is told the person's sign-ins changed since this
+    /// Chrome took them: once a Chrome, by their `Cookies` written since.
+    async fn signins_changed(&mut self, session: &str) -> bool {
+        let Some((theirs, started)) = &self.copied else {
+            return false;
+        };
+        if self.told.contains(session) {
+            return false;
+        }
+        let written = tokio::fs::metadata(theirs).await.and_then(|m| m.modified());
+        let changed = written.is_ok_and(|at| at > *started);
+        if changed {
+            self.told.insert(session.to_owned());
+        }
+        changed
+    }
+}
+
+/// Said once to each agent of a link's Chrome, in its answer, when the
+/// person's cookies changed after that Chrome took them.
+const SIGNINS_CHANGED: &str = "The person's own Chrome changed its cookies, where their sign-ins are, after this browser started with a copy of them: those changes arrive here once every agent with a tab in it has closed its own.";
 
 /// Each link's Chrome, locked while it is found or started, so two calls
 /// never start two on one profile, which Chrome refuses.
@@ -2136,7 +2167,8 @@ static LINKS: std::sync::LazyLock<
 
 /// Where the Chrome of the link `key`, started from `profile`, can be
 /// attached to by `session`: the one its agents share, started on the
-/// profile kept for the link if it is not running.
+/// profile kept for the link if it is not running. And whether `session`
+/// is to be told the person's sign-ins changed after it started.
 ///
 /// Sonny starts it, not agent-browser: agent-browser starts a profile
 /// folder with a stand-in keychain (`--use-mock-keychain`,
@@ -2154,7 +2186,7 @@ async fn link_browser(
     profile: &str,
     signins: BrowserSignins,
     session: &str,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let (key, profile, session) = (key.to_owned(), profile.to_owned(), session.to_owned());
     tokio::spawn(async move { find_link_browser(&key, &profile, signins, &session).await })
         .await
@@ -2167,7 +2199,7 @@ async fn find_link_browser(
     profile: &str,
     signins: BrowserSignins,
     session: &str,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let held = {
         let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
         links.entry(key.to_owned()).or_default().clone()
@@ -2189,6 +2221,19 @@ async fn find_link_browser(
             url
         }
     };
+    // Another Chrome than the one last found, whoever started it.
+    if chrome.url.as_ref() != Some(&url) {
+        let (dir, profile) = (dir.clone(), profile.to_owned());
+        chrome.copied = tokio::task::spawn_blocking(move || {
+            copied_signins(&dir, &profile, signins, &chrome_data()?)
+        })
+        .await
+        .ok()
+        .flatten();
+        chrome.told.clear();
+        chrome.url = Some(url.clone());
+    }
+    let changed = chrome.signins_changed(session).await;
     chrome.dir = Some(dir);
     chrome.last = Some(std::time::Instant::now());
     chrome.tabs.insert(session.to_owned());
@@ -2196,7 +2241,33 @@ async fn find_link_browser(
         chrome.watched = true;
         tokio::spawn(close_when_idle(held.clone()));
     }
-    Ok(url)
+    Ok((url, changed))
+}
+
+/// The person's `Cookies` of their profile `profile`, in their Chrome's
+/// user-data folder `data`, that the Chrome running on the kept profile
+/// `dir` took a copy of as it started, when its sign-ins are `Copied`,
+/// and when it started: by the `DevToolsActivePort` it wrote then, after
+/// the copy. Of the two places Chrome keeps them, the one written last.
+fn copied_signins(
+    dir: &Path,
+    profile: &str,
+    signins: BrowserSignins,
+    data: &Path,
+) -> Option<(PathBuf, std::time::SystemTime)> {
+    if signins == BrowserSignins::Own || is_folder(profile) {
+        return None;
+    }
+    let written = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let started = written(&dir.join("DevToolsActivePort"))?;
+    let state = std::fs::read_to_string(data.join("Local State")).ok()?;
+    let folder = data.join(profile_folder(&state, profile)?);
+    ["Cookies", "Network/Cookies"]
+        .map(|cookies| folder.join(cookies))
+        .into_iter()
+        .filter_map(|path| Some((written(&path)?, path)))
+        .max()
+        .map(|(_, theirs)| (theirs, started))
 }
 
 /// The folder of the profile kept for the link `key`, started from
@@ -3045,6 +3116,7 @@ async fn drive(
     // A link's Chrome, found or started under the session's lock, as the
     // session takes a tab in it, so its own close in another call never
     // ends the Chrome this call's commands run in.
+    let mut signins_changed = false;
     let (profile, cdp) = match &browser {
         Browser::Own => (None, None),
         Browser::Fresh => (Some(""), None),
@@ -3053,7 +3125,10 @@ async fn drive(
             profile,
             signins,
         } => match link_browser(link, profile, *signins, &session).await {
-            Ok(cdp) => (None, Some(cdp)),
+            Ok((cdp, changed)) => {
+                signins_changed = changed;
+                (None, Some(cdp))
+            }
             Err(e) => {
                 if let Some(step) = allowed {
                     steps.ran(step, true).await;
@@ -3099,7 +3174,8 @@ async fn drive(
         ) = (closed, &browser)
         {
             match link_browser(link, profile, *signins, &session).await {
-                Ok(cdp) => {
+                Ok((cdp, changed)) => {
+                    signins_changed |= changed;
                     launch.cdp = Some(cdp);
                     *policy = Some(format!("{confirm}\0{browser:?}\0{:?}", launch.cdp));
                     closed = false;
@@ -3282,6 +3358,9 @@ async fn drive(
     }
     if let Some(step) = allowed {
         steps.ran(step, failed).await;
+    }
+    if signins_changed {
+        text.push_str(SIGNINS_CHANGED);
     }
     let text = text.trim_end().to_owned();
     if parts.is_empty() {
@@ -3839,6 +3918,62 @@ mod tests {
         // Another link's, or none, is left alone.
         link_closed("no-such-link", "a").await;
         LINKS.lock().unwrap().remove(&key);
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_told_once_when_the_person_s_sign_ins_changed_since_its_chrome_started() {
+        // The person's profile, and a link's Chrome started on its copy.
+        let root = scratch("told");
+        let data = root.join("chrome-data");
+        let state = json!({"profile": {"info_cache": {"Profile 1": {"name": "Work"}}}});
+        std::fs::create_dir_all(data.join("Profile 1/Network")).unwrap();
+        std::fs::write(data.join("Local State"), state.to_string()).unwrap();
+        let (old, theirs) = (
+            data.join("Profile 1/Cookies"),
+            data.join("Profile 1/Network/Cookies"),
+        );
+        std::fs::write(&old, "left by an older Chrome").unwrap();
+        std::fs::write(&theirs, "theirs").unwrap();
+        let dir = root.join("chrome");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("DevToolsActivePort"), "9222\n/devtools/browser/x").unwrap();
+        let started = std::fs::metadata(dir.join("DevToolsActivePort"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let set = |path: &Path, at: std::time::SystemTime| {
+            (std::fs::File::options().write(true).open(path).unwrap())
+                .set_modified(at)
+                .unwrap()
+        };
+        let second = Duration::from_secs(1);
+        set(&old, started - second * 2);
+        set(&theirs, started - second);
+        // The one Chrome reads, the newer of the two places.
+        let copied = copied_signins(&dir, "Work", BrowserSignins::Copied, &data);
+        assert_eq!(copied, Some((theirs.clone(), started)));
+        assert_eq!(
+            copied_signins(&dir, "Nobody", BrowserSignins::Copied, &data),
+            None
+        );
+        // `own` takes none of theirs.
+        assert_eq!(
+            copied_signins(&dir, "Work", BrowserSignins::Own, &data),
+            None
+        );
+        let mut chrome = LinkChrome {
+            copied,
+            ..Default::default()
+        };
+        // Theirs as it took them: nothing to say.
+        assert!(!chrome.signins_changed("a").await);
+        // Written since: each agent told once.
+        set(&theirs, started + second);
+        assert!(chrome.signins_changed("a").await);
+        assert!(!chrome.signins_changed("a").await);
+        assert!(chrome.signins_changed("b").await);
+        // One that took none of theirs says nothing.
+        assert!(!LinkChrome::default().signins_changed("a").await);
     }
 
     #[test]
