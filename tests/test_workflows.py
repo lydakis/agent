@@ -122,8 +122,8 @@ class WorkflowTests(ModelFixture):
                                 decision='allow' if allow else 'deny', by='test')
         self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
         events = self.daemon.request('events', bot=bot, after=0, limit=256)['result']['events']
-        asked = asked or any(e['event'] == 'approval_requested' and e['turn'] == turn for e in events)
-        [done] = [e for e in events if e['turn'] == turn and e['event'] == 'tool_completed']
+        asked = asked or any(e['event'] == 'approval_requested' and e.get('turn') == turn for e in events)
+        [done] = [e for e in events if e.get('turn') == turn and e['event'] == 'tool_completed']
         output = json.loads(node_item(self.daemon, bot, done['data']['node'])['result']['output'])
         return asked, output
 

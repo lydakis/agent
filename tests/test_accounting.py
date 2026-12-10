@@ -83,7 +83,7 @@ class AccountingTests(ModelFixture):
         end = client.finished(second)['data']
         self.assertEqual((end['status'], end['error'], end['limit']), ('completed', None, 'budget'))
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        self.assertEqual(sum(e['event'] == 'tool_completed' and e['turn'] == second for e in events), 1)
+        self.assertEqual(sum(e['event'] == 'tool_completed' and e.get('turn') == second for e in events), 1)
         refused = client.request('submit', bot='Bob', request_id='3', prompt='again')
         self.assertEqual(refused['error'], 'budget_exhausted')
         work = refused['work_tokens']

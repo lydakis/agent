@@ -101,8 +101,8 @@ class ServedFixture(ModelFixture):
         events, after = [], 0
         while page := self.daemon.request('events', bot=bot, after=after, limit=256)['result']['events']:
             events, after = events + page, page[-1]['cursor']
-        done = [e for e in events if e['turn'] == turn and e['event'] == 'tool_completed']
-        self.assertTrue(done, [e['event'] for e in events if e['turn'] == turn])
+        done = [e for e in events if e.get('turn') == turn and e['event'] == 'tool_completed']
+        self.assertTrue(done, [e['event'] for e in events if e.get('turn') == turn])
         return node_item(self.daemon, bot, done[-1]['data']['node'])['result']['output']
 
     def linked(self, approval_mode='auto', link='', rate=0, wait=True, start_ms=0, prepare=None, **extra):
@@ -840,7 +840,7 @@ class ServedToolTests(ServedFixture):
         while page := self.daemon.request('events', bot='calc.lead', after=after, limit=256)['result']['events']:
             events, after = events + page, page[-1]['cursor']
         results = [(e['data']['call_id'], node_item(self.daemon, 'calc.lead', e['data']['node'])['result']['output'])
-                   for e in events if e['turn'] == turn and e['event'] == 'tool_completed']
+                   for e in events if e.get('turn') == turn and e['event'] == 'tool_completed']
         return results, status
 
     def test_a_message_during_a_script_s_step_leaves_the_step_running_and_its_call_answerable(self):
@@ -962,7 +962,7 @@ class ServedToolTests(ServedFixture):
         while page := self.daemon.request('events', bot='calc.lead', after=after, limit=256)['result']['events']:
             events, after = events + page, page[-1]['cursor']
         return [node_item(self.daemon, 'calc.lead', e['data']['node'])['result']['output']
-                for e in events if e['turn'] == turn and e['event'] == 'tool_completed']
+                for e in events if e.get('turn') == turn and e['event'] == 'tool_completed']
 
     def test_a_script_still_running_at_its_yield_time_hands_back_its_handle_and_wait_its_result(self):
         results = self.yielding_script('// @exec: {"yield_time_ms": 500}\ntext("started");\n'

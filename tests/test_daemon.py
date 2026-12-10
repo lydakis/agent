@@ -218,7 +218,7 @@ class DaemonTests(ModelFixture):
         following = ends.request('follow', bot='*', after=0, kinds=['turn_finished'])['result']
         self.assertEqual(following['kinds'], ['turn_finished'])
         ends.receive(lambda e: e.get('event') == 'follow_live')
-        self.assertEqual([(e['event'], e['turn']) for e in ends.durable], [('turn_finished', first)])
+        self.assertEqual([(e['event'], e.get('turn')) for e in ends.durable], [('turn_finished', first)])
         second = client.request('submit', bot='Alice', request_id='b', prompt='hi')['result']['message']
         ends.receive(lambda e: e.get('event') == 'turn_finished' and e.get('turn') == second)
         kinds = {e.get('event') for e in ends.saved + ends.durable if 'bot' in e}
@@ -247,7 +247,7 @@ class DaemonTests(ModelFixture):
         self.assertEqual([e['event'] for e in sky.durable], ['created'])
         second = client.request('submit', bot='Alice', request_id='b', prompt='hi')['result']['message']
         sky.receive(lambda e: e.get('event') == 'turn_finished' and e.get('turn') == second)
-        self.assertEqual({e['turn'] for e in sky.durable if e['event'] != 'created'}, {second})
+        self.assertEqual({e.get('turn') for e in sky.durable if e['event'] != 'created'}, {second})
 
     def test_a_follow_from_a_time_replays_what_was_written_since(self):
         client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo')
@@ -266,7 +266,7 @@ class DaemonTests(ModelFixture):
         second = client.request('submit', bot='Alice', request_id='b', prompt='hi')['result']['message']
         client.finished(second)
         later = client.request('events', bot='Alice', after=0, limit=256)['result']['events']
-        since = next(e['written_ms'] for e in later if e['turn'] == second)
+        since = next(e['written_ms'] for e in later if e.get('turn') == second)
         recent = Connection(client.socket_path)
         self.addCleanup(recent.close)
         recent.request('follow', bot='Alice', since_ms=since)
@@ -507,7 +507,7 @@ class DaemonTests(ModelFixture):
         self.assertGreaterEqual(replies[0][3] - sent, sync_ms / 1000 * .5)
         self.assertEqual(client.finished(turn)['data']['status'], 'interrupted')
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        self.assertEqual(len([e for e in events if e['event'] == 'turn_resumed' and e['turn'] == turn]), 1)
+        self.assertEqual(len([e for e in events if e['event'] == 'turn_resumed' and e.get('turn') == turn]), 1)
         self.assertIn('result', inspected, inspected)
         self.assertNotEqual(inspected['result']['status'], 'waiting')
         # `stats` came after the interrupt and was answered after it.

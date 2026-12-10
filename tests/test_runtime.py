@@ -1195,7 +1195,7 @@ class AnthropicRuntimeTests(unittest.TestCase):
         # The store keeps both replies as the model wrote them.
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
         replies = [node_item(client, 'Bob', e['data']['node'])['result']['content']
-                   for e in events if e['event'] == 'message' and e['turn'] in turns[:2]]
+                   for e in events if e['event'] == 'message' and e.get('turn') in turns[:2]]
         self.assertEqual([[b['type'] for b in c] for c in replies], [['text'], ['thinking', 'text']])
         self.assertEqual([c[-1]['text'] for c in replies], [' \n', ' \n'])
 
@@ -2341,7 +2341,7 @@ class RuntimeTests(ModelFixture):
                                   prompt=prompt)['result']['message']
             self.assertEqual(client.finished(turn)['data']['status'], 'completed')
             events = client.request('events', bot='Bob', after=0, limit=64)['result']['events']
-            completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
+            completed = next(e for e in events if e.get('turn') == turn and e['event'] == 'tool_completed')
             output = node_item(client, 'Bob', completed['data']['node'])['result']['output']
             return json.loads(output)
 
@@ -2377,7 +2377,7 @@ class RuntimeTests(ModelFixture):
                                   prompt=f'detach:{command}')['result']['message']
             self.assertEqual(client.finished(turn)['data']['status'], 'completed')
             events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-            completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
+            completed = next(e for e in events if e.get('turn') == turn and e['event'] == 'tool_completed')
             output = json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])
             self.addCleanup(lambda: subprocess.run(['kill', '-9', '--', f"-{output['pid']}"], capture_output=True))
             return output
@@ -2472,7 +2472,7 @@ class RuntimeTests(ModelFixture):
             turn = answer['result']['message']
             self.assertEqual(client.finished(turn)['data']['status'], 'completed')
             events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-            completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
+            completed = next(e for e in events if e.get('turn') == turn and e['event'] == 'tool_completed')
             output = json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])
             self.addCleanup(lambda: subprocess.run(['kill', '-9', '--', f"-{output['pid']}"], capture_output=True))
             return output['handle']
@@ -2530,7 +2530,7 @@ class RuntimeTests(ModelFixture):
         turn = client.request('submit', bot='Bob', request_id='yield', prompt=prompt)['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
+        completed = next(e for e in events if e.get('turn') == turn and e['event'] == 'tool_completed')
         said = json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])
         self.assertEqual((said['background'], said['yielded']), (True, True), said)
         self.assertNotIn('steered', said)
@@ -2549,7 +2549,7 @@ class RuntimeTests(ModelFixture):
         turn = client.request('submit', bot='Bob', request_id='bg', prompt=prompt)['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
+        completed = next(e for e in events if e.get('turn') == turn and e['event'] == 'tool_completed')
         handle = json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])['handle']
         self.addCleanup(lambda: client.request('stop_process', bot='Bob', handle=handle))
 
@@ -2989,7 +2989,7 @@ class RuntimeTests(ModelFixture):
                                   prompt=f'detach:{command}')['result']['message']
             self.assertEqual(client.finished(turn)['data']['status'], 'completed')
             events = client.request('events', bot='Bob', after=0, limit=64)['result']['events']
-            completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
+            completed = next(e for e in events if e.get('turn') == turn and e['event'] == 'tool_completed')
             return json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])['pid']
 
         def alive(pid):
@@ -3767,7 +3767,7 @@ class RuntimeTests(ModelFixture):
                         busy['detail'])
         # No round has finished, so the fork starts at the turn's prompt.
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        prompt = next(e['data']['node'] for e in events if e['event'] == 'accepted' and e['turn'] == turn)
+        prompt = next(e['data']['node'] for e in events if e['event'] == 'accepted' and e.get('turn') == turn)
         forked = client.request('fork', source='Bob', bot='Side', workspace=str(self.path))['result']
         self.assertEqual(forked['head'], prompt)
         self.assertEqual(busy['fork_point'], prompt)
@@ -3891,7 +3891,7 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
         completed = {e['data']['call_id']: e['data'] for e in events
-                     if e['event'] == 'tool_completed' and e['turn'] == turn}
+                     if e['event'] == 'tool_completed' and e.get('turn') == turn}
         self.assertTrue(completed['script-0']['outcome_unknown'])
         self.assertFalse(completed['script-0.1'].get('cancelled'))
         self.assertFalse(completed['script-0.1'].get('outcome_unknown'))
@@ -3959,7 +3959,7 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(client.finished(turn, timeout=15)['data']['status'], 'completed')
         self.assertEqual(sorted(lines()), ['A', 'B', 'C'])
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        completed = [e['data'] for e in events if e['event'] == 'tool_completed' and e['turn'] == turn]
+        completed = [e['data'] for e in events if e['event'] == 'tool_completed' and e.get('turn') == turn]
         self.assertEqual(sorted(c['call_id'] for c in completed), ['script-0', 'script-0.1', 'script-1'])
         unknown = {c['call_id'] for c in completed if c.get('outcome_unknown')}
         self.assertEqual(unknown, {'script-0'})
@@ -3990,11 +3990,11 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         self.assertFalse((self.path / 'crash-marker').exists())
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        results = [e for e in events if e['event'] == 'tool_completed' and e['turn'] == turn]
+        results = [e for e in events if e['event'] == 'tool_completed' and e.get('turn') == turn]
         self.assertEqual(len(results), 1)
         self.assertTrue(results[0]['data']['outcome_unknown'])
         # No model call was cut off, so none is charged.
-        self.assertFalse(any(e['event'] == 'retry' and e['turn'] == turn for e in events))
+        self.assertFalse(any(e['event'] == 'retry' and e.get('turn') == turn for e in events))
         history = self.model.requests.get(timeout=1)['input']
         call = next(i for i in history if i.get('type') == 'function_call')
         result = next(i for i in history if i.get('type') == 'function_call_output')
@@ -4040,7 +4040,7 @@ class RuntimeTests(ModelFixture):
             time.sleep(.01)
         self.assertFalse(alive())
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        killed = [e for e in events if e['event'] == 'tool_completed' and e['turn'] == turn]
+        killed = [e for e in events if e['event'] == 'tool_completed' and e.get('turn') == turn]
         self.assertEqual(len(killed), 1)
         output = json.loads(node_item(client, 'Bob', killed[0]['data']['node'])['result']['output'])
         self.assertEqual(output['error'], 'tool_outcome_unknown')
@@ -4440,7 +4440,7 @@ class RuntimeTests(ModelFixture):
         turn = submit('Bob', 'p3', 'write_stdin', {'handle': handle, 'yield_time_ms': 50})
         self.assertTrue(result('Bob', turn)['running'])
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        self.assertFalse(any(e['event'] == 'turn_waiting' and e['turn'] == turn for e in events))
+        self.assertFalse(any(e['event'] == 'turn_waiting' and e.get('turn') == turn for e in events))
 
     def test_retention_prunes_records_and_deletes_idle_bots(self):
         client = self.client(settings={'keep_turns': 2})

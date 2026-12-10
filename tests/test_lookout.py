@@ -420,7 +420,7 @@ class LookoutTests(ModelFixture):
             while page := self.daemon.request('events', bot='reviewer', after=after[0], limit=256)['result']['events']:
                 events += page
                 after[0] = page[-1]['cursor']
-            done = [e for e in events if e['event'] == 'tool_completed' and e['turn'] == turn][-1]
+            done = [e for e in events if e['event'] == 'tool_completed' and e.get('turn') == turn][-1]
             return json.loads(node_item(self.daemon, 'reviewer', done['data']['node'])['result']['output'])
 
         def lines(key):

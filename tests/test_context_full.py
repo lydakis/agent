@@ -30,7 +30,7 @@ class Overflow:
 
     def events(self, client, bot, turn, name):
         events = client.request('events', bot=bot, after=0, limit=256)['result']['events']
-        return [e['data'] for e in events if e['event'] == name and e['turn'] == turn]
+        return [e['data'] for e in events if e['event'] == name and e.get('turn') == turn]
 
     def refused_then_summarized(self, client, bot, form):
         """The first view is refused: one summary, then the call once more,
@@ -499,9 +499,9 @@ class UntypedRefusalTests(ModelFixture):
         end = client.finished(turn, timeout=60)['data']
         self.assertEqual(end['status'], 'completed', end)
         events = client.request('events', bot='Lead', after=0, limit=256)['result']['events']
-        retries = [e['data'] for e in events if e['event'] == 'retry' and e['turn'] == turn]
+        retries = [e['data'] for e in events if e['event'] == 'retry' and e.get('turn') == turn]
         self.assertEqual([r['error'] for r in retries if r.get('compact')], ['provider_http_400'])
-        self.assertTrue([e for e in events if e['event'] == 'compacted' and e['turn'] == turn])
+        self.assertTrue([e for e in events if e['event'] == 'compacted' and e.get('turn') == turn])
         refused = getattr(self.model, 'refused_long', 0)
         for n in range(3):
             turn = client.request('submit', bot='Lead', request_id=f'next{n}',

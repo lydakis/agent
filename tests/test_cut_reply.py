@@ -51,7 +51,7 @@ class CutReplyTests(ModelFixture):
                 end = client.finished(turn, timeout=30)['data']
                 self.assertEqual(end['status'], 'completed', end)
                 events = client.request('events', bot=bot, after=0, limit=256)['result']['events']
-                messages = [e['data']['node'] for e in events if e['event'] == 'message' and e['turn'] == turn]
+                messages = [e['data']['node'] for e in events if e['event'] == 'message' and e.get('turn') == turn]
                 # The call, its result and the reply.
                 self.assertEqual(len(messages), 2)
                 self.assertEqual(node_item(client, bot, messages[0])['result']['type'], 'function_call')

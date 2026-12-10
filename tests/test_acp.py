@@ -555,7 +555,7 @@ class AcpTests(ModelFixture):
         thread.close()
         self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
         events = self.daemon.request('events', bot='calc.task', after=0, limit=256)['result']['events']
-        [done] = [e for e in events if e['turn'] == turn and e['event'] == 'tool_completed']
+        [done] = [e for e in events if e.get('turn') == turn and e['event'] == 'tool_completed']
         said = node_item(self.daemon, 'calc.task', done['data']['node'])['result']['output']
         self.assertTrue(said.endswith('Output:\nran'), said)
         # The thread added the companions missing, on its own build.

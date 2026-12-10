@@ -49,7 +49,7 @@ class WaitTests(ModelFixture):
             self.assertEqual(interrupted['status'], 'interrupted', interrupted)
             self.assertEqual(client.finished(turn)['data']['status'], 'interrupted')
         page = client.request('events', bot='Bob', after=0, limit=256)['result']
-        self.assertEqual([e['turn'] for e in page['events'] if e['event'] == 'turn_finished'], [turn])
+        self.assertEqual([e.get('turn') for e in page['events'] if e['event'] == 'turn_finished'], [turn])
         self.assertIn('pruned_before', page)
         self.assertEqual(poll(client, 'Bob', turn)['result']['error'], 'cancelled')
         client.request('interrupt', bot='Alice', turn=alice)

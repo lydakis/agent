@@ -975,7 +975,7 @@ class SocketAndCliTests(ModelFixture):
         client.finished(turns[-1])
         page = client.request('events', bot='Bob', after=0, limit=256)['result']
         client.verify_followers({'Bob': page})
-        self.assertEqual([e['turn'] for e in page['events'] if e['event'] == 'turn_finished'], turns)
+        self.assertEqual([e.get('turn') for e in page['events'] if e['event'] == 'turn_finished'], turns)
 
     def test_socket_shutdown_parks_the_turn_and_answers_its_waits(self):
         client = SocketClient(self.binary, self.store, self.url, 'echo')

@@ -332,7 +332,7 @@ class TurnCompactionTests(ModelFixture):
             turn = client.request('submit', bot='Bob', request_id=request_id, prompt=prompt)['result']['message']
             self.assertEqual(client.finished(turn, timeout=60)['data']['status'], 'completed')
             return {e['data'].get('context_window') for e in all_events(client, 'Bob')
-                    if e['event'] == 'usage' and e['turn'] == turn}
+                    if e['event'] == 'usage' and e.get('turn') == turn}
         self.assertEqual(windows('1', 'hello'), {1_000_000})
         changed = client.request('configure', bot='Bob',
                                  settings={'context_windows': {'openai/*': 40000}})['result']['changed']
@@ -380,7 +380,7 @@ class TurnCompactionTests(ModelFixture):
             pass
         self.assertTrue(client.request('compact', bot='Bob')['result']['duplicate'])
         self.assertEqual(client.finished(turn, timeout=30)['data']['status'], 'completed')
-        compacted = [e for e in all_events(client, 'Bob') if e['event'] == 'compacted' and e['turn'] == turn]
+        compacted = [e for e in all_events(client, 'Bob') if e['event'] == 'compacted' and e.get('turn') == turn]
         self.assertEqual(len(compacted), 1)
         self.assertFalse(client.request('inspect', bot='Bob')['result']['compaction_requested'])
 
@@ -398,7 +398,7 @@ class TurnCompactionTests(ModelFixture):
         turn = client.request('submit', bot='Bob', request_id='1', prompt='long:1')['result']['message']
         ended = client.finished(turn, timeout=30)
         self.assertEqual(ended['data']['status'], 'completed', ended)
-        kinds = [e['event'] for e in all_events(client, 'Bob') if e['turn'] == turn]
+        kinds = [e['event'] for e in all_events(client, 'Bob') if e.get('turn') == turn]
         self.assertIn('turn_paced', kinds)
         self.assertEqual(kinds.count('compacted'), 1)
         work = [r for r in drain(self.model) if not is_summary(r)]
@@ -421,8 +421,8 @@ class TurnCompactionTests(ModelFixture):
         self.assertEqual(ended['data']['status'], 'completed', ended)
         events = all_events(client, 'Bob')
         compacted = [e for e in events if e['event'] == 'compacted']
-        self.assertEqual([(e['turn'], e['data']['request']['beside']) for e in compacted], [(turn, True)])
-        billed = [e['turn'] for e in events if e['event'] == 'usage' and e['data'].get('purpose') == 'compaction']
+        self.assertEqual([(e.get('turn'), e['data']['request']['beside']) for e in compacted], [(turn, True)])
+        billed = [e.get('turn') for e in events if e['event'] == 'usage' and e['data'].get('purpose') == 'compaction']
         self.assertEqual(billed, [turn])
         kinds = [e['event'] for e in events]
         self.assertLess(kinds.index('compacted'), kinds.index('turn_waiting'))

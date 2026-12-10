@@ -151,7 +151,7 @@ class TriggerFireTests(ModelFixture):
             prompts = connection.request('prompts', bot='p.task', turn=turn)['result']['prompts']
             self.assertEqual(prompts[0]['origin'], 'automation')
             events = connection.request('events', bot='p.task', after=0, limit=256)['result']['events']
-            accepted = next(e['data'] for e in events if e['event'] == 'accepted' and e['turn'] == turn)
+            accepted = next(e['data'] for e in events if e['event'] == 'accepted' and e.get('turn') == turn)
             self.assertEqual(accepted['origin'], 'automation')
             item = connection.request('history_items', bot='p.task', nodes=[accepted['node']])['result']['items'][0]
             self.assertEqual(item['origin'], 'automation')

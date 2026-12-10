@@ -339,7 +339,7 @@ class DeliveryTests(ModelFixture):
         self.assertEqual(client.request('stats')['result']['queued_turns'], 2)
         for turn in (first['message'], second['message'], third['message']):
             self.assertEqual(client.finished(turn)['data']['status'], 'completed')
-        kinds = [(e['turn'] or e['message'], e['event']) for e in self.events(client, 'Bob')
+        kinds = [(e.get('turn') or e['message'], e['event']) for e in self.events(client, 'Bob')
                  if e['event'] in ('accepted', 'queued', 'turn_finished')]
         self.assertEqual(kinds, [
             (first['message'], 'accepted'), (second['message'], 'queued'), (third['message'], 'queued'),
@@ -371,7 +371,7 @@ class DeliveryTests(ModelFixture):
         self.assertEqual(tail[0]['type'], 'function_call_output')
         self.assertEqual(tail[1]['content'][0]['text'], 'from-steer')
         self.assertEqual(poll(client, 'Bob', first)['result']['text'], 'reply:from-steer')
-        self.assertIn('steered', [e['event'] for e in self.events(client, 'Bob') if e['turn'] == first])
+        self.assertIn('steered', [e['event'] for e in self.events(client, 'Bob') if e.get('turn') == first])
         # The steer waited for the command, which it never moves: the
         # model read the command's own result.
         ran = json.loads(tail[0]['output'])
@@ -439,7 +439,7 @@ class DeliveryTests(ModelFixture):
         self.assertEqual(client.finished(read)['data']['status'], 'completed')
         self.assertIn('Task 1: 111', self.tool_output(client, 'Bob', 'history-1'))
         page = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        early = [e['data']['checkpoint'] for e in page if e['event'] == 'turn_finished' and e['turn'] == turns[('Bob', 0)]][0]
+        early = [e['data']['checkpoint'] for e in page if e['event'] == 'turn_finished' and e.get('turn') == turns[('Bob', 0)]][0]
         client.request('fork', source='Bob', checkpoint=early, bot='Early', workspace=str(self.path))
         self.assertIsNone(client.request('inspect', bot='Early')['result']['compaction'])
         client.request('fork', source='Bob', bot='Late', workspace=str(self.path))
@@ -780,7 +780,7 @@ class DeliveryTests(ModelFixture):
             self.assertEqual(client.finished(turn)['data']['error'], 'provider_family_mismatch')
         self.assertEqual(client.request('inspect', bot='Bob')['result']['head'], head)
         events = self.events(client, 'Bob')
-        self.assertFalse(any(e['event'] == 'accepted' and e['turn'] in (default, override) for e in events))
+        self.assertFalse(any(e['event'] == 'accepted' and e.get('turn') in (default, override) for e in events))
         # An accepted request remains reconcilable even if its provider changed.
         duplicate = client.request('submit', bot='Bob', request_id='3', prompt='override',
                                    delivery='queue', model='openai/synthetic-model')['result']

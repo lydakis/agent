@@ -1599,7 +1599,7 @@ class AutoApproverTests(ModelFixture):
 
     def poll(self, daemon, turn, call_id='shell-1'):
         events = daemon.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        return next(e['data'] for e in events if e['turn'] == turn and e['event'] == 'tool_completed'
+        return next(e['data'] for e in events if e.get('turn') == turn and e['event'] == 'tool_completed'
                     and e['data']['call_id'] == call_id)
 
     def denial(self, daemon, turn, call_id='shell-1'):
@@ -2123,7 +2123,7 @@ class AutoApproverTests(ModelFixture):
                                **{'from': {'bot': 'Bob', 'turn': person}})['result']['message']
         daemon.finished(risky)
         events = daemon.request('events', bot='Carol', after=0, limit=256)['result']['events']
-        [completed] = [e['data'] for e in events if e['turn'] == risky and e['event'] == 'tool_completed']
+        [completed] = [e['data'] for e in events if e.get('turn') == risky and e['event'] == 'tool_completed']
         self.assertTrue(completed.get('denied'), completed)
 
     def test_a_go_ahead_is_read_against_the_calls_refused_before_it(self):
@@ -2335,7 +2335,7 @@ class AutoApproverTests(ModelFixture):
             decision = judged['calls'][0]['decision']
             self.assertEqual(decision, 'allow' if name == 'safe' else 'deny', judged)
             events = daemon.request('events', bot=bot, after=0, limit=256)['result']['events']
-            self.assertFalse([e for e in events if e['turn'] == turn and e['event'] == 'approval_asked'])
+            self.assertFalse([e for e in events if e.get('turn') == turn and e['event'] == 'approval_asked'])
             state = self.judge.requests.get(timeout=5)['state']
             [shell] = state['planned_calls']
             self.assertEqual(shell['files_it_names'], [{'path': f'{name}.sh', 'content': padding + padding + script}])

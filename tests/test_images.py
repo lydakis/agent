@@ -62,7 +62,7 @@ class ImageTests(ModelFixture):
         self.assertEqual(len(pictures(steered[0])), 2)
         # History reads leave the bytes out; the model had them whole.
         events = client.request('events', bot='Bob', after=0, limit=64)['result']['events']
-        node = next(e for e in events if e['event'] == 'accepted' and e['turn'] == first)['data']['node']
+        node = next(e for e in events if e['event'] == 'accepted' and e.get('turn') == first)['data']['node']
         read = node_item(client, 'Bob', node)['result']
         self.assertEqual(read['content'][1], {'type': 'input_text', 'text': f'[Message Bob/{first}.]'})
         self.assertEqual(read['content'][2], {'type': 'input_image', 'image_url': 'data:image/png;base64,',
