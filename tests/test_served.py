@@ -2115,27 +2115,29 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
         programs make it: proved, then sent. Its socket, and the reader of
         what comes back."""
         import socket as sockets
+        from bench import link_wire
         conn = sockets.socket(sockets.AF_UNIX)
         self.addCleanup(conn.close)
         conn.connect(str(self.path / '.agent/links/laptop.sock'))
-        reader = conn.makefile('r')
-        challenge = json.loads(reader.readline())['challenge']
+        reader = conn.makefile('rb')
+        challenge = link_wire.read_frame(reader)[0]['challenge']
         (self.path / '.agent/links/.proof' / challenge).touch()
-        conn.sendall((json.dumps({'proof': challenge}) + '\n').encode())
-        conn.sendall((json.dumps({'call': {'tool': tool, 'payload': payload}}) + '\n').encode())
+        conn.sendall(link_wire.encode_json({'proof': challenge}))
+        conn.sendall(link_wire.encode_json({'call': {'tool': tool, 'payload': payload}}))
         return conn, reader
 
     def lent_script(self, code, **more):
         return {'input': code, 'bot': 'calc.lead', 'store': str(self.store), 'timeout_ms': 60_000, **more}
 
     def test_a_machine_takes_as_many_calls_at_once_as_its_link_says_and_a_call_let_go_frees_its_place(self):
+        from bench import link_wire
         self.linked(link='calls = 1\n')
         self.assertEqual(json.loads((self.path / '.agent/links/laptop.json').read_text())['calls'], 1)
         slow = 'await tools.mcp__test__slow({ms: 20000}); text("slept");'
         first, said = self.borrow('exec', self.lent_script(slow))
-        self.assertEqual(json.loads(said.readline()), {'queued': True})
+        self.assertEqual(link_wire.read_frame(said)[0], {'queued': True})
         _, busy = self.borrow('exec', self.lent_script('text(1);'))
-        refused = json.loads(busy.readline())['done']['error']
+        refused = link_wire.read_frame(busy)[0]['done']['error']
         self.assertEqual(refused['code'], 'link_busy')
         self.assertIn('laptop is running 1 calls', refused['detail'])
         # Its caller gone, the call is let go there too, and its place with it.
@@ -2144,37 +2146,49 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
         let_go = time.monotonic()
         while True:
             _, then = self.borrow('exec', self.lent_script('text(2);'))
-            answer = json.loads(then.readline())
+            answer = link_wire.read_frame(then)[0]
             if answer == {'queued': True}:
                 break
             self.assertEqual(answer['done']['error']['code'], 'link_busy')
             self.assertLess(time.monotonic() - let_go, 10, 'the call let go still held its place')
             time.sleep(.1)
-        while 'done' not in (answer := json.loads(then.readline())):
+        while 'done' not in (answer := link_wire.read_frame(then)[0]):
             pass
         self.assertIn('Output:\n2', answer['done'].get('output', {}).get('answer', ''), answer)
         print(f'\nlink: a call let go freed its place in {time.monotonic() - let_go:.2f}s', file=sys.stderr)
 
     def test_on_a_slow_link_an_ask_goes_ahead_of_long_answers(self):
+        from bench import link_wire
         rate = 2 << 20
         _, lender = self.linked(approval_mode='prompt', rate=rate)
-        # The whole output a script gives is at most about 1 MB.
+        # The whole output a script gives is at most about 1 MB; use
+        # incompressible pseudo-random ASCII so zstd frame compression does not
+        # collapse the 2 MB/s pacing fixture to a few hundred bytes.
         big = 1 << 20
-        longs = [self.borrow('exec', self.lent_script(f'text("x".repeat({big}));', whole=str(self.path / f'whole-{n}')))
+        def noisy_script(seed):
+            return (
+                f'let s = {seed + 1} >>> 0, parts = [];'
+                f'for (let i = 0; i < {big // 8}; i++) {{'
+                '  s = (Math.imul(s, 1664525) + 1013904223) >>> 0;'
+                '  parts.push(s.toString(36).padStart(8, "0"));'
+                '}'
+                'text(parts.join(""));'
+            )
+        longs = [self.borrow('exec', self.lent_script(noisy_script(n), whole=str(self.path / f'whole-{n}')))
                  for n in range(8)]
         for _, said in longs:
-            self.assertEqual(json.loads(said.readline()), {'queued': True})
+            self.assertEqual(link_wire.read_frame(said)[0], {'queued': True})
         time.sleep(.5)
         _, asking = self.borrow('exec', self.lent_script('await tools.mcp__test__echo({text: "hi"});'))
         asked_at = time.monotonic()
-        while 'ask' not in (said := json.loads(asking.readline())):
+        while 'ask' not in (said := link_wire.read_frame(asking)[0]):
             self.assertNotIn('done', said, said)
         ask_took = time.monotonic() - asked_at
         for _, said in longs:
-            while 'done' not in (answer := json.loads(line := said.readline())):
+            while 'done' not in (answer := link_wire.read_frame(said)[0]):
                 pass
             self.assertNotIn('error', answer['done'], str(answer)[:300])
-            self.assertGreater(len(line), big - (64 << 10), str(answer)[:300])
+            self.assertGreater(len(json.dumps(answer)), big - (64 << 10), str(answer)[:300])
         longs_took = time.monotonic() - asked_at
         # Eight answers of about 1 MB take 4 s at 2 MB a second; the ask, at
         # most the one being written.
@@ -2189,24 +2203,25 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
         print(report, file=sys.stderr)
 
     def test_a_connection_that_cannot_prove_itself_sends_no_call(self):
+        from bench import link_wire
         self.linked()
         import socket as sockets
         with sockets.socket(sockets.AF_UNIX) as conn:
             conn.connect(str(self.path / '.agent/links/laptop.sock'))
-            reader = conn.makefile('r')
-            challenge = json.loads(reader.readline())['challenge']
+            reader = conn.makefile('rb')
+            challenge = link_wire.read_frame(reader)[0]['challenge']
             # As a sandboxed command would: it names the file but cannot write it.
-            conn.sendall((json.dumps({'proof': challenge}) + '\n').encode())
+            conn.sendall(link_wire.encode_json({'proof': challenge}))
             conn.settimeout(10)
             # Closed, unanswered. The host may close as soon as it reads the
             # proof, before the call is even written (a broken pipe), or with
             # the call still unread (a reset): either way no call is sent.
             try:
-                conn.sendall((json.dumps({'call': {'tool': 'exec', 'payload': {'input': 'text(1)'}}}) + '\n').encode())
-                said = reader.readline()
-            except (BrokenPipeError, ConnectionResetError):
-                said = ''
-            self.assertEqual(said, '')
+                conn.sendall(link_wire.encode_json({'call': {'tool': 'exec', 'payload': {'input': 'text(1)'}}}))
+                said = link_wire.read_frame(reader)
+            except (BrokenPipeError, ConnectionResetError, EOFError):
+                said = None
+            self.assertIsNone(said)
 
 
 if __name__ == '__main__':
