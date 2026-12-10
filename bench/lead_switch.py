@@ -31,7 +31,7 @@ switch drew (#1676), which a seed without asks never showed. Then the laps
 run again (`busy_…`) while --busy other windows sit on /sky, which reads
 the asks of the whole store.
 
-    python3 -m bench.lead_switch --build main=target/release --sizes 50,5000,10000 --out .local/lead
+    python3 -m bench.lead_switch --build main=.local/target/release --sizes 50,5000,10000 --out .local/lead
 """
 import argparse
 import json
@@ -49,6 +49,7 @@ from bench.answers_in_line import ASK_TOOL, wait_all  # noqa: E402
 from bench.asks_at_once import ask  # noqa: E402
 from bench.ends import need  # noqa: E402
 from bench.lookout_scale import cpu_seconds  # noqa: E402
+from bench.project_workspace import project_workspace  # noqa: E402
 from bench.ui_loads import (DOWN, ENTER, LEFT, UP, WORK, Fleet, bar, both, evict, has, lacks, quiet,  # noqa: E402
                             sky_counted, title)
 
@@ -163,7 +164,7 @@ def seeded(agent, size, args):
     of tasks holding some, kept under --seeds/rich."""
     rich = Path(args.seeds) / f'rich-{args.steps}-asks-{args.asks}-{args.open}'
     if not (rich / f'{size}.sqlite').exists():
-        fleet = Fleet(agent, size, args.seeds, WORK / f'seed-{size}')
+        fleet = Fleet(agent, size, args.seeds, WORK / f'{size}')
         try:
             leads = [f'p{n}.lead' for n in range(min(args.leads, fleet.projects))]
             made = time.monotonic()
@@ -195,7 +196,7 @@ def run(build, size, args):
     for path in (build['agent'], build['sonny']):
         evict(path)
     result = {'build': build['name'], 'size': size}
-    window, others = None, []
+    window, others, slow = None, [], None
     try:
         held = fleet.hold(args.own, args.spread)
         probe = WORK / f'probe-{size}-{build["name"]}.txt'
@@ -209,7 +210,7 @@ def run(build, size, args):
             from bench.slow_socket import SlowSocket
             sock = WORK / f'slow-{size}.sock'
             sock.unlink(missing_ok=True)
-            SlowSocket(fleet.sock, sock, args.delay_ms / 1000)
+            slow = SlowSocket(fleet.sock, sock, args.delay_ms / 1000)
         window = fleet.window(sock=sock)
         own = sum(1 for bot in held if bot.startswith('p0.'))
         window.expect(conversation=has(newest('p0.lead')), bar=bar(own)).wait(300)
@@ -229,6 +230,8 @@ def run(build, size, args):
         for term in [window, *others]:
             if term:
                 term.close()
+        if slow is not None:
+            slow.close()
         fleet.close()
     return result
 
@@ -340,6 +343,11 @@ def main():
     parser.add_argument('--seeds', default='.local/ui-seeds')
     parser.add_argument('--out', default='.local/lead-switch')
     args = parser.parse_args()
+    with project_workspace(Path(args.seeds), args.out, WORK):
+        rounds(args)
+
+
+def rounds(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     builds = []

@@ -38,12 +38,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench.ends import connect, need  # noqa: E402
+from bench.project_workspace import project_workspace  # noqa: E402
 from bench.runtime_client import Client  # noqa: E402
 from bench.socket_client import Connection  # noqa: E402
 from bench.lookout_scale import cpu_seconds  # noqa: E402
-from bench.ui_loads import Fleet, Term, bar, builds, composer_reads, evict, has  # noqa: E402
+from bench.ui_loads import WORK, Fleet, Term, bar, builds, composer_reads, evict, has  # noqa: E402
 
-WORK = Path('/tmp/held-window')
 # A request answered after a few held commits is still answered: the
 # clients here wait for it as long as a person's window does.
 Connection.receive = lambda self, predicate, timeout=120: Client.receive(self, predicate, timeout)
@@ -251,6 +251,11 @@ def main():
         return
     if not args.build:
         parser.error('--build NAME=DIR, at least one')
+    with project_workspace(Path(args.seeds), args.out, WORK):
+        rounds(args)
+
+
+def rounds(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     found = builds(args.build, out)

@@ -12,6 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
+import psutil
+
 from bench.runtime_client import node_item
 from bench.socket_client import SocketClient
 from bench.targets import clean_env
@@ -51,12 +53,10 @@ def declared(name, inherit=True):
 
 
 def running(pid):
-    """Whether `pid` runs: not gone and not a zombie. It can go between any
-    two looks at /proc, so a stat that vanishes means gone: before it opens
-    (no such file) or between its open and its read (no such process)."""
+    """Whether the process is still running, including during teardown."""
     try:
-        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
-    except (FileNotFoundError, ProcessLookupError):
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
         return False
 
 
@@ -2088,10 +2088,10 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
         self.assertTrue((kept / 'Local State').exists())
         pid = int(os.readlink(kept / 'SingletonLock').rsplit('-', 1)[1])
         self.addCleanup(lambda: subprocess.run(['kill', str(pid)], capture_output=True))
-        started = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
-        self.assertIn(f'--user-data-dir={kept}'.encode(), started)
-        self.assertNotIn(b'--use-mock-keychain', started)
-        self.assertNotIn(b'--password-store=basic', started)
+        started = psutil.Process(pid).cmdline()
+        self.assertIn(f'--user-data-dir={kept}', started)
+        self.assertNotIn('--use-mock-keychain', started)
+        self.assertNotIn('--password-store=basic', started)
         tabs = browse('one.lead', ['tab list'])
         self.assertIn('one', tabs)
         self.assertIn('two', tabs)
@@ -2180,10 +2180,13 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
         # most the one being written.
         self.assertGreater(longs_took, 3, longs_took)
         self.assertLess(ask_took, 1.5, (ask_took, longs_took))
-        peak = next(line for line in Path(f'/proc/{lender.pid}/status').read_text().splitlines()
-                    if line.startswith('VmHWM'))
-        print(f'\nlink: ask in {ask_took:.2f}s, eight 1 MB answers in {longs_took:.2f}s at 2 MB/s; '
-              f'tool host peak {peak.split(":")[1].strip()}', file=sys.stderr)
+        self.assertIsNone(lender.poll())
+        report = f'\nlink: ask in {ask_took:.2f}s, eight 1 MB answers in {longs_took:.2f}s at 2 MB/s'
+        if sys.platform.startswith('linux'):
+            peak = next(line for line in Path(f'/proc/{lender.pid}/status').read_text().splitlines()
+                        if line.startswith('VmHWM'))
+            report += f'; tool host peak {peak.split(":")[1].strip()}'
+        print(report, file=sys.stderr)
 
     def test_a_connection_that_cannot_prove_itself_sends_no_call(self):
         self.linked()

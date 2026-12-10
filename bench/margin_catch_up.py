@@ -42,6 +42,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench.ends import need  # noqa: E402
 from bench.lookout_scale import cpu_seconds  # noqa: E402
+from bench.project_workspace import project_workspace  # noqa: E402
 from bench.ui_loads import WORK, Fleet, has, quiet  # noqa: E402
 
 PAGE_UP = b'\x1b[5~'
@@ -252,6 +253,11 @@ def main():
     parser.add_argument('--seeds', default='.local/margin-seeds')
     parser.add_argument('--out', default='.local/margin-catch-up')
     args = parser.parse_args()
+    with project_workspace(Path(args.seeds), args.out, WORK):
+        rounds(args)
+
+
+def rounds(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     builds = []

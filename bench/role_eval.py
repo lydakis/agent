@@ -775,10 +775,14 @@ class Acp:
         # that waits on a task before it answers would otherwise wait out
         # the prompt.
         self.tasks = tasks or (lambda: None)
-        self.stderr = open(log.with_suffix('.stderr'), 'w')
-        self.p = subprocess.Popen([str(sonny), 'acp'], env=env, cwd=cwd, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=self.stderr, text=True)
         self.log = open(log, 'a')
+        try:
+            with log.with_suffix('.stderr').open('w') as stderr:
+                self.p = subprocess.Popen([str(sonny), 'acp'], env=env, cwd=cwd, stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=stderr, text=True)
+        except BaseException:
+            self.log.close()
+            raise
         self.lock = threading.Lock()
         self.answers, self.next = {}, 0
         # Lines read, and each request's method and session: a prompt is
@@ -791,7 +795,8 @@ class Acp:
         # When each answer came, for a prompt left out while the day goes on.
         self.at = {}
         self.last = time.monotonic()
-        threading.Thread(target=self.read, daemon=True).start()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
 
     def write(self, message):
         with self.lock:
@@ -874,6 +879,12 @@ class Acp:
         if self.p.poll() is None:
             self.p.kill()
         self.p.wait(timeout=10)
+        self.reader.join(timeout=10)
+        if self.reader.is_alive():
+            raise RuntimeError('ACP output did not close when the process exited')
+        self.p.stdin.close()
+        self.p.stdout.close()
+        self.log.close()
 
 
 def active(env, agent):
@@ -1202,21 +1213,23 @@ def failures(out):
     """The errors of the lead's failed turns in `acp.jsonl`: those a prompt
     answered with and those of turns it took on its own."""
     found = []
-    for line in open(out / 'acp.jsonl'):
-        m = json.loads(line).get('m', {})
-        update = (m.get('params') or {}).get('update') or {}
-        error = m.get('error') or (m.get('result') or {}).get('error') if 'id' in m and 'method' not in m else None
-        if update.get('sessionUpdate') == 'state_update':
-            error = update.get('error')
-        if error:
-            found.append(error)
+    with (out / 'acp.jsonl').open() as log:
+        for line in log:
+            m = json.loads(line).get('m', {})
+            update = (m.get('params') or {}).get('update') or {}
+            error = m.get('error') or (m.get('result') or {}).get('error') if 'id' in m and 'method' not in m else None
+            if update.get('sessionUpdate') == 'state_update':
+                error = update.get('error')
+            if error:
+                found.append(error)
     return found
 
 
 def transcript(out):
     """`acp.jsonl` as the person's view: each lead turn's start (their words,
     or the note that woke the lead) and what the lead said and called."""
-    rows = [json.loads(line) for line in open(out / 'acp.jsonl')]
+    with (out / 'acp.jsonl').open() as log:
+        rows = [json.loads(line) for line in log]
     parts, current = [], None
     theirs, started, sessions = prompted(rows), set(), lead_sessions(rows)
 
