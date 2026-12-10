@@ -5602,9 +5602,10 @@ impl Service {
                 (self.store.clone(), self.hub.clone(), self.providers.clone());
             let daemon = self.registry.daemon().clone();
             self.retention.spawn(async move {
-                // A refusal (new work, a command still running) or a
+                // A refusal (new work, a command still running, a turn
+                // that ended since and started its time again) or a
                 // deletion that raced it leaves the bot to a later look.
-                let _ = delete_pieces(store, hub, providers, daemon, bot, bot_id, true).await;
+                let _ = delete_pieces(store, hub, providers, daemon, bot, bot_id, Some(now)).await;
             });
         }
         self.plan_expiry(overdue).await
@@ -7743,7 +7744,7 @@ impl Service {
                 let daemon = self.registry.daemon().clone();
                 self.retention.spawn(carry(async move {
                     let result =
-                        delete_pieces(store, hub, providers, daemon, bot, bot_id, false).await;
+                        delete_pieces(store, hub, providers, daemon, bot, bot_id, None).await;
                     retention_reply(session, &output, id, result).await;
                 }));
                 Err(Error::new("deferred"))
@@ -9946,7 +9947,9 @@ async fn reply(
 
 /// Delete a bot one bounded piece per job, on the caller's task, so other
 /// bots' requests and commits interleave with a large deletion; then tell
-/// its followers, saying whether it `expired`. What was freed.
+/// its followers, saying whether it `expired`. An expiry passes the time
+/// the bot was found due by, and a bot no longer due then stays. What was
+/// freed.
 async fn delete_pieces(
     store: Store,
     hub: Hub,
@@ -9954,7 +9957,7 @@ async fn delete_pieces(
     daemon: agent_runtime::sandbox::Daemon,
     bot: String,
     bot_id: i64,
-    expired: bool,
+    due_by: Option<i64>,
 ) -> Result<Value> {
     let mut deleted = json!({"bot":bot,"bot_id":bot_id,"duplicate":false,
             "turns":0,"events":0,"nodes":0});
@@ -9965,6 +9968,7 @@ async fn delete_pieces(
                 db.delete_bot_piece(
                     &name,
                     bot_id,
+                    due_by,
                     agent_runtime::store::Database::RETENTION_PIECE,
                 )
             })
@@ -10006,7 +10010,7 @@ async fn delete_pieces(
     let _ = tokio::task::spawn_blocking(move || daemon.release(bot_id)).await;
     // Followers learn the bot is gone; nothing durable remains to replay.
     let mut gone = json!({"event":"deleted","bot":bot,"durable":false});
-    if expired {
+    if due_by.is_some() {
         gone["expired"] = json!(true);
     }
     hub.live(&bot, gone).await?;

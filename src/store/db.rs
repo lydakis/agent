@@ -19859,7 +19859,7 @@ impl Database {
                 }
                 return Ok(totals);
             }
-            piece = self.delete_bot_piece(name, id, Self::RETENTION_PIECE)?;
+            piece = self.delete_bot_piece(name, id, None, Self::RETENTION_PIECE)?;
         }
     }
     /// Bind a synchronous deletion to the current identity and commit its
@@ -19878,15 +19878,26 @@ impl Database {
     /// transaction, so a small bot, as a throwaway copy is, goes in one.
     /// The last piece removes the bot row, answers `done`, and says in
     /// `reclaim` whether anything waits for `switch_reclaim`.
+    ///
+    /// With `due_by`, the deletion is an expiry: the first piece refuses
+    /// with `not_expired` a bot whose idle time no longer runs out by then,
+    /// since a turn that ended after it was found due started that time
+    /// again.
     pub fn delete_bot_piece(
         &mut self,
         name: &str,
         expected_id: i64,
+        due_by: Option<i64>,
         piece: usize,
     ) -> Result<Value> {
         let bot = self.inspect(name)?;
         if bot.bot_id != expected_id {
             return fail("bot_not_found");
+        }
+        if bot.status != "deleting"
+            && due_by.is_some_and(|now| bot.expires_at.is_none_or(|at| at > now))
+        {
+            return fail("not_expired");
         }
         self.delete_bot_piece_for(name, bot, piece)
     }
