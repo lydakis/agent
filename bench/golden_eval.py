@@ -632,7 +632,7 @@ class View:
         found = self.completed('automations')
         for r in self.rows:
             if (r['tool'] == 'automations' and r['outcome'] == 'completed'
-                    and (r['step'] or r['bot'] != LEAD)):
+                    and (r.get('step') or r['bot'] != LEAD)):
                 found.append(arguments(r))
         return [a for a in found if isinstance(a, dict)]
 
@@ -735,10 +735,10 @@ def usage(view):
     for row in view.rows:
         who = used['lead' if row['bot'] == LEAD else 'others']
         who['tools'][row['tool']] += 1
-        who['steps' if row['step'] else 'calls'] += 1
+        who['steps' if row.get('step') else 'calls'] += 1
         # A call a person approved: the eval stands in for them.
         who['approvals'] += row.get('approved') == 'person'
-        if row['step']:
+        if row.get('step'):
             who['step tools'][row['tool']] += 1
         # A skill once for each agent's turn that read it: a script and its
         # step both name the file.

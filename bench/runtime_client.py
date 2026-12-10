@@ -49,6 +49,42 @@ def number(result):
     return result['message'] if 'message' in result else result['turn']
 
 
+def expand_bots_page(result):
+    """Expand hoisted lookup tables in a `bots` page reply (handles both
+    base/inline and head/hoisted formats transparently)."""
+    if not isinstance(result, dict):
+        return result
+    bots = result.get('bots')
+    if not isinstance(bots, list):
+        return result
+    workspaces = result.pop('workspaces', None)
+    models = result.pop('models', None)
+    providers = result.pop('providers', None)
+    tool_sets = result.pop('tool_sets', None)
+    if workspaces is None and models is None and providers is None and tool_sets is None:
+        return result
+    for bot in bots:
+        if not isinstance(bot, dict):
+            continue
+        if workspaces is not None and 'workspace_i' in bot:
+            idx = bot.pop('workspace_i')
+            if isinstance(idx, int) and 0 <= idx < len(workspaces):
+                bot['workspace'] = workspaces[idx]
+        if models is not None and 'model_i' in bot:
+            idx = bot.pop('model_i')
+            if isinstance(idx, int) and 0 <= idx < len(models):
+                bot['model'] = models[idx]
+        if providers is not None and 'provider_i' in bot:
+            idx = bot.pop('provider_i')
+            if isinstance(idx, int) and 0 <= idx < len(providers):
+                bot['provider'] = providers[idx]
+        if tool_sets is not None and 'tools_i' in bot:
+            idx = bot.pop('tools_i')
+            if isinstance(idx, int) and 0 <= idx < len(tool_sets):
+                bot['tools'] = list(tool_sets[idx])
+    return result
+
+
 class Client:
     def __init__(self, binary, path, url, tools="echo", model="synthetic-model", key_env=None, env=None,
                  provider="openai", family="responses", extra=(), settings=None, command=None,
@@ -112,7 +148,10 @@ class Client:
         self.next_id += 1
         self.process.stdin.write(json.dumps({'id': self.next_id, 'op': op, **params}) + '\n')
         self.process.stdin.flush()
-        return self.receive(lambda m: m.get('id') == self.next_id)
+        response = self.receive(lambda m: m.get('id') == self.next_id)
+        if op == 'bots' and 'result' in response:
+            expand_bots_page(response['result'])
+        return response
 
     def finished(self, message, timeout=5):
         """The event that ended message `message`: the end of the turn it

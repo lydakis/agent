@@ -94,7 +94,7 @@ class DaemonStepTests(ModelFixture):
         [done] = self.events(client, turn, 'step_completed')
         self.assertEqual((done['call_id'], done['step_of'], done.get('failed')), ('script-0/1', 'script-0', None))
         rows = client.request('audit', bot='Lead')['result']['rows']
-        [row] = [r for r in rows if r['step'] == '1']
+        [row] = [r for r in rows if r.get('step') == '1']
         self.assertEqual((row['tool'], row['approved'], row['outcome'], row['call_id']),
                          ('echo', 'nobody', 'completed', 'script-0'))
         # Steps one after another, each its own.
@@ -506,7 +506,7 @@ class DaemonStepTests(ModelFixture):
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         # Cut off before its end, its row says so, with the time it ran.
         rows = client.request('audit', bot='Lead')['result']['rows']
-        [row] = [r for r in rows if r['step'] == '1']
+        [row] = [r for r in rows if r.get('step') == '1']
         self.assertEqual(row['outcome'], 'interrupted')
         self.assertGreaterEqual(row['ms'], 0)
 
@@ -567,7 +567,7 @@ class DaemonStepTests(ModelFixture):
         self.assertEqual(decided, [('script-0/1', 'shell', 'allow'), ('script-0/2', 'write_stdin', 'allow')])
         self.ended(client, turn, 'script-0/2')
         rows = client.request('audit', bot='Lead')['result']['rows']
-        self.assertEqual(sorted((r['step'], r['tool'], r['outcome']) for r in rows if r['step']),
+        self.assertEqual(sorted((r['step'], r['tool'], r['outcome']) for r in rows if r.get('step')),
                          [('1', 'shell', 'completed'), ('2', 'write_stdin', 'completed')])
         # Its end was seen in the step's result: a wait reads it, and the
         # bot is told nothing more of it.
@@ -715,7 +715,7 @@ class DaemonStepTests(ModelFixture):
                           ('script-0/s', 'spawn_agent'), ('script-0/c', 'close_agent'),
                           ('script-0/x', 'close_agent')])
         rows = client.request('audit', bot='Lead')['result']['rows']
-        self.assertEqual(sorted((r['step'], r['tool']) for r in rows if r['step']),
+        self.assertEqual(sorted((r['step'], r['tool']) for r in rows if r.get('step')),
                          [('c', 'close_agent'), ('l', 'list_agents'), ('m', 'send_message'),
                           ('s', 'spawn_agent'), ('x', 'close_agent')])
         self.answer(client, turn)
@@ -801,7 +801,7 @@ class DaemonStepTests(ModelFixture):
         self.assertEqual(self.step(client, turn, step='2')['error'], 'daemon_paused')
         # The step was cut off; the call its client answers waits on, open.
         rows = client.request('audit', bot='Lead')['result']['rows']
-        self.assertEqual(sorted((r['step'] or '', r['outcome']) for r in rows),
+        self.assertEqual(sorted((r.get('step') or '', r['outcome']) for r in rows),
                          [('', 'unknown'), ('1', 'interrupted')])
         client.request('resume')
 

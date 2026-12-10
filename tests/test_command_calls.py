@@ -155,7 +155,7 @@ class CommandCallTests(ModelFixture):
         self.assertEqual((ended['data']['error'], ended['data']['parent']), ('command_left_foreground', 'script-0'))
         self.assertEqual(client.finished(turn, timeout=20)['data']['status'], 'completed')
         self.assertIn('command_left_foreground', self.read('out.txt.err', until='exit='))
-        rows = {(r['call_id'], r['step']): r['outcome'] for r in self.rows(client)}
+        rows = {(r['call_id'], r.get('step')): r['outcome'] for r in self.rows(client)}
         self.assertEqual(rows[('script-0', call['call_id'][len('script-0/'):])], 'interrupted')
         steps = [r for r in client.request('audit', bot='Lead')['result']['rows'] if r['call_id'] == call['call_id']]
         self.assertEqual([(r['step'], r['outcome']) for r in steps], [('1', 'denied')])

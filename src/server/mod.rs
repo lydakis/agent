@@ -6824,7 +6824,6 @@ impl Service {
             }
             let mut event = answer.clone();
             event["event"] = json!("configured");
-            event["durable"] = json!(false);
             let bot = answer["bot"].as_str().unwrap_or_default().to_owned();
             self.hub.live(&bot, event).await?;
         }
@@ -7862,7 +7861,6 @@ impl Service {
                     }
                     let mut event = answer.clone();
                     event["event"] = json!("compaction_requested");
-                    event["durable"] = json!(false);
                     if let Some(fields) = event.as_object_mut() {
                         fields.remove("duplicate");
                     }
@@ -8016,7 +8014,7 @@ impl Service {
                     self.steps_held("the pause stopped it");
                     turn::stop_aheads(&self.aheads);
                     self.notices
-                        .push(json!({"event": "paused", "pause": pause, "durable": false}));
+                        .push(json!({"event": "paused", "pause": pause}));
                 }
                 Ok(json!({"pause": pause, "changed": new, "parked": parked}))
             }
@@ -8144,9 +8142,8 @@ impl Service {
                         .read("lifted_waiting", |db| db.lifted_waiting())
                         .await?;
                     self.check_lifted(waiting);
-                    self.notices.push(
-                        json!({"event": "resumed", "pause": lifted, "by": by, "durable": false}),
-                    );
+                    self.notices
+                        .push(json!({"event": "resumed", "pause": lifted, "by": by}));
                 }
                 Ok(json!({"pause": lifted, "by": by, "changed": changed}))
             }
@@ -10009,7 +10006,7 @@ async fn delete_pieces(
     // Closing it takes a lock and unlinks a file: off the runtime thread.
     let _ = tokio::task::spawn_blocking(move || daemon.release(bot_id)).await;
     // Followers learn the bot is gone; nothing durable remains to replay.
-    let mut gone = json!({"event":"deleted","bot":bot,"durable":false});
+    let mut gone = json!({"event":"deleted","bot":bot});
     if due_by.is_some() {
         gone["expired"] = json!(true);
     }

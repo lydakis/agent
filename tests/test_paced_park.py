@@ -86,7 +86,7 @@ class PacedParkTests(ModelFixture):
         # Admission waiting did not send a call or spend a retry.
         self.assertEqual(self.model.requests.qsize(), 2)
         row = client.request('turns', bot='Blocked')['result']['turns'][0]
-        self.assertEqual(row['retries'], 0)
+        self.assertEqual(row.get('retries', 0), 0)
         # Reconcile both kinds of park without marking unfinished work done
         # or dispatching another provider call.
         for bot, turn, request_id, prompt, delivery in (

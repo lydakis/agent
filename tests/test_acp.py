@@ -1135,13 +1135,13 @@ class AcpTests(ModelFixture):
 
         def ran(bot, prompt):
             deadline = time.monotonic() + 30
-            while self.daemon.request('inspect', bot=bot)['result']['running_turn'] is not None:
+            while self.daemon.request('inspect', bot=bot)['result'].get('running_turn') is not None:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.05)
             submitted = self.daemon.request('submit', bot=bot, prompt=prompt, request_id=f'{bot}-{time.monotonic()}')
             turn = submitted['result']['message']
             deadline = time.monotonic() + 30
-            while self.daemon.request('inspect', bot=bot)['result']['running_turn'] == turn:
+            while self.daemon.request('inspect', bot=bot)['result'].get('running_turn') == turn:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.05)
 

@@ -44,19 +44,19 @@ class RetryAccountingTests(ModelFixture):
         self.assertEqual((persisted['retries'], persisted['paced_ms']), (2, row['paced_ms']))
         following = client.request('submit', bot='Bob', request_id='next', prompt='hello')['result']['message']
         self.assertEqual(client.finished(following)['data']['status'], 'completed')
-        self.assertEqual(client.request('turns', bot='Bob')['result']['turns'][-1]['retries'], 0)
+        self.assertEqual(client.request('turns', bot='Bob')['result']['turns'][-1].get('retries', 0), 0)
 
     def test_cancelled_backoff_is_not_a_retry_but_dispatched_retry_is(self):
         client = self.client()
         turn = self.submit(client, 'Backoff', 'flaky:backoff')
         client.receive(lambda e: e.get('event') == 'retry' and e.get('turn') == turn)
-        self.assertEqual(self.interrupt(client, 'Backoff', turn)['retries'], 0)
+        self.assertEqual(self.interrupt(client, 'Backoff', turn).get('retries', 0), 0)
         self.model.gate_entered = threading.Event()
         self.model.release_headers = threading.Event()
         self.addCleanup(self.model.release_headers.set)
         turn = self.submit(client, 'Dispatched', 'flaky:gate')
         self.assertTrue(self.model.gate_entered.wait(3))
-        self.assertEqual(self.interrupt(client, 'Dispatched', turn)['retries'], 1)
+        self.assertEqual(self.interrupt(client, 'Dispatched', turn).get('retries', 0), 1)
 
     def test_partial_pacing_wait_is_recorded_without_dispatch(self):
         client = self.client()
@@ -66,7 +66,7 @@ class RetryAccountingTests(ModelFixture):
         time.sleep(.1)
         row = self.interrupt(client, 'Waiting', turn)
         self.assertEqual(self.model.requests.qsize(), 1)
-        self.assertEqual(row['retries'], 0)
+        self.assertEqual(row.get('retries', 0), 0)
         self.assertGreater(row['paced_ms'], 0)
 
     def test_park_and_resume_flush_retry_accounting_once(self):
@@ -82,10 +82,10 @@ class RetryAccountingTests(ModelFixture):
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
             row = client.request('turns', bot='Bob')['result']['turns'][0]
-            if row['retries'] == 1:
+            if row.get('retries', 0) == 1:
                 break
             time.sleep(.01)
-        self.assertEqual(row['retries'], 1)
+        self.assertEqual(row.get('retries', 0), 1)
         self.model.release_headers.set()
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         self.assertEqual(client.request('turns', bot='Bob')['result']['turns'][0]['retries'], 1)

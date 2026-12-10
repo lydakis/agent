@@ -1077,7 +1077,7 @@ def run_condition(binary, spec, model, condition, trials, out_dir, env, seed, ti
                 marks[name] = steps_before(root / name, taken['taken_ms'])
         for name in names:
             events = list(page_rows(client, 'events', name))
-            summary_ms = sum(t['summary_ms'] for t in page_rows(client, 'turns', name))
+            summary_ms = sum(t.get('summary_ms', 0) for t in page_rows(client, 'turns', name))
             checkpoint = done[name]['data'].get('checkpoint')
             answer = ''
             if checkpoint:

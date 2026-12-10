@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from .runtime_client import Client, number, serve_args
+from .runtime_client import Client, expand_bots_page, number, serve_args
 from .targets import clean_env
 
 
@@ -70,7 +70,10 @@ class Connection:
                 params.setdefault('settings', self.settings)
         self.next_id += 1
         self.socket.sendall((json.dumps(dict(id=self.next_id, op=op, **params)) + '\n').encode())
-        return self.receive(lambda e: e.get('id') == self.next_id)
+        response = self.receive(lambda e: e.get('id') == self.next_id)
+        if op == 'bots' and 'result' in response:
+            expand_bots_page(response['result'])
+        return response
 
     def close(self):
         try:

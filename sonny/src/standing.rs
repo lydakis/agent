@@ -86,13 +86,87 @@ fn is_set<'de, D: serde::Deserializer<'de>>(field: D) -> Result<bool, D::Error> 
     Ok(Option::<serde::de::IgnoredAny>::deserialize(field)?.is_some())
 }
 
+/// One row of a `bots` page as read off the wire, with optional indices into
+/// the page's hoisted lookup tables.
+#[derive(serde::Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+struct PageRow {
+    name: String,
+    bot_id: Option<i64>,
+    head: Option<i64>,
+    running_turn: Option<i64>,
+    status: Option<String>,
+    waiting_on: Value,
+    last: Option<Ended>,
+    started_ms: Option<u64>,
+    expire_ms: Option<i64>,
+    created_by: Option<String>,
+    created_by_id: Option<i64>,
+    model: Option<String>,
+    provider: Option<String>,
+    workspace: Option<String>,
+    model_i: Option<usize>,
+    provider_i: Option<usize>,
+    workspace_i: Option<usize>,
+    profile: Option<String>,
+    #[serde(rename = "closed_ms", deserialize_with = "is_set")]
+    closed: bool,
+}
+
 /// A page of the `bots` listing, read for the fields a window keeps of
 /// each row, the rest of each passed over unbuilt.
 #[derive(serde::Deserialize)]
 struct Page {
     #[serde(default)]
-    bots: Vec<Agent>,
+    bots: Vec<PageRow>,
     next_after: Option<String>,
+    #[serde(default)]
+    workspaces: Vec<String>,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    providers: Vec<String>,
+}
+
+impl Page {
+    fn into_agents(self) -> (Vec<Agent>, Option<String>) {
+        let Self {
+            bots,
+            next_after,
+            workspaces,
+            models,
+            providers,
+        } = self;
+        let agents = bots
+            .into_iter()
+            .map(|row| Agent {
+                name: row.name,
+                bot_id: row.bot_id,
+                head: row.head,
+                running_turn: row.running_turn,
+                status: row.status,
+                waiting_on: row.waiting_on,
+                last: row.last,
+                started_ms: row.started_ms,
+                expire_ms: row.expire_ms,
+                created_by: row.created_by,
+                created_by_id: row.created_by_id,
+                model: row
+                    .model
+                    .or_else(|| row.model_i.and_then(|i| models.get(i).cloned())),
+                provider: row
+                    .provider
+                    .or_else(|| row.provider_i.and_then(|i| providers.get(i).cloned())),
+                workspace: row
+                    .workspace
+                    .or_else(|| row.workspace_i.and_then(|i| workspaces.get(i).cloned())),
+                profile: row.profile,
+                closed: row.closed,
+            })
+            .collect();
+        (agents, next_after)
+    }
 }
 
 /// How a turn ended, as a `bots` row's `last` says it.
@@ -125,8 +199,9 @@ pub async fn list(client: &Client, pattern: &str) -> agent_client::Result<Vec<Ag
             ask["after"] = json!(after);
         }
         let page: Page = client.request_as("bots", ask).await?;
-        listed.extend(page.bots);
-        match page.next_after {
+        let (bots, next_after) = page.into_agents();
+        listed.extend(bots);
+        match next_after {
             Some(next) if after.as_ref() != Some(&next) => after = Some(next),
             _ => return Ok(listed),
         }
@@ -154,8 +229,9 @@ pub async fn every(client: &Client, ask: Value) -> agent_client::Result<Vec<Agen
             ask["after"] = json!(after);
         }
         let page: Page = client.request_as("bots", ask).await?;
-        rows.extend(page.bots);
-        match page.next_after {
+        let (bots, next_after) = page.into_agents();
+        rows.extend(bots);
+        match next_after {
             Some(next) if after.as_ref() != Some(&next) => after = Some(next),
             _ => return Ok(rows),
         }
@@ -586,5 +662,28 @@ mod tests {
         let open = row(json!({"name": "shop.fix", "head": 4, "closed_ms": null, "unread": 2}));
         assert!(!open.closed);
         assert_eq!(open, agent("shop.fix", 4));
+    }
+
+    #[test]
+    fn hoisted_page_resolves_workspace_model_and_provider() {
+        let page: Page = serde_json::from_value(json!({
+            "bots": [
+                {"name": "shop.a", "status": "idle", "workspace_i": 0, "provider_i": 0, "model_i": 0},
+                {"name": "shop.b", "status": "running", "provider_i": 0, "model_i": 1}
+            ],
+            "workspaces": ["/repo/shop"],
+            "providers": ["anthropic"],
+            "models": ["claude-sonnet", "claude-opus"],
+            "next_after": "shop.b"
+        }))
+        .unwrap();
+        let (agents, next) = page.into_agents();
+        assert_eq!(next.as_deref(), Some("shop.b"));
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].workspace.as_deref(), Some("/repo/shop"));
+        assert_eq!(agents[0].provider.as_deref(), Some("anthropic"));
+        assert_eq!(agents[0].model.as_deref(), Some("claude-sonnet"));
+        assert_eq!(agents[1].workspace, None);
+        assert_eq!(agents[1].model.as_deref(), Some("claude-opus"));
     }
 }

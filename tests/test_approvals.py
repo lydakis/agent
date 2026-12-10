@@ -106,7 +106,7 @@ class ApprovalTests(ModelFixture):
     def test_an_ungated_bot_announces_nothing(self):
         client = self.client('echo,shell')
         created = client.request('create', bot='Bob', workspace=str(self.path))['result']
-        self.assertEqual(created['gates'], [])
+        self.assertEqual(created.get('gates', []), [])
         turn = client.request('submit', bot='Bob', request_id='t', prompt='shell:printf hi')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         self.assertEqual(self.events(client, turn, 'approval_requested'), [])
@@ -550,7 +550,7 @@ class ApprovalTests(ModelFixture):
         self.assertEqual(ungated['error'], 'invalid_gate', ungated)
         # A root bot asked for no gate has none.
         self.assertEqual(client.request('create', bot='Root', workspace=str(self.path),
-                                        approve=[])['result']['gates'], [])
+                                        approve=[])['result'].get('gates', []), [])
         # One asked to never ask keeps its maker's gate, and refuses what it
         # would hold: an escape as under no gate, any other call for needing
         # approval. Nothing is put to anyone.
@@ -928,7 +928,7 @@ class ApprovalTests(ModelFixture):
         self.assertEqual(child['gates'], [{'tag': 'manual', 'tools': ['shell']}])
         reader = client.request('create', bot='Eve', workspace=str(self.path), tools=['echo'],
                                 created_by='Bob', created_by_id=bob['bot_id'])['result']
-        self.assertEqual(reader['gates'], [])
+        self.assertEqual(reader.get('gates', []), [])
         refused = client.request('create', bot='Fay', approve=['read'], approver='manual')
         self.assertEqual((refused['error'], refused['approve']), ('approve_not_in_tools', ['read']))
         self.assertEqual(client.request('create', bot='Fay', approve=['shell'])['error'], 'invalid_gate')
@@ -1198,7 +1198,7 @@ class ServedApprovalTests(ModelFixture):
         # A call announced after serving began is pushed to the holder only.
         second = daemon.request('submit', bot='Bob', request_id='b', prompt='shell:printf two')['result']['message']
         pushed = self.pushed(approver, second)
-        self.assertEqual((pushed['tag'], pushed['lease'], pushed['durable']), ('auto', lease, False))
+        self.assertEqual((pushed['tag'], pushed['lease'], 'cursor' in pushed), ('auto', lease, False))
         self.assertEqual((pushed['data']['part'], pushed['data']['parts']), (1, 1))
         [call] = pushed['data']['calls']
         self.assertEqual((call['call_id'], call['request'], call['arguments']['command']),
@@ -1824,7 +1824,7 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual(sorted(bots), ['.reviewer.auto', '.reviewer.auto.notes', 'Bob'])
         self.assertIn('result', daemon.request('delete', bot='.reviewer.auto.notes'))
         self.assertEqual((bots['.reviewer.auto']['model'], bots['.reviewer.auto']['tools'],
-                          bots['.reviewer.auto']['gates']), ('judge-model', LOOKING, []))
+                          bots['.reviewer.auto'].get('gates', [])), ('judge-model', LOOKING, []))
         safe = daemon.request('submit', bot='Bob', request_id='a', prompt='shell:printf safe > out')['result']['message']
         self.assertEqual(daemon.finished(safe)['data']['status'], 'completed')
         self.assertEqual((self.path / 'out').read_text(), 'safe')

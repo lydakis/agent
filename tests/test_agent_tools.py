@@ -197,7 +197,7 @@ class AgentToolsTests(ModelFixture):
                               prompt=calls(('spawn_agent', {'name': 'review', 'message': 'look it over'})))
         self.assertEqual(client.finished(turn['result']['message'])['data']['status'], 'completed')
         review = client.request('inspect', bot='shop.review')['result']
-        self.assertEqual(review['settings']['speed'], 'standard', review['settings'])
+        self.assertEqual(review['settings'].get('speed', 'standard'), 'standard', review['settings'])
         # The lead's own is as it was.
         self.assertEqual(client.request('inspect', bot='shop.lead')['result']['settings']['speed'], 'fast')
 
@@ -680,7 +680,7 @@ class AgentToolsTests(ModelFixture):
         self.assertEqual(lead['declared'], ['memory', 'ask'])
         self.assertEqual(lead['settings']['env'], ['MODE', 'SHOP_TOKEN'])
         self.assertEqual(lead['settings']['namespace'], 'shop')
-        self.assertEqual((lead['budget_tokens'], lead['budget_counts'], lead['gates']), (90000, 'tokens', []))
+        self.assertEqual((lead['budget_tokens'], lead.get('budget_counts', 'tokens'), lead.get('gates', [])), (90000, 'tokens', []))
         self.assertIn('tokens_used', lead)
         for kept_out in ('instructions', 'compaction_instructions', 'bot_id', 'head', 'declared_digest'):
             self.assertNotIn(kept_out, lead)

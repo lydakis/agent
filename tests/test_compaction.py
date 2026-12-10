@@ -934,7 +934,7 @@ class AnthropicThinkingBindingTests(ModelFixture):
         self.model.report_drops = 2
         self.turn(client, 'Bob', 1, 'dropped')
         drops = [m for m in client.saved if m.get('event') == 'thinking_dropped']
-        self.assertEqual([(m['bot'], m['count'], m['durable']) for m in drops], [('Bob', 2, False)])
+        self.assertEqual([(m['bot'], m['count'], 'cursor' in m) for m in drops], [('Bob', 2, False)])
 
 
 @skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires release binary')

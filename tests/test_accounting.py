@@ -104,10 +104,10 @@ class AccountingTests(ModelFixture):
                       if e['event'] == 'turn_finished'][0]['data']['checkpoint']
         fork = client.request('fork', source='Bob', checkpoint=checkpoint, bot='Fork', budget_tokens=500,
                               budget_counts='work')['result']
-        self.assertEqual((fork['budget_tokens'], fork['budget_counts'], fork['tokens_used'], fork['work_tokens']),
+        self.assertEqual((fork['budget_tokens'], fork['budget_counts'], fork.get('tokens_used', 0), fork.get('work_tokens', 0)),
                          (500, 'work', 0, 0))
         free = client.request('fork', source='Bob', checkpoint=checkpoint, bot='Free')['result']
-        self.assertEqual((free['budget_tokens'], free['budget_counts']), (None, 'tokens'))
+        self.assertEqual((free.get('budget_tokens'), free.get('budget_counts', 'tokens')), (None, 'tokens'))
         # A resumed task reloads the durable work rather than resetting it:
         # the call after its wait is its last.
         client.request('create', bot='Parked', workspace=str(self.path), budget_tokens=110,
@@ -144,7 +144,7 @@ class AccountingTests(ModelFixture):
             end = client.finished(turn)['data']
             self.assertEqual((end['status'], end.get('limit')), ('completed', None))
         listing = client.request('turns', bot='Bob')['result']['turns']
-        self.assertEqual([t['budget_tokens'] for t in listing], [110, None, 220])
+        self.assertEqual([t.get('budget_tokens') for t in listing], [110, None, 220])
         self.assertEqual([t['model_rounds'] for t in listing], [2, 2, 2])
         work = [t['work_tokens'] for t in listing]
         self.assertEqual(work[0], bot['work_tokens'])
@@ -196,7 +196,7 @@ class AccountingTests(ModelFixture):
         end = client.finished(counted)['data']
         self.assertEqual((end['status'], end.get('limit')), ('completed', 'turn_budget'))
         row = client.request('turns', bot='Elder', after=counted - 1, limit=1)['result']['turns'][0]
-        self.assertEqual(row['budget_counts'], 'tokens')
+        self.assertEqual(row.get('budget_counts', 'tokens'), 'tokens')
 
     def test_cache_hits_are_recorded_per_turn_per_bot_and_per_daemon(self):
         client = self.client()
@@ -206,8 +206,8 @@ class AccountingTests(ModelFixture):
         warm = client.request('submit', bot='Bob', request_id='2', prompt='cached:again')['result']['message']
         client.finished(warm)
         turns = {t['turn']: t for t in client.request('turns', bot='Bob', after=0)['result']['turns']}
-        self.assertEqual((turns[cold]['cached_input_tokens'], turns[cold]['cache_hit']), (0, 0.0))
-        self.assertEqual((turns[warm]['cached_input_tokens'], turns[warm]['cache_hit']), (40, 0.4))
+        self.assertEqual((turns[cold]['cached_input_tokens'], turns[cold].get('cache_hit', 0.0)), (0, 0.0))
+        self.assertEqual((turns[warm]['cached_input_tokens'], turns[warm].get('cache_hit', 0.0)), (40, 0.4))
         bot = client.request('inspect', bot='Bob')['result']
         self.assertEqual((bot['input_tokens'], bot['cached_input_tokens'], bot['cache_hit']), (200, 40, 0.2))
         listed = client.request('bots')['result']['bots'][0]
@@ -287,7 +287,7 @@ class AccountingTests(ModelFixture):
         turn = client.request('submit', bot='Bob', request_id='1', prompt='cached:reused-call')['result']['message']
         end = client.finished(turn)['data']
         # The second round reuses the first round's call id.
-        self.assertEqual((end['error'], end['detail']), ('invalid_tool_call_id', None))
+        self.assertEqual((end['error'], end.get('detail')), ('invalid_tool_call_id', None))
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
         self.assertEqual(next(e['data'] for e in events if e['event'] == 'turn_finished'), end)
         row = client.request('turns', bot='Bob')['result']['turns'][0]

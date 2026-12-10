@@ -4753,11 +4753,10 @@ fn a_bot_whose_trailer_names_the_time_reads_when_each_message_was_sent() {
         db.inspect("Dan").unwrap().settings.resolved()["trailer"],
         json!(["time"])
     );
-    // The default names the sender alone.
-    assert_eq!(
-        db.inspect("Bob").unwrap().settings.resolved()["trailer"],
-        json!(["sender"])
-    );
+    // The default names the sender alone and is omitted from resolved settings.
+    let bob_settings = db.inspect("Bob").unwrap().settings;
+    assert_eq!(json!(bob_settings.trailer()), json!(["sender"]));
+    assert!(bob_settings.resolved().get("trailer").is_none());
 }
 
 /// Words a client says were spoken read as a transcript on their line, on
@@ -5067,9 +5066,9 @@ fn prompts_name_who_wrote_each_and_what_the_turn_ran() {
     assert_eq!(
         read["calls"],
         json!([{"call_id":"c1","name":"shell","arguments":"{\"command\":\"false\"}",
-                "arguments_truncated":false,"done":true,"failed":true},
+                "done":true,"failed":true},
             {"call_id":"c2","name":"shell","arguments":"{\"command\":\"sleep 5\"}",
-                "arguments_truncated":false,"done":false}])
+                "done":false}])
     );
     assert_eq!(
         (&read["workspace"], &read["earlier"], &read["more"]),
@@ -5832,9 +5831,10 @@ fn schema_44_turns_report_no_summary_time_and_count_it_after() {
         .older("ALTER TABLE turns DROP COLUMN summary_ms; PRAGMA user_version=44;")
         .unwrap();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
-    assert_eq!(
-        db.turns("Bob", 0, None, 10, false).unwrap()["turns"][0]["summary_ms"],
-        0
+    assert!(
+        db.turns("Bob", 0, None, 10, false).unwrap()["turns"][0]
+            .get("summary_ms")
+            .is_none()
     );
     db.note_pacing(turn, 0, 0, 1200).unwrap();
     db.note_pacing(turn, 0, 0, 300).unwrap();
@@ -6050,15 +6050,10 @@ fn a_bot_keeps_its_settings_and_a_fork_copies_them() {
         )
         .unwrap();
     assert_eq!(bob.settings, settings);
-    // Clients read every setting as it applies, defaults included.
+    // Clients read only non-default settings as they apply.
     assert_eq!(
         serde_json::to_value(&bob).unwrap()["settings"],
-        json!({"context_bytes":4096,"context_items":4096,"note_turns":48,"compact_at":75,
-            "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"usable_window_percent":95,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
-            "cache_ttl":"1h","speed":"fast","sandbox":null,"writable":[],"network":false,"outputs":null,"trailer":["sender"],
-            "quiet_background":false,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
-            "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"long_context":{},
-            "namespace":null})
+        json!({"context_bytes":4096,"keep_turns":1,"cache_ttl":"1h","speed":"fast"})
     );
     // Retention follows the bot's own setting.
     for n in 1..=3 {
@@ -7732,11 +7727,12 @@ fn retention_keeps_every_attached_message_that_waits() {
 #[test]
 fn bot_pages_obey_byte_budget_without_loading_instructions() {
     let mut db = db();
-    let workspace = format!("/{}", "x".repeat(4000));
+    let pad = "x".repeat(4000);
     let instructions = "i".repeat(65536);
     for n in 0..140 {
         let mut config = binding();
         config.instructions = &instructions;
+        let workspace = format!("/{n:03}-{pad}");
         db.create(&format!("bot-{n:03}"), Some(&workspace), config)
             .unwrap();
     }
@@ -7764,8 +7760,9 @@ fn bot_pages_obey_byte_budget_without_loading_instructions() {
 #[test]
 fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
     let mut db = db();
-    let workspace = format!("/{}", "x".repeat(4000));
+    let pad = "x".repeat(4000);
     for n in 0..140 {
+        let workspace = format!("/{n:03}-{pad}");
         db.create(&format!("bot-{n:03}"), Some(&workspace), binding())
             .unwrap();
     }
@@ -9382,10 +9379,8 @@ fn a_bot_is_made_no_deeper_below_the_start_of_its_line_than_the_bound() {
     };
     // No creator starts a line; each bot another makes is one below it.
     let (lead, event) = db.create("Lead", Some("/synthetic"), binding()).unwrap();
-    assert_eq!(
-        (lead.depth, &event.unwrap()["data"]["depth"]),
-        (0, &json!(0))
-    );
+    assert_eq!(lead.depth, 0);
+    assert!(event.unwrap()["data"].get("depth").is_none());
     let (task, _) = db
         .create("Task", Some("/synthetic"), by("Lead", &lead))
         .unwrap();
@@ -24040,7 +24035,7 @@ fn a_bot_carries_its_whole_status_through_every_transition() {
     assert_eq!(
         bob["last"],
         json!({"turn":first,"status":"completed","started_ms":started,
-            "finished_ms":view["finished_ms"],"error":null})
+            "finished_ms":view["finished_ms"]})
     );
     // Held at its start: held, and on what, as the turn's view says.
     let second = db

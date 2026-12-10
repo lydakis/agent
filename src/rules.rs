@@ -37,7 +37,13 @@ impl Ruling {
             Ok(Self::Allow) => serde_json::json!({"decision": "allow"}),
             Ok(Self::Prompt(why)) => serde_json::json!({"decision": "prompt", "why": why}),
             Ok(Self::Forbidden(why)) => serde_json::json!({"decision": "forbidden", "why": why}),
-            Err(error) => serde_json::json!({"error": error.code, "detail": error.detail}),
+            Err(error) => {
+                let mut body = serde_json::json!({"error": error.code});
+                if let Some(detail) = &error.detail {
+                    body["detail"] = serde_json::json!(detail);
+                }
+                body
+            }
         };
         Some(value.to_string())
     }

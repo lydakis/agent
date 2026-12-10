@@ -79,7 +79,9 @@ fn report(error: &Error) {
     }
     let mut report = serde_json::Map::new();
     report.insert("error".into(), error.code.clone().into());
-    report.insert("detail".into(), error.detail.clone().into());
+    if let Some(detail) = &error.detail {
+        report.insert("detail".into(), detail.clone().into());
+    }
     if let Some(facts) = &error.facts {
         report.extend(facts.iter().map(|(k, v)| (k.clone(), v.clone())));
     }

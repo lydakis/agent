@@ -288,7 +288,7 @@ class DaemonTests(ModelFixture):
                                 effort='high', approve=['echo'], approver='auto')['result']
         self.assertEqual(answer['changed'], ['gates', 'model', 'instructions'])
         told = watcher.receive(lambda e: e.get('event') == 'configured')
-        self.assertEqual((told['bot'], told['changed'], told['durable']), ('Ann', answer['changed'], False))
+        self.assertEqual((told['bot'], told['changed'], 'cursor' in told), ('Ann', answer['changed'], False))
         ann = client.request('inspect', bot='Ann')['result']
         self.assertEqual((ann['model'], ann['effort'], ann['instructions']), ('other', 'high', 'new'))
         self.assertEqual([g['tag'] for g in ann['gates']], ['auto'])
@@ -308,7 +308,7 @@ class DaemonTests(ModelFixture):
         # replaces it: the person overriding decides.
         self.assertEqual([g['tag'] for g in client.request('inspect', bot='Bob')['result']['gates']], ['auto'])
         self.assertEqual(client.request('configure', bot='Bob', approve=[])['result']['changed'], ['gates'])
-        self.assertEqual(client.request('inspect', bot='Bob')['result']['gates'], [])
+        self.assertEqual(client.request('inspect', bot='Bob')['result'].get('gates', []), [])
 
     def test_configure_while_a_turn_runs_is_kept_and_taken_when_it_ends(self):
         self.model.release_headers = threading.Event()

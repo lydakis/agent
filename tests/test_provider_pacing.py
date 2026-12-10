@@ -166,7 +166,7 @@ class ProviderPacingTests(unittest.TestCase):
                 self.assertEqual(held['data']['blocked']['code'], 'provider_quota_exhausted')
                 self.assertGreaterEqual(held['data']['resume_at_ms'] - held['data']['blocked']['since_ms'], 60_000)
                 row = client.request('turns', bot='A')['result']['turns'][0]
-                self.assertEqual((row['status'], row['retries'], row['model_rounds']), ('paced', 0, 0))
+                self.assertEqual((row['status'], row.get('retries', 0), row['model_rounds']), ('paced', 0, 0))
                 self.assertEqual(self.server.calls, 1)
                 listed = client.request('held')['result']['held']
                 self.assertEqual([(h['bot'], h['message'], h['started']) for h in listed], [('A', turn, True)])
@@ -191,7 +191,7 @@ class ProviderPacingTests(unittest.TestCase):
                                       and e.get('turn') == turn, timeout=30)
                 self.assertEqual(done['data']['error'], 'tool_round_limit')
                 row = client.request('turns', bot='A')['result']['turns'][0]
-                self.assertEqual((row['model_rounds'], row['input_tokens'], row['output_tokens'], row['retries']),
+                self.assertEqual((row['model_rounds'], row['input_tokens'], row['output_tokens'], row.get('retries', 0)),
                                  (200, 1000, 1000, retries))
                 self.assertEqual(self.server.calls, 200)
                 events, after = [], 0

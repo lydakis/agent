@@ -248,7 +248,7 @@ class ResponsesSocketTests(unittest.TestCase):
             (pool,) = stats['providers']['openai']['pools'].values()
             self.assertEqual(pool['requests_available'], 1)
             turns = client.request('turns', bot='Bob')['result']['turns']
-            self.assertEqual([t['retries'] for t in turns], [0, 0])
+            self.assertEqual([t.get('retries', 0) for t in turns], [0, 0])
 
 
 if __name__ == '__main__':

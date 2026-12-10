@@ -365,7 +365,7 @@ impl HubInner {
 /// What a serving session is told when its tag passes to another holder,
 /// its lease runs out, or it answers with a lease that ended.
 fn lost(tag: &str, lease: u64) -> Value {
-    json!({"event":"approvals_lost","tag":tag,"lease":lease,"durable":false})
+    json!({"event":"approvals_lost","tag":tag,"lease":lease})
 }
 impl Hub {
     /// Replay pages take `seats`, shared with the observation lane, so
@@ -562,7 +562,6 @@ impl Hub {
         let held = serving.lock().unwrap();
         for mut message in messages {
             message["lease"] = json!(lease);
-            message["durable"] = json!(false);
             if !held.feed.push(message) {
                 let (session, output) = (held.session, held.output.clone());
                 drop(held);
@@ -926,7 +925,7 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
             let widest = i64::MIN;
             let reserved = output
                 .reserve(&[
-                    json!({"event":"pruned","bot":bot,"before":widest,"durable":false}),
+                    json!({"event":"pruned","bot":bot,"before":widest}),
                     json!({"event":"follow_live","bot":bot,"cursor":widest}),
                 ])
                 .await;
@@ -951,7 +950,8 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
                     // empty page may have removed events past the cursor:
                     // the switch's own check is the one to report.
                     if let Some(before) = behind["pruned_before"].as_i64().or(page_pruned) {
-                        let notice_event = json!({"event":"pruned","bot":switch_bot,"before":before,"durable":false});
+                        let notice_event =
+                            json!({"event":"pruned","bot":switch_bot,"before":before});
                         if switch_output.send_in(&mut room, &notice_event).is_err() {
                             return Ok(Switch::Closed);
                         }
@@ -981,7 +981,7 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
         if let Some(before) = page.get("pruned_before").and_then(Value::as_i64) {
             // Retention removed events the follower asked for: say so once,
             // ahead of what remains, rather than replaying a silent gap.
-            let notice = json!({"event":"pruned","bot":bot,"before":before,"durable":false});
+            let notice = json!({"event":"pruned","bot":bot,"before":before});
             if output.send(notice).await.is_err() {
                 hub.unsubscribe(&bot, session);
                 return Ok(());

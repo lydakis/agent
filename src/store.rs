@@ -32,7 +32,7 @@ pub use db::{
     Resumed, Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable, Spend, Started, Step,
     StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer,
     Translation, TurnBudget, TurnOptions, Unproven, UsageQuery, Waiting, Wake, Window, Work,
-    cache_hit, glob, listed_command, share, unserved,
+    cache_hit, expand_bots_page, glob, listed_command, share, unserved,
 };
 
 type ReadJob = Box<dyn FnOnce(&Database) + Send>;

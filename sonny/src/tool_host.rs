@@ -595,7 +595,11 @@ fn configured(record: &Value, given: &Given<'_>) -> Option<serde_json::Map<Strin
         fields.insert("fallback".into(), Value::Null);
     }
     let trailer = json!(crate::stamp::trailer(given.config));
-    if record["settings"]["trailer"] != trailer {
+    let had_trailer = match &record["settings"]["trailer"] {
+        Value::Null => json!(["sender"]),
+        other => other.clone(),
+    };
+    if had_trailer != trailer {
         settings.insert("trailer".into(), trailer);
     }
     // The tiers and windows the person says models have, and the price

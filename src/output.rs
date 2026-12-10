@@ -270,7 +270,9 @@ impl Output {
                 let mut response = error.facts.map(|facts| *facts).unwrap_or_default();
                 response.insert("id".into(), id);
                 response.insert("error".into(), error.code.into());
-                response.insert("detail".into(), error.detail.map(bounded).into());
+                if let Some(detail) = error.detail {
+                    response.insert("detail".into(), bounded(detail).into());
+                }
                 Value::Object(response)
             }
         }

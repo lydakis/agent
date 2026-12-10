@@ -1282,7 +1282,7 @@ class AnthropicRuntimeTests(unittest.TestCase):
         client.request('create', bot='Bob', workspace=str(path), effort='low',
                        settings={'speeds': {'anthropic/synthetic-claude': ['fast']}})
         record = client.request('inspect', bot='Bob')['result']
-        self.assertEqual(record['settings']['speed'], 'standard')
+        self.assertEqual(record['settings'].get('speed', 'standard'), 'standard')
         self.assertEqual(record['settings']['speeds'], {'anthropic/synthetic-claude': ['fast']})
         def served(request_id):
             turn = client.request('submit', bot='Bob', request_id=request_id, prompt='hello')['result']['message']
@@ -1455,7 +1455,7 @@ class AnthropicRuntimeTests(unittest.TestCase):
         # Taken away, the daemon's list again.
         client.request('configure', bot='Bob', settings={'speeds': None})
         self.assertIsNone(served('s4'))
-        self.assertEqual(client.request('inspect', bot='Bob')['result']['settings']['speeds'], {})
+        self.assertEqual(client.request('inspect', bot='Bob')['result']['settings'].get('speeds', {}), {})
         # A wrong table is refused, the bot's kept.
         for wrong in ({'synthetic-claude': ['fast']}, {'anthropic/x': ['standard']}, {'anthropic/x': 'fast'}):
             error = client.request('configure', bot='Bob', settings={'speeds': wrong})['error']
@@ -2665,7 +2665,7 @@ class RuntimeTests(ModelFixture):
         # It goes on from where it stopped, and the time down is not pacing.
         self.model.requests.get(timeout=3)
         view = restarted.request('wait', handles=[handle], timeout_ms=0)['result']['results'][handle]
-        self.assertEqual((view['status'], view['paced_ms']), ('running', 0))
+        self.assertEqual((view['status'], view.get('paced_ms', 0)), ('running', 0))
         replay = restarted.request('events', bot='Bob', after=0, limit=256)['result']['events']
         self.assertFalse(any(e['event'] == 'turn_finished' for e in replay))
 
@@ -2695,7 +2695,7 @@ class RuntimeTests(ModelFixture):
         self.addCleanup(lambda: restarted.close(kill=True))
         handle = f'Bob/{turn}'
         done = restarted.request('wait', handles=[handle], timeout_ms=10_000)['result']['results'][handle]
-        self.assertEqual((done['status'], done['paced_ms']), ('completed', 0))
+        self.assertEqual((done['status'], done.get('paced_ms', 0)), ('completed', 0))
         request = self.model.requests.get(timeout=3)
         outputs = {i['call_id']: json.loads(i['output']) for i in request['input']
                    if i.get('type') == 'function_call_output'}
@@ -3594,7 +3594,7 @@ class RuntimeTests(ModelFixture):
         create('Lead')
         create('Task', 'Lead')
         create('Helper', 'Task')
-        self.assertEqual([made[name]['depth'] for name in ('Lead', 'Task', 'Helper')], [0, 1, 2])
+        self.assertEqual([made[name].get('depth', 0) for name in ('Lead', 'Task', 'Helper')], [0, 1, 2])
         refused = create('Deeper', 'Helper')
         self.assertEqual((refused['error'], refused['depth'], refused['max_depth']), ('depth_limit', 3, 2))
         # A bot at the bound can't fork its way back up.
@@ -3607,9 +3607,9 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(copy['depth'], 2)
         # A client outside any sandbox may start a line anywhere.
         fresh = create('Fresh', 'Helper', starts_line=True)['result']
-        self.assertEqual((fresh['depth'], fresh['created_by']), (0, 'Helper'))
+        self.assertEqual((fresh.get('depth', 0), fresh['created_by']), (0, 'Helper'))
         self.assertEqual(create('Below', 'Fresh')['result']['depth'], 1)
-        listed = {bot['name']: bot['depth'] for bot in client.request('bots')['result']['bots']}
+        listed = {bot['name']: bot.get('depth', 0) for bot in client.request('bots')['result']['bots']}
         self.assertEqual(listed, {'Lead': 0, 'Task': 1, 'Helper': 2, 'Copy': 2, 'Fresh': 0, 'Below': 1})
         # Without the flag, no bound.
         client.close()
@@ -4661,7 +4661,7 @@ class RuntimeTests(ModelFixture):
         data, retries = run('hello')
         self.assertEqual((data['status'], retries), ('completed', []))
         held = client.request('turns', bot='Bob')['result']['turns'][-1]
-        self.assertEqual(held['retries'], 0)
+        self.assertEqual(held.get('retries', 0), 0)
         self.assertGreater(held['paced_ms'], 0)
         self.assertGreaterEqual(arrived['hello', 1] - arrived['paced:1', 1], .3)
         # A reply the model's own cap cut short is not retried: it is

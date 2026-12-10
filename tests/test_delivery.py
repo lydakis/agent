@@ -145,7 +145,7 @@ class DeliveryTests(ModelFixture):
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(.02)
                 self.assertEqual((record['provider'], record['model'], record.get('effort'),
-                                  record['settings']['speed']), kept)
+                                  record['settings'].get('speed', 'standard')), kept)
 
     def test_inherited_steers_validate_the_active_model_and_recheck_before_start(self):
         import threading

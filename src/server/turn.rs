@@ -3276,7 +3276,10 @@ impl Turn {
         if !follows {
             self.failed.fetch_add(1, Relaxed);
         }
-        let mut data = json!({"error":error.code,"detail":error.detail});
+        let mut data = json!({"error":error.code});
+        if let Some(detail) = &error.detail {
+            data["detail"] = json!(detail);
+        }
         if let (Some(data), Some(facts)) = (data.as_object_mut(), error.facts.as_deref()) {
             for (key, value) in facts {
                 data.entry(key.clone()).or_insert_with(|| value.clone());
@@ -4842,7 +4845,7 @@ impl Turn {
                     .live(
                         &self.bot,
                         json!({"event":"instance_changed","bot":self.bot,"turn":turn,
-                            "durable":false,"from":moved.from,"to":moved.to,"error":moved.error}),
+                            "from":moved.from,"to":moved.to,"error":moved.error}),
                     )
                     .await?;
             }
@@ -4899,56 +4902,72 @@ impl Turn {
             };
             let sent = agent_runtime::provider::Sent::default();
             let call = provider.complete_accounted(
-                    ModelRequest {
-                        model,
-                        instructions,
-                        reasoning: own.or(record.effort.as_deref()),
-                        tools,
-                        allow_tool_calls: tool_calls && !matches!(body, Body::Span(..)),
-                        // The turn's own reply; a summary is free text.
-                        output_schema: record.output_schema.as_deref().filter(|_| !summary),
-                        // A summary offers it too, so its request reads
-                        // the cache the bot's calls write.
-                        web_search: searches(record),
-                        fallback_credit: fallback.as_ref().and_then(|to| to.credit.as_deref()),
-                        effort_marks: !marks.is_empty(),
-                        // The turn's own call parks it on a full ramp, to
-                        // be woken when a place frees; one beside it waits.
-                        asker: match accounting.beside {
-                            true => Asker::Beside,
-                            false => Asker::Turn(self.bot.as_str(), self.turn, attempt),
-                        },
-                        cache_key: Some(&cache_key),
-                        items,
-                        // A summary beside the turn's call keeps off the
-                        // bot's connection, which that call holds.
-                        chain: (!accounting.beside)
-                            .then(|| self.chain(body, strip, reasoning.as_deref(), &marks)),
-                        // A summary of its own goes off the turn's route; a
-                        // copy follows it to the server that holds its cache.
-                        route: (!matches!(body, Body::Span(..))).then_some(&accounting.route),
-                        sent: Some(&sent),
+                ModelRequest {
+                    model,
+                    instructions,
+                    reasoning: own.or(record.effort.as_deref()),
+                    tools,
+                    allow_tool_calls: tool_calls && !matches!(body, Body::Span(..)),
+                    // The turn's own reply; a summary is free text.
+                    output_schema: record.output_schema.as_deref().filter(|_| !summary),
+                    // A summary offers it too, so its request reads
+                    // the cache the bot's calls write.
+                    web_search: searches(record),
+                    fallback_credit: fallback.as_ref().and_then(|to| to.credit.as_deref()),
+                    effort_marks: !marks.is_empty(),
+                    // The turn's own call parks it on a full ramp, to
+                    // be woken when a place frees; one beside it waits.
+                    asker: match accounting.beside {
+                        true => Asker::Beside,
+                        false => Asker::Turn(self.bot.as_str(), self.turn, attempt),
                     },
-                    |delta| {
-                        let (kind, index, text) = match delta {
-                            Delta::Text(index, text) => (if summary { "compaction_text_delta" } else { "text_delta" }, index, text),
-                            Delta::Thinking(index, text) => (if summary { "compaction_thinking_delta" } else { "thinking_delta" }, index, text),
-                        };
-                        let item = after + index as u64 + 1;
-                        async move {
-                            for text in pieces(&text, DELTA_PIECE) {
-                                self.hub
-                                    .live(
-                                        &self.bot,
-                                        json!({"event":kind,"bot":self.bot,"turn":turn,"durable":false,"item":item,"text":text}),
-                                    )
-                                    .await?;
-                            }
-                            Ok(())
+                    cache_key: Some(&cache_key),
+                    items,
+                    // A summary beside the turn's call keeps off the
+                    // bot's connection, which that call holds.
+                    chain: (!accounting.beside)
+                        .then(|| self.chain(body, strip, reasoning.as_deref(), &marks)),
+                    // A summary of its own goes off the turn's route; a
+                    // copy follows it to the server that holds its cache.
+                    route: (!matches!(body, Body::Span(..))).then_some(&accounting.route),
+                    sent: Some(&sent),
+                },
+                |delta| {
+                    let (kind, index, text) = match delta {
+                        Delta::Text(index, text) => (
+                            if summary {
+                                "compaction_text_delta"
+                            } else {
+                                "text_delta"
+                            },
+                            index,
+                            text,
+                        ),
+                        Delta::Thinking(index, text) => (
+                            if summary {
+                                "compaction_thinking_delta"
+                            } else {
+                                "thinking_delta"
+                            },
+                            index,
+                            text,
+                        ),
+                    };
+                    let item = after + index as u64 + 1;
+                    async move {
+                        for text in pieces(&text, DELTA_PIECE) {
+                            self.hub
+                                .live(
+                                    &self.bot,
+                                    json!({"event":kind,"bot":self.bot,"turn":turn,"item":item,"text":text}),
+                                )
+                                .await?;
                         }
-                    },
-                    &mut accounting.report,
-                );
+                        Ok(())
+                    }
+                },
+                &mut accounting.report,
+            );
             // A summary the output cap cut is no summary: it fails as
             // before, its usage spent as a failed call's.
             let result = call
@@ -4997,7 +5016,7 @@ impl Turn {
                             .live(
                                 &self.bot,
                                 json!({"event":"model_fallback","bot":self.bot,"turn":turn,
-                                    "durable":false,"from":from,"to":to}),
+                                    "from":from,"to":to}),
                             )
                             .await?;
                     }
@@ -5023,7 +5042,7 @@ impl Turn {
                             .live(
                                 &self.bot,
                                 json!({"event":"thinking_dropped","bot":self.bot,"turn":turn,
-                                    "durable":false,"count":completion.thinking_dropped}),
+                                    "count":completion.thinking_dropped}),
                             )
                             .await?;
                     }
@@ -5195,8 +5214,11 @@ impl Turn {
             // Sent again at once, without the thinking or on the fallback
             // model, within the same attempt and time limits as any retry.
             if resend && capped.is_none() && attempt < cap && spent < RETRY_BUDGET {
-                let mut data = json!({"attempt":attempt,"error":error.code,"detail":error.detail,
+                let mut data = json!({"attempt":attempt,"error":error.code,
                     "delay_ms":0,"parked":false});
+                if let Some(detail) = &error.detail {
+                    data["detail"] = json!(detail);
+                }
                 if let (Some(data), Value::Object(retry)) = (data.as_object_mut(), retry) {
                     data.extend(retry);
                 }
@@ -5282,11 +5304,12 @@ impl Turn {
             // are not this turn's to sleep through with a live task and an
             // active slot. The backoff still counts toward the call's budget.
             let park = pool.or((delay >= BACKOFF_PARK).then_some(delay));
-            self.retried(
-                json!({"attempt":attempt,"error":error.code,"detail":error.detail,
-                "delay_ms":delay.as_millis() as u64,"parked":park.is_some()}),
-            )
-            .await?;
+            let mut retried_data = json!({"attempt":attempt,"error":error.code,
+                "delay_ms":delay.as_millis() as u64,"parked":park.is_some()});
+            if let Some(detail) = &error.detail {
+                retried_data["detail"] = json!(detail);
+            }
+            self.retried(retried_data).await?;
             if let Some(block) = park {
                 let backoff = if pool.is_some() {
                     std::time::Duration::ZERO
@@ -5366,7 +5389,7 @@ impl Turn {
             .live(
                 &self.bot,
                 json!({"event":"tool_calls_withheld","bot":self.bot,"turn":turn,
-                    "durable":false,"reason":reason}),
+                    "reason":reason}),
             )
             .await
     }
@@ -6893,9 +6916,10 @@ impl AgentCall<'_> {
                 limit,
             } => {
                 let name = name.or_else(|| self.namespace_agents());
-                let page = request(json!({"op":"bots","name":name,"active":running,
+                let mut page = request(json!({"op":"bots","name":name,"active":running,
                     "open":!closed,"limit":limit,"after":after.as_str()}))
                 .await?;
+                agent_runtime::store::expand_bots_page(&mut page);
                 let bots: Vec<Value> = (page["bots"].as_array().into_iter().flatten())
                     .map(agent_row)
                     .collect();

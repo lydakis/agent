@@ -356,7 +356,7 @@ class WaitTests(ModelFixture):
         outcome = client.request('wait', handles=[turn['handle']])['result']['results'][turn['handle']]
         self.assertEqual((outcome['status'], outcome['text']), ('completed', 'reply:hello'))
         # A client's result is the whole turn view: identity, usage and timing.
-        self.assertEqual((outcome['handle'], outcome['request_id'], outcome['waiting_on']),
+        self.assertEqual((outcome['handle'], outcome['request_id'], outcome.get('waiting_on')),
                          (turn['handle'], turn['request_id'], None))
         self.assertGreater(outcome['input_tokens'], 0)
         self.assertGreaterEqual(outcome['finished_ms'], outcome['started_ms'])
@@ -498,7 +498,7 @@ class WaitTests(ModelFixture):
         polled = client.request('wait', handles=[handle, alice['handle']], timeout_ms=0)['result']['results']
         self.assertEqual((polled[handle]['pending'], polled[handle]['status'], polled[handle]['waiting_on']['handles']),
                          (True, 'waiting', [alice['handle']]))
-        self.assertEqual((polled[alice['handle']]['status'], polled[alice['handle']]['waiting_on']), ('running', None))
+        self.assertEqual((polled[alice['handle']]['status'], polled[alice['handle']].get('waiting_on')), ('running', None))
         self.assertEqual(client.request('interrupt', bot='Carol', turn=carol + 1)['error'], 'turn_not_found')
         self.assertEqual(client.request('interrupt', bot='Carol', turn=carol)['result']['status'], 'interrupted')
         self.assertEqual(client.finished(carol)['data']['status'], 'interrupted')

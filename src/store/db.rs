@@ -96,9 +96,12 @@ pub enum ArtifactLines {
 pub struct Ended {
     pub turn: i64,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub started_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_ms: Option<i64>,
     /// The code it failed or was interrupted with, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 /// A bot's declared tools as its record shows them: the list, and the
@@ -195,19 +198,29 @@ impl Plan {
         matches!(self.ruling, Ok(Ruling::Allow | Ruling::Forbidden(_)))
     }
 }
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct Bot {
     pub name: String,
     /// Store-wide identity, never reused after deletion. A name can be
     /// recycled; a retry that carries the id cannot land on the new holder.
     pub bot_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<i64>,
     /// Lifetime cap, in tokens of what `budget_counts` names; checked
     /// before each model call.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Counts::is_default")]
     pub budget_counts: Counts,
     /// Input plus output tokens the provider counted: its usage, for
     /// reporting and cost, and what a budget counts by default.
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub tokens_used: u64,
     /// The work its calls did (see [`Work`]), which a budget counts when
     /// it names it.
@@ -228,24 +241,33 @@ pub struct Bot {
     /// Input tokens sent and, of those, the ones the provider served from
     /// its prompt cache. Their ratio is what the context window's hysteresis
     /// exists to keep high.
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub input_tokens: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub cached_input_tokens: u64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
     pub cache_hit: f64,
     /// Default directory for submissions that name none; a bot need not have one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub running_turn: Option<i64>,
     /// When its running turn started; `None` while none runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub started_ms: Option<i64>,
     /// What its turn waits on while the bot is `waiting`, `paced` or
     /// `held`: what that turn's own `waiting_on` says. `None` otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<Box<serde_json::value::RawValue>>,
     /// Its newest turn that ended having run, or failed before it started.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last: Option<Ended>,
     pub provider: String,
     pub family: String,
     pub model: String,
     pub instructions: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// The tools this bot is shown, chosen at creation and kept with it.
     pub tools: Vec<String>,
@@ -285,26 +307,34 @@ pub struct Bot {
     /// The bot whose client created or forked this one, as that client
     /// declared it (the CLI takes it from `AGENT_BOT`). Bots are peers;
     /// this is lineage for people, not authority.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
     /// The creator's captured identity, validated by the store. A later bot
     /// reusing the name is not mistaken for it. `None` for a root bot.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by_id: Option<i64>,
     /// Generations below the bot that starts its line: 0 for one made with
     /// no creator or made to start a line, its creator's and one for any
     /// other, and its source's for a fork its source made.
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub depth: u64,
     /// The node of the bot's current compaction, if any, and the client's
     /// compaction instructions and summarizer model; without instructions
     /// the bot never compacts.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_model: Option<String>,
     /// The node of the bot's current elision version, if any: tool results
     /// through its floor go to the model as stubs.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub elision: Option<i64>,
     /// The bot whose provider prompt cache this one shares: a fork with its
     /// source's instructions starts from the source's cached prefix. `None`
     /// is the bot's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_bot: Option<i64>,
     /// Anthropic thinking replay: a fingerprint of the context in front of
     /// the window at the last request, the nodes whose thinking was bound
@@ -319,10 +349,12 @@ pub struct Bot {
     /// The model, as `provider/model` in the bot's family, that answers a
     /// request a safety classifier declined, that request alone, instead of
     /// the turn failing. The client's choice at creation; forks inherit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
     /// Tools whose calls wait for a verdict, per approver tag. Fixed at
     /// creation, except a root bot's through `configure`: a bot keeps every
     /// gate it descends from.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gates: Vec<Gate>,
     /// The denials each gate tag has given this bot's calls, kept by the
     /// daemon so an approver that restarts or takes over counts on.
@@ -339,6 +371,7 @@ pub struct Bot {
     #[serde(skip)]
     pub sent: Option<(u64, u64)>,
     /// A client asked for a summary before the bot's next model call.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub compaction_requested: bool,
     /// A `configure` accepted while a turn ran, which the daemon takes
     /// when the turn ends, before the bot's next turn: the fields given,
@@ -985,33 +1018,119 @@ impl Settings {
         }
         Ok(())
     }
-    /// Every setting as it applies, defaults included, for clients; a
-    /// lifetime never set is null.
+    /// Every non-default setting as it applies, for clients.
     pub fn resolved(&self) -> Value {
-        json!({"context_bytes":self.context_bytes(),"context_items":self.context_items(),
-            "note_turns":self.note_turns(),"compact_at":self.compact_at(),
-            "compact_keep":self.compact_keep(),"compact_tokens":self.compact_tokens,
-            "post_turn_compact_percent":self.post_turn_compact_percent
-                .unwrap_or(POST_TURN_COMPACT_PERCENT),
-            "usable_window_percent":self.usable_window_percent(),
-            "keep_turns":self.keep_turns,"max_rounds":self.max_rounds,
-            "max_drops":self.max_drops(),
-            // Null when never set: the daemon's own limit applies.
-            "max_restarts":self.max_restarts,
-            "approval_hold_ms":self.approval_hold_ms(),"max_output_tokens":self.max_output_tokens,
-            // Null when never set (five minutes), so a client's default can
-            // tell it from five minutes someone chose.
-            "cache_ttl":self.cache_ttl,
-            "speed":self.speed().map_or("standard", crate::provider::Speed::name),
-            "sandbox":self.sandbox,"writable":self.writable,"network":self.network,
-            "outputs":self.outputs,
-            "trailer":self.trailer(),"quiet_background":self.quiet_background,
-            "hold_ms":self.hold_ms(),
-            "unix_sockets":self.unix_sockets,"domains":self.domains,
-            "rules":self.rules,"env":self.env,"approval_policy":self.approval_policy,
-            "steps_only":self.steps_only,"speeds":self.speeds,
-            "context_windows":self.context_windows,"long_context":self.long_context,
-            "namespace":self.namespace})
+        let mut map = serde_json::Map::new();
+        let default = Settings::default();
+        if self.context_bytes() != default.context_bytes() {
+            map.insert("context_bytes".into(), json!(self.context_bytes()));
+        }
+        if self.context_items() != default.context_items() {
+            map.insert("context_items".into(), json!(self.context_items()));
+        }
+        if self.note_turns() != default.note_turns() {
+            map.insert("note_turns".into(), json!(self.note_turns()));
+        }
+        if self.compact_at() != default.compact_at() {
+            map.insert("compact_at".into(), json!(self.compact_at()));
+        }
+        if self.compact_keep() != default.compact_keep() {
+            map.insert("compact_keep".into(), json!(self.compact_keep()));
+        }
+        if let Some(v) = self.compact_tokens {
+            map.insert("compact_tokens".into(), json!(v));
+        }
+        let post_turn = self
+            .post_turn_compact_percent
+            .unwrap_or(POST_TURN_COMPACT_PERCENT);
+        if post_turn != POST_TURN_COMPACT_PERCENT {
+            map.insert("post_turn_compact_percent".into(), json!(post_turn));
+        }
+        if self.usable_window_percent() != default.usable_window_percent() {
+            map.insert(
+                "usable_window_percent".into(),
+                json!(self.usable_window_percent()),
+            );
+        }
+        if let Some(v) = self.keep_turns {
+            map.insert("keep_turns".into(), json!(v));
+        }
+        if let Some(v) = self.max_rounds {
+            map.insert("max_rounds".into(), json!(v));
+        }
+        if self.max_drops() != default.max_drops() {
+            map.insert("max_drops".into(), json!(self.max_drops()));
+        }
+        if let Some(v) = self.max_restarts {
+            map.insert("max_restarts".into(), json!(v));
+        }
+        if self.approval_hold_ms() != default.approval_hold_ms() {
+            map.insert("approval_hold_ms".into(), json!(self.approval_hold_ms()));
+        }
+        if let Some(v) = self.max_output_tokens {
+            map.insert("max_output_tokens".into(), json!(v));
+        }
+        if let Some(v) = self.cache_ttl {
+            map.insert("cache_ttl".into(), json!(v));
+        }
+        if let Some(speed) = self.speed() {
+            let name = speed.name();
+            if name != "standard" {
+                map.insert("speed".into(), json!(name));
+            }
+        }
+        if let Some(v) = self.sandbox {
+            map.insert("sandbox".into(), json!(v));
+        }
+        if !self.writable.is_empty() {
+            map.insert("writable".into(), json!(self.writable));
+        }
+        if self.network {
+            map.insert("network".into(), json!(true));
+        }
+        if let Some(ref v) = self.outputs {
+            map.insert("outputs".into(), json!(v));
+        }
+        if self.trailer() != TRAILER.as_slice() {
+            map.insert("trailer".into(), json!(self.trailer()));
+        }
+        if self.quiet_background {
+            map.insert("quiet_background".into(), json!(true));
+        }
+        if self.hold_ms() != default.hold_ms() {
+            map.insert("hold_ms".into(), json!(self.hold_ms()));
+        }
+        if !self.unix_sockets.is_empty() {
+            map.insert("unix_sockets".into(), json!(self.unix_sockets));
+        }
+        if !self.domains.is_empty() {
+            map.insert("domains".into(), json!(self.domains));
+        }
+        if let Some(ref v) = self.rules {
+            map.insert("rules".into(), json!(v));
+        }
+        if !self.env.is_empty() {
+            map.insert("env".into(), json!(self.env));
+        }
+        if let Some(v) = self.approval_policy {
+            map.insert("approval_policy".into(), json!(v));
+        }
+        if let Some(ref v) = self.steps_only {
+            map.insert("steps_only".into(), json!(v));
+        }
+        if !self.speeds.is_empty() {
+            map.insert("speeds".into(), json!(self.speeds));
+        }
+        if !self.context_windows.is_empty() {
+            map.insert("context_windows".into(), json!(self.context_windows));
+        }
+        if !self.long_context.is_empty() {
+            map.insert("long_context".into(), json!(self.long_context));
+        }
+        if let Some(ref v) = self.namespace {
+            map.insert("namespace".into(), json!(v));
+        }
+        Value::Object(map)
     }
     fn stored(&self) -> Result<Option<String>> {
         Ok((*self != Self::default())
@@ -1095,7 +1214,7 @@ fn resolved_settings<S: serde::Serializer>(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Work {
     /// The bot's work in all its turns.
-    #[serde(rename = "work_tokens")]
+    #[serde(rename = "work_tokens", skip_serializing_if = "is_zero_u64")]
     pub used: u64,
     /// The newest node its calls have read or written; `None` before any
     /// call, when all a call sends is new.
@@ -1173,6 +1292,9 @@ pub enum Counts {
     Work,
 }
 impl Counts {
+    fn is_default(&self) -> bool {
+        *self == Counts::Tokens
+    }
     pub fn as_str(self) -> &'static str {
         match self {
             Counts::Tokens => "tokens",
@@ -4091,12 +4213,27 @@ fn turn_view(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let mut view = json!({"bot":bot,"bot_id":r.get::<_, i64>(2)?,"message":turn,
         "turn":r.get::<_, Option<i64>>(26)?,
         "handle":format!("{bot}/{turn}"),"request_id":r.get::<_, String>(3)?,
-        "status":status,"waiting_on":waiting_on,
+        "status":status,
         "input_tokens":r.get::<_, i64>(5)?,"cached_input_tokens":r.get::<_, i64>(6)?,
         "output_tokens":r.get::<_, i64>(7)?,"work_tokens":r.get::<_, i64>(24)?,
-        "model_rounds":r.get::<_, i64>(8)?,
-        "retries":r.get::<_, i64>(9)?,"paced_ms":r.get::<_, i64>(10)?,
-        "started_ms":r.get::<_, Option<i64>>(11)?,"finished_ms":r.get::<_, Option<i64>>(12)?});
+        "model_rounds":r.get::<_, i64>(8)?});
+    if !waiting_on.is_null() {
+        view["waiting_on"] = waiting_on;
+    }
+    let retries: i64 = r.get(9)?;
+    if retries != 0 {
+        view["retries"] = json!(retries);
+    }
+    let paced_ms: i64 = r.get(10)?;
+    if paced_ms != 0 {
+        view["paced_ms"] = json!(paced_ms);
+    }
+    if let Some(started_ms) = r.get::<_, Option<i64>>(11)? {
+        view["started_ms"] = json!(started_ms);
+    }
+    if let Some(finished_ms) = r.get::<_, Option<i64>>(12)? {
+        view["finished_ms"] = json!(finished_ms);
+    }
     // A turn whose last call a limit sent without tool calls names that
     // limit, and keeps it only if it completes.
     if let Some(limit) = r.get::<_, Option<String>>(25)? {
@@ -4115,7 +4252,9 @@ fn turn_view(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         && let Some(view) = view.as_object_mut()
     {
         for (key, value) in failure {
-            view.entry(key).or_insert(value);
+            if !value.is_null() {
+                view.entry(key).or_insert(value);
+            }
         }
     }
     Ok(view)
@@ -4203,6 +4342,59 @@ pub fn cache_hit(cached: i64, input: i64) -> f64 {
         return 0.0;
     }
     ((cached.max(0) as f64 / input as f64) * 1000.0).round() / 1000.0
+}
+/// Expand page-level hoisted lookup tables (`workspaces`, `models`,
+/// `providers`, `tool_sets`) back onto each bot row in a `bots` reply.
+/// Handles both hoisted and already-expanded pages transparently.
+pub fn expand_bots_page(page: &mut Value) {
+    let Some(obj) = page.as_object_mut() else {
+        return;
+    };
+    let take_array = |obj: &mut serde_json::Map<String, Value>, key: &str| {
+        obj.remove(key).and_then(|v| match v {
+            Value::Array(a) => Some(a),
+            _ => None,
+        })
+    };
+    let workspaces = take_array(obj, "workspaces");
+    let models = take_array(obj, "models");
+    let providers = take_array(obj, "providers");
+    let tool_sets = take_array(obj, "tool_sets");
+    if workspaces.is_none() && models.is_none() && providers.is_none() && tool_sets.is_none() {
+        return;
+    }
+    let Some(Value::Array(bots)) = obj.get_mut("bots") else {
+        return;
+    };
+    for bot in bots {
+        let Some(row) = bot.as_object_mut() else {
+            continue;
+        };
+        if let Some(table) = &workspaces
+            && let Some(idx) = row.remove("workspace_i").and_then(|v| v.as_u64())
+            && let Some(val) = table.get(idx as usize)
+        {
+            row.insert("workspace".into(), val.clone());
+        }
+        if let Some(table) = &models
+            && let Some(idx) = row.remove("model_i").and_then(|v| v.as_u64())
+            && let Some(val) = table.get(idx as usize)
+        {
+            row.insert("model".into(), val.clone());
+        }
+        if let Some(table) = &providers
+            && let Some(idx) = row.remove("provider_i").and_then(|v| v.as_u64())
+            && let Some(val) = table.get(idx as usize)
+        {
+            row.insert("provider".into(), val.clone());
+        }
+        if let Some(table) = &tool_sets
+            && let Some(idx) = row.remove("tools_i").and_then(|v| v.as_u64())
+            && let Some(val) = table.get(idx as usize)
+        {
+            row.insert("tools".into(), val.clone());
+        }
+    }
 }
 /// Most gates one bot carries. Gates accumulate down a chain of forks and
 /// delegations, so the bound keeps every bot row, event, and request small.
@@ -4584,7 +4776,10 @@ fn conflict(name: &str, field: &str) -> Error {
 }
 /// Durable events and their live copies share one shape.
 fn entry(cursor: i64, bot: &str, turn: Option<i64>, kind: &str, data: Value) -> Value {
-    json!({"cursor":cursor,"bot":bot,"turn":turn,"event":kind,"data":data})
+    match turn {
+        Some(turn) => json!({"cursor":cursor,"bot":bot,"turn":turn,"event":kind,"data":data}),
+        None => json!({"cursor":cursor,"bot":bot,"event":kind,"data":data}),
+    }
 }
 /// An entry about a message: the message it names, and the turn that took
 /// it in once one did.
@@ -7508,30 +7703,177 @@ impl Database {
         let (mut taken, mut last) = (0, Value::Null);
         let mut bytes = 0;
         let mut more = false;
+        // Hoist repeated metadata across rows on a `bots` page into page-level
+        // lookup tables (omitted for `records`, which stays in-process).
+        let hoist = !records;
+        let mut workspaces: Vec<String> = Vec::new();
+        let mut workspace_idx: HashMap<String, usize> = HashMap::new();
+        let mut providers: Vec<String> = Vec::new();
+        let mut provider_idx: HashMap<String, usize> = HashMap::new();
+        let mut models: Vec<String> = Vec::new();
+        let mut model_idx: HashMap<String, usize> = HashMap::new();
+        let mut tool_sets: Vec<Vec<String>> = Vec::new();
+        let mut tool_set_idx: HashMap<String, usize> = HashMap::new();
+        let mut table_bytes: usize = 0;
         // Each list's names, read once a page: agents made alike share one.
         let mut lists: HashMap<String, Value> = HashMap::new();
         while let Some(r) = rows.next()? {
-            let bot = json!({"name":r.get::<_, String>(0)?,"bot_id":r.get::<_, i64>(14)?,
-                "head":r.get::<_, Option<i64>>(1)?,
-                "workspace":r.get::<_, Option<String>>(2)?,"status":r.get::<_, String>(3)?,
-                "running_turn":r.get::<_, Option<i64>>(4)?,
-                "started_ms":r.get::<_, Option<i64>>(24)?,"waiting_on":raw_json(r, 25)?,
-                "last":ended(r, 26)?,"provider":r.get::<_, String>(5)?,
-                "family":r.get::<_, String>(6)?,"model":r.get::<_, String>(7)?,
-                "effort":r.get::<_, Option<String>>(8)?,
-                "budget_tokens":r.get::<_, Option<i64>>(9)?,
-                "budget_counts":Counts::from_stored(r.get::<_, Option<String>>(22)?.as_deref()),
-                "tokens_used":r.get::<_, i64>(10)?,"work_tokens":r.get::<_, i64>(21)?,
-                "tools":split_tools(&r.get::<_, String>(11)?),
-                "input_tokens":r.get::<_, i64>(12)?,"cached_input_tokens":r.get::<_, i64>(13)?,
-                "cache_hit":cache_hit(r.get::<_, i64>(13)?, r.get::<_, i64>(12)?),
-                "created_by":r.get::<_, Option<String>>(15)?,
-                "created_by_id":r.get::<_, Option<i64>>(16)?,
-                "depth":r.get::<_, i64>(23)?,
-                "gates":r.get::<_, Option<String>>(17)?
-                    .map(|gates| serde_json::from_str::<Value>(&gates)).transpose()?
-                    .unwrap_or_else(|| json!([]))});
-            let mut bot = bot;
+            if taken == limit {
+                more = true;
+                break;
+            }
+            let (ws_n, prov_n, mod_n, ts_n, tb_before) = (
+                workspaces.len(),
+                providers.len(),
+                models.len(),
+                tool_sets.len(),
+                table_bytes,
+            );
+            let mut bot = json!({
+                "name": r.get::<_, String>(0)?,
+                "bot_id": r.get::<_, i64>(14)?,
+                "status": r.get::<_, String>(3)?,
+                "family": r.get::<_, String>(6)?,
+            });
+            if let Some(head) = r.get::<_, Option<i64>>(1)? {
+                bot["head"] = json!(head);
+            }
+            if let Some(workspace) = r.get::<_, Option<String>>(2)? {
+                if hoist {
+                    let idx = match workspace_idx.get(&workspace) {
+                        Some(&idx) => idx,
+                        None => {
+                            let idx = workspaces.len();
+                            table_bytes += crate::output::encoded_len(&workspace)?
+                                + 1
+                                + if workspaces.is_empty() { 16 } else { 0 };
+                            workspace_idx.insert(workspace.clone(), idx);
+                            workspaces.push(workspace);
+                            idx
+                        }
+                    };
+                    bot["workspace_i"] = json!(idx);
+                } else {
+                    bot["workspace"] = json!(workspace);
+                }
+            }
+            let provider: String = r.get(5)?;
+            if hoist {
+                let idx = match provider_idx.get(&provider) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = providers.len();
+                        table_bytes += crate::output::encoded_len(&provider)?
+                            + 1
+                            + if providers.is_empty() { 15 } else { 0 };
+                        provider_idx.insert(provider.clone(), idx);
+                        providers.push(provider);
+                        idx
+                    }
+                };
+                bot["provider_i"] = json!(idx);
+            } else {
+                bot["provider"] = json!(provider);
+            }
+            let model: String = r.get(7)?;
+            if hoist {
+                let idx = match model_idx.get(&model) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = models.len();
+                        table_bytes += crate::output::encoded_len(&model)?
+                            + 1
+                            + if models.is_empty() { 12 } else { 0 };
+                        model_idx.insert(model.clone(), idx);
+                        models.push(model);
+                        idx
+                    }
+                };
+                bot["model_i"] = json!(idx);
+            } else {
+                bot["model"] = json!(model);
+            }
+            let tools_raw: String = r.get(11)?;
+            if hoist {
+                let idx = match tool_set_idx.get(&tools_raw) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = tool_sets.len();
+                        let split = split_tools(&tools_raw);
+                        table_bytes += crate::output::encoded_len(&split)?
+                            + 1
+                            + if tool_sets.is_empty() { 15 } else { 0 };
+                        tool_set_idx.insert(tools_raw, idx);
+                        tool_sets.push(split);
+                        idx
+                    }
+                };
+                bot["tools_i"] = json!(idx);
+            } else {
+                bot["tools"] = json!(split_tools(&tools_raw));
+            }
+            if let Some(running_turn) = r.get::<_, Option<i64>>(4)? {
+                bot["running_turn"] = json!(running_turn);
+            }
+            if let Some(started_ms) = r.get::<_, Option<i64>>(24)? {
+                bot["started_ms"] = json!(started_ms);
+            }
+            if let Some(waiting_on) = raw_json(r, 25)?
+                && waiting_on.get() != "null"
+            {
+                bot["waiting_on"] = json!(waiting_on);
+            }
+            if let Some(last_ended) = ended(r, 26)? {
+                bot["last"] = json!(last_ended);
+            }
+            if let Some(effort) = r.get::<_, Option<String>>(8)? {
+                bot["effort"] = json!(effort);
+            }
+            if let Some(budget_tokens) = r.get::<_, Option<i64>>(9)? {
+                bot["budget_tokens"] = json!(budget_tokens);
+            }
+            let budget_counts = Counts::from_stored(r.get::<_, Option<String>>(22)?.as_deref());
+            if !budget_counts.is_default() {
+                bot["budget_counts"] = json!(budget_counts);
+            }
+            let tokens_used: i64 = r.get(10)?;
+            if tokens_used != 0 {
+                bot["tokens_used"] = json!(tokens_used);
+            }
+            let work_tokens: i64 = r.get(21)?;
+            if work_tokens != 0 {
+                bot["work_tokens"] = json!(work_tokens);
+            }
+            let input_tokens: i64 = r.get(12)?;
+            if input_tokens != 0 {
+                bot["input_tokens"] = json!(input_tokens);
+            }
+            let cached_input_tokens: i64 = r.get(13)?;
+            if cached_input_tokens != 0 {
+                bot["cached_input_tokens"] = json!(cached_input_tokens);
+            }
+            let hit = cache_hit(cached_input_tokens, input_tokens);
+            if hit != 0.0 {
+                bot["cache_hit"] = json!(hit);
+            }
+            if let Some(created_by) = r.get::<_, Option<String>>(15)? {
+                bot["created_by"] = json!(created_by);
+            }
+            if let Some(created_by_id) = r.get::<_, Option<i64>>(16)? {
+                bot["created_by_id"] = json!(created_by_id);
+            }
+            let depth: i64 = r.get(23)?;
+            if depth != 0 {
+                bot["depth"] = json!(depth);
+            }
+            if let Some(gates) = r
+                .get::<_, Option<String>>(17)?
+                .map(|gates| serde_json::from_str::<Value>(&gates))
+                .transpose()?
+                && gates.as_array().is_some_and(|list| !list.is_empty())
+            {
+                bot["gates"] = gates;
+            }
             if let Some(allowed) = r.get::<_, Option<String>>(18)? {
                 bot["allowed"] = json!(split_tools(&allowed));
             }
@@ -7593,10 +7935,16 @@ impl Database {
                 // Its variables by name: their values stay with its shells.
                 let env: Vec<&str> = settings.env.keys().map(String::as_str).collect();
                 let mut resolved = settings.resolved();
-                resolved["env"] = json!(env);
+                if !env.is_empty() {
+                    resolved["env"] = json!(env);
+                }
                 bot["settings"] = resolved;
-                bot["fallback"] = json!(r.get::<_, Option<String>>(36)?);
-                bot["compaction_model"] = json!(r.get::<_, Option<String>>(37)?);
+                if let Some(fallback) = r.get::<_, Option<String>>(36)? {
+                    bot["fallback"] = json!(fallback);
+                }
+                if let Some(compaction_model) = r.get::<_, Option<String>>(37)? {
+                    bot["compaction_model"] = json!(compaction_model);
+                }
                 // What its choice resolved to, or its own list.
                 if let Some(digest) = bot["declared_digest"].as_str() {
                     let names = match lists.get(digest) {
@@ -7614,10 +7962,6 @@ impl Database {
                     bot["declared"] = names;
                 }
             }
-            if taken == limit {
-                more = true;
-                break;
-            }
             // Its bytes and a separator, as each was measured before.
             let mark = json.len();
             let size = if written {
@@ -7629,10 +7973,29 @@ impl Database {
             } else {
                 crate::output::encoded_len(&bot)? + 1
             };
-            if bytes + size > crate::output::MAX_EVENT / 2 {
+            if bytes + table_bytes + size > crate::output::MAX_EVENT / 2 {
                 if taken == 0 {
                     return fail("bot_page_item_limit");
                 }
+                if workspaces.len() > ws_n
+                    && let Some(k) = workspaces.pop()
+                {
+                    workspace_idx.remove(&k);
+                }
+                if providers.len() > prov_n
+                    && let Some(k) = providers.pop()
+                {
+                    provider_idx.remove(&k);
+                }
+                if models.len() > mod_n
+                    && let Some(k) = models.pop()
+                {
+                    model_idx.remove(&k);
+                }
+                if tool_sets.len() > ts_n {
+                    tool_sets.pop();
+                }
+                table_bytes = tb_before;
                 json.truncate(mark);
                 more = true;
                 break;
@@ -7647,20 +8010,47 @@ impl Database {
         }
         if !written {
             let next = more.then(|| bots.last().unwrap()["name"].clone());
-            return Ok(Reply::Value(
-                json!({"bots":bots,"next_after":next,"cursor":cursor}),
-            ));
+            let mut page = json!({"bots":bots,"next_after":next,"cursor":cursor});
+            if !models.is_empty() {
+                page["models"] = json!(models);
+            }
+            if !providers.is_empty() {
+                page["providers"] = json!(providers);
+            }
+            if !tool_sets.is_empty() {
+                page["tool_sets"] = json!(tool_sets);
+            }
+            if !workspaces.is_empty() {
+                page["workspaces"] = json!(workspaces);
+            }
+            return Ok(Reply::Value(page));
         }
         let next = if more { last } else { Value::Null };
         // The page around its bots, its fields in the order a value of it
         // encodes them in (by name).
-        let mut page = Vec::with_capacity(json.len() + 64);
+        let mut page = Vec::with_capacity(json.len() + table_bytes + 64);
         page.extend_from_slice(br#"{"bots":["#);
         page.extend_from_slice(&json);
         page.extend_from_slice(br#"],"cursor":"#);
         serde_json::to_writer(&mut page, &cursor)?;
+        if !models.is_empty() {
+            page.extend_from_slice(br#","models":"#);
+            serde_json::to_writer(&mut page, &models)?;
+        }
         page.extend_from_slice(br#","next_after":"#);
         serde_json::to_writer(&mut page, &next)?;
+        if !providers.is_empty() {
+            page.extend_from_slice(br#","providers":"#);
+            serde_json::to_writer(&mut page, &providers)?;
+        }
+        if !tool_sets.is_empty() {
+            page.extend_from_slice(br#","tool_sets":"#);
+            serde_json::to_writer(&mut page, &tool_sets)?;
+        }
+        if !workspaces.is_empty() {
+            page.extend_from_slice(br#","workspaces":"#);
+            serde_json::to_writer(&mut page, &workspaces)?;
+        }
         page.push(b'}');
         Ok(Reply::Json(page))
     }
@@ -8020,10 +8410,23 @@ impl Database {
         )?;
         // The event carries the list record's fields, so a follower can
         // seat a new bot without a request per creation.
-        let mut data = json!({"bot_id":id,"provider":binding.provider,"model":binding.model,
-            "effort":binding.effort,"workspace":workspace,"status":"idle","running_turn":null,
-            "started_ms":null,"waiting_on":null,"last":null,
-            "created_by":binding.created_by,"created_by_id":created_by_id,"depth":depth});
+        let mut data =
+            json!({"bot_id":id,"provider":binding.provider,"model":binding.model,"status":"idle"});
+        if let Some(effort) = binding.effort {
+            data["effort"] = json!(effort);
+        }
+        if let Some(workspace) = workspace {
+            data["workspace"] = json!(workspace);
+        }
+        if let Some(created_by) = binding.created_by {
+            data["created_by"] = json!(created_by);
+        }
+        if let Some(created_by_id) = created_by_id {
+            data["created_by_id"] = json!(created_by_id);
+        }
+        if depth > 0 {
+            data["depth"] = json!(depth);
+        }
         if let Some(profile) = binding.profile {
             data["profile"] = json!(profile);
         }
@@ -11539,8 +11942,12 @@ impl Database {
         while let Some(r) = rows.next()? {
             let turns: i64 = r.get(1)?;
             total += turns;
-            causes.push(json!({"code":r.get::<_, String>(0)?,"turns":turns,
-                "bots":r.get::<_, i64>(2)?,"detail":r.get::<_, Option<String>>(3)?}));
+            let mut cause = json!({"code":r.get::<_, String>(0)?,"turns":turns,
+                "bots":r.get::<_, i64>(2)?});
+            if let Some(detail) = r.get::<_, Option<String>>(3)? {
+                cause["detail"] = json!(detail);
+            }
+            causes.push(cause);
         }
         Ok(json!({"held": held, "more": more, "total": total, "causes": causes}))
     }
@@ -11628,7 +12035,10 @@ impl Database {
         if status == "ready" {
             promote(&tx, &name)?;
         }
-        let mut data = json!({"status":ended,"error":error.code,"detail":error.detail});
+        let mut data = json!({"status":ended,"error":error.code});
+        if let Some(detail) = &error.detail {
+            data["detail"] = json!(detail);
+        }
         with_facts(&mut data, Some(error));
         let cursor = message_event(&tx, &name, None, Some(turn), "message_ended", data.clone())?;
         tx.commit()?;
@@ -12080,7 +12490,6 @@ impl Database {
                 head = Some(id);
                 let mut data = started(call);
                 data["node"] = json!(id);
-                data["artifacts"] = json!([]);
                 data["cut"] = json!(true);
                 let cursor = event(&tx, &bot.name, Some(turn), "tool_completed", data.clone())?;
                 entries.push(entry(cursor, &bot.name, Some(turn), "tool_completed", data));
@@ -12315,16 +12724,16 @@ impl Database {
         self.conn
             .prepare_cached("UPDATE bots SET configure_pending=NULL WHERE id=?")?
             .execute([id])?;
+        let mut payload = json!({"bot_id":id,"configure_pending":pending,"code":error.code});
+        if let Some(detail) = &error.detail {
+            payload["detail"] = json!(detail);
+        }
         event(
             &self.conn,
             name,
             None,
             "configure_failed",
-            holding(
-                &self.conn,
-                json!({"bot_id":id,"configure_pending":pending,"code":error.code,
-                    "detail":error.detail}),
-            )?,
+            holding(&self.conn, payload)?,
         )?;
         Ok(())
     }
@@ -12663,7 +13072,10 @@ impl Database {
         let artifacts: Vec<&str> = (outcome.artifacts.iter().map(|(s, _)| *s))
             .chain(outcome.files.iter().map(|(s, _)| *s))
             .collect();
-        let mut data = json!({"call_id":call_id,"node":head,"artifacts":artifacts});
+        let mut data = json!({"call_id":call_id,"node":head});
+        if !artifacts.is_empty() {
+            data["artifacts"] = json!(artifacts);
+        }
         if outcome.failed {
             data["failed"] = json!(true);
         }
@@ -15973,7 +16385,10 @@ impl Database {
             }
             truncated |= cut(&mut arguments, &mut calls_left);
             let mut call = json!({"call_id":call_id,"name":data["name"],"arguments":arguments,
-                "arguments_truncated":truncated,"done":done.contains(&call_id)});
+                "done":done.contains(&call_id)});
+            if truncated {
+                call["arguments_truncated"] = json!(true);
+            }
             if let Some(paths) = named {
                 call["paths"] = paths;
             }
@@ -16633,7 +17048,10 @@ impl Database {
             }
         }
         let failure = error.map(|error| {
-            let mut failure = json!({"error":error.code,"detail":error.detail});
+            let mut failure = json!({"error":error.code});
+            if let Some(detail) = &error.detail {
+                failure["detail"] = json!(detail);
+            }
             with_facts(&mut failure, Some(error));
             if left_out > 0 {
                 failure["left_out"] = json!(left_out);
@@ -16696,8 +17114,18 @@ impl Database {
             tx.prepare_cached("INSERT INTO checkpoints VALUES (?,?)")?
                 .execute(params![bot.name, head])?;
         }
-        let mut data = json!({"status":status,"checkpoint":if status == "completed" { head } else { None },
-            "error":code,"detail":error.and_then(|e| e.detail.clone())});
+        let mut data = json!({"status":status});
+        if status == "completed"
+            && let Some(checkpoint) = head
+        {
+            data["checkpoint"] = json!(checkpoint);
+        }
+        if let Some(code) = code {
+            data["error"] = json!(code);
+        }
+        if let Some(detail) = error.and_then(|e| e.detail.as_deref()) {
+            data["detail"] = json!(detail);
+        }
         with_facts(&mut data, error);
         if left_out > 0 {
             data["left_out"] = json!(left_out);
@@ -19454,10 +19882,22 @@ impl Database {
             )?;
         }
         let mut data = json!({"bot_id":id,"source":source,"checkpoint":checkpoint,"node":checkpoint,
-            "provider":parent.provider,"model":parent.model,"effort":parent.effort,
-            "workspace":workspace,"status":"idle","running_turn":null,
-            "started_ms":null,"waiting_on":null,"last":null,
-            "created_by":created_by,"created_by_id":created_by_id,"depth":depth});
+            "provider":parent.provider,"model":parent.model,"status":"idle"});
+        if let Some(effort) = &parent.effort {
+            data["effort"] = json!(effort);
+        }
+        if let Some(workspace) = workspace {
+            data["workspace"] = json!(workspace);
+        }
+        if let Some(created_by) = created_by {
+            data["created_by"] = json!(created_by);
+        }
+        if let Some(created_by_id) = created_by_id {
+            data["created_by_id"] = json!(created_by_id);
+        }
+        if depth > 0 {
+            data["depth"] = json!(depth);
+        }
         if let Some(profile) = &parent.profile {
             data["profile"] = json!(profile);
         }
@@ -20922,26 +21362,38 @@ impl Database {
             }
             let mut turn = turn_view(r)?;
             let at = TURN_VIEW_COLUMNS;
-            turn["workspace"] = json!(r.get::<_, Option<String>>(at)?);
+            if let Some(workspace) = r.get::<_, Option<String>>(at)? {
+                turn["workspace"] = json!(workspace);
+            }
             turn["model"] = json!(r.get::<_, String>(at + 1)?);
             turn["prompt_preview"] = json!(r.get::<_, String>(at + 2)?);
             turn["prompt_bytes"] = json!(r.get::<_, i64>(at + 3)?);
             turn["delivery"] = json!(r.get::<_, String>(at + 4)?);
-            turn["effort"] = json!(r.get::<_, Option<String>>(at + 5)?);
-            turn["summary_ms"] = json!(r.get::<_, i64>(at + 6)?);
-            // The speed its message named; none ran at the bot's own.
-            turn["speed"] = json!(r.get::<_, Option<String>>(at + 9)?);
-            let budget = r.get::<_, Option<i64>>(at + 7)?;
-            turn["budget_tokens"] = json!(budget);
-            if budget.is_some() {
-                turn["budget_counts"] = json!(Counts::from_stored(
-                    r.get::<_, Option<String>>(at + 8)?.as_deref()
-                ));
+            if let Some(effort) = r.get::<_, Option<String>>(at + 5)? {
+                turn["effort"] = json!(effort);
             }
-            turn["cache_hit"] = json!(cache_hit(
+            let summary_ms: i64 = r.get(at + 6)?;
+            if summary_ms != 0 {
+                turn["summary_ms"] = json!(summary_ms);
+            }
+            // The speed its message named; none ran at the bot's own.
+            if let Some(speed) = r.get::<_, Option<String>>(at + 9)? {
+                turn["speed"] = json!(speed);
+            }
+            if let Some(budget) = r.get::<_, Option<i64>>(at + 7)? {
+                turn["budget_tokens"] = json!(budget);
+                let counts = Counts::from_stored(r.get::<_, Option<String>>(at + 8)?.as_deref());
+                if !counts.is_default() {
+                    turn["budget_counts"] = json!(counts);
+                }
+            }
+            let hit = cache_hit(
                 turn["cached_input_tokens"].as_i64().unwrap_or(0),
-                turn["input_tokens"].as_i64().unwrap_or(0)
-            ));
+                turn["input_tokens"].as_i64().unwrap_or(0),
+            );
+            if hit != 0.0 {
+                turn["cache_hit"] = json!(hit);
+            }
             turns.push(turn);
         }
         let next = more.then(|| {
@@ -21063,15 +21515,25 @@ impl Database {
             message["prompt_preview"] = json!(r.get::<_, String>(at)?);
             message["prompt_bytes"] = json!(r.get::<_, i64>(at + 1)?);
             message["delivery"] = json!(r.get::<_, String>(at + 2)?);
-            message["node"] = json!(r.get::<_, Option<i64>>(at + 3)?);
-            message["sent_ms"] = json!(r.get::<_, Option<i64>>(at + 4)?);
-            message["taken_ms"] = json!(r.get::<_, Option<i64>>(at + 5)?);
+            if let Some(node) = r.get::<_, Option<i64>>(at + 3)? {
+                message["node"] = json!(node);
+            }
+            if let Some(sent_ms) = r.get::<_, Option<i64>>(at + 4)? {
+                message["sent_ms"] = json!(sent_ms);
+            }
+            if let Some(taken_ms) = r.get::<_, Option<i64>>(at + 5)? {
+                message["taken_ms"] = json!(taken_ms);
+            }
             let from = (r.get::<_, Option<String>>(at + 6)?).zip(r.get::<_, Option<i64>>(at + 7)?);
             authored(&mut message, from, r.get(at + 8)?, r.get(at + 9)?);
             // The level it ran at once taken in, else the one it asked.
-            message["effort"] = json!(r.get::<_, Option<String>>(at + 10)?);
+            if let Some(effort) = r.get::<_, Option<String>>(at + 10)? {
+                message["effort"] = json!(effort);
+            }
             // The folder it runs in once taken in, else the one it named.
-            message["workspace"] = json!(r.get::<_, Option<String>>(at + 11)?);
+            if let Some(workspace) = r.get::<_, Option<String>>(at + 11)? {
+                message["workspace"] = json!(workspace);
+            }
             // What it relates to, as `submit` was given it.
             if let Some(kind) = r.get::<_, Option<String>>(at + 12)? {
                 let to = RelatesTo {
@@ -21909,7 +22371,9 @@ fn previewed(data: &mut Value, name: &str, arguments: &str) {
     let preview: String = arguments.chars().take(2048).collect();
     let truncated = preview.len() < arguments.len();
     data["arguments"] = json!(preview);
-    data["arguments_truncated"] = json!(truncated);
+    if truncated {
+        data["arguments_truncated"] = json!(true);
+    }
     if truncated && let Some((paths, whole)) = changed_paths(name, arguments) {
         if !whole {
             data["paths_cut"] = json!(true);
@@ -22027,7 +22491,6 @@ fn deny(
     // later, so a person's go-ahead can be tied to what was refused.
     let mut data = started(call);
     data["node"] = json!(head);
-    data["artifacts"] = json!([]);
     data["denied"] = json!(true);
     data["approvals"] = approvals;
     if expired {
@@ -23028,7 +23491,8 @@ fn close_unanswered(
         if let Some(row) = row {
             audit::interrupted(tx, row, now)?;
         }
-        let mut data = json!({"call_id":call_id,"node":id,"artifacts":[],"cancelled":!unknown,"outcome_unknown":unknown});
+        let mut data =
+            json!({"call_id":call_id,"node":id,"cancelled":!unknown,"outcome_unknown":unknown});
         if called_stepped(tx, held, id, turn, &call_id)? {
             data["stepped"] = json!(true);
         }
@@ -28207,8 +28671,9 @@ mod tests {
         names.sort();
         listed.sort();
         assert_eq!(names, listed);
-        // And clients are shown each, as it applies.
-        let Value::Object(resolved) = Settings::default().resolved() else {
+        // Defaults are omitted; non-default values are all shown.
+        assert_eq!(Settings::default().resolved(), json!({}));
+        let Value::Object(resolved) = all.resolved() else {
             unreachable!("settings are an object");
         };
         let mut shown: Vec<String> = resolved.into_iter().map(|(k, _)| k).collect();
@@ -28494,7 +28959,12 @@ mod tests {
     #[test]
     fn the_usable_window_is_codexs_share_unless_set() {
         assert_eq!(Settings::default().usable_window_percent(), 95);
-        assert_eq!(Settings::default().resolved()["usable_window_percent"], 95);
+        assert!(
+            Settings::default()
+                .resolved()
+                .get("usable_window_percent")
+                .is_none()
+        );
         let all = Settings {
             usable_window_percent: Some(100),
             ..Settings::default()
@@ -28697,5 +29167,245 @@ mod tests {
         assert_eq!(planned_calls(anthropic), ["t1", "t2"]);
         let text = br#"{"role":"user","content":"plain"}"#;
         assert!(planned_calls(text).is_empty());
+    }
+
+    #[test]
+    fn compact_bots_page_hoists_repeated_metadata_and_cuts_bytes() {
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let tools: Vec<String> = [
+            "shell",
+            "read",
+            "write",
+            "edit",
+            "apply_patch",
+            "web_search",
+            "web_fetch",
+            "wait",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let workspace = "/home/user/projects/example-monorepo/packages/runtime";
+        let model = "claude-sonnet-4-5-20250929";
+        for n in 0..100 {
+            let binding = Binding {
+                provider: "anthropic",
+                family: Family::Anthropic,
+                model,
+                instructions: "Test agent.",
+                effort: None,
+                budget_tokens: None,
+                budget_counts: Counts::Tokens,
+                tools: &tools,
+                created_by: None,
+                created_by_id: None,
+                compaction_instructions: None,
+                compaction_model: None,
+                fallback: None,
+                gate: None,
+                settings: Settings::default(),
+                declared: None,
+                sets: None,
+                select: None,
+                request_id: None,
+                starts_line: false,
+                profile: None,
+            };
+            db.create(&format!("proj.task-{n:03}"), Some(workspace), binding)
+                .unwrap();
+        }
+        let value = db.list(None, 256, None, false, None, false, None).unwrap();
+        let json_bytes = match db
+            .list_json(None, 256, None, false, None, false, None)
+            .unwrap()
+        {
+            Reply::Json(bytes) => bytes,
+            Reply::Value(_) => panic!("expected Reply::Json"),
+        };
+        assert_eq!(
+            String::from_utf8(json_bytes.clone()).unwrap(),
+            value.to_string()
+        );
+        assert_eq!(value["workspaces"], json!([workspace]));
+        assert_eq!(value["providers"], json!(["anthropic"]));
+        assert_eq!(value["models"], json!([model]));
+        assert_eq!(value["tool_sets"], json!([tools]));
+        let bots = value["bots"].as_array().unwrap();
+        assert_eq!(bots.len(), 100);
+        // Every omitted default/null/zero field stays absent on idle bots.
+        for bot in bots {
+            let row = bot.as_object().unwrap();
+            for omitted in [
+                "running_turn",
+                "started_ms",
+                "waiting_on",
+                "effort",
+                "budget_tokens",
+                "budget_counts",
+                "created_by",
+                "created_by_id",
+                "last",
+                "gates",
+                "depth",
+                "tokens_used",
+                "work_tokens",
+                "input_tokens",
+                "cached_input_tokens",
+                "cache_hit",
+                "workspace",
+                "provider",
+                "model",
+                "tools",
+            ] {
+                assert!(!row.contains_key(omitted), "unexpected {omitted} in {bot}");
+            }
+            assert_eq!(row["workspace_i"], json!(0));
+            assert_eq!(row["provider_i"], json!(0));
+            assert_eq!(row["model_i"], json!(0));
+            assert_eq!(row["tools_i"], json!(0));
+        }
+        // Baseline full uncompacted encoding (inline metadata + all null/zero defaults).
+        let uncompacted_rows: Vec<Value> = bots
+            .iter()
+            .map(|b| {
+                json!({
+                    "name": b["name"], "bot_id": b["bot_id"], "head": null,
+                    "workspace": workspace, "status": "idle", "running_turn": null,
+                    "started_ms": null, "waiting_on": null, "last": null,
+                    "provider": "anthropic", "family": "anthropic", "model": model,
+                    "effort": null, "budget_tokens": null, "budget_counts": "tokens",
+                    "tokens_used": 0, "work_tokens": 0, "tools": tools,
+                    "input_tokens": 0, "cached_input_tokens": 0, "cache_hit": 0.0,
+                    "created_by": null, "created_by_id": null, "depth": 0, "gates": [],
+                })
+            })
+            .collect();
+        let baseline_bytes =
+            json!({"bots": uncompacted_rows, "cursor": value["cursor"], "next_after": null})
+                .to_string()
+                .len();
+        let compact_bytes = json_bytes.len();
+        // 100 bots sharing workspace/model/provider/tools shrink by > 70%.
+        assert!(
+            compact_bytes * 100 <= baseline_bytes * 30,
+            "expected >=70% reduction: compact={compact_bytes} baseline={baseline_bytes}"
+        );
+        // Client-side expansion restores inline metadata identically.
+        let mut expanded = value.clone();
+        expand_bots_page(&mut expanded);
+        assert!(expanded.get("workspaces").is_none());
+        assert!(expanded.get("models").is_none());
+        assert!(expanded.get("providers").is_none());
+        assert!(expanded.get("tool_sets").is_none());
+        for bot in expanded["bots"].as_array().unwrap() {
+            assert_eq!(bot["workspace"], workspace);
+            assert_eq!(bot["provider"], "anthropic");
+            assert_eq!(bot["model"], model);
+            assert_eq!(bot["tools"], json!(tools));
+            assert!(bot.get("workspace_i").is_none());
+            assert!(bot.get("tools_i").is_none());
+        }
+    }
+
+    #[test]
+    fn compact_turns_events_and_bot_omit_defaults_and_nulls() {
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let tools = vec!["echo".to_owned()];
+        let binding = Binding {
+            provider: "openai",
+            family: Family::Responses,
+            model: "synthetic-model",
+            instructions: "Test agent.",
+            effort: None,
+            budget_tokens: None,
+            budget_counts: Counts::Tokens,
+            tools: &tools,
+            created_by: None,
+            created_by_id: None,
+            compaction_instructions: None,
+            compaction_model: None,
+            fallback: None,
+            gate: None,
+            settings: Settings::default(),
+            declared: None,
+            sets: None,
+            select: None,
+            request_id: None,
+            starts_line: false,
+            profile: None,
+        };
+        let (bot, created_event) = db.create("Bob", Some("/work"), binding).unwrap();
+        let created_event = created_event.unwrap();
+        assert!(created_event.get("turn").is_none(), "turn: null omitted");
+        assert!(created_event["data"].get("running_turn").is_none());
+        assert!(created_event["data"].get("depth").is_none());
+
+        let bot_json = serde_json::to_value(&bot).unwrap();
+        assert_eq!(bot_json["settings"], json!({}));
+        for omitted in [
+            "head",
+            "running_turn",
+            "started_ms",
+            "waiting_on",
+            "last",
+            "effort",
+            "budget_tokens",
+            "budget_counts",
+            "tokens_used",
+            "work_tokens",
+            "input_tokens",
+            "cached_input_tokens",
+            "cache_hit",
+            "created_by",
+            "created_by_id",
+            "depth",
+            "gates",
+            "compaction_requested",
+        ] {
+            assert!(bot_json.get(omitted).is_none(), "unexpected {omitted}");
+        }
+
+        // Start and finish a clean turn: turns & turn_finished omit null/zero defaults.
+        let begun = db
+            .begin(
+                "Bob",
+                "r1",
+                "hello",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let events = db.finish(begun.turn, None).unwrap();
+        let finished = events
+            .iter()
+            .find(|e| e["event"] == "turn_finished")
+            .unwrap();
+        assert!(finished["data"].get("error").is_none());
+        assert!(finished["data"].get("detail").is_none());
+
+        let turns_page = db.turns("Bob", 0, None, 10, false).unwrap();
+        let turn_row = &turns_page["turns"][0];
+        for omitted in [
+            "waiting_on",
+            "retries",
+            "paced_ms",
+            "summary_ms",
+            "budget_tokens",
+            "effort",
+            "speed",
+            "cache_hit",
+        ] {
+            assert!(turn_row.get(omitted).is_none(), "unexpected {omitted}");
+        }
+        // Tool start with short args omits arguments_truncated: false.
+        let call = ToolCall {
+            name: "echo".into(),
+            call_id: "c1".into(),
+            arguments: r#"{"text":"hi"}"#.into(),
+            custom: false,
+            links: Default::default(),
+        };
+        assert!(started(&call).get("arguments_truncated").is_none());
     }
 }

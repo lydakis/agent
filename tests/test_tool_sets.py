@@ -349,7 +349,7 @@ class ToolSetTests(test_runtime.ModelFixture):
         self.assertEqual(client.request('inspect', bot='Other')['result']['gates'],
                          [{'tag': 'manual', 'tools': ['echo'], 'sets': ['acts']}])
         self.assertEqual(client.request('configure', bot='Other', approve_sets=[])['result']['changed'], ['gates'])
-        self.assertEqual(client.request('inspect', bot='Other')['result']['gates'], [])
+        self.assertEqual(client.request('inspect', bot='Other')['result'].get('gates', []), [])
         # The last is bounded as given, before its repeats go.
         for fields in ({'approve_sets': ['a b'], 'approver': 'manual'}, {'approve_sets': ['acts']},
                        {'approve_sets': [], 'approver': 'manual'},

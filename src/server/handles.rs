@@ -950,7 +950,11 @@ fn unlist<K: std::hash::Hash + Eq>(lists: &mut HashMap<K, Waiters>, key: K, wait
 
 /// A handle's result when reading it failed.
 fn failed(error: &agent_runtime::Error) -> Value {
-    json!({"error":error.code,"detail":error.detail})
+    let mut body = json!({"error":error.code});
+    if let Some(detail) = &error.detail {
+        body["detail"] = json!(detail);
+    }
+    body
 }
 
 fn respond(output: &Output, request: Value, results: BTreeMap<String, Arc<Value>>) {

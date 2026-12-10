@@ -830,7 +830,13 @@ impl Connection {
             if message.get("id").is_some_and(|id| *id == json!(self.next)) {
                 return match Error::reported(&message) {
                     Some(error) => Err(error),
-                    None => Ok(message["result"].clone()),
+                    None => {
+                        let mut result = message["result"].clone();
+                        if op == "bots" {
+                            agent_runtime::store::expand_bots_page(&mut result);
+                        }
+                        Ok(result)
+                    }
                 };
             }
             if message.get("id").is_none() {

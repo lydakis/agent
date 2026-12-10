@@ -94,12 +94,12 @@ def run(agent, out, bots, model, max_connecting, reasoning):
                                   capture_output=True, text=True, env=env).stdout
         turns.extend(json.loads(out_text) if out_text.strip() else [])
     subprocess.run([str(agent), 'shutdown', '--store', str(store)], capture_output=True, env=env)
-    events = sorted([(t['started_ms'], 1) for t in turns] + [(t['finished_ms'] or 0, -1) for t in turns])
+    events = sorted([(t.get('started_ms') or 0, 1) for t in turns] + [(t.get('finished_ms') or 0, -1) for t in turns])
     current = peak = 0
     for _, delta in events:
         current += delta
         peak = max(peak, current)
-    latency = sorted((t['finished_ms'] or 0) - t['started_ms'] for t in turns)
+    latency = sorted((t.get('finished_ms') or 0) - (t.get('started_ms') or 0) for t in turns)
     statuses = {}
     for t in turns:
         statuses[t['status']] = statuses.get(t['status'], 0) + 1

@@ -1535,7 +1535,12 @@ impl Session {
             record["model"].as_str().unwrap_or("")
         );
         let effort = record["effort"].as_str().map(str::to_owned);
-        let speed = record["settings"]["speed"].as_str().map(str::to_owned);
+        let speed = Some(
+            record["settings"]["speed"]
+                .as_str()
+                .unwrap_or("standard")
+                .to_owned(),
+        );
         let speeds = agent_client::speeds_set(&record["settings"]);
         let mut calls = HashMap::new();
         for (key, data) in started {
@@ -1935,7 +1940,12 @@ impl Session {
             record["model"].as_str().unwrap_or("")
         );
         let effort = record["effort"].as_str().map(str::to_owned);
-        let speed = record["settings"]["speed"].as_str().map(str::to_owned);
+        let speed = Some(
+            record["settings"]["speed"]
+                .as_str()
+                .unwrap_or("standard")
+                .to_owned(),
+        );
         let speeds = agent_client::speeds_set(&record["settings"]);
         let changed = {
             let mut state = self.state.lock().await;

@@ -145,7 +145,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 123;
+pub const PROTOCOL: u64 = 124;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -700,7 +700,11 @@ impl Client {
             drop(lines);
             if lagged {
                 let _ = events
-                    .send(Notification { encoded: json!({"event": "follow_lagged", "durable": false, "reason": "client_lagged"}).to_string(), _bytes: None })
+                    .send(Notification {
+                        encoded: json!({"event": "follow_lagged", "reason": "client_lagged"})
+                            .to_string(),
+                        _bytes: None,
+                    })
                     .await;
             }
         });
@@ -816,7 +820,11 @@ impl Client {
         let line = self.exchange(op, params).await?;
         let message =
             serde_json::from_str::<Value>(&line).map_err(|_| Error::new("daemon_disconnected"))?;
-        answer(message)
+        let mut result = answer(message)?;
+        if op == "bots" {
+            expand_bots_page(&mut result);
+        }
+        Ok(result)
     }
 
     /// [`Client::request`], its result read as `T`: only the fields `T`
@@ -917,6 +925,60 @@ fn answer(message: Value) -> Result<Value> {
         error.facts = (!facts.is_empty()).then(|| Box::new(facts));
     }
     Err(error)
+}
+
+/// Expand page-level hoisted lookup tables (`workspaces`, `models`,
+/// `providers`, `tool_sets`) back onto each bot row in a `bots` reply.
+/// Handles both hoisted and already-expanded pages transparently.
+pub fn expand_bots_page(page: &mut Value) {
+    let Some(obj) = page.as_object_mut() else {
+        return;
+    };
+    let take_array = |obj: &mut serde_json::Map<String, Value>, key: &str| {
+        obj.remove(key).and_then(|v| match v {
+            Value::Array(a) => Some(a),
+            _ => None,
+        })
+    };
+    let workspaces = take_array(obj, "workspaces");
+    let models = take_array(obj, "models");
+    let providers = take_array(obj, "providers");
+    let tool_sets = take_array(obj, "tool_sets");
+    if workspaces.is_none() && models.is_none() && providers.is_none() && tool_sets.is_none() {
+        return;
+    }
+    let Some(Value::Array(bots)) = obj.get_mut("bots") else {
+        return;
+    };
+    for bot in bots {
+        let Some(row) = bot.as_object_mut() else {
+            continue;
+        };
+        if let Some(table) = &workspaces
+            && let Some(idx) = row.remove("workspace_i").and_then(|v| v.as_u64())
+            && let Some(val) = table.get(idx as usize)
+        {
+            row.insert("workspace".into(), val.clone());
+        }
+        if let Some(table) = &models
+            && let Some(idx) = row.remove("model_i").and_then(|v| v.as_u64())
+            && let Some(val) = table.get(idx as usize)
+        {
+            row.insert("model".into(), val.clone());
+        }
+        if let Some(table) = &providers
+            && let Some(idx) = row.remove("provider_i").and_then(|v| v.as_u64())
+            && let Some(val) = table.get(idx as usize)
+        {
+            row.insert("provider".into(), val.clone());
+        }
+        if let Some(table) = &tool_sets
+            && let Some(idx) = row.remove("tools_i").and_then(|v| v.as_u64())
+            && let Some(val) = table.get(idx as usize)
+        {
+            row.insert("tools".into(), val.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1377,5 +1439,39 @@ mod tests {
             "daemon_disconnected"
         );
         assert!(client.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn expand_bots_page_resolves_hoisted_and_leaves_inline_intact() {
+        let mut hoisted = json!({
+            "bots": [
+                {"name": "a", "workspace_i": 0, "provider_i": 0, "model_i": 0, "tools_i": 0},
+                {"name": "b", "provider_i": 0, "model_i": 1, "tools_i": 0}
+            ],
+            "workspaces": ["/repo"],
+            "providers": ["anthropic"],
+            "models": ["m1", "m2"],
+            "tool_sets": [["shell", "read"]],
+            "cursor": 5,
+            "next_after": null
+        });
+        expand_bots_page(&mut hoisted);
+        assert!(hoisted.get("workspaces").is_none());
+        assert_eq!(hoisted["bots"][0]["workspace"], "/repo");
+        assert_eq!(hoisted["bots"][0]["provider"], "anthropic");
+        assert_eq!(hoisted["bots"][0]["model"], "m1");
+        assert_eq!(hoisted["bots"][0]["tools"], json!(["shell", "read"]));
+        assert!(hoisted["bots"][1].get("workspace").is_none());
+        assert_eq!(hoisted["bots"][1]["model"], "m2");
+
+        // Already-inline pages pass through unchanged.
+        let inline = json!({
+            "bots": [{"name": "a", "workspace": "/repo", "provider": "p", "model": "m", "tools": ["echo"]}],
+            "cursor": 1,
+            "next_after": null
+        });
+        let mut copy = inline.clone();
+        expand_bots_page(&mut copy);
+        assert_eq!(copy, inline);
     }
 }

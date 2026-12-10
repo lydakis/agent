@@ -140,7 +140,7 @@ class SocketAndCliTests(ModelFixture):
         self.assertIn('tool_completed', kinds)
         self.assertEqual(kinds[-1], 'turn_finished')
         self.assertTrue(all(e.get('turn') == 2 for e in events if e.get('turn') is not None))
-        self.assertTrue(all('cursor' in e for e in events if e.get('durable') is not False))
+        self.assertTrue(all('cursor' in e for e in events if e.get('event') not in ('text_delta', 'thinking_delta')))
         listing = self.agent('ls', '--store', str(self.store), '--pretty').stdout
         self.assertIn('Bob', listing)
         self.assertIn('openai/synthetic-model', listing)
@@ -612,7 +612,7 @@ class SocketAndCliTests(ModelFixture):
         self.assertEqual(bob.returncode, 0, bob.stderr)
         self.assertEqual((self.path / 'effort').read_text(), 'xhigh')
         self.assertEqual(self.model.requests.get(timeout=5)['reasoning'], {'effort': 'xhigh', 'summary': 'auto'})
-        listed = {b['name']: b['effort'] for b in json.loads(self.agent('ls', '--store', str(self.store)).stdout)}
+        listed = {b['name']: b.get('effort') for b in json.loads(self.agent('ls', '--store', str(self.store)).stdout)}
         self.assertEqual(listed, {'Bob': 'xhigh', 'Alice': 'xhigh', 'Carol': None, 'Dan': 'low'})
         # Followers learn the level from the creation event, as the list shows it.
         replay = self.agent('follow', '--store', str(self.store), '--bot', 'Alice')
@@ -641,7 +641,7 @@ class SocketAndCliTests(ModelFixture):
         self.assertEqual(sent, [{'effort': 'low', 'summary': 'auto'}] * len(sent))
         turns = json.loads(self.agent('turns', '--store', str(self.store), '--bot', 'Bob').stdout)
         self.assertEqual([t['effort'] for t in turns], ['xhigh', 'low'])
-        listed = {b['name']: b['effort'] for b in json.loads(self.agent('ls', '--store', str(self.store)).stdout)}
+        listed = {b['name']: b.get('effort') for b in json.loads(self.agent('ls', '--store', str(self.store)).stdout)}
         self.assertEqual(listed['Bob'], 'xhigh')
 
     def test_a_peer_on_its_creators_model_takes_its_speed(self):
@@ -656,7 +656,7 @@ class SocketAndCliTests(ModelFixture):
         self.assertEqual((self.path / 'speed').read_text(), 'fast')
         def speeds():
             return {name: json.loads(self.agent('inspect', '--store', str(self.store), '--bot', name).stdout)
-                    ['settings']['speed'] for name in ('Bob', 'Alice', 'Carol', 'Dan')}
+                    ['settings'].get('speed', 'standard') for name in ('Bob', 'Alice', 'Carol', 'Dan')}
         self.assertEqual(speeds(), {'Bob': 'fast', 'Alice': 'fast', 'Carol': 'standard', 'Dan': 'standard'})
         for name in ('Alice', 'Carol', 'Dan'):
             turn = json.loads(self.agent('turns', '--store', str(self.store), '--bot', name).stdout)[-1]['turn']
@@ -1441,7 +1441,7 @@ class SocketAndCliTests(ModelFixture):
         listing = json.loads(self.agent('ls', '--store', str(self.store)).stdout)
         self.assertEqual({b['name'] for b in listing}, {'Alice', 'Bob'})
         self.assertTrue(all(b['status'] == 'completed' for b in listing))
-        self.assertEqual({b['name']: b['created_by'] for b in listing}, {'Alice': 'Bob', 'Bob': None})
+        self.assertEqual({b['name']: b.get('created_by') for b in listing}, {'Alice': 'Bob', 'Bob': None})
         by_name = {b['name']: b for b in listing}
         self.assertEqual(by_name['Alice']['created_by_id'], by_name['Bob']['bot_id'])
         replay = self.agent('follow', '--store', str(self.store), '--bot', 'Alice')
@@ -1670,7 +1670,7 @@ class SocketAndCliTests(ModelFixture):
         for maker, name, depth in (('Lead', 'Task', 1), ('Task', 'Helper', 2)):
             made = made_by(maker, name)
             self.assertEqual(made.returncode, 0, made.stderr)
-            self.assertEqual(control.request('inspect', bot=name)['result']['depth'], depth)
+            self.assertEqual(control.request('inspect', bot=name)['result'].get('depth', 0), depth)
         refused = made_by('Helper', 'Deeper')
         self.assertNotEqual(refused.returncode, 0)
         error = json.loads(refused.stderr.strip().splitlines()[-1])

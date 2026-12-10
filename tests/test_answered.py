@@ -678,7 +678,7 @@ class StepTests(ModelFixture):
         [call] = client.request('tool_calls', tag='sonny')['result']['calls']
         self.assertIsNone(call['taken_ms'])
         rows = client.request('audit', bot='Lead')['result']['rows']
-        self.assertEqual([row['step'] for row in rows], [None])
+        self.assertEqual([row.get('step') for row in rows], [None])
         self.assertTrue(client.request('resume')['result']['changed'])
         self.assertIn('taken_ms', client.request('take_call', **take)['result'])
         self.assertEqual(client.request('approve_step', **step)['result']['decision'], 'allow')
@@ -735,7 +735,7 @@ class StepTests(ModelFixture):
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         # Each a row of its own in the audit trail, as its tool declares it.
         rows = client.request('audit', bot='Lead')['result']['rows']
-        steps = {row['step']: row for row in rows if row['step'] is not None}
+        steps = {row['step']: row for row in rows if row.get('step') is not None}
         self.assertEqual(sorted(steps), ['2', '3'])
         self.assertEqual((steps['2']['tool'], steps['2']['kind']), ('memory', 'file'))
         self.assertEqual(steps['3']['tool'], 'start_task')

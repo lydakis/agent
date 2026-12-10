@@ -362,23 +362,32 @@ pub fn read(conn: &Connection, query: &Query) -> Result<Value> {
         let wanted = Sql::Integer((limit + 1 - rows.len()) as i64);
         let given = stretch.chain(args.iter().cloned()).chain([wanted]);
         let found = statement.query_map(rusqlite::params_from_iter(given), |r| {
-            Ok(json!({
+            let mut row = json!({
                 "id": r.get::<_, i64>(0)?,
                 "at_ms": r.get::<_, i64>(1)?,
                 "bot_id": r.get::<_, i64>(2)?,
                 "bot": r.get::<_, String>(3)?,
                 "turn": r.get::<_, i64>(4)?,
                 "call_id": r.get::<_, String>(5)?,
-                "step": r.get::<_, Option<String>>(6)?,
                 "tool": r.get::<_, String>(7)?,
-                "kind": r.get::<_, Option<String>>(8)?,
-                "place": r.get::<_, Option<String>>(9)?,
                 "approved": r.get::<_, String>(10)?,
                 "access": r.get::<_, String>(11)?,
-                "ms": r.get::<_, Option<i64>>(12)?,
                 "outcome": r.get::<_, String>(13)?,
                 "preview": r.get::<_, String>(14)?,
-            }))
+            });
+            if let Some(step) = r.get::<_, Option<String>>(6)? {
+                row["step"] = json!(step);
+            }
+            if let Some(kind) = r.get::<_, Option<String>>(8)? {
+                row["kind"] = json!(kind);
+            }
+            if let Some(place) = r.get::<_, Option<String>>(9)? {
+                row["place"] = json!(place);
+            }
+            if let Some(ms) = r.get::<_, Option<i64>>(12)? {
+                row["ms"] = json!(ms);
+            }
+            Ok(row)
         })?;
         for row in found {
             rows.push(row?);

@@ -501,7 +501,7 @@ class ServedToolTests(ServedFixture):
         # agent's own call of it would be a row.
         rows = self.daemon.request('audit', bot='calc.lead')['result']['rows']
         [made] = [r for r in rows if r['tool'] == 'exec']
-        steps = [r for r in rows if r['call_id'] == made['call_id'] and r['step'] is not None]
+        steps = [r for r in rows if r['call_id'] == made['call_id'] and r.get('step') is not None]
         self.assertEqual(sorted(r['tool'] for r in steps), ['follows', 'follows', 'memory', 'wait'], steps)
         [memory] = [r for r in steps if r['tool'] == 'memory']
         self.assertEqual(memory['kind'], 'file')
