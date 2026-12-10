@@ -16872,3 +16872,80 @@ Observations:
 - **Forks.** A fork at its source's newest entry copies the source's
   flags; one further back folds the flagged relations its history holds,
   in the order they were raised and lowered.
+
+## Going to a lead that holds asks: 0.12.8, 0.12.9 and the open-question flags, 2026-12-10
+
+0.12.9 made switching to a lead slow on a store with many asks (#1676 read
+every relation of the lead's asks, and each open one whole, before the
+switch drew), and the release's comparison did not see it:
+`bench/lead_switch.py` seeded no asks. It now seeds them as a long-lived
+store holds them. `p1.lead`, the first lead switched to (`asks_new`, then
+`asks_again`), has 1,705 settled asks (two in three answered, the rest
+closed by the agent) and 130 open ones; 1,364 more settled asks are spread
+over 72 agents of the other projects, 20 of their tasks forked after; the
+other rich leads have two open and one answered. The 1,705 and the 72 are
+George's 0.12.9 store (1,705 asks on one lead, 3,068 over 73 agents). Then
+every lap runs again (`busy_…`) while three other windows sit on `/sky`.
+
+Release builds of v0.12.8 (bdf6c19), v0.12.9 (2ef6c5b) and the
+open-question flags (#1688 at 6850d93, schema 126, protocol 123), each
+built with `cargo build --release --locked --bin agent`, then `-p sonny
+--bin sonny`, in its own worktree, on one 4-core Linux container; two
+rounds at each size, the order of the three turned each round, six laps a
+round, on one seed made by v0.12.8. Main (105f936) is v0.12.9 with test
+and fixture changes only (#1679, #1680), so v0.12.9 stands for it. Each
+run starts on a fresh copy of the seed, a store from before the flags, so
+on #1688 `asks_new` comes a few seconds after the window starts, while
+its one-time flag step may still run, and `asks_again` after it. Median
+ms from Enter in Projects to the lead's newest reply drawn, then the
+daemon's CPU for the step, until the window and the daemon are quiet:
+
+| Agents | Step | 0.12.8 | 0.12.9 | #1688 | CPU 0.12.8 | CPU 0.12.9 | CPU #1688 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | asks_new | 37.0 | 226.6 | 41.0 | 115 | 695 | 45 |
+| 50 | asks_again | 32.1 | 188.0 | 31.1 | 75 | 550 | 35 |
+| 50 | busy_asks_new | 36.4 | 223.3 | 31.9 | 80 | 550 | 30 |
+| 50 | busy_asks_again | 33.5 | 173.3 | 31.9 | 10 | 360 | 20 |
+| 50 | lead_new | 27.6 | 30.4 | 32.2 | 75 | 165 | 30 |
+| 50 | lead_back | 26.9 | 33.3 | 25.9 | 70 | 170 | 20 |
+| 5,000 | asks_new | 35.5 | 186.0 | 37.8 | 400 | 585 | 90 |
+| 5,000 | asks_again | 31.1 | 161.8 | 36.8 | 65 | 505 | 60 |
+| 5,000 | busy_asks_new | 43.2 | 201.2 | 38.1 | 85 | 530 | 60 |
+| 5,000 | busy_asks_again | 34.3 | 166.7 | 40.5 | 15 | 365 | 25 |
+| 5,000 | lead_new | 30.0 | 31.8 | 29.9 | 115 | 205 | 75 |
+| 5,000 | lead_back | 30.0 | 32.8 | 29.1 | 70 | 180 | 50 |
+| 10,000 | asks_new | 38.8 | 186.3 | 39.0 | 700 | 6,540 | 120 |
+| 10,000 | asks_again | 34.2 | 185.4 | 38.8 | 90 | 575 | 85 |
+| 10,000 | busy_asks_new | 36.8 | 229.5 | 41.8 | 95 | 625 | 90 |
+| 10,000 | busy_asks_again | 36.6 | 179.7 | 35.3 | 15 | 375 | 35 |
+| 10,000 | lead_new | 32.9 | 36.2 | 33.8 | 145 | 250 | 105 |
+| 10,000 | lead_back | 32.4 | 36.2 | 32.5 | 90 | 220 | 75 |
+
+- The bench shows the regression and the fix's recovery. Going to the
+  lead with asks takes 162 to 230 ms on 0.12.9 against 31 to 43 ms on
+  0.12.8, at every size, idle and busy; on #1688 it is 31 to 42 ms, within
+  7 ms of 0.12.8 either way on every row.
+- The daemon's CPU comes back too. On 0.12.9 every switch to the lead
+  costs 360 to 695 ms of it, and the first at 10,000 agents 0.6 s in one
+  round and 12.5 s in the other (the window and Projects reading every ask
+  in the store). On #1688 it is 20
+  to 120 ms, against 10 to 95 ms on 0.12.8 after its first visit, whose
+  first costs 115, 400 and 700 ms at 50, 5,000 and 10,000 agents (its
+  newest 400 entries read once). The window's own CPU on that switch is 25
+  to 85 ms on #1688, 30 to 315 ms on 0.12.8 and 115 to 415 ms on 0.12.9.
+- An earlier build of #1688 (3732507) drew as fast but read every open
+  ask whole again on each switch: 275 to 590 ms of daemon CPU a switch to
+  the lead. 6850d93 keeps the asks a window has read whole while they stay
+  open.
+- Leads without many asks draw even on all three: `lead_new` and
+  `lead_back` 25 to 36 ms, idle and busy. The daemon spends 70 to 145 ms
+  on such a switch idle on 0.12.8, 165 to 250 ms on 0.12.9 and 20 to 105
+  ms on #1688.
+- What the seed holds decides the size of it. In trial runs at 5,000
+  agents (one round), with 10 open asks on `p1.lead` in place of 130 the
+  switch read 51 to 58 ms on 0.12.8 and 97 to 109 ms on 0.12.9; 100,000
+  more settled asks spread over every agent changed neither. The open asks
+  on the lead switched to drive it, so the seed keeps 130, the number the
+  thread that found the freeze reproduced it with (its 3.4 to 3.9 s busy
+  switches were not reproduced on this container: 166 to 493 ms with its
+  own seed and driver).
