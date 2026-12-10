@@ -17896,12 +17896,13 @@ impl App {
     }
 
     /// What agents reported as broken, every project's: `/problems` in the
-    /// pane, as `/audit` is, until Esc. Read off the screen thread as it
+    /// pane, as `/memory` is, until Esc. Read off the screen thread as it
     /// opens, and again only as a report comes.
     fn problems(&mut self) {
         let woken = self.woken.clone();
         let view = problems_view::View::open(
             self.options.store.clone(),
+            self.scope().project,
             Arc::new(move || woken.notify_one()),
         );
         self.watch = Some(Watch {
@@ -19852,11 +19853,13 @@ impl App {
                 }
                 return true;
             }
-            // `/problems` takes its own keys: a pick, the fold, a copy.
+            // `/problems` takes its own keys, as `/memory` does: picking,
+            // folding, opening a report and its turn, a copy.
             if self.pane_keys
                 && pane.is_card()
                 && let Some(view) = self.watch.as_mut().and_then(|w| w.problems.as_mut())
             {
+                let paged = view.on_page();
                 match key.code {
                     _ if switches(key) || key.code == KeyCode::Tab => self.pane_keys = false,
                     _ if copy && let Some(text) = pane.screen.selected() => {
@@ -19873,6 +19876,12 @@ impl App {
                         self.left_ends()
                     }
                     _ => match view.key(*key) {
+                        // A page opened or left is scrolled to anew.
+                        problems_view::Key::Stay if view.on_page() != paged => {
+                            if let Some(watch) = &mut self.watch {
+                                watch.picked = None;
+                            }
+                        }
                         problems_view::Key::Stay => {}
                         problems_view::Key::Close => self.close_pane(true),
                         problems_view::Key::Copy(text) => term::copy(&text),
@@ -20710,7 +20719,12 @@ impl App {
                     } else if let Some(view) = &mut watch.audit {
                         view.pick_at(at);
                     } else if let Some(view) = &mut watch.problems {
-                        view.pick_at(at);
+                        // A heading opens or folds, a report opens as its
+                        // page, as `/memory`'s rows do.
+                        view.click(at);
+                        watch.picked = None;
+                        self.pane_keys = true;
+                        return;
                     } else {
                         return;
                     }
@@ -20810,6 +20824,10 @@ impl App {
             && (watch.run.take().is_some()
                 || watch.memory.as_mut().is_some_and(memory::View::back)
                 || watch.commons.as_mut().is_some_and(commons::View::back)
+                || watch
+                    .problems
+                    .as_mut()
+                    .is_some_and(problems_view::View::back)
                 || watch
                     .background
                     .as_mut()
@@ -24825,6 +24843,16 @@ impl App {
                 return;
             }
         }
+        // The newest turn, nothing of it drawn yet (still running, as a
+        // turn that reports a problem mostly is): its place is the
+        // conversation's end.
+        if self.turn_starts.range(turn + 1..).next().is_none()
+            && self.first_turn.is_none_or(|first| first <= turn)
+        {
+            self.landing = None;
+            self.screen.latest();
+            return;
+        }
         // The oldest rows went to make room: drawn anew from the newest
         // page, as Home does, and read back to it once more.
         if self.screen.trimmed() && !searched.contains(&TRIMMED) {
@@ -26934,6 +26962,8 @@ impl App {
                 }
             } else if let Some(view) = &mut watch.problems {
                 view.drain();
+                // A report open: the title's ‹ goes back from it.
+                pane.page = view.on_page();
                 let now = home::now_ms() as i64;
                 let card = view.card(width, now);
                 let lines: Vec<Line<'static>> = (card.lines.into_iter())
@@ -26953,10 +26983,14 @@ impl App {
                 pane.set_card_marked(lines, marks, &view.keys());
                 pane.foot = view.footer();
                 pane.find = view.field();
-                // A new pick is scrolled to, with the two rows under it.
+                // A new pick is scrolled to, with the two rows under it; a
+                // page just opened starts at its top.
                 if watch.picked != Some(card.at) {
                     watch.picked = Some(card.at);
-                    pane.screen.keep_in_view(card.at, 2);
+                    match view.on_page() {
+                        true => pane.screen.show_row(0, 0),
+                        false => pane.screen.keep_in_view(card.at, 2),
+                    }
                 }
             } else if let Some(view) = &watch.audit {
                 let lines: Vec<Line<'static>> = view
@@ -49083,6 +49117,22 @@ mod tests {
             app.notice.as_deref(),
             Some("shop.lead/0 is no longer in the conversation")
         );
+        // The newest turn, nothing of it drawn yet, as one still running
+        // when it reported: the conversation's end, with nothing said.
+        let newest = app.turn_starts.keys().max().copied().unwrap_or(0) + 1;
+        app.turn_began(newest, i64::MAX - 1);
+        app.notice = None;
+        app.open_turn(&format!("shop.lead/{newest}"));
+        for _ in 0..200 {
+            if app.landing.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.older_came().await;
+            app.land_tick();
+        }
+        assert!(app.landing.is_none());
+        assert_eq!(app.notice, None);
     }
 
     /// A turn whose start is older than the window drew, its tail drawn
