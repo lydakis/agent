@@ -2507,7 +2507,10 @@ async fn lend(
         }
         Some(crate::exec::NAME) => {
             let input = payload["input"].as_str().unwrap_or_default();
-            let bot = format!("{key}.{}", payload["bot"].as_str().unwrap_or_default());
+            let bot = match lent_agent(key, &payload) {
+                Ok(bot) => bot,
+                Err(e) => return Err(("exec_refused", e)),
+            };
             let named = payload["whole"].as_str().map(Path::new);
             // Kept apart from this machine's agents, and by the store there
             // too, since two stores may each have an agent of one name.
@@ -2543,6 +2546,17 @@ async fn lend(
         )),
     }?;
     Ok((answer, None))
+}
+
+/// The name the exec of `payload`'s agent keeps its state under here, by
+/// the machine `key` that lent it: one file name, never a path, whatever
+/// that machine sent.
+fn lent_agent(key: &str, payload: &Value) -> Result<String, String> {
+    let agent = payload["bot"].as_str().unwrap_or_default();
+    if agent.contains(['/', '\0']) {
+        return Err(format!("{agent:?} is not an agent's name"));
+    }
+    Ok(format!("{key}.{agent}"))
 }
 
 /// What the window of a machine this one links to asks of the person at
@@ -3259,6 +3273,15 @@ fn list() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lent_agents_name_is_one_file_name() {
+        let named = |bot: &str| super::lent_agent("box", &serde_json::json!({"bot": bot}));
+        assert_eq!(named("calc.lead").unwrap(), "box.calc.lead");
+        for bad in ["../../x", "a/b", "a\0b"] {
+            assert!(named(bad).is_err(), "{bad:?}");
+        }
+    }
+
     use super::*;
 
     #[test]
