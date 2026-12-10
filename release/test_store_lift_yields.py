@@ -32,7 +32,7 @@ QUICK = [tool("react", answered_by="sonny")]
 
 class StoreLiftYields(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.mkdtemp()
+        folder = self.enterContext(tempfile.TemporaryDirectory())
         self.path = os.path.join(folder, "state.sqlite")
         conn = sqlite3.connect(self.path)
         conn.executescript(

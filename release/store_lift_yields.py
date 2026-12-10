@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from contextlib import closing
 import sys
 
 RENAMES = {"up": ("lift", "yields"), "down": ("yields", "lift")}
@@ -193,12 +194,11 @@ def main(argv):
     store = os.path.realpath(store)
     if not os.path.isfile(store):
         raise SystemExit(f"no store at {store}")
-    with held(store):
-        report(store, old, new, dry)
+    with held(store), closing(sqlite3.connect(store, isolation_level=None, timeout=5)) as conn:
+        report(conn, store, old, new, dry)
 
 
-def report(store, old, new, dry):
-    conn = sqlite3.connect(store, isolation_level=None, timeout=5)
+def report(conn, store, old, new, dry):
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     conn.execute("BEGIN IMMEDIATE")
     try:
