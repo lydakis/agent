@@ -207,16 +207,16 @@ def both(*tests):
 
 def bar(working, idle=None, exact=False):
     """The status bar under the composer shows these counts: the row
-    after the composer's last line holds `● working` (and `○ idle`). One
-    more working counts too: the lead's own turn as its window opens (the
-    upgrade note a fresh HOME's first lead gets) is rightly counted until
-    it ends."""
+    after the composer's last line (or an open ask's) holds `● working`
+    (and `○ idle`). One more working counts too: the lead's own turn as its
+    window opens (the upgrade note a fresh HOME's first lead gets) is
+    rightly counted until it ends."""
     def test(lines):
         return one(working, lines) or (not exact and one(working + 1, lines))
 
     def one(working, lines):
         for at, line in enumerate(lines):
-            if '›' in line[:3] or 'Message' in line:
+            if '›' in line[:3] or 'Message' in line or line.lstrip().startswith('? Answer'):
                 for below in lines[at + 1:at + 4]:
                     shows = f'● {working}' in below if working else '○' in below and '●' not in below
                     if shows and (idle is None or f'○ {idle}' in below):
