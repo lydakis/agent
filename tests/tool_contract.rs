@@ -628,12 +628,13 @@ async fn detached_commands_are_bounded_and_reaped() {
         libc::kill(pids[0], libc::SIGKILL);
     }
     for _ in 0..100 {
-        if unsafe { libc::kill(pids[0], 0) } != 0 {
+        if unsafe { libc::kill(pids[0], 0) } != 0 && tools.lasting_running() == 1 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_ne!(unsafe { libc::kill(pids[0], 0) }, 0);
+    assert_eq!(tools.lasting_running(), 1, "the reaper released the slot");
     let mut status = 0;
     assert_eq!(
         unsafe { libc::waitpid(pids[0], &mut status, libc::WNOHANG) },

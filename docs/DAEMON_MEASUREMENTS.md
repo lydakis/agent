@@ -16996,3 +16996,35 @@ turn and warned on nothing: admission, completion, footprint, lifecycle
 and Sonny within its bounds. The change adds one number to a call's place
 in line and a branch taken only on a full ramp, which those benches never
 reach.
+
+## Named provider accounts and bot identity checks, 2026-12-10
+
+Compared `cda5b6862` with the working-tree daemon after the provider account
+and bot ID fixes. Both release builds ran on the same 10-core macOS arm64
+machine on external power, after the builds and integration tests finished.
+The head binary predates the later CLI-only stdin change. Both binaries used
+the same synthetic provider and benchmark code.
+
+The four daemon workloads from the Perf workflow ran base then head in each
+of two rounds. The table gives medians over measured runs, excluding one
+warmup per workload, build and round.
+
+| Workload | Runs per build | Measure | Base | Head |
+| --- | ---: | --- | ---: | ---: |
+| Admission, 32 bots | 10 | Burst submit p99, ms | 2.599 | 2.614 |
+| Completion, 32 bots | 10 | Provider release to terminal event p99, ms | 5.375 | 5.541 |
+| Footprint, 1,000 bots | 4 | Idle KiB per bot | 2.784 | 2.784 |
+| Footprint, 1,000 bots | 4 | Daemon CPU per turn, ms | 0.482 | 0.476 |
+| Lifecycle, 32 socket bots, echo | 2 | Turn p95, ms | 604.178 | 600.041 |
+| Lifecycle, 32 socket bots, echo | 2 | Peak daemon RSS, MiB | 30.219 | 30.273 |
+
+`bench.perf_gate.compare` reported identical store operation counts and no
+timing or memory warnings. Every admission run counted 96 store jobs for
+32 lone submissions, 32 for 32 burst creates and 96 for 32 burst submissions.
+Every lifecycle run completed all 96 turns. The two timing samples per build
+for lifecycle limit precision. Process disk-write counts were unavailable
+on this host.
+
+Capture under `.local/audit-perf-20261210/`. Binary SHA-256 values were
+`c1f06a5d6d776bc072ee478b7cc2f6cc5b813306b139f33ef6b65f883c329a3e` (base)
+and `61ecf2c0755bce81be4da281a8d526b09fa0909be264d90988815aad4696b995` (head).

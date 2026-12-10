@@ -124,7 +124,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "close",
         about: "Close bots done with, keeping their history: by name, several names, or a pattern's open bots, those with no turn for a while alone; a turn one runs stops",
-        usage: "close (--bot NAME|GLOB [--bot-id N] [--no-turn-since DURATION] | NAME...)",
+        usage: "close (--bot NAME [--bot-id N] | --bot GLOB [--no-turn-since DURATION] | NAME...)",
         flags: "--bot --bot-id --no-turn-since --pretty --no-spawn",
         settings: "",
         startup: true,
@@ -990,12 +990,16 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
         }
     }
     let has = |f: &str| flags.iter().any(|seen| seen == f);
+    if has("--bot-id") && !has("--bot") {
+        return fail_with("usage", "--bot-id needs --bot NAME");
+    }
     for (a, b) in [
         ("--all", "--bot"),
         ("--after", "--since"),
         ("--fork", "--new"),
         ("--fork", "--turn"),
         ("--fork", "--bot-id"),
+        ("--new", "--bot-id"),
         ("--instructions", "--instructions-file"),
         ("--agents", "--instructions"),
         ("--agents", "--instructions-file"),
@@ -1152,6 +1156,19 @@ mod tests {
         }
         assert_eq!(duration_secs("--idle-exit", "4m").ok(), Some(240));
         assert!(duration_secs("--idle-exit", "1500ms").is_err());
+    }
+
+    #[test]
+    fn a_bot_id_only_guards_an_existing_named_bot() {
+        for words in [
+            vec!["close", "--bot-id", "7", "a", "b"],
+            vec!["wait", "--bot-id", "7", "a/12"],
+            vec!["run", "--bot-id", "7", "hello"],
+            vec!["run", "--new", "--bot", "a", "--bot-id", "7", "hello"],
+        ] {
+            let refused = prepare(words.into_iter().map(str::to_owned).collect()).unwrap_err();
+            assert_eq!(refused.code, "usage");
+        }
     }
 
     #[test]

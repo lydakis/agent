@@ -15,9 +15,9 @@ Dependencies are locked; build outputs and the optional repository-local Cargo
 cache stay under ignored `.local/`.
 
 ```sh
-CARGO_HOME=.local/cargo cargo build --release --locked
-CARGO_HOME=.local/cargo cargo test --locked
-CARGO_HOME=.local/cargo cargo clippy --locked --all-targets -- -D warnings
+CARGO_HOME=.local/cargo cargo build --release --locked --workspace --bins
+CARGO_HOME=.local/cargo cargo test --locked --workspace
+CARGO_HOME=.local/cargo cargo clippy --locked --workspace --all-targets -- -D warnings
 AGENT_TEST_RUNTIME=1 AGENT_BENCH_TEST_ENGINES=1 .local/venv/bin/python -m unittest discover -s tests -v
 AGENT_TEST_RUNTIME=1 .local/venv/bin/python -m tests.run --jobs 4   # the same modules side by side
 .local/venv/bin/python -m bench run --engine rust --out .local/bench/rust
@@ -42,7 +42,7 @@ the Python venv kept as named runner caches so a job pays for a build once
 `.env.local` for checks that spend tokens):
 
 ```sh
-errand --profile cabal -- sh -c 'test -x .local/venv/bin/python || python3 -m venv .local/venv; .local/venv/bin/pip -q install psutil; cargo build --release --locked && cargo test'
+errand --profile cabal -- sh -ec 'test -x .local/venv/bin/python || python3 -m venv .local/venv; .local/venv/bin/pip install -r bench/requirements.txt; cargo build --release --locked --workspace --bins; cargo test --locked --workspace'
 errand --profile cabal -- sh -c 'AGENT_TEST_RUNTIME=1 .local/venv/bin/python -m unittest discover -s tests'
 ```
 
@@ -982,10 +982,12 @@ serve) is not a move: it fails or holds the turn, its detail starting with
 the instance's name and its facts naming it as `instance`. Weights, other
 strategies, spreading one bot's calls and moving mid-turn are left out, as is
 failing over to another provider (that is `[fallbacks]`). The model listing
-is the first instance's. `ready.providers.NAME` is the first instance's
-binding with every instance's under `instances`; `stats.providers.NAME` is
-`instances`, each instance's pools by name, and `away`, the bots off their
-first instance now. One instance is the provider as before.
+is the first instance's. `ready.providers.NAME` holds the first instance's
+binding. When there are several instances, or a single named account
+(protocol 124), `instances` lists their bindings by full name. An explicit
+`--provider NAME@ACCOUNT` must match one of them. For several instances,
+`stats.providers.NAME` gives each instance's pools under `instances` and
+the number of bots off their first instance under `away`.
 
 Responses requests explicitly include `reasoning.encrypted_content` even when
 no reasoning effort is configured, because a model can reason by default.
@@ -3569,7 +3571,9 @@ name, or a GLOB pattern naming every open bot it matches (a page in name
 order, `after` and `limit` as `bots` pages, 64 by default, at most 256,
 with `next_after`), with `no_turn_since_ms` only those running no turn
 whose last turn ended before then, or that never ran one; or `names`, 1 to
-256 names. It answers `{closed, refused, next_after}`: each closed bot with
+256 names. An optional `bot_id` pins a single exact `bot` name. Using
+`bot_id` with a pattern or `names` returns `invalid_close_selector`.
+It answers `{closed, refused, next_after}`: each closed bot with
 `bot_id`, `was_open`, `closed_ms` (kept first, as before), the
 `running_turn` it was marked in, and `stopped_turn` when the daemon
 stopped that turn, as `interrupt` stops one, so every client that closes
