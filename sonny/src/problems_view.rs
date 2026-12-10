@@ -1,26 +1,31 @@
 //! `/problems`: what agents reported as broken in their task or setup
-//! ([`crate::problems`]), every project's, in the pane. Two sections,
-//! worked out as it opens: New (never seen, or come again since) and
-//! Earlier, which starts folded; newest first in each. A report is seen
-//! once the pick stands on it or it is copied, kept beside the store so
-//! every window agrees, and no row moves while the page is open. The file
-//! is read off the screen thread as the page opens, and again only when a
-//! report comes ([`View::again`]), never on a timer.
+//! ([`crate::problems`]), in the pane, laid out as `/memory` is: sections
+//! with a count, one bold row per report with what it is muted under it,
+//! and `enter` opening a report as the pane's next page, whose turn opens
+//! in its agent. Every project's at first, as `/commons` opens, `a` this
+//! project's alone. Two sections, worked out as it opens: New (never seen,
+//! or come again since) and Earlier, which starts folded; newest first in
+//! each. A report is seen once the pick stands on it, it is opened or it
+//! is copied, kept beside the store so every window agrees, and no row
+//! moves while the page is open. The file is read off the screen thread
+//! as the page opens, and again only when a report comes
+//! ([`View::again`]), never on a timer.
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::hint::{Enter, Esc, Keys};
 use crate::problems::{Report, Seen};
 use crate::reading::{self, Before};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    style::{Color, Stylize},
+    style::{Color, Modifier, Stylize},
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr;
 
-/// The fewest columns a row's sentence keeps before its age gives way.
-const SENTENCE: usize = 24;
+/// Where a row's second line starts, under its words, as `/memory`'s.
+const DESCRIBED: &str = "   ";
 
 /// What a key did to the view.
 #[derive(Debug, PartialEq)]
@@ -31,6 +36,8 @@ pub enum Key {
     Open(String),
     /// Copy this text: the reports picked, one line of Markdown each.
     Copy(String),
+    /// Scroll a report's page one row: up (true) or down.
+    Scroll(bool),
 }
 
 /// A section of the page.
@@ -54,6 +61,11 @@ type Read = Result<(Vec<Report>, Seen), String>;
 /// `/problems`, open.
 pub struct View {
     store: PathBuf,
+    /// The window's project, whose agents `a` narrows the list to: those
+    /// its glob takes, as `/background` and `/usage` count them.
+    scope: crate::background::Scope,
+    /// Every project's reports, not only this one's: on at first.
+    every: bool,
     /// When the first read was asked: the sign's clock counts from it.
     asked: Instant,
     /// None until the first read lands; a failed first read's why.
@@ -65,12 +77,14 @@ pub struct View {
     earlier: Vec<usize>,
     /// What was seen, as read and since.
     seen: Seen,
-    /// Whether Earlier is open.
-    open: bool,
+    /// Whether each section is open: New, then Earlier.
+    open: [bool; 2],
     pick: Option<Pick>,
+    /// The report open as a page over the list, by its place in `reports`.
+    page: Option<usize>,
     /// `ctrl+f`: what is typed narrows the rows by sentence and agent; the
-    /// pick and the fold as they were, which `esc` puts back.
-    finding: Option<crate::find::Find<(Option<Pick>, bool)>>,
+    /// pick and the folds as they were, which `esc` puts back.
+    finding: Option<crate::find::Find<(Option<Pick>, [bool; 2])>>,
     /// The foot: what `y` copied.
     notice: Option<String>,
     done: Arc<Mutex<Vec<Read>>>,
@@ -83,24 +97,36 @@ pub struct View {
 
 impl View {
     /// Open on the reports beside `store`, read at once off the screen
-    /// thread; `wake` is called when a read is done.
-    pub fn open(store: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let mut view = Self::empty(store, wake);
+    /// thread, in the window of `scope`; `wake` is called when a read is
+    /// done.
+    pub fn open(
+        store: PathBuf,
+        scope: crate::background::Scope,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let mut view = Self::empty(store, scope, wake);
         view.again();
         view
     }
 
-    fn empty(store: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    fn empty(
+        store: PathBuf,
+        scope: crate::background::Scope,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         Self {
             store,
+            scope,
+            every: true,
             asked: Instant::now(),
             read: None,
             reports: Vec::new(),
             new: Vec::new(),
             earlier: Vec::new(),
             seen: Seen::new(),
-            open: false,
+            open: [true, false],
             pick: None,
+            page: None,
             finding: None,
             notice: None,
             done: Arc::new(Mutex::new(Vec::new())),
@@ -165,8 +191,7 @@ impl View {
             order.sort_by_key(|at| std::cmp::Reverse(self.reports[*at].last_ms));
             (self.new, self.earlier) = (order.into_iter())
                 .partition(|at| crate::problems::is_new(&self.reports[*at], &self.seen));
-            let first = self.items().first().copied();
-            self.go(first);
+            self.first();
             return;
         }
         let mut came = Vec::new();
@@ -185,23 +210,42 @@ impl View {
         came.extend(std::mem::take(&mut self.new));
         self.new = came;
         if self.pick.is_none() {
-            let first = self.items().first().copied();
-            self.go(first);
+            self.first();
         }
     }
 
-    /// Whether a find has words typed: Earlier stands open, and only the
-    /// rows that say them show.
+    /// The pick on the first report shown, else on the first heading.
+    fn first(&mut self) {
+        let items = self.items();
+        let first = (items.iter())
+            .find(|item| matches!(item, Pick::Row(_)))
+            .or(items.first())
+            .copied();
+        self.go(first);
+    }
+
+    /// Whether a find has words typed: every section stands open, and only
+    /// the rows that say them show.
     fn narrowed(&self) -> bool {
         self.finding.as_ref().is_some_and(crate::find::Find::typed)
     }
 
-    /// Whether the report at `at` shows while finding.
+    /// Whether the report at `at` is of the projects shown: every one, or
+    /// this one's alone after `a`.
+    fn ours(&self, at: usize) -> bool {
+        self.every || crate::lookout::subs::matches(&self.scope.glob, &self.reports[at].agent)
+    }
+
+    /// Whether the report at `at` shows: [`Self::ours`], and saying what a
+    /// find has typed.
     fn says(&self, at: usize) -> bool {
+        if !self.ours(at) {
+            return false;
+        }
+        let report = &self.reports[at];
         let Some(find) = self.finding.as_ref() else {
             return true;
         };
-        let report = &self.reports[at];
         find.says(&report.problem) || find.says(&report.agent)
     }
 
@@ -216,7 +260,7 @@ impl View {
 
     /// Whether a section's rows are laid out.
     fn is_open(&self, section: Section) -> bool {
-        section == Section::New || self.open || self.narrowed()
+        self.open[section as usize] || self.narrowed()
     }
 
     /// What the pick can stand on, in order: each section drawn, its
@@ -238,13 +282,6 @@ impl View {
 
     /// The pick on `pick`: a report it stands on is seen.
     fn go(&mut self, pick: Option<Pick>) {
-        // The first place is the first report where New has one.
-        let pick = match pick {
-            Some(Pick::Heading(Section::New)) if self.pick.is_none() => {
-                self.shown(Section::New).first().map(|at| Pick::Row(*at))
-            }
-            pick => pick,
-        };
         self.pick = pick;
         if let Some(Pick::Row(at)) = pick {
             self.see(&[at]);
@@ -271,63 +308,63 @@ impl View {
         });
     }
 
-    /// Whether a find is under way.
+    /// Whether a find is under way over the list.
     pub fn finding(&self) -> bool {
-        self.finding.is_some()
+        self.finding.is_some() && self.page.is_none()
     }
 
-    /// The find field, while finding: how many reports say what is typed,
-    /// of how many.
+    /// The find field over the list, while finding: how many reports say
+    /// what is typed, of how many shown. None on a report's page.
     pub fn field(&self) -> Option<crate::find::Field> {
-        let find = self.finding.as_ref()?;
+        let find = self.finding.as_ref().filter(|_| self.page.is_none())?;
         let left = self.shown(Section::New).len() + self.shown(Section::Earlier).len();
-        Some(crate::find::Field::rows(
-            &find.query,
-            left,
-            self.reports.len(),
-        ))
+        let of = (0..self.reports.len()).filter(|at| self.ours(*at)).count();
+        Some(crate::find::Field::rows(&find.query, left, of))
     }
 
     /// Words pasted while finding, as if typed: whether a find took them.
     pub fn paste(&mut self, text: &str) -> bool {
-        let Some(find) = &mut self.finding else {
+        let Some(find) = self.finding.as_mut().filter(|_| self.page.is_none()) else {
             return false;
         };
         find.paste(text);
-        self.found();
+        self.first();
         true
     }
 
-    /// What is typed changed: the pick on the first report that says it.
-    fn found(&mut self) {
-        let items = self.items();
-        let first = (items.iter())
-            .find(|item| matches!(item, Pick::Row(_)))
-            .or(items.first())
-            .copied();
-        self.go(first);
+    /// Whether a report is open as a page.
+    pub fn on_page(&self) -> bool {
+        self.page.is_some()
+    }
+
+    /// Back from a report's page to the list, as `←` there and the title's
+    /// `‹` go. Whether there was one to leave.
+    pub fn back(&mut self) -> bool {
+        self.page.take().is_some()
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Key {
         self.notice = None;
-        if let Some(find) = &mut self.finding {
-            match find.key(&key) {
-                crate::find::Typed::Dropped => {
-                    if let Some(find) = self.finding.take() {
-                        (self.pick, self.open) = find.before;
+        if self.page.is_none() {
+            if let Some(find) = &mut self.finding {
+                match find.key(&key) {
+                    crate::find::Typed::Dropped => {
+                        if let Some(find) = self.finding.take() {
+                            (self.pick, self.open) = find.before;
+                        }
+                        return Key::Stay;
                     }
-                    return Key::Stay;
+                    crate::find::Typed::Changed => {
+                        self.first();
+                        return Key::Stay;
+                    }
+                    crate::find::Typed::Held => return Key::Stay,
+                    crate::find::Typed::Other => {}
                 }
-                crate::find::Typed::Changed => {
-                    self.found();
-                    return Key::Stay;
-                }
-                crate::find::Typed::Held => return Key::Stay,
-                crate::find::Typed::Other => {}
+            } else if crate::find::opens(&key) && !self.reports.is_empty() {
+                self.finding = Some(crate::find::Find::new((self.pick, self.open)));
+                return Key::Stay;
             }
-        } else if crate::find::opens(&key) {
-            self.finding = Some(crate::find::Find::new((self.pick, self.open)));
-            return Key::Stay;
         }
         if key
             .modifiers
@@ -338,14 +375,27 @@ impl View {
                 _ => Key::Stay,
             };
         }
+        if let Some(at) = self.page {
+            return match key.code {
+                KeyCode::Esc => Key::Close,
+                KeyCode::Left => {
+                    self.page = None;
+                    Key::Stay
+                }
+                KeyCode::Enter | KeyCode::Right => Key::Open(self.reports[at].turn.clone()),
+                KeyCode::Up | KeyCode::Down => Key::Scroll(key.code == KeyCode::Up),
+                KeyCode::Char('y') => self.copy(vec![at]),
+                _ => Key::Stay,
+            };
+        }
         let items = self.items();
         let at = self
             .pick
             .and_then(|pick| items.iter().position(|item| *item == pick));
         match key.code {
-            KeyCode::Esc => Key::Close,
-            KeyCode::Up | KeyCode::Down | KeyCode::Char('k' | 'j') => {
-                let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
+            KeyCode::Esc => return Key::Close,
+            KeyCode::Up | KeyCode::Down => {
+                let down = key.code == KeyCode::Down;
                 let next = match (at, down) {
                     (Some(at), true) => (at + 1).min(items.len().saturating_sub(1)),
                     (Some(at), false) => at.saturating_sub(1),
@@ -354,58 +404,83 @@ impl View {
                 if let Some(next) = items.get(next) {
                     self.go(Some(*next));
                 }
-                Key::Stay
             }
-            KeyCode::Enter => match self.pick {
-                Some(Pick::Row(at)) => Key::Open(self.reports[at].turn.clone()),
-                Some(Pick::Heading(Section::Earlier)) if !self.narrowed() => {
-                    self.open = !self.open;
-                    Key::Stay
+            KeyCode::Enter | KeyCode::Right => self.go_in(),
+            KeyCode::Left => self.go_out(),
+            KeyCode::Char('a') if self.finding.is_none() => {
+                self.every = !self.every;
+                if !self.pick.is_some_and(|pick| self.items().contains(&pick)) {
+                    self.first();
                 }
-                _ => Key::Stay,
-            },
-            KeyCode::Right => {
-                if self.pick == Some(Pick::Heading(Section::Earlier)) {
-                    self.open = true;
-                }
-                Key::Stay
             }
-            KeyCode::Left => {
-                let in_earlier = match self.pick {
-                    Some(Pick::Heading(Section::Earlier)) => true,
-                    Some(Pick::Row(at)) => self.earlier.contains(&at),
-                    _ => false,
+            KeyCode::Char('y') if self.finding.is_none() => {
+                let rows = match self.pick {
+                    Some(Pick::Row(at)) => vec![at],
+                    Some(Pick::Heading(section)) => self.shown(section),
+                    None => return Key::Stay,
                 };
-                if in_earlier && self.open && !self.narrowed() {
-                    self.open = false;
-                    self.pick = Some(Pick::Heading(Section::Earlier));
-                }
-                Key::Stay
+                return self.copy(rows);
             }
-            KeyCode::Char('y') if self.finding.is_none() => self.copy(),
-            _ => Key::Stay,
+            _ => {}
+        }
+        Key::Stay
+    }
+
+    /// `→` or `enter` on the pick: a report opens as a page; a folded
+    /// section opens, and on an open one the pick steps in to its first
+    /// report.
+    fn go_in(&mut self) {
+        match self.pick {
+            Some(Pick::Row(at)) => self.page = Some(at),
+            Some(Pick::Heading(section)) if !self.is_open(section) => {
+                self.open[section as usize] = true;
+            }
+            Some(Pick::Heading(section)) => {
+                let first = self.shown(section).first().map(|at| Pick::Row(*at));
+                self.go(first.or(self.pick));
+            }
+            None => {}
         }
     }
 
-    /// Whether `←` has nothing here to fold: the pick is not in an open
-    /// Earlier.
-    pub fn left_ends(&self) -> bool {
-        let in_earlier = match self.pick {
-            Some(Pick::Heading(Section::Earlier)) => true,
-            Some(Pick::Row(at)) => self.earlier.contains(&at),
-            _ => false,
-        };
-        !(in_earlier && self.open && !self.narrowed())
+    /// The section the pick is in: its heading's, or its row's.
+    fn section_of(&self, pick: Pick) -> Section {
+        match pick {
+            Pick::Heading(section) => section,
+            Pick::Row(at) if self.earlier.contains(&at) => Section::Earlier,
+            Pick::Row(_) => Section::New,
+        }
     }
 
-    /// `y`: the picked report as one line of Markdown, or on a heading
-    /// every report of its section, each then seen.
-    fn copy(&mut self) -> Key {
-        let rows = match self.pick {
-            Some(Pick::Row(at)) => vec![at],
-            Some(Pick::Heading(section)) => self.shown(section),
-            None => return Key::Stay,
-        };
+    /// Whether `←` has nothing here to close: no page open, and the pick's
+    /// section not open to fold.
+    pub fn left_ends(&self) -> bool {
+        if self.page.is_some() {
+            return false;
+        }
+        match self.pick {
+            Some(pick) => {
+                let section = self.section_of(pick);
+                !self.open[section as usize] || self.narrowed()
+            }
+            None => true,
+        }
+    }
+
+    /// `←` on the pick: its section folds, the pick on its heading.
+    fn go_out(&mut self) {
+        if self.left_ends() {
+            return;
+        }
+        if let Some(pick) = self.pick {
+            let section = self.section_of(pick);
+            self.open[section as usize] = false;
+            self.pick = Some(Pick::Heading(section));
+        }
+    }
+
+    /// `y`: the reports at `rows`, one line of Markdown each, then seen.
+    fn copy(&mut self, rows: Vec<usize>) -> Key {
         let text: Vec<String> = rows.iter().map(|at| markdown(&self.reports[*at])).collect();
         self.see(&rows);
         self.notice = Some(match rows.len() {
@@ -415,11 +490,21 @@ impl View {
         Key::Copy(text.join("\n"))
     }
 
-    /// The row at `at` among those a click can pick (each heading and
-    /// report shown, in order) picked.
-    pub fn pick_at(&mut self, at: usize) {
-        if let Some(item) = self.items().get(at).copied() {
-            self.go(Some(item));
+    /// A click on the row at `at` among those a click can pick (each
+    /// heading and report shown, in order): a heading opens or folds, a
+    /// report opens as a page, as `/memory`'s rows do.
+    pub fn click(&mut self, at: usize) {
+        self.notice = None;
+        let Some(item) = self.items().get(at).copied() else {
+            return;
+        };
+        self.go(Some(item));
+        match item {
+            Pick::Heading(section) => {
+                let open = &mut self.open[section as usize];
+                *open = !*open;
+            }
+            Pick::Row(at) => self.page = Some(at),
         }
     }
 
@@ -428,35 +513,64 @@ impl View {
         self.notice.clone().map(Line::from)
     }
 
+    /// What the keys do, as the pane's title says it.
     pub fn keys(&self) -> String {
-        // Nothing to pick, find or copy.
+        let whose = match self.every {
+            true => "this project",
+            false => "every project",
+        };
+        if self.page.is_some() {
+            // The pane's title says `← back` first, beside its `‹`.
+            return (Keys::new().enter(Enter::Open))
+                .key("y", "copy")
+                .esc(Esc::Close)
+                .text();
+        }
+        // Nothing reported at all: nothing to pick, find or copy.
         if self.reports.is_empty() {
-            return crate::hint::Keys::new().esc(crate::hint::Esc::Close).text();
+            return Keys::new().esc(Esc::Close).text();
         }
-        let mut keys = crate::hint::Keys::new().pick();
-        if matches!(self.pick, Some(Pick::Row(_))) {
-            keys = keys.enter(crate::hint::Enter::Open);
+        let items = self.items();
+        let mut keys = match items.len() {
+            0 | 1 => Keys::new(),
+            _ => Keys::new().pick(),
+        };
+        // `enter` on an open heading steps in, as `→` does, and `←` folds:
+        // neither needs saying.
+        let opens = match self.pick {
+            Some(Pick::Row(_)) => true,
+            Some(Pick::Heading(section)) => !self.is_open(section),
+            None => false,
+        };
+        if opens {
+            keys = keys.enter(Enter::Open);
         }
+        // While finding, a letter is typed: the view's letters are not
+        // listed, and `esc` drops the find first.
         if self.finding.is_some() {
-            return keys.esc(crate::hint::Esc::Cancel).text();
+            return keys.esc(Esc::Cancel).text();
         }
-        if !self.earlier.is_empty() {
-            keys = keys.key("→←", "fold");
+        keys = keys.find().key("a", whose);
+        if self.pick.is_some() {
+            keys = keys.key("y", "copy");
         }
-        keys.find()
-            .key("y", "copy")
-            .esc(crate::hint::Esc::Close)
-            .text()
+        keys.esc(Esc::Close).text()
     }
 
     fn head(&self) -> Line<'static> {
-        let mut head = vec![Span::raw("every project").bold()];
+        let whose = match self.every {
+            true => "every project".to_owned(),
+            false => self.scope.project.clone(),
+        };
+        let mut head = vec![Span::raw(whose).bold()];
         let mut facts = Vec::new();
-        if !self.new.is_empty() {
-            facts.push(format!("{} new", self.new.len()));
+        let ours = |rows: &[usize]| rows.iter().filter(|at| self.ours(**at)).count();
+        let (new, earlier) = (ours(&self.new), ours(&self.earlier));
+        if new > 0 {
+            facts.push(format!("{new} new"));
         }
-        if !self.earlier.is_empty() {
-            facts.push(format!("{} earlier", self.earlier.len()));
+        if earlier > 0 {
+            facts.push(format!("{earlier} earlier"));
         }
         if !facts.is_empty() {
             head.push(Span::raw(format!(" · {}", facts.join(" · "))).dim());
@@ -465,11 +579,14 @@ impl View {
     }
 
     /// The card at `width`: its lines, the row the pick is on, where each
-    /// row a click picks starts (in [`View::pick_at`]'s order), each agent
+    /// row a click picks starts (in [`View::click`]'s order), each agent
     /// named and each turn shown as a link, with its row and columns.
     pub fn card(&self, width: usize, now_ms: i64) -> Card {
+        if let Some(at) = self.page {
+            return self.page_card(at, width, now_ms);
+        }
         let mut card = Card {
-            lines: vec![self.head(), Line::default()],
+            lines: vec![self.head()],
             ..Card::default()
         };
         let before = match &self.read {
@@ -482,31 +599,27 @@ impl View {
             Some(Ok(())) => None,
         };
         if let Some(before) = before {
+            card.lines.push(Line::default());
             card.lines.extend(reading::lines(before));
             return card;
         }
         let items = self.items();
-        if let Some(find) = self.finding.as_ref().filter(|_| items.is_empty()) {
+        if items.is_empty() {
+            card.lines.push(Line::default());
             card.lines
-                .push(Line::from(format!("nothing here matches {}", find.query)).dim());
+                .push(match self.finding.as_ref().filter(|find| find.typed()) {
+                    Some(find) => Line::from(format!("nothing here matches {}", find.query)).dim(),
+                    None => Line::from("No problems reported in this project."),
+                });
             return card;
         }
-        // The age gives way first, on every row alike, where a name and
-        // its age leave a sentence too little.
-        let widest = (items.iter())
-            .filter_map(|item| match item {
-                Pick::Row(at) => Some(self.reports[*at].agent.width() + 10),
-                Pick::Heading(_) => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let aged = width.saturating_sub(widest + 2) >= SENTENCE;
         for item in items {
             let picked = self.pick == Some(item);
             match item {
                 Pick::Heading(section) => {
-                    if card.lines.len() > 2 {
-                        card.lines.push(Line::default());
+                    card.lines.push(Line::default());
+                    if picked {
+                        card.at = card.lines.len();
                     }
                     let (name, count) = match section {
                         Section::New => ("New", self.shown(Section::New).len()),
@@ -521,7 +634,6 @@ impl View {
                     }
                     let mut heading = Line::from(heading);
                     if picked {
-                        card.at = card.lines.len();
                         crate::list::pick(&mut heading);
                     }
                     card.starts.push(card.lines.len());
@@ -532,87 +644,93 @@ impl View {
                         card.at = card.lines.len();
                     }
                     card.starts.push(card.lines.len());
-                    self.row(&mut card, at, width, aged, picked, now_ms);
+                    self.row(&mut card, at, width, picked, now_ms);
                 }
             }
         }
         card
     }
 
-    /// The report at `at` as its rows, at `width`, with its age where
-    /// `aged`; whole and with its turn and versions where `picked`.
-    fn row(&self, card: &mut Card, at: usize, width: usize, aged: bool, picked: bool, now: i64) {
+    /// The report at `at` as its rows at `width`, as `/memory` lists a
+    /// fact: its words bold on one row, cut at a word, then muted under
+    /// them its agent, how long ago it last came and how often it came.
+    fn row(&self, card: &mut Card, at: usize, width: usize, picked: bool, now: i64) {
         let report = &self.reports[at];
-        let ago = format!(
-            "{} ago",
-            crate::board_view::age((now - report.last_ms) / 1000)
-        );
-        let mut right = vec![Span::raw(report.agent.clone()).fg(Color::Blue)];
-        if aged {
-            right.push(Span::raw(format!(" · {ago}")).dim());
+        let words = cut_at_word(&one_line(&report.problem), width.saturating_sub(2).max(1));
+        let mut first = Line::from(vec![Span::raw(" "), Span::raw(words).bold()]);
+        if picked {
+            crate::list::pick(&mut first);
         }
-        let right_width = Line::from(right.clone()).width();
-        // The sentence's room on the first row, past which the name sits
-        // at the right edge, a column kept for the pick's end.
-        let room = width.saturating_sub(right_width + 3).max(1);
-        let words = one_line(&report.problem);
-        let (first, rest) = match picked {
-            true => split_at_word(&words, room),
-            false => (cut_at_word(&words, room), String::new()),
-        };
-        let gap = width.saturating_sub(first.width() + right_width + 1).max(2);
+        card.lines.push(first);
         let row = card.lines.len();
-        let from = (first.width() + gap) as u16;
+        let from = DESCRIBED.width() as u16;
         card.agents.push((
             row,
             from,
             from + report.agent.width() as u16,
             report.agent.clone(),
         ));
-        let mut spans = vec![Span::raw(first), Span::raw(" ".repeat(gap))];
-        spans.extend(right);
-        let mut lines = vec![Line::from(spans)];
-        for more in wrap(&rest, width.saturating_sub(1).max(1)) {
-            lines.push(Line::from(more));
+        let described = Line::from(vec![
+            Span::raw(report.agent.clone()),
+            Span::raw(format!(" · {}", about(report, now))).dim(),
+        ]);
+        card.lines.extend(crate::transcript::wrap(
+            described,
+            width.saturating_sub(1).max(8),
+            Span::raw(DESCRIBED),
+            Span::raw(DESCRIBED),
+        ));
+    }
+
+    /// The report at `at` as a page, as `/memory` shows a fact: its words
+    /// whole and bold, what it is muted under them, and the turn it last
+    /// came from, picked, which `enter` opens.
+    fn page_card(&self, at: usize, width: usize, now: i64) -> Card {
+        let report = &self.reports[at];
+        let mut card = Card::default();
+        card.lines.extend(crate::transcript::wrap(
+            Line::from(one_line(&report.problem)).bold(),
+            width,
+            Span::raw(""),
+            Span::raw(""),
+        ));
+        let mut facts = vec![about(report, now), format!("Sonny {}", report.sonny)];
+        if let Some(model) = &report.model {
+            facts.push(crate::models::named(model));
         }
-        if picked {
-            for line in &mut lines {
-                crate::list::pick(line);
-            }
-        }
-        card.lines.extend(lines);
-        if report.count > 1 {
+        card.lines.extend(crate::transcript::wrap(
+            Line::from(facts.join(" · ")).dim(),
+            width,
+            Span::raw(""),
+            Span::raw(""),
+        ));
+        card.at = card.lines.len();
+        let from = "from ".width() as u16;
+        card.turns.push((
+            card.at,
+            from,
+            from + report.turn.width() as u16,
+            report.turn.clone(),
+        ));
+        card.lines.push(Line::from(vec![
+            Span::raw("from ").dim(),
+            Span::raw(report.turn.clone())
+                .fg(Color::Blue)
+                .add_modifier(Modifier::REVERSED),
+        ]));
+        card
+    }
+}
+
+/// When a report last came and how often, in a row's muted words.
+fn about(report: &Report, now: i64) -> String {
+    let ago = crate::board_view::age((now - report.last_ms) / 1000);
+    match report.count {
+        n if n > 1 => {
             let first = crate::board_view::age((now - report.first_ms) / 1000);
-            card.lines
-                .push(Line::from(format!("  └ {} times, first {first} ago", report.count)).dim());
+            format!("{ago} ago · {n} times, first {first} ago")
         }
-        if !picked {
-            return;
-        }
-        let row = card.lines.len();
-        card.turns
-            .push((row, 4, 4 + report.turn.width() as u16, report.turn.clone()));
-        let mut turn = vec![
-            Span::raw("  └ "),
-            Span::raw(report.turn.clone()).fg(Color::Blue),
-        ];
-        if !aged {
-            turn.push(Span::raw(format!(" · {ago}")).dim());
-        }
-        card.lines.push(Line::from(turn));
-        let sonny = format!("Sonny {}", report.sonny);
-        let model = report.model.as_deref().map(crate::models::named);
-        match model {
-            Some(model) if 4 + sonny.width() + 3 + model.width() <= width.saturating_sub(1) => {
-                card.lines
-                    .push(Line::from(format!("  └ {sonny} · {model}")).dim());
-            }
-            Some(model) => {
-                card.lines.push(Line::from(format!("  └ {sonny}")).dim());
-                card.lines.push(Line::from(format!("    {model}")).dim());
-            }
-            None => card.lines.push(Line::from(format!("  └ {sonny}")).dim()),
-        }
+        _ => format!("{ago} ago"),
     }
 }
 
@@ -681,55 +799,6 @@ fn cut_at_word(text: &str, room: usize) -> String {
     out
 }
 
-/// `text` split where the first row of `room` ends, at a word.
-fn split_at_word(text: &str, room: usize) -> (String, String) {
-    // One space between words, so the first row is where the text starts.
-    let text = one_line(text);
-    let first = wrap(&text, room).into_iter().next().unwrap_or_default();
-    let rest = text[first.len()..].trim_start().to_owned();
-    (first, rest)
-}
-
-/// `text` wrapped at words to rows of `width`, a word longer than a row
-/// broken in it.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    for word in text.split(' ').filter(|word| !word.is_empty()) {
-        let joined = match row.is_empty() {
-            true => word.to_owned(),
-            false => format!("{row} {word}"),
-        };
-        if joined.width() <= width {
-            row = joined;
-            continue;
-        }
-        if !row.is_empty() {
-            rows.push(std::mem::take(&mut row));
-        }
-        let mut word = word.to_owned();
-        while word.width() > width {
-            // Each row takes a character at least, however wide.
-            let (mut head, mut wide) = (String::new(), 0);
-            for c in word.chars() {
-                let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-                if !head.is_empty() && wide + w > width {
-                    break;
-                }
-                head.push(c);
-                wide += w;
-            }
-            word = word[head.len()..].to_owned();
-            rows.push(head);
-        }
-        row = word;
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    rows
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -771,9 +840,18 @@ pub(crate) mod tests {
         store
     }
 
+    /// A window's scope over `project`, as a lead's window makes it.
+    fn scope(project: &str) -> crate::background::Scope {
+        crate::background::Scope {
+            project: project.into(),
+            lead: format!("{project}.lead"),
+            glob: format!("{project}.*"),
+        }
+    }
+
     /// The view open on `store`, its first read in.
     pub fn opened(store: &Path) -> View {
-        let mut view = View::open(store.to_owned(), Arc::new(|| {}));
+        let mut view = View::open(store.to_owned(), scope("shop"), Arc::new(|| {}));
         let at = Instant::now();
         while !view.drain() {
             assert!(at.elapsed().as_secs() < 5, "read");
@@ -922,26 +1000,60 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn enter_opens_the_picked_reports_turn_and_on_earlier_unfolds_it() {
+    fn enter_opens_a_report_as_a_page_whose_turn_enter_opens_and_on_earlier_unfolds_it() {
         let store = store(&three(), &[("shop.lead", "The gh sign-in is refused")]);
         let mut view = opened(&store);
+        // A report opens as a page over the list, as a fact in `/memory`.
+        assert_eq!(press(&mut view, KeyCode::Enter), Key::Stay);
+        assert!(view.on_page());
+        let card = view.card(60, NOW);
+        assert_eq!(
+            text(&card.lines),
+            [
+                "web_fetch returned nothing and no error for three pages",
+                "4m ago · Sonny 0.12.8 · GPT 6.1 Sol · openai",
+                "from shop.fix/40",
+            ]
+        );
+        // Its turn is picked at once, so `enter` opens it.
+        assert_eq!(card.at, 2);
+        assert_eq!(card.turns, [(2, 5, 16, "shop.fix/40".to_owned())]);
+        assert_eq!(view.keys(), "enter open · y copy · esc close");
         assert_eq!(
             press(&mut view, KeyCode::Enter),
             Key::Open("shop.fix/40".into())
         );
+        assert_eq!(
+            press(&mut view, KeyCode::Right),
+            Key::Open("shop.fix/40".into())
+        );
+        // A long report's page scrolls by the arrows, as `/memory`'s do.
+        assert_eq!(press(&mut view, KeyCode::Down), Key::Scroll(false));
+        assert_eq!(press(&mut view, KeyCode::Up), Key::Scroll(true));
+        // `←` goes back to the list, the pick where it was.
+        assert!(!view.left_ends());
+        press(&mut view, KeyCode::Left);
+        assert!(!view.on_page());
+        assert_eq!(view.pick, Some(Pick::Row(0)));
         for _ in 0..3 {
             press(&mut view, KeyCode::Down);
         }
         assert_eq!(view.pick, Some(Pick::Heading(Section::Earlier)));
-        assert_eq!(press(&mut view, KeyCode::Enter), Key::Stay);
+        assert_eq!(
+            view.keys(),
+            "↑↓ pick · enter open · ctrl+f find · a this project · y copy · esc close"
+        );
+        press(&mut view, KeyCode::Enter);
         assert!(
             text(&view.card(60, NOW).lines)
-                .last()
-                .unwrap()
-                .contains("gh sign-in")
+                .iter()
+                .any(|line| line.contains("gh sign-in"))
         );
+        // On an open heading, `enter` steps in to its first report.
+        press(&mut view, KeyCode::Enter);
+        assert!(matches!(view.pick, Some(Pick::Row(_))));
+        assert!(!view.on_page());
         // ← from its row folds it, the pick on its heading.
-        press(&mut view, KeyCode::Down);
         assert!(!view.left_ends());
         press(&mut view, KeyCode::Left);
         assert_eq!(view.pick, Some(Pick::Heading(Section::Earlier)));
@@ -953,6 +1065,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_click_opens_a_report_or_folds_a_heading_and_the_page_goes_back() {
+        let store = store(&three(), &[("shop.lead", "The gh sign-in is refused")]);
+        let mut view = opened(&store);
+        // New, its three, then Earlier: a click on Earlier opens it.
+        view.click(4);
+        assert_eq!(view.pick, Some(Pick::Heading(Section::Earlier)));
+        assert!(view.is_open(Section::Earlier));
+        view.click(4);
+        assert!(!view.is_open(Section::Earlier));
+        view.click(2);
+        assert_eq!(view.page, Some(view.new[1]));
+        assert!(view.back());
+        assert!(!view.back());
+    }
+
+    #[test]
+    fn a_shows_this_projects_reports_alone_and_again_every_projects() {
+        let store = store(&three(), &[("shop.lead", "The gh sign-in is refused")]);
+        let mut view = opened(&store);
+        press(&mut view, KeyCode::Char('a'));
+        let card = text(&view.card(60, NOW).lines);
+        assert_eq!(card[0], "shop · 1 new · 1 earlier");
+        assert!(
+            !card.iter().any(|l| l.contains("tally.halves")),
+            "{card:#?}"
+        );
+        assert_eq!(
+            view.keys(),
+            "↑↓ pick · enter open · ctrl+f find · a every project · y copy · esc close"
+        );
+        // The pick stays on the report it stood on, still shown.
+        assert_eq!(view.pick, Some(Pick::Row(0)));
+        press(&mut view, KeyCode::Char('a'));
+        assert_eq!(
+            text(&view.card(60, NOW).lines)[0],
+            "every project · 3 new · 1 earlier"
+        );
+        // A project with none says so, and `a` widens it again.
+        let mut none = opened(&store);
+        none.scope = scope("calc");
+        press(&mut none, KeyCode::Char('a'));
+        assert_eq!(
+            text(&none.card(60, NOW).lines),
+            ["calc", "", "No problems reported in this project."]
+        );
+        assert_eq!(none.keys(), "ctrl+f find · a every project · esc close");
+        // A dotted project's own tasks are its, as its window's scope has them.
+        let mut dotted = opened(&self::store(&[("shop.web.page", WEB, 4, 1)], &[]));
+        dotted.scope = scope("shop.web");
+        press(&mut dotted, KeyCode::Char('a'));
+        assert_eq!(text(&dotted.card(60, NOW).lines)[0], "shop.web · 1 new");
+    }
+
+    #[test]
     fn a_find_narrows_by_words_and_agent_and_opens_earlier_while_it_finds() {
         let store = store(&three(), &[("shop.lead", "The gh sign-in is refused")]);
         let mut view = opened(&store);
@@ -960,7 +1126,8 @@ pub(crate) mod tests {
         view.paste("shop");
         let card = text(&view.card(60, NOW).lines);
         assert!(
-            card.iter().any(|l| l.starts_with("The gh sign-in")),
+            card.iter()
+                .any(|l| l.trim_start().starts_with("The gh sign-in")),
             "{card:#?}"
         );
         assert!(
@@ -977,16 +1144,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_character_wider_than_the_row_still_takes_a_row_of_its_own() {
-        assert_eq!(wrap("界界 a", 1), ["界", "界", "a"]);
-        assert_eq!(
-            split_at_word("web  fetch\nfailed", 9),
-            ("web fetch".into(), "failed".into())
-        );
-    }
-
-    #[test]
-    fn a_row_at_60_and_at_44_the_age_giving_way_first_then_the_sentence_the_name_staying() {
+    fn a_row_is_its_words_on_one_row_and_its_agent_and_age_muted_under_never_growing_when_picked() {
         let store = store(&three(), &[("shop.lead", "The gh sign-in is refused")]);
         let view = opened(&store);
         let wide = text(&view.card(60, NOW).lines);
@@ -994,57 +1152,45 @@ pub(crate) mod tests {
             &wide[2..9],
             [
                 "New · 3",
-                "web_fetch returned nothing and no error   shop.fix · 4m ago",
-                "for three pages",
-                "  └ shop.fix/40",
-                "  └ Sonny 0.12.8 · GPT 6.1 Sol · openai",
-                "The worktree Sonny said it made at…   tally.halves · 1h ago",
-                "  └ 12 times, first 2d ago",
+                " web_fetch returned nothing and no error for three pages",
+                "   shop.fix · 4m ago",
+                " The worktree Sonny said it made at ~/tally/.work/halves…",
+                "   tally.halves · 1h ago · 12 times, first 2d ago",
+                " ChatGPT sign-in was refused though the key is set",
+                "   books.audit · 3h ago",
             ]
         );
         assert!(wide.iter().all(|line| line.width() <= 60), "{wide:#?}");
         let narrow = text(&view.card(44, NOW).lines);
         assert_eq!(
-            &narrow[2..10],
+            &narrow[3..8],
             [
-                "New · 3",
-                "web_fetch returned nothing and no  shop.fix",
-                "error for three pages",
-                "  └ shop.fix/40 · 4m ago",
-                "  └ Sonny 0.12.8 · GPT 6.1 Sol · openai",
-                "The worktree Sonny said it…    tally.halves",
-                "  └ 12 times, first 2d ago",
-                "ChatGPT sign-in was refused…    books.audit",
+                " web_fetch returned nothing and no error…",
+                "   shop.fix · 4m ago",
+                " The worktree Sonny said it made at…",
+                "   tally.halves · 1h ago · 12 times, first",
+                "   2d ago",
             ]
         );
         assert!(narrow.iter().all(|line| line.width() <= 44), "{narrow:#?}");
-        // The pick is reversed from its first letter to a column past its
-        // last word, on each of its rows, and never bold.
+        // The pick is the first row alone reversed, as `/memory`'s.
         let card = view.card(60, NOW);
         let reversed = |line: &Line| {
             (line.spans.iter())
-                .filter(|s| {
-                    s.style
-                        .add_modifier
-                        .contains(ratatui::style::Modifier::REVERSED)
-                })
+                .filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
                 .map(|s| s.content.as_ref())
                 .collect::<String>()
         };
+        assert_eq!(card.at, 3);
         assert_eq!(
             reversed(&card.lines[3]),
-            "web_fetch returned nothing and no error   shop.fix · 4m ago "
+            "web_fetch returned nothing and no error for three pages "
         );
-        assert_eq!(reversed(&card.lines[4]), "for three pages ");
-        assert_eq!(reversed(&card.lines[5]), "");
-        assert!(card.lines[3].spans.iter().all(|s| {
-            !s.style
-                .add_modifier
-                .contains(ratatui::style::Modifier::BOLD)
-        }));
-        // The name and the turn open, where they are drawn.
-        assert_eq!(card.agents[0], (3, 42, 50, "shop.fix".to_owned()));
-        assert_eq!(card.turns, [(5, 4, 15, "shop.fix/40".to_owned())]);
+        assert_eq!(reversed(&card.lines[4]), "");
+        // The agent opens, where it is drawn; the list shows no turn.
+        assert_eq!(card.agents[0], (4, 3, 11, "shop.fix".to_owned()));
+        assert!(card.turns.is_empty());
+        assert_eq!(card.starts, [2, 3, 5, 7, 10]);
     }
 
     #[test]
@@ -1111,7 +1257,7 @@ pub(crate) mod tests {
     #[test]
     fn a_read_that_works_after_one_that_failed_lays_the_sections_out() {
         let store = store(&three(), &[("shop.lead", "The gh sign-in is refused")]);
-        let mut view = View::empty(store.clone(), Arc::new(|| {}));
+        let mut view = View::empty(store.clone(), scope("shop"), Arc::new(|| {}));
         view.landed(Err("busy".into()));
         assert_eq!(view.read, Some(Err("busy".into())));
         view.landed(crate::problems::read(&store));
