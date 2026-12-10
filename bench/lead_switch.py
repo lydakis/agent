@@ -34,7 +34,6 @@ the asks of the whole store.
     python3 -m bench.lead_switch --build main=target/release --sizes 50,5000,10000 --out .local/lead
 """
 import argparse
-import itertools
 import json
 import os
 import random
@@ -134,8 +133,10 @@ def settle(store, asks, leads):
         project = int(name[1:name.index('.')])
         if project >= leads:
             others.setdefault(project, []).append((bot, name))
-    # One from each project in turn.
-    askers = [bot for row in itertools.zip_longest(*others.values()) for bot in row if bot][:ASKERS]
+    # Two from each project in turn (its lead and a task, then two more),
+    # so tasks ask, and are forked, at every size.
+    askers = [bot for *_, bot in sorted((n // 2, project, n, bot) for project, bots in others.items()
+                                         for n, bot in enumerate(bots))][:ASKERS]
     owners = [lead] * asks + [askers[k % len(askers)][0] for k in range(int(asks * SPREAD))]
     rng, now, rows, nodes = random.Random(9), int(time.time() * 1000), [], {}
     for k, bot in enumerate(owners):
