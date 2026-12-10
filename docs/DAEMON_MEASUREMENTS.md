@@ -16996,3 +16996,42 @@ turn and warned on nothing: admission, completion, footprint, lifecycle
 and Sonny within its bounds. The change adds one number to a call's place
 in line and a branch taken only on a full ramp, which those benches never
 reach.
+
+## Compressed request bodies to OpenAI and Anthropic, 2026-12-10
+
+What it optimizes: the time a long request takes to reach OpenAI's or
+Anthropic's endpoint, and the bytes sent. Guardrails: no work on the
+runtime's thread, nothing changes on any other endpoint (every Bedrock
+route, OpenRouter, custom URLs and the mock providers send byte for byte
+what they sent before).
+
+A request body of 2 KiB or more is compressed whole on the blocking pool,
+zstd at level 3 for `api.openai.com` (OpenAI keys and Sign in with
+ChatGPT), as OpenAI documents and as Codex sends it (zstd level 3 on the
+whole body, codex-rs/http-client/src/request.rs, ce060afc64), and gzip at
+level 3 for
+`api.anthropic.com`, the one encoding it takes. The cost is CPU before the
+first byte goes out; the gain is the upload saved.
+
+Measured on this container (4 cores) with the same crates and levels, on
+Responses request bodies built from this repository's sources, docs and
+tool outputs (20 runs each, release build). The last row holds one
+200 KB picture of random bytes, the worst case for a picture.
+
+| Body | zstd size | zstd time | gzip size | gzip time |
+| --- | --- | ---: | --- | ---: |
+| 268 KB | 81 KB (3.3x) | 1.3 ms | 80 KB (3.3x) | 4.3 ms |
+| 1,045 KB | 311 KB (3.4x) | 5.7 ms | 317 KB (3.3x) | 17.6 ms |
+| 4,107 KB | 1,181 KB (3.5x) | 27.2 ms | 1,213 KB (3.4x) | 69.1 ms |
+| 1,068 KB with a picture | 438 KB (2.4x) | 4.5 ms | 445 KB (2.4x) | 22.0 ms |
+
+A 1 MB body saves about 0.73 MB of upload. At a 20 Mbit/s uplink that is
+about 0.29 s against 6 ms (zstd) or 18 ms (gzip) of compressing. The
+compressing costs more than it saves only past an uplink of about
+1 Gbit/s for zstd and about 330 Mbit/s for gzip. At 30 agents each
+sending a 1 MB Anthropic call every 10 s, the compressing takes about 5%
+of one core.
+
+The Perf workflow's screens run against the mock providers on loopback,
+which take bodies as they are, so they measure only that the path to them
+is unchanged.
