@@ -3747,14 +3747,15 @@ fn start_daemon_with(
     if replace {
         command.arg("--replace");
     }
-    let out = command
-        .arg("--store")
-        .arg(store)
-        .arg("--socket")
-        .arg(socket)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("{}: {e}", bin.display()))?;
+    let out = agent_client::process::output(
+        command
+            .arg("--store")
+            .arg(store)
+            .arg("--socket")
+            .arg(socket)
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("{}: {e}", bin.display()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let failure = stderr
@@ -5225,7 +5226,11 @@ fn open(target: &str) -> Result<(), String> {
             _ => format!("nothing opens on this machine; copied {target}"),
         });
     }
-    open::that_detached(target).map_err(|error| {
+    {
+        let _held = agent_client::process::held();
+        open::that_detached(target)
+    }
+    .map_err(|error| {
         term::copy(target);
         format!("couldn't open it ({error}); copied {target}")
     })
@@ -32958,8 +32963,8 @@ mod tests {
         // whether one is the waiting window's, and waits to be let on.
         // One started before that window opened the lock starts again.
         let (started, mut go) = loop {
-            let (mut forked, forked_in) = std::io::pipe().unwrap();
-            let (go_out, mut go) = std::io::pipe().unwrap();
+            let (mut forked, forked_in) = agent_client::process::pipe().unwrap();
+            let (go_out, mut go) = agent_client::process::pipe().unwrap();
             let (told, waits) = (forked_in.as_raw_fd(), go_out.as_raw_fd());
             let mut command = std::process::Command::new("/bin/sh");
             command.args(["-c", "exit 0"]);
@@ -32984,7 +32989,7 @@ mod tests {
                     Ok(())
                 });
             }
-            let started = std::thread::spawn(move || command.status());
+            let started = std::thread::spawn(move || agent_client::process::status(&mut command));
             let mut found = [0u8];
             forked.read_exact(&mut found).unwrap();
             if found[0] == 1 {

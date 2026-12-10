@@ -9349,17 +9349,18 @@ mod tests {
             post("b.y", json!({"reply": {"thread": "t", "text": "one"}}));
             crate::commons::told(&crash.home, "c.z", "t", &[0, 1]);
             post("c.z", json!({"reply": {"thread": "t", "text": "two"}}));
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "lookout::tests::commons_crash_child",
-                    "--exact",
-                    "--nocapture",
-                ])
-                .env("HOME", &crash.home)
-                .env("SONNY_CRASH_STEP", step)
-                .env("SONNY_CRASH_STORE", &crash.store)
-                .output()
-                .unwrap();
+            let child = agent_client::process::output(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "lookout::tests::commons_crash_child",
+                        "--exact",
+                        "--nocapture",
+                    ])
+                    .env("HOME", &crash.home)
+                    .env("SONNY_CRASH_STEP", step)
+                    .env("SONNY_CRASH_STORE", &crash.store),
+            )
+            .unwrap();
             assert!(
                 !child.status.success(),
                 "{step}: the child ran to the end: {}",

@@ -52,18 +52,19 @@ fn server(home: &Path) -> (Child, String) {
 
 /// The server, with `env` beside.
 fn serving(home: &Path, env: &[(&str, &str)]) -> (Child, String) {
-    let mut child = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../tests/mcp_sigv4_server.py"
-        ))
-        .envs(env.iter().copied())
-        .env("MCP_SIGV4", "execute-api/us-east-1")
-        .env("MCP_KEYS", KEYS)
-        .env("MCP_SIGNED", home.join("signed"))
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = agent_client::process::spawn(
+        Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../tests/mcp_sigv4_server.py"
+            ))
+            .envs(env.iter().copied())
+            .env("MCP_SIGV4", "execute-api/us-east-1")
+            .env("MCP_KEYS", KEYS)
+            .env("MCP_SIGNED", home.join("signed"))
+            .stdout(Stdio::piped()),
+    )
+    .unwrap();
     let mut port = String::new();
     std::io::BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut port)
@@ -105,13 +106,14 @@ fn sonny(home: &Path, keys: &str) -> Command {
 
 /// `sonny mcp exec -` running `script`.
 fn exec(home: &Path, keys: &str, script: &str) -> std::process::Output {
-    let mut child = sonny(home, keys)
-        .args(["mcp", "exec", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = agent_client::process::spawn(
+        sonny(home, keys)
+            .args(["mcp", "exec", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap();
     (child.stdin.take().unwrap())
         .write_all(script.as_bytes())
         .unwrap();
@@ -179,14 +181,15 @@ fn deploy(home: &Path) -> serde_json::Value {
     std::fs::create_dir_all(&source).unwrap();
     let wants = home.join("wants.json");
     std::fs::write(&wants, r#"{"follows": [{"topics": ["deploy.done"]}]}"#).unwrap();
-    let mut child = sonny(home, r#"[["AKIDONE", "secret-one", 3600]]"#)
-        .args(["mcp", "events", "ledger"])
-        .env("SONNY_SOURCE_DIR", &source)
-        .env("SONNY_SOURCE_WANTS", &wants)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = agent_client::process::spawn(
+        sonny(home, r#"[["AKIDONE", "secret-one", 3600]]"#)
+            .args(["mcp", "events", "ledger"])
+            .env("SONNY_SOURCE_DIR", &source)
+            .env("SONNY_SOURCE_WANTS", &wants)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap();
     let (lines, read) = std::sync::mpsc::channel();
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
@@ -290,7 +293,7 @@ fn an_origin_found_to_speak_the_older_protocols_is_not_asked_to_discover_again()
     let config = server_at("ledger") + &server_at("books");
     std::fs::write(home.join(".agent/config.toml"), config).unwrap();
     let keys = r#"[["AKIDONE", "secret-one", 3600]]"#;
-    let listed = sonny(&home, keys).args(["mcp", "list"]).output().unwrap();
+    let listed = agent_client::process::output(sonny(&home, keys).args(["mcp", "list"])).unwrap();
     assert!(listed.status.success(), "{listed:?}");
     std::fs::remove_file(home.join("signed")).unwrap();
     let ran = exec(

@@ -4,26 +4,17 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 
-/// Held while a test here makes a pipe or starts a process. On macOS a
-/// pipe is made and only then kept from the processes started after it,
-/// so a process another test starts in between holds that pipe's end
-/// open: a command's stdin that never ends, and the command never reads
-/// its script.
-static SPAWNING: Mutex<()> = Mutex::new(());
-
-/// `command` started, no other test here making a pipe meanwhile: every
-/// process a test here starts goes through it.
+/// `command` started through the gate every start here takes: on macOS a
+/// pipe one test makes as another starts a process stays open in it, and
+/// a command's stdin never ends.
 fn spawn(command: &mut Command) -> Child {
-    let _held = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-    command.spawn().unwrap()
+    agent_client::process::spawn(command).unwrap()
 }
 
-/// A pipe, made while no other test here starts a process.
+/// A pipe, made through the same gate.
 fn pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
-    let _held = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-    std::io::pipe().unwrap()
+    agent_client::process::pipe().unwrap()
 }
 
 /// A log server that knows each cursor only in the session it gave it,

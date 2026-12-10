@@ -1902,7 +1902,8 @@ async fn output(
     // `sonny tool` takes one, held while agent-browser runs, from the
     // agent's own share.
     let _place = crate::budget::processes().admit(&launch.owner).await;
-    (command.output().await).map_err(|e| format!("{PROGRAM} could not start: {e}"))
+    (agent_client::process::output_tokio(&mut command).await)
+        .map_err(|e| format!("{PROGRAM} could not start: {e}"))
 }
 
 /// Answer `call`, a `browser` call: run its commands in its agent's
@@ -2402,7 +2403,7 @@ async fn start_chrome(dir: &Path, copied: bool, shown: Option<&str>) -> Result<S
         .stderr(std::process::Stdio::null())
         // Its own, outliving the call that started it.
         .process_group(0);
-    let mut child = (command.spawn())
+    let mut child = (agent_client::process::spawn_tokio(&mut command))
         .map_err(|e| format!("Chrome ({}) could not start: {e}", program.display()))?;
     let began = std::time::Instant::now();
     loop {
@@ -4391,7 +4392,8 @@ mod tests {
         // An old folder of a Sonny gone is swept; one of another still
         // running, which holds its own, is not.
         let gone = {
-            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let mut child =
+                agent_client::process::spawn(&mut std::process::Command::new("true")).unwrap();
             child.wait().unwrap();
             child.id()
         };

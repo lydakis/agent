@@ -119,11 +119,12 @@ impl Lab {
         if stdin.is_some() {
             command.stdin(std::process::Stdio::piped());
         }
-        let mut child = command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = agent_client::process::spawn(
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .unwrap();
         if let Some(stdin) = stdin {
             use std::io::Write;
             child
@@ -503,23 +504,24 @@ fn a_task_starts_with_the_agent_installed_beside_sonny() {
         std::fs::copy(env!("CARGO_BIN_EXE_sonny"), &sonny).unwrap();
     }
     std::fs::rename(&lab.agent, lab.scratch.join("libexec/agent")).unwrap();
-    let mut child = Command::new(&sonny)
-        .args(["tool", "start_task"])
-        .current_dir(&lab.repo)
-        .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
-        .env("HOME", &lab.home)
-        .env_remove("XDG_STATE_HOME")
-        // Run from an agent's shell, the store and socket would be its
-        // daemon's: the lab's are found from its home.
-        .env_remove("AGENT_STORE")
-        .env_remove("AGENT_SOCKET")
-        .env("AGENT_BOT", "demo.lead")
-        .env_remove("AGENT_BIN")
-        .env("AGENT_LOG", lab.scratch.join("run.log"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = agent_client::process::spawn(
+        Command::new(&sonny)
+            .args(["tool", "start_task"])
+            .current_dir(&lab.repo)
+            .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
+            .env("HOME", &lab.home)
+            .env_remove("XDG_STATE_HOME")
+            // Run from an agent's shell, the store and socket would be its
+            // daemon's: the lab's are found from its home.
+            .env_remove("AGENT_STORE")
+            .env_remove("AGENT_SOCKET")
+            .env("AGENT_BOT", "demo.lead")
+            .env_remove("AGENT_BIN")
+            .env("AGENT_LOG", lab.scratch.join("run.log"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped()),
+    )
+    .unwrap();
     use std::io::Write;
     let start = serde_json::json!({"title": "Synthetic work", "name": "fix", "brief": "fix it"});
     let invocation = serde_json::json!({

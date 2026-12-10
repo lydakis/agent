@@ -637,9 +637,9 @@ fn luminance((r, g, b): (f32, f32, f32)) -> f32 {
 pub fn copy(text: &str) {
     if cfg!(target_os = "macos")
         && std::env::var_os("SSH_CONNECTION").is_none()
-        && let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
+        && let Ok(mut child) = agent_client::process::spawn(
+            std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()),
+        )
     {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());

@@ -1869,12 +1869,13 @@ mod tests {
         }
         std::fs::write(ws.join(".agents/project.toml"), "name = \"ws\"\n").unwrap();
         let git = |dir: &Path| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["init", "-q"])
-                .output()
-                .unwrap();
+            let out = agent_client::process::output(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(["init", "-q"]),
+            )
+            .unwrap();
             assert!(out.status.success());
         };
         git(&repo);
@@ -2003,12 +2004,13 @@ mod tests {
         file(&a, "name = \"a\"\nsubfolders = \"project\"\n");
         file(&own, "name = \"own\"\n");
         for repo in [&pkg, &own] {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(["init", "-q"])
-                .output()
-                .unwrap();
+            let out = agent_client::process::output(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["init", "-q"]),
+            )
+            .unwrap();
             assert!(out.status.success());
         }
         std::fs::create_dir_all(pkg.join("src")).unwrap();

@@ -74,11 +74,12 @@ fn linger() -> Result<(), String> {
     if Path::new("/var/lib/systemd/linger").join(user()).exists() {
         return Ok(());
     }
-    let out = std::process::Command::new("loginctl")
-        .arg("enable-linger")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("loginctl: {e}"))?;
+    let out = agent_client::process::output(
+        std::process::Command::new("loginctl")
+            .arg("enable-linger")
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("loginctl: {e}"))?;
     match out.status.success() {
         true => Ok(()),
         false => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),

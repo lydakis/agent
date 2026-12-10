@@ -12,6 +12,7 @@ pub mod judge;
 pub mod memory;
 pub mod models;
 pub mod policy;
+pub mod process;
 pub mod project;
 pub mod rules;
 pub mod socket;
@@ -1055,7 +1056,7 @@ mod tests {
         let mut command = std::process::Command::new("sleep");
         command.arg("5");
         own_session(&mut command);
-        let mut child = command.spawn().unwrap();
+        let mut child = crate::process::spawn(&mut command).unwrap();
         let pid = child.id() as libc::pid_t;
         // SAFETY: getsid only reads the session of a process this test owns.
         let (theirs, ours) = unsafe { (libc::getsid(pid), libc::getsid(0)) };

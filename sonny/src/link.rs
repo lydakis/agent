@@ -1932,13 +1932,14 @@ async fn upgrading(
     if matches!(which, Behind::There | Behind::Both) {
         let _ = writeln!(out, "{}: sonny upgrade", link.host);
         let sonny = link.command.as_deref().unwrap_or("sonny");
-        let status = (ssh(link).arg(format!("{} upgrade", quoted(sonny))))
-            .stdin(std::process::Stdio::null())
-            .stdout(pipe(&out)?)
-            .stderr(pipe(&out)?)
-            .status()
-            .await
-            .map_err(|e| format!("ssh could not start: {e}"))?;
+        let status = agent_client::process::status_tokio(
+            (ssh(link).arg(format!("{} upgrade", quoted(sonny))))
+                .stdin(std::process::Stdio::null())
+                .stdout(pipe(&out)?)
+                .stderr(pipe(&out)?),
+        )
+        .await
+        .map_err(|e| format!("ssh could not start: {e}"))?;
         if !status.success() {
             return Err(last_line(log).unwrap_or_else(|| format!("exited with {status}")));
         }
@@ -1948,17 +1949,18 @@ async fn upgrading(
         let me = (crate::skills::sonny_path())
             .or_else(|| crate::named::me().ok())
             .ok_or("this Sonny's program is not found")?;
-        let status = tokio::process::Command::new(me)
-            .arg("upgrade")
-            .current_dir("/")
-            .env_remove("AGENT_COMPANION")
-            .stdin(std::process::Stdio::null())
-            .stdout(pipe(&out)?)
-            .stderr(pipe(&out)?)
-            .process_group(0)
-            .status()
-            .await
-            .map_err(|e| format!("sonny upgrade could not start: {e}"))?;
+        let status = agent_client::process::status_tokio(
+            tokio::process::Command::new(me)
+                .arg("upgrade")
+                .current_dir("/")
+                .env_remove("AGENT_COMPANION")
+                .stdin(std::process::Stdio::null())
+                .stdout(pipe(&out)?)
+                .stderr(pipe(&out)?)
+                .process_group(0),
+        )
+        .await
+        .map_err(|e| format!("sonny upgrade could not start: {e}"))?;
         if !status.success() {
             return Err(last_line(log).unwrap_or_else(|| format!("exited with {status}")));
         }
@@ -2125,14 +2127,15 @@ async fn dial(
 ) -> Result<(), String> {
     let sonny = link.command.as_deref().unwrap_or("sonny");
     let remote = format!("{} link serve {}", quoted(sonny), quoted(&machine_of(link)));
-    let mut child = ssh(link)
-        .arg(remote)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("ssh could not start: {e}"))?;
+    let mut child = agent_client::process::spawn_tokio(
+        ssh(link)
+            .arg(remote)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true),
+    )
+    .map_err(|e| format!("ssh could not start: {e}"))?;
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
@@ -2440,8 +2443,7 @@ async fn lent_tool(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = command
-        .spawn()
+    let mut child = agent_client::process::spawn_tokio(&mut command)
         .map_err(|e| ("tool_refused", e.to_string()))?;
     let mut held = child.stdin.take();
     if let Some(stdin) = &mut held {
@@ -2769,7 +2771,11 @@ fn opened(payload: &Value) -> Result<String, String> {
         if !url.starts_with("https://") && !url.starts_with("http://") {
             return Err("only web addresses open here".into());
         }
-        open::that_detached(url).map_err(|e| e.to_string())?;
+        {
+            let _held = agent_client::process::held();
+            open::that_detached(url)
+        }
+        .map_err(|e| e.to_string())?;
         return Ok(format!("opened {url}"));
     }
     let name = payload["file"]["name"].as_str().unwrap_or_default();
@@ -2797,12 +2803,17 @@ fn opened(payload: &Value) -> Result<String, String> {
     if cfg!(target_os = "macos") {
         // As a browser marks what it downloads, so Gatekeeper asks first.
         let mark = format!("0081;{:x};Sonny;", now_ms() / 1000);
-        let _ = std::process::Command::new("/usr/bin/xattr")
-            .args(["-w", "com.apple.quarantine", &mark])
-            .arg(&file)
-            .status();
+        let _ = agent_client::process::status(
+            std::process::Command::new("/usr/bin/xattr")
+                .args(["-w", "com.apple.quarantine", &mark])
+                .arg(&file),
+        );
     }
-    open::that_detached(&file).map_err(|e| e.to_string())?;
+    {
+        let _held = agent_client::process::held();
+        open::that_detached(&file)
+    }
+    .map_err(|e| e.to_string())?;
     Ok(format!("opened {name}"))
 }
 
@@ -2955,10 +2966,9 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
     }
     println!("Looking for Sonny on {host}…");
     let found = |host: &str| -> Result<Option<String>, String> {
-        let out = std::process::Command::new("ssh")
+        let out = agent_client::process::output(std::process::Command::new("ssh")
             .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "--", host])
-            .arg("sh -lc 'command -v sonny || { test -x \"$HOME/.local/bin/sonny\" && echo \"$HOME/.local/bin/sonny\"; }'")
-            .output()
+            .arg("sh -lc 'command -v sonny || { test -x \"$HOME/.local/bin/sonny\" && echo \"$HOME/.local/bin/sonny\"; }'"))
             .map_err(|e| format!("ssh could not start: {e}"))?;
         match out.status.code() {
             Some(255) => Err(format!(
@@ -2985,27 +2995,25 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
             let install = format!(
                 "curl -fsSL https://raw.githubusercontent.com/lydakis/agent/main/install.sh | {pinned}sh"
             );
-            let status = std::process::Command::new("ssh")
-                .args(["-t", "--", host, &install])
-                .status()
-                .map_err(|e| format!("ssh could not start: {e}"))?;
+            let status = agent_client::process::status(
+                std::process::Command::new("ssh").args(["-t", "--", host, &install]),
+            )
+            .map_err(|e| format!("ssh could not start: {e}"))?;
             if !status.success() {
                 return Err(format!("installing Sonny on {host} failed"));
             }
             found(host)?.ok_or(format!("Sonny is still not found on {host}"))?
         }
     };
-    let there = std::process::Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "--",
-            host,
-            &format!("{} --version", quoted(&command)),
-        ])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .unwrap_or_default();
+    let there = agent_client::process::output(std::process::Command::new("ssh").args([
+        "-o",
+        "BatchMode=yes",
+        "--",
+        host,
+        &format!("{} --version", quoted(&command)),
+    ]))
+    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    .unwrap_or_default();
     // What the person set on this link besides stays when it is linked
     // again to the same host: its browser profile above all, which would
     // otherwise fall back to their signed-in one.
@@ -3066,18 +3074,16 @@ fn off_link(name: &str) -> Result<(), String> {
     let sonny = link.command.as_deref().unwrap_or("sonny");
     let machine = machine_of(link);
     let forget = format!("{} link forget {}", quoted(sonny), quoted(&machine));
-    let told = std::process::Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=20",
-            "--",
-            &link.host,
-            &forget,
-        ])
-        .status()
-        .is_ok_and(|status| status.success());
+    let told = agent_client::process::status(std::process::Command::new("ssh").args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=20",
+        "--",
+        &link.host,
+        &forget,
+    ]))
+    .is_ok_and(|status| status.success());
     if let Some(dir) = mine() {
         let _ = std::fs::remove_file(dir.join(format!("{key}.json")));
     }
@@ -4315,11 +4321,12 @@ mod tests {
             .find(|dir| dir.join("agent").is_file())?
             .to_owned();
         let agent = built.join("agent");
-        let runs = std::process::Command::new(&agent)
-            .args(["sandbox", "--", "true"])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+        let runs = agent_client::process::status(
+            std::process::Command::new(&agent)
+                .args(["sandbox", "--", "true"])
+                .stderr(std::process::Stdio::null()),
+        )
+        .is_ok_and(|status| status.success());
         let temporary = std::fs::canonicalize(std::env::temp_dir()).ok()?;
         let built = std::fs::canonicalize(&built).ok()?;
         if !runs || built.starts_with(&temporary) || built.starts_with("/tmp") {
