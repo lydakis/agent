@@ -12713,7 +12713,8 @@ fn a_bot_keeps_its_context_as_its_last_round_left_it() {
 
 /// Schema 127 keeps each bot's context on its row: a store from 126 comes
 /// forward with each bot's read from its newest round still kept, a
-/// summary's passed over, and none for a bot that never ran one.
+/// summary's passed over, the window from the newest round that knew it,
+/// and none for a bot that never ran one.
 #[test]
 fn schema_127_reads_each_bot_s_context_from_its_newest_round() {
     let path = std::env::temp_dir().join(format!("agent-schema127-{}.sqlite", std::process::id()));
@@ -12748,6 +12749,9 @@ fn schema_127_reads_each_bot_s_context_from_its_newest_round() {
         let newest = round(&mut db, "c2", 800, 30);
         db.compaction_usage(newest, Some(&usage(5000, 300, "m")))
             .unwrap();
+        // A failed attempt is billed with no window: the one before stands.
+        db.failed_usage(newest, &usage(900, 0, "m"), 0, None)
+            .unwrap();
         db.finish(newest, None).unwrap();
     }
     // As 126 wrote it: what release/store_down.py's step leaves.
@@ -12762,7 +12766,7 @@ fn schema_127_reads_each_bot_s_context_from_its_newest_round() {
     let bob = db.inspect("Bob").unwrap();
     assert_eq!(
         (bob.context, bob.context_window),
-        (Some(830), Some(128_000))
+        (Some(900), Some(128_000))
     );
     let carol = db.inspect("Carol").unwrap();
     assert_eq!((carol.context, carol.context_window), (None, None));

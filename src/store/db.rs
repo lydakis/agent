@@ -25772,15 +25772,22 @@ fn migrate_context(conn: &Connection) -> Result<()> {
              ALTER TABLE bots ADD COLUMN context_window INTEGER;",
         )?;
     }
+    // The window as the newest round that knew it said: a failed
+    // attempt's usage names none, and the window it was served in stands.
     conn.execute_batch(
-        "UPDATE bots SET (context_tokens,context_window)=(
+        "UPDATE bots SET context_tokens=(
              SELECT COALESCE(
                      json_extract(e.data,'$.models[#-1].input_tokens')
                          +json_extract(e.data,'$.models[#-1].output_tokens'),
-                     json_extract(e.data,'$.input_tokens')+json_extract(e.data,'$.output_tokens')),
-                 NULLIF(json_extract(e.data,'$.context_window'),0)
+                     json_extract(e.data,'$.input_tokens')+json_extract(e.data,'$.output_tokens'))
              FROM turns t CROSS JOIN events e ON e.turn=t.id AND e.kind='usage'
              WHERE t.bot=bots.name AND json_extract(e.data,'$.purpose') IS NULL
+             ORDER BY t.id DESC,e.id DESC LIMIT 1),
+           context_window=(
+             SELECT json_extract(e.data,'$.context_window')
+             FROM turns t CROSS JOIN events e ON e.turn=t.id AND e.kind='usage'
+             WHERE t.bot=bots.name AND json_extract(e.data,'$.purpose') IS NULL
+               AND json_extract(e.data,'$.context_window')>0
              ORDER BY t.id DESC,e.id DESC LIMIT 1)
          WHERE context_tokens IS NULL;",
     )?;
