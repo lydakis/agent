@@ -29,6 +29,11 @@ const DARK: [(&str, &str); 8] = [
     ("--pele-accent", "#7aa2f7"),
 ];
 
+/// What `expression` evaluates to with Pele loaded, or what it threw.
+pub fn eval(expression: String) -> Result<String, String> {
+    PELE.eval(expression)
+}
+
 /// The diagram as an SVG resvg can draw, or why not.
 pub fn svg(source: &str) -> Result<String, String> {
     let source = serde_json::to_string(source).map_err(|e| e.to_string())?;

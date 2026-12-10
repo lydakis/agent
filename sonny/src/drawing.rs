@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use crate::image::Drawn;
 
 type Draw = Box<dyn FnOnce() -> Result<Drawn, String> + Send>;
+/// A picture drawn, or other work whose rows wait on it ([`run`]).
+type Job = Box<dyn FnOnce() -> Option<Result<Drawn, String>> + Send>;
 
 /// How the rows of a picture are drawn again once it is ready: from the
 /// cache, by what it was drawn from.
@@ -84,7 +86,7 @@ impl Redraw {
 struct State {
     /// The pictures asked for and not drawn yet, by key: queued or drawing.
     running: HashSet<u64>,
-    jobs: VecDeque<(u64, Option<PathBuf>, Draw)>,
+    jobs: VecDeque<(u64, Option<PathBuf>, Job)>,
     worker: bool,
     /// How to draw again the rows standing for a picture still drawing;
     /// kept beside it in the folder once it is drawn.
@@ -145,12 +147,30 @@ pub fn take(key: u64) -> Option<Result<Drawn, String>> {
 /// `draw` run beside the loop, kept in `path` once drawn, unless the
 /// picture `key` is drawn already.
 pub fn start(key: u64, path: Option<PathBuf>, draw: Draw) {
+    queue(key, path, Box::new(move || Some(draw())));
+}
+
+/// `work` done beside the loop, as a picture is drawn: rows standing for
+/// `key` ([`placeholder`]) are drawn again once it is done. It keeps what
+/// it makes itself.
+pub fn run(key: u64, work: impl FnOnce() + Send + 'static) {
+    queue(
+        key,
+        None,
+        Box::new(move || {
+            work();
+            None
+        }),
+    );
+}
+
+fn queue(key: u64, path: Option<PathBuf>, job: Job) {
     let mut state = state();
     let state = state.get_or_insert_with(State::default);
     if !state.running.insert(key) {
         return;
     }
-    state.jobs.push_back((key, path, draw));
+    state.jobs.push_back((key, path, job));
     if !std::mem::replace(&mut state.worker, true) {
         std::thread::Builder::new()
             .name("sonny-drawing".into())
@@ -178,11 +198,11 @@ fn work() {
             }
         };
         let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw))
-            .unwrap_or_else(|_| Err("drawing it failed".into()));
+            .unwrap_or_else(|_| Some(Err("drawing it failed".into())));
         // Kept where every later look finds it; only what no file holds
         // waits here.
         let kept = match (&drawn, &path) {
-            (Ok(drawn), Some(path)) => crate::cache::write(path, drawn).is_ok(),
+            (Some(Ok(drawn)), Some(path)) => crate::cache::write(path, drawn).is_ok(),
             _ => false,
         };
         let wake = {
@@ -202,7 +222,7 @@ fn work() {
                 }
             }
             state.running.remove(&key);
-            if !kept {
+            if let Some(drawn) = drawn.filter(|_| !kept) {
                 state.done.insert(key, drawn);
             }
             LANDED.fetch_add(1, Ordering::AcqRel);

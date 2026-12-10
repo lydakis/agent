@@ -37,6 +37,25 @@ pub(crate) fn fence_picture(lang: String, source: String, width: usize) -> Vec<L
             })
             .collect();
     }
+    // A Mermaid chart where pictures cannot be drawn: in text cells.
+    if lang == "mermaid" && !crate::term::graphics() {
+        // Nothing but comments, which say no kind: as the code it is.
+        if crate::chart::is_chart(&source) != Some(true) {
+            return source
+                .lines()
+                .flat_map(|l| {
+                    wrap(
+                        Line::from(l.to_owned()),
+                        width,
+                        Span::raw("  "),
+                        Span::raw("    "),
+                    )
+                })
+                .collect();
+        }
+        return crate::chart::rows(&source, width)
+            .unwrap_or_else(|error| undrawn(&source, &error, width));
+    }
     // Kept in a file a click on the picture opens in the pane, bigger:
     // the diagram's source, or the formula as MathJax drew it. Only
     // counted, it is kept nowhere: counting writes no file.
@@ -91,18 +110,21 @@ pub(crate) fn fence_picture(lang: String, source: String, width: usize) -> Vec<L
     let url = kept.and_then(|path| crate::links::file_url(&path));
     match drawn.map(|drawn| crate::image::show_linked(drawn, url)) {
         Ok(rows) => rows,
-        Err(error) => {
-            let mut out: Vec<Line<'static>> = source
-                .lines()
-                .flat_map(|line| {
-                    let code = Line::from(line.to_owned()).fg(Color::Cyan);
-                    wrap(code, width, Span::raw("    "), Span::raw("    "))
-                })
-                .collect();
-            out.push(Line::from(format!("    could not draw it: {error}")).dim());
-            out
-        }
+        Err(error) => undrawn(&source, &error, width),
     }
+}
+
+/// A fence's source, and why it could not be drawn.
+fn undrawn(source: &str, error: &str, width: usize) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = source
+        .lines()
+        .flat_map(|line| {
+            let code = Line::from(line.to_owned()).fg(Color::Cyan);
+            wrap(code, width, Span::raw("    "), Span::raw("    "))
+        })
+        .collect();
+    out.push(Line::from(format!("    could not draw it: {error}")).dim());
+    out
 }
 
 /// A picture Markdown or HTML names: `![alt](src)` or `<img src alt>`.

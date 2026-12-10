@@ -26,6 +26,7 @@ mod browser;
 mod budget;
 mod cache;
 mod calls;
+mod chart;
 mod cleanup;
 mod cmux;
 mod colors;

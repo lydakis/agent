@@ -204,11 +204,13 @@ fn language(info: &str) -> String {
     }
 }
 
-/// Whether a fence in `lang` is drawn as a picture where it closes, rather
-/// than shown as its code.
-fn drawn(lang: &str, document: bool) -> bool {
+/// Whether a fence in `lang` reading `text` is drawn as a picture where it
+/// closes, rather than shown as its code: a Mermaid chart is drawn in
+/// text where pictures cannot be, and gathered until its first line says
+/// whether it is one.
+fn drawn(lang: &str, document: bool, text: &str) -> bool {
     match lang {
-        "mermaid" => crate::term::graphics(),
+        "mermaid" => crate::term::graphics() || crate::chart::is_chart(text) != Some(false),
         "svg" => crate::term::graphics() && !document,
         "html" => !document,
         "diff" | "patch" | "math" => true,
@@ -1008,7 +1010,7 @@ impl Draw<'_> {
 
     fn code(&mut self, fence: Option<Fence>, closed: bool, text: &str) {
         let lang = fence.as_ref().map_or("", |fence| fence.lang.as_str());
-        if drawn(lang, self.at.document) {
+        if drawn(lang, self.at.document, text) {
             if closed {
                 let rows = fence_picture(lang.to_owned(), text.to_owned(), self.inner());
                 self.framed(rows);
@@ -1888,24 +1890,35 @@ impl Markdown {
                 return;
             }
             let line = open.fence.strip(line);
-            match &mut open.picture {
-                Some(source) => push_line(source, line),
-                None => {
-                    if open.code.is_some() {
-                        push_line(&mut open.read, line);
-                        self.coloring.ended(line);
+            let lines = match &mut open.picture {
+                Some(source) => {
+                    push_line(source, line);
+                    if drawn(&open.fence.lang, self.at.document, source) {
+                        return;
                     }
-                    let spans = code_line(&mut open.code, line);
-                    let rows = wrap_lines(
-                        Line::from(spans),
-                        width,
-                        Line::from("  "),
-                        Line::from("    "),
-                    );
-                    let gap = std::mem::take(&mut open.gap);
-                    self.give(&rows, gap, out);
+                    // A Mermaid diagram that is no chart, where pictures
+                    // cannot be drawn: its code after all.
+                    open.code = crate::highlight::Code::language(&open.fence.lang);
+                    open.picture.take().unwrap_or_default()
                 }
+                None => line.to_owned(),
+            };
+            let mut rows = Vec::new();
+            for line in lines.lines() {
+                if open.code.is_some() {
+                    push_line(&mut open.read, line);
+                    self.coloring.ended(line);
+                }
+                let spans = code_line(&mut open.code, line);
+                rows.extend(wrap_lines(
+                    Line::from(spans),
+                    width,
+                    Line::from("  "),
+                    Line::from("    "),
+                ));
             }
+            let gap = std::mem::take(&mut open.gap);
+            self.give(&rows, gap, out);
             return;
         }
         if self.prose_read(line, width, out) || self.nest_read(line, width, out) {
@@ -2023,7 +2036,7 @@ impl Markdown {
                 push_line(&mut out, fence.strip(line));
                 out
             });
-            let picture = drawn(&fence.lang, self.at.document).then(|| body.clone());
+            let picture = drawn(&fence.lang, self.at.document, &body).then(|| body.clone());
             let mut code = match picture {
                 Some(_) => None,
                 None => crate::highlight::Code::language(&fence.lang),
@@ -3122,6 +3135,44 @@ mod tests {
         (spans().find(|span| span.content.trim_end() == words))
             .or_else(|| spans().find(|span| span.content.contains(words)))
             .unwrap_or_else(|| panic!("no {words:?} in {:?}", text(rows)))
+    }
+
+    #[test]
+    fn a_mermaid_chart_draws_in_text_where_pictures_cannot_and_other_diagrams_show_source() {
+        // A test's window draws no pictures unless it says so.
+        let flow = "```mermaid\nflowchart LR\n  A --> B\n```";
+        let drawn = whole(&Markdown::default(), flow, 40);
+        assert_eq!(drawn, ["    flowchart LR", "      A --> B"]);
+        assert_eq!(streamed(Markdown::default(), flow, 40), drawn);
+        // A chart waits on Pele's reading beside the loop, then takes it,
+        // streamed or whole.
+        let pie = "```mermaid\npie title Turn time\n  \"model\" : 61\n  \"tools\" : 31\n```";
+        for mut rows in [
+            {
+                let mut markdown = Markdown::default();
+                let mut rows = Vec::new();
+                for line in pie.lines() {
+                    rows.extend(markdown.feed(line, 40, false));
+                }
+                rows.extend(markdown.end(40, false));
+                rows
+            },
+            rows(&Markdown::default(), pie, 40)
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect(),
+        ] {
+            let began = std::time::Instant::now();
+            while !crate::drawing::fill(&mut rows) && text(&rows).concat().contains("drawing") {
+                assert!(began.elapsed().as_secs() < 30, "{:?}", text(&rows));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let drawn = text(&rows).concat();
+            assert!(
+                drawn.contains("model") && !drawn.contains("pie title"),
+                "{drawn}"
+            );
+        }
     }
 
     #[test]
