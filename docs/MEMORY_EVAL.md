@@ -78,7 +78,7 @@ cargo build --release --locked -p agent-runtime -p sonny
 
 - **Model.** Name one `agent models` lists for the `chatgpt` provider.
 - **Login.** The daemons read the plan login `agent login chatgpt` saved,
-  from `AGENT_CHATGPT_LOGIN` or `~/.agent/chatgpt.json`. The 2026-10-10 run
+  from `AGENT_CHATGPT_LOGIN` or `~/.agent/keys/chatgpt.json`. The 2026-10-10 run
   below predates it and used Codex's login.
 - **Run size.** 24 task bots start at once: 3 conditions × 3 scenarios × 3
   trials (`--trials`), less `learned` × `stale`; the 6 `learned` ones
