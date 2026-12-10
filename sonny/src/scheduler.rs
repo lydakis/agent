@@ -2949,6 +2949,86 @@ mod tests {
     }
 
     #[test]
+    fn a_fire_that_asks_to_run_again_is_started_again_once_also_after_a_restart() {
+        let root = std::env::temp_dir().join(format!("sonny-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let places = Places::under(&root);
+        // Its time came at 90, and its fire started: the time is kept.
+        let mut schedule = Schedule {
+            followed: [("t".to_owned(), followed(false, Some(1), 0))].into(),
+            ..Schedule::default()
+        };
+        let at = std::time::Instant::now();
+        schedule.file("t", at);
+        let mut fleet = Fleet::new();
+        let mut kept = Kept::default();
+        let starts = std::cell::RefCell::new(Vec::new());
+        let mut spawn = |name: &str, _: &Job| {
+            starts.borrow_mut().push(name.to_owned());
+            Ok::<_, String>(Some(starts.borrow().len() as libc::pid_t))
+        };
+        let none = std::collections::HashSet::new();
+        let mut look = |name: &str| asked(&places, name);
+        schedule.pass(
+            &mut fleet,
+            90,
+            at,
+            false,
+            false,
+            &none,
+            &[],
+            &mut look,
+            &mut kept,
+            &mut spawn,
+        );
+        assert_eq!(starts.borrow().len(), 1);
+        // It met a daemon newer than it, and left its ask to run again.
+        std::fs::create_dir_all(places.asks("t")).unwrap();
+        std::fs::write(places.asks("t").join("again.wake.90.1.0"), "").unwrap();
+        // Its end: started again, for that ask, and its time not again.
+        assert_eq!(fleet.ended(1).as_deref(), Some("t"));
+        let ended: std::collections::HashSet<String> = ["t".to_owned()].into();
+        let later = at + AGAIN_AFTER;
+        let mut look = |name: &str| asked(&places, name);
+        schedule.pass(
+            &mut fleet,
+            91,
+            later,
+            false,
+            false,
+            &ended,
+            &[],
+            &mut look,
+            &mut kept,
+            &mut spawn,
+        );
+        assert_eq!(starts.borrow().len(), 2);
+        // A scheduler run again as the new Sonny before that fire ended:
+        // its first look finds the ask, its time kept, and starts it once.
+        let mut schedule = Schedule {
+            followed: [("t".to_owned(), followed(false, Some(1), 90))].into(),
+            ..Schedule::default()
+        };
+        schedule.file("t", later);
+        let mut fleet = Fleet::new();
+        let mut look = |name: &str| asked(&places, name);
+        schedule.pass(
+            &mut fleet,
+            91,
+            later,
+            false,
+            true,
+            &none,
+            &[],
+            &mut look,
+            &mut kept,
+            &mut spawn,
+        );
+        assert_eq!(*starts.borrow(), ["t", "t", "t"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_write_between_adding_and_the_first_read_fires_once() {
         let root =
             std::env::temp_dir().join(format!("agent-scheduler-watch-{}", std::process::id()));
