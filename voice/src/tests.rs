@@ -1719,6 +1719,12 @@ async fn muted_with_no_mic_frames_keeps_sonic_alive_via_silence_filler() {
     }
     run.window.send(FromWindow::Mute { on: false }).unwrap();
     assert_eq!(run.heard_by_audio().await, ToAudio::Mute(false));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
     run.mic(7).await;
     let sentinel = loop {
         let audio = first.next_audio().await;
