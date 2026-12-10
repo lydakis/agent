@@ -137,7 +137,8 @@ def settle(store, asks, leads):
     # so tasks ask, and are forked, at every size.
     askers = [bot for *_, bot in sorted((n // 2, project, n, bot) for project, bots in others.items()
                                          for n, bot in enumerate(bots))][:ASKERS]
-    owners = [lead] * asks + [askers[k % len(askers)][0] for k in range(int(asks * SPREAD))]
+    # None when every project has a rich lead (--leads as many as projects).
+    owners = [lead] * asks + [askers[k % len(askers)][0] for k in range(int(asks * SPREAD) if askers else 0)]
     rng, now, rows, nodes = random.Random(9), int(time.time() * 1000), [], {}
     for k, bot in enumerate(owners):
         if bot not in nodes:
