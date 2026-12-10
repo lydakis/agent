@@ -136,20 +136,18 @@ def settle(store, asks, leads):
             others.setdefault(project, []).append((bot, name))
     # One from each project in turn.
     askers = [bot for row in itertools.zip_longest(*others.values()) for bot in row if bot][:ASKERS]
-    spread = int(asks * SPREAD)
-    share = [(lead, asks)] + [(bot, spread // len(askers) + (n < spread % len(askers)))
-                              for n, (bot, _) in enumerate(askers)]
-    rng, now, rows = random.Random(9), int(time.time() * 1000), []
-    for bot, count in share:
-        nodes = [row[0] for row in db.execute(
-            'WITH RECURSIVE up(id) AS (SELECT head FROM bots WHERE id = ? UNION ALL '
-            'SELECT parent FROM nodes JOIN up ON nodes.id = up.id WHERE parent IS NOT NULL) SELECT id FROM up',
-            (bot,))]
-        for k in range(count):
-            node, call = rng.choice(nodes), f'old-{bot}-{k}'
-            rows.append((bot, 'opened', node, call, node, None, now))
-            rows.append((bot, 'answer', node, call, node, '{"words":"Yes"}', now) if k % 3 else
-                        (bot, 'closed', node, call, node, '{"outcome":"withdrawn","note":""}', now))
+    owners = [lead] * asks + [askers[k % len(askers)][0] for k in range(int(asks * SPREAD))]
+    rng, now, rows, nodes = random.Random(9), int(time.time() * 1000), [], {}
+    for k, bot in enumerate(owners):
+        if bot not in nodes:
+            nodes[bot] = [row[0] for row in db.execute(
+                'WITH RECURSIVE up(id) AS (SELECT head FROM bots WHERE id = ? UNION ALL '
+                'SELECT parent FROM nodes JOIN up ON nodes.id = up.id WHERE parent IS NOT NULL) SELECT id FROM up',
+                (bot,))]
+        node, call = rng.choice(nodes[bot]), f'old-{k}'
+        rows.append((bot, 'opened', node, call, node, None, now))
+        rows.append((bot, 'answer', node, call, node, '{"words":"Yes"}', now) if k % 3 else
+                    (bot, 'closed', node, call, node, '{"outcome":"withdrawn","note":""}', now))
     db.executemany('INSERT INTO relations(bot_id,kind,node,call_id,at,body,written_ms) VALUES (?,?,?,?,?,?,?)',
                    rows)
     db.commit()
