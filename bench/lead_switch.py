@@ -31,6 +31,15 @@ switch drew (#1676), which a seed without asks never showed. Then the laps
 run again (`busy_…`) while --busy other windows sit on /sky, which reads
 the asks of the whole store.
 
+With --long SECONDS, a long session last: p0.lead and p1.lead work as busy
+leads do (--work: rounds of streamed words and calls, each call's
+arguments a patch's length) beside --long-others busy tasks, and the
+window switches between them from Projects for that long, the store
+dropped from the page cache before each Enter (--cold) as one too large
+for memory is. `long_first` is the first lap's switches, `long_last`
+those of the session's last fifth: 0.12.10 waited before its first frame
+on a replay of the lead's newest two turns, which grew the whole session.
+
     python3 -m bench.lead_switch --build main=.local/target/release --sizes 50,5000,10000 --out .local/lead
 """
 import argparse
@@ -226,6 +235,11 @@ def run(build, size, args):
             other.press(b'/sky\r', sky=both(sky_counted, lacks('Catching up'))).wait(300)
         if others:
             laps(window, fleet, held, probe, result, 'busy_', args)
+        for other in others:
+            other.close()
+        others = []
+        if args.long:
+            long_session(window, fleet, held, probe, result, args)
     finally:
         for term in [window, *others]:
             if term:
@@ -262,6 +276,47 @@ def laps(window, fleet, held, probe, result, prefix, args):
             print(f'{result["build"]} {result["size"]} {prefix}{name} {lead}: {got}', file=sys.stderr)
 
 
+def long_session(window, fleet, held, probe, result, args):
+    """p0.lead and p1.lead busy with --work, and --long-others tasks
+    beside them: switches between the two for --long seconds, each timed
+    from Enter until Projects leaves the screen and the lead's status bar
+    shows, and the CPU of the half second after (the fleet is never quiet)."""
+    tasks = [f'p{n}.t{t}' for n in range(fleet.projects) for t in range(fleet.per - 1)
+             if t % 3 and f'p{n}.t{t}' not in held][:args.long_others]
+    for bot in ['p0.lead', 'p1.lead', *tasks]:
+        need(fleet.control.request('submit', bot=bot, request_id=f'{bot}-long', prompt=args.work), 'submit')
+    head = both(has('every project'), has(title(1)))
+    began, at, switched = time.monotonic(), 0, 0
+    while time.monotonic() - began < args.long:
+        lap_at = time.monotonic() - began
+        to = 1 - at
+        lead = f'p{to}.lead'
+        window.press(LEFT, page=head).wait(120)
+        time.sleep(.3)
+        os.write(window.fd, DOWN if to else UP)
+        time.sleep(.4)
+        if args.cold:
+            evict(fleet.store)
+            evict(str(fleet.store) + '-wal')
+        cpu = (cpu_seconds(window.pid), cpu_seconds(fleet.daemon.pid))
+        got = window.press(ENTER, left=lacks('every project'),
+                           bar=has(f'/w/p{to} on ')).wait(120)
+        time.sleep(.5)
+        got['window_cpu_ms'] = round((cpu_seconds(window.pid) - cpu[0]) * 1000)
+        got['daemon_cpu_ms'] = round((cpu_seconds(fleet.daemon.pid) - cpu[1]) * 1000)
+        if args.probe:
+            got['awaits'] = awaits(probe, window.pressed_at)
+        names = ['long_first'] if switched < 2 else []
+        switched += 1
+        if lap_at >= args.long * .8:
+            names.append('long_last')
+        for name in names:
+            result.setdefault(name, []).append(got)
+        print(f'{result["build"]} {result["size"]} long {lap_at:.0f} s {lead}: {got}', file=sys.stderr)
+        at = to
+        time.sleep(args.long_gap)
+
+
 def awaits(probe, pressed=None):
     """The ms each await took between the switch key and the next
     window's first frame, from the last switch in the window's probe file
@@ -290,7 +345,7 @@ def summary(results, out):
     for result in results:
         for name in (prefix + kind for prefix in ('', 'busy_')
                      for kind in ('asks_new', 'asks_again', 'lead_new', 'lead_again', 'heavy_new', 'heavy_again',
-                                  'lead_back')):
+                                  'lead_back', 'long_first', 'long_last')):
             for got in result.get(name, []):
                 for metric, value in got.items():
                     if isinstance(value, dict):
@@ -340,6 +395,12 @@ def main():
     parser.add_argument('--delay-ms', type=float, default=0,
                         help='hold every reply to the window this long, as a busy daemon does')
     parser.add_argument('--probe', action='store_true', help='read each await from a build with the probe')
+    parser.add_argument('--long', type=float, default=0,
+                        help='seconds of a long session last: two busy leads switched between')
+    parser.add_argument('--work', default='work:100000,300,1500', help='what the long session\'s agents work on')
+    parser.add_argument('--long-others', type=int, default=4, help='busy tasks beside the long session\'s leads')
+    parser.add_argument('--long-gap', type=float, default=2, help='seconds between the long session\'s switches')
+    parser.add_argument('--cold', action='store_true', help='drop the store from the page cache before each long switch')
     parser.add_argument('--seeds', default='.local/ui-seeds')
     parser.add_argument('--out', default='.local/lead-switch')
     args = parser.parse_args()

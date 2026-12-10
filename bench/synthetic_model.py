@@ -70,6 +70,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 return
         held = user.startswith('hold:')
+        stream = 0
         delay = float(user[6:]) / 1000 if user.startswith('delay:') else 0
         # A summary takes the server's `summary_delay`, as a long one on a
         # real provider takes its time; each request's arrival is noted.
@@ -97,6 +98,19 @@ class Model(http.server.BaseHTTPRequestHandler):
                 arguments = json.loads(user[4:])
             text, output = '', [{'type': 'function_call', 'name': 'ask', 'call_id': 'ask-1',
                                  'arguments': json.dumps(arguments)}]
+        elif user.startswith('work:') and this_turn(request['input']) < int(user[5:].split(',')[0]):
+            # `work:N,MS[,BYTES]` works as a busy lead does: N rounds, each
+            # writing its words a piece at a time for MS milliseconds, then
+            # calling the shell (BYTES more of arguments); then a reply.
+            n = this_turn(request['input'])
+            given = user[5:].split()[0].split(',')
+            stream = float(given[1]) / 1000
+            # A third number: the call's arguments that long, as a patch's.
+            pad = 'x' * int(given[2]) if len(given) > 2 else ''
+            text = f'Round {n}: reading the next file and checking what it says before going on.'
+            output = [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': text}]},
+                      {'type': 'function_call', 'name': 'shell', 'call_id': f'wk-{n}',
+                       'arguments': json.dumps({'command': f'seq 1 40 # {pad}', 'timeout_ms': 5000})}]
         elif user.startswith('fan:') and this_turn(request['input']) < int(user[4:].split()[0]):
             # `fan:N` calls the shell N times, 200 calls a round, then
             # replies: a turn of tens of thousands of items in few rounds.
@@ -147,6 +161,11 @@ class Model(http.server.BaseHTTPRequestHandler):
                   *([{'type': 'response.output_text.delta', 'delta': text}] if text else []),
                   {'type': 'response.completed', 'response': {'status': 'completed', 'output': output,
                    'usage': {'input_tokens': 1, 'output_tokens': 1, 'input_tokens_details': {'cached_tokens': 0}}}}]
+        if stream and text:
+            # The words a piece at a time, as a provider streams them.
+            words = text.split(' ')
+            pieces = [w + ' ' for w in words[:-1]] + words[-1:]
+            events[1:2] = [{'type': 'response.output_text.delta', 'delta': w} for w in pieces]
         frames = [('data: ' + json.dumps(e) + '\n\n').encode() for e in events]
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -164,6 +183,8 @@ class Model(http.server.BaseHTTPRequestHandler):
                     self.chunk(b': hold\n\n')
             frames = frames[1:]
         for frame in frames:
+            if stream and b'output_text.delta' in frame:
+                time.sleep(stream / max(len(frames) - 2, 1))
             self.chunk(frame)
         self.wfile.write(b'0\r\n\r\n')
         self.wfile.flush()
