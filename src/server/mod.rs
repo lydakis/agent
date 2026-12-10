@@ -4269,6 +4269,11 @@ pub async fn run(config: Configuration) -> Result<()> {
                             // Those taken again after it wait behind it.
                             while let Some(behind) = again.pop_back() { settling.push_front(behind); }
                             settling.push_front(waited);
+                        } else if service.admissions.is_empty() {
+                            // Only an answered admission takes up what
+                            // settles again: with none queued, one that
+                            // keeps its place goes behind those taken again.
+                            again.push_back(waited);
                         } else {
                             settling.push_back(waited);
                         }
