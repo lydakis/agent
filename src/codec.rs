@@ -52,9 +52,10 @@ impl Part {
 
 /// The media types an [`Image`] may have: those both families take.
 pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-/// The most pictures one prompt or tool result may carry, and the most
-/// bytes they may have together after decoding.
+/// The most pictures one prompt or tool result may carry.
 pub const IMAGES: usize = 20;
+/// The most bytes a prompt's pictures may have together, decoded: what
+/// Anthropic takes for one image, so one alone always fits.
 pub const IMAGES_BYTES: usize = 5 << 20;
 
 /// The longest side Anthropic's models see a picture at: larger ones are
@@ -62,6 +63,9 @@ pub const IMAGES_BYTES: usize = 5 << 20;
 pub const LONGEST_SIDE: u32 = 1568;
 
 impl Image {
+    /// Whether `data`, a picture's decoded bytes, starts as `media_type`
+    /// says it does. Refused as `invalid_image`, naming the picture by its
+    /// `index` among the prompt's.
     pub fn check_signature(media_type: &str, data: &[u8], index: usize) -> Result<()> {
         let matches = match media_type {
             "image/png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
