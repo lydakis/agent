@@ -820,4 +820,77 @@ mod tests {
         assert_eq!(parse("file:///etc/passwd").unwrap_err().code, "invalid_url");
         assert_eq!(parse("example.com").unwrap_err().code, "invalid_url");
     }
+
+    #[tokio::test]
+    async fn a_compressed_page_is_read_as_text() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let raw_html = format!(
+            "<html><head><title>Compressed</title></head><body><p>{}</p></body></html>",
+            "hello compressed world ".repeat(40)
+        );
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(raw_html.as_bytes()).unwrap();
+        let gzip_bytes = gz.finish().unwrap();
+        assert!(gzip_bytes.len() < raw_html.len());
+
+        let zstd_bytes = zstd::stream::encode_all(raw_html.as_bytes(), 3).unwrap();
+        assert!(zstd_bytes.len() < raw_html.len());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gz_serve = gzip_bytes.clone();
+        let zstd_serve = zstd_bytes.clone();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                loop {
+                    let mut tmp = [0u8; 4096];
+                    let n = socket.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let lower = head.to_ascii_lowercase();
+                let accept = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("accept-encoding:"))
+                    .expect("Accept-Encoding header");
+                assert!(accept.contains("gzip"), "{accept}");
+                assert!(accept.contains("zstd"), "{accept}");
+
+                let first = head.lines().next().unwrap_or("");
+                let (enc, body): (&str, &[u8]) = if first.contains(" /gzip ") {
+                    ("gzip", &gz_serve)
+                } else {
+                    ("zstd", &zstd_serve)
+                };
+                let resp_head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-encoding: {enc}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(resp_head.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            }
+        });
+
+        let domains = std::collections::BTreeMap::new();
+        for path in ["/gzip", "/zstd"] {
+            let page = fetch(
+                Url::parse(&format!("http://{addr}{path}")).unwrap(),
+                &domains,
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.title.as_deref(), Some("Compressed"), "{path}");
+            assert!(page.text.contains("hello compressed world"), "{path}");
+        }
+    }
 }

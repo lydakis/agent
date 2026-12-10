@@ -652,7 +652,45 @@ pub struct Provider {
     /// and which of them this one calls on.
     instances: Option<Arc<instances::Instances>>,
     at: usize,
+    /// How request bodies are compressed: as the provider documents, for
+    /// its own endpoint only.
+    encoding: Option<Encoding>,
 }
+
+/// A request body compression a provider accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    /// OpenAI's Responses endpoint (developers.openai.com production best
+    /// practices, read 2026-12-10), as Codex sends it.
+    Zstd,
+    /// Anthropic's Messages endpoint, which takes gzip and no other.
+    Gzip,
+}
+
+impl Encoding {
+    /// Its endpoint's own: Bedrock, OpenRouter and any other URL take the
+    /// body as it is.
+    fn of(family: Family, url: &reqwest::Url) -> Option<Self> {
+        match (family, url.host_str()?) {
+            (Family::Responses, "api.openai.com") => Some(Self::Zstd),
+            (Family::Anthropic, "api.anthropic.com") => Some(Self::Gzip),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Gzip => "gzip",
+        }
+    }
+}
+
+/// A body shorter than this is sent as it is: compressing it saves less
+/// than it costs.
+const COMPRESS_MIN_BYTES: usize = 2048;
+/// zstd's and gzip's level: fast, as Codex's.
+const COMPRESS_LEVEL: i32 = 3;
 
 /// Faster tiers cooling down after the provider refused them for capacity,
 /// by model: until when, and how many refusals in a row climbed the ladder
@@ -1149,6 +1187,7 @@ impl Provider {
             (Family::Responses, Some(("us-east-1", "bedrock-mantle"))) => &BEDROCK_MANTLE_US_EAST_1,
             (Family::Responses, Some(_)) => &BEDROCK_PROFILES,
         };
+        let encoding = Encoding::of(family, &url);
         Ok(Self {
             transport,
             pools: Arc::new(pace::Pools::default()),
@@ -1173,6 +1212,7 @@ impl Provider {
             cooling: Arc::default(),
             instances: None,
             at: 0,
+            encoding,
         })
     }
     /// The name this provider is bound to, which the model paths a bot's
@@ -1837,6 +1877,28 @@ impl Provider {
         (reqwest::Body::wrap_stream(framed(prefix, items)), len)
     }
 
+    /// The body to send, its length, and its encoding: compressed when the
+    /// provider takes that and it is long enough to be worth it, else as
+    /// [`Self::body`].
+    async fn encoded_body(
+        &self,
+        prefix: Bytes,
+        items: &Items,
+    ) -> Result<(reqwest::Body, usize, Option<Encoding>)> {
+        let raw = prefix.len() + items.bytes + 2;
+        match self.encoding.filter(|_| raw >= COMPRESS_MIN_BYTES) {
+            Some(encoding) => {
+                let bytes = compressed(encoding, framed(prefix, items)).await?;
+                let len = bytes.len();
+                Ok((reqwest::Body::from(bytes), len, Some(encoding)))
+            }
+            None => {
+                let (body, len) = self.body(prefix, items);
+                Ok((body, len, None))
+            }
+        }
+    }
+
     /// The input a request of `bytes` reserves beside `output`: about a
     /// token per four bytes, or for a provider that leaves cache reads out
     /// of its limits, the share of that its model's calls have been counting.
@@ -2066,7 +2128,7 @@ impl Provider {
         }
         let (cache_key, route, sent) = (request.cache_key, request.route, request.sent);
         let effort_marks = request.effort_marks;
-        let (body, len) = self.body(prefix, &request.items);
+        let (body, len, encoding) = self.encoded_body(prefix, &request.items).await?;
         // The lease lives until this function returns, stream included.
         let (client, _lease) = self.transport.lease();
         // A token can expire while pacing or waiting for admission. Read it
@@ -2081,6 +2143,9 @@ impl Provider {
             .header("content-length", len)
             .header("accept", "text/event-stream")
             .body(body);
+        if let Some(encoding) = encoding {
+            http = http.header("content-encoding", encoding.name());
+        }
         http = match (self.family, key) {
             (Family::Responses, Some(key)) => http.bearer_auth(key),
             (Family::Anthropic, key) => self.anthropic_headers(http, key, effort_marks),
@@ -2660,6 +2725,49 @@ fn framed(
         .chain(items.stream())
         .chain(stream::iter([Ok(Bytes::from_static(b"]}"))]))
         .filter(|chunk| std::future::ready(!matches!(chunk, Ok(bytes) if bytes.is_empty())))
+}
+
+/// Writes each chunk as it comes into `encoder`.
+fn feed(
+    encoder: &mut impl std::io::Write,
+    chunks: &mut tokio::sync::mpsc::Receiver<Bytes>,
+) -> std::io::Result<()> {
+    while let Some(chunk) = chunks.blocking_recv() {
+        encoder.write_all(&chunk)?;
+    }
+    Ok(())
+}
+
+/// `body` compressed with `encoding` on the blocking pool, so the
+/// runtime's thread never waits on it.
+async fn compressed(
+    encoding: Encoding,
+    body: impl Stream<Item = std::io::Result<Bytes>>,
+) -> Result<Vec<u8>> {
+    let failed = |e: std::io::Error| Error::with("provider_compress_failed", e.to_string());
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+    let work = tokio::task::spawn_blocking(move || match encoding {
+        Encoding::Zstd => {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), COMPRESS_LEVEL)?;
+            feed(&mut encoder, &mut rx).and_then(|()| encoder.finish())
+        }
+        Encoding::Gzip => {
+            let level = flate2::Compression::new(COMPRESS_LEVEL as u32);
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
+            feed(&mut encoder, &mut rx).and_then(|()| encoder.finish())
+        }
+    });
+    let mut body = std::pin::pin!(body);
+    while let Some(chunk) = body.next().await {
+        // A send fails only when the work failed: its error says why.
+        if tx.send(chunk.map_err(failed)?).await.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    work.await
+        .map_err(|e| Error::with("provider_compress_failed", e.to_string()))?
+        .map_err(failed)
 }
 
 /// A `response.create` event: the request fields, the continuation if any,
@@ -6366,5 +6474,346 @@ mod tests {
                 "{wrong}"
             );
         }
+    }
+
+    #[test]
+    fn only_openai_and_anthropic_endpoints_take_compressed_bodies() {
+        let transport = Transport::new(64, 1).unwrap();
+        for (family, url, encoding) in [
+            // OpenAI keys and Sign in with ChatGPT both call this endpoint.
+            (
+                Family::Responses,
+                "https://api.openai.com/v1",
+                Some(Encoding::Zstd),
+            ),
+            (
+                Family::Anthropic,
+                "https://api.anthropic.com/v1",
+                Some(Encoding::Gzip),
+            ),
+            (
+                Family::Anthropic,
+                "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1",
+                None,
+            ),
+            (
+                Family::Responses,
+                "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+                None,
+            ),
+            (
+                Family::Responses,
+                "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+                None,
+            ),
+            (Family::Responses, "https://openrouter.ai/api/v1", None),
+            (Family::Responses, "https://gateway.example.test/v1", None),
+            (Family::Anthropic, "http://127.0.0.1:8080/v1", None),
+        ] {
+            let provider = Provider::new(transport.clone(), family, url, None).unwrap();
+            assert_eq!(provider.encoding, encoding, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn long_bodies_go_compressed() {
+        use std::io::Read;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_capture_server(
+            family: Family,
+        ) -> (String, tokio::sync::oneshot::Receiver<(String, Vec<u8>)>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let header_end = loop {
+                    let mut tmp = [0u8; 4096];
+                    let n = socket.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().unwrap())
+                    })
+                    .expect("content-length header");
+                let mut body = buf[header_end..].to_vec();
+                while body.len() < content_length {
+                    let mut tmp = [0u8; 4096];
+                    let n = socket.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                body.truncate(content_length);
+                let _ = tx.send((head, body));
+                let sse = match family {
+                    Family::Responses => concat!(
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",",
+                        "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",",
+                        "\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],",
+                        "\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+                    ),
+                    Family::Anthropic => concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",",
+                        "\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+            (format!("http://{addr}/v1"), rx)
+        }
+
+        let header = |head: &str, name: &str| -> Option<String> {
+            head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+            })
+        };
+
+        let tools = none();
+        let make_request = |family: Family, text: &str| -> Request<'_> {
+            let item = Bytes::from(family.user_item(text).unwrap());
+            let len = item.len();
+            Request {
+                model: "m",
+                instructions: "test",
+                reasoning: None,
+                tools: &tools,
+                allow_tool_calls: true,
+                output_schema: None,
+                web_search: false,
+                fallback_credit: None,
+                effort_marks: false,
+                asker: Asker::Waits,
+                cache_key: None,
+                items: Items::new(len, move || stream::iter([Ok(item.clone())]).boxed()),
+                chain: None,
+                route: None,
+                sent: None,
+            }
+        };
+
+        let transport = Transport::new(64, 1).unwrap();
+
+        // The body arrives compressed and whole, as the provider reads it.
+        for (family, encoding) in [
+            (Family::Responses, Encoding::Zstd),
+            (Family::Anthropic, Encoding::Gzip),
+        ] {
+            let text = "a compressible history ".repeat(1000);
+            let (url, rx) = spawn_capture_server(family).await;
+            let mut provider =
+                Provider::new(transport.clone(), family, &url, Some("k".into())).unwrap();
+            provider.encoding = Some(encoding);
+            let completion = provider
+                .complete(make_request(family, &text), |_| async { Ok(()) })
+                .await
+                .unwrap();
+            assert_eq!(completion.items.len(), 1);
+            let (head, wire) = rx.await.unwrap();
+            assert_eq!(
+                header(&head, "content-encoding").as_deref(),
+                Some(encoding.name())
+            );
+            let mut decoded = Vec::new();
+            match encoding {
+                Encoding::Zstd => decoded = zstd::stream::decode_all(&wire[..]).unwrap(),
+                Encoding::Gzip => {
+                    flate2::read::GzDecoder::new(&wire[..])
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                }
+            }
+            assert!(wire.len() * 10 < decoded.len());
+            let parsed: Value = serde_json::from_slice(&decoded).unwrap();
+            let said = match family {
+                Family::Responses => &parsed["input"][1]["content"][0]["text"],
+                Family::Anthropic => &parsed["messages"][0]["content"][0]["text"],
+            };
+            assert_eq!(said, &Value::String(text));
+        }
+
+        // A short body is sent as it is.
+        {
+            let (url, rx) = spawn_capture_server(Family::Responses).await;
+            let mut provider =
+                Provider::new(transport.clone(), Family::Responses, &url, Some("k".into()))
+                    .unwrap();
+            provider.encoding = Some(Encoding::Zstd);
+            provider
+                .complete(make_request(Family::Responses, "short"), |_| async {
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (head, wire) = rx.await.unwrap();
+            assert_eq!(header(&head, "content-encoding"), None);
+            let parsed: Value = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(parsed["input"][1]["content"][0]["text"], "short");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gzipped_event_stream_is_read_event_by_event() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (got_first_tx, got_first_rx) = tokio::sync::oneshot::channel::<()>();
+        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel::<String>();
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let header_end = loop {
+                let mut tmp = [0u8; 4096];
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let _ = accept_tx.send(head);
+
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      content-type: text/event-stream\r\n\
+                      content-encoding: gzip\r\n\
+                      transfer-encoding: chunked\r\n\
+                      connection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(
+                b"event: response.output_text.delta\n\
+                  data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"first\"}\n\n",
+            )
+            .unwrap();
+            gz.flush().unwrap();
+            let chunk1 = std::mem::take(gz.get_mut());
+            assert!(!chunk1.is_empty());
+            socket
+                .write_all(format!("{:x}\r\n", chunk1.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&chunk1).await.unwrap();
+            socket.write_all(b"\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+
+            // Do NOT send event #2 until the client proves it already decoded
+            // and delivered event #1 from the compressed stream.
+            tokio::time::timeout(Duration::from_secs(5), got_first_rx)
+                .await
+                .expect("first SSE event must arrive before server sends second event")
+                .unwrap();
+
+            gz.write_all(
+                b"event: response.output_text.delta\n\
+                  data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"second\"}\n\n\
+                  event: response.completed\n\
+                  data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_gz\",\"status\":\"completed\",\
+                  \"output\":[{\"type\":\"message\",\"role\":\"assistant\",\
+                  \"content\":[{\"type\":\"output_text\",\"text\":\"firstsecond\"}]}],\
+                  \"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+            )
+            .unwrap();
+            let chunk2 = gz.finish().unwrap();
+            socket
+                .write_all(format!("{:x}\r\n", chunk2.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&chunk2).await.unwrap();
+            socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let transport = Transport::new(64, 1).unwrap();
+        let provider = Provider::new(
+            transport,
+            Family::Responses,
+            &format!("http://{addr}/v1"),
+            None,
+        )
+        .unwrap();
+        let tools = none();
+        let request = Request {
+            model: "m",
+            instructions: "",
+            reasoning: None,
+            tools: &tools,
+            allow_tool_calls: true,
+            output_schema: None,
+            web_search: false,
+            fallback_credit: None,
+            effort_marks: false,
+            asker: Asker::Waits,
+            cache_key: None,
+            items: Items::empty(),
+            chain: None,
+            route: None,
+            sent: None,
+        };
+        let mut notify = Some(got_first_tx);
+        let mut seen = Vec::new();
+        let completion = provider
+            .complete(request, |delta| {
+                if let Delta::Text(_, text) = delta {
+                    if text == "first"
+                        && let Some(tx) = notify.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    seen.push(text);
+                }
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, vec!["first", "second"]);
+        assert_eq!(completion.items.len(), 1);
+        let item: Value = serde_json::from_slice(&completion.items[0]).unwrap();
+        assert_eq!(item["content"][0]["text"], "firstsecond");
+
+        let head = accept_rx.await.unwrap().to_ascii_lowercase();
+        let accept_encoding = head
+            .lines()
+            .find_map(|l| l.strip_prefix("accept-encoding:"))
+            .expect("client must advertise Accept-Encoding");
+        assert!(accept_encoding.contains("gzip"), "{accept_encoding}");
+        assert!(accept_encoding.contains("zstd"), "{accept_encoding}");
     }
 }

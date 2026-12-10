@@ -17086,3 +17086,82 @@ lead's newest reply, and daemon CPU per switch:
 0.12.9's: each opens on main, runs, goes down with `store_down.py` and
 opens on its release. It passes. 0.12.8's fixture goes, keeping the last
 two releases'.
+
+## Compressed request bodies to OpenAI and Anthropic, 2026-12-10
+
+What it optimizes: the time a long request takes to reach OpenAI's or
+Anthropic's endpoint, and the bytes sent. Guardrails: no work on the
+runtime's thread, nothing changes on any other endpoint (every Bedrock
+route, OpenRouter, custom URLs and the mock providers send byte for byte
+what they sent before).
+
+A request body of 2 KiB or more is compressed whole on the blocking pool,
+zstd at level 3 for `api.openai.com` (OpenAI keys and Sign in with
+ChatGPT), as OpenAI documents and as Codex sends it (zstd level 3 on the
+whole body, codex-rs/http-client/src/request.rs, ce060afc64), and gzip at
+level 3 for
+`api.anthropic.com`, the one encoding it takes. The cost is CPU before the
+first byte goes out; the gain is the upload saved.
+
+Measured on this container (4 cores) with the same crates and levels, on
+Responses request bodies built from this repository's sources, docs and
+tool outputs (20 runs each, release build). The last row holds one
+200 KB picture of random bytes, the worst case for a picture.
+
+| Body | zstd size | zstd time | gzip size | gzip time |
+| --- | --- | ---: | --- | ---: |
+| 268 KB | 81 KB (3.3x) | 1.3 ms | 80 KB (3.3x) | 4.3 ms |
+| 1,045 KB | 311 KB (3.4x) | 5.7 ms | 317 KB (3.3x) | 17.6 ms |
+| 4,107 KB | 1,181 KB (3.5x) | 27.2 ms | 1,213 KB (3.4x) | 69.1 ms |
+| 1,068 KB with a picture | 438 KB (2.4x) | 4.5 ms | 445 KB (2.4x) | 22.0 ms |
+
+A 1 MB body saves about 0.73 MB of upload. At a 20 Mbit/s uplink that is
+about 0.29 s against 6 ms (zstd) or 18 ms (gzip) of compressing. The
+compressing costs more than it saves only past an uplink of about
+1 Gbit/s for zstd and about 330 Mbit/s for gzip. At 30 agents each
+sending a 1 MB Anthropic call every 10 s, the compressing takes about 5%
+of one core.
+
+### The daemon with compression on
+
+The Perf workflow's screens run against mock providers on loopback, which
+take bodies as they are, so they cannot see this path. This screen can:
+32 agents, each with one turn of about 900 KB of this repository's text,
+then five rounds of one short turn each, all 32 at once, so every call
+carries that history. The endpoint is a synthetic Responses server on
+loopback reached as `api.openai.com` (an /etc/hosts line), so this
+change's build sends it zstd, and main's build sends it plain JSON. The
+server decodes every body to check it is whole. Medians of each run's
+five rounds, two alternating runs a side, release builds, main cda5b68
+against this change. The script is
+agent-notes/gemini-nbr/request_compression.py in the project files.
+
+| Link | Side | Bytes sent a round | Turn p50 / p95, ms | Daemon CPU a round, s | Daemon peak RSS, MB |
+| --- | --- | ---: | --- | ---: | ---: |
+| loopback | main | 29.0 MB | 56 / 65 | 0.10 to 0.11 | 36 to 38 |
+| | this change | 8.3 MB | 69 / 85 to 93 | 0.31 to 0.33 | 61 to 64 |
+| 100 Mbit/s, shared | main | 29.0 MB | 2,422 to 2,458 / 2,455 to 2,491 | 0.12 to 0.15 | 37 to 39 |
+| | this change | 8.3 MB | 582 to 612 / 674 to 752 | 0.32 to 0.35 | 73 to 77 |
+
+On loopback, where sending costs nothing, the change only costs: about
+7 ms of CPU per MB sent (the 0.2 s a round is the 29 MB), 13 ms on the
+median turn, and about 25 MB more peak memory while 32 calls of 0.9 MB
+compress at once, about 0.8 MB a call in flight. The same build with the
+endpoint reached as 127.0.0.1 (nothing compressed) measured as main did
+(p50 56 ms, 0.10 s CPU, 39 to 41 MB), so the path costs nothing when it
+does not compress. Over one 100 Mbit/s uplink shared by every call (the
+server reads each 64 KB in turn at that rate) the round takes 0.8 s
+instead of 2.5 s, and each turn about a quarter of the time.
+
+Bounding the compressions at once to the machine's cores, and telling
+zstd the body's size with the buffer trimmed after, each left peak memory
+where it was (64 to 72 MB and 67 to 69 MB), so neither is in.
+
+The Perf workflow's matched screen on this pull request (base cda5b68
+against 779c074, alternating rounds) counted the same store work per turn.
+Admission, completion and lifecycle came out within 2% (lifecycle CPU
+0.375 s both, p95 turn 574 / 575 ms). Footprint: idle RSS 19.2 / 19.7 MiB,
+RSS after a turn each 55.4 / 58.4 MiB (+5.5%, no warning). The one warning
+was Sonny's lookout CPU per 1k deltas at 10x10, 3.75 / 5.0 ms, which this
+change does not touch: the step is one tick of that counter, and 10x100
+and 100x10 measured even.

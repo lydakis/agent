@@ -18,12 +18,14 @@ aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sy
 base64 = "0.23"
 bytes = "1.11"
 dhat = { version = "0.3", optional = true }
+# Compresses request bodies to Anthropic, which takes gzip only.
+flate2 = "1.1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 # Picture decoders: `read` scales a large picture down before the model
 # is sent it, as providers refuse or shrink one past their limits.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 lz4_flex = { version = "=0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
-reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "http2"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "http2", "gzip", "zstd"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "functions", "hooks"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"

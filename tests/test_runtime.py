@@ -2482,16 +2482,19 @@ class RuntimeTests(ModelFixture):
             return {key: waited.get(key) for key in ('exit_code', 'success', 'detail')}
 
         # Each runs past a restart: 3, a signal, 0, and one whose output
-        # goes where it sends it. One ends while no daemon runs.
+        # goes where it sends it. One ends while no daemon runs: once the
+        # daemon is gone, whatever a slow machine took for the turns between.
+        gone = self.path / 'daemon-gone'
         handles = {
             'three': detach('sleep 1.5; exit 3', 'three'),
             'killed': detach('sleep 1.5; kill -9 $$', 'killed'),
             'zero': detach('sleep 1.5', 'zero'),
             'written': detach('sleep 1.5; echo out > written.txt', 'written'),
-            'unwatched': detach('sleep .2; exit 6', 'unwatched'),
+            'unwatched': detach(f'while [ ! -e {gone} ]; do sleep .05; done; exit 6', 'unwatched'),
             'lost': detach('sleep 1.5; exit 3', 'lost'),
         }
         client.close(kill=True)
+        gone.touch()
         time.sleep(.5)
         # One an earlier daemon started records nothing.
         (exits / handles['lost'].removeprefix('proc:')).unlink()
