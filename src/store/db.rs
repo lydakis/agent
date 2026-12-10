@@ -39,10 +39,68 @@ use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 use tokio::sync::Notify;
+
+/// Optional narrowing for `tool_started` and `tool_completed` events on a
+/// `follow` subscription. Non-tool event kinds are unaffected.
+#[derive(Clone, Default, Debug)]
+pub struct ToolFilter {
+    /// When set, `tool_started` and `tool_completed` match only if `data.name`
+    /// is in this set (or `include_stepped` / `include_approved` matches).
+    pub tools: Option<Arc<HashSet<String>>>,
+    /// With `tools`: also keep `tool_started` / `tool_completed` when
+    /// `data.stepped == true`.
+    pub include_stepped: bool,
+    /// With `tools`: also keep `tool_started` / `tool_completed` when
+    /// `data.approvals` is present (a gated call).
+    pub include_approved: bool,
+    /// When set, `tool_started` and `tool_completed` match only if
+    /// `data.answered_by` equals this tag.
+    pub answered_by: Option<Arc<str>>,
+    /// When true, omit the argument preview (`arguments`, `arguments_truncated`,
+    /// `paths`, `paths_cut`) from `tool_started` events.
+    pub omit_tool_args: bool,
+}
+impl ToolFilter {
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_none() && self.answered_by.is_none() && !self.omit_tool_args
+    }
+    pub fn matches(&self, kind: &str, data: &Value) -> bool {
+        if !matches!(kind, "tool_started" | "tool_completed") {
+            return true;
+        }
+        if let Some(tag) = &self.answered_by
+            && data["answered_by"].as_str() != Some(tag.as_ref())
+        {
+            return false;
+        }
+        if let Some(tools) = &self.tools {
+            let named = data["name"].as_str().is_some_and(|n| tools.contains(n));
+            let stepped = self.include_stepped && data["stepped"] == true;
+            let approved = self.include_approved && !data["approvals"].is_null();
+            if !(named || stepped || approved) {
+                return false;
+            }
+        }
+        true
+    }
+    pub fn project_data(&self, kind: &str, data: &mut Value) -> bool {
+        if !self.omit_tool_args || kind != "tool_started" {
+            return false;
+        }
+        let Some(obj) = data.as_object_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        for field in ["arguments", "arguments_truncated", "paths", "paths_cut"] {
+            changed |= obj.remove(field).is_some();
+        }
+        changed
+    }
+}
 
 // Sharing tiny prompts adds an index entry without avoiding an overflow page.
 const PROMPT_SHARE_BYTES: usize = 4096;
@@ -12545,30 +12603,40 @@ impl Database {
     ) -> Result<(Bytes, Value)> {
         let bot = self.active(turn)?;
         let family = bot.family()?;
-        let (custom, name, lifted): (bool, Option<String>, bool) = self
+        let (custom, answered_name, tool_name, answered_by, lifted): (
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) = self
             .conn
             .query_row(
-                "SELECT t.custom,a.name,a.process IS NOT NULL FROM tools t
+                "SELECT t.custom,a.name,COALESCE(a.name,au.tool),a.tag,a.process IS NOT NULL
+                 FROM tools t
                  LEFT JOIN answers a ON a.turn=t.turn AND a.call_id=t.call_id
+                 LEFT JOIN audit au ON au.id=t.audit
                  WHERE t.turn=? AND t.call_id=?",
                 params![turn, call_id],
                 |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
-                        r.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get::<_, Option<bool>>(4)?.unwrap_or(false),
                     ))
                 },
             )
             .optional()?
-            .unwrap_or((false, None, false));
+            .unwrap_or((false, None, None, None, false));
         let item =
             family.tool_result_item_with(call_id, custom, &outcome.output, &outcome.parts)?;
         // A call that takes steps lets its daemon steps' kept outputs go
         // with its answer: the model never saw them. A lifted call's handle
         // is no answer: its script runs on and may page them, and they go
         // when the call ends.
-        let takes_steps = name
+        let takes_steps = answered_name
             .as_deref()
             .and_then(|name| bot.declared(name))
             .is_some_and(|tool| tool.steps);
@@ -12664,6 +12732,12 @@ impl Database {
             .chain(outcome.files.iter().map(|(s, _)| *s))
             .collect();
         let mut data = json!({"call_id":call_id,"node":head,"artifacts":artifacts});
+        if let Some(name) = tool_name {
+            data["name"] = json!(name);
+        }
+        if let Some(tag) = answered_by {
+            data["answered_by"] = json!(tag);
+        }
         if outcome.failed {
             data["failed"] = json!(true);
         }
@@ -14911,16 +14985,23 @@ impl Database {
         outcome: Outcome,
         now_ms: u64,
     ) -> Result<Answered> {
-        let row: (bool, Option<i64>, bool, i64) = self
+        let row: (bool, Option<i64>, bool, i64, String, String) = self
             .conn
             .prepare_cached(
-                "SELECT output IS NOT NULL,audit,paused_ms IS NOT NULL,expires_ms FROM answers
-                 WHERE turn=? AND call_id=?",
+                "SELECT output IS NOT NULL,audit,paused_ms IS NOT NULL,expires_ms,name,tag
+                 FROM answers WHERE turn=? AND call_id=?",
             )?
             .query_row(params![turn, call_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?;
-        let (answered, audit_row, paused, expires_ms) = row;
+        let (answered, audit_row, paused, expires_ms, tool_name, answered_by) = row;
         if answered {
             return fail("call_already_answered");
         }
@@ -14938,7 +15019,12 @@ impl Database {
         if let Some(row) = audit_row {
             audit::finish(&tx, row, now_ms as i64, outcome.failed)?;
         }
-        let mut data = json!({"call_id":call_id,"parent":parent});
+        let mut data = json!({
+            "call_id":call_id,
+            "name":tool_name,
+            "answered_by":answered_by,
+            "parent":parent,
+        });
         if outcome.failed {
             data["failed"] = json!(true);
         }
@@ -14968,17 +15054,25 @@ impl Database {
         reason: &str,
         now_ms: u64,
     ) -> Result<bool> {
-        let row: Option<(String, Option<i64>, Option<i64>, String)> = self
+        type PendingCall = (String, Option<i64>, Option<i64>, String, String, String);
+        let row: Option<PendingCall> = self
             .conn
             .prepare_cached(
-                "SELECT a.parent,a.audit,a.taken_ms,t.bot FROM answers a JOIN turns t ON t.id=a.turn
+                "SELECT a.parent,a.audit,a.taken_ms,t.bot,a.name,a.tag FROM answers a JOIN turns t ON t.id=a.turn
                  WHERE a.turn=? AND a.call_id=? AND a.parent IS NOT NULL AND a.output IS NULL",
             )?
             .query_row(params![turn, call_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })
             .optional()?;
-        let Some((parent, audit_row, taken_ms, name)) = row else {
+        let Some((parent, audit_row, taken_ms, name, tool_name, answered_by)) = row else {
             return Ok(false);
         };
         let bot = self.inspect(&name)?;
@@ -14998,8 +15092,15 @@ impl Database {
                 }
             }
         }
-        let data =
-            json!({"call_id":call_id,"parent":parent,"failed":true,"error":code,"reason":reason});
+        let data = json!({
+            "call_id":call_id,
+            "name":tool_name,
+            "answered_by":answered_by,
+            "parent":parent,
+            "failed":true,
+            "error":code,
+            "reason":reason,
+        });
         event(&tx, &bot.name, Some(turn), "tool_completed", data)?;
         tx.commit()?;
         self.call_ended(turn, call_id);
@@ -19513,12 +19614,12 @@ impl Database {
     }
     pub fn events(&self, name: &str, after: i64, limit: usize) -> Result<Value> {
         self.inspect(name)?;
-        self.event_page(Some(name), None, None, after, limit)
+        self.event_page(Some(name), None, None, None, after, limit)
     }
     /// Every bot's durable events after a store-wide cursor: what a fleet
     /// controller replays on one connection instead of one per bot.
     pub fn events_after(&self, after: i64, limit: usize) -> Result<Value> {
-        self.event_page(None, None, None, after, limit)
+        self.event_page(None, None, None, None, after, limit)
     }
     /// [`Self::events_after`] of the bots a GLOB `pattern` matches, and
     /// only of `kinds` when some are named. SQLite matches each event's bot
@@ -19532,20 +19633,37 @@ impl Database {
         after: i64,
         limit: usize,
     ) -> Result<Value> {
-        self.event_page(None, Some(pattern), kinds, after, limit)
+        self.event_page(None, Some(pattern), kinds, None, after, limit)
     }
     /// [`Self::events_after`], only of `kinds`. Each kind's next events
     /// come from its own place in the `events_kind_cursor` index, in one
     /// statement and so one snapshot, so a page costs the events it
     /// returns, not every event written between them.
     pub fn events_of_kinds(&self, kinds: &[&str], after: i64, limit: usize) -> Result<Value> {
-        self.event_page(None, None, Some(kinds), after, limit)
+        self.event_page(None, None, Some(kinds), None, after, limit)
+    }
+    /// Durable event page with optional tool-event filtering and projection
+    /// applied on the queried rows with no extra SQLite statements.
+    pub fn events_filtered(
+        &self,
+        name: Option<&str>,
+        pattern: Option<&str>,
+        kinds: Option<&[&str]>,
+        tool_filter: Option<&ToolFilter>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Value> {
+        if let Some(name) = name {
+            self.inspect(name)?;
+        }
+        self.event_page(name, pattern, kinds, tool_filter, after, limit)
     }
     fn event_page(
         &self,
         name: Option<&str>,
         pattern: Option<&str>,
         kinds: Option<&[&str]>,
+        tool_filter: Option<&ToolFilter>,
         after: i64,
         limit: usize,
     ) -> Result<Value> {
@@ -19557,22 +19675,32 @@ impl Database {
         }
         let mut events = Vec::new();
         let mut cursor = after;
+        let mut scanned = 0usize;
         // Leave ample room for the response envelope and its caller-supplied ID.
         let mut bytes = 0;
         let byte_limit = crate::output::MAX_EVENT / 2;
         // Takes one stored event onto the page, or says the page is full.
         let mut take = |row: &rusqlite::Row| -> Result<bool> {
+            scanned += 1;
             let next: i64 = row.get(0)?;
             let data: String = row.get(3)?;
-            let bot: String = row.get(4)?;
             let kind: String = row.get(2)?;
+            let mut decoded = serde_json::from_str::<Value>(&data)?;
+            if let Some(filter) = tool_filter {
+                if !filter.matches(&kind, &decoded) {
+                    cursor = next;
+                    return Ok(true);
+                }
+                filter.project_data(&kind, &mut decoded);
+            }
+            let bot: String = row.get(4)?;
             let item = stored_entry(
                 next,
                 &bot,
                 row.get::<_, Option<i64>>(1)?,
                 row.get(6)?,
                 &kind,
-                spelled(&self.conn, &kind, serde_json::from_str::<Value>(&data)?)?,
+                spelled(&self.conn, &kind, decoded)?,
                 row.get(5)?,
             );
             let size = crate::output::encoded_len(&item)? + 1;
@@ -19641,7 +19769,7 @@ impl Database {
                 break;
             }
         }
-        if let Some(top) = top.filter(|_| whole && events.len() < limit) {
+        if let Some(top) = top.filter(|_| whole && scanned < limit) {
             cursor = cursor.max(top);
         }
         let pruned: i64 = match name {
@@ -19659,6 +19787,9 @@ impl Database {
             )?,
         };
         let mut page = json!({"events":events,"next_cursor":cursor});
+        if events.is_empty() && (!whole || scanned == limit) {
+            page["more"] = json!(true);
+        }
         if after < pruned {
             // The caller asked for events that retention removed; say so
             // instead of replaying a silent gap.
@@ -20686,7 +20817,16 @@ impl Database {
     }
     /// Fetch a byte-bounded batch after one ancestry walk for all requested IDs.
     pub fn history_items(&self, name: &str, wanted: &[i64]) -> Result<Value> {
-        use std::collections::HashSet;
+        self.history_items_filtered(name, wanted, false)
+    }
+    /// [`Self::history_items`], optionally skipping non-message items (tool
+    /// calls, tool outputs, reasoning) in SQLite before serializing.
+    pub fn history_items_filtered(
+        &self,
+        name: &str,
+        wanted: &[i64],
+        messages_only: bool,
+    ) -> Result<Value> {
         if wanted.is_empty() || wanted.len() > 400 {
             return fail_with("invalid_history_limit", "nodes must name 1 to 400 nodes");
         }
@@ -20712,15 +20852,27 @@ impl Database {
         // unrenderable item gets its own error; adjacent items remain readable.
         // A prompt another bot's turn or a named client sent says so. The
         // bound is on the item as read, its pictures left out.
-        let mut query = self.conn.prepare_cached(&format!(
-            "SELECT CASE WHEN length(n.item)<=?2 THEN n.item END,s.bot,s.turn,s.bot_id,s.origin,
-                s.person,s.quotes,n.written_ms,s.attached,n.message,m.bot,x.node IS NOT NULL,
-                s.spoken IS NOT NULL
-             FROM (SELECT id,{PICTURELESS} AS item,written_ms,message FROM
-                (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)) n
-             LEFT JOIN senders s ON s.node=n.id LEFT JOIN messages m ON m.id=n.message
-             LEFT JOIN stop_notes x ON x.node=n.id"
-        ))?;
+        let mut query = match messages_only {
+            false => self.conn.prepare_cached(&format!(
+                "SELECT CASE WHEN length(n.item)<=?2 THEN n.item END,s.bot,s.turn,s.bot_id,s.origin,
+                    s.person,s.quotes,n.written_ms,s.attached,n.message,m.bot,x.node IS NOT NULL,
+                    s.spoken IS NOT NULL
+                 FROM (SELECT id,{PICTURELESS} AS item,written_ms,message FROM
+                    (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)) n
+                 LEFT JOIN senders s ON s.node=n.id LEFT JOIN messages m ON m.id=n.message
+                 LEFT JOIN stop_notes x ON x.node=n.id"
+            ))?,
+            true => self.conn.prepare_cached(&format!(
+                "SELECT CASE WHEN length(n.item)<=?2 THEN n.item END,s.bot,s.turn,s.bot_id,s.origin,
+                    s.person,s.quotes,n.written_ms,s.attached,n.message,m.bot,x.node IS NOT NULL,
+                    s.spoken IS NOT NULL
+                 FROM (SELECT id,{MESSAGE_ITEM} AS item,written_ms,message FROM
+                    (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)) n
+                 LEFT JOIN senders s ON s.node=n.id LEFT JOIN messages m ON m.id=n.message
+                 LEFT JOIN stop_notes x ON x.node=n.id
+                 WHERE n.item IS NOT NULL"
+            ))?,
+        };
         let mut cuts = self
             .conn
             .prepare_cached("SELECT facts FROM cut_replies WHERE node=?")?;
@@ -20740,7 +20892,7 @@ impl Database {
                 bool,
                 bool,
             );
-            let (
+            let Some((
                 raw,
                 from,
                 from_turn,
@@ -20754,23 +20906,28 @@ impl Database {
                 to,
                 stop_note,
                 spoken,
-            ): Row = query.query_row(params![node, maximum as i64], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                    r.get(10)?,
-                    r.get(11)?,
-                    r.get(12)?,
-                ))
-            })?;
+            )): Option<Row> = query
+                .query_row(params![node, maximum as i64], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                    ))
+                })
+                .optional()?
+            else {
+                continue;
+            };
             let mut entry = match raw {
                 Some(raw) => json!({"node":node,"item":serde_json::from_slice::<Value>(&raw)?}),
                 None => json!({"node":node,"error":"item_too_large"}),
@@ -22990,11 +23147,22 @@ fn close_unanswered(
     kept: &Unfinished,
     output: impl Fn(bool) -> (Value, bool),
 ) -> Result<(Option<i64>, Vec<Value>)> {
-    let unanswered: Vec<(String, String, bool)> = tx
-        .prepare("SELECT call_id,status,custom FROM tools WHERE turn=? AND status IN ('planned','executing') ORDER BY rowid")?
-        .query_map([turn], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .filter(|row: &rusqlite::Result<(String, String, bool)>| {
-            !row.as_ref().is_ok_and(|(call_id, _, _)| kept.holds(call_id))
+    type Unanswered = (String, String, bool, Option<String>, Option<String>);
+    let unanswered: Vec<Unanswered> = tx
+        .prepare(
+            "SELECT t.call_id,t.status,t.custom,COALESCE(a.name,au.tool),a.tag
+             FROM tools t
+             LEFT JOIN answers a ON a.turn=t.turn AND a.call_id=t.call_id
+             LEFT JOIN audit au ON au.id=t.audit
+             WHERE t.turn=? AND t.status IN ('planned','executing')
+             ORDER BY t.rowid",
+        )?
+        .query_map([turn], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .filter(|row: &rusqlite::Result<Unanswered>| {
+            !row.as_ref()
+                .is_ok_and(|(call_id, _, _, _, _)| kept.holds(call_id))
         })
         .collect::<rusqlite::Result<_>>()?;
     let mut entries = Vec::new();
@@ -23003,7 +23171,7 @@ fn close_unanswered(
     }
     let family = bot.family()?;
     let now = epoch_ms();
-    for (call_id, status, custom) in unanswered {
+    for (call_id, status, custom, tool_name, answered_by) in unanswered {
         let (said, unknown) = output(status == "executing");
         let item = family.tool_result_item(&call_id, custom, &said.to_string())?;
         let id = node(tx, head, &item)?;
@@ -23018,6 +23186,12 @@ fn close_unanswered(
             audit::interrupted(tx, row, now)?;
         }
         let mut data = json!({"call_id":call_id,"node":id,"artifacts":[],"cancelled":!unknown,"outcome_unknown":unknown});
+        if let Some(name) = tool_name {
+            data["name"] = json!(name);
+        }
+        if let Some(tag) = answered_by {
+            data["answered_by"] = json!(tag);
+        }
         if called_stepped(tx, held, id, turn, &call_id)? {
             data["stepped"] = json!(true);
         }
@@ -23717,6 +23891,23 @@ THEN CASE WHEN json_extract(CAST(item AS TEXT),'$.role')='user' AND json_type(CA
         FROM json_each(CAST(item AS TEXT),'$.output') AS p))) AS BLOB)
     ELSE item END
 ELSE item END";
+/// SQL for `item` when `history_items` asks for `messages_only`: keeps only
+/// user and assistant message items (for both Responses and Anthropic shapes),
+/// stripping non-text blocks (tool calls, tool results, thinking, images) in
+/// SQLite and yielding NULL for non-message items so they are never serialized.
+const MESSAGE_ITEM: &str = "CASE
+    WHEN (json_extract(CAST(item AS TEXT),'$.type') IS NULL OR json_extract(CAST(item AS TEXT),'$.type')='message')
+     AND json_extract(CAST(item AS TEXT),'$.role') IN ('user','assistant')
+    THEN CASE
+        WHEN json_type(CAST(item AS TEXT),'$.content')='text' THEN item
+        WHEN json_type(CAST(item AS TEXT),'$.content')='array'
+         AND EXISTS(SELECT 1 FROM json_each(CAST(item AS TEXT),'$.content') AS b
+                    WHERE json_extract(b.value,'$.type') IN ('text','input_text','output_text'))
+        THEN CAST(json_set(CAST(item AS TEXT),'$.content',json((SELECT json_group_array(json(b.value))
+            FROM json_each(CAST(item AS TEXT),'$.content') AS b
+            WHERE json_extract(b.value,'$.type') IN ('text','input_text','output_text')))) AS BLOB)
+        ELSE NULL END
+    ELSE NULL END";
 /// The bot's oldest queued turn now waits only for a slot. True when that
 /// turn was a steer, for the queued-steer count.
 fn promote(tx: &Connection, bot: &str) -> Result<bool> {

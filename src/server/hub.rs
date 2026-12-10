@@ -6,7 +6,7 @@
 use agent_runtime::{
     Error, Result, fail,
     output::{Frame, Output},
-    store::{Database, EVENT_PAGE_KINDS, Served, Store, glob},
+    store::{Database, EVENT_PAGE_KINDS, Served, Store, ToolFilter, glob},
 };
 use serde_json::{Value, json};
 use std::{
@@ -25,6 +25,8 @@ pub struct Subscription {
     /// The event kinds it asked for, when it asked for some: others pass
     /// it by. Notices about the stream itself always reach it.
     kinds: Option<Arc<HashSet<String>>>,
+    /// Optional narrowing/projection for `tool_started` and `tool_completed`.
+    tool_filter: ToolFilter,
     /// The GLOB pattern it follows, when it names bots by one: a replay
     /// reads every bot's events and passes the others by, as the publisher
     /// does.
@@ -70,11 +72,18 @@ impl<'a> Encoding<'a> {
     }
 }
 /// Whether `event` is one of `kinds`, or any event when none were named,
-/// of a bot `pattern` matches when one was.
-fn wanted(kinds: Option<&Arc<HashSet<String>>>, pattern: Option<&Arc<str>>, event: &Value) -> bool {
-    kinds.is_none_or(|kinds| (event["event"].as_str()).is_some_and(|kind| kinds.contains(kind)))
+/// of a bot `pattern` matches when one was, and passes `tool_filter`.
+fn wanted(
+    kinds: Option<&Arc<HashSet<String>>>,
+    pattern: Option<&Arc<str>>,
+    tool_filter: &ToolFilter,
+    event: &Value,
+) -> bool {
+    let kind = event["event"].as_str();
+    kinds.is_none_or(|kinds| kind.is_some_and(|kind| kinds.contains(kind)))
         && pattern
             .is_none_or(|pattern| (event["bot"].as_str()).is_some_and(|bot| glob(pattern, bot)))
+        && kind.is_none_or(|kind| tool_filter.matches(kind, &event["data"]))
 }
 /// `event` as a pattern's follow delivers it: naming the pattern as
 /// `following`, so a session that follows a pattern beside a bot of it
@@ -82,6 +91,17 @@ fn wanted(kinds: Option<&Arc<HashSet<String>>>, pattern: Option<&Arc<str>>, even
 fn followed(mut event: Value, pattern: Option<&Arc<str>>) -> Value {
     if let Some(pattern) = pattern {
         event["following"] = Value::from(&**pattern);
+    }
+    event
+}
+/// `event` with `tool_started` argument preview stripped when requested.
+fn without_tool_args(mut event: Value) -> Value {
+    let filter = ToolFilter {
+        omit_tool_args: true,
+        ..Default::default()
+    };
+    if let Some(kind) = event["event"].as_str().map(str::to_owned) {
+        filter.project_data(&kind, &mut event["data"]);
     }
     event
 }
@@ -582,6 +602,7 @@ impl Hub {
         output: Output,
         after: i64,
         kinds: Option<HashSet<String>>,
+        tool_filter: ToolFilter,
     ) -> Sub {
         let mut inner = self.inner.lock().unwrap();
         inner
@@ -598,6 +619,7 @@ impl Hub {
             session,
             output,
             kinds: kinds.map(Arc::new),
+            tool_filter,
             pattern: is_pattern(bot).then(|| Arc::from(bot)),
             live: false,
             cancelled: false,
@@ -719,9 +741,12 @@ impl Hub {
                 .chain(matching)
                 .collect::<Vec<Sub>>()
         };
-        let mut tagged: Vec<(Arc<str>, Result<Frame>)> = Vec::new();
+        type TaggedFrame = ((Arc<str>, bool), Result<Frame>);
+        let is_tool_started = event.event["event"] == "tool_started";
+        let mut omitted: Option<Result<Frame>> = None;
+        let mut tagged: Vec<TaggedFrame> = Vec::new();
         for sub in subs {
-            let (session, output, pattern) = {
+            let (session, output, pattern, omit_args) = {
                 let mut s = sub.lock().unwrap();
                 if s.cancelled || !s.live || cursor.is_some_and(|c| c <= s.last_cursor) {
                     continue;
@@ -729,21 +754,42 @@ impl Hub {
                 if let Some(c) = cursor {
                     s.last_cursor = c;
                 }
-                if !wanted(s.kinds.as_ref(), None, event.event) {
+                if !wanted(s.kinds.as_ref(), None, &s.tool_filter, event.event) {
                     continue;
                 }
-                (s.session, s.output.clone(), s.pattern.clone())
+                (
+                    s.session,
+                    s.output.clone(),
+                    s.pattern.clone(),
+                    s.tool_filter.omit_tool_args && is_tool_started,
+                )
             };
-            let sent = match &pattern {
-                None => event.frame().and_then(|frame| output.try_send_frame(frame)),
+            let sent = match (&pattern, omit_args) {
+                (None, false) => event.frame().and_then(|frame| output.try_send_frame(frame)),
+                (None, true) => {
+                    let frame = omitted
+                        .get_or_insert_with(|| {
+                            Frame::encode(&without_tool_args(event.event.clone()))
+                        })
+                        .as_ref()
+                        .map_err(Clone::clone);
+                    frame.and_then(|frame| output.try_send_frame(frame))
+                }
                 // A pattern's followers get it naming the pattern: encoded
                 // once a pattern, however many follow it.
-                Some(pattern) => {
-                    let at = match tagged.iter().position(|(was, _)| was == pattern) {
+                (Some(pattern), omit) => {
+                    let at = match tagged
+                        .iter()
+                        .position(|((was, was_omit), _)| was == pattern && *was_omit == omit)
+                    {
                         Some(at) => at,
                         None => {
-                            let line = Frame::encode(&followed(event.event.clone(), Some(pattern)));
-                            tagged.push((pattern.clone(), line));
+                            let projected = match omit {
+                                true => without_tool_args(event.event.clone()),
+                                false => event.event.clone(),
+                            };
+                            let line = Frame::encode(&followed(projected, Some(pattern)));
+                            tagged.push(((pattern.clone(), omit), line));
                             tagged.len() - 1
                         }
                     };
@@ -841,16 +887,18 @@ fn event_page(
     db: &Database,
     bot: &str,
     kinds: Option<&Arc<HashSet<String>>>,
+    tool_filter: Option<&ToolFilter>,
     after: i64,
     limit: usize,
 ) -> Result<Value> {
     let few = kinds.filter(|kinds| (1..=EVENT_PAGE_KINDS).contains(&kinds.len()));
     let few: Option<Vec<&str>> = few.map(|kinds| kinds.iter().map(String::as_str).collect());
-    match (bot == ALL, is_pattern(bot), few) {
-        (true, _, Some(kinds)) => db.events_of_kinds(&kinds, after, limit),
-        (true, _, None) => db.events_after(after, limit),
-        (false, true, kinds) => db.events_matching(bot, kinds.as_deref(), after, limit),
-        (false, false, _) => db.events(bot, after, limit),
+    match (bot == ALL, is_pattern(bot)) {
+        (true, _) => db.events_filtered(None, None, few.as_deref(), tool_filter, after, limit),
+        (false, true) => {
+            db.events_filtered(None, Some(bot), few.as_deref(), tool_filter, after, limit)
+        }
+        (false, false) => db.events_filtered(Some(bot), None, None, tool_filter, after, limit),
     }
 }
 
@@ -875,7 +923,7 @@ enum Switch {
 pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()> {
     let reader = store.reader();
     loop {
-        let (session, output, after, kinds, pattern) = {
+        let (session, output, after, kinds, tool_filter, pattern) = {
             let s = sub.lock().unwrap();
             if s.cancelled {
                 return Ok(());
@@ -886,10 +934,11 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
                 s.output.clone(),
                 s.last_cursor,
                 s.kinds.clone(),
+                s.tool_filter.clone(),
                 pattern,
             )
         };
-        let (page_bot, page_kinds) = (bot.clone(), kinds.clone());
+        let (page_bot, page_kinds, page_filter) = (bot.clone(), kinds.clone(), tool_filter.clone());
         // The seat goes with the read itself: a replay cancelled while its
         // page waits or runs on a reader keeps it until the read is done.
         let seat = hub
@@ -901,15 +950,16 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
         let mut page = reader
             .read("events_after", move |db| {
                 let _seat = seat;
-                event_page(db, &page_bot, page_kinds.as_ref(), after, 256)
+                let filter = (!page_filter.is_empty()).then_some(&page_filter);
+                event_page(db, &page_bot, page_kinds.as_ref(), filter, after, 256)
             })
             .await?;
         let Value::Array(events) = page["events"].take() else {
             return fail("invalid_event_page");
         };
         // The page's cursor is taken first, empty or not: an empty page of
-        // a pattern passed over what it read, so going live reads only
-        // what was committed since.
+        // a pattern or tool filter passed over what it read, so going live
+        // reads only what was committed since.
         if let Some(next) = page["next_cursor"].as_i64() {
             let mut s = sub.lock().unwrap();
             if s.cancelled {
@@ -917,7 +967,7 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
             }
             s.last_cursor = s.last_cursor.max(next);
         }
-        if events.is_empty() {
+        if events.is_empty() && page["more"] != true {
             // The boundary marker, and a pruned notice ahead of it, go out
             // under the subscription's lock as it goes live, before any live
             // event can. Their room is set aside first, in one acquisition,
@@ -942,7 +992,8 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
                     let mut s = switch_sub.lock().unwrap();
                     // Only a wanted event behind it keeps the follow paging:
                     // for every bot's, one index probe a kind.
-                    let behind = event_page(db, &switch_bot, s.kinds.as_ref(), s.last_cursor, 1)?;
+                    let behind =
+                        event_page(db, &switch_bot, s.kinds.as_ref(), None, s.last_cursor, 1)?;
                     if s.cancelled || behind["events"].as_array().is_some_and(|e| !e.is_empty()) {
                         return Ok(Switch::Paging);
                     }
@@ -987,8 +1038,8 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
                 return Ok(());
             }
         }
-        for event in
-            (events.into_iter()).filter(|event| wanted(kinds.as_ref(), pattern.as_ref(), event))
+        for event in (events.into_iter())
+            .filter(|event| wanted(kinds.as_ref(), pattern.as_ref(), &tool_filter, event))
         {
             if output
                 .send(followed(event, pattern.as_ref()))
@@ -1011,7 +1062,14 @@ mod tests {
     #[tokio::test]
     async fn counting_deliveries_waits_for_no_replay() {
         let hub = Hub::default();
-        let sub = hub.subscribe("B", 1, Output::writer(tokio::io::sink()), 0, None);
+        let sub = hub.subscribe(
+            "B",
+            1,
+            Output::writer(tokio::io::sink()),
+            0,
+            None,
+            ToolFilter::default(),
+        );
         // A replay holds its subscription's lock across a store page.
         let (locked, inside) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
@@ -1040,7 +1098,14 @@ mod tests {
         let hub = Hub::default();
         let (near, far) = tokio::io::duplex(4096);
         let kinds = ["turn_finished".to_owned()].into_iter().collect();
-        let sub = hub.subscribe(ALL, 1, Output::writer(near), 0, Some(kinds));
+        let sub = hub.subscribe(
+            ALL,
+            1,
+            Output::writer(near),
+            0,
+            Some(kinds),
+            ToolFilter::default(),
+        );
         sub.lock().unwrap().live = true;
         let event = |cursor: i64, kind: &str| json!({"cursor": cursor, "bot": "B", "event": kind});
         hub.live("B", json!({"bot": "B", "event": "text_delta"}))
@@ -1061,7 +1126,14 @@ mod tests {
         use tokio::io::AsyncBufReadExt;
         let hub = Hub::default();
         let (near, far) = tokio::io::duplex(4096);
-        let sub = hub.subscribe("shop.*", 1, Output::writer(near), 0, None);
+        let sub = hub.subscribe(
+            "shop.*",
+            1,
+            Output::writer(near),
+            0,
+            None,
+            ToolFilter::default(),
+        );
         sub.lock().unwrap().live = true;
         assert_eq!(hub.deliveries("shop.a", 1), 1);
         assert_eq!(hub.deliveries("web.a", 1), 0);
@@ -1083,8 +1155,9 @@ mod tests {
         assert_eq!(followed(event(2, "shop.a"), None), event(2, "shop.a"));
         // A replayed page passes the other bots' by too.
         let pattern: Arc<str> = Arc::from("shop.*");
-        assert!(!wanted(None, Some(&pattern), &event(3, "web.a")));
-        assert!(wanted(None, Some(&pattern), &event(3, "shop.b")));
+        let empty = ToolFilter::default();
+        assert!(!wanted(None, Some(&pattern), &empty, &event(3, "web.a")));
+        assert!(wanted(None, Some(&pattern), &empty, &event(3, "shop.b")));
         // Its session closing leaves no pattern behind.
         hub.close_session(1);
         assert!(hub.inner.lock().unwrap().patterns.is_empty());
@@ -1099,7 +1172,14 @@ mod tests {
             let (output, lines) = Output::in_process();
             // The third names kinds the event is not: it gets nothing.
             let kinds = (session == 3).then(|| ["turn_finished".to_owned()].into());
-            let sub = hub.subscribe("B", session, output.clone(), 0, kinds);
+            let sub = hub.subscribe(
+                "B",
+                session,
+                output.clone(),
+                0,
+                kinds,
+                ToolFilter::default(),
+            );
             sub.lock().unwrap().live = true;
             sessions.push((output, lines));
         }
@@ -1126,7 +1206,7 @@ mod tests {
         let mut outputs = Vec::new();
         for session in 1..=2 {
             let (output, _lines) = Output::in_process();
-            let sub = hub.subscribe("B", session, output.clone(), 0, None);
+            let sub = hub.subscribe("B", session, output.clone(), 0, None, ToolFilter::default());
             sub.lock().unwrap().live = true;
             outputs.push(output);
         }
@@ -1163,11 +1243,11 @@ mod tests {
                 .collect(),
         );
         // A few kinds, none written: the store says so from the index.
-        let page = event_page(&db, ALL, Some(&few), 0, 1).unwrap();
+        let page = event_page(&db, ALL, Some(&few), None, 0, 1).unwrap();
         assert_eq!(page["events"], json!([]));
         // More: the next event, wanted or not, so the follow keeps paging
         // and going live reads one event, not the whole tail.
-        let page = event_page(&db, ALL, Some(&many), 0, 1).unwrap();
+        let page = event_page(&db, ALL, Some(&many), None, 0, 1).unwrap();
         assert_eq!(page["events"].as_array().unwrap().len(), 1);
         assert_eq!(page["next_cursor"], page["events"][0]["cursor"]);
         drop(db);
@@ -1488,8 +1568,22 @@ mod tests {
             let hub = Hub::default();
             let output = || Output::writer(tokio::io::sink());
             for bot in 0..bots {
-                hub.subscribe(&format!("b{bot}"), 1, output(), 0, None);
-                hub.subscribe(&format!("b{bot}"), 2 + bot, output(), 0, None);
+                hub.subscribe(
+                    &format!("b{bot}"),
+                    1,
+                    output(),
+                    0,
+                    None,
+                    ToolFilter::default(),
+                );
+                hub.subscribe(
+                    &format!("b{bot}"),
+                    2 + bot,
+                    output(),
+                    0,
+                    None,
+                    ToolFilter::default(),
+                );
             }
             let started = std::time::Instant::now();
             for bot in 0..bots {
@@ -1512,9 +1606,9 @@ mod tests {
     async fn an_ended_follow_leaves_nothing_for_its_session_to_close() {
         let hub = Hub::default();
         let output = || Output::writer(tokio::io::sink());
-        let sub = hub.subscribe("Ann", 1, output(), 0, None);
-        hub.subscribe("Bob", 1, output(), 0, None);
-        hub.subscribe("Bob", 2, output(), 0, None);
+        let sub = hub.subscribe("Ann", 1, output(), 0, None, ToolFilter::default());
+        hub.subscribe("Bob", 1, output(), 0, None, ToolFilter::default());
+        hub.subscribe("Bob", 2, output(), 0, None, ToolFilter::default());
         hub.unsubscribe("Ann", 1);
         assert!(sub.lock().unwrap().cancelled);
         assert_eq!(hub.deliveries("Bob", 1), 1);
@@ -1524,5 +1618,176 @@ mod tests {
         assert_eq!(inner.subs["Bob"].len(), 1);
         assert_eq!(inner.subs["Bob"][0].0, 2);
         assert_eq!(inner.follows.keys().collect::<Vec<_>>(), [&2]);
+    }
+
+    #[tokio::test]
+    async fn follow_tool_filter_narrows_live_tool_events_and_advances_cursor() {
+        let hub = Hub::default();
+        let (out_tools, mut lines_tools) = Output::in_process();
+        let (out_answered, mut lines_answered) = Output::in_process();
+        let (out_pattern, mut lines_pattern) = Output::in_process();
+        let kinds: HashSet<String> = ["tool_started", "tool_completed", "turn_finished"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let sub_tools = hub.subscribe(
+            ALL,
+            1,
+            out_tools,
+            0,
+            Some(kinds.clone()),
+            ToolFilter {
+                tools: Some(Arc::new(
+                    ["ask", "margin"].into_iter().map(str::to_owned).collect(),
+                )),
+                include_stepped: true,
+                include_approved: false,
+                answered_by: None,
+                omit_tool_args: false,
+            },
+        );
+        let sub_answered = hub.subscribe(
+            ALL,
+            2,
+            out_answered,
+            0,
+            Some(kinds.clone()),
+            ToolFilter {
+                tools: None,
+                include_stepped: false,
+                include_approved: false,
+                answered_by: Some(Arc::from("client-a")),
+                omit_tool_args: true,
+            },
+        );
+        let sub_pattern = hub.subscribe(
+            "shop.*",
+            3,
+            out_pattern,
+            0,
+            Some(kinds),
+            ToolFilter {
+                tools: Some(Arc::new(["ask"].into_iter().map(str::to_owned).collect())),
+                include_stepped: false,
+                include_approved: true,
+                answered_by: None,
+                omit_tool_args: true,
+            },
+        );
+        for sub in [&sub_tools, &sub_answered, &sub_pattern] {
+            sub.lock().unwrap().live = true;
+        }
+        let ev = |cursor: i64, kind: &str, data: Value| json!({"cursor": cursor, "bot": "shop.t1", "turn": 1, "event": kind, "data": data});
+        // 1: unrelated ungated shell call -> skipped by all three
+        hub.durable(
+            "shop.t1",
+            ev(
+                1,
+                "tool_started",
+                json!({"call_id": "c1", "name": "shell", "arguments": "{\"command\":\"ls\"}", "arguments_truncated": false}),
+            ),
+        )
+        .await
+        .unwrap();
+        // 2: gated shell call -> kept only by sub_pattern (include_approved: true, omit_tool_args: true)
+        hub.durable(
+            "shop.t1",
+            ev(
+                2,
+                "tool_started",
+                json!({"call_id": "c2", "name": "shell", "arguments": "{\"command\":\"rm\"}", "arguments_truncated": false, "approvals": [{"decision": "allow"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+        // 3: ask call answered_by client-a -> kept by all three; sub_tools keeps args, others omit args
+        hub.durable(
+            "shop.t1",
+            ev(
+                3,
+                "tool_started",
+                json!({"call_id": "c3", "name": "ask", "answered_by": "client-a", "arguments": "{\"q\":\"hi\"}", "arguments_truncated": false, "paths": ["a.rs"]}),
+            ),
+        )
+        .await
+        .unwrap();
+        // 4: stepped tool_completed of exec -> kept only by sub_tools (include_stepped: true)
+        hub.durable(
+            "shop.t1",
+            ev(
+                4,
+                "tool_completed",
+                json!({"call_id": "c4", "name": "exec", "stepped": true}),
+            ),
+        )
+        .await
+        .unwrap();
+        // 5: non-tool event -> kept by all three regardless of tool filters
+        hub.durable(
+            "shop.t1",
+            ev(5, "turn_finished", json!({"status": "completed"})),
+        )
+        .await
+        .unwrap();
+        // 6: unrelated shell completed -> skipped by all three, cursor still advances to 6
+        hub.durable(
+            "shop.t1",
+            ev(
+                6,
+                "tool_completed",
+                json!({"call_id": "c1", "name": "shell"}),
+            ),
+        )
+        .await
+        .unwrap();
+
+        async fn drain(lines: &mut agent_runtime::output::Lines) -> Vec<Value> {
+            let mut got = Vec::new();
+            while let Ok(Some(line)) =
+                tokio::time::timeout(Duration::from_millis(50), lines.next()).await
+            {
+                got.push(serde_json::from_slice::<Value>(&line).unwrap());
+            }
+            got
+        }
+        let got_tools = drain(&mut lines_tools).await;
+        let got_answered = drain(&mut lines_answered).await;
+        let got_pattern = drain(&mut lines_pattern).await;
+
+        assert_eq!(
+            got_tools
+                .iter()
+                .map(|e| e["cursor"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+        assert_eq!(got_tools[0]["data"]["arguments"], "{\"q\":\"hi\"}");
+
+        assert_eq!(
+            got_answered
+                .iter()
+                .map(|e| e["cursor"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![3, 5]
+        );
+        assert!(got_answered[0]["data"].get("arguments").is_none());
+        assert!(got_answered[0]["data"].get("arguments_truncated").is_none());
+        assert!(got_answered[0]["data"].get("paths").is_none());
+
+        assert_eq!(
+            got_pattern
+                .iter()
+                .map(|e| e["cursor"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![2, 3, 5]
+        );
+        assert_eq!(got_pattern[0]["following"], "shop.*");
+        assert!(got_pattern[0]["data"].get("arguments").is_none());
+        assert!(got_pattern[1]["data"].get("arguments").is_none());
+
+        // Cursor advanced past the skipped event 6 on every subscription.
+        for sub in [&sub_tools, &sub_answered, &sub_pattern] {
+            assert_eq!(sub.lock().unwrap().last_cursor, 6);
+        }
     }
 }

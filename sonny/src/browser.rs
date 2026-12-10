@@ -1933,7 +1933,7 @@ pub async fn answer(
 ) -> Result<Value, (&'static str, String)> {
     let lines = lines_of(&call["arguments"]["commands"])?;
     let record = client
-        .request("inspect", json!({"bot": call["bot"]}))
+        .request("inspect", json!({"bot": call["bot"], "lean": true}))
         .await
         .map_err(|e| ("caller_unknown", e.to_string()))?;
     let reach = Reach::of(&record);

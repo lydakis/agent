@@ -246,7 +246,7 @@ async fn above(client: &Client, record: &Value) -> Vec<PathBuf> {
 /// one for it.
 pub async fn state_folder(client: &Client, record: &Value) -> Option<String> {
     let name = record["name"].as_str().unwrap_or_default();
-    let asked = json!({"bot": name, "bot_id": record["bot_id"]});
+    let asked = json!({"bot": name, "bot_id": record["bot_id"], "lean": true});
     let inspected = client
         .request("inspect", asked)
         .await
@@ -259,7 +259,7 @@ pub async fn state_folder(client: &Client, record: &Value) -> Option<String> {
 /// a task started by a lead with one: unless the agent runs with none.
 /// Confined when it can't be read.
 async fn confined(client: &Client, record: &Value) -> bool {
-    let asked = json!({"bot": record["name"], "bot_id": record["bot_id"]});
+    let asked = json!({"bot": record["name"], "bot_id": record["bot_id"], "lean": true});
     match client.request("inspect", asked).await {
         Ok(inspected) => inspected["settings"]["sandbox"] != "danger-full-access",
         Err(_) => true,

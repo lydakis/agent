@@ -1760,7 +1760,9 @@ deleted or its name reused. The reply targets
 An item exceeding that limit returns `{node: ID, error: "item_too_large"}`;
 other items remain readable. Callers request remaining IDs in their next batch.
 IDs outside the lineage fail the whole request without returning bodies. Like `history_nodes`, this
-runs on the reader connection in a consistent snapshot.
+runs on the reader connection in a consistent snapshot. From protocol 124, `messages_only: true`
+filters out tool calls, tool outputs, and reasoning items in SQLite before serializing, keeping
+only user and assistant text message items (stripping non-text blocks from mixed content arrays).
 
 ## Fleet controllers
 
@@ -1776,7 +1778,16 @@ does not, and each is one op:
   a lagging session is disconnected rather than allowed to hold the daemon.
   `agent follow --all [--after N]`, or `--bot GLOB` for a pattern's bots. With `kinds`, a list of one or more
   event kinds (`invalid_follow_kinds` otherwise), the follow receives only
-  those, in replay and live; `follow_live` and `pruned` still come. A
+  those, in replay and live; `follow_live` and `pruned` still come. From
+  protocol 124, `tool_completed` carries the tool's `name` (and `answered_by`
+  tag when answered), and `follow` also accepts optional tool-event filters
+  that narrow `tool_started` and `tool_completed` in both replay and live
+  delivery without affecting other kinds or stalling cursor advancement:
+  `tools` (list of tool names to keep), `include_stepped: true` (also keep
+  tool events with `data.stepped == true`), `include_approved: true` (also
+  keep gated tool events carrying `data.approvals`), `answered_by` (keep only
+  tool events answered by that tag), and `omit_tool_args: true` (strip the
+  argument preview fields on `tool_started`). A
   controller that never reads streamed text leaves the deltas, most of all
   events, out of its session's queue. New identities publish their `created` or
   `forked` entry to live followers. A store-level watermark records gaps from
@@ -1880,7 +1891,10 @@ checkpoint found (see Durable state and recovery). Store sizes use the canonical
 Protocol version 3 changes `bots` to return `{bots, next_after}`. It pages by
 name, with a default limit of 64, maximum 256, and a 512 KiB encoded metadata
 budget. Pass `next_after` as the next request's `after` until it is null. Pages
-omit instructions; `inspect` returns the full individual bot record. A bot's
+omit instructions; `inspect` returns the full individual bot record (or, from
+protocol 124 with `lean: true`, omits `instructions`, `compaction_instructions`,
+and the full `declared` tool schema bodies while keeping metadata, status,
+`declared_digest`, `declared_names`, `answered_by` tags, settings, and counters). A bot's
 instructions and compaction instructions are stored apart from its row, in
 `bot_instructions` by bot id, so a page reads none of them and a write to the
 row never rewrites them; schema 107 moves them there. With `bot_id`,

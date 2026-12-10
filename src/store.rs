@@ -30,9 +30,9 @@ pub use db::{
     NEVER_ASKS, PROCESSES_PAGE, Pack, Packing, ParkedFallback, Placed, Plan, Planning, ProcessKind,
     ProcessesPage, Publication, QuoteRef, RESTART_LIMIT, RULES_JSON, Reclaim, RelatesTo, Replaced,
     Resumed, Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable, Spend, Started, Step,
-    StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer,
-    Translation, TurnBudget, TurnOptions, Unproven, UsageQuery, Waiting, Wake, Window, Work,
-    cache_hit, glob, listed_command, share, unserved,
+    StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING,
+    ToolFilter, Trailer, Translation, TurnBudget, TurnOptions, Unproven, UsageQuery, Waiting, Wake,
+    Window, Work, cache_hit, glob, listed_command, share, unserved,
 };
 
 type ReadJob = Box<dyn FnOnce(&Database) + Send>;

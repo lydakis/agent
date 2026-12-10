@@ -240,7 +240,7 @@ pub async fn call(
     let arguments = &call["arguments"];
     let bot = str_of(&call["bot"]);
     let record = client
-        .request("inspect", json!({"bot": bot}))
+        .request("inspect", json!({"bot": bot, "lean": true}))
         .await
         .map_err(|e| ("caller_unknown", e.to_string()))?;
     if crate::side_copy(&record).is_some() {
@@ -409,7 +409,10 @@ async fn line_of(client: &Client, record: &Value) -> (String, PathBuf) {
         let Some(by) = at["created_by"].as_str() else {
             break;
         };
-        match client.request("inspect", json!({"bot": by})).await {
+        match client
+            .request("inspect", json!({"bot": by, "lean": true}))
+            .await
+        {
             Ok(maker)
                 if at["created_by_id"].is_null() || maker["bot_id"] == at["created_by_id"] =>
             {
@@ -1365,7 +1368,11 @@ impl Attempt {
             Ok(told) => Some(told),
             // A worker this call made before the host restarted needs
             // nothing its profile says now: recover it, as it is.
-            Err(why) => match self.client.request("inspect", json!({"bot": worker})).await {
+            Err(why) => match self
+                .client
+                .request("inspect", json!({"bot": worker, "lean": true}))
+                .await
+            {
                 Ok(made) if made["created_by_id"] == plan.caller_id => None,
                 Err(again) if lost(&again) => return Err(Trouble::Lost),
                 _ => return Err(Trouble::Thrown(why)),
@@ -1449,7 +1456,11 @@ impl Attempt {
             };
             if let Some(error) = error {
                 // Made by this call before, told what its folder said then.
-                match self.client.request("inspect", json!({"bot": worker})).await {
+                match self
+                    .client
+                    .request("inspect", json!({"bot": worker, "lean": true}))
+                    .await
+                {
                     Ok(made) if made["created_by_id"] == plan.caller_id => {}
                     Err(again) if lost(&again) => return Err(Trouble::Lost),
                     _ => return failed(format!("{worker} was not made: {error}")),

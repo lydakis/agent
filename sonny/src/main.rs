@@ -1226,7 +1226,10 @@ impl App {
         let (client, woken) = (self.client.clone(), self.woken.clone());
         let (send, receive) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
-            let read = match client.request("inspect", json!({"bot": before})).await {
+            let read = match client
+                .request("inspect", json!({"bot": before, "lean": true}))
+                .await
+            {
                 Ok(_) => Switching::Back(before),
                 Err(error) if error.code == "bot_not_found" => {
                     Switching::Failed(format!("{before} is not there"))
@@ -3156,7 +3159,9 @@ async fn spread_pass(
     // agents it made are bounded by its old permissions. Read before the
     // listing, so one it makes before taking it is listed.
     let lead_set = lead_set
-        && (client.request("inspect", json!({"bot": lead})).await)
+        && (client
+            .request("inspect", json!({"bot": lead, "lean": true}))
+            .await)
             .is_ok_and(|record| record["configure_pending"].is_null());
     let listing = every_bot(&client).await;
     let listed = listing.is_some();
@@ -3190,7 +3195,10 @@ async fn spread_pass(
         // One that can't be read is still on its old permissions, as far
         // as anyone knows, and waits as a busy one does.
         let Ok(record) = (client)
-            .request("inspect", json!({"bot": name, "bot_id": bot["bot_id"]}))
+            .request(
+                "inspect",
+                json!({"bot": name, "bot_id": bot["bot_id"], "lean": true}),
+            )
             .await
         else {
             passed.waiting.push(name);
@@ -6724,7 +6732,10 @@ async fn reread_watched(
 ) -> Vec<(String, Option<asks::State>, Option<i64>)> {
     let mut read = Vec::new();
     for (bot, asks) in watched {
-        let Ok(record) = client.request("inspect", json!({"bot": bot})).await else {
+        let Ok(record) = client
+            .request("inspect", json!({"bot": bot, "lean": true}))
+            .await
+        else {
             continue;
         };
         let head = record["head"].as_i64();
@@ -6770,7 +6781,7 @@ async fn read_reference(client: &Client, bot: &str, id: &str, reference: &mut ma
 async fn read_history(client: &Client, bot: &str, id: &str, reference: &mut margin::Reference) {
     // The bot first read, every time: another given its name once it
     // is gone is not the one shown, and what was read of it stays.
-    let asked = json!({"bot": bot, "bot_id": reference.bot_id});
+    let asked = json!({"bot": bot, "bot_id": reference.bot_id, "lean": true});
     match client.request("inspect", asked).await {
         Ok(record) => {
             reference.bot_id = record["bot_id"].as_i64();
@@ -7049,7 +7060,9 @@ async fn task_read(
     client: &Client,
     bot: &str,
 ) -> Result<(Value, Option<i64>, bool, Value), agent_client::Error> {
-    let record = client.request("inspect", json!({"bot": bot})).await?;
+    let record = client
+        .request("inspect", json!({"bot": bot, "lean": true}))
+        .await?;
     let turn = active_turn(client, bot, record["running_turn"].as_i64(), None).await?;
     let closed = resolved::closed(&record);
     Ok((
@@ -17734,8 +17747,11 @@ impl App {
                 // here, beside the window: from the agent's folder, and
                 // from its starter's, where a task's role is read from.
                 let starter = match record["created_by"].as_str() {
-                    Some(by) => (client.request("inspect", json!({"bot": by})).await.ok())
-                        .and_then(|starter| starter["workspace"].as_str().map(str::to_owned)),
+                    Some(by) => (client
+                        .request("inspect", json!({"bot": by, "lean": true}))
+                        .await
+                        .ok())
+                    .and_then(|starter| starter["workspace"].as_str().map(str::to_owned)),
                     None => None,
                 };
                 let folders: Vec<&str> = [record["workspace"].as_str(), starter.as_deref()]
@@ -24970,7 +24986,9 @@ impl App {
         }
         let (client, woken) = (self.client.clone(), self.woken.clone());
         self.turn_look = Some(tokio::spawn(async move {
-            let there = client.request("inspect", json!({"bot": bot})).await;
+            let there = client
+                .request("inspect", json!({"bot": bot, "lean": true}))
+                .await;
             woken.notify_one();
             match there {
                 Ok(_) => Ok((bot, turn)),
@@ -25814,7 +25832,10 @@ impl App {
                     say(Switching::Failed(format!("this window is {bot}'s already")));
                     return;
                 }
-                match client.request("inspect", json!({"bot": bot})).await {
+                match client
+                    .request("inspect", json!({"bot": bot, "lean": true}))
+                    .await
+                {
                     Ok(_) => {
                         say(Switching::To(bot));
                         return;
@@ -29711,7 +29732,10 @@ async fn read_voice_history(client: &Client, bot: &str) -> Vec<Value> {
             break;
         }
         let Ok(items) = client
-            .request("history_items", json!({"bot": bot, "nodes": nodes}))
+            .request(
+                "history_items",
+                json!({"bot": bot, "nodes": nodes, "messages_only": true}),
+            )
             .await
         else {
             break;
@@ -29823,7 +29847,7 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
     // Read after the replay, so a turn that ends meanwhile arrives as an
     // event rather than lost between the two.
     let record = client
-        .request("inspect", json!({"bot": asked.bot}))
+        .request("inspect", json!({"bot": asked.bot, "lean": true}))
         .await
         .map_err(|e| e.to_string())?;
     let history = read_conversation(&client, &asked.bot, asked.after, asked.after > 0).await;
@@ -30199,7 +30223,10 @@ impl Wants {
             read.approvals = read_approvals(client.clone(), bot.clone(), turn).await;
         }
         if self.record {
-            read.record = client.request("inspect", json!({"bot": bot})).await.ok();
+            read.record = client
+                .request("inspect", json!({"bot": bot, "lean": true}))
+                .await
+                .ok();
         }
         if let Some(message) = self.prompt {
             read.prompt = read_prompt(&client, &bot, message).await;

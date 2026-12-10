@@ -108,7 +108,13 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
             // For as long as this connection lasts: a daemon met again is
             // told Sonny's sets again, which changes nothing it holds.
             let following = tokio::spawn(follow_config(client.clone(), store.clone()));
-            let follow = json!({"bot": "*", "after": cursor, "kinds": KINDS});
+            let follow = json!({
+                "bot": "*",
+                "after": cursor,
+                "kinds": KINDS,
+                "answered_by": crate::served::TAG,
+                "omit_tool_args": true,
+            });
             match client.request("follow", follow).await {
                 Ok(_) => {
                     let mut tick = tokio::time::interval(SAVE_EVERY);
@@ -185,7 +191,7 @@ async fn inspect(client: &Client, bot: &Value) -> Option<Value> {
     let mut record = client
         .request(
             "inspect",
-            json!({"bot": bot["name"], "bot_id": bot["bot_id"]}),
+            json!({"bot": bot["name"], "bot_id": bot["bot_id"], "lean": true}),
         )
         .await
         .ok()?;
@@ -579,11 +585,15 @@ fn configured(record: &Value, given: &Given<'_>) -> Option<serde_json::Map<Strin
         }
         None => record,
     };
-    let declared = record["declared"].as_array()?;
-    if !declared
-        .iter()
-        .any(|tool| tool["answered_by"] == crate::served::TAG)
-    {
+    let ours = record["answered_by"]
+        .as_array()
+        .is_some_and(|tags| tags.iter().any(|tag| tag == crate::served::TAG))
+        || record["declared"].as_array().is_some_and(|declared| {
+            declared
+                .iter()
+                .any(|tool| tool["answered_by"] == crate::served::TAG)
+        });
+    if !ours {
         return None;
     }
     let mut fields = serde_json::Map::new();
@@ -1030,5 +1040,42 @@ mod tests {
         keep(&store, 95, &mut kept);
         assert_eq!((saved(&store), kept), (95, 95));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn configured_reads_lean_inspect_answered_by_tags() {
+        let config = agent_client::config::Config::default();
+        let live = std::collections::HashSet::new();
+        let given = Given {
+            config: &config,
+            prices: None,
+            rules: None,
+            live: &live,
+        };
+        let lean_sonny = json!({
+            "name": "shop.lead",
+            "bot_id": 1,
+            "model": "gpt-5.6-luna",
+            "answered_by": [crate::served::TAG],
+            "settings": {},
+        });
+        assert!(configured(&lean_sonny, &given).is_some());
+
+        let lean_other = json!({
+            "name": "other.bot",
+            "bot_id": 2,
+            "model": "gpt-5.6-luna",
+            "answered_by": ["someone-else"],
+            "settings": {},
+        });
+        assert_eq!(configured(&lean_other, &given), None);
+
+        let lean_none = json!({
+            "name": "plain.bot",
+            "bot_id": 3,
+            "model": "gpt-5.6-luna",
+            "settings": {},
+        });
+        assert_eq!(configured(&lean_none, &given), None);
     }
 }

@@ -1421,7 +1421,13 @@ impl Service {
         let (notes_lost, mut lost_notes) = tokio::sync::mpsc::channel::<()>(1);
         // Its answer is awaited beside the events too: the replay may come
         // ahead of it.
-        let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
+        let follow = json!({
+            "bot": "*",
+            "after": after,
+            "kinds": KINDS,
+            "tools": TOOLS,
+            "include_stepped": true,
+        });
         let mut following = Aborting(tokio::spawn({
             let client = client.clone();
             async move { client.request("follow", follow).await }
@@ -2807,6 +2813,17 @@ const KINDS: [&str; 14] = [
     "lifted_ended",
     "approval_requested",
     "approval_asked",
+];
+
+/// The tools the lookout reads from `tool_started` and `tool_completed`
+/// events: notes, questions, self-close, and subscription/commons edits.
+/// Stepped tool completions arrive as well via `include_stepped`.
+const TOOLS: [&str; 5] = [
+    crate::margin::TOOL,
+    crate::asks::TOOL,
+    crate::resolved::TOOL,
+    crate::served::FOLLOWS,
+    crate::served::COMMONS,
 ];
 
 /// The most of the log `status` reads, from its end.
@@ -5223,6 +5240,8 @@ mod tests {
                     .await
                     .unwrap();
                 if request["op"] == "follow" {
+                    assert_eq!(request["tools"], json!(TOOLS));
+                    assert_eq!(request["include_stepped"], json!(true));
                     let after = request["after"].as_i64().unwrap();
                     for (at, mut event) in (after + 1..).zip(events.clone()) {
                         event["cursor"] = json!(at);

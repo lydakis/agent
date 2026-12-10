@@ -2973,7 +2973,10 @@ async fn unreviewed(
         return Ok(None);
     }
     let inspected = client
-        .request("inspect", json!({"bot": bot, "bot_id": bot_id}))
+        .request(
+            "inspect",
+            json!({"bot": bot, "bot_id": bot_id, "lean": true}),
+        )
         .await
         .map_err(|e| ("caller_unknown", e.to_string()))?;
     match crate::approvals::may_run(&inspected, tool) {

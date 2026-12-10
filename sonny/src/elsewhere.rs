@@ -81,6 +81,10 @@ pub const WIDE: [&str; 10] = [
     "related",
 ];
 
+/// The tools [`WIDE`] follows `tool_started` for: questions asked or closed.
+/// Approved gated calls of any tool still arrive through `include_approved`.
+pub const WIDE_TOOLS: [&str; 2] = [crate::asks::TOOL, crate::asks::CLOSE];
+
 /// The kinds of event an agent that waits on the person is followed for as
 /// well, which [`needs::Needs::event`] reads: its calls ending or decided,
 /// which let a held call go or take a question's answer, the person's
@@ -1151,7 +1155,12 @@ async fn follow_wide(
     from: Value,
 ) -> Option<(Arc<Client>, agent_client::Events, Lanes)> {
     let (client, events) = Client::connect(socket).await.ok()?;
-    let mut asked = json!({"bot": "*.*", "kinds": WIDE});
+    let mut asked = json!({
+        "bot": "*.*",
+        "kinds": WIDE,
+        "tools": WIDE_TOOLS,
+        "include_approved": true,
+    });
     if let (Some(asked), Some(from)) = (asked.as_object_mut(), from.as_object()) {
         asked.extend(from.clone());
     }
@@ -2106,6 +2115,8 @@ mod tests {
             ("follow".into(), json!("*.*"))
         );
         assert_eq!(first["kinds"], json!(WIDE));
+        assert_eq!(first["tools"], json!(WIDE_TOOLS));
+        assert_eq!(first["include_approved"], json!(true));
         // Then those at work, closed ones too.
         while requests.recv().await.unwrap().1["active"] != true {}
         // A second window of the store hears the first: it follows nothing.

@@ -216,7 +216,10 @@ pub async fn makers(
     last: impl Fn(&Value) -> bool,
 ) -> Result<Vec<Value>, String> {
     let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
-    let mut record = (client.request("inspect", json!({"bot": bot})).await).map_err(failed)?;
+    let mut record = (client
+        .request("inspect", json!({"bot": bot, "lean": true}))
+        .await)
+        .map_err(failed)?;
     record["name"] = json!(bot);
     let mut makers = vec![record];
     while makers.len() < 256
@@ -226,7 +229,7 @@ pub async fn makers(
         && let Ok(mut made_it) = client
             .request(
                 "inspect",
-                json!({"bot": maker, "bot_id": at["created_by_id"]}),
+                json!({"bot": maker, "bot_id": at["created_by_id"], "lean": true}),
             )
             .await
     {

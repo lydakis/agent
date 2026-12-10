@@ -1404,7 +1404,10 @@ impl Session {
                 }
                 if bot_id.is_some() {
                     client
-                        .request("inspect", json!({"bot": bot, "bot_id": bot_id}))
+                        .request(
+                            "inspect",
+                            json!({"bot": bot, "bot_id": bot_id, "lean": true}),
+                        )
                         .await
                         .map_err(|e| format!("this thread's {bot} is gone: {e}"))?;
                 }
@@ -1516,7 +1519,10 @@ impl Session {
             }
         }
         let record = client
-            .request("inspect", json!({"bot": bot, "bot_id": expected}))
+            .request(
+                "inspect",
+                json!({"bot": bot, "bot_id": expected, "lean": true}),
+            )
             .await
             .map_err(|e| e.to_string())?;
         let bot_id = record["bot_id"].as_i64();
@@ -1926,7 +1932,10 @@ impl Session {
         else {
             return;
         };
-        let Ok(record) = client.request("inspect", json!({"bot": bot})).await else {
+        let Ok(record) = client
+            .request("inspect", json!({"bot": bot, "lean": true}))
+            .await
+        else {
             return;
         };
         let model = format!(
@@ -2425,7 +2434,7 @@ impl Session {
         )
         .await;
         let record = client
-            .request("inspect", json!({"bot": bot}))
+            .request("inspect", json!({"bot": bot, "lean": true}))
             .await
             .map_err(|e| e.to_string())?;
         let running = record["running_turn"].as_i64();
@@ -2810,7 +2819,9 @@ impl Session {
                 {
                     let (agent, client, to) = (agent.clone(), client.clone(), to.to_owned());
                     tokio::spawn(async move {
-                        if let Ok(record) = client.request("inspect", json!({"bot": to})).await
+                        if let Ok(record) = client
+                            .request("inspect", json!({"bot": to, "lean": true}))
+                            .await
                             && record["created_by_id"].as_i64() == Some(lead_id)
                             && task(&record)
                         {
@@ -3206,7 +3217,10 @@ impl Session {
         task: &str,
         call: Option<(String, String)>,
     ) {
-        let Ok(record) = client.request("inspect", json!({"bot": task})).await else {
+        let Ok(record) = client
+            .request("inspect", json!({"bot": task, "lean": true}))
+            .await
+        else {
             return;
         };
         let Some(bot_id) = record["bot_id"].as_i64() else {
@@ -3626,7 +3640,7 @@ async fn replay_from(client: &Client, bot: &str) -> Result<(i64, HashSet<i64>), 
     // Read first: what starts after this is in the replay however it ends.
     let now = now_ms();
     let record = client
-        .request("inspect", json!({"bot": bot}))
+        .request("inspect", json!({"bot": bot, "lean": true}))
         .await
         .map_err(|e| e.to_string())?;
     let mut open: HashSet<i64> = record["running_turn"].as_i64().into_iter().collect();
@@ -4163,7 +4177,7 @@ async fn services(
     project: Option<&str>,
 ) -> Result<(), String> {
     let record = client
-        .request("inspect", json!({"bot": bot}))
+        .request("inspect", json!({"bot": bot, "lean": true}))
         .await
         .map_err(|e| e.to_string())?;
     if let Some(project) = project {
@@ -4314,7 +4328,7 @@ async fn open_task(
     let name = bot.strip_prefix(&format!("{project}.")).unwrap_or(&bot);
     let opened = async {
         let record = client
-            .request("inspect", json!({"bot": bot}))
+            .request("inspect", json!({"bot": bot, "lean": true}))
             .await
             .map_err(|e| e.to_string())?;
         let (_, brief) = brief(client, &bot).await.ok_or("the task has no brief")?;

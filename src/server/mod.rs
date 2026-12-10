@@ -535,6 +535,12 @@ enum Command {
         bot: String,
         /// The identity `bot` must hold; another is `bot_not_found`.
         bot_id: Option<i64>,
+        /// Omit large text and tool-schema bodies (`instructions`,
+        /// `compaction_instructions`, `declared`), keeping metadata,
+        /// status, digests, `declared_names`, `answered_by`, settings,
+        /// and counters.
+        #[serde(default)]
+        lean: bool,
     },
     /// Change what a bot's client chose for it when it was made: its
     /// instructions, recomposed with the skills, memory and folder rules
@@ -843,6 +849,10 @@ enum Command {
     HistoryItems {
         bot: String,
         nodes: Vec<i64>,
+        /// Skip tool calls, tool outputs, and reasoning items in SQLite,
+        /// returning only user and assistant text message items.
+        #[serde(default)]
+        messages_only: bool,
     },
     /// The steps a call's script ran, in the order they were allowed, each
     /// its call and what came of it: the call answered at `node` of the
@@ -904,6 +914,26 @@ enum Command {
         /// Only events of these kinds, when given; notices about the
         /// stream itself (`follow_live`, `pruned`) always come.
         kinds: Option<Vec<String>>,
+        /// When given, deliver `tool_started` and `tool_completed` only for
+        /// tools in this list (or matching `include_stepped` /
+        /// `include_approved`). Non-tool event kinds are unaffected.
+        #[serde(default)]
+        tools: Option<Vec<String>>,
+        /// With `tools`: also deliver `tool_started` / `tool_completed` when
+        /// `data.stepped == true`.
+        #[serde(default)]
+        include_stepped: bool,
+        /// With `tools`: also deliver `tool_started` / `tool_completed` when
+        /// `data.approvals` is present (gated calls).
+        #[serde(default)]
+        include_approved: bool,
+        /// When given, deliver `tool_started` and `tool_completed` only when
+        /// `data.answered_by` matches. Non-tool event kinds are unaffected.
+        #[serde(default)]
+        answered_by: Option<String>,
+        /// When true, omit argument previews on `tool_started` events.
+        #[serde(default)]
+        omit_tool_args: bool,
     },
     /// Block this request until the handles resolve; the response carries
     /// the same result shape as the wait tool.
@@ -7918,13 +7948,49 @@ impl Service {
                     Ok(json!({"bot": record.name, "bot_id": id, "policy": policy, "env": env}))
                 })
             }
-            Command::Inspect { bot, bot_id } => {
+            Command::Inspect { bot, bot_id, lean } => {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
                     (reader.read("inspect", move |db| {
-                        let held = db.inspect_held(&bot, bot_id)?;
+                        let mut held = db.inspect_held(&bot, bot_id)?;
+                        let passes = held.choice.passed_names(&held.sets, &held.own);
+                        if lean {
+                            let declared_digest = held.declared.digest().map(str::to_owned);
+                            let declared_names: Option<Vec<String>> = declared_digest
+                                .as_ref()
+                                .map(|_| held.declared.iter().map(|t| t.name.clone()).collect());
+                            let answered_by: Vec<String> = {
+                                let mut tags: Vec<String> = held
+                                    .declared
+                                    .iter()
+                                    .filter_map(|t| t.answered_by.clone())
+                                    .collect();
+                                tags.sort_unstable();
+                                tags.dedup();
+                                tags
+                            };
+                            held.instructions.clear();
+                            held.compaction_instructions = None;
+                            held.declared = Default::default();
+                            let mut record = serde_json::to_value(&held)?;
+                            record["passes"] = json!(passes);
+                            if let Some(obj) = record.as_object_mut() {
+                                obj.remove("instructions");
+                                obj.remove("compaction_instructions");
+                                if let Some(digest) = declared_digest {
+                                    obj.insert("declared_digest".into(), json!(digest));
+                                }
+                                if let Some(names) = declared_names {
+                                    obj.insert("declared_names".into(), json!(names));
+                                }
+                                if !answered_by.is_empty() {
+                                    obj.insert("answered_by".into(), json!(answered_by));
+                                }
+                            }
+                            return Ok(record);
+                        }
                         let mut record = serde_json::to_value(&held)?;
-                        record["passes"] = json!(held.choice.passed_names(&held.sets, &held.own));
+                        record["passes"] = json!(passes);
                         Ok(record)
                     }))
                     .await
@@ -9161,10 +9227,17 @@ impl Service {
                         .await
                 })
             }
-            Command::HistoryItems { bot, nodes } => {
+            Command::HistoryItems {
+                bot,
+                nodes,
+                messages_only,
+            } => {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
-                    (reader.read("history_items", move |db| db.history_items(&bot, &nodes))).await
+                    (reader.read("history_items", move |db| {
+                        db.history_items_filtered(&bot, &nodes, messages_only)
+                    }))
+                    .await
                 })
             }
             Command::StepCalls {
@@ -9330,6 +9403,11 @@ impl Service {
                 after,
                 since_ms,
                 kinds,
+                tools,
+                include_stepped,
+                include_approved,
+                answered_by,
+                omit_tool_args,
             } => {
                 if after < 0 {
                     return fail_with("invalid_event_page", "after must be 0 or more");
@@ -9344,6 +9422,14 @@ impl Service {
                         "invalid_follow_kinds",
                         "kinds must name one or more event kinds",
                     );
+                }
+                if let Some(tools) = &tools {
+                    for tool in tools {
+                        name("tool", tool)?;
+                    }
+                }
+                if let Some(tag) = &answered_by {
+                    name("answered_by", tag)?;
                 }
                 // `*` follows every bot from a store-wide cursor, and a GLOB
                 // pattern the bots it names, any made later too.
@@ -9367,9 +9453,16 @@ impl Service {
                     None => after,
                 };
                 let wanted = kinds.clone().map(|kinds| kinds.into_iter().collect());
-                let sub = self
-                    .hub
-                    .subscribe(&bot, session, output.clone(), after, wanted);
+                let tool_filter = agent_runtime::store::ToolFilter {
+                    tools: tools.map(|tools| Arc::new(tools.into_iter().collect())),
+                    include_stepped,
+                    include_approved,
+                    answered_by: answered_by.map(Arc::from),
+                    omit_tool_args,
+                };
+                let sub =
+                    self.hub
+                        .subscribe(&bot, session, output.clone(), after, wanted, tool_filter);
                 let (store, hub, replay_bot, output) =
                     (store.clone(), self.hub.clone(), bot.clone(), output.clone());
                 let replay_sub = sub.clone();
@@ -12384,6 +12477,7 @@ mod tests {
         let inspect = Command::Inspect {
             bot: "Bob".into(),
             bot_id: None,
+            lean: false,
         };
         assert_eq!(inspect.turns_seen(), Some(Vec::new()));
         let deferred = (service.dispatch(inspect, 1, &output, json!("r"), Bound::default()))
@@ -12807,6 +12901,7 @@ mod tests {
         let inspect = Command::Inspect {
             bot: "A".into(),
             bot_id: Some(bot_id),
+            lean: false,
         };
         // Listings and a lend of a bot's sandbox, which read and decide
         // nothing, as the reads above.
@@ -13630,7 +13725,14 @@ mod tests {
             lines
         });
         for name in std::iter::once(hub::ALL).chain(names.iter().map(String::as_str)) {
-            let sub = service.hub.subscribe(name, 1, output.clone(), 0, None);
+            let sub = service.hub.subscribe(
+                name,
+                1,
+                output.clone(),
+                0,
+                None,
+                agent_runtime::store::ToolFilter::default(),
+            );
             replay(store.clone(), service.hub.clone(), name.to_owned(), sub)
                 .await
                 .unwrap();
@@ -13698,7 +13800,14 @@ mod tests {
             }
             lines
         });
-        let sub = service.hub.subscribe(hub::ALL, 1, output.clone(), 0, None);
+        let sub = service.hub.subscribe(
+            hub::ALL,
+            1,
+            output.clone(),
+            0,
+            None,
+            agent_runtime::store::ToolFilter::default(),
+        );
         replay(store.clone(), service.hub.clone(), hub::ALL.to_owned(), sub)
             .await
             .unwrap();
@@ -13780,7 +13889,14 @@ mod tests {
                     .await
             }
         });
-        let sub = hub.subscribe(hub::ALL, 1, Output::writer(tokio::io::sink()), 0, None);
+        let sub = hub.subscribe(
+            hub::ALL,
+            1,
+            Output::writer(tokio::io::sink()),
+            0,
+            None,
+            agent_runtime::store::ToolFilter::default(),
+        );
         let paging = tokio::spawn(replay(store.clone(), hub.clone(), hub::ALL.to_owned(), sub));
         while seats.available_permits() > 0 {
             tokio::task::yield_now().await;
@@ -13820,7 +13936,14 @@ mod tests {
             queued += 1;
         }
         let closed = output.subscribe_closed();
-        let sub = hub.subscribe(hub::ALL, 1, output.clone(), 0, None);
+        let sub = hub.subscribe(
+            hub::ALL,
+            1,
+            output.clone(),
+            0,
+            None,
+            agent_runtime::store::ToolFilter::default(),
+        );
         let paging = tokio::spawn(replay(store.clone(), hub.clone(), hub::ALL.to_owned(), sub));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
@@ -13877,9 +14000,14 @@ mod tests {
         make(&mut service, 600).await;
         let (near, far) = tokio::io::duplex(1 << 20);
         let follower = Output::writer(near);
-        let sub = service
-            .hub
-            .subscribe(hub::ALL, 2, follower.clone(), 0, None);
+        let sub = service.hub.subscribe(
+            hub::ALL,
+            2,
+            follower.clone(),
+            0,
+            None,
+            agent_runtime::store::ToolFilter::default(),
+        );
         let paging = tokio::spawn(replay(
             store.clone(),
             service.hub.clone(),
@@ -13942,7 +14070,14 @@ mod tests {
         // The session follows every bot, but its replay has not caught up:
         // the publisher passes it by.
         let output = Output::writer(tokio::io::sink());
-        let sub = service.hub.subscribe(hub::ALL, 1, output.clone(), 0, None);
+        let sub = service.hub.subscribe(
+            hub::ALL,
+            1,
+            output.clone(),
+            0,
+            None,
+            agent_runtime::store::ToolFilter::default(),
+        );
         let command = create("Bob", &dir);
         let bound = service.admission_sends(&command, &json!(0), 1);
         assert_eq!(bound.events.packets, 1);
@@ -13990,7 +14125,14 @@ mod tests {
             }
             lines
         });
-        let sub = service.hub.subscribe(hub::ALL, 1, output.clone(), 0, None);
+        let sub = service.hub.subscribe(
+            hub::ALL,
+            1,
+            output.clone(),
+            0,
+            None,
+            agent_runtime::store::ToolFilter::default(),
+        );
         replay(store.clone(), service.hub.clone(), hub::ALL.to_owned(), sub)
             .await
             .unwrap();
@@ -14766,6 +14908,445 @@ mod tests {
         assert!(service.active.contains_key("Bob"), "resumed");
         let (bot, id, task, exit) = service.jobs.join_next().await.unwrap().unwrap();
         service.complete(bot, id, task, exit).await.unwrap();
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn inspect_lean_omits_large_bodies_and_keeps_metadata() {
+        let dir = scratch("inspect-lean");
+        let path = dir.join("state.sqlite");
+        let (store, _publications) = Store::open(&path).await.unwrap();
+        let mut service = bare_service(&store);
+        let (output, mut lines) = Output::in_process();
+        let instructions = "X".repeat(8192);
+        let compaction = "Y".repeat(4096);
+        let declared: Vec<agent_runtime::tools::Declared> = serde_json::from_value(json!([
+            {
+                "name": "ask",
+                "description": "Ask a question",
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                "answered_by": "client-a",
+                "expire_ms": 60000
+            },
+            {
+                "name": "ping",
+                "description": "Ping",
+                "parameters": {"type": "object", "properties": {}},
+                "result": "pong"
+            }
+        ]))
+        .unwrap();
+        let declared = agent_runtime::tools::ToolList::new(declared).unwrap();
+        let ws = dir.display().to_string();
+        store
+            .call(move |db| {
+                db.create(
+                    "Bob",
+                    Some(&ws),
+                    Binding {
+                        provider: "openai",
+                        family: Family::Responses,
+                        model: "gpt-5.6-luna",
+                        instructions: &instructions,
+                        effort: None,
+                        budget_tokens: None,
+                        budget_counts: Default::default(),
+                        tools: &[],
+                        created_by: None,
+                        created_by_id: None,
+                        compaction_instructions: Some(&compaction),
+                        compaction_model: None,
+                        fallback: None,
+                        gate: None,
+                        settings: Default::default(),
+                        declared: Some(&declared),
+                        sets: None,
+                        select: None,
+                        request_id: None,
+                        starts_line: false,
+                        profile: None,
+                    },
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let full_cmd: Command =
+            serde_json::from_value(json!({"op": "inspect", "bot": "Bob"})).unwrap();
+        let _ = service
+            .dispatch(full_cmd, 1, &output, json!(2), Bound::default())
+            .await;
+        let full_reply: Value = serde_json::from_slice(&lines.next().await.unwrap()).unwrap();
+        let full = &full_reply["result"];
+        assert_eq!(full["instructions"].as_str().unwrap().len(), 8192);
+        assert_eq!(
+            full["compaction_instructions"].as_str().unwrap().len(),
+            4096
+        );
+        assert_eq!(full["declared"].as_array().unwrap().len(), 2);
+
+        let lean_cmd: Command =
+            serde_json::from_value(json!({"op": "inspect", "bot": "Bob", "lean": true})).unwrap();
+        let _ = service
+            .dispatch(lean_cmd, 1, &output, json!(3), Bound::default())
+            .await;
+        let lean_reply: Value = serde_json::from_slice(&lines.next().await.unwrap()).unwrap();
+        let lean = &lean_reply["result"];
+        assert!(lean.get("instructions").is_none());
+        assert!(lean.get("compaction_instructions").is_none());
+        assert!(lean.get("declared").is_none());
+        assert_eq!(lean["name"], "Bob");
+        assert_eq!(lean["bot_id"], full["bot_id"]);
+        assert_eq!(lean["declared_digest"], full["declared_digest"]);
+        assert_eq!(lean["declared_names"], json!(["ask", "ping"]));
+        assert_eq!(lean["answered_by"], json!(["client-a"]));
+        assert_eq!(lean["settings"], full["settings"]);
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn history_items_messages_only_skips_tool_items_for_both_families() {
+        let dir = scratch("history-messages-only");
+        let path = dir.join("state.sqlite");
+        let (store, _publications) = Store::open(&path).await.unwrap();
+        let mut service = bare_service(&store);
+        let binding = |provider: &'static str, family: Family, model: &'static str| Binding {
+            provider,
+            family,
+            model,
+            instructions: "",
+            effort: None,
+            budget_tokens: None,
+            budget_counts: Default::default(),
+            tools: &[],
+            created_by: None,
+            created_by_id: None,
+            compaction_instructions: None,
+            compaction_model: None,
+            fallback: None,
+            gate: None,
+            settings: Default::default(),
+            declared: None,
+            sets: None,
+            select: None,
+            request_id: None,
+            starts_line: false,
+            profile: None,
+        };
+        // Responses bot: user, reasoning, function_call, function_call_output, assistant message
+        store
+            .call(move |db| {
+                db.create(
+                    "Resp",
+                    Some("/w"),
+                    binding("openai", Family::Responses, "gpt-5.6-luna"),
+                )?;
+                let turn = db
+                    .begin(
+                        "Resp",
+                        "r1",
+                        "hello responses",
+                        true,
+                        &agent_runtime::store::TurnOptions::default(),
+                        |_, _| Ok(()),
+                    )?
+                    .turn;
+                let items: Vec<bytes::Bytes> = vec![
+                    serde_json::to_vec(&json!({"type":"reasoning","id":"rs1","summary":[{"type":"summary_text","text":"thinking"}]})).unwrap().into(),
+                    serde_json::to_vec(&json!({"type":"function_call","call_id":"c1","name":"shell","arguments":"{\"command\":\"ls\"}"})).unwrap().into(),
+                    serde_json::to_vec(&json!({"type":"function_call_output","call_id":"c1","output":"X".repeat(4096)})).unwrap().into(),
+                    serde_json::to_vec(&json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done responses"}]})).unwrap().into(),
+                ];
+                db.append(turn, items, &[], None)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let resp_nodes: Vec<i64> = store
+            .reader()
+            .read("history_nodes", |db| {
+                let page = db.history_nodes("Resp", None, 64, None, true)?;
+                Ok(page["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n["node"].as_i64().unwrap())
+                    .collect())
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp_nodes.len(), 5);
+
+        // Anthropic bot: user text, assistant (thinking + text + tool_use), user tool_result, assistant (tool_use only), assistant text
+        store
+            .call(move |db| {
+                db.create(
+                    "Anth",
+                    Some("/w"),
+                    binding("anthropic", Family::Anthropic, "claude-sonnet-5"),
+                )?;
+                let turn = db
+                    .begin(
+                        "Anth",
+                        "a1",
+                        "hello anthropic",
+                        true,
+                        &agent_runtime::store::TurnOptions::default(),
+                        |_, _| Ok(()),
+                    )?
+                    .turn;
+                let items: Vec<bytes::Bytes> = vec![
+                    serde_json::to_vec(&json!({
+                        "role":"assistant",
+                        "content":[
+                            {"type":"thinking","thinking":"secret","signature":"sig"},
+                            {"type":"text","text":"calling tool"},
+                            {"type":"tool_use","id":"t1","name":"shell","input":{"command":"ls"}}
+                        ]
+                    })).unwrap().into(),
+                    serde_json::to_vec(&json!({
+                        "role":"user",
+                        "content":[{"type":"tool_result","tool_use_id":"t1","content":"Y".repeat(4096)}]
+                    })).unwrap().into(),
+                    serde_json::to_vec(&json!({
+                        "role":"assistant",
+                        "content":[{"type":"tool_use","id":"t2","name":"read","input":{"path":"a"}}]
+                    })).unwrap().into(),
+                    serde_json::to_vec(&json!({
+                        "role":"assistant",
+                        "content":[{"type":"text","text":"done anthropic"}]
+                    })).unwrap().into(),
+                ];
+                db.append(turn, items, &[], None)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let anth_nodes: Vec<i64> = store
+            .reader()
+            .read("history_nodes", |db| {
+                let page = db.history_nodes("Anth", None, 64, None, true)?;
+                Ok(page["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n["node"].as_i64().unwrap())
+                    .collect())
+            })
+            .await
+            .unwrap();
+        assert_eq!(anth_nodes.len(), 5);
+
+        let (output, mut lines) = Output::in_process();
+        // Responses filtered
+        let cmd: Command = serde_json::from_value(json!({
+            "op": "history_items",
+            "bot": "Resp",
+            "nodes": resp_nodes,
+            "messages_only": true,
+        }))
+        .unwrap();
+        let _ = service
+            .dispatch(cmd, 1, &output, json!(1), Bound::default())
+            .await;
+        let reply: Value = serde_json::from_slice(&lines.next().await.unwrap()).unwrap();
+        let items = reply["result"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{reply}");
+        // `history_nodes` returns newest first: assistant reply, then user prompt.
+        assert_eq!(items[0]["item"]["role"], "assistant");
+        assert_eq!(items[0]["item"]["content"][0]["text"], "done responses");
+        assert_eq!(items[1]["item"]["role"], "user");
+        assert_eq!(items[1]["item"]["content"][0]["text"], "hello responses");
+
+        // Anthropic filtered
+        let cmd: Command = serde_json::from_value(json!({
+            "op": "history_items",
+            "bot": "Anth",
+            "nodes": anth_nodes,
+            "messages_only": true,
+        }))
+        .unwrap();
+        let _ = service
+            .dispatch(cmd, 1, &output, json!(2), Bound::default())
+            .await;
+        let reply: Value = serde_json::from_slice(&lines.next().await.unwrap()).unwrap();
+        let items = reply["result"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{reply}");
+        // Newest first: final assistant text, mixed assistant (only text kept), user prompt.
+        assert_eq!(items[0]["item"]["role"], "assistant");
+        assert_eq!(
+            items[0]["item"]["content"],
+            json!([{"type":"text","text":"done anthropic"}])
+        );
+        assert_eq!(items[1]["item"]["role"], "assistant");
+        assert_eq!(
+            items[1]["item"]["content"],
+            json!([{"type":"text","text":"calling tool"}])
+        );
+        assert_eq!(items[2]["item"]["role"], "user");
+        assert_eq!(items[2]["item"]["content"][0]["text"], "hello anthropic");
+
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn follow_replay_tool_filter_pages_past_skipped_events_and_advances_cursor() {
+        let dir = scratch("follow-replay-filter");
+        let path = dir.join("state.sqlite");
+        let (store, _publications) = Store::open(&path).await.unwrap();
+        let service = bare_service(&store);
+        store
+            .call(move |db| {
+                db.create(
+                    "Bob",
+                    Some("/w"),
+                    Binding {
+                        provider: "openai",
+                        family: Family::Responses,
+                        model: "gpt-5.6-luna",
+                        instructions: "",
+                        effort: None,
+                        budget_tokens: None,
+                        budget_counts: Default::default(),
+                        tools: &[],
+                        created_by: None,
+                        created_by_id: None,
+                        compaction_instructions: None,
+                        compaction_model: None,
+                        fallback: None,
+                        gate: None,
+                        settings: Default::default(),
+                        declared: None,
+                        sets: None,
+                        select: None,
+                        request_id: None,
+                        starts_line: false,
+                        profile: None,
+                    },
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // Seed >256 unrelated shell tool_started/tool_completed events followed by one matching ask call
+        // and one stepped tool_completed, plus trailing unrelated shell events.
+        let last_cursor: i64 = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            for i in 0..300 {
+                conn.execute(
+                    "INSERT INTO events(bot,turn,kind,data,written_ms) VALUES ('Bob',1,'tool_started',?,1000)",
+                    [json!({"call_id": format!("sh-{i}"), "name": "shell", "arguments": "{\"command\":\"true\"}", "arguments_truncated": false}).to_string()],
+                ).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO events(bot,turn,kind,data,written_ms) VALUES ('Bob',1,'tool_started',?,1001)",
+                [json!({"call_id": "ask-1", "name": "ask", "answered_by": "client-a", "arguments": "{\"question\":\"ok?\"}", "arguments_truncated": false}).to_string()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO events(bot,turn,kind,data,written_ms) VALUES ('Bob',1,'tool_completed',?,1002)",
+                [json!({"call_id": "ask-1", "name": "ask", "answered_by": "client-a"}).to_string()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO events(bot,turn,kind,data,written_ms) VALUES ('Bob',1,'tool_completed',?,1003)",
+                [json!({"call_id": "exec-1", "name": "exec", "stepped": true}).to_string()],
+            ).unwrap();
+            for i in 0..10 {
+                conn.execute(
+                    "INSERT INTO events(bot,turn,kind,data,written_ms) VALUES ('Bob',1,'tool_started',?,1004)",
+                    [json!({"call_id": format!("tail-{i}"), "name": "shell", "arguments": "{}"}).to_string()],
+                ).unwrap();
+            }
+            conn.query_row("SELECT MAX(id) FROM events", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // 1. Replay with tools=["ask"], include_stepped=true, omit_tool_args=true
+        let (output, mut lines) = Output::in_process();
+        let kinds: std::collections::HashSet<String> = ["tool_started", "tool_completed"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let sub = service.hub.subscribe(
+            hub::ALL,
+            1,
+            output,
+            0,
+            Some(kinds.clone()),
+            agent_runtime::store::ToolFilter {
+                tools: Some(Arc::new(["ask"].into_iter().map(str::to_owned).collect())),
+                include_stepped: true,
+                include_approved: false,
+                answered_by: None,
+                omit_tool_args: true,
+            },
+        );
+        replay(store.clone(), service.hub.clone(), hub::ALL.to_owned(), sub)
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Ok(Some(line)) =
+            tokio::time::timeout(Duration::from_millis(50), lines.next()).await
+        {
+            got.push(serde_json::from_slice::<Value>(&line).unwrap());
+        }
+        // Should deliver: ask tool_started (args omitted), ask tool_completed, exec stepped tool_completed, follow_live!
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(got[0]["event"], "tool_started");
+        assert_eq!(got[0]["data"]["name"], "ask");
+        assert!(got[0]["data"].get("arguments").is_none());
+        assert_eq!(got[1]["event"], "tool_completed");
+        assert_eq!(got[1]["data"]["name"], "ask");
+        assert_eq!(got[2]["event"], "tool_completed");
+        assert_eq!(got[2]["data"]["stepped"], true);
+        assert_eq!(got[3]["event"], "follow_live");
+        // Cursor advanced past the 10 trailing skipped shell events!
+        assert_eq!(got[3]["cursor"].as_i64(), Some(last_cursor));
+
+        // 2. Replay with answered_by="client-a"
+        let (output2, mut lines2) = Output::in_process();
+        let sub2 = service.hub.subscribe(
+            hub::ALL,
+            2,
+            output2,
+            0,
+            Some(kinds),
+            agent_runtime::store::ToolFilter {
+                tools: None,
+                include_stepped: false,
+                include_approved: false,
+                answered_by: Some(Arc::from("client-a")),
+                omit_tool_args: false,
+            },
+        );
+        replay(
+            store.clone(),
+            service.hub.clone(),
+            hub::ALL.to_owned(),
+            sub2,
+        )
+        .await
+        .unwrap();
+        let mut got2 = Vec::new();
+        while let Ok(Some(line)) =
+            tokio::time::timeout(Duration::from_millis(50), lines2.next()).await
+        {
+            got2.push(serde_json::from_slice::<Value>(&line).unwrap());
+        }
+        assert_eq!(got2.len(), 3, "{got2:?}");
+        assert_eq!(got2[0]["event"], "tool_started");
+        assert_eq!(got2[0]["data"]["answered_by"], "client-a");
+        assert_eq!(got2[0]["data"]["arguments"], "{\"question\":\"ok?\"}");
+        assert_eq!(got2[1]["event"], "tool_completed");
+        assert_eq!(got2[1]["data"]["answered_by"], "client-a");
+        assert_eq!(got2[2]["event"], "follow_live");
+        assert_eq!(got2[2]["cursor"].as_i64(), Some(last_cursor));
+
         drop(service);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

@@ -1485,7 +1485,10 @@ pub fn eligible(work: &Value, live: &[Value], but: &str) -> Vec<(String, Option<
 async fn project_by_line(client: &agent_client::Client, name: &str) -> String {
     let mut at = name.to_owned();
     for _ in 0..256 {
-        let Ok(mut record) = client.request("inspect", json!({"bot": at})).await else {
+        let Ok(mut record) = client
+            .request("inspect", json!({"bot": at, "lean": true}))
+            .await
+        else {
             break;
         };
         record["name"] = json!(at);
