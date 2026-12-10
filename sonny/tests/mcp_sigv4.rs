@@ -277,6 +277,26 @@ fn a_server_of_protocol_2026_07_28_has_its_events_polled_naming_their_event() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A server of the older protocols that refuses `server/discover` with
+/// the error that refuses a protocol version, naming only those: opened
+/// with `initialize` after it, on the same connection.
+#[test]
+fn a_server_refusing_discover_for_the_older_protocols_is_opened_with_initialize() {
+    let home = home("older");
+    let (mut server, url) = serving(&home, &[("MCP_ERA", "older")]);
+    configure(&home, &url, "us-east-1");
+    assert_eq!(deploy(&home)["topic"], "deploy.done");
+    let signed = signed(&home);
+    let methods: Vec<&str> = signed.iter().filter_map(|r| r["method"].as_str()).collect();
+    assert_eq!(
+        methods[..2],
+        ["server/discover", "initialize"],
+        "{methods:?}"
+    );
+    let _ = server.kill();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Two servers at one origin, of the older protocols, their tools kept
 /// from a listing, so a script starts each as it calls it: the first
 /// opened with `server/discover`, refused, then `initialize`; the second

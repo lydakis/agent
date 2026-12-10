@@ -9,7 +9,8 @@
 use agent_client::config::McpServer;
 use rmcp::model::{
     CallToolRequestParams, ClientConfig, ClientJsonRpcMessage, ClientRequest, CustomRequest,
-    ErrorData, JsonRpcMessage, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerResult,
+    ErrorCode, ErrorData, JsonRpcMessage, ProtocolVersion, RequestId, ServerJsonRpcMessage,
+    ServerResult,
 };
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -605,9 +606,10 @@ static OLDER: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// that speaks it and the older ones do: `server/discover` first, and
 /// unless the answer says the server speaks 2026-07-28, by a discovery
 /// naming it or an error only that protocol has, `initialize` on the same
-/// connection (`Probed`). A server silent for 10 seconds is of the older
-/// protocols too. An HTTP server's `origin` found to speak those is opened with
-/// `initialize` straight from then on (`OLDER`).
+/// connection (`Probed`). A refusal of the version that names only older
+/// protocols says the server does not speak it. A server silent for 10
+/// seconds is of the older protocols too. An HTTP server's `origin` found to
+/// speak those is opened with `initialize` straight from then on (`OLDER`).
 async fn serve<H, T, E, A>(
     handler: H,
     transport: T,
@@ -643,9 +645,11 @@ where
 
 /// A transport that reads the answer to `server/discover` as the protocol
 /// does: only a discovery naming 2026-07-28 says the server speaks it. Any
-/// other answer, an empty result from a server that answers every method it
+/// other result, an empty one from a server that answers every method it
 /// does not know so, or a discovery naming only older protocols, says it
-/// does not, as an error would, so the connection goes on to `initialize`.
+/// does not, as an error would. So does the error that refuses a protocol
+/// version when it names, of those the server speaks, only ones that open
+/// with `initialize`. Either way the connection goes on to `initialize`.
 struct Probed<T> {
     inner: T,
     /// The `server/discover` sent, until it is answered.
@@ -669,24 +673,36 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for Probed<T> {
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
         let message = self.inner.receive().await?;
-        let JsonRpcMessage::Response(answer) = &message else {
+        let Some(probe) = &self.probe else {
             return Some(message);
         };
-        if self.probe.as_ref() != Some(&answer.id) {
+        let (id, keep) = match &message {
+            JsonRpcMessage::Response(answer) => (
+                Some(&answer.id),
+                matches!(&answer.result, ServerResult::DiscoverResult(found)
+                    if found.supported_versions.contains(&ProtocolVersion::V_2026_07_28)),
+            ),
+            JsonRpcMessage::Error(refused) => {
+                let supported: Vec<ProtocolVersion> = (refused.error.data.as_ref())
+                    .and_then(|data| serde_json::from_value(data["supported"].clone()).ok())
+                    .unwrap_or_default();
+                let older = refused.error.code == ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
+                    && !supported.contains(&ProtocolVersion::V_2026_07_28)
+                    && supported.iter().any(ProtocolVersion::has_initialize);
+                (refused.id.as_ref(), !older)
+            }
+            _ => return Some(message),
+        };
+        // An error without an id answers the request too, as rmcp reads it.
+        if id.is_some_and(|id| id != probe) {
             return Some(message);
         }
-        self.probe = None;
-        match &answer.result {
-            ServerResult::DiscoverResult(found)
-                if found
-                    .supported_versions
-                    .contains(&ProtocolVersion::V_2026_07_28) =>
-            {
-                Some(message)
-            }
-            _ => Some(ServerJsonRpcMessage::error(
+        let probe = self.probe.take();
+        match keep {
+            true => Some(message),
+            false => Some(ServerJsonRpcMessage::error(
                 ErrorData::invalid_request("server/discover: no discovery of 2026-07-28", None),
-                Some(answer.id.clone()),
+                probe,
             )),
         }
     }
