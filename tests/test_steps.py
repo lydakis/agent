@@ -302,23 +302,34 @@ class DaemonStepTests(ModelFixture):
         # A picture sized to fit a reply with a short id, not one beside a
         # request id of 128 control characters (six JSON bytes each): its
         # step still answers, the picture kept under the step.
+        import base64
         import struct
-        import zlib
-        from tests.test_images import png
-
-        def chunk(kind, data):
-            return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
-        small = png(4, 4)
+        # Minimal valid 1x1 JPEG (passes JPEG fast path untouched <= 1 MiB),
+        # padded with COM (0xFFFE) segments to hit the exact boundary size.
+        tiny_jpg = base64.b64decode(
+            '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////'
+            '////////////////////////////////////////////////////wgALCAABAAEBAREA'
+            '/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA='
+        )
         encoded = 1024 * 1024 - 900
         size = encoded // 4 * 3
-        filler = size - len(small) - 12
-        picture = small[:-12] + chunk(b'tEXt', b'k\x00' + b'x' * (filler - 2)) + small[-12:]
+        need = size - len(tiny_jpg)
+        segs = bytearray()
+        while need > 0:
+            # Each COM segment is 4 bytes overhead (\xff\xfe + 2-byte len incl. self) + body (max 65533).
+            take = min(need, 65535)
+            if need - take in (1, 2, 3):
+                take -= 4
+            body = take - 4
+            segs += b'\xff\xfe' + struct.pack('>H', body + 2) + b'x' * body
+            need -= take
+        picture = tiny_jpg[:2] + bytes(segs) + tiny_jpg[2:]
         self.assertEqual(len(picture), size)
-        (self.path / 'wide.png').write_bytes(picture)
+        (self.path / 'wide.jpg').write_bytes(picture)
         client, turn = self.script(tools='echo,read', bot_tools=['read'])
         request = '\u0001' * 128
         line = dict(id=request, op='run_step', bot='Lead', turn=turn, call_id='script-0', step='1',
-                    name='read', arguments={'path': 'wide.png'})
+                    name='read', arguments={'path': 'wide.jpg'})
         client.process.stdin.write(json.dumps(line) + '\n')
         client.process.stdin.flush()
         replied = self.reply(client, request, timeout=10)

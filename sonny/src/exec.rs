@@ -3848,11 +3848,13 @@ const MOST_PIXELS: u64 = 64 << 20;
 
 /// A picture of one of the four kinds providers take, by its own bytes
 /// rather than the type it claims, as it is when small enough, else scaled
-/// to [`LONGEST`]: a PNG, or a JPEG for a photograph or a PNG still too
-/// large.
+/// to [`LONGEST`]: PNGs past `COMPACT_BYTES` are recompressed losslessly
+/// (stripping unused alpha and using best DEFLATE + adaptive filtering),
+/// falling back to JPEG over white only if still past [`AS_IS_BYTES`].
 fn fitted(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), String> {
+    use crate::attach::{COMPACT_BYTES, encode_jpeg, encode_png, is_opaque};
     use image::{ImageFormat, imageops::FilterType};
-    let (format, media_type) = match bytes {
+    let (format, orig_media_type) = match bytes {
         [0x89, b'P', b'N', b'G', ..] => (ImageFormat::Png, "image/png"),
         [0xff, 0xd8, 0xff, ..] => (ImageFormat::Jpeg, "image/jpeg"),
         [b'G', b'I', b'F', b'8', ..] => (ImageFormat::Gif, "image/gif"),
@@ -3876,8 +3878,15 @@ fn fitted(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), String> {
     let unreadable = |e: image::ImageError| format!("cannot be read: {e}");
     let reader = || image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let (width, height) = reader().into_dimensions().map_err(unreadable)?;
-    if width.max(height) <= LONGEST && bytes.len() <= AS_IS_BYTES {
-        return Ok((media_type, bytes.to_vec()));
+    let size = bytes.len();
+    let resized = width.max(height) > LONGEST;
+    let fits_as_is = !resized
+        && match format {
+            ImageFormat::Png => size <= COMPACT_BYTES,
+            _ => size <= AS_IS_BYTES,
+        };
+    if fits_as_is {
+        return Ok((orig_media_type, bytes.to_vec()));
     }
     if u64::from(width) * u64::from(height) > MOST_PIXELS {
         return Err(format!("{width}×{height} is too large to scale"));
@@ -3887,27 +3896,45 @@ fn fitted(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), String> {
     let mut reader = reader();
     reader.limits(limits);
     let picture = reader.decode().map_err(unreadable)?;
-    let scaled = match width.max(height) > LONGEST {
+    let opaque = is_opaque(&picture);
+    let picture = if resized && opaque && matches!(picture, image::DynamicImage::ImageRgba8(_)) {
+        image::DynamicImage::ImageRgb8(picture.into_rgb8())
+    } else {
+        picture
+    };
+    let scaled = match resized {
         true => picture.resize(LONGEST, LONGEST, FilterType::CatmullRom),
         false => picture,
     };
-    let mut data = Vec::new();
-    if format != ImageFormat::Jpeg {
-        scaled
-            .write_to(&mut std::io::Cursor::new(&mut data), ImageFormat::Png)
-            .map_err(unreadable)?;
-        if data.len() <= AS_IS_BYTES {
-            return Ok(("image/png", data));
+    if format == ImageFormat::Jpeg {
+        let jpeg = encode_jpeg(&scaled).map_err(unreadable)?;
+        if !resized && jpeg.len() >= size {
+            return Ok((orig_media_type, bytes.to_vec()));
         }
-        data.clear();
+        return Ok(("image/jpeg", jpeg));
     }
-    image::DynamicImage::ImageRgb8(scaled.to_rgb8())
-        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
-            &mut std::io::Cursor::new(&mut data),
-            85,
-        ))
-        .map_err(unreadable)?;
-    Ok(("image/jpeg", data))
+    let best = encode_png(&scaled, opaque).map_err(unreadable)?;
+    if !resized && format == ImageFormat::Png {
+        let png = if size <= AS_IS_BYTES {
+            if best.len() <= size * 98 / 100 {
+                best
+            } else {
+                bytes.to_vec()
+            }
+        } else if best.len() < size {
+            best
+        } else {
+            bytes.to_vec()
+        };
+        if png.len() <= AS_IS_BYTES {
+            return Ok(("image/png", png));
+        }
+        return Ok(("image/jpeg", encode_jpeg(&scaled).map_err(unreadable)?));
+    }
+    if best.len() <= AS_IS_BYTES {
+        return Ok(("image/png", best));
+    }
+    Ok(("image/jpeg", encode_jpeg(&scaled).map_err(unreadable)?))
 }
 
 fn str_of(value: &Value) -> &str {
@@ -5754,6 +5781,120 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
             ("image/png", 1568, 1045)
         );
         assert!(fitted(b"<svg/>").is_err());
+
+        // Textured opaque RGBA screenshot PNG in (64 KiB, 1 MiB) stays lossless
+        // PNG, drops alpha to 24-bit RGB8, shrinks measurably, and matches every
+        // pixel identically.
+        let mut seed = 0x51a7_c3e1_u32;
+        let shot = image::RgbaImage::from_fn(900, 600, |x, y| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = ((seed >> 24) & 0x0f) as u8;
+            image::Rgba([
+                ((x * 230 / 900) as u8).saturating_add(grain),
+                ((y * 230 / 600) as u8).saturating_add(grain / 2),
+                ((((x + y) * 230 / 1500) as u8) ^ ((x / 32) as u8)).saturating_add(grain / 3),
+                255,
+            ])
+        });
+        let mut shot_png = Vec::new();
+        image::DynamicImage::ImageRgba8(shot.clone())
+            .write_to(
+                &mut std::io::Cursor::new(&mut shot_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(
+            shot_png.len() > crate::attach::COMPACT_BYTES && shot_png.len() < AS_IS_BYTES,
+            "expected screenshot PNG in (64 KiB, 1 MiB), got {}",
+            shot_png.len()
+        );
+        let (media_type, data) = fitted(&shot_png).unwrap();
+        let decoded = image::load_from_memory(&data).unwrap();
+        assert_eq!(
+            (
+                media_type,
+                decoded.color(),
+                decoded.width(),
+                decoded.height()
+            ),
+            ("image/png", image::ColorType::Rgb8, 900, 600)
+        );
+        assert_eq!(decoded.into_rgba8(), shot);
+        assert!(
+            data.len() < shot_png.len() * 85 / 100,
+            "expected >15% lossless reduction: {} -> {}",
+            shot_png.len(),
+            data.len()
+        );
+
+        // Transparent PNG > 64 KiB stays PNG, preserves every pixel + alpha
+        // identically, and shrinks via Best + Adaptive.
+        let mut seed = 0x51a7_c3e1_u32;
+        let alpha = image::RgbaImage::from_fn(500, 400, |x, y| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = ((seed >> 24) & 0x0f) as u8;
+            image::Rgba([
+                ((x * 230 / 500) as u8).saturating_add(grain),
+                ((y * 230 / 400) as u8).saturating_add(grain / 2),
+                (((x + y) * 230 / 900) as u8).saturating_add(grain / 3),
+                if x < 125 { 0 } else { 255 },
+            ])
+        });
+        let mut alpha_png = Vec::new();
+        image::DynamicImage::ImageRgba8(alpha.clone())
+            .write_to(
+                &mut std::io::Cursor::new(&mut alpha_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(
+            alpha_png.len() > crate::attach::COMPACT_BYTES && alpha_png.len() < AS_IS_BYTES,
+            "expected transparent PNG in (64 KiB, 1 MiB), got {}",
+            alpha_png.len()
+        );
+        let (media_type, data) = fitted(&alpha_png).unwrap();
+        assert_eq!(media_type, "image/png");
+        assert!(
+            data.len() < alpha_png.len(),
+            "expected lossless reduction: {} -> {}",
+            alpha_png.len(),
+            data.len()
+        );
+        let decoded = image::load_from_memory(&data).unwrap();
+        assert_eq!(decoded.color(), image::ColorType::Rgba8);
+        assert_eq!(decoded.into_rgba8(), alpha);
+
+        // Lossless WebP <= 1 MiB stays untouched WebP.
+        let mut shot_webp = Vec::new();
+        image::DynamicImage::ImageRgba8(shot)
+            .write_to(
+                &mut std::io::Cursor::new(&mut shot_webp),
+                image::ImageFormat::WebP,
+            )
+            .unwrap();
+        assert!(shot_webp.len() > crate::attach::COMPACT_BYTES && shot_webp.len() <= AS_IS_BYTES);
+        assert_eq!(fitted(&shot_webp).unwrap(), ("image/webp", shot_webp));
+
+        // Incompressible PNG still > 1 MiB falls back to JPEG (same cap as main).
+        let mut seed = 1_u32;
+        let heavy_noise = image::RgbImage::from_fn(1200, 900, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8])
+        });
+        let mut heavy_png = Vec::new();
+        heavy_noise
+            .write_to(
+                &mut std::io::Cursor::new(&mut heavy_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(heavy_png.len() > AS_IS_BYTES);
+        let (media_type, data) = fitted(&heavy_png).unwrap();
+        let decoded = image::load_from_memory(&data).unwrap();
+        assert_eq!(
+            (media_type, decoded.width(), decoded.height()),
+            ("image/jpeg", 1200, 900)
+        );
     }
 
     #[test]

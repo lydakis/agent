@@ -273,6 +273,39 @@ pub fn file(path: &std::path::Path, width: usize, most_rows: u32) -> Result<Draw
     raster(&bytes, width, most_rows)
 }
 
+/// Encode raw pixels as a compact PNG (`CompressionType::Best` +
+/// `FilterType::Adaptive`) for Kitty graphics wire output.
+fn encode_png(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    color: image::ExtendedColorType,
+) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Best, FilterType::Adaptive)
+        .write_image(bytes, width, height, color)
+        .map_err(|e| e.to_string())?;
+    Ok(png)
+}
+
+/// Encode `pixmap` as a compact PNG: 24-bit RGB when every pixel is opaque,
+/// else 32-bit RGBA after demultiplying alpha.
+fn encode_pixmap_png(pixmap: tiny_skia::Pixmap) -> Result<Vec<u8>, String> {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    if pixmap.pixels().iter().all(|p| p.is_opaque()) {
+        let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        for pixel in pixmap.pixels() {
+            rgb.extend_from_slice(&[pixel.red(), pixel.green(), pixel.blue()]);
+        }
+        encode_png(&rgb, width, height, image::ExtendedColorType::Rgb8)
+    } else {
+        let rgba = pixmap.take_demultiplied();
+        encode_png(&rgba, width, height, image::ExtendedColorType::Rgba8)
+    }
+}
+
 /// [`file`], from the file's bytes.
 pub fn raster(bytes: &[u8], width: usize, most_rows: u32) -> Result<Drawn, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -282,8 +315,8 @@ pub fn raster(bytes: &[u8], width: usize, most_rows: u32) -> Result<Drawn, Strin
     limits.max_image_width = Some(MOST_SIDE);
     limits.max_image_height = Some(MOST_SIDE);
     reader.limits(limits);
-    let picture = reader.decode().map_err(|e| e.to_string())?.into_rgba8();
-    let (w, h) = picture.dimensions();
+    let decoded = reader.decode().map_err(|e| e.to_string())?;
+    let (w, h) = image::GenericImageView::dimensions(&decoded);
     if w == 0 || h == 0 {
         return Err("an empty picture".into());
     }
@@ -309,28 +342,55 @@ pub fn raster(bytes: &[u8], width: usize, most_rows: u32) -> Result<Drawn, Strin
         ((w as f32 * scale).round() as u32).max(1),
         ((h as f32 * scale).round() as u32).max(1),
     );
-    let picture = match (to_w, to_h) == (w, h) {
-        true => picture,
-        false => {
-            image::imageops::resize(&picture, to_w, to_h, image::imageops::FilterType::Triangle)
-        }
-    };
     // Drawn on a clear canvas the shape of the cells, so the whole cells
     // it is rounded up to pad it rather than stretch it.
     let canvas_w = ((room_w as f32 / shrink).round() as u32).max(to_w);
     let canvas_h = ((room_h as f32 / shrink).round() as u32).max(to_h);
-    let mut canvas = image::RgbaImage::new(canvas_w, canvas_h);
-    image::imageops::overlay(
-        &mut canvas,
-        &picture,
-        ((canvas_w - to_w) / 2) as i64,
-        ((canvas_h - to_h) / 2) as i64,
-    );
-    let picture = canvas;
-    let mut png = Vec::new();
-    image::DynamicImage::ImageRgba8(picture)
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
+    let padded = (canvas_w, canvas_h) != (to_w, to_h);
+    let png = if !padded && !decoded.color().has_alpha() {
+        let rgb = decoded.into_rgb8();
+        let rgb = match (to_w, to_h) == (w, h) {
+            true => rgb,
+            false => {
+                image::imageops::resize(&rgb, to_w, to_h, image::imageops::FilterType::Triangle)
+            }
+        };
+        encode_png(rgb.as_raw(), to_w, to_h, image::ExtendedColorType::Rgb8)?
+    } else {
+        let picture = decoded.into_rgba8();
+        let picture = match (to_w, to_h) == (w, h) {
+            true => picture,
+            false => {
+                image::imageops::resize(&picture, to_w, to_h, image::imageops::FilterType::Triangle)
+            }
+        };
+        let picture = if padded {
+            let mut canvas = image::RgbaImage::new(canvas_w, canvas_h);
+            image::imageops::overlay(
+                &mut canvas,
+                &picture,
+                ((canvas_w - to_w) / 2) as i64,
+                ((canvas_h - to_h) / 2) as i64,
+            );
+            canvas
+        } else {
+            picture
+        };
+        if !padded && picture.pixels().all(|p| p.0[3] == 255) {
+            let mut rgb = Vec::with_capacity((to_w as usize) * (to_h as usize) * 3);
+            for pixel in picture.pixels() {
+                rgb.extend_from_slice(&pixel.0[..3]);
+            }
+            encode_png(&rgb, to_w, to_h, image::ExtendedColorType::Rgb8)?
+        } else {
+            encode_png(
+                picture.as_raw(),
+                canvas_w,
+                canvas_h,
+                image::ExtendedColorType::Rgba8,
+            )?
+        }
+    };
     Ok(Drawn {
         png,
         cols,
@@ -390,7 +450,7 @@ pub fn page_in(png: &[u8], width: usize, most_rows: u32) -> Result<Drawn, String
         tiny_skia::Transform::from_scale(scale, scale),
         None,
     );
-    let png = canvas.encode_png().map_err(|e| e.to_string())?;
+    let png = encode_pixmap_png(canvas)?;
     Ok(Drawn {
         png,
         cols,
@@ -453,7 +513,7 @@ pub fn render_in(text: &str, width: usize, most_rows: u32, grow: bool) -> Result
     );
     let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
-    let png = pixmap.encode_png().map_err(|e| e.to_string())?;
+    let png = encode_pixmap_png(pixmap)?;
     Ok(Drawn {
         png,
         cols,
@@ -627,7 +687,7 @@ fn large(svg: &str, (r, g, b): (u8, u8, u8)) -> Result<Vec<u8>, String> {
     pixmap.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
     let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(margin, margin);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
-    pixmap.encode_png().map_err(|e| e.to_string())
+    encode_pixmap_png(pixmap)
 }
 
 #[cfg(test)]
@@ -707,6 +767,76 @@ mod tests {
         assert_eq!((cols, rows), (20, 5));
         assert!(png.starts_with(b"\x89PNG"));
         assert!(render("<svg", 80).is_err());
+    }
+
+    #[test]
+    fn kitty_wire_pngs_use_compact_rgb_when_opaque_and_keep_alpha_when_needed() {
+        // Textured multi-color opaque RGBA image that aligns exactly to whole
+        // cells (320×160 at 8×16 cells, 2× scale -> 20×5 cells, no padding).
+        let mut seed = 0x51a7_c3e1_u32;
+        let opaque_rgba = image::RgbaImage::from_fn(320, 160, |x, y| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = ((seed >> 24) & 0x1f) as u8;
+            let r = ((x * 220 / 320) as u8).saturating_add(grain);
+            let g = ((y * 220 / 160) as u8).saturating_add(grain / 2);
+            let b = ((((x ^ y) * 3) & 0xdf) as u8).saturating_add(grain / 3);
+            image::Rgba([r, g, b, 255])
+        });
+        let mut fast_rgba_png = Vec::new();
+        image::DynamicImage::ImageRgba8(opaque_rgba.clone())
+            .write_to(
+                &mut std::io::Cursor::new(&mut fast_rgba_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let drawn = raster(&fast_rgba_png, 80, ROWS).unwrap();
+        let decoded = image::load_from_memory(&drawn.png).unwrap();
+        assert_eq!(decoded.color(), image::ColorType::Rgb8);
+        assert_eq!((decoded.width(), decoded.height()), (320, 160));
+        assert_eq!(decoded.into_rgba8(), opaque_rgba);
+        assert!(
+            drawn.png.len() < fast_rgba_png.len() * 85 / 100,
+            "compact RGB PNG ({}) should be significantly smaller than default RGBA PNG ({})",
+            drawn.png.len(),
+            fast_rgba_png.len()
+        );
+
+        // Transparent image preserves every pixel + alpha identically while still compressing better.
+        let mut seed = 0x51a7_c3e1_u32;
+        let alpha_rgba = image::RgbaImage::from_fn(320, 160, |x, y| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = ((seed >> 24) & 0x1f) as u8;
+            let a = if x < 80 {
+                0
+            } else if x < 160 {
+                128
+            } else {
+                255
+            };
+            image::Rgba([
+                ((x * 220 / 320) as u8).saturating_add(grain),
+                ((y * 220 / 160) as u8).saturating_add(grain / 2),
+                ((((x ^ y) * 3) & 0xdf) as u8).saturating_add(grain / 3),
+                a,
+            ])
+        });
+        let mut fast_alpha_png = Vec::new();
+        image::DynamicImage::ImageRgba8(alpha_rgba.clone())
+            .write_to(
+                &mut std::io::Cursor::new(&mut fast_alpha_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let drawn_alpha = raster(&fast_alpha_png, 80, ROWS).unwrap();
+        let decoded_alpha = image::load_from_memory(&drawn_alpha.png).unwrap();
+        assert_eq!(decoded_alpha.color(), image::ColorType::Rgba8);
+        assert_eq!(decoded_alpha.into_rgba8(), alpha_rgba);
+        assert!(
+            drawn_alpha.png.len() < fast_alpha_png.len(),
+            "Best+Adaptive RGBA PNG ({}) should be smaller than default RGBA PNG ({})",
+            drawn_alpha.png.len(),
+            fast_alpha_png.len()
+        );
     }
 
     #[test]

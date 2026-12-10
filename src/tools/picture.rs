@@ -9,10 +9,15 @@ use image::{GenericImageView, ImageFormat, imageops::FilterType};
 /// most, and under the 2000 pixels it allows once a request holds more
 /// than 20 pictures.
 const LONGEST: u32 = crate::codec::LONGEST_SIDE;
-/// The most bytes a picture is sent with as it is, or as a scaled PNG:
-/// the context is measured in bytes, so a larger one goes as a JPEG, well
+/// The most bytes a picture is sent with as it is, or as a PNG: the
+/// context is measured in bytes, so a larger one goes as a JPEG, well
 /// under the 5 MB Anthropic takes for one.
 const MOST_BYTES: usize = 1024 * 1024;
+/// Past this size, a PNG is recompressed losslessly (stripping unused alpha
+/// and using best DEFLATE + adaptive filtering) and replaced when that saves
+/// meaningful bytes; smaller PNGs stay untouched.
+const COMPACT_BYTES: usize = 64 * 1024;
+const JPEG_QUALITY: u8 = 85;
 
 /// The most pixels a picture may have to be scaled: decoding one takes
 /// four bytes a pixel, and a small file can hold a large picture.
@@ -67,10 +72,90 @@ pub fn kind(bytes: &[u8]) -> Option<(ImageFormat, &'static str, &'static str)> {
     })
 }
 
+/// Whether every pixel in `image` is fully opaque.
+fn is_opaque(image: &image::DynamicImage) -> bool {
+    match image {
+        image::DynamicImage::ImageRgba8(img) => img.pixels().all(|p| p.0[3] == 255),
+        image::DynamicImage::ImageLumaA8(img) => img.pixels().all(|p| p.0[1] == 255),
+        image::DynamicImage::ImageRgba16(img) => img.pixels().all(|p| p.0[3] == u16::MAX),
+        image::DynamicImage::ImageLumaA16(img) => img.pixels().all(|p| p.0[1] == u16::MAX),
+        image::DynamicImage::ImageRgba32F(img) => img.pixels().all(|p| p.0[3] >= 1.0),
+        other => !other.color().has_alpha(),
+    }
+}
+
+/// `image` as 24-bit RGB, compositing any alpha over white so transparent
+/// diagrams do not turn black on a JPEG fallback.
+fn rgb_over_white(image: &image::DynamicImage) -> image::RgbImage {
+    if !image.color().has_alpha() {
+        return image.to_rgb8();
+    }
+    let owned;
+    let rgba = match image {
+        image::DynamicImage::ImageRgba8(img) => img,
+        _ => {
+            owned = image.to_rgba8();
+            &owned
+        }
+    };
+    let (w, h) = rgba.dimensions();
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for &[r, g, b, a] in rgba.pixels().map(|p| &p.0) {
+        if a == 255 {
+            rgb.extend_from_slice(&[r, g, b]);
+        } else if a == 0 {
+            rgb.extend_from_slice(&[255, 255, 255]);
+        } else {
+            let alpha = u16::from(a);
+            let inv = 255 - alpha;
+            let blend = |c: u8| ((u16::from(c) * alpha + 255 * inv + 127) / 255) as u8;
+            rgb.extend_from_slice(&[blend(r), blend(g), blend(b)]);
+        }
+    }
+    image::RgbImage::from_raw(w, h, rgb).expect("rgb buffer matches image dimensions")
+}
+
+fn encode_jpeg(image: &image::DynamicImage) -> image::ImageResult<Vec<u8>> {
+    let mut data = Vec::new();
+    image::DynamicImage::ImageRgb8(rgb_over_white(image)).write_with_encoder(
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, JPEG_QUALITY),
+    )?;
+    Ok(data)
+}
+
+/// Encode `image` losslessly as a PNG with best DEFLATE and adaptive
+/// filtering, dropping an all-opaque alpha channel without changing bit depth.
+fn encode_png(image: &image::DynamicImage, opaque: bool) -> image::ImageResult<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+    let mut data = Vec::new();
+    let encoder =
+        PngEncoder::new_with_quality(&mut data, CompressionType::Best, PngFilter::Adaptive);
+    if opaque {
+        match image {
+            image::DynamicImage::ImageRgba8(_) => {
+                image::DynamicImage::ImageRgb8(image.to_rgb8()).write_with_encoder(encoder)?;
+            }
+            image::DynamicImage::ImageLumaA8(_) => {
+                image::DynamicImage::ImageLuma8(image.to_luma8()).write_with_encoder(encoder)?;
+            }
+            image::DynamicImage::ImageRgba16(_) => {
+                image::DynamicImage::ImageRgb16(image.to_rgb16()).write_with_encoder(encoder)?;
+            }
+            image::DynamicImage::ImageLumaA16(_) => {
+                image::DynamicImage::ImageLuma16(image.to_luma16()).write_with_encoder(encoder)?;
+            }
+            _ => image.write_with_encoder(encoder)?,
+        }
+    } else {
+        image.write_with_encoder(encoder)?;
+    }
+    Ok(data)
+}
+
 /// The picture an image file holds, with a line for the model on what it
 /// is; `None` for a file that is not one of the four kinds providers take.
 fn read(bytes: &[u8]) -> Result<Option<(Image, String)>> {
-    let Some((format, media_type, kind)) = kind(bytes) else {
+    let Some((format, orig_media_type, kind)) = kind(bytes) else {
         return Ok(None);
     };
     let unreadable = |e: image::ImageError| {
@@ -83,9 +168,15 @@ fn read(bytes: &[u8]) -> Result<Option<(Image, String)>> {
         .into_dimensions()
         .map_err(unreadable)?;
     let size = bytes.len();
-    let (media_type, data, line) = if width.max(height) <= LONGEST && size <= MOST_BYTES {
+    let resized = width.max(height) > LONGEST;
+    let fits_as_is = !resized
+        && match format {
+            ImageFormat::Png => size <= COMPACT_BYTES,
+            _ => size <= MOST_BYTES,
+        };
+    let (media_type, data, line) = if fits_as_is {
         (
-            media_type,
+            orig_media_type,
             bytes.to_vec(),
             format!("a {kind} image, {width}×{height}, {size} bytes; it follows"),
         )
@@ -104,43 +195,72 @@ fn read(bytes: &[u8]) -> Result<Option<(Image, String)>> {
         let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
         reader.limits(limits);
         let picture = reader.decode().map_err(unreadable)?;
-        let scaled = match width.max(height) > LONGEST {
+        let opaque = is_opaque(&picture);
+        let picture = if resized && opaque && matches!(picture, image::DynamicImage::ImageRgba8(_))
+        {
+            image::DynamicImage::ImageRgb8(picture.into_rgb8())
+        } else {
+            picture
+        };
+        let scaled = match resized {
             true => picture.resize(LONGEST, LONGEST, FilterType::CatmullRom),
             false => picture,
         };
         let (w, h) = scaled.dimensions();
-        // A photograph stays a JPEG; anything else is a PNG unless that is
-        // still too large, when a JPEG keeps it under the limit.
-        let mut data = Vec::new();
-        let mut media_type = "image/png";
-        if format != ImageFormat::Jpeg {
-            scaled
-                .write_to(&mut std::io::Cursor::new(&mut data), ImageFormat::Png)
-                .map_err(unreadable)?;
-        }
-        if format == ImageFormat::Jpeg || data.len() > MOST_BYTES {
-            data.clear();
-            media_type = "image/jpeg";
-            image::DynamicImage::ImageRgb8(scaled.to_rgb8())
-                .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
-                    &mut std::io::Cursor::new(&mut data),
-                    85,
-                ))
-                .map_err(unreadable)?;
-        }
-        let sent = match (w, h) == (width, height) {
-            true => format!(
-                "as a {} of {} bytes",
+        // A photograph stays a JPEG; anything else is a lossless PNG unless
+        // that is still past MOST_BYTES, when a JPEG keeps it under the limit.
+        let (media_type, data, changed) = if format == ImageFormat::Jpeg {
+            let jpeg = encode_jpeg(&scaled).map_err(unreadable)?;
+            if !resized && jpeg.len() >= size {
+                (orig_media_type, bytes.to_vec(), false)
+            } else {
+                ("image/jpeg", jpeg, true)
+            }
+        } else {
+            let best = encode_png(&scaled, opaque).map_err(unreadable)?;
+            if !resized && format == ImageFormat::Png {
+                let (png, changed) = if size <= MOST_BYTES {
+                    if best.len() <= size * 98 / 100 {
+                        (best, true)
+                    } else {
+                        (bytes.to_vec(), false)
+                    }
+                } else if best.len() < size {
+                    (best, true)
+                } else {
+                    (bytes.to_vec(), false)
+                };
+                if png.len() <= MOST_BYTES {
+                    ("image/png", png, changed)
+                } else {
+                    (
+                        "image/jpeg",
+                        encode_jpeg(&scaled).map_err(unreadable)?,
+                        true,
+                    )
+                }
+            } else if best.len() <= MOST_BYTES {
+                ("image/png", best, true)
+            } else {
+                (
+                    "image/jpeg",
+                    encode_jpeg(&scaled).map_err(unreadable)?,
+                    true,
+                )
+            }
+        };
+        let line = if !changed {
+            format!("a {kind} image, {width}×{height}, {size} bytes; it follows")
+        } else if (w, h) == (width, height) {
+            format!(
+                "a {kind} image, {width}×{height}, {size} bytes; it follows as a {} of {} bytes",
                 media_type[6..].to_uppercase(),
                 data.len()
-            ),
-            false => format!("scaled to {w}×{h}"),
+            )
+        } else {
+            format!("a {kind} image, {width}×{height}, {size} bytes; it follows scaled to {w}×{h}")
         };
-        (
-            media_type,
-            data,
-            format!("a {kind} image, {width}×{height}, {size} bytes; it follows {sent}"),
-        )
+        (media_type, data, line)
     };
     let image = Image {
         media_type: media_type.to_owned(),
@@ -231,5 +351,148 @@ mod tests {
         assert!(read(b"text").unwrap().is_none());
         let error = read(b"\x89PNG\r\n\x1a\nbroken").unwrap_err();
         assert_eq!(error.code, "invalid_image");
+    }
+
+    fn textured_rgba(width: u32, height: u32, transparent: bool) -> image::RgbaImage {
+        let mut seed = 0x9e37_79b9_u32;
+        image::RgbaImage::from_fn(width, height, |x, y| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = ((seed >> 24) & 0x0f) as u8;
+            let r = ((x * 230 / width.max(1)) as u8).saturating_add(grain);
+            let g = ((y * 230 / height.max(1)) as u8).saturating_add(grain / 2);
+            let b = ((((x + y) * 230 / (width + height).max(1)) as u8) ^ ((x / 32) as u8))
+                .saturating_add(grain / 3);
+            let a = if !transparent {
+                255
+            } else if x < width / 4 {
+                0
+            } else if x < width / 2 {
+                128
+            } else {
+                255
+            };
+            image::Rgba([r, g, b, a])
+        })
+    }
+
+    #[test]
+    fn lossless_png_compaction_is_pixel_exact_and_keeps_jpeg_only_past_most_bytes() {
+        // Textured opaque RGBA PNG (like a screenshot) in (64 KiB, 1 MiB):
+        // stays lossless PNG, drops alpha to 24-bit RGB8, shrinks measurably,
+        // and matches every pixel identically.
+        let orig_opaque = textured_rgba(900, 600, false);
+        let mut opaque_png = Vec::new();
+        image::DynamicImage::ImageRgba8(orig_opaque.clone())
+            .write_to(&mut std::io::Cursor::new(&mut opaque_png), ImageFormat::Png)
+            .unwrap();
+        assert!(
+            opaque_png.len() > COMPACT_BYTES && opaque_png.len() < MOST_BYTES,
+            "expected test PNG in (64 KiB, 1 MiB), got {}",
+            opaque_png.len()
+        );
+        let (image, line) = read(&opaque_png).unwrap().unwrap();
+        let out = base64::engine::general_purpose::STANDARD
+            .decode(&image.data)
+            .unwrap();
+        assert_eq!(image.media_type, "image/png");
+        let img = decoded(&image);
+        assert_eq!(img.color(), image::ColorType::Rgb8);
+        assert_eq!(img.into_rgba8(), orig_opaque);
+        assert!(
+            out.len() < opaque_png.len() * 85 / 100,
+            "expected >15% lossless reduction: {} -> {} bytes",
+            opaque_png.len(),
+            out.len()
+        );
+        assert!(line.contains("it follows as a PNG of"), "{line}");
+
+        // Small PNG (<= 64 KiB) stays byte-for-byte untouched.
+        let mut small_png = Vec::new();
+        image::DynamicImage::ImageRgba8(textured_rgba(120, 90, false))
+            .write_to(&mut std::io::Cursor::new(&mut small_png), ImageFormat::Png)
+            .unwrap();
+        assert!(small_png.len() <= COMPACT_BYTES);
+        let (image, _) = read(&small_png).unwrap().unwrap();
+        assert_eq!(image.media_type, "image/png");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&image.data)
+                .unwrap(),
+            small_png
+        );
+
+        // Transparent PNG > 64 KiB stays PNG, preserves every pixel + alpha
+        // identically, and shrinks via Best + Adaptive.
+        let orig_alpha = textured_rgba(500, 400, true);
+        let mut alpha_png = Vec::new();
+        image::DynamicImage::ImageRgba8(orig_alpha.clone())
+            .write_to(&mut std::io::Cursor::new(&mut alpha_png), ImageFormat::Png)
+            .unwrap();
+        assert!(
+            alpha_png.len() > COMPACT_BYTES && alpha_png.len() < MOST_BYTES,
+            "expected transparent PNG in (64 KiB, 1 MiB), got {}",
+            alpha_png.len()
+        );
+        let (image, _) = read(&alpha_png).unwrap().unwrap();
+        let out = base64::engine::general_purpose::STANDARD
+            .decode(&image.data)
+            .unwrap();
+        assert_eq!(image.media_type, "image/png");
+        assert!(
+            out.len() < alpha_png.len(),
+            "expected lossless reduction: {} -> {} bytes",
+            alpha_png.len(),
+            out.len()
+        );
+        let img = decoded(&image);
+        assert_eq!(img.color(), image::ColorType::Rgba8);
+        assert_eq!(img.into_rgba8(), orig_alpha);
+
+        // Transparent PNG still > 1 MiB falls back to JPEG composited over white (not black).
+        let mut seed = 7_u32;
+        let huge_alpha = image::RgbaImage::from_fn(750, 550, |x, _| {
+            if x < 60 {
+                return image::Rgba([0, 0, 0, 0]);
+            }
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgba([
+                (seed >> 24) as u8,
+                (seed >> 16) as u8,
+                (seed >> 8) as u8,
+                255,
+            ])
+        });
+        let mut huge_alpha_png = Vec::new();
+        image::DynamicImage::ImageRgba8(huge_alpha)
+            .write_to(
+                &mut std::io::Cursor::new(&mut huge_alpha_png),
+                ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(huge_alpha_png.len() > MOST_BYTES);
+        let (image, _) = read(&huge_alpha_png).unwrap().unwrap();
+        assert_eq!(image.media_type, "image/jpeg");
+        let fallback = decoded(&image).into_rgb8();
+        let corner = fallback.get_pixel(20, 20).0;
+        assert!(
+            corner[0] >= 245 && corner[1] >= 245 && corner[2] >= 245,
+            "transparent region should composite over white, got {corner:?}"
+        );
+
+        // Lossless WebP <= 1 MiB stays untouched WebP (never lossily converted to JPEG).
+        let mut opaque_webp = Vec::new();
+        image::DynamicImage::ImageRgba8(textured_rgba(900, 600, false))
+            .write_to(
+                &mut std::io::Cursor::new(&mut opaque_webp),
+                ImageFormat::WebP,
+            )
+            .unwrap();
+        assert!(opaque_webp.len() > COMPACT_BYTES && opaque_webp.len() <= MOST_BYTES);
+        let (image, _) = read(&opaque_webp).unwrap().unwrap();
+        let out = base64::engine::general_purpose::STANDARD
+            .decode(&image.data)
+            .unwrap();
+        assert_eq!(image.media_type, "image/webp");
+        assert_eq!(out, opaque_webp);
     }
 }
