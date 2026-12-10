@@ -16828,3 +16828,37 @@ high rounds) read the same: even at both ends.
 0.12.8's: each opens on main, runs, goes down with `store_down.py` and
 opens on its release. It passes. 0.12.7's fixture goes, keeping the last
 two releases'.
+
+## A refused call keeps its place in line, 2026-12-10
+
+Measured in a 4-CPU cloud container: main at 105f936 against this change,
+release builds, one run a side, one after the other. `bench.pace_fairness`
+plays Bedrock with `bench.streaming_model`: no rate-limit headers, a
+tokens-per-minute quota charged a call's input and its reserve when it
+starts and settled to input and ten times its output when it ends. 100
+small agents (a history of about 500 tokens) take one-call turns back to
+back; one lead with a history of about 100,000 tokens takes a turn 5 s
+after its last one ends. 300 s measured after 20 s of warm-up.
+
+| Run | Quota/min, reserve | Side | Lead turns | Lead turn, s | Lead refused/sent | Small turns | Small p50 / p95 / max, s |
+| --- | --- | --- | ---: | --- | ---: | ---: | --- |
+| tight | 600,000, 4,000 | main | 0 (one open all 300 s) | | 10/11 | 908 | 31.9 / 39.4 / 131.7 |
+| | | this change | 6 | 18.6 to 49.7 | 6/13 | 800 | 38.9 / 51.3 / 84.8 |
+| big | 1,000,000, 4,000 | main, 2026-12-09 | 4 (one open 77 s) | 14 to 94 | 8/13 | 1,179 | 26 / 32 / 52 |
+| | | this change | 8 | 21.2 to 37.8 | 7/16 | 1,084 | 28.3 / 37.7 / 41.1 |
+| same size (lead history 1,000 tokens) | 1,000,000, 4,000 | main | 10 | 14.2 to 31.7 | 0 | 1,254 | 24.1 / 32.1 / 58.4 |
+| | | this change | 10 | 15.5 to 31.2 | 0 | 1,241 | 24.6 / 31.5 / 34.4 |
+| realistic reserve | 3,000,000, 64,000 | main, 2026-12-09 | 18 | 7 to 18 | 2/21 | 2,838 | 10 / 17 / 26 |
+| | | this change | 19 | 5.8 to 17.5 | 1/21 | 2,822 | 10.2 / 16.4 / 20.1 |
+
+On main a call refused for pace handed its place on and went to the back
+of the line when it came back, about 100 turns, so the lead's big call,
+the first refused whenever the quota ran short, could wait the whole line
+again after every refusal: none of its turns finished in 300 s at the
+tight quota. With the change it goes first for its first three tries.
+The quota served is the same on both sides (input plus ten times output,
+3.76 against 3.67 million tokens tight, 6.22 against 6.22 same size); the
+small agents' fewer turns are the tokens the lead's turns took, one lead
+turn costing about as much as 50 small ones. With calls of one size, or a
+reserve that narrows the gap between them, nothing changes. The 2026-12-09
+main rows were measured on 1a9e308, whose pacer is the same as 105f936's.

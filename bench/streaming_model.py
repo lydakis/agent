@@ -13,6 +13,10 @@ With --tpm L it behaves like a provider with a tokens-per-minute limit: a
 bucket of L refilling continuously, each call charged input + --charge-output
 at arrival; a call it cannot afford gets 429 with retry-after-ms. Every
 answer carries x-ratelimit-{limit,remaining}-tokens (and -requests with --rpm).
+To play Bedrock, which says neither: --no-headers and --no-retry-after.
+--burn B settles each call at its end to input + B times its output, as
+Bedrock does for Claude. Stats count calls over and under --big-bytes
+apart, and their refusals.
 
 Prints {"port": N} then serves until SIGTERM, writing --stats JSON at exit.
 """
@@ -67,9 +71,12 @@ async def main(args):
                         length = int(line[15:])
                 await reader.readexactly(length)
                 stats['requests'] += 1
+                big = length > args.big_bytes
+                stats['big_requests' if big else 'small_requests'] = stats.get('big_requests' if big else 'small_requests', 0) + 1
                 stats['request_bytes'] += length
                 input_tokens = length // 4
                 limit_headers = b''
+                cost = 0
                 if tokens or requests:
                     cost = input_tokens + args.charge_output
                     short = 0.0
@@ -92,10 +99,11 @@ async def main(args):
                     limit_headers = b'' if args.no_headers else ('\r\n'.join(hdrs) + '\r\n').encode()
                     if short > 0:
                         stats['refused_429'] += 1
+                        stats['big_429' if big else 'small_429'] = stats.get('big_429' if big else 'small_429', 0) + 1
                         msg = b'{"error":{"message":"rate limited","type":"rate_limit_exceeded"}}'
                         writer.write(b'HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n'
                                      + limit_headers
-                                     + f'retry-after-ms: {int(short * 1000) + 1}\r\nContent-Length: {len(msg)}\r\n\r\n'.encode()
+                                     + ('' if args.no_retry_after else f'retry-after-ms: {int(short * 1000) + 1}\r\n').encode() + f'Content-Length: {len(msg)}\r\n\r\n'.encode()
                                      + msg)
                         await writer.drain()
                         continue
@@ -134,6 +142,9 @@ async def main(args):
                                   'input_tokens_details': {'cached_tokens': 0}}}}))
                     writer.write(b'0\r\n\r\n')
                     await writer.drain()
+                    if tokens and args.burn:
+                        tokens.refill()
+                        tokens.level = min(tokens.limit, tokens.level + cost - (input_tokens + ntok * args.burn))
                     stats['completed'] += 1
                     stats['output_tokens'] += ntok
                     stats['input_tokens'] += input_tokens
@@ -183,6 +194,9 @@ if __name__ == '__main__':
     p.add_argument('--charge-output', type=int, default=100)
     p.add_argument('--no-headers', action='store_true')
     p.add_argument('--jitter', type=float, default=0)
+    p.add_argument('--burn', type=int, default=0)
+    p.add_argument('--no-retry-after', action='store_true')
+    p.add_argument('--big-bytes', type=int, default=100000)
     a = p.parse_args()
     if not math.isfinite(a.tps) or a.tps <= 0 or a.per_delta <= 0:
         p.error('--tps must be finite and positive and --per-delta must be positive')
