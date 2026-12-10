@@ -20707,6 +20707,11 @@ impl App {
     /// the conversation.
     async fn press(&mut self, what: &str) {
         let (verb, id) = what.split_once('/').unwrap_or((what, ""));
+        // A reply quotes a message to answer it, not the open question:
+        // that is set aside, as Esc sets it, until alt+↑ brings it back.
+        if matches!(verb, "reply" | "reply-note") && self.asking().is_some() {
+            self.chatting = true;
+        }
         match verb {
             // A margin note answered, quoted the same way.
             "reply-note" => match self.margin.quoted(id) {
@@ -37134,6 +37139,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reply_sets_the_question_in_focus_aside() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_items") => json!({"items": [{"node": 9, "item": {"role": "assistant",
+                "content": [{"type": "output_text", "text": "Merged it."}]}}]}),
+            Some("submit") => {
+                seen.lock().unwrap().push(words_sent(asked).to_owned());
+                json!({"message": 12, "turn": 12})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.asked("c0", Some(1), &json!({"question": "Bump it?"}));
+        assert_eq!(app.asking().unwrap().id, "ask:1/c0");
+        // Reply pressed on a message: it is answered, not the question.
+        app.press("reply/9").await;
+        app.beside_done().await;
+        assert_eq!(app.quotes.len(), 1);
+        assert!(app.asking().is_none());
+        assert!(app.answering_over(80).is_none());
+        // The quote taken away, the question stays aside.
+        app.quotes.clear();
+        assert!(app.asking().is_none());
+        app.quote("Merged it.");
+        app.submit().await;
+        app.beside_done().await;
+        assert_eq!(*sent.lock().unwrap(), ["> Merged it."]);
+        // Still open, alt+↑ brings it back.
+        assert_eq!(app.asks.len(), 1);
+        app.chatting = false;
+        assert_eq!(app.asking().unwrap().id, "ask:1/c0");
+    }
+
+    #[tokio::test]
     async fn a_quote_alone_answers_the_question_in_focus() {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = sent.clone();
@@ -42162,7 +42203,10 @@ mod tests {
         let scanned = scans.clone();
         let client = daemon_answering(move |asked| match asked["op"].as_str() {
             Some("relations") => {
-                scanned.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Not the read of one ask's own relations as it is taken.
+                if asked["node"].is_null() {
+                    scanned.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 json!({"relations": [opened("calc.ask", 3, "a1", 1)]})
             }
             Some("history_nodes") => json!({"nodes": [{"node": 3, "turn": 1}]}),

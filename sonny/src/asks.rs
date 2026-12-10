@@ -2861,7 +2861,9 @@ async fn backfill_bot(client: &agent_client::Client, bot: &str) -> bool {
 
 /// The one-time step raising [`FLAG`] on every ask a store's relations
 /// hold open ([`raise_open`]), as none raised it before: once a store.
-pub const FLAGGED: &str = "ask-flags";
+/// Run again after 0.12.10, whose first run missed answers and closes an
+/// older Sonny wrote after it, which lowered nothing.
+pub const FLAGGED: &str = "ask-flags-2";
 
 /// Raises [`FLAG`] on every ask the relations of the store `client`
 /// reaches hold open, and lowers it on those they settle: one read of
@@ -2941,6 +2943,30 @@ async fn flag(
         }
     }
     Some(changed)
+}
+
+/// Whether `bot`'s ask by call `call` at `node`, flagged open, is settled
+/// by its own relations: an answer or a close of it. The flag only says
+/// an ask may be open; its relations decide, as an answer or close
+/// written without lowering the flag (by an older Sonny) leaves it
+/// raised. One settled has its flag lowered, at the relation that settled
+/// it, so a fork from before that relation still finds it open. Open
+/// when they cannot be read.
+pub async fn settles(client: &agent_client::Client, bot: &str, node: i64, call: &str) -> bool {
+    let asked = json!({"bot": bot, "kinds": [ANSWERED, CLOSED], "node": node, "limit": 256});
+    let Ok(page) = client.request("relations", asked).await else {
+        return false;
+    };
+    let Some(settling) = (page["relations"].as_array().into_iter().flatten()).find(|relation| {
+        relation["node"] == node && relation["call_id"] == call && state_of(relation).is_some()
+    }) else {
+        return false;
+    };
+    let relate = json!({"bot": bot, "at": settling["at"],
+        "request_id": format!("lowered.{}.{node}.{:016x}", settling["id"], hashed(call)),
+        "kind": CLOSED, "target": {"node": node, "call_id": call}, "lower": FLAG});
+    let _ = client.request("relate", relate).await;
+    true
 }
 
 /// The asks flagged open on `bot`, by node and call.
@@ -5156,14 +5182,17 @@ mod tests {
                 )
             })
             .collect();
+        // `c2`'s flag is lowered as it is read, at its answer: what reads
+        // the flags never takes it as open.
         assert_eq!(
             said,
             [
-                ("raise", Some(3), json!(OPENED)),
-                ("lower", Some(7), json!(CLOSED))
+                ("lower", Some(7), json!(CLOSED)),
+                ("raise", Some(3), json!(OPENED))
             ]
         );
-        assert_eq!(related[0]["at"], 3);
-        assert_eq!(related[0]["raise"], FLAG);
+        assert_eq!(related[0]["at"], 9);
+        assert_eq!(related[1]["at"], 3);
+        assert_eq!(related[1]["raise"], FLAG);
     }
 }

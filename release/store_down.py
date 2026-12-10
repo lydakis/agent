@@ -649,7 +649,7 @@ def down(store, to, dry=False):
                     publish_relations(store, "flags")
                     # Sonny's record of raising its flags from what its
                     # relations said: forward again raises them again.
-                    markers.append("ask-flags")
+                    markers.extend(("ask-flags", "ask-flags-2"))
                 if not dry and to < 124 <= at:
                     publish_relations(store)
                     # Sonny's record of writing what its histories said

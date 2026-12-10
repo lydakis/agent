@@ -288,8 +288,9 @@ pub async fn open_by_relations(
 
 /// The asks flagged open ([`crate::asks::FLAG`]) in the histories of the
 /// bots `bot` names, a name or a GLOB pattern, by bot, of those `wanted`
-/// keeps: each by its node, call and turn, oldest first. What is open
-/// now is read, never every ask there was. None unless every page came.
+/// keeps: each by its node, call and turn, oldest first, less those their
+/// own relations settle ([`crate::asks::settles`]). What is open now is
+/// read, never every ask there was. None unless every page came.
 pub(crate) async fn flagged(
     client: &Client,
     bot: &str,
@@ -323,6 +324,22 @@ pub(crate) async fn flagged(
             break;
         }
     }
+    // The flag nominates; each ask's own relations decide.
+    let asked: Vec<(String, i64, String)> = (by_bot.iter())
+        .flat_map(|(of, open)| {
+            (open.iter()).map(move |(node, call, _)| (of.clone(), *node, call.clone()))
+        })
+        .collect();
+    let settled = together(
+        (asked.iter()).map(|(of, node, call)| crate::asks::settles(client, of, *node, call)),
+    )
+    .await;
+    for ((of, node, call), _) in asked.iter().zip(settled).filter(|(_, settled)| *settled) {
+        if let Some(open) = by_bot.get_mut(of) {
+            open.retain(|(at, asked, _)| (at, asked) != (node, call));
+        }
+    }
+    by_bot.retain(|_, open| !open.is_empty());
     for open in by_bot.values_mut() {
         open.sort_unstable();
     }
@@ -1659,6 +1676,55 @@ mod tests {
     fn ask(call: &str, question: &str) -> Value {
         let arguments = json!({"question": question, "why": "w", "options": [{"label": "a"}]});
         json!({"name": "ask", "call_id": call, "arguments": arguments.to_string()})
+    }
+
+    /// An ask still flagged open that its own relations settle, as an
+    /// older Sonny's answer, which lowered nothing, left it, is open no
+    /// longer, and its flag is lowered at that answer. One they cannot be
+    /// read for stays open.
+    #[tokio::test]
+    async fn a_flag_its_ask_s_own_relations_settle_is_lowered_as_it_is_read() {
+        let related: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let heard = related.clone();
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("flagged") => {
+                let flagged = |node: i64, call: &str| {
+                    json!({"bot": "calc.lead", "node": node, "call_id": call,
+                        "relation": {"by": {"from": {"turn": 1}}}})
+                };
+                json!({"flagged": [flagged(3, "c1"), flagged(5, "c2"), flagged(7, "c3")],
+                    "next_after": null})
+            }
+            // `c1` answered, with no flag lowered; `c2` open; `c3` unread.
+            Some("relations") => match asked["node"].as_i64() {
+                Some(3) => json!({"relations": [
+                    {"id": 40, "kind": crate::asks::ANSWERED, "node": 3, "call_id": "c1",
+                        "at": 9, "body": {"words": "Yes"}},
+                    {"id": 4, "kind": crate::asks::OPENED, "node": 3, "call_id": "c1", "at": 3}],
+                    "next_before": null}),
+                Some(5) => json!({"relations": [
+                    {"id": 6, "kind": crate::asks::OPENED, "node": 5, "call_id": "c2", "at": 5}],
+                    "next_before": null}),
+                _ => json!({"error": {"code": "store_failed", "message": "no"}}),
+            },
+            Some("relate") => {
+                heard.lock().unwrap().push(asked.clone());
+                json!({"relation": {}})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let open = flagged(&client, "calc.lead", |_| true).await.unwrap();
+        let calls: Vec<&str> = open["calc.lead"]
+            .iter()
+            .map(|(_, c, _)| c.as_str())
+            .collect();
+        assert_eq!(calls, ["c2", "c3"]);
+        let related = related.lock().unwrap();
+        assert_eq!(related.len(), 1);
+        assert_eq!(related[0]["lower"], crate::asks::FLAG);
+        assert_eq!(related[0]["at"], 9);
+        assert_eq!(related[0]["target"], json!({"node": 3, "call_id": "c1"}));
     }
 
     #[tokio::test]
