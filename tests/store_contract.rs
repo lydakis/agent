@@ -8755,7 +8755,7 @@ fn a_small_bot_is_deleted_in_one_piece_and_a_large_one_in_several() {
     assert_eq!(piece["done"], false, "{piece}");
     let mut pieces = 1;
     while piece["done"] != true {
-        piece = db.delete_bot_piece("Bob", id, 4).unwrap();
+        piece = db.delete_bot_piece("Bob", id, None, 4).unwrap();
         pieces += 1;
     }
     assert!(pieces >= 2, "{pieces}");
@@ -8804,7 +8804,7 @@ fn a_deletion_takes_its_switch_rows_a_page_at_a_time() {
     let (id, mut piece) = db.start_delete_bot("Bob", 4).unwrap();
     let mut pieces = 1;
     while piece["done"] != true {
-        piece = db.delete_bot_piece("Bob", id, 4).unwrap();
+        piece = db.delete_bot_piece("Bob", id, None, 4).unwrap();
         pieces += 1;
     }
     assert!(pieces >= 5, "{pieces}");
@@ -13502,7 +13502,10 @@ fn deletion_runs_in_pieces_refuses_work_and_resumes_after_interruption() {
             (taken.code.as_str(), taken.facts.unwrap()["bot_id"].as_i64()),
             ("bot_exists", Some(id))
         );
-        assert_eq!(db.delete_bot_piece("Bob", id, 16).unwrap()["done"], false);
+        assert_eq!(
+            db.delete_bot_piece("Bob", id, None, 16).unwrap()["done"],
+            false
+        );
     }
     // Reopening finishes the deletion; the branch keeps the shared prefix.
     {
@@ -13593,7 +13596,9 @@ fn stale_deletion_piece_cannot_remove_a_replacement_bot() {
     converse(&mut db, "Bob", 3);
     let history = stored(&mut db, "Bob");
     assert_eq!(
-        db.delete_bot_piece("Bob", original, 1).unwrap_err().code,
+        db.delete_bot_piece("Bob", original, None, 1)
+            .unwrap_err()
+            .code,
         "bot_not_found"
     );
     assert_eq!(db.inspect("Bob").unwrap().bot_id, replacement);
@@ -13631,7 +13636,7 @@ fn deletion_pieces_report_replay_gaps_until_the_bot_is_gone() {
                 .is_none()
         );
         assert_eq!(db.events("Other", 0, 256).unwrap(), other);
-        piece = db.delete_bot_piece("Bob", id, 4).unwrap();
+        piece = db.delete_bot_piece("Bob", id, None, 4).unwrap();
     }
     assert_eq!(db.events("Bob", 0, 256).unwrap_err().code, "bot_not_found");
 }
@@ -19602,7 +19607,7 @@ fn a_deleted_identity_is_gone_and_a_later_namesake_is_not() {
     let mut db = db();
     let (first, _) = db.create("Bob", Some("/synthetic"), binding()).unwrap();
     assert!(!db.gone("Bob", first.bot_id).unwrap());
-    while db.delete_bot_piece("Bob", first.bot_id, 4).unwrap()["done"] != true {}
+    while db.delete_bot_piece("Bob", first.bot_id, None, 4).unwrap()["done"] != true {}
     let (second, _) = db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let (alice, _) = db.create("Alice", Some("/synthetic"), binding()).unwrap();
     assert!(db.gone("Bob", first.bot_id).unwrap());
@@ -19626,7 +19631,7 @@ fn a_deleted_identity_is_gone_and_a_later_namesake_is_not() {
         ..binding()
     };
     let (kay, _) = db.create("Kay", Some("/synthetic"), keyed()).unwrap();
-    while db.delete_bot_piece("Kay", kay.bot_id, 4).unwrap()["done"] != true {}
+    while db.delete_bot_piece("Kay", kay.bot_id, None, 4).unwrap()["done"] != true {}
     let error = db.create("Kay", Some("/synthetic"), keyed()).unwrap_err();
     assert_eq!(error.code, "bot_deleted");
     assert_eq!(error.facts.unwrap()["bot_id"], kay.bot_id);
@@ -19965,6 +19970,74 @@ fn an_expiring_fork_is_due_once_idle_that_long_and_never_while_a_turn_runs() {
     assert_eq!(db.next_expiry(0).unwrap(), (None, false));
     assert!(db.expired(i64::MAX, 16).unwrap().is_empty());
     assert_eq!(db.inspect("Bob").unwrap().head, side.head);
+}
+
+#[test]
+fn an_expiry_leaves_a_copy_whose_turn_ended_after_it_was_found_due() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    converse(&mut db, "Bob", 1);
+    let (side, _) = db
+        .fork(
+            "Bob",
+            "Bob.side",
+            Fork {
+                expire_ms: Some(900_000),
+                ..Fork::default()
+            },
+        )
+        .unwrap();
+    // The sweep's clock finds it due at its time.
+    let due = side.expires_at.unwrap();
+    assert_eq!(
+        db.expired(due, 16).unwrap(),
+        vec![("Bob.side".to_owned(), side.bot_id)]
+    );
+    // Before its deletion runs, a turn ends a millisecond or more after the
+    // copy was made, which starts its time again.
+    let forked = due - 900_000;
+    while (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64)
+        <= forked
+    {}
+    let turn = db
+        .begin(
+            "Bob.side",
+            "q1",
+            "what are you doing?",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(turn, vec![assistant("fixing the cart")], &[], None)
+        .unwrap();
+    db.finish(turn, None).unwrap();
+    let again = db.inspect("Bob.side").unwrap().expires_at.unwrap();
+    assert!(again > due, "{again} not after {due}");
+    // The deletion the sweep started refuses it and leaves it whole.
+    let error = db
+        .delete_bot_piece("Bob.side", side.bot_id, Some(due), 4)
+        .unwrap_err();
+    assert_eq!(error.code, "not_expired");
+    assert_ne!(db.inspect("Bob.side").unwrap().status, "deleting");
+    let turns = db.turns("Bob.side", 0, None, 10, false).unwrap();
+    assert_eq!(turns["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(db.next_expiry(due).unwrap(), (Some(again), false));
+    // Once its new time runs out, it goes.
+    assert_eq!(
+        db.expired(again, 16).unwrap(),
+        vec![("Bob.side".to_owned(), side.bot_id)]
+    );
+    while db
+        .delete_bot_piece("Bob.side", side.bot_id, Some(again), 4)
+        .unwrap()["done"]
+        != true
+    {}
+    assert_eq!(db.inspect("Bob.side").unwrap_err().code, "bot_not_found");
 }
 
 #[test]
@@ -28421,7 +28494,7 @@ fn a_summary_that_lands_as_its_bot_is_deleted_is_refused() {
     );
     assert_eq!(installed.unwrap_err().code, "compaction_stale");
     while piece["done"] != true {
-        piece = db.delete_bot_piece("Bob", id, 4).unwrap();
+        piece = db.delete_bot_piece("Bob", id, None, 4).unwrap();
     }
     assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
 }
