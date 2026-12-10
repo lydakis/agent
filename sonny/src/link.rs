@@ -1264,7 +1264,7 @@ async fn serve(machine: String) -> Result<(), String> {
         LINE_BYTES,
         Some(heard.clone()),
     );
-    let mut told = Instant::now() - PING;
+    let mut told: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let why = loop {
         tokio::select! {
@@ -1274,8 +1274,8 @@ async fn serve(machine: String) -> Result<(), String> {
                     Some(Err(e)) => break format!("its SSH session ended: {e}"),
                     None => break "its SSH session ended".to_owned(),
                 };
-                if told.elapsed() >= Duration::from_secs(10) {
-                    told = Instant::now();
+                if crate::scheduler::due(told, Duration::from_secs(10)) {
+                    told = Some(Instant::now());
                     let _ = replace(&dir.join(format!("{machine}.seen")), &now_ms().to_string());
                 }
                 if let Some(hello) = said.get_mut("hello") {

@@ -1767,16 +1767,15 @@ async fn run_keeping(
     let yielder = (run.steps.clone())
         .filter(|steps| steps.yields() && !yielded)
         .map(|steps| {
-            let at = started
-                + script
-                    .yield_time_ms
-                    .map_or(YIELD_TIME, Duration::from_millis);
+            let wait = (script.yield_time_ms).map_or(YIELD_TIME, Duration::from_millis);
             let (said, pictures) = (Arc::clone(&run.said), Arc::clone(&run.pictures));
             let (clock, now) = (Arc::clone(&run.clock), Arc::clone(&run.yielding));
             let journal = journal.clone();
             Abort(tokio::spawn(async move {
                 tokio::select! {
-                    _ = tokio::time::sleep_until(at.into()) => {}
+                    // Tokio holds a time too far for an instant to hold
+                    // (macOS's ends sooner than Linux's) as far off.
+                    _ = tokio::time::sleep(wait.saturating_sub(started.elapsed())) => {}
                     _ = now.notified() => {}
                 }
                 let head = format!(
@@ -4356,6 +4355,34 @@ mod tests {
         });
         let (client, _events) = Client::connect(&socket).await.unwrap();
         (client, steps)
+    }
+
+    /// A yield time too far off for an instant to hold, as a model may
+    /// ask, waits as long as any other: the script runs to its end (it
+    /// panicked on macOS, whose instants end sooner than Linux's).
+    #[tokio::test]
+    async fn a_yield_time_past_any_instant_lets_the_script_end() {
+        let dir = scratch("far-yield");
+        let hub = hub(&dir).await;
+        let (client, _asked) = gate(&dir, Duration::ZERO, None).await;
+        let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+        let script = format!(
+            "// @exec: {{\"yield_time_ms\": {}}}\ntext(\"done\")",
+            u64::MAX
+        );
+        let said = run(
+            &hub,
+            Some(&dir),
+            "shop.lead",
+            &script,
+            Duration::from_secs(30),
+            Some(steps),
+        )
+        .await
+        .unwrap();
+        let said = said.as_str().unwrap();
+        assert!(said.starts_with("Script completed"), "{said}");
+        assert!(said.ends_with("Output:\ndone"), "{said}");
     }
 
     /// A call of the agent's own tool on another machine is put to its
