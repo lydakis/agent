@@ -36,6 +36,8 @@ pub enum Key {
     Open(String),
     /// Copy this text: the reports picked, one line of Markdown each.
     Copy(String),
+    /// Scroll a report's page one row: up (true) or down.
+    Scroll(bool),
 }
 
 /// A section of the page.
@@ -381,6 +383,7 @@ impl View {
                     Key::Stay
                 }
                 KeyCode::Enter | KeyCode::Right => Key::Open(self.reports[at].turn.clone()),
+                KeyCode::Up | KeyCode::Down => Key::Scroll(key.code == KeyCode::Up),
                 KeyCode::Char('y') => self.copy(vec![at]),
                 _ => Key::Stay,
             };
@@ -1024,6 +1027,9 @@ pub(crate) mod tests {
             press(&mut view, KeyCode::Right),
             Key::Open("shop.fix/40".into())
         );
+        // A long report's page scrolls by the arrows, as `/memory`'s do.
+        assert_eq!(press(&mut view, KeyCode::Down), Key::Scroll(false));
+        assert_eq!(press(&mut view, KeyCode::Up), Key::Scroll(true));
         // `←` goes back to the list, the pick where it was.
         assert!(!view.left_ends());
         press(&mut view, KeyCode::Left);

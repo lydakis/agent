@@ -19886,6 +19886,9 @@ impl App {
                         problems_view::Key::Close => self.close_pane(true),
                         problems_view::Key::Copy(text) => term::copy(&text),
                         problems_view::Key::Open(turn) => self.open_turn(&turn),
+                        problems_view::Key::Scroll(up) => {
+                            pane.screen.scroll(if up { 1 } else { -1 })
+                        }
                     },
                 }
                 return true;
