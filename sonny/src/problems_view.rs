@@ -59,8 +59,9 @@ type Read = Result<(Vec<Report>, Seen), String>;
 /// `/problems`, open.
 pub struct View {
     store: PathBuf,
-    /// The window's project, which `a` narrows the list to.
-    project: String,
+    /// The window's project, whose agents `a` narrows the list to: those
+    /// its glob takes, as `/background` and `/usage` count them.
+    scope: crate::background::Scope,
     /// Every project's reports, not only this one's: on at first.
     every: bool,
     /// When the first read was asked: the sign's clock counts from it.
@@ -94,18 +95,26 @@ pub struct View {
 
 impl View {
     /// Open on the reports beside `store`, read at once off the screen
-    /// thread, in the window of `project`; `wake` is called when a read
-    /// is done.
-    pub fn open(store: PathBuf, project: String, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let mut view = Self::empty(store, project, wake);
+    /// thread, in the window of `scope`; `wake` is called when a read is
+    /// done.
+    pub fn open(
+        store: PathBuf,
+        scope: crate::background::Scope,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let mut view = Self::empty(store, scope, wake);
         view.again();
         view
     }
 
-    fn empty(store: PathBuf, project: String, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    fn empty(
+        store: PathBuf,
+        scope: crate::background::Scope,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         Self {
             store,
-            project,
+            scope,
             every: true,
             asked: Instant::now(),
             read: None,
@@ -219,13 +228,19 @@ impl View {
         self.finding.as_ref().is_some_and(crate::find::Find::typed)
     }
 
-    /// Whether the report at `at` shows: of this project unless `a` widened
-    /// it, and saying what a find has typed.
+    /// Whether the report at `at` is of the projects shown: every one, or
+    /// this one's alone after `a`.
+    fn ours(&self, at: usize) -> bool {
+        self.every || crate::lookout::subs::matches(&self.scope.glob, &self.reports[at].agent)
+    }
+
+    /// Whether the report at `at` shows: [`Self::ours`], and saying what a
+    /// find has typed.
     fn says(&self, at: usize) -> bool {
-        let report = &self.reports[at];
-        if !self.every && crate::served::project_of(&report.agent) != self.project {
+        if !self.ours(at) {
             return false;
         }
+        let report = &self.reports[at];
         let Some(find) = self.finding.as_ref() else {
             return true;
         };
@@ -301,11 +316,7 @@ impl View {
     pub fn field(&self) -> Option<crate::find::Field> {
         let find = self.finding.as_ref().filter(|_| self.page.is_none())?;
         let left = self.shown(Section::New).len() + self.shown(Section::Earlier).len();
-        let of = (0..self.reports.len())
-            .filter(|at| {
-                self.every || crate::served::project_of(&self.reports[*at].agent) == self.project
-            })
-            .count();
+        let of = (0..self.reports.len()).filter(|at| self.ours(*at)).count();
         Some(crate::find::Field::rows(&find.query, left, of))
     }
 
@@ -546,18 +557,11 @@ impl View {
     fn head(&self) -> Line<'static> {
         let whose = match self.every {
             true => "every project".to_owned(),
-            false => self.project.clone(),
+            false => self.scope.project.clone(),
         };
         let mut head = vec![Span::raw(whose).bold()];
         let mut facts = Vec::new();
-        let ours = |rows: &[usize]| {
-            (rows.iter())
-                .filter(|at| {
-                    self.every
-                        || crate::served::project_of(&self.reports[**at].agent) == self.project
-                })
-                .count()
-        };
+        let ours = |rows: &[usize]| rows.iter().filter(|at| self.ours(**at)).count();
         let (new, earlier) = (ours(&self.new), ours(&self.earlier));
         if new > 0 {
             facts.push(format!("{new} new"));
@@ -833,9 +837,18 @@ pub(crate) mod tests {
         store
     }
 
+    /// A window's scope over `project`, as a lead's window makes it.
+    fn scope(project: &str) -> crate::background::Scope {
+        crate::background::Scope {
+            project: project.into(),
+            lead: format!("{project}.lead"),
+            glob: format!("{project}.*"),
+        }
+    }
+
     /// The view open on `store`, its first read in.
     pub fn opened(store: &Path) -> View {
-        let mut view = View::open(store.to_owned(), "shop".into(), Arc::new(|| {}));
+        let mut view = View::open(store.to_owned(), scope("shop"), Arc::new(|| {}));
         let at = Instant::now();
         while !view.drain() {
             assert!(at.elapsed().as_secs() < 5, "read");
@@ -1085,13 +1098,18 @@ pub(crate) mod tests {
         );
         // A project with none says so, and `a` widens it again.
         let mut none = opened(&store);
-        none.project = "calc".into();
+        none.scope = scope("calc");
         press(&mut none, KeyCode::Char('a'));
         assert_eq!(
             text(&none.card(60, NOW).lines),
             ["calc", "", "No problems reported in this project."]
         );
         assert_eq!(none.keys(), "ctrl+f find · a every project · esc close");
+        // A dotted project's own tasks are its, as its window's scope has them.
+        let mut dotted = opened(&self::store(&[("shop.web.page", WEB, 4, 1)], &[]));
+        dotted.scope = scope("shop.web");
+        press(&mut dotted, KeyCode::Char('a'));
+        assert_eq!(text(&dotted.card(60, NOW).lines)[0], "shop.web · 1 new");
     }
 
     #[test]
@@ -1233,7 +1251,7 @@ pub(crate) mod tests {
     #[test]
     fn a_read_that_works_after_one_that_failed_lays_the_sections_out() {
         let store = store(&three(), &[("shop.lead", "The gh sign-in is refused")]);
-        let mut view = View::empty(store.clone(), "shop".into(), Arc::new(|| {}));
+        let mut view = View::empty(store.clone(), scope("shop"), Arc::new(|| {}));
         view.landed(Err("busy".into()));
         assert_eq!(view.read, Some(Err("busy".into())));
         view.landed(crate::problems::read(&store));

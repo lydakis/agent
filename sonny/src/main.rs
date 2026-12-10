@@ -17902,7 +17902,7 @@ impl App {
         let woken = self.woken.clone();
         let view = problems_view::View::open(
             self.options.store.clone(),
-            self.scope().project,
+            self.scope(),
             Arc::new(move || woken.notify_one()),
         );
         self.watch = Some(Watch {
