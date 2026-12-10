@@ -33,7 +33,7 @@ use crate::{
     tools::{Choice, Declared, Outcome, Select, Sets, ToolList, ToolSet},
 };
 use bytes::Bytes;
-pub use relations::{Placed, RelatesTo};
+pub use relations::{Flag, Placed, RelatesTo};
 use rusqlite::{Connection, OptionalExtension, config::DbConfig, params};
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
@@ -4799,7 +4799,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 125;
+    pub const SCHEMA: i32 = 126;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5184,7 +5184,8 @@ impl Database {
             CREATE INDEX IF NOT EXISTS stepped_calls_turn ON stepped_calls(turn);
             CREATE TABLE IF NOT EXISTS relations(id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL,
                 kind TEXT NOT NULL, node INTEGER NOT NULL, call_id TEXT, at INTEGER, message INTEGER,
-                body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL);
+                body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL, flag TEXT,
+                raised INTEGER, applied INTEGER);
             CREATE INDEX IF NOT EXISTS relations_node ON relations(node);
             CREATE INDEX IF NOT EXISTS relations_at ON relations(at);
             CREATE INDEX IF NOT EXISTS relations_kind ON relations(bot_id,kind,id);
@@ -5192,6 +5193,13 @@ impl Database {
                 WHERE message IS NOT NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS relations_request ON relations(bot_id,request_id)
                 WHERE request_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS relations_flag ON relations(bot_id,id) WHERE flag IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS relations_applied ON relations(applied)
+                WHERE applied IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS flags(bot_id INTEGER NOT NULL, flag TEXT NOT NULL,
+                node INTEGER NOT NULL, call_id TEXT NOT NULL, relation INTEGER NOT NULL,
+                PRIMARY KEY(bot_id,flag,node,call_id)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS flags_flag ON flags(flag,relation,bot_id);
             CREATE TABLE IF NOT EXISTS forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,
                 node INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(bot_id,source))
                 WITHOUT ROWID;
@@ -8029,33 +8037,14 @@ impl Database {
             Some(entry(cursor, name, None, "created", data)),
         ))
     }
-    /// Is `node` on the path from `head` back to the root?
     /// Whether `head`'s history holds `node`, as written or as written
     /// again for a switch to the other family.
     fn history_holds(&self, head: Option<i64>, node: i64) -> Result<bool> {
-        if self.in_lineage(head, node)? {
-            return Ok(true);
-        }
-        let copies: Vec<i64> = self
-            .conn
-            .prepare_cached("SELECT node FROM translated WHERE source=?")?
-            .query_map([node], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for copy in copies {
-            if self.in_lineage(head, copy)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        history_holds(&self.conn, head, node)
     }
+    /// Is `node` on the path from `head` back to the root?
     fn in_lineage(&self, head: Option<i64>, node: i64) -> Result<bool> {
-        let Some(head) = head else {
-            return Ok(false);
-        };
-        let (Some(top), Some(below)) = (place(&self.conn, head)?, place(&self.conn, node)?) else {
-            return Ok(false);
-        };
-        Ok(ancestor(&self.conn, head, top.depth, below.depth)? == Some(node))
+        in_lineage(&self.conn, head, node)
     }
     /// The bounded model context for the bot's next request: the newest
     /// turns that fit `context_bytes` and `context_items`, starting at a turn
@@ -9390,6 +9379,11 @@ impl Database {
         ended: Option<AfterTurn>,
     ) -> Result<Value> {
         let bot = self.inspect(name)?;
+        // A summary that lands as the bot is deleted has no view to start:
+        // the deletion cleared it, and frees the nodes a summary would name.
+        if bot.status == "deleting" {
+            return fail_with("compaction_stale", "the bot is being deleted");
+        }
         if let Some(ended) = ended
             && (bot.compaction != ended.base || bot.summary_setup() != ended.setup)
         {
@@ -19400,7 +19394,7 @@ impl Database {
             )?;
             tx.prepare_cached("INSERT INTO checkpoints VALUES (?,?)")?
                 .execute(params![name, node])?;
-            relations::forked(&tx, id, parent.bot_id, node)?;
+            relations::forked(&tx, id, parent.bot_id, node, parent.head)?;
             // The newest compaction at or before the checkpoint, along the
             // source's version chain; ids grow along a lineage. After a
             // switch, one whose cut is not on the branch the bot's family
@@ -19954,6 +19948,10 @@ impl Database {
             )?;
             tx.execute(
                 "DELETE FROM forks WHERE bot_id=(SELECT id FROM bots WHERE name=?)",
+                [name],
+            )?;
+            tx.execute(
+                "DELETE FROM flags WHERE bot_id=(SELECT id FROM bots WHERE name=?)",
                 [name],
             )?;
         }
@@ -21032,7 +21030,8 @@ impl Database {
                     CASE WHEN r.id IS NULL THEN COALESCE(m.reasoning,b.reasoning)
                          ELSE COALESCE(r.reasoning,CASE WHEN r.bot_model IS NULL THEN b.reasoning
                             ELSE r.bot_reasoning END) END,
-                    COALESCE(r.workspace,m.workspace),rel.kind,rel.node,rel.call_id,rel.body{text}
+                    COALESCE(r.workspace,m.workspace),rel.kind,rel.node,rel.call_id,rel.body,
+                    rel.flag,rel.raised{text}
              FROM {MESSAGE_FROM} LEFT JOIN turns r ON r.id=m.turn {PREVIEW_NODE}
                 LEFT JOIN relations rel ON rel.message=m.id{text_node}
              WHERE {bots} AND m.id>?2 AND m.id<?3 {line}{kinds} ORDER BY m.id {order} LIMIT ?4"
@@ -21069,12 +21068,13 @@ impl Database {
                     node: r.get(at + 13)?,
                     call_id: r.get(at + 14)?,
                     body: r.get(at + 15)?,
+                    flag: relations::Flag::kept(r.get(at + 16)?, r.get(at + 17)?),
                 };
                 message["relates_to"] = to.echoed();
             }
             if words {
                 let budget = crate::output::MAX_EVENT / 2;
-                let mut text = r.get::<_, Option<String>>(at + 16)?.unwrap_or_default();
+                let mut text = r.get::<_, Option<String>>(at + 18)?.unwrap_or_default();
                 message["text"] = json!(text);
                 let mut size = crate::output::encoded_len(&message)? + 1;
                 // A message too large for any page on its own (its words
@@ -23906,7 +23906,9 @@ fn store_size(bytes: u64) -> String {
 /// takes no copy before steps that are all named here. Each step is named
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
-const ADDS_ONLY: &[i32] = &[110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125];
+const ADDS_ONLY: &[i32] = &[
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126,
+];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
 fn only_adds(from: i32) -> bool {
@@ -25678,7 +25680,68 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
             }
         }
     }
+    // 125 -> 126: a relation may raise or lower a flag on its entry, and
+    // each bot's flags raised now are kept. No relation raised one
+    // before. release/store_down.py takes it back.
+    if from < 126 {
+        migrate_flags(conn)?;
+    }
 
+    Ok(())
+}
+
+/// 125 -> 126: see [`migrate_since_73`].
+fn migrate_flags(conn: &Connection) -> Result<()> {
+    let has: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('relations') WHERE name='flag')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        conn.execute_batch(
+            "ALTER TABLE relations ADD COLUMN flag TEXT;
+             ALTER TABLE relations ADD COLUMN raised INTEGER;
+             ALTER TABLE relations ADD COLUMN applied INTEGER;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS relations_flag ON relations(bot_id,id) WHERE flag IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS relations_applied ON relations(applied)
+            WHERE applied IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS flags(bot_id INTEGER NOT NULL, flag TEXT NOT NULL,
+            node INTEGER NOT NULL, call_id TEXT NOT NULL, relation INTEGER NOT NULL,
+            PRIMARY KEY(bot_id,flag,node,call_id)) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS flags_flag ON flags(flag,relation,bot_id);",
+    )?;
+    // The flags relations raised and lowered, which an earlier way back
+    // kept beside the store, back on their relations, and each bot's
+    // raised again as its history holds them.
+    let Some(store) = conn.path().filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    let kept = match std::fs::read_to_string(format!("{store}.flags.jsonl")) {
+        Ok(kept) => kept,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::with("store_migration_flags", error.to_string())),
+    };
+    let mut put = conn.prepare("UPDATE relations SET flag=?2,raised=?3,applied=?4 WHERE id=?1")?;
+    for line in kept.lines().filter(|line| !line.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line)
+            .map_err(|e| Error::with("store_migration_flags", e.to_string()))?;
+        put.execute(params![
+            row["id"].as_i64(),
+            row["flag"].as_str(),
+            row["raised"].as_i64(),
+            row["applied"].as_i64()
+        ])?;
+    }
+    let bots: Vec<(i64, Option<i64>)> = conn
+        .prepare("SELECT id,head FROM bots")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (bot, head) in bots {
+        relations::refold(conn, bot, head)?;
+    }
     Ok(())
 }
 
@@ -27393,6 +27456,7 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         for moved in [
             "UPDATE relations SET at=?2 WHERE at=?1",
             "UPDATE relations SET node=?2 WHERE node=?1",
+            "UPDATE OR REPLACE flags SET node=?2 WHERE node=?1",
             "UPDATE translated SET source=?2 WHERE source=?1 AND node<>?2",
         ] {
             conn.prepare_cached(moved)?.execute(params![id, heir])?;
@@ -27408,6 +27472,7 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         "DELETE FROM cut_replies WHERE node=?",
         "DELETE FROM relations WHERE at=?",
         "DELETE FROM relations WHERE node=?",
+        "DELETE FROM flags WHERE node=?",
         "DELETE FROM openings WHERE node=?",
         "DELETE FROM senders WHERE node=?",
         "DELETE FROM translated WHERE node=?",
@@ -27529,6 +27594,32 @@ struct Place {
     depth: i64,
     skip: Option<i64>,
     start: Option<i64>,
+}
+/// [`Database::history_holds`].
+fn history_holds(conn: &Connection, head: Option<i64>, node: i64) -> Result<bool> {
+    if in_lineage(conn, head, node)? {
+        return Ok(true);
+    }
+    let copies: Vec<i64> = conn
+        .prepare_cached("SELECT node FROM translated WHERE source=?")?
+        .query_map([node], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for copy in copies {
+        if in_lineage(conn, head, copy)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// [`Database::in_lineage`].
+fn in_lineage(conn: &Connection, head: Option<i64>, node: i64) -> Result<bool> {
+    let Some(head) = head else {
+        return Ok(false);
+    };
+    let (Some(top), Some(below)) = (place(conn, head)?, place(conn, node)?) else {
+        return Ok(false);
+    };
+    Ok(ancestor(conn, head, top.depth, below.depth)? == Some(node))
 }
 fn place(conn: &Connection, node: i64) -> Result<Option<Place>> {
     Ok(conn

@@ -273,16 +273,17 @@ pub fn read() -> Option<Read> {
 /// unit it has no file of too (`LoadState=not-found`), so a failed exit
 /// is only ever a manager it could not reach.
 fn systemd_read(systemctl: &Path, runtime: &Path, label: &str) -> Option<Read> {
-    let out = std::process::Command::new(systemctl)
-        .arg("--user")
-        .args([
-            "show",
-            &format!("{label}.service"),
-            "--property=LoadState,ActiveState,SubState,Result,NRestarts",
-        ])
-        .env("XDG_RUNTIME_DIR", runtime)
-        .stdin(std::process::Stdio::null())
-        .output();
+    let out = agent_client::process::output(
+        std::process::Command::new(systemctl)
+            .arg("--user")
+            .args([
+                "show",
+                &format!("{label}.service"),
+                "--property=LoadState,ActiveState,SubState,Result,NRestarts",
+            ])
+            .env("XDG_RUNTIME_DIR", runtime)
+            .stdin(std::process::Stdio::null()),
+    );
     match out {
         Ok(out) if out.status.success() => {
             systemd_state(&String::from_utf8_lossy(&out.stdout)).map(Read::NotRunning)
@@ -298,10 +299,11 @@ fn systemd_read(systemctl: &Path, runtime: &Path, label: &str) -> Option<Read> {
 /// without the job is a job not loaded, which does not run.
 fn launchd_read(launchctl: &Path, domain: &str, label: &str) -> Option<Read> {
     let print = |target: &str| {
-        std::process::Command::new(launchctl)
-            .args(["print", target])
-            .stdin(std::process::Stdio::null())
-            .output()
+        agent_client::process::output(
+            std::process::Command::new(launchctl)
+                .args(["print", target])
+                .stdin(std::process::Stdio::null()),
+        )
     };
     match print(&format!("{domain}/{label}")) {
         Ok(out) if out.status.success() => {
@@ -438,13 +440,14 @@ impl UserManager {
     }
     /// `systemctl --user ARGS`, also fine when it exits with one of `fine`.
     pub(crate) fn run_allowing(&self, args: &[&str], fine: &[i32]) -> Result<(), String> {
-        let out = std::process::Command::new(systemctl())
-            .arg("--user")
-            .args(args)
-            .env("XDG_RUNTIME_DIR", &self.runtime)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("systemctl: {e}"))?;
+        let out = agent_client::process::output(
+            std::process::Command::new(systemctl())
+                .arg("--user")
+                .args(args)
+                .env("XDG_RUNTIME_DIR", &self.runtime)
+                .stdin(std::process::Stdio::null()),
+        )
+        .map_err(|e| format!("systemctl: {e}"))?;
         match out.status.success() || out.status.code().is_some_and(|c| fine.contains(&c)) {
             true => Ok(()),
             false => Err(format!(
@@ -467,11 +470,12 @@ fn launchctl(args: &[&str]) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("automations_unsupported: launchd is macOS's".into());
     }
-    let out = std::process::Command::new("/bin/launchctl")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("launchctl: {e}"))?;
+    let out = agent_client::process::output(
+        std::process::Command::new("/bin/launchctl")
+            .args(args)
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("launchctl: {e}"))?;
     match out.status.success() {
         true => Ok(()),
         false => Err(format!(
@@ -1358,14 +1362,15 @@ fn asked(places: &Places, name: &str) -> bool {
 
 /// Sonny itself with `args`, reaped with the fires.
 fn run_own(me: &Path, args: &[&str]) -> Option<libc::pid_t> {
-    std::process::Command::new(me)
-        .args(args)
-        .current_dir("/")
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| eprintln!("{}", trigger::error_json(&format!("{}: {e}", me.display()))))
-        .ok()
-        .map(|child| child.id() as libc::pid_t)
+    agent_client::process::spawn(
+        std::process::Command::new(me)
+            .args(args)
+            .current_dir("/")
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| eprintln!("{}", trigger::error_json(&format!("{}: {e}", me.display()))))
+    .ok()
+    .map(|child| child.id() as libc::pid_t)
 }
 
 /// `wait` run on a thread of its own, for a wait on another process (a
@@ -1435,7 +1440,8 @@ fn spawn(places: &Places, name: &str, job: &Job) -> Result<Option<libc::pid_t>, 
             Ok(())
         });
     }
-    let child = command.spawn().map_err(|e| format!("{program}: {e}"))?;
+    let child =
+        agent_client::process::spawn(&mut command).map_err(|e| format!("{program}: {e}"))?;
     // The fire's copy keeps the lock; it is reaped with waitpid.
     Ok(Some(child.id() as libc::pid_t))
 }
@@ -2111,15 +2117,14 @@ mod tests {
     fn the_next_time_agrees_across_the_nights_the_clock_changes() {
         if std::env::var_os("AGENT_TEST_DST").is_none() {
             let me = std::env::current_exe().unwrap();
-            let out = std::process::Command::new(me)
+            let out = agent_client::process::output(std::process::Command::new(me)
                 .args([
                     "--exact",
                     "scheduler::tests::the_next_time_agrees_across_the_nights_the_clock_changes",
                     "--nocapture",
                 ])
                 .env("AGENT_TEST_DST", "1")
-                .env("TZ", "America/New_York")
-                .output()
+                .env("TZ", "America/New_York"))
                 .unwrap();
             assert!(
                 out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
@@ -2694,11 +2699,10 @@ mod tests {
     fn the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute() {
         if std::env::var_os("AGENT_TEST_DST").is_none() {
             let me = std::env::current_exe().unwrap();
-            let out = std::process::Command::new(me)
+            let out = agent_client::process::output(std::process::Command::new(me)
                 .args(["--exact", "scheduler::tests::the_hour_the_clock_repeats_comes_once_for_a_set_time_and_twice_for_every_minute", "--nocapture"])
                 .env("AGENT_TEST_DST", "1")
-                .env("TZ", "America/New_York")
-                .output()
+                .env("TZ", "America/New_York"))
                 .unwrap();
             assert!(
                 out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
@@ -2946,6 +2950,86 @@ mod tests {
         f.next = Some(120);
         assert!(came("t", &mut f, true, 130, &mut kept));
         assert_eq!(kept["t"].1, 130);
+    }
+
+    #[test]
+    fn a_fire_that_asks_to_run_again_is_started_again_once_also_after_a_restart() {
+        let root = std::env::temp_dir().join(format!("sonny-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let places = Places::under(&root);
+        // Its time came at 90, and its fire started: the time is kept.
+        let mut schedule = Schedule {
+            followed: [("t".to_owned(), followed(false, Some(1), 0))].into(),
+            ..Schedule::default()
+        };
+        let at = std::time::Instant::now();
+        schedule.file("t", at);
+        let mut fleet = Fleet::new();
+        let mut kept = Kept::default();
+        let starts = std::cell::RefCell::new(Vec::new());
+        let mut spawn = |name: &str, _: &Job| {
+            starts.borrow_mut().push(name.to_owned());
+            Ok::<_, String>(Some(starts.borrow().len() as libc::pid_t))
+        };
+        let none = std::collections::HashSet::new();
+        let mut look = |name: &str| asked(&places, name);
+        schedule.pass(
+            &mut fleet,
+            90,
+            at,
+            false,
+            false,
+            &none,
+            &[],
+            &mut look,
+            &mut kept,
+            &mut spawn,
+        );
+        assert_eq!(starts.borrow().len(), 1);
+        // It met a daemon newer than it, and left its ask to run again.
+        std::fs::create_dir_all(places.asks("t")).unwrap();
+        std::fs::write(places.asks("t").join("again.wake.90.1.0"), "").unwrap();
+        // Its end: started again, for that ask, and its time not again.
+        assert_eq!(fleet.ended(1).as_deref(), Some("t"));
+        let ended: std::collections::HashSet<String> = ["t".to_owned()].into();
+        let later = at + AGAIN_AFTER;
+        let mut look = |name: &str| asked(&places, name);
+        schedule.pass(
+            &mut fleet,
+            91,
+            later,
+            false,
+            false,
+            &ended,
+            &[],
+            &mut look,
+            &mut kept,
+            &mut spawn,
+        );
+        assert_eq!(starts.borrow().len(), 2);
+        // A scheduler run again as the new Sonny before that fire ended:
+        // its first look finds the ask, its time kept, and starts it once.
+        let mut schedule = Schedule {
+            followed: [("t".to_owned(), followed(false, Some(1), 90))].into(),
+            ..Schedule::default()
+        };
+        schedule.file("t", later);
+        let mut fleet = Fleet::new();
+        let mut look = |name: &str| asked(&places, name);
+        schedule.pass(
+            &mut fleet,
+            91,
+            later,
+            false,
+            true,
+            &none,
+            &[],
+            &mut look,
+            &mut kept,
+            &mut spawn,
+        );
+        assert_eq!(*starts.borrow(), ["t", "t", "t"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

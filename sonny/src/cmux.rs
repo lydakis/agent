@@ -177,22 +177,27 @@ impl Resume {
     /// `Sonny: NAME`.
     fn set(&self, bot: &str, cwd: &Path, resume: &[String]) -> bool {
         let short = bot.split_once('.').map_or(bot, |(_, name)| name);
-        self.cli()
-            .args(["surface", "resume", "set", "--surface", &self.surface])
-            .args(["--name", &format!("Sonny: {short}")])
-            .args(["--kind", "sonny", "--source", "sonny", "--cwd"])
-            .arg(cwd)
-            .arg("--")
-            .args(resume)
-            .status()
-            .is_ok_and(|status| status.success())
+        agent_client::process::status(
+            self.cli()
+                .args(["surface", "resume", "set", "--surface", &self.surface])
+                .args(["--name", &format!("Sonny: {short}")])
+                .args(["--kind", "sonny", "--source", "sonny", "--cwd"])
+                .arg(cwd)
+                .arg("--")
+                .args(resume),
+        )
+        .is_ok_and(|status| status.success())
     }
 
     fn clear(&self) -> bool {
-        self.cli()
-            .args(["surface", "resume", "clear", "--surface", &self.surface])
-            .status()
-            .is_ok_and(|status| status.success())
+        agent_client::process::status(self.cli().args([
+            "surface",
+            "resume",
+            "clear",
+            "--surface",
+            &self.surface,
+        ]))
+        .is_ok_and(|status| status.success())
     }
 }
 

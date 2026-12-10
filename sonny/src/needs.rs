@@ -172,7 +172,7 @@ pub(crate) async fn in_line_of(
 pub type Settled = Vec<(i64, String, crate::asks::State)>;
 
 /// The asks a bot's relations hold open: node, call and turn.
-type Asked = Vec<(i64, String, i64)>;
+pub(crate) type Asked = Vec<(i64, String, i64)>;
 
 /// The kinds of relation that say where an ask stands: put, answered or
 /// closed.
@@ -237,20 +237,14 @@ impl Opened {
 const FIXED: std::hash::BuildHasherDefault<std::hash::DefaultHasher> =
     std::hash::BuildHasherDefault::new();
 
-/// The relations of [`ASKED`] the histories of the bots `bot` names hold,
-/// a name or a GLOB pattern, folded by the bot that holds each, of those
-/// `wanted` keeps; for one name, with where each settled ask stands. None
-/// unless every page came back.
-async fn opened(
-    client: &Client,
-    bot: &str,
-    wanted: impl Fn(&str) -> bool,
-) -> Option<HashMap<String, Opened>> {
+/// The relations of [`ASKED`] the histories of the bots `bot` names, a
+/// name or a GLOB pattern, hold, folded by bot. None unless every page
+/// came back.
+async fn opened(client: &Client, bot: &str) -> Option<HashMap<String, Opened>> {
     let mut by_bot: HashMap<String, Opened> = HashMap::new();
     let mut before = Value::Null;
     // A pattern's page may look at more, as many bots' relations are read.
-    let pattern = bot.contains(['*', '?', '[']);
-    let limit = match pattern {
+    let limit = match bot.contains(['*', '?', '[']) {
         true => 1024,
         false => 256,
     };
@@ -264,14 +258,7 @@ async fn opened(
             .ok()?;
         for relation in page["relations"].as_array().into_iter().flatten() {
             let of = relation["bot"].as_str().unwrap_or(bot);
-            if !wanted(of) {
-                continue;
-            }
-            let opened = by_bot.entry(of.to_owned()).or_insert_with(|| Opened {
-                states: (!pattern).then(HashMap::new),
-                ..Opened::default()
-            });
-            opened.take(relation);
+            (by_bot.entry(of.to_owned()).or_default()).take(relation);
         }
         before = page["next_before"].clone();
         if before.is_null() {
@@ -280,35 +267,135 @@ async fn opened(
     }
 }
 
-/// `bot`'s questions open, oldest first, and the answers in its line to
-/// them: what its relations say of its asks, each question read whole at
-/// the call that put it, however far back. None unless every read it
-/// needed came back whole.
-pub async fn scan(client: &Client, bot: &str) -> Option<Read> {
-    scan_whole(client, bot).await.map(|(read, _)| read)
+/// The asks the relations of the bots `bot` names, a name or a GLOB
+/// pattern, hold open, by bot, each by node and call: what
+/// [`crate::asks::raise_open`] flags open once a store, as no relation
+/// raised a flag before.
+pub async fn open_by_relations(
+    client: &Client,
+    bot: &str,
+) -> Option<HashMap<String, HashSet<(i64, String)>>> {
+    let opened = opened(client, bot).await?;
+    Some(
+        (opened.into_iter())
+            .map(|(of, opened)| {
+                let open = opened.open().into_iter();
+                (of, open.map(|(node, call, _)| (node, call)).collect())
+            })
+            .collect(),
+    )
 }
 
-/// [`scan`], with where each ask its relations settle stands, by the node
-/// and call they name: what a window that drew those cards before holds
-/// them as.
-pub async fn scan_whole(client: &Client, bot: &str) -> Option<(Read, Settled)> {
-    let mut opened = (opened(client, bot, |_| true).await?)
+/// The asks flagged open ([`crate::asks::FLAG`]) in the histories of the
+/// bots `bot` names, a name or a GLOB pattern, by bot, of those `wanted`
+/// keeps: each by its node, call and turn, oldest first. What is open
+/// now is read, never every ask there was. None unless every page came.
+pub(crate) async fn flagged(
+    client: &Client,
+    bot: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Option<HashMap<String, Asked>> {
+    let mut by_bot: HashMap<String, Asked> = HashMap::new();
+    let mut after = Value::Null;
+    loop {
+        let page = client
+            .request(
+                "flagged",
+                json!({"bot": bot, "flag": crate::asks::FLAG, "after": after, "limit": 1024}),
+            )
+            .await
+            .ok()?;
+        for flagged in page["flagged"].as_array().into_iter().flatten() {
+            let of = flagged["bot"].as_str().unwrap_or(bot);
+            let (Some(node), Some(call), Some(turn)) = (
+                flagged["node"].as_i64(),
+                flagged["call_id"].as_str(),
+                flagged["relation"]["by"]["from"]["turn"].as_i64(),
+            ) else {
+                continue;
+            };
+            if wanted(of) {
+                (by_bot.entry(of.to_owned()).or_default()).push((node, call.to_owned(), turn));
+            }
+        }
+        after = page["next_after"].clone();
+        if after.is_null() {
+            break;
+        }
+    }
+    for open in by_bot.values_mut() {
+        open.sort_unstable();
+    }
+    Some(by_bot)
+}
+
+/// `bot`'s questions open, oldest first, and the answers in its line to
+/// them: those flagged open, each question read whole at the call that
+/// put it, however far back. None unless every read it needed came back
+/// whole.
+pub async fn scan(client: &Client, bot: &str) -> Option<Read> {
+    scan_whole(client, bot, &[]).await.map(|(read, _)| read)
+}
+
+/// [`scan`], with where each of the asks `held` stands that is open no
+/// longer: those a window drew open before, each by its id and, read
+/// where it was asked, its call's node; read at their calls' relations.
+pub async fn scan_whole(
+    client: &Client,
+    bot: &str,
+    held: &[(String, Option<i64>)],
+) -> Option<(Read, Settled)> {
+    let open = (flagged(client, bot, |of| of == bot).await?)
         .remove(bot)
         .unwrap_or_default();
-    let asks = asks_at(client, bot, opened.open()).await?;
+    let ids: HashSet<String> = (open.iter())
+        .map(|(_, call, turn)| crate::asks::id(*turn, call))
+        .collect();
+    let mut settled = Settled::new();
+    for (asked, node) in held.iter().filter(|(asked, _)| !ids.contains(asked)) {
+        let Some((_, call)) = crate::asks::named(asked) else {
+            continue;
+        };
+        let node = match node.filter(|_| !call.contains('/')) {
+            Some(node) => node,
+            None => match crate::asks::call_node(client, bot, asked).await {
+                Some(node) => node,
+                None => continue,
+            },
+        };
+        let mut opened = Opened {
+            states: Some(HashMap::new()),
+            ..Opened::default()
+        };
+        let mut before = Value::Null;
+        loop {
+            let asked = json!({"bot": bot, "kinds": ASKED, "node": node, "before": before,
+                "limit": 256});
+            let page = client.request("relations", asked).await.ok()?;
+            for relation in page["relations"].as_array().into_iter().flatten() {
+                opened.take(relation);
+            }
+            before = page["next_before"].clone();
+            if before.is_null() {
+                break;
+            }
+        }
+        let key = (node, call.to_owned());
+        if let Some(state) = opened.states.and_then(|mut states| states.remove(&key)) {
+            settled.push((node, key.1, state));
+        }
+    }
+    let asks = asks_at(client, bot, open).await?;
     let in_line = in_line_of(client, bot, &asks).await?;
     let read = Read {
         seen: Seen { asks },
         in_line: Some(in_line),
     };
-    let settled = (opened.states.take().into_iter().flatten())
-        .map(|((node, call), state)| (node, call, state))
-        .collect();
     Some((read, settled))
 }
 
 /// [`scan`] of every bot `pattern` names that `wanted` keeps, at once: one
-/// paged read of their relations, the questions of those with any open
+/// paged read of what is flagged open, the questions of those with any
 /// read together, and one read of their lines. Those with none open are
 /// left out; one whose questions could not be read whole is none.
 pub async fn scan_all(
@@ -316,11 +403,7 @@ pub async fn scan_all(
     pattern: &str,
     wanted: impl Fn(&str) -> bool,
 ) -> Option<HashMap<String, Option<Read>>> {
-    let open: Vec<(String, Asked)> = (opened(client, pattern, wanted).await?)
-        .into_iter()
-        .map(|(bot, opened)| (bot, opened.open()))
-        .filter(|(_, open)| !open.is_empty())
-        .collect();
+    let open = flagged(client, pattern, wanted).await?;
     if open.is_empty() {
         return Some(HashMap::new());
     }
@@ -351,13 +434,78 @@ pub async fn scan_all(
     Some(by_bot)
 }
 
+/// For a stand-in daemon that lists relations: its answer to a `flagged`
+/// read of what [`crate::asks::FLAG`] marks open, unless `answer` lists
+/// flags itself, the relations of [`ASKED`] it lists folded as the
+/// daemon's flags keep them; any other request answered as `answer` does.
+#[cfg(test)]
+pub fn flags_of_relations(asked: &Value, answer: &dyn Fn(&Value) -> Value) -> Value {
+    if asked["op"] != "flagged" {
+        return answer(asked);
+    }
+    let listed = answer(asked);
+    if listed.get("flagged").is_some() {
+        return listed;
+    }
+    let bot = asked["bot"].as_str().unwrap_or_default();
+    let mut by_bot: BTreeMap<String, Opened> = BTreeMap::new();
+    let mut before = Value::Null;
+    for _ in 0..64 {
+        let page = answer(&json!({"op": "relations", "id": asked["id"], "bot": bot,
+            "kinds": ASKED, "before": before, "limit": 256}));
+        if page.get("error").is_some() {
+            return page;
+        }
+        for relation in page["relations"].as_array().into_iter().flatten() {
+            let of = relation["bot"].as_str().unwrap_or(bot).to_owned();
+            by_bot.entry(of).or_default().take(relation);
+        }
+        before = page["next_before"].clone();
+        if before.is_null() {
+            break;
+        }
+    }
+    let flagged: Vec<Value> = (by_bot.into_iter())
+        .flat_map(|(of, opened)| {
+            (opened.open().into_iter()).map(move |(node, call, turn)| {
+                json!({"bot": of, "node": node, "call_id": call,
+                    "relation": {"kind": crate::asks::OPENED, "node": node, "call_id": call,
+                        "at": node, "by": {"from": {"bot": of, "turn": turn}},
+                        "raise": crate::asks::FLAG}})
+            })
+        })
+        .collect();
+    json!({"flagged": flagged, "next_after": null})
+}
+
 /// The questions `bot`'s calls `open` put (node, call and turn, oldest
 /// first), each whole, as its card shows it, with what Sonny took it as:
 /// read at the call's entry, or for a script's step among the steps kept
 /// with its call; its result read after it. A call that put no question
 /// is passed by.
 async fn asks_at(client: &Client, bot: &str, open: Asked) -> Option<Vec<crate::asks::Ask>> {
-    let mut nodes: Vec<i64> = (open.iter())
+    // What this process read whole before is read no more: an ask's call
+    // and its result do not change once both are there. Those of the bot
+    // no longer open go.
+    let store = client.identity().map(str::to_owned);
+    let known: HashMap<(i64, String), crate::asks::Ask> = match &store {
+        Some(store) => {
+            let mut kept = READ
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let of = kept.entry((store.clone(), bot.to_owned())).or_default();
+            of.retain(|(node, call), _| {
+                (open.iter()).any(|(at, asked, _)| (at, asked) == (node, call))
+            });
+            of.clone()
+        }
+        None => HashMap::new(),
+    };
+    let unread: Asked = (open.iter())
+        .filter(|(node, call, _)| !known.contains_key(&(*node, call.clone())))
+        .cloned()
+        .collect();
+    let mut nodes: Vec<i64> = (unread.iter())
         .filter(|(_, call, _)| !call.contains('/'))
         .map(|(node, _, _)| *node)
         .collect();
@@ -382,15 +530,44 @@ async fn asks_at(client: &Client, bot: &str, open: Asked) -> Option<Vec<crate::a
             }
         }
     }
-    let read = together((open.into_iter()).map(|(node, call, turn)| {
+    let read = together((unread.into_iter()).map(|(node, call, turn)| {
         let entry = entries.get(&node);
-        async move { ask_at(client, bot, entry, node, &call, turn).await }
+        async move {
+            let ask = ask_at(client, bot, entry, node, &call, turn).await;
+            ((node, call), ask)
+        }
     }))
     .await;
-    read.into_iter()
-        .collect::<Option<Vec<_>>>()
-        .map(|asks| asks.into_iter().flatten().collect())
+    let mut read: HashMap<(i64, String), Option<(crate::asks::Ask, bool)>> = (read.into_iter())
+        .map(|(key, ask)| Some((key, ask?)))
+        .collect::<Option<_>>()?;
+    if let Some(store) = store {
+        let mut kept = READ
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let of = kept.entry((store, bot.to_owned())).or_default();
+        for (key, ask) in &read {
+            if let Some((ask, true)) = ask {
+                of.insert(key.clone(), ask.clone());
+            }
+        }
+    }
+    Some(
+        (open.into_iter())
+            .filter_map(|(node, call, _)| {
+                let key = (node, call);
+                (known.get(&key).cloned()).or_else(|| Some(read.remove(&key)??.0))
+            })
+            .collect(),
+    )
 }
+
+/// The asks [`asks_at`] read whole with their result, by store file and
+/// bot, each by node and call: kept for the process, as they no longer
+/// change.
+type Kept = HashMap<(String, String), HashMap<(i64, String), crate::asks::Ask>>;
+static READ: std::sync::LazyLock<std::sync::Mutex<Kept>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The question call `call` of `turn` put at `node` ([`asks_at`]): with
 /// `entry`, the node's own, for a call the model made. None when a read
@@ -402,7 +579,7 @@ async fn ask_at(
     node: i64,
     call: &str,
     turn: i64,
-) -> Option<Option<crate::asks::Ask>> {
+) -> Option<Option<(crate::asks::Ask, bool)>> {
     let is_call = |item: &Value| item["type"] == "function_call" && item["call_id"] == call;
     let (made, result, at) = match call.split_once('/') {
         // A script's step, kept with the script's call at its result, its
@@ -451,8 +628,8 @@ async fn ask_at(
         .and_then(|arguments| crate::asks::call(&crate::asks::id(turn, call), &arguments))
         .map(|ask| crate::asks::Ask { node: at, ..ask });
     Some(ask.map(|ask| match result {
-        Some(said) => crate::asks::settled(ask, &said),
-        None => ask,
+        Some(said) => (crate::asks::settled(ask, &said), true),
+        None => (ask, false),
     }))
 }
 
@@ -1511,7 +1688,7 @@ mod tests {
                     let nodes: Vec<(i64, i64, Value)> = (history.iter().enumerate())
                         .map(|(at, (turn, item))| (at as i64 + 1, *turn, item.clone()))
                         .collect();
-                    crate::tests::history_read(&nodes, asked).unwrap()
+                    crate::tests::history_read(&nodes, asked).unwrap_or_default()
                 }
                 None => json!({}),
             }
@@ -1645,7 +1822,7 @@ mod tests {
                 let (node, _, item) = (history.iter()).find(|(node, ..)| first == node).unwrap();
                 json!({"items": [{"node": node, "item": item, "stepped": ["s1"]}]})
             }
-            _ => crate::tests::history_read(&history, asked).unwrap(),
+            _ => crate::tests::history_read(&history, asked).unwrap_or_default(),
         })
         .await;
         let read = scan(&client, "p.lead.fork").await.unwrap();
@@ -1705,7 +1882,7 @@ mod tests {
                 nodes.reverse();
                 json!({"nodes": nodes, "next_from": null})
             }
-            _ => crate::tests::history_read(&history, asked).unwrap(),
+            _ => crate::tests::history_read(&history, asked).unwrap_or_default(),
         })
         .await;
         let read = scan(&client, "p.lead").await.unwrap();

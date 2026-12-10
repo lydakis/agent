@@ -194,13 +194,14 @@ fn url(package: &str, version: &str) -> String {
 
 /// Fetch `url` to `to`.
 fn download(url: &str, to: &Path) -> Result<(), String> {
-    let fetched = std::process::Command::new("curl")
-        .args(["-fsSL", "-o"])
-        .arg(to)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("curl: {e}"))?;
+    let fetched = agent_client::process::status(
+        std::process::Command::new("curl")
+            .args(["-fsSL", "-o"])
+            .arg(to)
+            .arg(url)
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("curl: {e}"))?;
     match fetched.success() {
         true => Ok(()),
         false => Err(format!("could not download {url}")),
@@ -239,15 +240,16 @@ fn fetched(package: &str, integrity: &str, fetch: Fetch, into: &Path) -> Result<
             "{package}'s tarball does not match the integrity Sonny pins"
         ));
     }
-    let unpacked = std::process::Command::new("tar")
-        .arg("-xzf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(into)
-        .arg("package")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("tar: {e}"))?;
+    let unpacked = agent_client::process::status(
+        std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(into)
+            .arg("package")
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("tar: {e}"))?;
     match unpacked.success() {
         true => Ok(into.join("package")),
         false => Err(format!("{package}'s tarball does not unpack")),
@@ -365,14 +367,15 @@ mod tests {
             std::fs::write(file, text).unwrap();
         }
         let archive = root.join("package.tgz");
-        let made = std::process::Command::new("tar")
-            .arg("-czf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(root.join("made"))
-            .arg("package")
-            .status()
-            .unwrap();
+        let made = agent_client::process::status(
+            std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(root.join("made"))
+                .arg("package"),
+        )
+        .unwrap();
         assert!(made.success());
         let sum = integrity(&archive).unwrap();
         (archive, sum)
@@ -605,22 +608,24 @@ mod tests {
             if let Err(error) = install(&programs, pin, &fetch) {
                 panic!("{} {} on {}: {error}", pin.name, pin.version, platform());
             }
-            let ran = std::process::Command::new(at(&programs, pin.name))
-                .arg("--version")
-                .stdin(std::process::Stdio::null())
-                .output()
-                .unwrap();
+            let ran = agent_client::process::output(
+                std::process::Command::new(at(&programs, pin.name))
+                    .arg("--version")
+                    .stdin(std::process::Stdio::null()),
+            )
+            .unwrap();
             // agent-browser serves its skills from those installed beside
             // it: the one Sonny installs, and the guide it points to.
             if pin.name == "agent-browser" {
                 for skill in ["agent-browser", "core"] {
-                    let served = std::process::Command::new(at(&programs, pin.name))
-                        .args(["skills", "get", skill])
-                        .env_remove("AGENT_BROWSER_SKILLS_DIR")
-                        .env("HOME", programs.join("no-home"))
-                        .stdin(std::process::Stdio::null())
-                        .output()
-                        .unwrap();
+                    let served = agent_client::process::output(
+                        std::process::Command::new(at(&programs, pin.name))
+                            .args(["skills", "get", skill])
+                            .env_remove("AGENT_BROWSER_SKILLS_DIR")
+                            .env("HOME", programs.join("no-home"))
+                            .stdin(std::process::Stdio::null()),
+                    )
+                    .unwrap();
                     let text = String::from_utf8_lossy(&served.stdout);
                     assert!(
                         text.starts_with("---\n"),

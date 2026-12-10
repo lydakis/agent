@@ -710,7 +710,7 @@ async fn resolve(cli: &Cli) -> Result<Keys> {
             false => command.env(name, value),
         };
     }
-    let output = tokio::time::timeout_at(deadline, command.output())
+    let output = tokio::time::timeout_at(deadline, crate::process::output_tokio(&mut command))
         .await
         .map_err(|_| unavailable("aws configure export-credentials timed out".into()))?
         .map_err(|error| {
@@ -752,7 +752,7 @@ async fn version(aws: &str, deadline: tokio::time::Instant) -> Option<String> {
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout_at(deadline, command.output())
+    let output = tokio::time::timeout_at(deadline, crate::process::output_tokio(&mut command))
         .await
         .ok()?
         .ok()?;
@@ -1252,12 +1252,13 @@ echo '{{"Version":1,"AccessKeyId":"LATE","SecretAccessKey":"S"}}'"#,
     #[cfg(unix)]
     fn script(path: &std::path::Path, text: &str) {
         use std::io::Write;
-        let mut sh = std::process::Command::new("sh")
-            .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
-            .arg(path)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut sh = crate::process::spawn(
+            std::process::Command::new("sh")
+                .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+                .arg(path)
+                .stdin(std::process::Stdio::piped()),
+        )
+        .unwrap();
         sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
         assert!(sh.wait().unwrap().success());
     }

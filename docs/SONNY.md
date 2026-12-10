@@ -2018,7 +2018,11 @@ The host's agents see each linked machine by name:
     `Cookies` over the kept profile's own, so signing in again in their
     own Chrome reaches the shared browser at its next start, even after a
     sign-in page there left a newer signed-out cookie, and a sign-in made
-    only in it stays. This turns off a protection Chrome
+    only in it stays. Once the person's Chrome adds or changes cookies
+    after that Chrome started for the site an agent last opened in it
+    (read by site and time, never a cookie's value), that agent's next call
+    names the site, once a site, and says the change arrives when every
+    agent's tab in it has closed. This turns off a protection Chrome
     added against copying a person's cookies; once Chrome drops that
     switch, it reads like `"own"`, and the person signs in there once more.
 

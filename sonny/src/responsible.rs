@@ -49,7 +49,7 @@ pub async fn output(
                 None => command.env_remove(name),
             };
         }
-        let out = command.output().await?;
+        let out = agent_client::process::output_tokio(&mut command).await?;
         Ok(Output {
             stdout: out.stdout,
             stderr: out.stderr,
@@ -102,7 +102,7 @@ pub fn piped(
                 None => command.env_remove(name),
             };
         }
-        let mut child = command.spawn()?;
+        let mut child = agent_client::process::spawn_tokio(&mut command)?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(std::io::Error::other("no pipes"));
         };

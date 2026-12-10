@@ -37,7 +37,7 @@ fn session(sent: &[Value], env: &[(&str, &str)]) -> (Vec<Value>, i32) {
     for (name, value) in env {
         command.env(name, value);
     }
-    let mut child = command.spawn().unwrap();
+    let mut child = agent_client::process::spawn(&mut command).unwrap();
     let mut stdin = child.stdin.take().unwrap();
     for value in sent {
         stdin.write_all(&frame(value)).unwrap();
@@ -145,15 +145,16 @@ fn an_audio_half_run_as_a_command_serves_the_session_and_says_why_it_cannot() {
     // Devices that open: the session goes on to Sonic, and this machine
     // gives it no keys.
     let home = alsa_home("null", "type null");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
-        .arg("session")
-        .env_clear()
-        .env("HOME", &home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = agent_client::process::spawn(
+        Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+            .arg("session")
+            .env_clear()
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(&frame(&audio_start(&home))).unwrap();
     std::thread::sleep(Duration::from_millis(1500));
@@ -169,15 +170,16 @@ fn an_audio_half_run_as_a_command_serves_the_session_and_says_why_it_cannot() {
     // A device that is not there: the audio half says so, and the session
     // passes on its code.
     let home = alsa_home("none", "type hw card 9");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
-        .arg("session")
-        .env_clear()
-        .env("HOME", &home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = agent_client::process::spawn(
+        Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+            .arg("session")
+            .env_clear()
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(&frame(&audio_start(&home))).unwrap();
     let mut out = Vec::new();
@@ -221,16 +223,17 @@ fn a_newer_audio_half_takes_the_mic_and_the_older_one_says_whose_window_took_it(
     use std::time::Duration;
     let home = alsa_home("moved", "type null");
     let audio = |name: &str| {
-        Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
-            .arg("audio")
-            .env_clear()
-            .env("HOME", &home)
-            .env("SONNY_VOICE_NAME", name)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
+        agent_client::process::spawn(
+            Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+                .arg("audio")
+                .env_clear()
+                .env("HOME", &home)
+                .env("SONNY_VOICE_NAME", name)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .unwrap()
     };
     let mut older = audio("lead");
     let older_in = older.stdin.take().unwrap();
@@ -267,15 +270,15 @@ fn a_newer_audio_half_takes_the_mic_and_the_older_one_says_whose_window_took_it(
 #[test]
 fn a_microphone_named_that_isn_t_there_stops_the_audio_half_saying_so() {
     let home = alsa_home("named", "type null");
-    let out = Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
-        .arg("audio")
-        .env_clear()
-        .env("HOME", &home)
-        .env("SONNY_VOICE_MICROPHONE", "USB Mic")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .unwrap();
+    let out = agent_client::process::output(
+        Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+            .arg("audio")
+            .env_clear()
+            .env("HOME", &home)
+            .env("SONNY_VOICE_MICROPHONE", "USB Mic")
+            .stdin(Stdio::null()),
+    )
+    .unwrap();
     let words = audio_words(&out.stdout);
     assert_eq!(words.len(), 1, "{words:?}");
     assert_eq!(words[0]["type"], "device_error");
@@ -295,15 +298,16 @@ fn a_frame_the_helper_can_t_read_is_passed_over_and_each_voice_keeps_a_private_l
     let home = alsa_home("log", "type null");
     let mut start = start(1, json!("us-east-1"));
     start["context"] = json!("User: the secret plan");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
-        .arg("session")
-        .env_clear()
-        .env("HOME", &home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = agent_client::process::spawn(
+        Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+            .arg("session")
+            .env_clear()
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(&frame(&start)).unwrap();
     let garbled = b"{not json";

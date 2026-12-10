@@ -2520,7 +2520,7 @@ mod tests {
                             line = lines.next_line() => {
                                 let Ok(Some(line)) = line else { return };
                                 let request: Value = serde_json::from_str(&line).unwrap();
-                                let result = match request["op"].as_str() {
+                                let reply = |request: &Value| match request["op"].as_str() {
                                     Some("bots") if request["active"] == true => {
                                         json!({"bots": []})
                                     }
@@ -2556,6 +2556,7 @@ mod tests {
                                         {"node": 1, "item": ask}]}),
                                     _ => json!({}),
                                 };
+                                let result = crate::needs::flags_of_relations(&request, &reply);
                                 let out = json!({"id": request["id"], "result": result});
                                 write.write_all(format!("{out}\n").as_bytes()).await.unwrap();
                                 if request["op"] == "follow" {
@@ -2701,7 +2702,7 @@ mod tests {
                                 let Ok(Some(line)) = line else { return };
                                 let request: Value = serde_json::from_str(&line).unwrap();
                                 let picked = answered.load(Ordering::SeqCst);
-                                let result = match request["op"].as_str() {
+                                let reply = |request: &Value| match request["op"].as_str() {
                                     Some("bots") if request["active"] == true => {
                                         json!({"bots": []})
                                     }
@@ -2756,6 +2757,7 @@ mod tests {
                                     }
                                     _ => json!({}),
                                 };
+                                let result = crate::needs::flags_of_relations(&request, &reply);
                                 let out = json!({"id": request["id"], "result": result});
                                 write.write_all(format!("{out}\n").as_bytes()).await.unwrap();
                                 if request["op"] == "follow" {

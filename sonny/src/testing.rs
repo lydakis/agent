@@ -10,12 +10,13 @@ agent_client::test_home!();
 /// another test forks meanwhile, until that child execs, and running the
 /// script then fails with "Text file busy".
 pub fn script(path: &Path, text: &str) {
-    let mut sh = Command::new("sh")
-        .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
-        .arg(path)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut sh = agent_client::process::spawn(
+        Command::new("sh")
+            .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+            .arg(path)
+            .stdin(std::process::Stdio::piped()),
+    )
+    .unwrap();
     sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
     assert!(sh.wait().unwrap().success());
 }

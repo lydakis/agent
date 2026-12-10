@@ -28,7 +28,7 @@ fn live(
         Some(bot) => command.env("AGENT_BOT", bot),
         None => command.env_remove("AGENT_BOT"),
     };
-    let mut child = command.spawn().unwrap();
+    let mut child = agent_client::process::spawn(&mut command).unwrap();
     let given = serde_json::json!({"invocation": invocation, "arguments": {"markdown": "plain"}});
     (child.stdin.take().unwrap())
         .write_all(given.to_string().as_bytes())

@@ -29,11 +29,12 @@ pub fn output(command: &mut Command) -> std::io::Result<Output> {
 }
 
 fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Output> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = agent_client::process::spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
     // Each pipe read to its end on a thread of its own, so a full one
     // never holds the other up.
     fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
@@ -807,12 +808,12 @@ impl Layout {
         std::thread::spawn(move || {
             let (stream, lines): (_, Box<dyn BufRead + Send>) = match from {
                 Stream::Command(mut command) => {
-                    let Ok(mut child) = command
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    else {
+                    let Ok(mut child) = agent_client::process::spawn(
+                        command
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null()),
+                    ) else {
                         return;
                     };
                     let Some(out) = child.stdout.take() else {
@@ -2563,7 +2564,7 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         let me = std::process::id();
         let gone = {
-            let mut child = Command::new("true").spawn().unwrap();
+            let mut child = agent_client::process::spawn(&mut Command::new("true")).unwrap();
             let pid = child.id();
             child.wait().unwrap();
             pid
@@ -2691,7 +2692,7 @@ mod tests {
     #[test]
     fn a_process_that_runs_is_alive_and_one_gone_is_not() {
         assert!(alive(std::process::id()));
-        let mut child = Command::new("true").spawn().unwrap();
+        let mut child = agent_client::process::spawn(&mut Command::new("true")).unwrap();
         let pid = child.id();
         child.wait().unwrap();
         assert!(!alive(pid));

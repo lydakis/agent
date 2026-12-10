@@ -25,7 +25,8 @@ that never answers it; `newer`, one of protocol 2026-07-28 alone, which
 answers it with a discovery, refuses `initialize`, and refuses any request
 not of that protocol with the error that says which it speaks; `later`, one
 that answers `server/discover` with that error, naming only a protocol
-Sonny does not speak."""
+Sonny does not speak; `older`, one that answers it with that error, naming
+only protocols that open with `initialize`."""
 import json
 import os
 import signal
@@ -105,13 +106,14 @@ for line in sys.stdin:
     capabilities = {} if os.environ.get('MCP_NO_TOOLS') else {'tools': {}}
     if EVENTS:
         capabilities['extensions'] = {EXTENSION: {}}
+    supported = {'later': ['2099-01-01'], 'older': ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']}
     unsupported = {'code': -32022, 'message': 'Unsupported protocol version',
-                   'data': {'supported': ['2099-01-01' if ERA == 'later' else '2026-07-28']}}
+                   'data': {'supported': supported.get(ERA, ['2026-07-28'])}}
     if method == 'server/discover' and ERA == 'silent':
         continue
     if method == 'server/discover' and ERA == 'erring':
         send({'jsonrpc': '2.0', 'id': request, 'error': {'code': -32601, 'message': 'Method not found'}})
-    elif method == 'server/discover' and ERA == 'later':
+    elif method == 'server/discover' and ERA in ('later', 'older'):
         send({'jsonrpc': '2.0', 'id': request, 'error': unsupported})
     elif ERA == 'newer' and method == 'initialize':
         send({'jsonrpc': '2.0', 'id': request, 'error': {'code': -32601, 'message': 'Method not found'}})

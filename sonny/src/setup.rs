@@ -413,10 +413,9 @@ pub fn provider(bin: &Path, again: bool) -> Result<(), String> {
         }
         Way::ChatGpt => {
             let mut command = std::process::Command::new(bin);
-            let status = command
-                .args(["login", "chatgpt", "--pretty"])
-                .status()
-                .map_err(|e| format!("{}: {e}", bin.display()))?;
+            let status =
+                agent_client::process::status(command.args(["login", "chatgpt", "--pretty"]))
+                    .map_err(|e| format!("{}: {e}", bin.display()))?;
             if !status.success() {
                 return Err("signing in to ChatGPT did not finish; run sonny again".into());
             }
@@ -485,11 +484,9 @@ fn hand_off(index: usize) -> Result<bool, String> {
         sonny.display()
     );
     println!("{DIM}Starting {name}. Leave it when Sonny is set up, and Sonny goes on.{RESET}\n");
-    let status = std::process::Command::new(command)
-        .args(args)
-        .arg(&prompt)
-        .status()
-        .map_err(|e| format!("{command}: {e}"))?;
+    let status =
+        agent_client::process::status(std::process::Command::new(command).args(args).arg(&prompt))
+            .map_err(|e| format!("{command}: {e}"))?;
     let set = agent_client::config::load()?.provider.is_some();
     if !set {
         println!(
@@ -1006,10 +1003,10 @@ fn chrome() -> Result<(), String> {
     if !matches!(answer.to_ascii_lowercase().as_str(), "" | "y" | "yes") {
         return Ok(());
     }
-    let ran = std::process::Command::new(crate::trusted::program("agent-browser")?)
-        .arg("install")
-        .status()
-        .map_err(|e| e.to_string())?;
+    let ran = agent_client::process::status(
+        std::process::Command::new(crate::trusted::program("agent-browser")?).arg("install"),
+    )
+    .map_err(|e| e.to_string())?;
     match ran.success() {
         true => Ok(()),
         false => Err(format!("`agent-browser install` {ran}")),
@@ -1043,12 +1040,12 @@ pub fn desktop_shows() -> bool {
 /// is not installed or does not say.
 fn has_chrome() -> Option<bool> {
     let program = crate::trusted::program("agent-browser").ok()?;
-    let report = std::process::Command::new(program)
-        .args(["doctor", "--offline", "--quick", "--json"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let report = agent_client::process::output(
+        std::process::Command::new(program)
+            .args(["doctor", "--offline", "--quick", "--json"])
+            .stdin(std::process::Stdio::null()),
+    )
+    .ok()?;
     chrome_found(&serde_json::from_slice(&report.stdout).ok()?)
 }
 

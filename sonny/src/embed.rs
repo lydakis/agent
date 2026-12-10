@@ -62,6 +62,9 @@ impl Embedded {
         drawn: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
         let (rows, cols) = (rows.max(2), cols.max(10));
+        // Its terminal's two ends are made, as a pipe is, and it starts,
+        // while no other start can catch them (`agent_client::process`).
+        let held = agent_client::process::held();
         let pty = portable_pty::native_pty_system()
             .openpty(PtySize {
                 rows,
@@ -74,6 +77,7 @@ impl Embedded {
             .slave
             .spawn_command(command)
             .map_err(|e| e.to_string())?;
+        drop(held);
         drop(pty.slave);
         let mut reader = pty.master.try_clone_reader().map_err(|e| e.to_string())?;
         let mut input = pty.master.take_writer().map_err(|e| e.to_string())?;

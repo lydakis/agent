@@ -10262,8 +10262,8 @@ mod tests {
                 answer["id"] = json!(3);
                 answer["bot"] = json!("b");
                 answer["node"] = json!(5);
-                let result = match op {
-                    "relations" => json!({"relations": [answer, opened(2, "c", 3),
+                let reply = |asked: &Value| match asked["op"].as_str().unwrap_or("") {
+                    "relations" => json!({"relations": [answer.clone(), opened(2, "c", 3),
                         opened(1, "b", 5)], "next_before": null}),
                     "history_items" => json!({"items": [{"node": 3, "item": {
                         "type": "function_call", "name": crate::asks::TOOL, "call_id": "a1",
@@ -10272,6 +10272,7 @@ mod tests {
                     "messages" => json!({"messages": [], "next_after": null}),
                     _ => json!({}),
                 };
+                let result = crate::needs::flags_of_relations(&asked, &reply);
                 let answer = json!({"id": asked["id"], "result": result});
                 if write
                     .write_all(format!("{answer}\n").as_bytes())
@@ -10302,13 +10303,10 @@ mod tests {
             .map(|ask| (ask.id.as_str(), ask.question.as_str(), ask.node))
             .collect();
         assert_eq!(asks, [("ask:1/a1", "Ship it?", Some(3))]);
-        // Their relations once, then only the question still open.
+        // What is flagged open once, then only the question still open.
         let ops = asked.lock().unwrap();
-        assert_eq!(ops[0], "relations *");
-        assert_eq!(
-            ops.iter().filter(|op| op.starts_with("relations")).count(),
-            1
-        );
+        assert_eq!(ops[0], "flagged *");
+        assert_eq!(ops.iter().filter(|op| op.starts_with("flagged")).count(), 1);
         assert!(
             ops.iter()
                 .all(|op| !op.ends_with(" a") && !op.ends_with(" b")),
