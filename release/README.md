@@ -33,5 +33,20 @@ for a release, and `sonny upgrade` sees every release as newer than it.
    last two releases' fixtures. `release/test_store_down.py` keeps its own
    store (`release/fixtures/store-v0.10.2.sql`), which does not move with them.
 
+## Benches
+
+Every release is measured against the last one, release builds of both
+on one machine, each side its own daemon and seed, alternating which goes
+first, with the results in a "Release X against Y" section of
+[DAEMON_MEASUREMENTS.md](../docs/DAEMON_MEASUREMENTS.md):
+
+- `bench.ends --end low`, twelve rounds a side, and `bench.ends --end high
+  --windows 32 --layout spread`, four rounds a side.
+- `bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents: Enter on
+  a lead in Projects until its conversation shows, the lead switched to
+  holding the asks of a months-old store, and again while three other
+  windows sit on `/sky`. The last release first: the seed is made by the
+  first build given, and an older daemon cannot open a newer store.
+
 A tag the workflow refused, or a draft that failed, is deleted with its tag
 and made again from main; main itself never changes for a release.

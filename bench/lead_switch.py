@@ -20,21 +20,42 @@ daemon, so what the window reads one after another shows; with --probe a
 build that stamps its awaits (SONNY_PROBE) gives each one's time. Several
 builds alternate on the same seed, as ui_loads.
 
+The leads ask as a long-lived store's do: p1.lead, the first switched to
+(`asks_new`, `asks_again`), holds --asks settled asks (answered, or
+closed by the agent; George's 0.12.9 store had 1,705 on one lead and
+3,068 over 73 agents) and --open open ones; 4 in 5 as many settled asks
+again are spread over 72 agents of the other projects, and tasks holding
+some are forked. The other rich leads have two open and one answered.
+0.12.9 read every ask's relations, and each open one whole, before a
+switch drew (#1676), which a seed without asks never showed. Then the laps
+run again (`busy_…`) while --busy other windows sit on /sky, which reads
+the asks of the whole store.
+
     python3 -m bench.lead_switch --build main=target/release --sizes 50,5000,10000 --out .local/lead
 """
 import argparse
+import itertools
 import json
 import os
+import random
 import shutil
+import sqlite3
 import statistics
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.answers_in_line import ASK_TOOL, wait_all  # noqa: E402
+from bench.asks_at_once import ask  # noqa: E402
 from bench.ends import need  # noqa: E402
 from bench.lookout_scale import cpu_seconds  # noqa: E402
-from bench.ui_loads import DOWN, ENTER, LEFT, UP, WORK, Fleet, bar, evict, has, lacks, quiet  # noqa: E402
+from bench.ui_loads import (DOWN, ENTER, LEFT, UP, WORK, Fleet, bar, both, evict, has, lacks, quiet,  # noqa: E402
+                            sky_counted, title)
+
+# Of the feedback's store: for every ask settled on its heaviest lead, 4
+# in 5 more over the others, 72 of them; tasks with asks forked after.
+SPREAD, ASKERS, FORKS = .8, 72, 20
 
 
 def step(window, daemon, keys, needed, limit=600, **tests):
@@ -83,20 +104,83 @@ def enrich(fleet, leads, turns, sections, steps=0):
             handles = [h for h, r in found['results'].items() if r.get('pending')]
 
 
+def asking(fleet, leads, open_):
+    """The rich leads put questions with Sonny's `ask`, as the person
+    leaves them: p1.lead `open_` open, the others two open and one
+    answered."""
+    for lead in leads:
+        need(fleet.control.request('configure', bot=lead, declare=[ASK_TOOL]), 'configure')
+        for k in range(open_ if lead == 'p1.lead' else 2):
+            ask(fleet.control, lead, f'{lead} question {k}?')
+        if lead != 'p1.lead':
+            node, call, turn = ask(fleet.control, lead, f'{lead} answered?')
+            answered = need(fleet.control.request(
+                'submit', bot=lead, request_id=f'{lead}-answer', prompt=f'You asked (ask:{turn}/{call}): q\n\nNow',
+                relates_to={'kind': 'answer', 'target': {'node': node, 'call_id': call}, 'body': {'words': 'Now'}}),
+                'submit')['message']
+            wait_all(fleet.control, [f'{lead}/{answered}'])
+
+
+def settle(store, asks, leads):
+    """Asks long settled, written as the daemon keeps them: an `opened`
+    relation at the call's node and an answer, or every third a close, at
+    the same node; `asks` on p1.lead, SPREAD as many over ASKERS others
+    across the projects past the rich `leads`' (whose counts the bench
+    reads), each on nodes of its own history. The tasks among them."""
+    db = sqlite3.connect(store)
+    lead = db.execute("SELECT id FROM bots WHERE name = 'p1.lead'").fetchone()[0]
+    others = {}
+    for bot, name in db.execute('SELECT id, name FROM bots WHERE head IS NOT NULL ORDER BY id'):
+        project = int(name[1:name.index('.')])
+        if project >= leads:
+            others.setdefault(project, []).append((bot, name))
+    # One from each project in turn.
+    askers = [bot for row in itertools.zip_longest(*others.values()) for bot in row if bot][:ASKERS]
+    spread = int(asks * SPREAD)
+    share = [(lead, asks)] + [(bot, spread // len(askers) + (n < spread % len(askers)))
+                              for n, (bot, _) in enumerate(askers)]
+    rng, now, rows = random.Random(9), int(time.time() * 1000), []
+    for bot, count in share:
+        nodes = [row[0] for row in db.execute(
+            'WITH RECURSIVE up(id) AS (SELECT head FROM bots WHERE id = ? UNION ALL '
+            'SELECT parent FROM nodes JOIN up ON nodes.id = up.id WHERE parent IS NOT NULL) SELECT id FROM up',
+            (bot,))]
+        for k in range(count):
+            node, call = rng.choice(nodes), f'old-{bot}-{k}'
+            rows.append((bot, 'opened', node, call, node, None, now))
+            rows.append((bot, 'answer', node, call, node, '{"words":"Yes"}', now) if k % 3 else
+                        (bot, 'closed', node, call, node, '{"outcome":"withdrawn","note":""}', now))
+    db.executemany('INSERT INTO relations(bot_id,kind,node,call_id,at,body,written_ms) VALUES (?,?,?,?,?,?,?)',
+                   rows)
+    db.commit()
+    db.close()
+    return [name for _, name in askers if '.t' in name]
+
+
 def seeded(agent, size, args):
-    """The rich seed for `size`: the plain one, its first leads given
-    long conversations, kept under --seeds/rich."""
-    rich = Path(args.seeds) / f'rich-{args.steps}'
+    """The rich seed for `size`: the plain one, its first leads asking
+    and given long conversations, asks settled over the store and forks
+    of tasks holding some, kept under --seeds/rich."""
+    rich = Path(args.seeds) / f'rich-{args.steps}-asks-{args.asks}-{args.open}'
     if not (rich / f'{size}.sqlite').exists():
         fleet = Fleet(agent, size, args.seeds, WORK / f'seed-{size}')
         try:
             leads = [f'p{n}.lead' for n in range(min(args.leads, fleet.projects))]
             made = time.monotonic()
+            asking(fleet, leads, args.open)
             enrich(fleet, leads, args.turns, args.sections, args.steps)
             print(f'{size}: {len(leads)} leads given {args.turns} turns in {time.monotonic() - made:.0f} s',
                   file=sys.stderr)
             fleet.control.request('shutdown', grace_ms=0)
             fleet.daemon.wait(120)
+            askers = settle(fleet.store, args.asks, len(leads))
+            fleet.serve()
+            for name in askers[:FORKS]:
+                need(fleet.control.request('fork', source=name, bot=f'{name}f'), 'fork')
+            fleet.control.request('shutdown', grace_ms=0)
+            fleet.daemon.wait(120)
+            # The forks may still be in the log beside the store.
+            sqlite3.connect(fleet.store).execute('PRAGMA wal_checkpoint(TRUNCATE)').close()
             rich.mkdir(parents=True, exist_ok=True)
             shutil.copy(fleet.store, rich / f'{size}.sqlite')
         finally:
@@ -111,7 +195,7 @@ def run(build, size, args):
     for path in (build['agent'], build['sonny']):
         evict(path)
     result = {'build': build['name'], 'size': size}
-    window = None
+    window, others = None, []
     try:
         held = fleet.hold(args.own, args.spread)
         probe = WORK / f'probe-{size}-{build["name"]}.txt'
@@ -130,31 +214,49 @@ def run(build, size, args):
         own = sum(1 for bot in held if bot.startswith('p0.'))
         window.expect(conversation=has(newest('p0.lead')), bar=bar(own)).wait(300)
         quiet([window.pid, fleet.daemon.pid])
-        head = has('every project')
-        leads = min(args.leads, fleet.projects) - 1
-        for lap in range(args.laps):
-            k = 1 + lap % leads
-            heavy = 'heavy_' if args.steps and k == leads else 'lead_'
-            for lead, keys, name in ((f'p{k}.lead', DOWN * k, heavy + ('new' if lap < leads else 'again')),
-                                     ('p0.lead', UP * k, 'lead_back')):
-                window.press(LEFT, page=head).wait(120)
-                time.sleep(.3)
-                for _ in range(k):
-                    os.write(window.fd, keys[:len(DOWN)])
-                    time.sleep(.1)
-                time.sleep(.3)
-                own_here = sum(1 for bot in held if bot.startswith(lead.split('.')[0] + '.'))
-                got = step(window, fleet.daemon, ENTER, ('conversation', 'bar'), left=lacks('every project'),
-                           sign=has('reading…'), conversation=has(newest(lead)), bar=bar(own_here))
-                if args.probe:
-                    got['awaits'] = awaits(probe, window.pressed_at)
-                result.setdefault(name, []).append(got)
-                print(f'{build["name"]} {size} {name} {lead}: {got}', file=sys.stderr)
+        laps(window, fleet, held, probe, result, '', args)
+        # The others, from the last projects (p0's own once there are no others).
+        for k in range(args.busy):
+            n = max(fleet.projects - 1 - k, 0)
+            other = fleet.window(lead=f'p{n}.lead', project=n, sock=sock)
+            others.append(other)
+            words = newest(f'p{n}.lead') if n < args.leads else f'hello from p{n}.lead'
+            other.expect(conversation=has(words)).wait(300)
+            other.press(b'/sky\r', sky=both(sky_counted, lacks('Catching up'))).wait(300)
+        if others:
+            laps(window, fleet, held, probe, result, 'busy_', args)
     finally:
-        if window:
-            window.close()
+        for term in [window, *others]:
+            if term:
+                term.close()
         fleet.close()
     return result
+
+
+def laps(window, fleet, held, probe, result, prefix, args):
+    """--laps switches from Projects to a rich lead and back to p0, each
+    step's times under its name, `prefix` before it."""
+    # Projects takes Enter once its list is read.
+    head = both(has('every project'), has(title(1)))
+    leads = min(args.leads, fleet.projects) - 1
+    for lap in range(args.laps):
+        k = 1 + lap % leads
+        kind = 'heavy_' if args.steps and k == leads else 'asks_' if k == 1 else 'lead_'
+        for lead, keys, name in ((f'p{k}.lead', DOWN * k, kind + ('new' if lap < leads else 'again')),
+                                 ('p0.lead', UP * k, 'lead_back')):
+            window.press(LEFT, page=head).wait(120)
+            time.sleep(.3)
+            for _ in range(k):
+                os.write(window.fd, keys[:len(DOWN)])
+                time.sleep(.1)
+            time.sleep(.3)
+            own_here = sum(1 for bot in held if bot.startswith(lead.split('.')[0] + '.'))
+            got = step(window, fleet.daemon, ENTER, ('conversation', 'bar'), left=lacks('every project'),
+                       sign=has('reading…'), conversation=has(newest(lead)), bar=bar(own_here))
+            if args.probe:
+                got['awaits'] = awaits(probe, window.pressed_at)
+            result.setdefault(prefix + name, []).append(got)
+            print(f'{result["build"]} {result["size"]} {prefix}{name} {lead}: {got}', file=sys.stderr)
 
 
 def awaits(probe, pressed=None):
@@ -183,7 +285,9 @@ def awaits(probe, pressed=None):
 def summary(results, out):
     rows = {}
     for result in results:
-        for name in ('lead_new', 'lead_again', 'heavy_new', 'heavy_again', 'lead_back'):
+        for name in (prefix + kind for prefix in ('', 'busy_')
+                     for kind in ('asks_new', 'asks_again', 'lead_new', 'lead_again', 'heavy_new', 'heavy_again',
+                                  'lead_back')):
             for got in result.get(name, []):
                 for metric, value in got.items():
                     if isinstance(value, dict):
@@ -227,6 +331,9 @@ def main():
     parser.add_argument('--spread', type=int, default=27)
     parser.add_argument('--steps', type=int, default=0,
                         help='shell calls in the last rich lead\'s turn before its last (heavy_new)')
+    parser.add_argument('--asks', type=int, default=1705, help='asks settled on p1.lead (SPREAD as many over others)')
+    parser.add_argument('--open', type=int, default=130, help='asks open on p1.lead')
+    parser.add_argument('--busy', type=int, default=3, help='other windows on /sky for the busy_ laps')
     parser.add_argument('--delay-ms', type=float, default=0,
                         help='hold every reply to the window this long, as a busy daemon does')
     parser.add_argument('--probe', action='store_true', help='read each await from a build with the probe')
