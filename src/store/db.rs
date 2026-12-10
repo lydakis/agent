@@ -5185,7 +5185,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS relations(id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL,
                 kind TEXT NOT NULL, node INTEGER NOT NULL, call_id TEXT, at INTEGER, message INTEGER,
                 body TEXT, author TEXT, request_id TEXT, written_ms INTEGER NOT NULL, flag TEXT,
-                raised INTEGER);
+                raised INTEGER, applied INTEGER);
             CREATE INDEX IF NOT EXISTS relations_node ON relations(node);
             CREATE INDEX IF NOT EXISTS relations_at ON relations(at);
             CREATE INDEX IF NOT EXISTS relations_kind ON relations(bot_id,kind,id);
@@ -5194,6 +5194,8 @@ impl Database {
             CREATE UNIQUE INDEX IF NOT EXISTS relations_request ON relations(bot_id,request_id)
                 WHERE request_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS relations_flag ON relations(bot_id,id) WHERE flag IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS relations_applied ON relations(applied)
+                WHERE applied IS NOT NULL;
             CREATE TABLE IF NOT EXISTS flags(bot_id INTEGER NOT NULL, flag TEXT NOT NULL,
                 node INTEGER NOT NULL, call_id TEXT NOT NULL, relation INTEGER NOT NULL,
                 PRIMARY KEY(bot_id,flag,node,call_id)) WITHOUT ROWID;
@@ -25693,11 +25695,14 @@ fn migrate_flags(conn: &Connection) -> Result<()> {
     if !has {
         conn.execute_batch(
             "ALTER TABLE relations ADD COLUMN flag TEXT;
-             ALTER TABLE relations ADD COLUMN raised INTEGER;",
+             ALTER TABLE relations ADD COLUMN raised INTEGER;
+             ALTER TABLE relations ADD COLUMN applied INTEGER;",
         )?;
     }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS relations_flag ON relations(bot_id,id) WHERE flag IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS relations_applied ON relations(applied)
+            WHERE applied IS NOT NULL;
          CREATE TABLE IF NOT EXISTS flags(bot_id INTEGER NOT NULL, flag TEXT NOT NULL,
             node INTEGER NOT NULL, call_id TEXT NOT NULL, relation INTEGER NOT NULL,
             PRIMARY KEY(bot_id,flag,node,call_id)) WITHOUT ROWID;
@@ -25714,14 +25719,15 @@ fn migrate_flags(conn: &Connection) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(Error::with("store_migration_flags", error.to_string())),
     };
-    let mut put = conn.prepare("UPDATE relations SET flag=?2,raised=?3 WHERE id=?1")?;
+    let mut put = conn.prepare("UPDATE relations SET flag=?2,raised=?3,applied=?4 WHERE id=?1")?;
     for line in kept.lines().filter(|line| !line.trim().is_empty()) {
         let row: Value = serde_json::from_str(line)
             .map_err(|e| Error::with("store_migration_flags", e.to_string()))?;
         put.execute(params![
             row["id"].as_i64(),
             row["flag"].as_str(),
-            row["raised"].as_i64()
+            row["raised"].as_i64(),
+            row["applied"].as_i64()
         ])?;
     }
     let bots: Vec<(i64, Option<i64>)> = conn

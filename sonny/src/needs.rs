@@ -363,19 +363,22 @@ pub async fn scan_whole(
                 None => continue,
             },
         };
-        let page = client
-            .request(
-                "relations",
-                json!({"bot": bot, "kinds": ASKED, "node": node, "limit": 256}),
-            )
-            .await
-            .ok()?;
         let mut opened = Opened {
             states: Some(HashMap::new()),
             ..Opened::default()
         };
-        for relation in page["relations"].as_array().into_iter().flatten() {
-            opened.take(relation);
+        let mut before = Value::Null;
+        loop {
+            let asked = json!({"bot": bot, "kinds": ASKED, "node": node, "before": before,
+                "limit": 256});
+            let page = client.request("relations", asked).await.ok()?;
+            for relation in page["relations"].as_array().into_iter().flatten() {
+                opened.take(relation);
+            }
+            before = page["next_before"].clone();
+            if before.is_null() {
+                break;
+            }
         }
         let key = (node, call.to_owned());
         if let Some(state) = opened.states.and_then(|mut states| states.remove(&key)) {

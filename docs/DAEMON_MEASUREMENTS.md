@@ -16871,4 +16871,4 @@ Observations:
   (15 to 25 s).
 - **Forks.** A fork at its source's newest entry copies the source's
   flags; one further back folds the flagged relations its history holds,
-  in the order it took them in.
+  in the order they were raised and lowered.

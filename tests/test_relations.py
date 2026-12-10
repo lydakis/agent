@@ -435,7 +435,6 @@ class RelationTests(ModelFixture):
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
-@unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class FlagTests(ModelFixture):
     """Flags: a relation raises or lowers one on its entry, and the daemon
     keeps what each bot has raised now."""
@@ -541,6 +540,13 @@ class FlagTests(ModelFixture):
         client, turn, call = self.asked()
         self.assertIn('result', client.request('fork', source='Lead', bot='Copy', workspace=str(self.path)))
         self.settle(client, call, 'c1', bot='Copy')
+        # Lowered by an answer, then raised again at the call: the later
+        # stands, though the answer is at a later entry.
+        self.settle(client, call, 'a1')
+        raised = client.request('relate', bot='Lead', at=call['node'], request_id='r', kind='opened',
+                                target={'node': call['node'], 'call_id': 'script-0'}, **{'raise': 'open'})
+        self.assertIn('result', raised, raised)
+        self.assertEqual(self.flagged(client)[0], [('Lead', call['node'], 'script-0')])
         client.close()
         store = self.path / 'state.sqlite'
         root = Path(__file__).resolve().parent.parent
@@ -553,11 +559,12 @@ class FlagTests(ModelFixture):
         self.assertNotIn('flags', tables)
         self.assertNotIn('flag', columns)
         kept = [json.loads(line) for line in Path(f'{store}.flags.jsonl').read_text().splitlines()]
-        self.assertEqual([(row['flag'], row['raised']) for row in kept], [('open', 1), ('open', 0)])
+        self.assertEqual([(row['raised'], row['applied']) for row in kept], [(1, 1), (0, 2), (0, 3), (1, 4)])
         again = self.client('echo')
         self.assertEqual(self.flagged(again)[0], [('Lead', call['node'], 'script-0')])
 
 
+@unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class RelationSwitchTests(unittest.TestCase):
     start = SwitchFamilyTests.start
     run_turn = SwitchFamilyTests.run_turn

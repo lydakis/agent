@@ -216,6 +216,7 @@ pub(super) fn taken(
         .collect::<rusqlite::Result<_>>()?;
     for (bot_id, relation) in taken {
         flag(conn, bot_id, &relation)?;
+        applied(conn, &relation)?;
         message_event(conn, bot, Some(turn), Some(message), "related", relation)?;
     }
     Ok(())
@@ -247,6 +248,22 @@ fn flag(conn: &Connection, bot_id: i64, relation: &Value) -> Result<()> {
             )?
             .execute(params![bot_id, name, node, call_id])?,
     };
+    Ok(())
+}
+
+/// Numbers `relation`, if it raised or lowered a flag, after every one
+/// before it that did, so [`refold`] raises and lowers again in the order
+/// they were: a message's relation takes effect when a turn takes it in,
+/// after relations written since it was sent.
+fn applied(conn: &Connection, relation: &Value) -> Result<()> {
+    if relation.get("raise").is_none() && relation.get("lower").is_none() {
+        return Ok(());
+    }
+    conn.prepare_cached(
+        "UPDATE relations SET applied=(SELECT IFNULL(MAX(applied),0)+1 FROM relations
+            WHERE applied IS NOT NULL) WHERE id=?",
+    )?
+    .execute([relation["id"].as_i64()])?;
     Ok(())
 }
 
@@ -321,7 +338,7 @@ fn rooms(conn: &Connection, bot_id: i64) -> Result<String> {
 /// its source, and of every bot its source reads, related before now,
 /// and holds the flags they raised there. At the source's `head` those
 /// are the source's own; further back, those the relations its history
-/// holds raised and left, in the order its history took them in.
+/// holds raised and left, in the order they were raised and lowered.
 pub(super) fn forked(
     conn: &Connection,
     bot_id: i64,
@@ -349,31 +366,39 @@ pub(super) fn forked(
 }
 
 /// Bot `bot_id`'s flags, at `head`, raised and lowered again by every
-/// relation its history holds, in the order its history took them in.
+/// relation its history holds, in the order they were ([`applied`]).
 pub(super) fn refold(conn: &Connection, bot_id: i64, head: Option<i64>) -> Result<()> {
     conn.prepare_cached("DELETE FROM flags WHERE bot_id=?")?
         .execute([bot_id])?;
     let rooms: Vec<(i64, i64)> = serde_json::from_str(&rooms(conn, bot_id)?)?;
     let mut read = conn.prepare_cached(&format!(
-        "SELECT {RELATION} FROM relations WHERE bot_id=?1 AND flag IS NOT NULL AND id<=?2
-            AND at IS NOT NULL"
+        "SELECT {RELATION},applied FROM relations WHERE bot_id=?1 AND flag IS NOT NULL
+            AND id<=?2 AND at IS NOT NULL"
     ))?;
     let mut flagged = Vec::new();
-    let mut held = HashMap::new();
+    let mut held: HashMap<i64, bool> = HashMap::new();
     for (room, upto) in rooms {
-        for relation in read.query_map(params![room, upto], |r| view(r, 0))? {
-            let relation = relation?;
+        let rows = read.query_map(params![room, upto], |r| {
+            Ok((r.get::<_, Option<i64>>(10)?, view(r, 0)?))
+        })?;
+        for row in rows {
+            let (order, relation) = row?;
             let at = relation["at"].as_i64().unwrap_or_default();
-            if !held.contains_key(&at) {
-                held.insert(at, holds_entry(conn, head, at)?);
-            }
-            if held[&at] {
-                flagged.push(relation);
+            let seen = match held.get(&at) {
+                Some(seen) => *seen,
+                None => {
+                    let seen = holds_entry(conn, head, at)?;
+                    held.insert(at, seen);
+                    seen
+                }
+            };
+            if seen {
+                flagged.push((order, relation));
             }
         }
     }
-    flagged.sort_by_key(|relation| (relation["at"].as_i64(), relation["id"].as_i64()));
-    for relation in flagged {
+    flagged.sort_by_key(|(order, relation)| (*order, relation["id"].as_i64()));
+    for (_, relation) in flagged {
         flag(conn, bot_id, &relation)?;
     }
     Ok(())
@@ -1043,5 +1068,6 @@ fn insert(conn: &Connection, placed: &Placed, request_id: Option<&str>) -> Resul
             |r| view(r, 0),
         )?;
     flag(conn, placed.bot_id, &relation)?;
+    applied(conn, &relation)?;
     Ok(relation)
 }

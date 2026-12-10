@@ -4776,9 +4776,10 @@ in half a response: `{"flagged","next_after"}`, `next_after` passed as
 `after` reading the next. What it reads grows with what is flagged now,
 not with what was ever related. A fork holds the flags its source's
 history raised up to where it forks: its source's own when made at its
-head, else raised and lowered again by the relations it reads, in the
-order its history took them in. The daemon reads no meaning into a flag.
-Schema 126 adds a relation's `flag` and `raised`, and `flags`;
+head, else raised and lowered again by the relations its history holds,
+in the order they were raised and lowered (a message's relation when a
+turn takes it in). The daemon reads no meaning into a flag. Schema 126
+adds a relation's `flag`, `raised` and `applied` (that order), and `flags`;
 `release/store_down.py` takes it back, writing which flag each relation
 raised or lowered to `STORE.flags.jsonl` beside the store, which the next
 migration up puts back, raising each bot's flags again from them.

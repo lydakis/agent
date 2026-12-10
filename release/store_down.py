@@ -167,15 +167,16 @@ def back_126(conn):
     if os.path.lexists(partial):
         os.unlink(partial)
     with private(partial, store) as out:
-        for (id, flag, raised) in conn.execute(
-            "SELECT id,flag,raised FROM relations WHERE flag IS NOT NULL ORDER BY id"
+        for (id, flag, raised, applied) in conn.execute(
+            "SELECT id,flag,raised,applied FROM relations WHERE flag IS NOT NULL ORDER BY id"
         ):
-            out.write((json.dumps({"id": id, "flag": flag, "raised": raised}) + "\n").encode())
+            line = {"id": id, "flag": flag, "raised": raised, "applied": applied}
+            out.write((json.dumps(line) + "\n").encode())
         out.flush()
         os.fsync(out.fileno())
-    run(conn, "DROP TABLE flags; DROP INDEX relations_flag")
-    run(conn, "ALTER TABLE relations DROP COLUMN flag")
-    run(conn, "ALTER TABLE relations DROP COLUMN raised")
+    run(conn, "DROP TABLE flags; DROP INDEX relations_flag; DROP INDEX relations_applied")
+    for column in ("flag", "raised", "applied"):
+        run(conn, f"ALTER TABLE relations DROP COLUMN {column}")
 
 
 def back_125(conn):
