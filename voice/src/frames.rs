@@ -148,9 +148,6 @@ pub enum ToWindow {
     Heard {
         text: String,
     },
-    Said {
-        text: String,
-    },
     /// The meter's two levels, each a height from 0 (no sound) to 7: what
     /// the mic heard and the voice's speech as played, in the last tenth
     /// of a second. Sent only while the mic is open, and only when they

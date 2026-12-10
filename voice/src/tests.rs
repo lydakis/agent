@@ -469,6 +469,7 @@ async fn a_session_sets_up_as_sonic_documents_streams_the_mic_and_signs_every_ev
         "MEDIUM"
     );
     let prompt = &events[1]["event"]["promptStart"];
+    assert_eq!(prompt["promptName"], "p");
     assert_eq!(prompt["audioOutputConfiguration"]["voiceId"], "matthew");
     assert_eq!(
         prompt["toolConfiguration"]["tools"][0]["toolSpec"]["name"],
@@ -480,6 +481,7 @@ async fn a_session_sets_up_as_sonic_documents_streams_the_mic_and_signs_every_ev
         start().instructions
     );
     let audio = &events[5]["event"]["contentStart"];
+    assert_eq!(audio["contentName"], "a");
     assert_eq!(audio["audioInputConfiguration"]["sampleRateHertz"], 16000);
     assert_eq!(
         run.seen().await,
@@ -494,6 +496,7 @@ async fn a_session_sets_up_as_sonic_documents_streams_the_mic_and_signs_every_ev
     assert_eq!(crate::audio::from_bytes(&samples), vec![7; MIC_FRAME]);
     run.mic(9).await;
     let next = taken.next().await;
+    assert_eq!(next["event"]["audioInput"]["promptName"], "p");
     assert_eq!(
         next["event"]["audioInput"]["contentName"],
         audio["contentName"]
@@ -620,19 +623,15 @@ async fn speech_plays_and_the_person_speaking_over_it_flushes_it() {
             state: State::Listening
         }
     );
-    // What the voice said, finally, is told but not drawn.
+    // What the voice said, finally, is remembered for renewals without sending a dead window frame.
     taken.say(
         json!({"contentStart": {"contentId": "f", "type": "TEXT", "role": "ASSISTANT",
         "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
     );
     taken.say(json!({"textOutput": {"contentId": "f", "role": "ASSISTANT", "content": "On it."}}));
     taken.say(json!({"contentEnd": {"contentId": "f", "type": "TEXT", "stopReason": "END_TURN"}}));
-    assert_eq!(
-        run.seen().await,
-        ToWindow::Said {
-            text: "On it.".into()
-        }
-    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(run.seen.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -756,7 +755,8 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
         quiet: Duration::from_millis(50),
     };
     let mut run = run(&mock, timing);
-    run.mic(0).await;
+    // Non-silent mic frame so the renewal replays buffered speech.
+    run.mic(7).await;
     let mut first = mock.take().await;
     setup(&mut first).await;
     run.seen().await;
@@ -778,7 +778,6 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
     said(&first, "f", "On it.");
     run.seen().await;
     assert!(matches!(run.seen().await, ToWindow::Tool { .. }));
-    run.seen().await;
     run.window
         .send(FromWindow::ToolResult {
             id: "t1".into(),
@@ -846,8 +845,8 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
         closing.push(kind(&event).to_owned());
     }
     assert_eq!(closing, ["contentEnd", "promptEnd", "sessionEnd"]);
-    // The second gets the last seconds of mic audio again, then the mic
-    // from now on.
+    // The second gets the last seconds of non-silent mic audio again, then
+    // the mic from now on.
     run.mic(5).await;
     let mut replayed = Vec::new();
     while replayed.last() != Some(&vec![5; MIC_FRAME]) {
@@ -857,7 +856,7 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
             .unwrap();
         replayed.push(crate::audio::from_bytes(&samples));
     }
-    assert_eq!(replayed.first(), Some(&vec![0; MIC_FRAME]));
+    assert_eq!(replayed.first(), Some(&vec![7; MIC_FRAME]));
     // Text that comes after goes to the second.
     run.window
         .send(FromWindow::Inject {
@@ -1641,4 +1640,90 @@ async fn text_waits_until_the_speech_received_has_played() {
     taken.next_not_audio().await;
     taken.next_not_audio().await;
     assert!(since.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn renewal_skips_mic_replay_when_all_silence_or_muted() {
+    let mut mock = mock(None).await;
+    let timing = Timing {
+        switch_after: Duration::from_millis(300),
+        switch_by: Duration::from_secs(10),
+        quiet: Duration::from_millis(50),
+    };
+    let (mut run, _first) = listening(&mut mock, timing).await;
+    // Feed quiet frames within SILENCE_FLOOR: renewal should skip replaying them.
+    for _ in 0..9 {
+        run.mic(crate::audio::SILENCE_FLOOR as i16).await;
+    }
+    answer_background(&mut run, "").await;
+    let mut second = mock.take().await;
+    setup(&mut second).await;
+    // Inject text immediately: it should arrive with zero replayed audioInput ahead of it.
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Quiet renewal.".into(),
+        })
+        .unwrap();
+    let next = second.next().await;
+    assert_eq!(kind(&next), "contentStart", "unexpected replay: {next}");
+
+    // Now speak loudly, then mute before the next renewal: muted renewal also skips replay.
+    for _ in 0..6 {
+        run.mic(5000).await;
+    }
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(true));
+    answer_background(&mut run, "").await;
+    let mut third = mock.take().await;
+    setup(&mut third).await;
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Muted renewal.".into(),
+        })
+        .unwrap();
+    let next = third.next().await;
+    assert_eq!(
+        kind(&next),
+        "contentStart",
+        "unexpected muted replay: {next}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn muted_with_no_mic_frames_keeps_sonic_alive_via_silence_filler() {
+    let mut mock = mock(None).await;
+    let (mut run, mut first) = listening(&mut mock, Timing::default()).await;
+    run.window.send(FromWindow::Mute { on: true }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(true));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Muted
+        }
+    );
+    // Audio half emits zero frames while muted; advance 5 seconds, then unmute
+    // and send a sentinel frame so HTTP/2 delivers every silence filler frame.
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    run.window.send(FromWindow::Mute { on: false }).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Mute(false));
+    run.mic(7).await;
+    let mut frames = 0usize;
+    let sentinel = loop {
+        let audio = first.next_audio().await;
+        let pcm = crate::audio::from_bytes(&audio);
+        assert_eq!(pcm.len(), MIC_FRAME);
+        if pcm.iter().any(|&s| s != 0) {
+            break pcm;
+        }
+        frames += 1;
+    };
+    assert_eq!(sentinel, vec![7; MIC_FRAME]);
+    // 5 seconds of silence at 32 ms/frame is ~125-156 frames.
+    assert!(
+        frames >= 100,
+        "expected silence frames while muted, got {frames}"
+    );
 }

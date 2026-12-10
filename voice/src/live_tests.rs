@@ -375,12 +375,6 @@ async fn speech_plays_and_the_voice_is_speaking_until_it_has_been_played() {
     assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![7; 4800]));
     assert_eq!(
         run.seen().await,
-        ToWindow::Said {
-            text: "On it.".into()
-        }
-    );
-    assert_eq!(
-        run.seen().await,
         ToWindow::State {
             state: State::Listening
         }
@@ -533,7 +527,7 @@ async fn the_meter_hears_the_mic_and_the_speech_and_is_quiet_while_muted() {
             ToWindow::State {
                 state: State::Muted,
             } => break,
-            ToWindow::Levels { .. } | ToWindow::Said { .. } | ToWindow::State { .. } => {}
+            ToWindow::Levels { .. } | ToWindow::State { .. } => {}
             other => panic!("{other:?}"),
         }
     }

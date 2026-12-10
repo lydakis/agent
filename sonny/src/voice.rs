@@ -407,8 +407,6 @@ pub enum Came {
     Levels(Levels),
     /// What the person said, final.
     Heard(String),
-    /// What the voice said, final: not drawn.
-    Said,
     Tool {
         id: String,
         name: String,
@@ -432,7 +430,6 @@ fn came(frame: &Value) -> Option<Came> {
     Some(match frame["type"].as_str()? {
         "state" => Came::State(State::of(frame["state"].as_str()?)?),
         "heard" => Came::Heard(field("text")),
-        "said" => Came::Said,
         "levels" => {
             let level = |key: &str| frame[key].as_u64().map_or(0, |n| n.min(7) as u8);
             Came::Levels(Levels {

@@ -519,12 +519,15 @@ impl Processor {
             {
                 out.copy_from_slice(&input);
             }
+            if self.muted {
+                // Muted: the room never leaves this machine and nothing streams
+                // over the audio pipe or remote link; AEC still runs above so
+                // echo cancellation stays converged when unmuted.
+                self.frame.clear();
+                continue;
+            }
             for sample in out {
-                let sample = match self.muted {
-                    // Muted: the room never leaves this machine.
-                    true => 0,
-                    false => (sample.clamp(-1.0, 1.0) * 32767.0) as i16,
-                };
+                let sample = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
                 self.frame.push(sample);
                 if self.frame.len() == MIC_FRAME {
                     frames.push(std::mem::replace(
@@ -612,12 +615,15 @@ mod tests {
     }
 
     #[test]
-    fn muted_the_mic_sends_only_silence() {
+    fn muted_the_mic_emits_no_frames_and_resumes_when_unmuted() {
         let mut processor = Processor::new(16_000, 16_000);
         processor.muted = true;
         let frames = processor.captured(&tone(16_000, 300.0, 0.5, 0.5));
+        assert!(frames.is_empty(), "muted mic must not stream frames");
+        processor.muted = false;
+        let frames = processor.captured(&tone(16_000, 300.0, 0.5, 0.5));
         assert!(!frames.is_empty());
-        assert!(frames.iter().flatten().all(|s| *s == 0));
+        assert!(frames.iter().all(|frame| frame.len() == MIC_FRAME));
     }
 
     #[test]

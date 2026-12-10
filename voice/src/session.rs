@@ -159,6 +159,8 @@ pub struct Session {
     /// to which silence has gone in its place.
     mic_at: Instant,
     silent_to: Option<Instant>,
+    /// Whether silence filling was triggered by an unmuted mic stall (for logging).
+    stalled: bool,
 }
 
 /// How a session ended.
@@ -205,12 +207,13 @@ impl Session {
             meter: Meter::default(),
             mic_at: Instant::now(),
             silent_to: None,
+            stalled: false,
         }
     }
 
     fn name(&mut self, what: &str) -> String {
         self.names += 1;
-        format!("{what}-{}-{}", std::process::id(), self.names)
+        format!("{what}{}", self.names)
     }
 
     fn tell(&self, frame: ToWindow) {
@@ -315,16 +318,15 @@ impl Session {
     /// the answer then being said and the agent the window went to
     /// included: Sonic takes history only before audio starts.
     fn open(&mut self) -> oneshot::Receiver<Result<Opened, Failure>> {
-        let prompt = self.name("prompt");
-        let audio = self.name("audio");
-        let system = self.name("system");
+        let prompt = "p".to_owned();
+        let audio = "a".to_owned();
         let mut setup = vec![
             events::session_start(self.start.silence),
             events::prompt_start(&prompt, &self.start.voice, &self.start.tools),
         ];
         setup.extend(events::text(
             &prompt,
-            &system,
+            "s",
             "SYSTEM",
             false,
             &self.start.instructions,
@@ -386,6 +388,12 @@ impl Session {
             .send(&events::audio_input(&live.prompt, &live.audio, &b64));
     }
 
+    /// Whether the buffered replay frames contain speech worth replaying on a
+    /// renewal or replacement connection.
+    fn should_replay(&self) -> bool {
+        !self.muted && self.replay.iter().any(|frame| !audio::is_silent(frame))
+    }
+
     /// Text from the window, as the person's: sent on the connection in
     /// use when it can be, else kept for the next.
     fn told(&mut self, current: Option<&Live>, handing_over: bool, text: String) {
@@ -414,7 +422,7 @@ impl Session {
     }
 
     fn inject(&mut self, live: &Live, text: &str) {
-        let content = self.name("text");
+        let content = self.name("t");
         for event in events::text(&live.prompt, &content, "USER", true, text) {
             live.conn.send(&event);
         }
@@ -505,6 +513,9 @@ impl Session {
                             return Outcome::Stopped;
                         }
                         FromWindow::Mute { on } => {
+                            if on && !self.muted {
+                                self.replay.clear();
+                            }
                             self.muted = on;
                             let _ = self.audio.to.send(ToAudio::Mute(on));
                             if current.is_some() {
@@ -544,7 +555,7 @@ impl Session {
                             // A result for a connection since replaced is dropped:
                             // the new one never made that call.
                             if let Some(live) = current.as_ref().filter(|live| live.number == number) {
-                                let name = self.name("result");
+                                let name = self.name("r");
                                 for event in events::tool_result(&live.prompt, &name, &id, &events::result_json(&content)) {
                                     live.conn.send(&event);
                                 }
@@ -570,7 +581,8 @@ impl Session {
                 heard = self.audio.from.recv() => match heard {
                     Some(FromAudio::Mic(frame)) => {
                         self.mic_at = Instant::now();
-                        if self.silent_to.take().is_some() {
+                        self.silent_to = None;
+                        if std::mem::take(&mut self.stalled) {
                             note!("the mic sends again");
                         }
                         if !heard_mic {
@@ -578,7 +590,8 @@ impl Session {
                             opening = Some(self.open());
                         }
                         let frame = match self.muted {
-                            // Sonic needs audio all along: silence while muted.
+                            // Sonic needs audio all along: silence for any
+                            // in-flight frame while muted.
                             true => vec![0; frame.len()],
                             false => frame,
                         };
@@ -592,9 +605,11 @@ impl Session {
                         if let Some(live) = &current {
                             Self::send_mic(live, &frame);
                         }
-                        self.replay.push_back(frame);
-                        if self.replay.len() > REPLAY_FRAMES {
-                            self.replay.pop_front();
+                        if !self.muted {
+                            self.replay.push_back(frame);
+                            if self.replay.len() > REPLAY_FRAMES {
+                                self.replay.pop_front();
+                            }
                         }
                     }
                     Some(FromAudio::DeviceError(code, detail)) => {
@@ -740,20 +755,23 @@ impl Session {
 
     /// What a connection taking over gets: the background with the talk
     /// since the voice last sent, the mic's block with its last seconds of
-    /// audio, and what the window sent meanwhile. What waited on the
-    /// connection before it is let go: its tool calls are not this one's.
+    /// audio (when unmuted and non-silent), and what the window sent meanwhile.
+    /// What waited on the connection before it is let go: its tool calls are
+    /// not this one's.
     ///
     /// The background goes as the person's, not interactive, so nothing is
     /// asked of Sonic: in the system prompt, Sonic's content filter refuses
     /// words a conversation may well hold.
     fn switched(&mut self, live: &mut Live) {
         let talk = self.talk_since_sent();
+        let replay = self.should_replay();
+        let replay_frames = if replay { self.replay.len() } else { 0 };
         live.told.push_str(&format!(
             ", background {} bytes, talk {} lines ({} bytes), mic replay {} frames",
             self.start.context.len(),
             talk.as_ref().map_or(0, |_| self.talk.len()),
             talk.as_ref().map_or(0, String::len),
-            self.replay.len()
+            replay_frames
         ));
         let told: Vec<&str> = [Some(self.start.context.as_str()), talk.as_deref()]
             .into_iter()
@@ -762,15 +780,16 @@ impl Session {
             .collect();
         let told = told.join("\n\n");
         if !told.is_empty() {
-            let content = self.name("history");
-            for event in events::text(&live.prompt, &content, "USER", false, &told) {
+            for event in events::text(&live.prompt, "h", "USER", false, &told) {
                 live.conn.send(&event);
             }
         }
         live.conn
             .send(&events::audio_start(&live.prompt, &live.audio));
-        for frame in &self.replay {
-            Self::send_mic(live, frame);
+        if replay {
+            for frame in &self.replay {
+                Self::send_mic(live, frame);
+            }
         }
         self.hearing = false;
         self.answering = false;
@@ -779,18 +798,22 @@ impl Session {
         self.flush(live);
     }
 
-    /// While the mic sends nothing, silence in its place, up to now, so
-    /// Sonic never goes without audio long enough to end the connection.
+    /// While the mic sends nothing (link stall or muted), silence goes in its
+    /// place, up to now, so Sonic never goes without audio long enough to end
+    /// the connection.
     fn fill_silence(&mut self, live: &Live) {
         let now = Instant::now();
         if now.duration_since(self.mic_at) < STALL {
             return;
         }
         let from = *self.silent_to.get_or_insert_with(|| {
-            note!(
-                "the mic sent nothing for {}: silence goes in its place",
-                took(STALL)
-            );
+            if !self.muted {
+                self.stalled = true;
+                note!(
+                    "the mic sent nothing for {}: silence goes in its place",
+                    took(STALL)
+                );
+            }
             self.mic_at
         });
         let frames = now.duration_since(from).as_millis() / FRAME.as_millis();
@@ -914,9 +937,6 @@ impl Session {
                     ("ASSISTANT", "TEXT", true) if !text.is_empty() => {
                         self.remember("ASSISTANT", text);
                         self.last_said = Instant::now();
-                        self.tell(ToWindow::Said {
-                            text: text.to_owned(),
-                        });
                     }
                     ("ASSISTANT", "AUDIO", _) => {
                         self.last_said = Instant::now();

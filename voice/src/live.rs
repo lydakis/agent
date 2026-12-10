@@ -190,8 +190,6 @@ pub struct Live {
     events: u64,
     /// The person's words not yet told, oldest first.
     words: VecDeque<Words>,
-    /// What the voice says, told once it has been played.
-    saying: String,
     /// The delegation the window's words answer: the latest.
     delegation: Option<String>,
     /// Text from the window before the session started.
@@ -225,7 +223,6 @@ impl Live {
             audio,
             events: 0,
             words: VecDeque::new(),
-            saying: String::new(),
             delegation: None,
             queued: Vec::new(),
             opening: VecDeque::new(),
@@ -523,16 +520,9 @@ impl Live {
         }
     }
 
-    /// The speech sent has been played: what it said is told.
+    /// The speech sent has finished playing.
     fn spoke(&mut self) {
         self.speaking = false;
-        let said = std::mem::take(&mut self.saying);
-        let said = said.trim();
-        if !said.is_empty() {
-            self.tell(ToWindow::Said {
-                text: said.to_owned(),
-            });
-        }
         self.show();
     }
 
@@ -560,7 +550,6 @@ impl Live {
                 start_ms: event["start_ms"].as_u64().unwrap_or(0),
                 text: text("delta").to_owned(),
             }),
-            "session.output_transcript.delta" => self.saying.push_str(text("delta")),
             "session.delegation.created" => {
                 let delegation = &event["delegation"];
                 let Some(id) = delegation["id"].as_str() else {

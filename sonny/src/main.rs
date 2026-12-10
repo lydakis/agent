@@ -23688,7 +23688,6 @@ impl App {
                     voice.heard(text);
                 }
             }
-            voice::Came::Said => {}
             // A read already under way, for a start or a switch here,
             // gives the helper the conversation as it stands.
             voice::Came::Background => {
@@ -53197,7 +53196,6 @@ mod tests {
                 json!({"type": "state", "state": "listening"}),
                 json!({"type": "heard", "text": "Run the tests,"}),
                 json!({"type": "heard", "text": "then ship it."}),
-                json!({"type": "said", "text": "On it."}),
                 json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
             ],
         )

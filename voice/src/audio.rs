@@ -2,6 +2,8 @@
 //! machine the audio half runs on: echo-cancelled mic frames up (16 kHz,
 //! 512 samples, 32 ms), speech down (24 kHz), and a few words of control.
 use crate::log::note;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -10,6 +12,14 @@ pub const MIC_RATE: u32 = 16_000;
 pub const MIC_FRAME: usize = 512;
 /// Speech's rate, as Sonic sends it.
 pub const SPEAK_RATE: u32 = 24_000;
+/// Peak amplitude at or below which a post-Sonora frame is treated as silence
+/// for renewal replay skipping (-78 dBFS).
+pub const SILENCE_FLOOR: u16 = 4;
+
+/// Whether every sample in `samples` falls within [`SILENCE_FLOOR`].
+pub fn is_silent(samples: &[i16]) -> bool {
+    samples.iter().all(|&s| s.unsigned_abs() <= SILENCE_FLOOR)
+}
 
 /// How a spawned audio half is told the window's name.
 pub const NAME_VAR: &str = "SONNY_VOICE_NAME";
@@ -422,8 +432,13 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let to = link.to.clone();
+    let muted = Arc::new(AtomicBool::new(false));
+    let down_muted = Arc::clone(&muted);
     let mut down = tokio::spawn(async move {
         while let Some(frame) = pipe::read_to(&mut reader).await {
+            if let ToAudio::Mute(on) = frame {
+                down_muted.store(on, Ordering::Relaxed);
+            }
             if to.send(frame).is_err() {
                 return;
             }
@@ -433,6 +448,11 @@ where
         tokio::select! {
             from = link.from.recv() => {
                 let Some(from) = from else { return };
+                // Drop any buffered mic frames while muted so nothing streams
+                // over the pipe or remote link.
+                if matches!(from, FromAudio::Mic(_)) && muted.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let last = matches!(from, FromAudio::Moved(_) | FromAudio::DeviceError(..));
                 if pipe::write(&mut writer, &pipe::encode_from(&from)).await.is_err() || last {
                     return;
@@ -664,6 +684,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(devices.from.recv().await, Some(ToAudio::Speak(vec![4; 10])));
+        // Muted: serve drops buffered mic frames instead of streaming zeros over the link.
+        pipe::write(&mut write, &pipe::encode_to(&ToAudio::Mute(true)))
+            .await
+            .unwrap();
+        assert_eq!(devices.from.recv().await, Some(ToAudio::Mute(true)));
+        devices.to.send(FromAudio::Mic(vec![0; 512])).await.unwrap();
         devices.to.send(FromAudio::Moved(None)).await.unwrap();
         assert_eq!(
             pipe::read_from(&mut read).await,
