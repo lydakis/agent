@@ -22,6 +22,8 @@ Patched (`src/event.rs`, `src/event/sys/unix/parse.rs`, with tests):
   Sonny's `term.rs` reads it.
 - Any other finished `CSI ?` sequence ends there, as upstream's fix for the
   same wedge (crossterm-rs/crossterm #1106, not yet released).
+- `ESC ]` with nothing more to read is Alt+], as a lone `ESC` is Esc, and an
+  OSC answer's number alone is waited on no longer than `OSC_MAX` bytes.
 - `Event` is no longer `Copy` without the `bracketed-paste` feature (it never
   was with it, which is how Sonny builds it).
 

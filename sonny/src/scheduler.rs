@@ -1110,15 +1110,15 @@ pub fn run() -> i32 {
     let mut kept = Kept::read(&places);
     let mut fleet = Fleet::new();
     let mut folder = None;
-    let mut last_look = std::time::Instant::now() - LOOK_EVERY;
-    let mut last_watch = std::time::Instant::now() - WATCH_EVERY;
+    let mut last_look: Option<std::time::Instant> = None;
+    let mut last_watch: Option<std::time::Instant> = None;
     let mut rang = true;
     let mut first = true;
     loop {
         if orphaned() {
             return let_job_go();
         }
-        let every_minute = last_look.elapsed() >= LOOK_EVERY;
+        let every_minute = due(last_look, LOOK_EVERY);
         // Sonny upgraded where it stays: the new one schedules from here.
         // So does a new one when the time zone changed, as the C library
         // keeps the zone it read at the start: its calendar times are
@@ -1183,9 +1183,9 @@ pub fn run() -> i32 {
             schedule.file(name, instant);
         }
         // Watched paths every two seconds, however often it wakes.
-        let watch = instant.duration_since(last_watch) >= WATCH_EVERY;
+        let watch = due(last_watch, WATCH_EVERY);
         if watch {
-            last_watch = instant;
+            last_watch = Some(instant);
         }
         fired |= schedule.pass(
             &mut fleet,
@@ -1214,15 +1214,24 @@ pub fn run() -> i32 {
             kept.write(&places);
         }
         if every_minute {
-            last_look = std::time::Instant::now();
+            last_look = Some(std::time::Instant::now());
         }
         // Asleep until the next time, a watched path's next look, a fire
         // run again, or a ring.
         let minute = Duration::from_secs((60 - now.rem_euclid(60)) as u64).min(LOOK_EVERY);
-        let watch_in = WATCH_EVERY.saturating_sub(last_watch.elapsed());
+        let watch_in = last_watch.map_or(Duration::ZERO, |at| {
+            WATCH_EVERY.saturating_sub(at.elapsed())
+        });
         let wake = schedule.wake(&fleet, minute, watch_in);
         rang = bell.wait(wake.max(Duration::from_millis(50)));
     }
+}
+
+/// Whether `every` has passed since `last`, or it never happened: at once
+/// on the first, as a machine up for less than `every` has no instant that
+/// far back to start from.
+pub(crate) fn due(last: Option<std::time::Instant>, every: Duration) -> bool {
+    last.is_none_or(|at| at.elapsed() >= every)
 }
 
 /// Read the definitions again: a new one is followed from the time kept
@@ -1961,6 +1970,16 @@ fn civil_from_days(days: i64) -> (i32, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first look, watch and ping go at once, however long the period
+    /// and however briefly the machine has been up: there is no instant
+    /// that far back to start from (the scheduler started within a minute
+    /// of boot panicked, and systemd started it again every ten seconds).
+    #[test]
+    fn the_first_look_goes_at_once_on_a_machine_just_up() {
+        assert!(due(None, Duration::MAX));
+        assert!(!due(Some(std::time::Instant::now()), LOOK_EVERY));
+    }
 
     #[test]
     fn a_window_ending_while_it_waits_apart_ends_at_once() {
