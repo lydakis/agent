@@ -349,7 +349,15 @@ turn, pacing, and failed attempts with their waits; a summary's call counts
 only its own preparing), and the store keeps running
 totals: per turn (`input_tokens`, `output_tokens`, `cached_input_tokens`,
 `model_rounds`, `started_ms`, `finished_ms`) and per bot (`tokens_used`,
-`input_tokens`, `cached_input_tokens`). Both report `cache_hit`, the share of
+`input_tokens`, `cached_input_tokens`). Each bot also keeps how full its
+context is (protocol 125, schema 127): `inspect` gives `context_tokens`, what
+its next call reads before anything new (its last round's input and what that
+round wrote, the last attempt's after a fallback; a summary's call is not
+its conversation's), and `context_window`, the window of the model that
+served it when known, both left out until its first round, and a fork's
+until its own, so a client shows how full the context is without reading
+the bot's events. A store brought to 127 reads each bot's from its newest
+round still kept. Both report `cache_hit`, the share of
 input tokens the provider served from its prompt cache, to three places; it
 is the number the context window's hysteresis exists to keep high, and
 `stats` reports the same totals and ratio for every turn since the daemon
@@ -2253,7 +2261,7 @@ none for a person's) and, in `prompts`, its `text` within the read's
 and their prompt says `quotes_more` and `truncated`; Sonny's approver reads a quote of the person's own words as
 consent only in a prompt the person sent, and any other as asking for
 nothing.
-`{"op":"prompts","bot","turn","bytes"?,"persons"?,"persons_each"?}` reads a turn's words and calls
+`{"op":"prompts","bot","turn","bytes"?,"persons"?,"persons_each"?,"calls"?}` reads a turn's words and calls
 as an approver judges them, within `bytes` of text (default 64 KiB, at most
 256 KiB): the turn's prompt and each steer it absorbed, in order, with
 `from` or `origin`, and `prompts_more` when steers were left out; the calls it started, each with its argument preview,
@@ -2293,7 +2301,11 @@ or left out whole, with `persons_more` when some were left out
 crowd the person's words out of `earlier`; a partial index
 (`messages_persons`) keeps the read to the person's messages alone, at
 most 256 of them are looked at, and one whose length alone is past
-`persons_each` is passed over unread. A fork keeps the source's binding, instructions,
+`persons_each` is passed over unread. With `"calls": false` (protocol
+125), only the words are read: `calls`, `calls_more`, `written`,
+`written_more` and each prompt's `refused` are left out, and the read no
+longer grows with the turn, as a client that shows who started a turn
+needs. A fork keeps the source's binding, instructions,
 and tools, and takes no text of its own; the source is never changed. Workspaces, wherever given, must already exist and be absolute. Use the actual returned checkpoint
 and turn IDs, not the illustrative numbers. Names are immutable bot identities
 within one store; rename/alias operations are not implemented. A fork starts

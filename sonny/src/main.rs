@@ -4460,6 +4460,9 @@ async fn run() -> Result<bool, String> {
     let switched =
         (switching && !already).then(|| start_daemon_replacing(&options.store, &options.socket));
     let replaced = matches!(switched, Some(Ok(())));
+    // The window follows its agent from here: what happens after it
+    // connects, and no earlier.
+    let opened = now_ms();
     let (client, mut events, companions) = match Client::connect(&options.socket).await {
         Ok((client, events)) if replaced => (client, events, Companions::Replace),
         Ok((client, events)) => (client, events, Companions::Add),
@@ -4551,7 +4554,7 @@ async fn run() -> Result<bool, String> {
     // the page arrives as an event, not lost between the two. They are
     // all the first frame waits on (the Rulebook's Reading, A chat that
     // loads); the rest is read beside the window ([`App::open_beside`]).
-    let newest = follow_bot(&client, &name).await?;
+    let newest = follow_bot(&client, &name, opened).await?;
     let caught = caught_up(&mut events).await;
     let after = options.side.unwrap_or(0);
     let (bot, page) = tokio::join!(
@@ -4590,8 +4593,8 @@ async fn run() -> Result<bool, String> {
             .unwrap_or_else(|e| e.into_inner())
             .take();
     }
-    app.context = caught.context;
-    app.window = caught.window;
+    app.context = bot["context_tokens"].as_u64();
+    app.window = bot["context_window"].as_u64();
     app.compacted = caught.compacted.clone();
     app.paused = caught.paused(&app.client);
     app.page = Some(page);
@@ -5630,30 +5633,19 @@ async fn read_conversation(
     Some(history)
 }
 
-/// Follow `bot` from the start of its turn before last: what the window
-/// needs of the replay ([`caught_up`]) is the context its last model round
-/// left, which that turn or the one after it holds, and a pause since the
-/// greeting. Its history is drawn from its items, so the events of every
-/// turn before, as many as the agent ever made, are not read again. The
-/// newest two turns it read are given back: the one running is among them,
-/// with when it began.
-async fn follow_bot(client: &Client, bot: &str) -> Result<Value, String> {
-    let newest = client
-        .request("turns", json!({"bot": bot, "newest": true, "limit": 2}))
-        .await
-        .map_err(|e| e.to_string())?;
-    let since = (newest["turns"].as_array().into_iter().flatten())
-        .filter_map(|turn| turn["started_ms"].as_i64())
-        .min();
-    let follow = match since {
-        Some(since) => json!({"bot": bot, "since_ms": since}),
-        None => json!({"bot": bot, "after": 0}),
-    };
-    client
-        .request("follow", follow)
-        .await
-        .map(|_| newest)
-        .map_err(|e| e.to_string())
+/// Follow `bot` from `opened`, when the window connected: what the window
+/// needs of the replay ([`caught_up`]) is a pause since the greeting. Its
+/// history is drawn from its items and how full its context is from its
+/// record, so no event from before is read again, however long its turn
+/// has run. The newest two turns are read with it and given back: the one
+/// running is among them, with when it began.
+async fn follow_bot(client: &Client, bot: &str, opened: u64) -> Result<Value, String> {
+    let (newest, followed) = tokio::join!(
+        client.request("turns", json!({"bot": bot, "newest": true, "limit": 2})),
+        client.request("follow", json!({"bot": bot, "since_ms": opened})),
+    );
+    followed.map_err(|e| e.to_string())?;
+    newest.map_err(|e| e.to_string())
 }
 
 /// Read past a follow's replay as it arrives, so a long one cannot fill
@@ -5664,10 +5656,6 @@ async fn caught_up(events: &mut Events) -> Caught {
         while let Some(event) = events.recv().await {
             if event["event"] == "follow_live" {
                 return;
-            }
-            if let Some(size) = context_after(&event) {
-                caught.context = Some(size);
-                caught.window = window_of(&event).or(caught.window);
             }
             // A pause or resume since the greeting, which no replay brings
             // again.
@@ -5683,13 +5671,10 @@ async fn caught_up(events: &mut Events) -> Caught {
     caught
 }
 
-/// What a follow's replay brought before it went live: the context after
-/// its last round and the model's window, and the pause as a pause or
-/// resume meanwhile left it.
+/// What a follow's replay brought before it went live: the newest
+/// compaction, and the pause as a pause or resume meanwhile left it.
 #[derive(Default)]
 struct Caught {
-    context: Option<u64>,
-    window: Option<u64>,
     compacted: Option<Value>,
     pause: Option<Value>,
 }
@@ -12403,8 +12388,8 @@ impl App {
         // What happened while away is not known turn by turn: a kept
         // done window stays open from here on, as any other.
         self.kept.showing = false;
-        self.context = caught.context.or(self.context);
-        self.window = caught.window.or(self.window);
+        self.context = record["context_tokens"].as_u64().or(self.context);
+        self.window = record["context_window"].as_u64().or(self.window);
         self.compacted = caught.compacted.clone().or(self.compacted.take());
         if let Some(history) = history {
             self.draw_since(history).await;
@@ -29522,7 +29507,7 @@ fn shimmer(text: &str, since: Duration) -> Vec<Span<'static>> {
 /// Message `message` of `bot`, its words as the person wrote them, read
 /// whole from the store: what its staged row shows.
 async fn read_prompt(client: &Client, bot: &str, message: i64) -> Option<String> {
-    let asked = json!({"bot": bot, "turn": message, "bytes": PROMPT_READ_BYTES});
+    let asked = json!({"bot": bot, "turn": message, "bytes": PROMPT_READ_BYTES, "calls": false});
     let read = client.request("prompts", asked).await.ok()?;
     let text = read["prompts"][0]["text"].as_str()?;
     Some(text.to_owned())
@@ -29550,9 +29535,11 @@ async fn read_call(client: &Client, bot: &str, id: &str) -> Option<(String, Valu
     ))
 }
 
-/// What `prompts` is asked for the words that started `turn` of `bot`.
+/// What `prompts` is asked for the words that started `turn` of `bot`:
+/// the words alone, without the turn's calls, so a long turn costs no
+/// more to read than a short one.
 fn prompts_asked(bot: &str, turn: i64) -> Value {
-    json!({"bot": bot, "turn": turn, "bytes": 4096})
+    json!({"bot": bot, "turn": turn, "bytes": 4096, "calls": false})
 }
 
 /// A page of the bot's older items, read beside the loop that takes keys
@@ -29817,8 +29804,9 @@ struct Reattached {
 /// read what happened while away, in the order the window applies it:
 /// beside its loop, so keys never wait on any of it.
 async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
+    let opened = now_ms();
     let (client, mut events, companions) = connect(&asked.options, Asking::Never).await?;
-    follow_bot(&client, &asked.bot).await?;
+    follow_bot(&client, &asked.bot, opened).await?;
     let caught = caught_up(&mut events).await;
     // Read after the replay, so a turn that ends meanwhile arrives as an
     // event rather than lost between the two.
@@ -32819,19 +32807,17 @@ mod tests {
         assert_eq!(turn_reads.load(Ordering::SeqCst), 0);
     }
 
+    /// However long its agent has worked, a window replays nothing from
+    /// before it connected: its history is read from its items and how
+    /// full its context is from its record.
     #[tokio::test]
-    async fn a_window_follows_its_agent_from_its_turn_before_last_not_its_first_event() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn a_window_follows_its_agent_from_when_it_connected() {
         let follows = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (seen, fresh) = (follows.clone(), Arc::new(AtomicBool::new(false)));
-        let new = fresh.clone();
+        let seen = follows.clone();
         let client =
             daemon_answering(
                 move |asked| match asked["op"].as_str().unwrap_or_default() {
                     // Newest first: one running, the one before it ended.
-                    "turns" if new.load(Ordering::SeqCst) => {
-                        json!({"turns": [], "next_before": null})
-                    }
                     "turns" => {
                         json!({"turns": [{"turn": 9, "status": "running", "started_ms": 9_000},
                 {"turn": 7, "status": "completed", "started_ms": 7_000}], "next_before": 7})
@@ -32844,15 +32830,11 @@ mod tests {
                 },
             )
             .await;
-        follow_bot(&client, "shop.lead").await.unwrap();
-        // An agent that ran no turn yet has no events to skip.
-        fresh.store(true, Ordering::SeqCst);
-        follow_bot(&client, "shop.lead").await.unwrap();
+        let newest = follow_bot(&client, "shop.lead", 123_456).await.unwrap();
+        assert_eq!(newest["turns"][0]["turn"], 9);
         let follows = follows.lock().unwrap();
-        assert_eq!(follows[0]["since_ms"], 7_000);
+        assert_eq!(follows[0]["since_ms"], 123_456);
         assert!(follows[0]["after"].is_null());
-        assert_eq!(follows[1]["after"], 0);
-        assert!(follows[1]["since_ms"].is_null());
     }
 
     #[tokio::test]
