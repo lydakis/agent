@@ -242,7 +242,8 @@ mod tests {
         let names = home.as_path().join("names");
         std::fs::create_dir_all(&names).unwrap();
         // A process that is gone: a child that has exited and been reaped.
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let mut gone =
+            agent_client::process::spawn(&mut std::process::Command::new("true")).unwrap();
         let gone = (gone.id(), gone.wait().unwrap()).0;
         let left = [
             format!(".{LOOKOUT}.{gone}.partial"),

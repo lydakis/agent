@@ -253,12 +253,13 @@ fn resumable(command: Vec<String>) -> Option<Vec<String>> {
 
 /// Run the herdr CLI for at most `limit`; whether it succeeded.
 fn run(bin: &Path, args: &[&str], limit: Duration) -> bool {
-    let child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let child = agent_client::process::spawn(
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     let Ok(mut child) = child else {
         return false;
     };

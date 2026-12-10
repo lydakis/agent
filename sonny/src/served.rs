@@ -3304,8 +3304,7 @@ async fn answer(
                 )
             })?,
     };
-    let mut child = command
-        .spawn()
+    let mut child = agent_client::process::spawn_tokio(&mut command)
         .map_err(|e| ("tool_failed", format!("{}: {e}", me.display())))?;
     let group = child.id().map(Group::new);
     if let Some(mut stdin) = child.stdin.take() {

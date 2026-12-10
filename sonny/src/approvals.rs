@@ -1180,13 +1180,14 @@ mod tests {
         let dir = std::fs::canonicalize(&dir).unwrap();
         let repo = dir.join("repo");
         let git = |at: &std::path::Path, args: &[&str]| {
-            let done = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(args)
-                .current_dir(at)
-                .env("GIT_CEILING_DIRECTORIES", &dir)
-                .output()
-                .unwrap();
+            let done = agent_client::process::output(
+                std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(args)
+                    .current_dir(at)
+                    .env("GIT_CEILING_DIRECTORIES", &dir),
+            )
+            .unwrap();
             assert!(done.status.success(), "{args:?}");
         };
         git(&repo, &["init", "-q", "-b", "main"]);

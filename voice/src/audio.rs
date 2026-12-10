@@ -292,13 +292,14 @@ impl Leg {
                 None => command.env_remove(key),
             };
         }
-        let mut child = command
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| ("device_lost", format!("{program}: {e}")))?;
+        let mut child = agent_client::process::spawn_tokio(
+            command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::inherit())
+                .kill_on_drop(true),
+        )
+        .map_err(|e| ("device_lost", format!("{program}: {e}")))?;
         let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(("device_lost", format!("{program}: no pipes")));
         };

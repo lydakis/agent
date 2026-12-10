@@ -1688,7 +1688,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sonny-fifo-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("pipe.svg");
-        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        let made = agent_client::process::status(std::process::Command::new("mkfifo").arg(&fifo));
         if made.is_ok_and(|s| s.success()) {
             // Opening it would wait for a writer that never comes.
             let mut pane = Pane::preview(&format!("file://{}", fifo.display()), &dir, 60).unwrap();

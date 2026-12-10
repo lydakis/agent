@@ -728,10 +728,13 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
             if let Some(cwd) = config.cwd.as_ref().map(|cwd| home_relative(cwd)) {
                 process.current_dir(cwd);
             }
-            let (transport, stderr) = TokioChildProcess::builder(process)
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("{command}: {e}"))?;
+            let started = {
+                let _held = agent_client::process::held();
+                TokioChildProcess::builder(process)
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+            };
+            let (transport, stderr) = started.map_err(|e| format!("{command}: {e}"))?;
             let group = Group::of(transport.id(), grouped);
             let tail = Arc::new(Mutex::new(VecDeque::new()));
             if let Some(stderr) = stderr {

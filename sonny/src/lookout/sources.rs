@@ -1219,19 +1219,20 @@ async fn once(
     if source.wants.is_some() {
         command.env("SONNY_SOURCE_WANTS", wants_file(dir));
     }
-    let mut child = command
-        .arg("-c")
-        .arg(&source.command)
-        .env("SONNY_SOURCE", &source.name)
-        .env("SONNY_SOURCE_DIR", dir)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let mut child = agent_client::process::spawn_tokio(
+        command
+            .arg("-c")
+            .arg(&source.command)
+            .env("SONNY_SOURCE", &source.name)
+            .env("SONNY_SOURCE_DIR", dir)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true),
+    )
+    .map_err(|e| e.to_string())?;
     let _group = child.id().map(|pid| {
         let group = pid as i32;
         if let Ok(mut groups) = GROUPS.lock() {

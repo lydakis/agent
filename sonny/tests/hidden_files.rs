@@ -5,20 +5,21 @@ use std::path::Path;
 /// What `sonny tool live` answers for `markdown`, run in `folder` with `home`.
 fn live(home: &Path, folder: &Path, markdown: &str) -> serde_json::Value {
     use std::io::Write;
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sonny"))
-        .args(["tool", "live"])
-        .current_dir(folder)
-        .env("HOME", home)
-        .env("AGENT_TEST_HOME", home)
-        .env("AGENT_BOT", "Reader")
-        .env_remove("AGENT_STORE")
-        .env_remove("AGENT_SOCKET")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = agent_client::process::spawn(
+        std::process::Command::new(env!("CARGO_BIN_EXE_sonny"))
+            .args(["tool", "live"])
+            .current_dir(folder)
+            .env("HOME", home)
+            .env("AGENT_TEST_HOME", home)
+            .env("AGENT_BOT", "Reader")
+            .env_remove("AGENT_STORE")
+            .env_remove("AGENT_SOCKET")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped()),
+    )
+    .unwrap();
     let invocation = serde_json::json!({
         "bot": "Reader",
         "pwd": folder,

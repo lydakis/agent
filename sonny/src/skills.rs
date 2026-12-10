@@ -106,13 +106,13 @@ fn install_browser() {
         return;
     };
     let refresh = move || {
-        let served = std::process::Command::new(program)
-            .args(["skills", "get", NAME])
-            // As its copy serves it, from the skills installed beside it.
-            .env_remove("AGENT_BROWSER_SKILLS_DIR")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
+        let served = agent_client::process::output(
+            std::process::Command::new(program)
+                .args(["skills", "get", NAME])
+                // As its copy serves it, from the skills installed beside it.
+                .env_remove("AGENT_BROWSER_SKILLS_DIR")
+                .stdin(std::process::Stdio::null()),
+        );
         if let Ok(served) = served
             && served.status.success()
             && let Ok(text) = String::from_utf8(served.stdout)
@@ -144,11 +144,11 @@ fn install_desktop() {
         return;
     };
     let refresh = move || {
-        let served = std::process::Command::new(program)
-            .args(["skills", "get", "desktop"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
+        let served = agent_client::process::output(
+            std::process::Command::new(program)
+                .args(["skills", "get", "desktop"])
+                .stdin(std::process::Stdio::null()),
+        );
         if let Ok(served) = served
             && let Some(text) = served_skill(&served.stdout)
         {

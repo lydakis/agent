@@ -3752,7 +3752,7 @@ fn gate(
     // says, so nothing it forked outlives the check.
     use std::os::unix::process::CommandExt;
     sh.process_group(0);
-    let mut child = sh.spawn().map_err(|e| format!("--if: {e}"))?;
+    let mut child = agent_client::process::spawn(&mut sh).map_err(|e| format!("--if: {e}"))?;
     // Read as it is written, so a gate that writes much never blocks on a
     // full pipe; only its end is kept.
     let wrote = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -7121,15 +7121,16 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let git = |args: &[&str]| {
             assert!(
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                    .args(args)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success(),
+                agent_client::process::output(
+                    std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&root)
+                        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                        .args(args)
+                )
+                .unwrap()
+                .status
+                .success(),
                 "{args:?}"
             );
         };
