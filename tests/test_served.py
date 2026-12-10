@@ -2159,7 +2159,9 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
 
     def test_on_a_slow_link_an_ask_goes_ahead_of_long_answers(self):
         from bench import link_wire
-        rate = 2 << 20
+        # 1 MB/s so eight 1 MiB pseudo-random ASCII answers (~650 KiB each
+        # after zstd compression) still take ~5 s while the ask jumps ahead.
+        rate = 1 << 20
         _, lender = self.linked(approval_mode='prompt', rate=rate)
         # The whole output a script gives is at most about 1 MB; use
         # incompressible pseudo-random ASCII so zstd frame compression does not
