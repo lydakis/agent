@@ -606,6 +606,9 @@ struct Checked {
     uploads: Vec<(String, String)>,
     /// Each file the browser reads, its uploads among them ([`stage_reads`]).
     reads: Vec<Read>,
+    /// The site it opens: the host of the page `open`, `goto` or `navigate`
+    /// names.
+    site: Option<String>,
 }
 
 /// A file a command has the browser read.
@@ -1172,8 +1175,20 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
     let mut ask = false;
     let mut subaction = None;
     let mut uploads = Vec::new();
+    let mut site = None;
     match command.as_str() {
-        "open" | "goto" | "navigate" | "pushstate" | "read" | "vitals" | "a11y" | "tab" => {}
+        "open" | "goto" | "navigate" => {
+            let page = rest
+                .iter()
+                .map(|&at| &args[at])
+                .find(|word| !word.starts_with("--"));
+            // One with no scheme agent-browser opens as https.
+            let url = page.map(|page| {
+                url::Url::parse(page).or_else(|_| url::Url::parse(&format!("https://{page}")))
+            });
+            site = url.and_then(|url| Some(url.ok()?.host_str()?.to_owned()));
+        }
+        "pushstate" | "read" | "vitals" | "a11y" | "tab" => {}
         "screenshot" => {
             // As agent-browser reads them: of the words but --full, two are
             // a selector and a path, and one is a path when it reads as one.
@@ -1360,6 +1375,7 @@ fn checked(line: &str, reach: &Reach) -> Result<Checked, String> {
         record,
         uploads,
         reads,
+        site,
     })
 }
 
@@ -2159,13 +2175,8 @@ impl LinkChrome {
                 .await
                 .ok()?;
         let mut sites: Vec<&str> = (self.changed.1.iter())
+            .filter(|key| sent_to(key, &site))
             .map(|key| key.trim_start_matches('.'))
-            .filter(|domain| {
-                site == *domain
-                    || site
-                        .strip_suffix(domain)
-                        .is_some_and(|sub| sub.ends_with('.'))
-            })
             .collect();
         if sites.is_empty() {
             return None;
@@ -2181,16 +2192,16 @@ impl LinkChrome {
     }
 }
 
-/// The site a command opens: the host of the page `open`, `goto` or
-/// `navigate` names.
-fn site_of(args: &[String]) -> Option<String> {
-    if !matches!(args.first()?.as_str(), "open" | "goto" | "navigate") {
-        return None;
+/// Whether Chrome sends the cookies of its `host_key` `key` to `site`: a
+/// host's own to it alone, a domain's (with a leading dot) to it and each
+/// host under it.
+fn sent_to(key: &str, site: &str) -> bool {
+    match key.strip_prefix('.') {
+        Some(domain) => {
+            site == domain || (site.strip_suffix(domain)).is_some_and(|sub| sub.ends_with('.'))
+        }
+        None => site == key,
     }
-    let page = args[1..].iter().find(|word| !word.starts_with('-'))?;
-    // One with no scheme agent-browser opens as https.
-    let url = url::Url::parse(page).or_else(|_| url::Url::parse(&format!("https://{page}")));
-    Some(url.ok()?.host_str()?.to_owned())
 }
 
 /// The cookie domains (Chrome's `host_key`) the person's Chrome added or
@@ -3376,7 +3387,7 @@ async fn drive(
         }
         let (mut said, ok) = (ran.said, ran.ok);
         if ran_it && ok {
-            opened = site_of(&command.args).or(opened);
+            opened = command.site.clone().or(opened);
         }
         // Over a link, an uploaded file as its agent named it; here, each
         // file read.
@@ -4073,17 +4084,24 @@ mod tests {
             copied_signins(&dir, "Work", BrowserSignins::Own, &data),
             None
         );
-        // What the agents open, by its site.
-        let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        // What the agents open, by its site: global flags and their values
+        // are not the page.
+        let site = |line: &str| checked(line, &reach(&root)).unwrap().site;
         assert_eq!(
-            site_of(&words("open https://app.slack.com/client")).as_deref(),
+            site("open https://app.slack.com/client").as_deref(),
             Some("app.slack.com")
         );
         assert_eq!(
-            site_of(&words("goto --new-tab mail.example/inbox")).as_deref(),
+            site("open --input-mode human mail.example/inbox").as_deref(),
             Some("mail.example")
         );
-        assert_eq!(site_of(&words("click @e1")), None);
+        assert_eq!(site("click @e1"), None);
+        // Whose cookies Chrome sends to it.
+        assert!(sent_to(".slack.com", "app.slack.com"));
+        assert!(sent_to(".slack.com", "slack.com"));
+        assert!(sent_to("app.slack.com", "app.slack.com"));
+        assert!(!sent_to("slack.com", "app.slack.com"));
+        assert!(!sent_to(".slack.com", "notslack.com"));
         // Their cookies as Chrome keeps them, by its time: microseconds
         // since 1601.
         let at = |when: std::time::SystemTime| {
