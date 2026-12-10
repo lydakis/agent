@@ -11,6 +11,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import store_down
 
@@ -149,7 +150,7 @@ class StoreDownTest(unittest.TestCase):
     opens what it leaves with each release's own daemon."""
 
     def setUp(self):
-        self.folder = tempfile.mkdtemp()
+        self.folder = self.enterContext(tempfile.TemporaryDirectory())
         self.store = os.path.join(self.folder, "state.sqlite")
         conn = sqlite3.connect(self.store)
         conn.executescript((FIXTURES / "store-v0.10.2.sql").read_text())
@@ -296,6 +297,16 @@ class StoreDownTest(unittest.TestCase):
         self.assertEqual([t["name"] for t in json.loads(tools)], ["shared"] + [t["name"] for t in own])
         self.assertNotIn("tool_choice", {row[1] for row in self.read("PRAGMA table_info(bots)")})
         self.assertEqual(self.read("SELECT name FROM sqlite_master WHERE name LIKE 'tool_sets%'"), [])
+
+    def test_a_failure_to_clear_sonnys_tool_set_marker_rolls_back_the_downgrade(self):
+        record = Path(self.store + ".sonny-migrated")
+        record.mkdir()  # Cannot read the marker.
+        with self.assertRaises(IsADirectoryError):
+            self.down("120")
+        self.assertEqual(self.read("PRAGMA user_version"), [(122,)])
+        self.assertEqual(self.read("SELECT name FROM tool_sets"), [("base",)])
+        record.rmdir()
+        self.assertEqual(self.down("120")["from"], 122)
 
     def test_a_gate_that_named_sets_names_their_tools_and_a_sandboxed_text_stays_shown(self):
         conn = sqlite3.connect(self.store)
@@ -496,7 +507,7 @@ class StoreDownTest(unittest.TestCase):
                 # Already the store's before the copy is written.
                 self.assertEqual(made, [mode])
                 self.assertEqual(stat.S_IMODE(os.stat(self.store + ".owner-lock").st_mode), 0o600)
-                with sqlite3.connect(copy) as conn:
+                with contextlib.closing(sqlite3.connect(copy)) as conn:
                     self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (122,))
                 # The next pass starts from 122 again.
                 Path(self.store).write_bytes(Path(copy).read_bytes())
@@ -575,11 +586,11 @@ class StoreDownTest(unittest.TestCase):
         # The store as it was is aside, the later work in it.
         [aside] = glob.glob(self.store + ".schema-122.*.backup")
         self.assertTrue(os.path.samefile(out["store_copy"], aside))
-        with sqlite3.connect(aside) as conn:
+        with contextlib.closing(sqlite3.connect(aside)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM nodes WHERE id=?", (self.original,)).fetchone(),
                              (0,))
         self.assertTrue(os.path.exists(copy))
-        self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
+        self.assertEqual(list(Path(self.folder).glob(".agent-restore-*")), [])
 
     def test_an_unpacked_copy_from_an_older_release_is_put_back_too(self):
         before = self.read("SELECT id,item FROM nodes ORDER BY id")
@@ -589,8 +600,30 @@ class StoreDownTest(unittest.TestCase):
         conn.execute("DELETE FROM nodes WHERE id=?", (self.original,))
         conn.commit()
         conn.close()
-        self.assertEqual(self.down("--restore", copy)["schema"], 122)
+        # Two restores in the same second must keep a separate backup each time.
+        with patch.object(store_down.time, "time", return_value=1_000_000):
+            first = self.down("--restore", copy)
+            second = self.down("--restore", copy)
+        self.assertEqual((first["schema"], second["schema"]), (122, 122))
+        self.assertNotEqual(first["store_copy"], second["store_copy"])
         self.assertEqual(self.read("SELECT id,item FROM nodes ORDER BY id"), before)
+
+    def test_restore_keeps_a_copy_named_like_the_staging_file(self):
+        copy = self.store + ".restore.partial"
+        with contextlib.closing(sqlite3.connect(self.store)) as conn:
+            conn.execute("VACUUM INTO ?", (copy,))
+            conn.execute("DELETE FROM nodes WHERE id=?", (self.original,))
+            conn.commit()
+        saved = Path(copy).read_bytes()
+        current = Path(self.store).read_bytes()
+        os.chmod(self.store, 0o640)
+        self.assertTrue(self.down("--restore", copy, "--dry-run")["dry_run"])
+        self.assertEqual(Path(self.store).read_bytes(), current)
+        self.assertEqual(Path(copy).read_bytes(), saved)
+        self.assertEqual(self.down("--restore", copy)["schema"], 122)
+        self.assertEqual(Path(self.store).read_bytes(), saved)
+        self.assertEqual(Path(copy).read_bytes(), saved)
+        self.assertEqual(stat.S_IMODE(os.stat(self.store).st_mode), 0o640)
 
     @unittest.skipUnless(store_down.unpacked_file(), "needs Python 3.14, or the zstandard module")
     def test_a_copy_that_does_not_unpack_whole_changes_nothing(self):
@@ -603,7 +636,7 @@ class StoreDownTest(unittest.TestCase):
             self.down("--restore", copy)
         self.assertEqual(Path(self.store).read_bytes(), before)
         self.assertEqual(glob.glob(self.store + ".*.backup"), [])
-        self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
+        self.assertEqual(list(Path(self.folder).glob(".agent-restore-*")), [])
 
     @unittest.skipUnless(store_down.unpacked_file(), "needs Python 3.14, or the zstandard module")
     def test_a_dry_restore_checks_the_copy_and_changes_nothing(self):
@@ -613,7 +646,7 @@ class StoreDownTest(unittest.TestCase):
         self.assertEqual((out["schema"], out["store_copy"], out["dry_run"]), (122, None, True))
         self.assertEqual(Path(self.store).read_bytes(), before)
         self.assertEqual(glob.glob(self.store + ".*.backup"), [])
-        self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
+        self.assertEqual(list(Path(self.folder).glob(".agent-restore-*")), [])
 
     @unittest.skipUnless(store_down.unpacked_file(), "needs Python 3.14, or the zstandard module")
     def test_a_copy_in_a_folder_whose_name_means_something_in_a_uri_is_put_back(self):
@@ -635,7 +668,7 @@ class StoreDownTest(unittest.TestCase):
             self.down("--restore", copy)
         self.assertEqual(Path(self.store).read_bytes(), before)
         self.assertEqual(glob.glob(self.store + ".*.backup"), [copy])
-        self.assertEqual(glob.glob(self.store + ".restore.partial"), [])
+        self.assertEqual(list(Path(self.folder).glob(".agent-restore-*")), [])
 
     def test_a_restore_onto_a_held_store_is_refused(self):
         copy = self.store + ".schema-115.backup"

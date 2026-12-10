@@ -1,6 +1,7 @@
 """The way back from relations (schema 124): they, and what each fork read
 them of, leave the store for a file beside it, which the daemon reads back
 when it brings the store forward again."""
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -75,7 +76,7 @@ class BackFromRelations(unittest.TestCase):
                 store_down.down(self.store, 123)
         with open(record) as f:
             self.assertEqual(f.read(), "ask-relations\nreaction-relations\n")
-        with sqlite3.connect(self.store) as conn:
+        with closing(sqlite3.connect(self.store)) as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (124,))
             self.assertEqual(conn.execute("SELECT count(*) FROM relations").fetchone(), (2,))
         self.assertFalse(os.path.exists(self.store + ".relations.jsonl.partial"))
