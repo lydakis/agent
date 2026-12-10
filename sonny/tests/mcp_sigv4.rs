@@ -285,7 +285,11 @@ fn a_server_refusing_discover_for_the_older_protocols_is_opened_with_initialize(
     assert_eq!(deploy(&home)["topic"], "deploy.done");
     let signed = signed(&home);
     let methods: Vec<&str> = signed.iter().filter_map(|r| r["method"].as_str()).collect();
-    assert_eq!(methods[..2], ["server/discover", "initialize"], "{methods:?}");
+    assert_eq!(
+        methods[..2],
+        ["server/discover", "initialize"],
+        "{methods:?}"
+    );
     let _ = server.kill();
     let _ = std::fs::remove_dir_all(&home);
 }
