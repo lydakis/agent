@@ -484,7 +484,28 @@ pub fn flags_of_relations(asked: &Value, answer: &dyn Fn(&Value) -> Value) -> Va
 /// with its call; its result read after it. A call that put no question
 /// is passed by.
 async fn asks_at(client: &Client, bot: &str, open: Asked) -> Option<Vec<crate::asks::Ask>> {
-    let mut nodes: Vec<i64> = (open.iter())
+    // What this process read whole before is read no more: an ask's call
+    // and its result do not change once both are there. Those of the bot
+    // no longer open go.
+    let store = client.identity().map(str::to_owned);
+    let known: HashMap<(i64, String), crate::asks::Ask> = match &store {
+        Some(store) => {
+            let mut kept = READ
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let of = kept.entry((store.clone(), bot.to_owned())).or_default();
+            of.retain(|(node, call), _| {
+                (open.iter()).any(|(at, asked, _)| (at, asked) == (node, call))
+            });
+            of.clone()
+        }
+        None => HashMap::new(),
+    };
+    let unread: Asked = (open.iter())
+        .filter(|(node, call, _)| !known.contains_key(&(*node, call.clone())))
+        .cloned()
+        .collect();
+    let mut nodes: Vec<i64> = (unread.iter())
         .filter(|(_, call, _)| !call.contains('/'))
         .map(|(node, _, _)| *node)
         .collect();
@@ -509,15 +530,44 @@ async fn asks_at(client: &Client, bot: &str, open: Asked) -> Option<Vec<crate::a
             }
         }
     }
-    let read = together((open.into_iter()).map(|(node, call, turn)| {
+    let read = together((unread.into_iter()).map(|(node, call, turn)| {
         let entry = entries.get(&node);
-        async move { ask_at(client, bot, entry, node, &call, turn).await }
+        async move {
+            let ask = ask_at(client, bot, entry, node, &call, turn).await;
+            ((node, call), ask)
+        }
     }))
     .await;
-    read.into_iter()
-        .collect::<Option<Vec<_>>>()
-        .map(|asks| asks.into_iter().flatten().collect())
+    let mut read: HashMap<(i64, String), Option<(crate::asks::Ask, bool)>> = (read.into_iter())
+        .map(|(key, ask)| Some((key, ask?)))
+        .collect::<Option<_>>()?;
+    if let Some(store) = store {
+        let mut kept = READ
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let of = kept.entry((store, bot.to_owned())).or_default();
+        for (key, ask) in &read {
+            if let Some((ask, true)) = ask {
+                of.insert(key.clone(), ask.clone());
+            }
+        }
+    }
+    Some(
+        (open.into_iter())
+            .filter_map(|(node, call, _)| {
+                let key = (node, call);
+                (known.get(&key).cloned()).or_else(|| Some(read.remove(&key)??.0))
+            })
+            .collect(),
+    )
 }
+
+/// The asks [`asks_at`] read whole with their result, by store file and
+/// bot, each by node and call: kept for the process, as they no longer
+/// change.
+type Kept = HashMap<(String, String), HashMap<(i64, String), crate::asks::Ask>>;
+static READ: std::sync::LazyLock<std::sync::Mutex<Kept>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The question call `call` of `turn` put at `node` ([`asks_at`]): with
 /// `entry`, the node's own, for a call the model made. None when a read
@@ -529,7 +579,7 @@ async fn ask_at(
     node: i64,
     call: &str,
     turn: i64,
-) -> Option<Option<crate::asks::Ask>> {
+) -> Option<Option<(crate::asks::Ask, bool)>> {
     let is_call = |item: &Value| item["type"] == "function_call" && item["call_id"] == call;
     let (made, result, at) = match call.split_once('/') {
         // A script's step, kept with the script's call at its result, its
@@ -578,8 +628,8 @@ async fn ask_at(
         .and_then(|arguments| crate::asks::call(&crate::asks::id(turn, call), &arguments))
         .map(|ask| crate::asks::Ask { node: at, ..ask });
     Some(ask.map(|ask| match result {
-        Some(said) => crate::asks::settled(ask, &said),
-        None => ask,
+        Some(said) => (crate::asks::settled(ask, &said), true),
+        None => (ask, false),
     }))
 }
 
