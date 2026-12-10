@@ -117,7 +117,7 @@ pub struct Session {
     connections: u64,
     /// What was said since the voice last sent, oldest first, each line by
     /// who said it: what a new connection is told beside the background.
-    talk: VecDeque<(&'static str, String)>,
+    talk: VecDeque<String>,
     talk_bytes: usize,
     /// The voice called `send`: the talk before it is let go once the
     /// person's side next speaks, the voice's words about that call with it.
@@ -240,19 +240,21 @@ impl Session {
             self.talk.clear();
             self.talk_bytes = 0;
         }
-        self.talk_bytes += text.len();
-        self.talk.push_back((role, text.to_owned()));
+        let speaker = if role == "USER" { "User" } else { "Assistant" };
+        let line = format!("\n\n{speaker}:\n{text}");
+        self.talk_bytes += line.len();
+        self.talk.push_back(line);
         self.trim();
     }
 
     /// The talk kept within the cap, the background told with it counted.
     fn trim(&mut self) {
-        let cap = HISTORY_BYTES.saturating_sub(self.start.context.len() + TALK_HEADER.len());
+        let separator = if self.start.context.is_empty() { 0 } else { 2 };
+        let cap =
+            HISTORY_BYTES.saturating_sub(self.start.context.len() + separator + TALK_HEADER.len());
         while self.talk_bytes > cap {
-            let Some((_, text)) = self.talk.pop_front() else {
-                break;
-            };
-            self.talk_bytes -= text.len();
+            let line = self.talk.pop_front().expect("the bytes belong to the talk");
+            self.talk_bytes -= line.len();
         }
     }
 
@@ -262,13 +264,12 @@ impl Session {
         if self.sent || self.talk.is_empty() {
             return None;
         }
-        let lines: Vec<String> = (self.talk.iter())
-            .map(|(role, text)| match *role {
-                "USER" => format!("User:\n{text}"),
-                _ => format!("Assistant:\n{text}"),
-            })
-            .collect();
-        Some(format!("{TALK_HEADER}\n\n{}", lines.join("\n\n")))
+        let mut text = String::with_capacity(TALK_HEADER.len() + self.talk_bytes);
+        text.push_str(TALK_HEADER);
+        for line in &self.talk {
+            text.push_str(line);
+        }
+        Some(text)
     }
 
     /// A tool call told to the window: a call to send ends the talk the
@@ -500,8 +501,11 @@ impl Session {
                 }
                 Some(frame) = window.recv() => {
                     match frame {
-                        FromWindow::Stop => {
+                        FromWindow::Stop | FromWindow::InputError(_) => {
                             Self::finish([current, next, draining]).await;
+                            if let FromWindow::InputError(detail) = frame {
+                                return self.fail(Failure::new("invalid_frame", detail));
+                            }
                             return Outcome::Stopped;
                         }
                         FromWindow::Mute { on } => {
@@ -747,15 +751,17 @@ impl Session {
     /// asked of Sonic: in the system prompt, Sonic's content filter refuses
     /// words a conversation may well hold.
     fn switched(&mut self, live: &mut Live) {
+        let background =
+            &self.start.context[..self.start.context.floor_char_boundary(HISTORY_BYTES)];
         let talk = self.talk_since_sent();
         live.told.push_str(&format!(
             ", background {} bytes, talk {} lines ({} bytes), mic replay {} frames",
-            self.start.context.len(),
+            background.len(),
             talk.as_ref().map_or(0, |_| self.talk.len()),
             talk.as_ref().map_or(0, String::len),
             self.replay.len()
         ));
-        let told: Vec<&str> = [Some(self.start.context.as_str()), talk.as_deref()]
+        let told: Vec<&str> = [Some(background), talk.as_deref()]
             .into_iter()
             .flatten()
             .filter(|part| !part.is_empty())

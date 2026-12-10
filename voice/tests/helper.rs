@@ -23,6 +23,10 @@ fn frames(mut bytes: &[u8]) -> Vec<Value> {
 
 /// What the helper says to `sent`, and how it exits.
 fn session(sent: &[Value], env: &[(&str, &str)]) -> (Vec<Value>, i32) {
+    session_bytes(&sent.iter().flat_map(frame).collect::<Vec<_>>(), env)
+}
+
+fn session_bytes(sent: &[u8], env: &[(&str, &str)]) -> (Vec<Value>, i32) {
     let home = std::env::temp_dir().join(format!("sonny-voice-helper-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_sonny-voice"));
@@ -39,9 +43,7 @@ fn session(sent: &[Value], env: &[(&str, &str)]) -> (Vec<Value>, i32) {
     }
     let mut child = agent_client::process::spawn(&mut command).unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    for value in sent {
-        stdin.write_all(&frame(value)).unwrap();
-    }
+    stdin.write_all(sent).unwrap();
     drop(stdin);
     let mut out = Vec::new();
     child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
@@ -110,10 +112,47 @@ fn a_region_sonic_is_not_in_is_refused_by_name_whether_named_or_the_chain_s() {
 #[test]
 fn a_first_frame_that_is_not_start_is_refused_and_a_window_gone_ends_it_quietly() {
     let (said, _) = session(&[json!({"type": "stop"})], &[]);
-    assert_eq!(said[0]["code"], "protocol");
+    assert_eq!(said[0]["code"], "invalid_frame");
     let (said, code) = session(&[], &[]);
     assert!(said.is_empty());
     assert_eq!(code, 0);
+    let (said, code) = session_bytes(&[0, 0], &[]);
+    assert_eq!(
+        said[0],
+        json!({"type": "error", "code": "invalid_frame",
+        "detail": "the window closed in the middle of a voice frame"})
+    );
+    assert_eq!(said[1], json!({"type": "ended", "reason": "error"}));
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn a_session_skips_bad_json_and_ends_on_an_unread_oversize_body() {
+    for model in ["bedrock/amazon.nova-2-5-sonic", "openai/gpt-live-1.1"] {
+        let mut start = start(1, json!("us-east-1"));
+        start["model"] = json!(model);
+        // An open, silent audio pipe: neither model connects until it hears audio.
+        start["audio"] = json!({"command": ["/bin/cat"]});
+        let mut bytes = frame(&start);
+        bytes.extend_from_slice(&[0, 0, 0, 1, b'[']);
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        let (said, code) = session_bytes(&bytes, &[("OPENAI_API_KEY", "test")]);
+        let errors: Vec<_> = said.iter().filter(|word| word["type"] == "error").collect();
+        assert_eq!(errors.len(), 2, "{said:?}");
+        assert_eq!(errors[0]["code"], "skipped");
+        assert_eq!(errors[1]["code"], "invalid_frame");
+        assert!(
+            errors[1]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("4294967295-byte voice frame")
+        );
+        assert_eq!(
+            said.last(),
+            Some(&json!({"type": "ended", "reason": "error"}))
+        );
+        assert_eq!(code, 1);
+    }
 }
 
 /// A home whose ALSA default is `pcm`: devices that work with no sound
