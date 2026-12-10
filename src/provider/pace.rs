@@ -49,6 +49,11 @@ pub type Wake = Arc<dyn Fn(Woken) + Send + Sync>;
 pub struct Waiter {
     pub bot: String,
     pub turn: i64,
+    /// Times this call was sent before and failed. A call sent again
+    /// after a refusal goes to the front of the line for its first
+    /// `FRONT_TRIES` tries, so it does not lose its place to the turns that
+    /// took the places it freed.
+    pub tries: u32,
     pub wake: Wake,
 }
 
@@ -339,6 +344,14 @@ impl<T: OfBot> Line<T> {
             self.tidy();
         }
     }
+    /// Add a turn at the front; one already in the line moves there.
+    fn push_front(&mut self, turn: i64, value: T) {
+        self.serial += 1;
+        self.order.push_front((turn, self.serial));
+        if self.live.insert(turn, (self.serial, value)).is_some() {
+            self.tidy();
+        }
+    }
     fn remove(&mut self, bot: &str, turn: i64) -> Option<T> {
         if !self.has(bot, turn) {
             return None;
@@ -415,6 +428,12 @@ type TurnIndex<T> = HashMap<i64, T, std::hash::BuildHasherDefault<TurnHasher>>;
 const PROMISE: Duration = Duration::from_secs(5);
 /// How long a turn parked on a full window waits if no settle wakes it.
 const RAMP_PARK: Duration = Duration::from_secs(30);
+/// How many tries of a refused call go to the front of a full window's
+/// line. A refusal hands the call's place to the next turn in line, so
+/// without this a big call refused again and again would wait the whole
+/// line each time while smaller calls go through. After this many it goes
+/// to the back like any other, so no call holds the front for good.
+const FRONT_TRIES: u32 = 3;
 
 /// A window this wide lets the pool's calls go as they come.
 const RAMP_DONE: u32 = 1024;
@@ -973,6 +992,7 @@ impl Pace {
                                         let waiter = Waiter {
                                             bot: String::new(),
                                             turn: -state.tickets,
+                                            tries: 0,
                                             wake: Arc::new(move |woken: Woken| {
                                                 if let Woken::Turn(..) = woken {
                                                     ticket.notify_one();
@@ -985,7 +1005,11 @@ impl Pace {
                                 };
                                 let ramp = state.ramp.as_mut().unwrap();
                                 if !ramp.queued.has(&waiter.bot, waiter.turn) {
-                                    ramp.queued.push(waiter.turn, waiter);
+                                    if (1..=FRONT_TRIES).contains(&waiter.tries) {
+                                        ramp.queued.push_front(waiter.turn, waiter);
+                                    } else {
+                                        ramp.queued.push(waiter.turn, waiter);
+                                    }
                                 }
                                 match &queued.ticket {
                                     Some((_, notify)) => {
@@ -1881,6 +1905,7 @@ mod tests {
             Waiter {
                 bot: format!("bot{turn}"),
                 turn,
+                tries: 0,
                 wake: Arc::new(move |w| {
                     if let Woken::Turn(_, turn) = w {
                         woken.lock().unwrap().push(turn)
@@ -1918,6 +1943,50 @@ mod tests {
         drop(call);
     }
 
+    /// A call sent again after a refusal goes to the front of the line for
+    /// its first tries, ahead of the turns that took the place it freed;
+    /// after that it goes to the back like any other.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_call_goes_first_for_its_first_tries() {
+        let pace = Pace::default();
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        let waiter = |turn: i64, tries: u32| {
+            let woken = woken.clone();
+            Waiter {
+                bot: format!("bot{turn}"),
+                turn,
+                tries,
+                wake: Arc::new(move |w| {
+                    if let Woken::Turn(_, turn) = w {
+                        woken.lock().unwrap().push(turn)
+                    }
+                }),
+            }
+        };
+        pace.limited(None);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut call = ask(&pace, None).await.0.unwrap();
+        // Two turns in line, then one refused once and one refused past
+        // the limit.
+        let line = [
+            waiter(1, 0),
+            waiter(2, 0),
+            waiter(3, 1),
+            waiter(4, FRONT_TRIES + 1),
+        ];
+        for waiter in &line {
+            assert!(ask(&pace, Some(waiter)).await.0.is_err());
+        }
+        // Each settle wakes the next, which comes back for its place.
+        for turn in [3, 1, 2, 4] {
+            drop(call);
+            assert_eq!(woken.lock().unwrap().last(), Some(&turn));
+            let waiter = line.iter().find(|w| w.turn == turn).unwrap();
+            call = ask(&pace, Some(waiter)).await.0.unwrap();
+        }
+        assert_eq!(*woken.lock().unwrap(), [3, 1, 2, 4]);
+    }
+
     /// A caller that cannot park (a summary beside a turn, a search) queues
     /// on a full ramp as a turn does, and waits outside the gate, so a turn
     /// woken ahead of it can come back for its place.
@@ -1930,6 +1999,7 @@ mod tests {
             Waiter {
                 bot: format!("bot{turn}"),
                 turn,
+                tries: 0,
                 wake: Arc::new(move |w| {
                     if let Woken::Turn(_, turn) = w {
                         woken.lock().unwrap().push(turn)
@@ -1977,6 +2047,7 @@ mod tests {
             Waiter {
                 bot: format!("bot{turn}"),
                 turn,
+                tries: 0,
                 wake: Arc::new(move |w| match w {
                     Woken::Turn(_, turn) => woken.lock().unwrap().push(turn),
                     Woken::Lapse(at, pace) => lapses.lock().unwrap().push((at, pace)),
@@ -2009,6 +2080,7 @@ mod tests {
         let one = Waiter {
             bot: "bot1".into(),
             turn: 1,
+            tries: 0,
             wake: {
                 let woken = woken.clone();
                 Arc::new(move |w| {
@@ -2048,6 +2120,7 @@ mod tests {
         let two = Waiter {
             bot: "bot2".into(),
             turn: 2,
+            tries: 0,
             wake: {
                 let woken = woken.clone();
                 Arc::new(move |w| {
@@ -2078,6 +2151,7 @@ mod tests {
             Waiter {
                 bot: format!("bot{turn}"),
                 turn,
+                tries: 0,
                 wake: Arc::new(move |w| {
                     if let Woken::Turn(_, turn) = w {
                         woken.lock().unwrap().push(turn)
@@ -2754,6 +2828,7 @@ mod tests {
                     let waiter = Waiter {
                         bot: format!("bot{turn}"),
                         turn,
+                        tries: 0,
                         wake: wake.clone(),
                     };
                     if !ramp.queued.has(&waiter.bot, waiter.turn) {
@@ -2776,6 +2851,7 @@ mod tests {
                 if !ramp.promised_to(Some(&Waiter {
                     bot: format!("bot{turn}"),
                     turn,
+                    tries: 0,
                     wake: wake.clone(),
                 })) {
                     break;
@@ -2817,6 +2893,7 @@ mod tests {
         let waiter = |turn: i64| Waiter {
             bot: format!("bot{turn}"),
             turn,
+            tries: 0,
             wake: wake.clone(),
         };
         pace.limited(None);
