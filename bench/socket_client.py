@@ -119,18 +119,36 @@ def _read_exact(stream, n):
     return bytes(buf)
 
 
+class _FramedSocket:
+    """Wraps a connected Unix socket once `wire: zstd` framing is active so
+    callers that write JSONL lines directly via `conn.socket.sendall(...)`
+    transparently emit valid wire frames."""
+
+    def __init__(self, raw_socket, encode):
+        self._raw = raw_socket
+        self._encode = encode
+
+    def sendall(self, data):
+        if data:
+            self._raw.sendall(self._encode(data))
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 class Connection:
     receive = Client.receive
     finished = Client.finished
 
     def __init__(self, path, *, retain_durable=True):
         self.retain_durable = retain_durable
-        self.socket = socket.socket(socket.AF_UNIX)
+        self._raw_socket = socket.socket(socket.AF_UNIX)
+        self.socket = self._raw_socket
         try:
-            self.socket.connect(str(path))
-            self.reader = self.socket.makefile('rb')
+            self._raw_socket.connect(str(path))
+            self.reader = self._raw_socket.makefile('rb')
         except BaseException:
-            self.socket.close()
+            self._raw_socket.close()
             raise
         self.queue, self.saved, self.durable = queue.Queue(), [], []
         self.next_id = 0
@@ -140,7 +158,7 @@ class Connection:
         self.worker = None
 
         try:
-            self.socket.settimeout(5)
+            self._raw_socket.settimeout(5)
             while True:
                 line = self.reader.readline()
                 if not line:
@@ -153,7 +171,7 @@ class Connection:
             if _ZSTD_CODEC is not None and self.ready.get('wire') == 'zstd':
                 self.next_id += 1
                 hello_id = self.next_id
-                self.socket.sendall(
+                self._raw_socket.sendall(
                     (json.dumps({'id': hello_id, 'op': 'hello', 'wire': 'zstd'}) + '\n').encode()
                 )
                 while True:
@@ -165,9 +183,10 @@ class Connection:
                         if 'error' not in event:
                             self.framed = True
                             self._compress, self._decompress = _ZSTD_CODEC()
+                            self.socket = _FramedSocket(self._raw_socket, self._encode_wire)
                         break
                     self.record(event)
-            self.socket.settimeout(None)
+            self._raw_socket.settimeout(None)
         except Exception:
             self.close()
             raise
@@ -228,18 +247,18 @@ class Connection:
                 params.setdefault('settings', self.settings)
         self.next_id += 1
         raw = (json.dumps(dict(id=self.next_id, op=op, **params)) + '\n').encode()
-        self.socket.sendall(self._encode_wire(raw) if self.framed else raw)
+        self.socket.sendall(raw)
         return self.receive(lambda e: e.get('id') == self.next_id)
 
     def close(self):
         try:
-            self.socket.shutdown(socket.SHUT_RDWR)
+            self._raw_socket.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
         if self.worker is not None:
             self.worker.join(timeout=2)
         self.reader.close()
-        self.socket.close()
+        self._raw_socket.close()
 
 
 class SocketClient:
