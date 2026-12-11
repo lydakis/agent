@@ -17273,3 +17273,70 @@ per turn 0.723 / 0.721 ms, written to disk per turn 62.6 / 62.6 KiB, RSS
 after a turn each 51.4 / 54.9 MiB (+6.7%, no warning; no turn's path reads
 this statement). Sonny, which this change does not touch, measured even but
 for lookout CPU per 1k deltas at 10x10, 5.0 / 5.6 ms.
+
+## Hub zero-listener fast path, prefix-indexed patterns, non-blocking pace gate, and O(1) run-loop queues, 2026-12-11
+
+Three daemon hot-path changes on `perf/daemon-hub-pace-settling`:
+
+1. `Hub` (`src/server/hub.rs`, `src/server/turn.rs`): atomic `has_listeners()`
+   and `has_firehose` fast-path flags skip JSON event construction and locking
+   on live deltas (`text_delta`/`thinking_delta`, `live_with`) when no follower
+   or firehose is attached (preserving `counts.live` and `published_to`), merge
+   follower and firehose lookup into a single lock in `targets()`, and replace
+   the linear pattern glob scan with a compressed byte radix trie
+   (`PatternIndex`) plus leading-wildcard fallback.
+2. `Pace` (`src/provider/pace.rs`): replaces `Pace::gate` (`tokio::sync::Mutex`
+   held across `tokio::time::sleep`) with an explicit FIFO waiter line inside
+   `State` and bypass-booking accounting, so oversized rejections, closed-pool
+   parks, full-ramp parks, and `>= MIN_PARK` refill parks return immediately
+   without stalling behind a sleeping head; `p90()` uses a stack `[u32; 32]`
+   buffer instead of allocating a `Vec<u32>`.
+3. Run loop and session channel (`src/server/mod.rs`, `src/server/session.rs`,
+   `src/server/writes.rs`): splits `settling` into `SettlingQueue` (O(1)
+   `has_ordered()`, O(1) amortized wake per settled admission), indexes
+   `Admissions` per session/steer and `UnpublishedQueue` per session, replaces
+   `turns_seen` `Vec<&str>` allocations and linear scans with stack `TurnsSeen`
+   plus O(1) `Claims`/`LandingQueue` bot-refcount maps, and replaces
+   `session::Receiver`'s global `taken.notify_waiters()` and O(N)
+   `turns.retain()` on `park()` with per-session `share_waiters` and
+   serial-indexed lazy deletion.
+
+Matched release screen comparing `origin/main` `ea114fc` (base binary SHA-256
+`ee7de2239e49799f89213211dc02a0c6cb4868391cfc4d86f4c621d4bfe9f0e5`) against
+the branch build (SHA-256
+`c5433173eb653159a93f45aadf42bb549a75c43cb604d2941bb5548f4bbbdc9b`) on Linux
+x86_64 (4-CPU container), two alternating rounds (`base` then `head`) per
+workload:
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 59.533 | 51.571 | -13.4% |
+| admission | burst submit p99, ms | 21.188 | 22.613 | +6.7% |
+| completion | release to terminal p99, ms | 36.592 | 35.529 | -2.9% |
+| footprint | idle RSS, MiB | 17.439 | 18.045 | +3.5% |
+| footprint | per idle bot, KiB | 2.526 | 2.330 | -7.8% |
+| footprint | RSS after a turn each, MiB | 29.312 | 30.742 | +4.9% |
+| footprint | CPU per turn, ms | 1.323 | 1.321 | -0.1% |
+| footprint | written to disk per turn, KiB | 42.370 | 43.148 | +1.8% |
+| lifecycle | CPU, s | 0.925 | 0.945 | +2.2% |
+| lifecycle | p95 turn, ms | 705.344 | 682.210 | -3.3% |
+| lifecycle | peak RSS, MiB | 27.686 | 28.387 | +2.5% |
+
+`bench.perf_gate.compare` reported identical store operation counts across all
+four daemon workloads, 0 failures, and 0 warnings.
+
+Targeted alternating screens (2 rounds each, 200 tokens/turn against
+`bench.streaming_model` at `--per-delta 1`):
+
+- `bench.fan_out` at 0 followers (6 s window): median `run_loop_us_per_published`
+  dropped from `14.96 us` (`14.71–15.21`) to `14.21 us` (`14.03–14.39`, -5.0%);
+  at 32 followers, median `delivered_per_s` was `113,540` vs `118,288` (+4.2%,
+  0 dropped).
+- 500 namespace pattern follows (`ns-0.*`..`ns-499.*`, 1 matching bot
+  `ns-250.w0`, active socket drain, 0 dropped, 5 s window): median
+  `run_loop_us_per_published` dropped from `31.81 us` (`31.65–31.97`) to
+  `20.04 us` (`18.63–21.44`, **-37.0%**).
+- `bench.pace_fairness` (32 workers + 100 KB lead, 300k TPM, 20 s window):
+  100 worker turns (`min 2`, `max 4`), 2 lead turns (`3.5 s`, `10.6 s`), 0 lead
+  retries/429s, 64 parked calls.
+

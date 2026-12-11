@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -244,9 +244,233 @@ impl Feed {
         }
     }
 }
+/// Literal prefix before the first GLOB metacharacter (`*`, `?`, `[`) and
+/// whether the rest is only `*` (so matching the prefix is sufficient).
+fn split_pattern(pattern: &str) -> (&[u8], bool) {
+    let bytes = pattern.as_bytes();
+    let Some(at) = bytes.iter().position(|b| matches!(b, b'*' | b'?' | b'[')) else {
+        return (bytes, false);
+    };
+    let pure = bytes[at..].iter().all(|&b| b == b'*');
+    (&bytes[..at], pure)
+}
+
+/// Compressed byte radix trie for literal-prefix patterns (`shop.*`,
+/// `proj-1.worker-*`, `shop.w?`), plus a small fallback list for patterns
+/// that begin with a wildcard (`*.lead`, `?a`, `[a-z]*`).
+#[derive(Default)]
+struct PatternIndex {
+    root: PrefixNode,
+    fallback: Vec<String>,
+}
+
+#[derive(Default)]
+struct PrefixNode {
+    /// Outgoing edges sorted by their first byte (each edge is non-empty and
+    /// sibling edges begin with distinct bytes).
+    children: Vec<(Vec<u8>, PrefixNode)>,
+    /// Patterns whose literal prefix ends here and whose tail is only `*`.
+    pure: Vec<String>,
+    /// Patterns whose literal prefix ends here and whose tail still needs `glob`.
+    globs: Vec<String>,
+}
+
+impl PrefixNode {
+    fn is_empty(&self) -> bool {
+        self.children.is_empty() && self.pure.is_empty() && self.globs.is_empty()
+    }
+
+    fn insert(&mut self, mut rem: &[u8], pattern: &str, pure: bool) {
+        let mut node = self;
+        loop {
+            if rem.is_empty() {
+                let list = if pure {
+                    &mut node.pure
+                } else {
+                    &mut node.globs
+                };
+                if !list.iter().any(|existing| existing == pattern) {
+                    list.push(pattern.to_owned());
+                }
+                return;
+            }
+            let first = rem[0];
+            match node
+                .children
+                .binary_search_by_key(&first, |(edge, _)| edge[0])
+            {
+                Err(at) => {
+                    let mut child = PrefixNode::default();
+                    let list = if pure {
+                        &mut child.pure
+                    } else {
+                        &mut child.globs
+                    };
+                    list.push(pattern.to_owned());
+                    node.children.insert(at, (rem.to_vec(), child));
+                    return;
+                }
+                Ok(at) => {
+                    let common = node.children[at]
+                        .0
+                        .iter()
+                        .zip(rem)
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let edge_len = node.children[at].0.len();
+                    if common == edge_len {
+                        rem = &rem[common..];
+                        node = &mut node.children[at].1;
+                        continue;
+                    }
+                    // Split existing edge at `common`.
+                    let tail = node.children[at].0.split_off(common);
+                    let old_child = std::mem::take(&mut node.children[at].1);
+                    let mut split = PrefixNode::default();
+                    split.children.push((tail, old_child));
+                    let rest = &rem[common..];
+                    if rest.is_empty() {
+                        let list = if pure {
+                            &mut split.pure
+                        } else {
+                            &mut split.globs
+                        };
+                        list.push(pattern.to_owned());
+                    } else {
+                        let mut new_child = PrefixNode::default();
+                        let list = if pure {
+                            &mut new_child.pure
+                        } else {
+                            &mut new_child.globs
+                        };
+                        list.push(pattern.to_owned());
+                        let pos = split
+                            .children
+                            .binary_search_by_key(&rest[0], |(edge, _)| edge[0])
+                            .unwrap_err();
+                        split.children.insert(pos, (rest.to_vec(), new_child));
+                    }
+                    node.children[at].1 = split;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, rem: &[u8], pattern: &str, pure: bool) {
+        if rem.is_empty() {
+            let list = if pure {
+                &mut self.pure
+            } else {
+                &mut self.globs
+            };
+            list.retain(|existing| existing != pattern);
+            return;
+        }
+        let Ok(at) = self
+            .children
+            .binary_search_by_key(&rem[0], |(edge, _)| edge[0])
+        else {
+            return;
+        };
+        if !rem.starts_with(&self.children[at].0) {
+            return;
+        }
+        let edge_len = self.children[at].0.len();
+        self.children[at].1.remove(&rem[edge_len..], pattern, pure);
+        if self.children[at].1.is_empty() {
+            self.children.remove(at);
+        } else if self.children[at].1.pure.is_empty()
+            && self.children[at].1.globs.is_empty()
+            && self.children[at].1.children.len() == 1
+        {
+            let (child_edge, child_node) = self.children[at].1.children.pop().unwrap();
+            self.children[at].0.extend_from_slice(&child_edge);
+            self.children[at].1 = child_node;
+        }
+    }
+}
+
+impl PatternIndex {
+    fn insert(&mut self, pattern: &str) {
+        let (prefix, pure) = split_pattern(pattern);
+        if prefix.is_empty() {
+            if !self.fallback.iter().any(|existing| existing == pattern) {
+                self.fallback.push(pattern.to_owned());
+            }
+            return;
+        }
+        self.root.insert(prefix, pattern, pure);
+    }
+
+    fn remove(&mut self, pattern: &str) {
+        let (prefix, pure) = split_pattern(pattern);
+        if prefix.is_empty() {
+            self.fallback.retain(|existing| existing != pattern);
+            return;
+        }
+        self.root.remove(prefix, pattern, pure);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.root.children.is_empty() && self.fallback.is_empty()
+    }
+
+    fn any_match<'a>(&'a self, bot: &str, mut f: impl FnMut(&'a str) -> bool) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let mut rem = bot.as_bytes();
+        let mut node = &self.root;
+        while !rem.is_empty() {
+            let Ok(at) = node
+                .children
+                .binary_search_by_key(&rem[0], |(edge, _)| edge[0])
+            else {
+                break;
+            };
+            let (edge, child) = &node.children[at];
+            if !rem.starts_with(edge) {
+                break;
+            }
+            rem = &rem[edge.len()..];
+            node = child;
+            for pattern in &node.pure {
+                if f(pattern) {
+                    return true;
+                }
+            }
+            for pattern in &node.globs {
+                if glob(pattern, bot) && f(pattern) {
+                    return true;
+                }
+            }
+        }
+        for pattern in &self.fallback {
+            if glob(pattern, bot) && f(pattern) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn for_each_match<'a>(&'a self, bot: &str, mut f: impl FnMut(&'a str)) {
+        self.any_match(bot, |pattern| {
+            f(pattern);
+            false
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct Hub {
     inner: Arc<Mutex<HubInner>>,
+    /// True whenever at least one subscription or firehose is registered, so
+    /// zero-listener live deltas skip event construction and locking entirely.
+    has_listeners: Arc<AtomicBool>,
+    /// True whenever at least one stdio firehose is registered, so socket mode
+    /// avoids a second lock or `Vec<Output>` allocation.
+    has_firehose: Arc<AtomicBool>,
     /// The newest durable cursor delivered to every live follower.
     published: Arc<watch::Sender<i64>>,
     /// Seats for replay pages on the reader pool: all readers but one, as
@@ -292,6 +516,8 @@ impl Default for Hub {
                 next_lease: seed,
                 ..HubInner::default()
             })),
+            has_listeners: Arc::new(AtomicBool::new(false)),
+            has_firehose: Arc::new(AtomicBool::new(false)),
             published: Arc::default(),
             pages: Arc::new(Semaphore::new(1)),
             counts: Arc::default(),
@@ -307,7 +533,7 @@ struct HubInner {
     follows: HashMap<u64, HashSet<String>>,
     /// The GLOB patterns some session follows, each a key of `subs`: an
     /// event goes to those it matches besides its bot's and `*`'s.
-    patterns: HashSet<String>,
+    patterns: PatternIndex,
     approvers: HashMap<String, Serving>,
     /// Every entry of `approvers` once, by lease and a deadline no later
     /// than its own, so leases that ran out are found without visiting the
@@ -572,8 +798,24 @@ impl Hub {
             }
         }
     }
+    /// Whether any follower or stdio firehose is currently registered.
+    pub fn has_listeners(&self) -> bool {
+        self.has_listeners.load(Ordering::Acquire)
+    }
+    /// Record `count` live events skipped because no listener was registered.
+    pub fn note_live(&self, count: u64) {
+        self.counts.live.fetch_add(count, Ordering::Relaxed);
+    }
+    fn sync_flags(&self, inner: &HubInner) {
+        let firehose = !inner.firehose.is_empty();
+        self.has_firehose.store(firehose, Ordering::Release);
+        self.has_listeners
+            .store(firehose || !inner.subs.is_empty(), Ordering::Release);
+    }
     pub fn add_firehose(&self, session: u64, output: Output) {
-        self.inner.lock().unwrap().firehose.push((session, output));
+        let mut inner = self.inner.lock().unwrap();
+        inner.firehose.push((session, output));
+        self.sync_flags(&inner);
     }
     pub fn subscribe(
         &self,
@@ -590,7 +832,7 @@ impl Hub {
             .or_default()
             .insert(bot.to_owned());
         if is_pattern(bot) {
-            inner.patterns.insert(bot.to_owned());
+            inner.patterns.insert(bot);
         }
         let subs = inner.subs.entry(bot.to_owned()).or_default();
         retain_other_session(subs, session);
@@ -605,6 +847,7 @@ impl Hub {
             last_cursor: after,
         }));
         subs.push((session, sub.clone()));
+        self.sync_flags(&inner);
         sub
     }
     pub fn unsubscribe(&self, bot: &str, session: u64) {
@@ -616,6 +859,7 @@ impl Hub {
                 inner.follows.remove(&session);
             }
         }
+        self.sync_flags(&inner);
     }
     /// End `session`'s follow of `bot`.
     fn unfollow(inner: &mut HubInner, bot: &str, session: u64) {
@@ -647,10 +891,14 @@ impl Hub {
             }
             held.session != session
         });
+        self.sync_flags(&inner);
     }
     /// How many copies of one of `bot`'s events `session` receives: once
     /// for the firehose, once following `*`, and once following the bot.
     pub fn deliveries(&self, bot: &str, session: u64) -> usize {
+        if !self.has_listeners() {
+            return 0;
+        }
         let inner = self.inner.lock().unwrap();
         let follows = |name: &str| {
             inner.subs.get(name).map_or(0, |subs| {
@@ -662,10 +910,12 @@ impl Hub {
             .iter()
             .filter(|(id, _)| *id == session)
             .count();
-        let patterns: usize = (inner.patterns.iter())
-            .filter(|pattern| bot != ALL && glob(pattern, bot))
-            .map(|pattern| follows(pattern))
-            .sum();
+        let mut patterns = 0;
+        if bot != ALL {
+            inner.patterns.for_each_match(bot, |pattern| {
+                patterns += follows(pattern);
+            });
+        }
         firehose + follows(ALL) + if bot == ALL { 0 } else { follows(bot) } + patterns
     }
     /// Whether one of `session`'s follows that receives `bot`'s events is
@@ -673,6 +923,9 @@ impl Hub {
     /// their replay delivers the events when it reaches them. A follow busy
     /// with a page counts as replaying, so this never waits on a store job.
     pub fn replaying(&self, bot: &str, session: u64) -> bool {
+        if !self.has_listeners() {
+            return false;
+        }
         let inner = self.inner.lock().unwrap();
         let replaying = |name: &str| {
             inner.subs.get(name).is_some_and(|subs| {
@@ -682,43 +935,43 @@ impl Hub {
             })
         };
         replaying(ALL)
-            || (bot != ALL
-                && (replaying(bot)
-                    || (inner.patterns.iter())
-                        .any(|pattern| glob(pattern, bot) && replaying(pattern))))
+            || (bot != ALL && (replaying(bot) || inner.patterns.any_match(bot, replaying)))
     }
-    fn firehose(&self) -> Vec<Output> {
-        self.inner
-            .lock()
-            .unwrap()
-            .firehose
-            .iter()
-            .map(|(_, o)| o.clone())
-            .collect()
+    /// Snapshot matching followers and any stdio firehose under a single lock.
+    /// In socket mode (`has_firehose == false`), firehose never allocates.
+    fn targets(&self, bot: &str) -> (Vec<Sub>, Vec<(u64, Output)>) {
+        let has_firehose = self.has_firehose.load(Ordering::Acquire);
+        let inner = self.inner.lock().unwrap();
+        let mut subs = Vec::new();
+        let mut extend = |name: &str| {
+            if let Some(list) = inner.subs.get(name) {
+                subs.extend(list.iter().map(|(_, sub)| sub.clone()));
+            }
+        };
+        extend(bot);
+        if bot != ALL {
+            extend(ALL);
+            inner.patterns.for_each_match(bot, extend);
+        }
+        let firehose = if has_firehose && !inner.firehose.is_empty() {
+            inner.firehose.clone()
+        } else {
+            Vec::new()
+        };
+        (subs, firehose)
     }
     /// Deliver to followers; `cursor` orders durable entries after replay.
     /// The event is encoded on its first delivery, and every follower
     /// after queues the same bytes: an event nobody follows is never
     /// encoded, and one many follow is encoded once.
-    fn fan_out(&self, bot: &str, event: &mut Encoding, cursor: Option<i64>) {
-        let subs: Vec<Sub> = {
-            let inner = self.inner.lock().unwrap();
-            let followers = |name: &str| {
-                inner
-                    .subs
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, sub)| sub.clone())
-            };
-            let matching = (inner.patterns.iter())
-                .filter(|pattern| glob(pattern, bot))
-                .flat_map(|pattern| followers(pattern));
-            followers(bot)
-                .chain(followers(ALL))
-                .chain(matching)
-                .collect::<Vec<Sub>>()
-        };
+    fn deliver_subs(
+        &self,
+        subs: Vec<Sub>,
+        event: &mut Encoding,
+        cursor: Option<i64>,
+        track_dropped: bool,
+    ) -> Vec<u64> {
+        let mut dropped = Vec::new();
         let mut tagged: Vec<(Arc<str>, Result<Frame>)> = Vec::new();
         for sub in subs {
             let (session, output, pattern) = {
@@ -755,10 +1008,14 @@ impl Hub {
                 self.counts.dropped.fetch_add(1, Ordering::Relaxed);
                 self.close_session(session);
                 output.close();
+                if track_dropped {
+                    dropped.push(session);
+                }
             } else {
                 self.counts.delivered(&output);
             }
         }
+        dropped
     }
     /// Events delivered, by the program of the session each went to.
     pub fn delivered_to(&self, program: usize) -> u64 {
@@ -777,18 +1034,24 @@ impl Hub {
     pub async fn durable(&self, bot: &str, entry: Value) -> Result<()> {
         let cursor = entry["cursor"].as_i64();
         self.counts.durable.fetch_add(1, Ordering::Relaxed);
-        let mut event = Encoding::of(&entry);
-        self.fan_out(bot, &mut event, cursor);
         let mut sent = Ok(());
-        for output in self.firehose() {
-            sent = match event.frame() {
-                Ok(frame) => output.send_frame(frame).await,
-                Err(error) => Err(error),
-            };
-            if sent.is_err() {
-                break;
+        if self.has_listeners() {
+            let mut event = Encoding::of(&entry);
+            let (subs, firehose) = self.targets(bot);
+            let dropped = self.deliver_subs(subs, &mut event, cursor, !firehose.is_empty());
+            for (session, output) in firehose {
+                if dropped.contains(&session) {
+                    continue;
+                }
+                sent = match event.frame() {
+                    Ok(frame) => output.send_frame(frame).await,
+                    Err(error) => Err(error),
+                };
+                if sent.is_err() {
+                    break;
+                }
+                self.counts.delivered(&output);
             }
-            self.counts.delivered(&output);
         }
         if let Some(cursor) = cursor {
             self.published_to(cursor);
@@ -818,9 +1081,35 @@ impl Hub {
     }
     pub async fn live(&self, bot: &str, event: Value) -> Result<()> {
         self.counts.live.fetch_add(1, Ordering::Relaxed);
+        if !self.has_listeners() {
+            return Ok(());
+        }
         let mut event = Encoding::of(&event);
-        self.fan_out(bot, &mut event, None);
-        for output in self.firehose() {
+        let (subs, firehose) = self.targets(bot);
+        let dropped = self.deliver_subs(subs, &mut event, None, !firehose.is_empty());
+        for (session, output) in firehose {
+            if dropped.contains(&session) {
+                continue;
+            }
+            output.send_frame(event.frame()?).await?;
+            self.counts.delivered(&output);
+        }
+        Ok(())
+    }
+    /// Like [`live`], building `event` only when at least one listener exists.
+    pub async fn live_with(&self, bot: &str, event: impl FnOnce() -> Value) -> Result<()> {
+        self.counts.live.fetch_add(1, Ordering::Relaxed);
+        if !self.has_listeners() {
+            return Ok(());
+        }
+        let event = event();
+        let mut event = Encoding::of(&event);
+        let (subs, firehose) = self.targets(bot);
+        let dropped = self.deliver_subs(subs, &mut event, None, !firehose.is_empty());
+        for (session, output) in firehose {
+            if dropped.contains(&session) {
+                continue;
+            }
             output.send_frame(event.frame()?).await?;
             self.counts.delivered(&output);
         }
@@ -1524,5 +1813,183 @@ mod tests {
         assert_eq!(inner.subs["Bob"].len(), 1);
         assert_eq!(inner.subs["Bob"][0].0, 2);
         assert_eq!(inner.follows.keys().collect::<Vec<_>>(), [&2]);
+    }
+
+    #[tokio::test]
+    async fn zero_listener_fast_path_skips_construction_and_tracks_live_count() {
+        let hub = Hub::default();
+        assert!(!hub.has_listeners());
+        assert!(!hub.has_firehose.load(Ordering::Acquire));
+
+        let mut built = false;
+        hub.live_with("B", || {
+            built = true;
+            json!({"bot": "B", "event": "text_delta"})
+        })
+        .await
+        .unwrap();
+        assert!(!built, "closure must not run with zero listeners");
+        assert_eq!(hub.stats()["live"], 1);
+        assert_eq!(hub.stats()["delivered"], 0);
+
+        // Durable events still advance published cursor with zero listeners.
+        hub.durable("B", json!({"cursor": 7, "bot": "B", "event": "accepted"}))
+            .await
+            .unwrap();
+        assert_eq!(hub.published(), 7);
+        assert_eq!(hub.stats()["durable"], 1);
+
+        // Subscribing activates listener fast-path; unsubscribing clears it.
+        let (output, mut lines) = Output::in_process();
+        let sub = hub.subscribe("B", 1, output, 0, None);
+        sub.lock().unwrap().live = true;
+        assert!(hub.has_listeners());
+        assert!(!hub.has_firehose.load(Ordering::Acquire));
+        hub.live_with("B", || {
+            built = true;
+            json!({"bot": "B", "event": "text_delta", "text": "hi"})
+        })
+        .await
+        .unwrap();
+        assert!(built);
+        let received: Value = serde_json::from_slice(&lines.next().await.unwrap()).unwrap();
+        assert_eq!(received["text"], "hi");
+        hub.unsubscribe("B", 1);
+        assert!(!hub.has_listeners());
+
+        // Firehose toggles both flags and clears on close_session.
+        let (fh_out, mut fh_lines) = Output::in_process();
+        hub.add_firehose(2, fh_out);
+        assert!(hub.has_listeners());
+        assert!(hub.has_firehose.load(Ordering::Acquire));
+        hub.live(
+            "B",
+            json!({"bot": "B", "event": "text_delta", "text": "fh"}),
+        )
+        .await
+        .unwrap();
+        let received: Value = serde_json::from_slice(&fh_lines.next().await.unwrap()).unwrap();
+        assert_eq!(received["text"], "fh");
+        hub.close_session(2);
+        assert!(!hub.has_listeners());
+        assert!(!hub.has_firehose.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pattern_index_matches_exact_prefix_glob_and_fallback_equivalently() {
+        let mut patterns = vec![
+            "shop.*",
+            "shop.sub.*",
+            "shop.**",
+            "shop.w?",
+            "shop.*.lead",
+            "a.*",
+            "ab.*",
+            "abc.*",
+            "a?",
+            "proj-[0-9].*",
+            "café.*",
+            "café.w?",
+            "*.lead",
+            "?x",
+            "[a-z].*",
+        ];
+        let bots = [
+            "",
+            "shop.",
+            "shop.a",
+            "shop.w1",
+            "shop.w12",
+            "shop.sub.x",
+            "shop.sub.lead",
+            "shop.x.lead",
+            "a.",
+            "a.1",
+            "ab.1",
+            "abc.1",
+            "ax",
+            "bx",
+            "proj-3.task",
+            "proj-a.task",
+            "café.a",
+            "café.w1",
+            "café.w12",
+            "web.lead",
+            "z.bot",
+            "Z.bot",
+        ];
+        let mut index = PatternIndex::default();
+        for &pat in &patterns {
+            index.insert(pat);
+        }
+        // Idempotent re-insert.
+        index.insert("shop.*");
+        index.insert("*.lead");
+
+        let check = |index: &PatternIndex, active: &[&str]| {
+            for &bot in &bots {
+                let mut got: Vec<String> = Vec::new();
+                index.for_each_match(bot, |pat| got.push(pat.to_owned()));
+                got.sort();
+                let mut expected: Vec<String> = active
+                    .iter()
+                    .copied()
+                    .filter(|pat| glob(pat, bot))
+                    .map(str::to_owned)
+                    .collect();
+                expected.sort();
+                assert_eq!(got, expected, "mismatch for bot {bot:?}");
+            }
+        };
+        check(&index, &patterns);
+
+        // Remove in mixed order to exercise splits, merges, and fallback removal.
+        for remove_pat in [
+            "ab.*",
+            "shop.w?",
+            "*.lead",
+            "a.*",
+            "café.*",
+            "shop.*",
+            "shop.sub.*",
+            "shop.**",
+            "shop.*.lead",
+            "abc.*",
+            "a?",
+            "proj-[0-9].*",
+            "café.w?",
+            "?x",
+            "[a-z].*",
+        ] {
+            index.remove(remove_pat);
+            patterns.retain(|&p| p != remove_pat);
+            check(&index, &patterns);
+        }
+        assert!(index.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fan_out_delivers_with_many_namespace_patterns() {
+        let hub = Hub::default();
+        let mut target_lines = None;
+        for i in 0..500u64 {
+            let (out, lines) = Output::in_process();
+            let sub = hub.subscribe(&format!("ns-{i}.*"), i + 1, out, 0, None);
+            sub.lock().unwrap().live = true;
+            if i == 321 {
+                target_lines = Some(lines);
+            }
+        }
+        hub.live(
+            "ns-321.worker",
+            json!({"bot": "ns-321.worker", "event": "text_delta", "text": "ok"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hub.stats()["delivered"], 1);
+        let msg: Value =
+            serde_json::from_slice(&target_lines.unwrap().next().await.unwrap()).unwrap();
+        assert_eq!(msg["following"], "ns-321.*");
+        assert_eq!(msg["text"], "ok");
     }
 }

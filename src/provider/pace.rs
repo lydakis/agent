@@ -86,8 +86,30 @@ impl Drop for Queued<'_> {
             ramp.forget(&waiter.bot, waiter.turn);
             ramp.wake(Instant::now(), &self.pace.this);
         }
+        let wake = state.wake_head();
         drop(state);
-        self.pace.changed.notify_one();
+        if let Some(notify) = wake {
+            notify.notify_one();
+        }
+    }
+}
+
+/// An in-process caller's place in the pool's FIFO wait line. Dropping it
+/// removes the caller and wakes the next head so cancellation never stalls
+/// the line.
+struct InLine<'a> {
+    pace: &'a Pace,
+    entry: Option<(u64, Arc<tokio::sync::Notify>)>,
+}
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        let Some((id, _)) = self.entry.take() else {
+            return;
+        };
+        let wake = self.pace.state.lock().unwrap().remove_waiter(id);
+        if let Some(notify) = wake {
+            notify.notify_one();
+        }
     }
 }
 
@@ -157,10 +179,7 @@ const OUTPUT: usize = 2;
 
 #[derive(Default)]
 pub struct Pace {
-    /// Fair: tokio's mutex hands the lock to waiters in arrival order.
-    gate: tokio::sync::Mutex<()>,
     state: Mutex<State>,
-    changed: tokio::sync::Notify,
     /// The pool itself, for the run loop to call back when a kept place
     /// lapses.
     this: Weak<Pace>,
@@ -171,6 +190,16 @@ pub struct Pace {
 struct Dim {
     bucket: Bucket,
     reserved: u64,
+}
+/// One caller waiting in-process for a short block, short refill, or flying
+/// reservation to settle.
+struct Waiting {
+    id: u64,
+    notify: Arc<tokio::sync::Notify>,
+    /// Unbooked request/token costs this waiter will take once admitted, so a
+    /// later caller that fast-parks books behind it without stalling.
+    requests: u64,
+    costs: [u64; DIMS],
 }
 #[derive(Default)]
 struct State {
@@ -199,6 +228,12 @@ struct State {
     ramps: u64,
     /// In-process callers queued on a full ramp, for their places in it.
     tickets: i64,
+    /// Callers waiting in-process for a short block/refill or flying refund,
+    /// in arrival order. No lock is held while the head sleeps.
+    waiters: std::collections::VecDeque<Waiting>,
+    waiting_requests: u64,
+    waiting_costs: [u64; DIMS],
+    next_waiter: u64,
 }
 
 /// After a refusal from a pool that knows no allowance (a provider that
@@ -468,8 +503,15 @@ type BookingKey = (Instant, u64);
 /// totals without visiting the rest, however many calls are parked.
 #[derive(Debug, Default)]
 struct Booked {
-    by_due: std::collections::BTreeMap<BookingKey, [u64; DIMS]>,
+    by_due: std::collections::BTreeMap<BookingKey, ([u64; DIMS], bool)>,
     held: [u64; DIMS],
+    /// Bookings made by callers that fast-parked while the head of
+    /// `State::waiters` was sleeping: counted in `held` as usual, and also
+    /// tracked here so the sleeping head ahead of them does not wait behind
+    /// them. Cleared as soon as that head leaves.
+    bypass_held: [u64; DIMS],
+    bypass_count: usize,
+    bypass_keys: HashMap<u64, Instant>,
     next: u64,
 }
 impl Booked {
@@ -486,10 +528,35 @@ impl Booked {
     }
     fn book(&mut self, due: Instant, costs: [u64; DIMS]) {
         self.next += 1;
-        self.by_due.insert((due, self.next), costs);
+        self.by_due.insert((due, self.next), (costs, false));
         for (held, cost) in self.held.iter_mut().zip(costs) {
             *held += cost;
         }
+    }
+    fn book_bypass(&mut self, due: Instant, costs: [u64; DIMS]) {
+        self.next += 1;
+        let key = (due, self.next);
+        self.by_due.insert(key, (costs, true));
+        for (held, cost) in self.held.iter_mut().zip(costs) {
+            *held += cost;
+        }
+        for (held, cost) in self.bypass_held.iter_mut().zip(costs) {
+            *held += cost;
+        }
+        self.bypass_count += 1;
+        self.bypass_keys.insert(key.1, key.0);
+    }
+    fn clear_bypass(&mut self) {
+        if self.bypass_count == 0 {
+            return;
+        }
+        for (serial, due) in self.bypass_keys.drain() {
+            if let Some(entry) = self.by_due.get_mut(&(due, serial)) {
+                entry.1 = false;
+            }
+        }
+        self.bypass_held = [0; DIMS];
+        self.bypass_count = 0;
     }
     /// The soonest booking, if it is due by `by`.
     fn due_by(&self, by: Instant) -> Option<BookingKey> {
@@ -497,26 +564,46 @@ impl Booked {
         (key.0 <= by).then_some(key)
     }
     fn costs(&self, key: BookingKey) -> [u64; DIMS] {
-        self.by_due[&key]
+        self.by_due[&key].0
+    }
+    fn is_bypass(&self, key: BookingKey) -> bool {
+        self.by_due.get(&key).is_some_and(|(_, bypass)| *bypass)
     }
     /// Set what a booking holds, keeping the totals.
     fn hold(&mut self, key: BookingKey, costs: [u64; DIMS]) {
-        let old = std::mem::replace(self.by_due.get_mut(&key).expect("a booking"), costs);
+        let entry = self.by_due.get_mut(&key).expect("a booking");
+        let old = std::mem::replace(&mut entry.0, costs);
+        let bypass = entry.1;
         for ((held, old), new) in self.held.iter_mut().zip(old).zip(costs) {
             *held = *held - old + new;
+        }
+        if bypass {
+            for ((held, old), new) in self.bypass_held.iter_mut().zip(old).zip(costs) {
+                *held = *held - old + new;
+            }
         }
     }
     /// Move a booking to a later due, keeping its place among those made
     /// at the same time.
     fn defer(&mut self, key: BookingKey, due: Instant) {
-        if let Some(costs) = self.by_due.remove(&key) {
-            self.by_due.insert((due, key.1), costs);
+        if let Some((costs, bypass)) = self.by_due.remove(&key) {
+            self.by_due.insert((due, key.1), (costs, bypass));
+            if bypass {
+                self.bypass_keys.insert(key.1, due);
+            }
         }
     }
     fn cancel(&mut self, key: BookingKey) -> Option<[u64; DIMS]> {
-        let costs = self.by_due.remove(&key)?;
+        let (costs, bypass) = self.by_due.remove(&key)?;
         for (held, cost) in self.held.iter_mut().zip(costs) {
             *held -= cost;
+        }
+        if bypass {
+            for (held, cost) in self.bypass_held.iter_mut().zip(costs) {
+                *held -= cost;
+            }
+            self.bypass_count -= 1;
+            self.bypass_keys.remove(&key.1);
         }
         Some(costs)
     }
@@ -536,10 +623,18 @@ const OUTPUT_KNOWN: usize = 8;
 
 /// The 90th percentile of a pool's latest samples, once enough are known.
 fn p90(samples: &std::collections::VecDeque<u32>) -> Option<u64> {
-    if samples.len() < OUTPUT_KNOWN {
+    let len = samples.len();
+    if len < OUTPUT_KNOWN {
         return None;
     }
-    let mut seen: Vec<u32> = samples.iter().copied().collect();
+    debug_assert!(len <= OUTPUT_SAMPLES);
+    let mut buf = [0u32; OUTPUT_SAMPLES];
+    let (front, back) = samples.as_slices();
+    let first = front.len().min(OUTPUT_SAMPLES);
+    buf[..first].copy_from_slice(&front[..first]);
+    let second = back.len().min(OUTPUT_SAMPLES - first);
+    buf[first..first + second].copy_from_slice(&back[..second]);
+    let seen = &mut buf[..first + second];
     let at = (seen.len() * 9).div_ceil(10) - 1;
     Some(u64::from(*seen.select_nth_unstable(at).1))
 }
@@ -567,6 +662,63 @@ const OVERLOAD_CLUSTER: u32 = 3;
 const OVERLOAD_WINDOW: Duration = Duration::from_secs(2);
 
 impl State {
+    fn wake_head(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.waiters.front().map(|waiter| waiter.notify.clone())
+    }
+    fn wake_all(&self) -> Vec<Arc<tokio::sync::Notify>> {
+        self.waiters
+            .iter()
+            .map(|waiter| waiter.notify.clone())
+            .collect()
+    }
+    fn enqueue_waiter(
+        &mut self,
+        requests: u64,
+        costs: [u64; DIMS],
+    ) -> (u64, Arc<tokio::sync::Notify>) {
+        self.next_waiter += 1;
+        let id = self.next_waiter;
+        let notify = Arc::new(tokio::sync::Notify::new());
+        self.waiting_requests += requests;
+        for (sum, cost) in self.waiting_costs.iter_mut().zip(costs) {
+            *sum += cost;
+        }
+        self.waiters.push_back(Waiting {
+            id,
+            notify: notify.clone(),
+            requests,
+            costs,
+        });
+        (id, notify)
+    }
+    fn update_waiter(&mut self, id: u64, requests: u64, costs: [u64; DIMS]) {
+        if let Some(waiter) = self.waiters.iter_mut().find(|waiter| waiter.id == id) {
+            self.waiting_requests = self.waiting_requests - waiter.requests + requests;
+            waiter.requests = requests;
+            for ((sum, old), new) in self
+                .waiting_costs
+                .iter_mut()
+                .zip(waiter.costs.iter_mut())
+                .zip(costs)
+            {
+                *sum = *sum - *old + new;
+                *old = new;
+            }
+        }
+    }
+    fn remove_waiter(&mut self, id: u64) -> Option<Arc<tokio::sync::Notify>> {
+        let pos = self.waiters.iter().position(|waiter| waiter.id == id)?;
+        let removed = self.waiters.remove(pos)?;
+        self.waiting_requests -= removed.requests;
+        for (sum, cost) in self.waiting_costs.iter_mut().zip(removed.costs) {
+            *sum -= cost;
+        }
+        if pos == 0 {
+            self.booked.clear_bypass();
+            return self.wake_head();
+        }
+        None
+    }
     /// The allowance refilled to `now`, what parked calls booked and none
     /// spent returned to it, and never more than the limit with what they
     /// still hold.
@@ -608,6 +760,7 @@ impl State {
         due: Option<BookingKey>,
         now: Instant,
         park_for: &mut Option<Duration>,
+        ignore_bypass: bool,
     ) -> crate::Result<Duration> {
         // What the allowance must still hold for this call: its estimate,
         // or beside a due booking, its estimate less everything booked, as
@@ -620,6 +773,11 @@ impl State {
             request -= self.booked.len() as f64;
             for (index, need) in need.iter_mut().enumerate() {
                 *need -= self.booked.held(index) as f64;
+            }
+        } else if ignore_bypass && self.booked.bypass_count > 0 {
+            request -= self.booked.bypass_count as f64;
+            for (index, need) in need.iter_mut().enumerate() {
+                *need -= self.booked.bypass_held[index] as f64;
             }
         }
         let mut wait = self.requests.shortfall(request);
@@ -792,8 +950,11 @@ impl Drop for Reservation<'_> {
                     .min(limit);
             }
         }
+        let wake = state.wake_head();
         drop(state);
-        self.pace.changed.notify_one();
+        if let Some(notify) = wake {
+            notify.notify_one();
+        }
     }
 }
 /// A per-minute allowance. Unknown until the provider reports it, and
@@ -910,6 +1071,16 @@ impl Pace {
         park_for: &mut Option<Duration>,
         ask: Ask<'_>,
     ) -> crate::Result<Reservation<'a>> {
+        enum Step<'a> {
+            Admitted(Reservation<'a>, Option<Arc<tokio::sync::Notify>>),
+            Sleep(Duration, Arc<tokio::sync::Notify>),
+            Wait(Arc<tokio::sync::Notify>),
+            Outside(
+                Duration,
+                Arc<tokio::sync::Notify>,
+                Option<Arc<tokio::sync::Notify>>,
+            ),
+        }
         let started = Instant::now();
         let costs = cost.dims();
         // A caller that cannot park and finds the ramp full queues in it
@@ -919,14 +1090,12 @@ impl Pace {
             pace: self,
             ticket: None,
         };
-        let mut gate = None;
+        let mut in_line = InLine {
+            pace: self,
+            entry: None,
+        };
         loop {
-            if gate.is_none() {
-                gate = Some(self.gate.lock().await);
-            }
-            let changed = self.changed.notified();
-            let mut outside = None;
-            let wait = {
+            let step = {
                 let mut state = self.state.lock().unwrap();
                 let own = queued.ticket.as_ref().map(|(w, _)| w.clone());
                 let waiter = match ask {
@@ -946,6 +1115,23 @@ impl Pace {
                         ));
                     }
                 }
+                let join = |state: &mut State,
+                            in_line: &mut InLine<'a>,
+                            req: u64,
+                            extra: [u64; DIMS]|
+                 -> (u64, Arc<tokio::sync::Notify>) {
+                    match &in_line.entry {
+                        Some((id, notify)) => {
+                            state.update_waiter(*id, req, extra);
+                            (*id, notify.clone())
+                        }
+                        None => {
+                            let (id, notify) = state.enqueue_waiter(req, extra);
+                            in_line.entry = Some((id, notify.clone()));
+                            (id, notify)
+                        }
+                    }
+                };
                 match state.blocked_until {
                     Some(until) if until > now => {
                         let left = until - now;
@@ -954,7 +1140,12 @@ impl Pace {
                             state.counts.parked += 1;
                             return Err(crate::Error::new("provider_paced"));
                         }
-                        left
+                        let (id, notify) = join(&mut state, &mut in_line, 1, costs);
+                        if state.waiters.front().is_some_and(|w| w.id == id) {
+                            Step::Sleep(left, notify)
+                        } else {
+                            Step::Wait(notify)
+                        }
                     }
                     _ => {
                         state.blocked_until = None;
@@ -966,110 +1157,202 @@ impl Pace {
                         if let Some(ramp) = state.ramp.as_mut() {
                             ramp.wake(now, &self.this);
                         }
-                        let wait = match left {
-                            Some(left) if !left.is_zero() => left,
-                            // A full ramp waits for one of its calls to
-                            // settle, in its queue, oldest first; the
-                            // settle wakes the oldest with a place kept for
-                            // it. A turn parks, holding nothing live; any
-                            // other caller waits outside the gate.
-                            _ if state
+                        let ramp_full = !matches!(left, Some(left) if !left.is_zero())
+                            && state
                                 .ramp
                                 .as_ref()
-                                .is_some_and(|r| r.full() && !r.promised_to(waiter)) =>
-                            {
-                                if let Ask::Defers = ask {
+                                .is_some_and(|r| r.full() && !r.promised_to(waiter));
+                        if ramp_full {
+                            if let Ask::Defers = ask {
+                                *park_for = Some(RAMP_PARK);
+                                state.counts.parked += 1;
+                                return Err(crate::Error::new("provider_paced"));
+                            }
+                            let waiter = match waiter {
+                                Some(waiter) => waiter.clone(),
+                                None => {
+                                    state.tickets += 1;
+                                    let notify = Arc::new(tokio::sync::Notify::new());
+                                    let ticket = notify.clone();
+                                    let waiter = Waiter {
+                                        bot: String::new(),
+                                        turn: -state.tickets,
+                                        tries: 0,
+                                        wake: Arc::new(move |woken: Woken| {
+                                            if let Woken::Turn(..) = woken {
+                                                ticket.notify_one();
+                                            }
+                                        }),
+                                    };
+                                    queued.ticket = Some((waiter.clone(), notify));
+                                    waiter
+                                }
+                            };
+                            let ramp = state.ramp.as_mut().unwrap();
+                            if !ramp.queued.has(&waiter.bot, waiter.turn) {
+                                if (1..=FRONT_TRIES).contains(&waiter.tries) {
+                                    ramp.queued.push_front(waiter.turn, waiter);
+                                } else {
+                                    ramp.queued.push(waiter.turn, waiter);
+                                }
+                            }
+                            match &queued.ticket {
+                                Some((_, notify)) => {
+                                    let next_wake = in_line
+                                        .entry
+                                        .take()
+                                        .and_then(|(id, _)| state.remove_waiter(id));
+                                    Step::Outside(RAMP_PARK, notify.clone(), next_wake)
+                                }
+                                None => {
                                     *park_for = Some(RAMP_PARK);
                                     state.counts.parked += 1;
                                     return Err(crate::Error::new("provider_paced"));
                                 }
-                                let waiter = match waiter {
-                                    Some(waiter) => waiter.clone(),
-                                    None => {
-                                        state.tickets += 1;
-                                        let notify = Arc::new(tokio::sync::Notify::new());
-                                        let ticket = notify.clone();
-                                        let waiter = Waiter {
-                                            bot: String::new(),
-                                            turn: -state.tickets,
-                                            tries: 0,
-                                            wake: Arc::new(move |woken: Woken| {
-                                                if let Woken::Turn(..) = woken {
-                                                    ticket.notify_one();
-                                                }
-                                            }),
-                                        };
-                                        queued.ticket = Some((waiter.clone(), notify));
-                                        waiter
+                            }
+                        } else {
+                            let is_head = state.waiters.is_empty()
+                                || in_line.entry.as_ref().is_some_and(|(id, _)| {
+                                    state.waiters.front().is_some_and(|w| w.id == *id)
+                                });
+                            if !is_head {
+                                // A new arrival behind a sleeping head that
+                                // already needs >= MIN_PARK of refill parks
+                                // immediately instead of stalling behind the head.
+                                if in_line.entry.is_none() {
+                                    let req_need = (1 + state.waiting_requests) as f64;
+                                    let mut refill = state
+                                        .requests
+                                        .shortfall(req_need - state.reserved_requests as f64);
+                                    for (index, (dim, cost)) in
+                                        state.tokens.iter().zip(costs).enumerate()
+                                    {
+                                        let need = (cost + state.waiting_costs[index]) as f64;
+                                        refill = refill
+                                            .max(dim.bucket.shortfall(need - dim.reserved as f64));
                                     }
-                                };
-                                let ramp = state.ramp.as_mut().unwrap();
-                                if !ramp.queued.has(&waiter.bot, waiter.turn) {
-                                    if (1..=FRONT_TRIES).contains(&waiter.tries) {
-                                        ramp.queued.push_front(waiter.turn, waiter);
-                                    } else {
-                                        ramp.queued.push(waiter.turn, waiter);
-                                    }
-                                }
-                                match &queued.ticket {
-                                    Some((_, notify)) => {
-                                        outside = Some(notify.clone());
-                                        RAMP_PARK
-                                    }
-                                    None => {
-                                        *park_for = Some(RAMP_PARK);
+                                    if refill >= MIN_PARK {
+                                        state.requests.take(1.0);
+                                        for (dim, cost) in state.tokens.iter_mut().zip(costs) {
+                                            dim.bucket.take(cost as f64);
+                                        }
+                                        state.booked.book_bypass(now + refill, costs);
+                                        *park_for = Some(refill);
                                         state.counts.parked += 1;
                                         return Err(crate::Error::new("provider_paced"));
                                     }
                                 }
-                            }
-                            _ => state.admit_or_book(costs, due, now, park_for)?,
-                        };
-                        if wait.is_zero() {
-                            for (dim, cost) in state.tokens.iter_mut().zip(costs) {
-                                dim.reserved += cost;
-                            }
-                            state.reserved_requests += 1;
-                            let ramp = state.ramp.as_mut().map(|r| {
-                                if let Some(w) = waiter {
-                                    r.forget(&w.bot, w.turn);
+                                let (_, notify) = join(&mut state, &mut in_line, 1, costs);
+                                Step::Wait(notify)
+                            } else {
+                                let ignore_bypass = in_line.entry.is_some();
+                                let (due, left) = match due {
+                                    Some(at) if ignore_bypass && state.booked.is_bypass(at) => {
+                                        (None, None)
+                                    }
+                                    other => (other, left),
+                                };
+                                if let Some(left) = left
+                                    && !left.is_zero()
+                                {
+                                    let booking = state.booked.costs(due.unwrap());
+                                    let extra = std::array::from_fn(|i| {
+                                        costs[i].saturating_sub(booking[i])
+                                    });
+                                    let (_, notify) = join(&mut state, &mut in_line, 0, extra);
+                                    Step::Sleep(left, notify)
+                                } else {
+                                    let wait = state.admit_or_book(
+                                        costs,
+                                        due,
+                                        now,
+                                        park_for,
+                                        ignore_bypass,
+                                    )?;
+                                    if wait.is_zero() {
+                                        for (dim, cost) in state.tokens.iter_mut().zip(costs) {
+                                            dim.reserved += cost;
+                                        }
+                                        state.reserved_requests += 1;
+                                        let ramp = state.ramp.as_mut().map(|r| {
+                                            if let Some(w) = waiter {
+                                                r.forget(&w.bot, w.turn);
+                                            }
+                                            r.flying += 1;
+                                            r.generation
+                                        });
+                                        queued.ticket = None;
+                                        let next_wake = in_line
+                                            .entry
+                                            .take()
+                                            .and_then(|(id, _)| state.remove_waiter(id));
+                                        let waited = started.elapsed();
+                                        state.counts.admitted += 1;
+                                        if waited >= Duration::from_millis(1) {
+                                            state.counts.waited += 1;
+                                            state.counts.waited_ms += waited.as_millis() as u64;
+                                        }
+                                        Step::Admitted(
+                                            Reservation {
+                                                pace: self,
+                                                estimated: costs,
+                                                actual: [0; DIMS],
+                                                reported: [false; DIMS],
+                                                dispatched: false,
+                                                request_reported: false,
+                                                waited,
+                                                ramp,
+                                            },
+                                            next_wake,
+                                        )
+                                    } else {
+                                        let (req, extra) = match due {
+                                            Some(at) => {
+                                                let booking = state.booked.costs(at);
+                                                (
+                                                    0,
+                                                    std::array::from_fn(|i| {
+                                                        costs[i].saturating_sub(booking[i])
+                                                    }),
+                                                )
+                                            }
+                                            None => (1, costs),
+                                        };
+                                        let (_, notify) =
+                                            join(&mut state, &mut in_line, req, extra);
+                                        Step::Sleep(wait.min(Duration::from_secs(60)), notify)
+                                    }
                                 }
-                                r.flying += 1;
-                                r.generation
-                            });
-                            queued.ticket = None;
-                            let waited = started.elapsed();
-                            state.counts.admitted += 1;
-                            if waited >= Duration::from_millis(1) {
-                                state.counts.waited += 1;
-                                state.counts.waited_ms += waited.as_millis() as u64;
                             }
-                            return Ok(Reservation {
-                                pace: self,
-                                estimated: costs,
-                                actual: [0; DIMS],
-                                reported: [false; DIMS],
-                                dispatched: false,
-                                request_reported: false,
-                                waited,
-                                ramp,
-                            });
                         }
-                        wait
                     }
                 }
             };
-            if let Some(notify) = outside {
-                gate = None;
-                tokio::select! {
-                    _ = tokio::time::sleep(wait) => {},
-                    _ = notify.notified() => {},
+            match step {
+                Step::Admitted(reservation, next_wake) => {
+                    if let Some(notify) = next_wake {
+                        notify.notify_one();
+                    }
+                    return Ok(reservation);
                 }
-                continue;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(wait.min(Duration::from_secs(60))) => {},
-                _ = changed => {},
+                Step::Sleep(wait, notify) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {},
+                        _ = notify.notified() => {},
+                    }
+                }
+                Step::Wait(notify) => {
+                    notify.notified().await;
+                }
+                Step::Outside(wait, notify, next_wake) => {
+                    if let Some(wake) = next_wake {
+                        wake.notify_one();
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {},
+                        _ = notify.notified() => {},
+                    }
+                }
             }
         }
     }
@@ -1080,8 +1363,11 @@ impl Pace {
         if let Some(ramp) = state.ramp.as_mut() {
             ramp.wake(Instant::now(), &self.this);
         }
+        let wake = state.wake_head();
         drop(state);
-        self.changed.notify_one();
+        if let Some(notify) = wake {
+            notify.notify_one();
+        }
     }
     /// How much longer a rate limit closes this pool, if it does.
     pub fn blocked_for(&self) -> Option<Duration> {
@@ -1139,10 +1425,12 @@ impl Pace {
         let until = now + delay;
         state.blocked_until = Some(state.blocked_until.map_or(until, |u| u.max(until)));
         state.counts.closed += 1;
+        // Wake every queued waiter so each observes the block and parks at once.
+        let wake = state.wake_all();
         drop(state);
-        // Wake the FIFO head even when it was waiting for allowance refill.
-        // It parks and releases the gate; queued callers then observe the block.
-        self.changed.notify_one();
+        for notify in wake {
+            notify.notify_one();
+        }
     }
     /// What a call of this pool is likely to write, for a provider that
     /// counts output as it is written: the 90th percentile of the latest
@@ -1184,6 +1472,7 @@ impl Pace {
     pub fn accepted(&self) {
         let mut state = self.state.lock().unwrap();
         state.unnamed_blocks = 0;
+        let mut wake = None;
         if let Some(ramp) = state.ramp.as_mut() {
             match ramp.threshold {
                 Some(threshold) if ramp.window >= threshold => {
@@ -1205,10 +1494,14 @@ impl Pace {
                     }
                 }
             }
-            // A wider window may let the gate's head go.
-            self.changed.notify_one();
+            // A wider window may let the line's head go.
+            wake = state.wake_head();
         }
         state.overloads.at(Instant::now()).answered += 1;
+        drop(state);
+        if let Some(notify) = wake {
+            notify.notify_one();
+        }
     }
     /// An overload refused a call. With a delay named it closes the pool as
     /// a rate limit does. With none, the refused call backs off alone, as
@@ -1344,9 +1637,12 @@ impl Pace {
             dim.bucket.available = (dim.bucket.available + estimate[index] as f64).min(limit);
             reported[index] = true;
         }
+        let wake = (reported.iter().any(|r| *r) || requests.is_some())
+            .then(|| state.wake_head())
+            .flatten();
         drop(state);
-        if reported.iter().any(|r| *r) || requests.is_some() {
-            self.changed.notify_one();
+        if let Some(notify) = wake {
+            notify.notify_one();
         }
         reported
     }
@@ -2787,7 +3083,7 @@ mod tests {
                 state.refill(now);
                 let due = state.booked.due_by(now + MIN_PARK);
                 assert!(due.is_some());
-                let wait = state.admit_or_book([10, 5, 5], due, now, &mut None);
+                let wait = state.admit_or_book([10, 5, 5], due, now, &mut None, false);
                 assert_eq!(wait.unwrap(), Duration::ZERO);
             }
             let elapsed = started.elapsed();
@@ -2944,5 +3240,128 @@ mod tests {
         assert_eq!(lapsed, [[10, 4, 6], [1, 1, 0]]);
         assert_eq!(booked.held, [5, 5, 0]);
         assert_eq!(booked.len(), 1);
+    }
+
+    #[test]
+    fn stack_p90_matches_reference_across_wraparound_and_sizes() {
+        let reference = |samples: &std::collections::VecDeque<u32>| -> Option<u64> {
+            if samples.len() < OUTPUT_KNOWN {
+                return None;
+            }
+            let mut v: Vec<u32> = samples.iter().copied().collect();
+            v.sort_unstable();
+            let at = (v.len() * 9).div_ceil(10) - 1;
+            Some(u64::from(v[at]))
+        };
+        let mut dq = std::collections::VecDeque::with_capacity(OUTPUT_SAMPLES);
+        for step in 0..100u64 {
+            // Deterministic varied values exercising wraparound in VecDeque.
+            let val = ((step * 7919 + 104729) % 50_000) as u32;
+            sample(&mut dq, u64::from(val));
+            assert_eq!(p90(&dq), reference(&dq), "step {step}, len {}", dq.len());
+        }
+        // Confirm the ring buffer actually wrapped (both slices non-empty).
+        let (front, back) = dq.as_slices();
+        assert!(!front.is_empty() && !back.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_park_and_oversized_do_not_stall_behind_sleeping_head() {
+        let pace = Arc::new(Pace::default());
+        // 600 tokens/min = 10 tokens/sec, 98 tokens available.
+        pace.seed(
+            &headers(&[
+                ("x-ratelimit-limit-tokens", "600"),
+                ("x-ratelimit-remaining-tokens", "98"),
+            ]),
+            Limits::Responses,
+        );
+        // Head wants 100 tokens -> 200ms shortfall (< MIN_PARK = 250ms), so it sleeps.
+        let head = {
+            let pace = pace.clone();
+            tokio::spawn(async move {
+                let mut park = None;
+                let res = pace
+                    .acquire_cost(
+                        Cost {
+                            input: 100,
+                            output: 0,
+                        },
+                        &mut park,
+                        Ask::Waits,
+                    )
+                    .await
+                    .unwrap();
+                res.waited
+            })
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(pace.state.lock().unwrap().waiters.len(), 1);
+
+        // Oversized caller fails immediately without waiting for head's 200ms sleep.
+        let oversized = tokio::time::timeout(
+            Duration::from_millis(1),
+            pace.acquire_cost(
+                Cost {
+                    input: 601,
+                    output: 0,
+                },
+                &mut None,
+                Ask::Waits,
+            ),
+        )
+        .await
+        .expect("oversized caller stalled behind sleeping head");
+        assert_eq!(oversized.err().unwrap().code, "provider_pacing_limit");
+
+        // Large caller (needs 50 tokens behind head's 100 -> 5.2s >= MIN_PARK)
+        // fast-parks immediately without waiting for head's 200ms sleep.
+        let mut park_for = None;
+        let parked = tokio::time::timeout(
+            Duration::from_millis(1),
+            pace.acquire_cost(
+                Cost {
+                    input: 50,
+                    output: 0,
+                },
+                &mut park_for,
+                Ask::Waits,
+            ),
+        )
+        .await
+        .expect("fast-park caller stalled behind sleeping head");
+        assert_eq!(parked.err().unwrap().code, "provider_paced");
+        let delay = park_for.unwrap();
+        assert!(
+            delay >= Duration::from_millis(5100) && delay <= Duration::from_millis(5300),
+            "expected ~5.2s behind sleeping head, got {delay:?}"
+        );
+
+        // Head must still be admitted at ~200ms (not delayed by bypass booking).
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let head_waited = tokio::time::timeout(Duration::from_millis(50), head)
+            .await
+            .expect("head was delayed by bypass booking")
+            .unwrap();
+        assert!(
+            head_waited >= Duration::from_millis(190) && head_waited <= Duration::from_millis(250),
+            "head waited {head_waited:?}"
+        );
+        assert_eq!(pace.state.lock().unwrap().booked.bypass_count, 0);
+
+        // Bypass caller's booking pays for it once its 5s refill elapses.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let booked_call = pace
+            .acquire_cost(
+                Cost {
+                    input: 50,
+                    output: 0,
+                },
+                &mut None,
+                Ask::Waits,
+            )
+            .await
+            .unwrap();
+        assert!(booked_call.waited.is_zero());
     }
 }

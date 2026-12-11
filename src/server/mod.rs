@@ -106,6 +106,15 @@ impl std::ops::Add for Sends {
         }
     }
 }
+impl std::ops::Sub for Sends {
+    type Output = Sends;
+    fn sub(self, other: Sends) -> Sends {
+        Sends {
+            bytes: self.bytes - other.bytes,
+            packets: self.packets - other.packets,
+        }
+    }
+}
 /// What an admission sends its own session: its reply when it is answered,
 /// and its event copies when the publisher delivers them, which can be later.
 #[derive(Clone, Copy, Default)]
@@ -1519,18 +1528,18 @@ impl Command {
     /// The bots whose running turns this request may look at, while
     /// parked turns' claims are on their way: a read, a recorded write or
     /// a `wait` looks at none, a request for one bot at that bot's, and
-    /// one that ends or holds turns, or names no one bot, at any (`None`).
+    /// one that ends or holds turns, or names no one bot, at any (`Any`).
     /// A claim on its way for a bot it looks at lands first, so it finds
     /// the claimed turn running, as when each claim was awaited in turn.
-    fn turns_seen(&self) -> Option<Vec<&str>> {
+    fn turns_seen(&self) -> TurnsSeen<'_> {
         if self.observes() || self.records() || matches!(self, Command::Wait { .. }) {
-            return Some(Vec::new());
+            return TurnsSeen::None;
         }
         if self.ends_turns() {
-            return None;
+            return TurnsSeen::Any;
         }
         match self {
-            Command::Fork { source, bot, .. } => Some(vec![source, bot]),
+            Command::Fork { source, bot, .. } => TurnsSeen::Two(source, bot),
             Command::Create { bot, .. }
             | Command::Lend { bot, .. }
             | Command::Compact { bot, .. }
@@ -1538,8 +1547,8 @@ impl Command {
             | Command::Follow { bot, .. }
             | Command::Artifact { bot, .. }
             | Command::RunStep { bot, .. }
-            | Command::ProcessOutput { bot, .. } => Some(vec![bot]),
-            _ => None,
+            | Command::ProcessOutput { bot, .. } => TurnsSeen::One(bot),
+            _ => TurnsSeen::Any,
         }
     }
     /// The one bot the request names, if it names one, for its store jobs
@@ -2618,7 +2627,7 @@ struct Service {
     writing: Writing,
     /// Parked turns' claims on their way to the store, each turn started
     /// as its claim lands, in the order claimed.
-    claims: writes::Ordered<(String, i64, bool), Result<Claim>>,
+    claims: Claims,
     /// Checks of waiting steps with the store.
     step_checks: JoinSet<Vec<(i64, Result<Stepped>)>>,
     /// Daemon steps, from their asking to their reply.
@@ -2693,7 +2702,7 @@ struct Service {
     notices: Vec<Value>,
     /// Admissions queued with the storage worker and not yet answered,
     /// oldest first: the worker answers in queue order.
-    admissions: std::collections::VecDeque<Admission>,
+    admissions: Admissions,
     /// Active slots promised to queued admissions told they may start a
     /// turn; each is released when its admission is answered.
     reserved: usize,
@@ -2708,7 +2717,7 @@ struct Service {
     /// Events of answered admissions not yet in their session's queue: the
     /// publisher has not passed them, or a follow is still replaying toward
     /// them. Each keeps its room in its session's queue.
-    unpublished: std::collections::VecDeque<Unpublished>,
+    unpublished: UnpublishedQueue,
     /// When to look for idle bots whose time ran out: never later than the
     /// earliest one's, and sooner is harmless.
     expiry: Option<tokio::time::Instant>,
@@ -2787,6 +2796,154 @@ impl Wakes {
     }
 }
 
+/// The bots whose running turns a piece of work may observe, without heap
+/// allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnsSeen<'a> {
+    Any,
+    None,
+    One(&'a str),
+    Two(&'a str, &'a str),
+}
+
+/// In-flight parked-turn claims with an O(1) per-bot refcount index so
+/// `claim_pending` never scans all pending claims.
+#[derive(Default)]
+struct Claims {
+    ordered: writes::Ordered<(String, i64, bool), Result<Claim>>,
+    bots: HashMap<String, usize>,
+}
+impl std::ops::Deref for Claims {
+    type Target = writes::Ordered<(String, i64, bool), Result<Claim>>;
+    fn deref(&self) -> &Self::Target {
+        &self.ordered
+    }
+}
+impl Claims {
+    fn push(
+        &mut self,
+        meta: (String, i64, bool),
+        job: impl Future<Output = Result<Claim>> + Send + 'static,
+    ) {
+        *self.bots.entry(meta.0.clone()).or_default() += 1;
+        self.ordered.push(meta, job);
+    }
+    fn note_done(&mut self, bot: &str) {
+        if let Some(count) = self.bots.get_mut(bot) {
+            *count -= 1;
+            if *count == 0 {
+                self.bots.remove(bot);
+            }
+        }
+    }
+    async fn next(&mut self) -> Option<((String, i64, bool), Option<Result<Claim>>)> {
+        let item = self.ordered.next().await?;
+        self.note_done(&item.0.0);
+        Some(item)
+    }
+    async fn landed(&mut self) -> Option<((String, i64, bool), Option<Result<Claim>>)> {
+        let item = self.ordered.landed().await?;
+        self.note_done(&item.0.0);
+        Some(item)
+    }
+    fn pending_for(&self, seen: TurnsSeen<'_>) -> bool {
+        if self.ordered.is_empty() {
+            return false;
+        }
+        match seen {
+            TurnsSeen::Any => true,
+            TurnsSeen::None => false,
+            TurnsSeen::One(a) => self.bots.contains_key(a),
+            TurnsSeen::Two(a, b) => self.bots.contains_key(a) || self.bots.contains_key(b),
+        }
+    }
+    #[cfg(test)]
+    fn pending_bots(&self, bots: Option<&[&str]>) -> bool {
+        if self.ordered.is_empty() {
+            return false;
+        }
+        match bots {
+            None => true,
+            Some(bots) => bots.iter().any(|bot| self.bots.contains_key(*bot)),
+        }
+    }
+}
+
+/// Queued admissions with O(1) per-session count/promised-bytes and per-bot
+/// pending-steer indexes.
+#[derive(Default)]
+struct Admissions {
+    queue: std::collections::VecDeque<Admission>,
+    by_session: HashMap<u64, (usize, Sends)>,
+    steers: HashMap<String, usize>,
+}
+impl Admissions {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            queue: std::collections::VecDeque::with_capacity(cap),
+            by_session: HashMap::new(),
+            steers: HashMap::new(),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+    fn front_mut(&mut self) -> Option<&mut Admission> {
+        self.queue.front_mut()
+    }
+    fn push_back(&mut self, admission: Admission) {
+        let entry = self.by_session.entry(admission.session).or_default();
+        entry.0 += 1;
+        entry.1 = entry.1 + admission.bound.total();
+        if let Pending::Submit {
+            bot,
+            delivery: Delivery::Steer | Delivery::Attach,
+            ..
+        } = &admission.pending
+        {
+            *self.steers.entry(bot.clone()).or_default() += 1;
+        }
+        self.queue.push_back(admission);
+    }
+    fn pop_front(&mut self) -> Option<Admission> {
+        let admission = self.queue.pop_front()?;
+        if let Some(entry) = self.by_session.get_mut(&admission.session) {
+            entry.0 -= 1;
+            entry.1 = entry.1 - admission.bound.total();
+            if entry.0 == 0 {
+                self.by_session.remove(&admission.session);
+            }
+        }
+        if let Pending::Submit {
+            bot,
+            delivery: Delivery::Steer | Delivery::Attach,
+            ..
+        } = &admission.pending
+            && let Some(count) = self.steers.get_mut(bot)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.steers.remove(bot);
+            }
+        }
+        Some(admission)
+    }
+    fn session_count(&self, session: u64) -> usize {
+        self.by_session.get(&session).map_or(0, |&(count, _)| count)
+    }
+    fn session_sends(&self, session: u64) -> Sends {
+        self.by_session
+            .get(&session)
+            .map_or(Sends::default(), |&(_, sends)| sends)
+    }
+    fn has_steer(&self, bot: &str) -> bool {
+        self.steers.contains_key(bot)
+    }
+}
+
 struct Unpublished {
     session: u64,
     /// The bot whose event it is: a follow of it still replaying history
@@ -2794,6 +2951,136 @@ struct Unpublished {
     bot: String,
     cursor: i64,
     events: Sends,
+}
+
+#[derive(Default)]
+struct SessionUnpublished {
+    queue: std::collections::VecDeque<Unpublished>,
+    total: Sends,
+}
+
+/// Unpublished events indexed by session so `must_settle` and
+/// `awaits_publication` never scan unrelated sessions, and `settled` prunes
+/// in O(1) amortized time.
+#[derive(Default)]
+struct UnpublishedQueue {
+    by_session: HashMap<u64, SessionUnpublished>,
+    /// Global cursor order for O(1) amortized cleanup of idle sessions once
+    /// the publisher advances past their cursors.
+    order: std::collections::VecDeque<(i64, u64)>,
+    len: usize,
+    #[cfg(test)]
+    last_cursor: Option<i64>,
+}
+impl UnpublishedQueue {
+    fn push_back(&mut self, events: Unpublished) {
+        let session = events.session;
+        let cursor = events.cursor;
+        let sends = events.events;
+        let entry = self.by_session.entry(session).or_default();
+        entry.total = entry.total + sends;
+        entry.queue.push_back(events);
+        self.order.push_back((cursor, session));
+        self.len += 1;
+        #[cfg(test)]
+        {
+            self.last_cursor = Some(cursor);
+        }
+    }
+    fn prune_session(&mut self, hub: &Hub, session: u64) {
+        let Some(entry) = self.by_session.get_mut(&session) else {
+            return;
+        };
+        let before = entry.queue.len();
+        let mut total = Sends::default();
+        entry.queue.retain(|events| {
+            let keep = !delivered(hub, events);
+            if keep {
+                total = total + events.events;
+            }
+            keep
+        });
+        let removed = before - entry.queue.len();
+        self.len -= removed;
+        if entry.queue.is_empty() {
+            self.by_session.remove(&session);
+        } else {
+            entry.total = total;
+        }
+    }
+    fn prune(&mut self, hub: &Hub, session: u64) {
+        self.prune_session(hub, session);
+        let published = hub.published();
+        while self
+            .order
+            .front()
+            .is_some_and(|&(cursor, _)| cursor <= published)
+        {
+            let (_, sess) = self.order.pop_front().unwrap();
+            if let Some(entry) = self.by_session.get_mut(&sess) {
+                while entry
+                    .queue
+                    .front()
+                    .is_some_and(|events| delivered(hub, events))
+                {
+                    let popped = entry.queue.pop_front().unwrap();
+                    entry.total = entry.total - popped.events;
+                    self.len -= 1;
+                }
+                if entry.queue.is_empty() {
+                    self.by_session.remove(&sess);
+                }
+            }
+        }
+    }
+    fn remove_session(&mut self, session: u64) {
+        if let Some(entry) = self.by_session.remove(&session) {
+            self.len -= entry.queue.len();
+        }
+    }
+    /// Sum of undelivered event sends for `session`, and the newest cursor
+    /// among them. O(1) when `session` has no unpublished events or when its
+    /// oldest unpublished event has not been published yet.
+    fn pending_sends(&self, hub: &Hub, session: u64) -> (Sends, Option<i64>) {
+        let Some(entry) = self.by_session.get(&session) else {
+            return (Sends::default(), None);
+        };
+        let Some(front) = entry.queue.front() else {
+            return (Sends::default(), None);
+        };
+        let published = hub.published();
+        if front.cursor > published {
+            return (entry.total, entry.queue.back().map(|e| e.cursor));
+        }
+        let mut sum = Sends::default();
+        let mut newest = None;
+        for events in &entry.queue {
+            if events.cursor > published || hub.replaying(&events.bot, events.session) {
+                sum = sum + events.events;
+                newest = Some(events.cursor);
+            }
+        }
+        (sum, newest)
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+    #[cfg(test)]
+    fn back_cursor(&self) -> Option<i64> {
+        self.last_cursor
+    }
+    #[cfg(test)]
+    fn pending_count(&self, hub: &Hub, session: u64) -> usize {
+        let Some(entry) = self.by_session.get(&session) else {
+            return 0;
+        };
+        entry
+            .queue
+            .iter()
+            .filter(|events| !delivered(hub, events))
+            .count()
+    }
 }
 
 /// A request taken up while it must wait for queued admissions to be
@@ -2812,7 +3099,124 @@ struct Settling {
     /// its own session's: all but those that wait only for their own
     /// session's admissions (`own_admissions_only`).
     ordered: bool,
+    /// Arrival sequence, used to preserve relative order when both an ordered
+    /// request and a session-local request wake on the same settled admission.
+    seq: u64,
 }
+
+/// Requests waiting for queued admissions (`ordered` globally in FIFO order,
+/// and `!ordered` indexed by session) plus those woken to be retaken.
+/// Waking after one settled admission checks only the front of `ordered`
+/// until one still waits, plus `own[settled_session]` when that session has
+/// no more queued admissions: O(1) amortized instead of scanning every waiter.
+#[derive(Default)]
+struct SettlingQueue {
+    ordered: std::collections::VecDeque<Settling>,
+    own: HashMap<u64, std::collections::VecDeque<Settling>>,
+    again: std::collections::VecDeque<Settling>,
+    again_ordered: usize,
+    next_seq: u64,
+}
+impl SettlingQueue {
+    fn next_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+    fn has_ordered(&self) -> bool {
+        !self.ordered.is_empty() || self.again_ordered > 0
+    }
+    fn pop_again(&mut self) -> Option<Settling> {
+        let waited = self.again.pop_front()?;
+        if waited.ordered {
+            self.again_ordered -= 1;
+        }
+        Some(waited)
+    }
+    fn push_again(&mut self, waited: Settling) {
+        if waited.ordered {
+            self.again_ordered += 1;
+        }
+        self.again.push_back(waited);
+    }
+    fn park(&mut self, waited: Settling, retaken: bool, admissions_empty: bool) {
+        if retaken {
+            if waited.ordered {
+                // Ordered requests queued behind it in `again` wait behind it
+                // in `ordered`; session-local requests in `again` stay ready.
+                let mut kept = std::collections::VecDeque::new();
+                while let Some(behind) = self.again.pop_back() {
+                    if behind.ordered {
+                        self.again_ordered -= 1;
+                        self.ordered.push_front(behind);
+                    } else {
+                        kept.push_front(behind);
+                    }
+                }
+                self.again = kept;
+                self.ordered.push_front(waited);
+            } else {
+                self.own
+                    .entry(waited.session)
+                    .or_default()
+                    .push_front(waited);
+            }
+        } else if admissions_empty {
+            // Only an answered admission takes up what settles again: with
+            // none queued, one that keeps its place goes behind those taken
+            // again.
+            self.push_again(waited);
+        } else if waited.ordered {
+            self.ordered.push_back(waited);
+        } else {
+            self.own
+                .entry(waited.session)
+                .or_default()
+                .push_back(waited);
+        }
+    }
+    fn wake_after_settled(&mut self, service: &Service, settled_session: u64) {
+        let mut ready_own = if service.admissions.session_count(settled_session) == 0 {
+            self.own.remove(&settled_session).unwrap_or_default()
+        } else {
+            std::collections::VecDeque::new()
+        };
+        if service.admissions.is_empty() && !self.own.is_empty() {
+            // Defensive: if all admissions drained, no session-local waiter
+            // can still be blocked.
+            let mut rest: Vec<Settling> = self.own.drain().flat_map(|(_, q)| q).collect();
+            rest.sort_by_key(|w| w.seq);
+            ready_own.extend(rest);
+        }
+        let mut ready_ordered = std::collections::VecDeque::new();
+        while let Some(front) = self.ordered.front() {
+            if service.must_settle(
+                front.request.as_ref().ok().map(|r| &r.command),
+                front.session,
+                &front.output,
+                front.bound,
+            ) {
+                break;
+            }
+            ready_ordered.push_back(self.ordered.pop_front().unwrap());
+        }
+        // Merge in original arrival order (`seq`).
+        while !ready_ordered.is_empty() || !ready_own.is_empty() {
+            let take_ordered = match (ready_ordered.front(), ready_own.front()) {
+                (Some(a), Some(b)) => a.seq <= b.seq,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let next = if take_ordered {
+                ready_ordered.pop_front().unwrap()
+            } else {
+                ready_own.pop_front().unwrap()
+            };
+            self.push_again(next);
+        }
+    }
+}
+
 /// What the loop takes next: the oldest work set aside for claims, once
 /// they landed; a request whose admissions were answered; or what came in.
 enum Taken {
@@ -2842,48 +3246,124 @@ enum Landing {
 }
 
 impl Landing {
-    /// The bots whose running turns it may look at; any, for `None`.
-    fn bots(&self) -> Option<Vec<&str>> {
+    /// The bots whose running turns it may look at; any, for `TurnsSeen::Any`.
+    fn bots(&self) -> TurnsSeen<'_> {
         match self {
             Landing::Request(waiting, _) => turns_seen(&waiting.request),
-            Landing::PoolWake(bot, _) => Some(vec![bot]),
-            Landing::Expire | Landing::Lapse | Landing::Holds => None,
+            Landing::PoolWake(bot, _) => TurnsSeen::One(bot),
+            Landing::Expire | Landing::Lapse | Landing::Holds => TurnsSeen::Any,
         }
     }
 }
 
-/// The bots whose running turns a request may look at (any, for `None`):
-/// one that did not parse is answered after every claim on its way, as
-/// any request naming no one bot is.
-fn turns_seen(request: &Result<Request>) -> Option<Vec<&str>> {
-    request
-        .as_ref()
-        .ok()
-        .and_then(|request| request.command.turns_seen())
+/// Queue of `Landing` entries with O(1) bot-overlap checks and O(1) timer
+/// deduplication.
+#[derive(Default)]
+struct LandingQueue {
+    queue: std::collections::VecDeque<Landing>,
+    bots: HashMap<String, usize>,
+    any: usize,
+    has_expire: bool,
+    has_lapse: bool,
+    has_holds: bool,
 }
-
-/// Whether work looking at the running turns of `a` may look at one of
-/// `b`'s: `None` is any bot.
-fn overlaps(a: Option<&[&str]>, b: Option<&[&str]>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (None, Some(bots)) | (Some(bots), None) => !bots.is_empty(),
-        (Some(a), Some(b)) => a.iter().any(|bot| b.contains(bot)),
+impl LandingQueue {
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+    fn front(&self) -> Option<&Landing> {
+        self.queue.front()
+    }
+    fn push_back(&mut self, entry: Landing) {
+        match entry.bots() {
+            TurnsSeen::Any => self.any += 1,
+            TurnsSeen::None => {}
+            TurnsSeen::One(a) => *self.bots.entry(a.to_owned()).or_default() += 1,
+            TurnsSeen::Two(a, b) => {
+                *self.bots.entry(a.to_owned()).or_default() += 1;
+                *self.bots.entry(b.to_owned()).or_default() += 1;
+            }
+        }
+        match &entry {
+            Landing::Expire => self.has_expire = true,
+            Landing::Lapse => self.has_lapse = true,
+            Landing::Holds => self.has_holds = true,
+            _ => {}
+        }
+        self.queue.push_back(entry);
+    }
+    fn push_expire(&mut self) {
+        if !self.has_expire {
+            self.push_back(Landing::Expire);
+        }
+    }
+    fn push_lapse(&mut self) {
+        if !self.has_lapse {
+            self.push_back(Landing::Lapse);
+        }
+    }
+    fn push_holds(&mut self) {
+        if !self.has_holds {
+            self.push_back(Landing::Holds);
+        }
+    }
+    fn dec_bot(bots: &mut HashMap<String, usize>, name: &str) {
+        if let Some(count) = bots.get_mut(name) {
+            *count -= 1;
+            if *count == 0 {
+                bots.remove(name);
+            }
+        }
+    }
+    fn pop_front(&mut self) -> Option<Landing> {
+        let entry = self.queue.pop_front()?;
+        match entry.bots() {
+            TurnsSeen::Any => self.any -= 1,
+            TurnsSeen::None => {}
+            TurnsSeen::One(a) => Self::dec_bot(&mut self.bots, a),
+            TurnsSeen::Two(a, b) => {
+                Self::dec_bot(&mut self.bots, a);
+                Self::dec_bot(&mut self.bots, b);
+            }
+        }
+        match &entry {
+            Landing::Expire => self.has_expire = false,
+            Landing::Lapse => self.has_lapse = false,
+            Landing::Holds => self.has_holds = false,
+            _ => {}
+        }
+        Some(entry)
+    }
+    fn overlaps(&self, seen: TurnsSeen<'_>) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        match seen {
+            TurnsSeen::None => false,
+            TurnsSeen::Any => self.any > 0 || !self.bots.is_empty(),
+            TurnsSeen::One(a) => self.any > 0 || self.bots.contains_key(a),
+            TurnsSeen::Two(a, b) => {
+                self.any > 0 || self.bots.contains_key(a) || self.bots.contains_key(b)
+            }
+        }
     }
 }
 
-/// Whether work looking at the running turns of `bots` (any, for `None`)
-/// is set aside: a claim on its way for one of them, or work already set
-/// aside that looks at one of them, which it stays behind.
-fn waits_for_claims(
-    service: &Service,
-    landing: &std::collections::VecDeque<Landing>,
-    bots: Option<&[&str]>,
-) -> bool {
-    service.claim_pending(bots)
-        || landing
-            .iter()
-            .any(|entry| overlaps(entry.bots().as_deref(), bots))
+/// The bots whose running turns a request may look at (any, for `TurnsSeen::Any`):
+/// one that did not parse is answered after every claim on its way, as
+/// any request naming no one bot is.
+fn turns_seen(request: &Result<Request>) -> TurnsSeen<'_> {
+    match request {
+        Ok(request) => request.command.turns_seen(),
+        Err(_) => TurnsSeen::Any,
+    }
+}
+
+/// Whether work looking at the running turns of `seen` is set aside: a claim
+/// on its way for one of them, or work already set aside that looks at one of
+/// them, which it stays behind.
+fn waits_for_claims(service: &Service, landing: &LandingQueue, seen: TurnsSeen<'_>) -> bool {
+    service.claim_pending_seen(seen) || landing.overlaps(seen)
 }
 
 /// A queued admission and whom to answer.
@@ -2989,7 +3469,7 @@ fn own_admissions_only(command: &Command) -> bool {
 /// Wait for the oldest admission's answer and keep it with the admission.
 /// Cancel-safe: the answer is stored in the same poll that receives it.
 /// Borrows only the queue, so the run loop can select on it.
-async fn arrived(admissions: &mut std::collections::VecDeque<Admission>) {
+async fn arrived(admissions: &mut Admissions) {
     let front = admissions.front_mut().expect("an admission is queued");
     match &mut front.pending {
         Pending::Submit {
@@ -3583,11 +4063,10 @@ pub async fn run(config: Configuration) -> Result<()> {
     // Requests waiting for queued admissions to be answered, in the order
     // they came, and those whose admissions were answered, to take again
     // in that order.
-    let mut settling: std::collections::VecDeque<Settling> = std::collections::VecDeque::new();
-    let mut again: std::collections::VecDeque<Settling> = std::collections::VecDeque::new();
+    let mut settling = SettlingQueue::default();
     // Work set aside while claims it would see are on their way, in the
     // order it came (`Landing`).
-    let mut landing: std::collections::VecDeque<Landing> = std::collections::VecDeque::new();
+    let mut landing = LandingQueue::default();
     let (stdout, stdout_writer) = Output::stdout();
     let stdio_owner = config.socket.is_none();
     let mut socket_owner = None;
@@ -3749,7 +4228,7 @@ pub async fn run(config: Configuration) -> Result<()> {
         stepping: HashMap::new(),
         called: Default::default(),
         writing: Writing::default(),
-        claims: writes::Ordered::default(),
+        claims: Claims::default(),
         lent: HashMap::new(),
         step_checks: JoinSet::new(),
         steps: Default::default(),
@@ -3786,12 +4265,12 @@ pub async fn run(config: Configuration) -> Result<()> {
         draining: Arc::default(),
         paused,
         notices: Vec::new(),
-        admissions: std::collections::VecDeque::with_capacity(ADMISSION_WINDOW),
+        admissions: Admissions::with_capacity(ADMISSION_WINDOW),
         reserved: 0,
         storage_backoff: Duration::ZERO,
         ready_retry_at: None,
         kept: std::collections::HashSet::new(),
-        unpublished: std::collections::VecDeque::new(),
+        unpublished: UnpublishedQueue::default(),
         expiry: None,
         lapses: None,
         holds: None,
@@ -3921,7 +4400,7 @@ pub async fn run(config: Configuration) -> Result<()> {
             let step_retry = service.steps.retry_at;
             // The oldest work set aside for claims goes once none it would
             // see is on its way; until the last is taken, no claim is made.
-            let landed = landing.front().is_some_and(|entry| !service.claim_pending(entry.bots().as_deref()));
+            let landed = landing.front().is_some_and(|entry| !service.claim_pending_seen(entry.bots()));
             let claiming = landing.is_empty();
             tokio::select! {
                 _ = stdout_closed.wait_for(|closed| *closed), if stdio_owner => return fail("output_closed"),
@@ -4011,7 +4490,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                 }
                 Some(woken) = pool_wakes.recv() => match woken {
                     agent_runtime::provider::pace::Woken::Turn(bot, turn) => {
-                        if waits_for_claims(&service, &landing, Some(&[&bot])) {
+                        if waits_for_claims(&service, &landing, TurnsSeen::One(&bot)) {
                             landing.push_back(Landing::PoolWake(bot, turn));
                         } else {
                             service.pool_wake(bot, turn);
@@ -4052,9 +4531,9 @@ pub async fn run(config: Configuration) -> Result<()> {
                 // Idle bots whose time ran out are deleted, here and not on a
                 // client's request, so a client that stopped leaves none.
                 _ = tokio::time::sleep_until(expiry.unwrap_or_else(tokio::time::Instant::now)), if expiry.is_some() && !service.draining() => {
-                    if waits_for_claims(&service, &landing, None) {
+                    if waits_for_claims(&service, &landing, TurnsSeen::Any) {
                         service.expiry = None;
-                        if !landing.iter().any(|entry| matches!(entry, Landing::Expire)) { landing.push_back(Landing::Expire); }
+                        landing.push_expire();
                     } else {
                         service.expire_now().await?;
                     }
@@ -4062,18 +4541,18 @@ pub async fn run(config: Configuration) -> Result<()> {
                 // Attached messages that waited as long as they may go as
                 // steers. A drain leaves them for the next daemon.
                 _ = tokio::time::sleep_until(lapses.unwrap_or_else(tokio::time::Instant::now)), if lapses.is_some() && !service.draining() => {
-                    if waits_for_claims(&service, &landing, None) {
+                    if waits_for_claims(&service, &landing, TurnsSeen::Any) {
                         service.lapses = None;
-                        if !landing.iter().any(|entry| matches!(entry, Landing::Lapse)) { landing.push_back(Landing::Lapse); }
+                        landing.push_lapse();
                     } else {
                         service.lapse_now().await?;
                     }
                 }
                 // Turns held in line on a cause are tried again.
                 _ = tokio::time::sleep_until(holds.unwrap_or_else(tokio::time::Instant::now)), if holds.is_some() && !service.draining() => {
-                    if waits_for_claims(&service, &landing, None) {
+                    if waits_for_claims(&service, &landing, TurnsSeen::Any) {
                         service.holds = None;
-                        if !landing.iter().any(|entry| matches!(entry, Landing::Holds)) { landing.push_back(Landing::Holds); }
+                        landing.push_holds();
                     } else {
                         service.holds_now().await?;
                     }
@@ -4121,17 +4600,9 @@ pub async fn run(config: Configuration) -> Result<()> {
                     let chore = std::time::Instant::now();
                     let (session, output, id, result) = service.settled();
                     reply(&mut service, &mut sessions, stdio_owner, session, &output, id, result).await?;
-                    // The requests waiting for it that wait no more are
-                    // taken again, in the order they came. One that keeps
-                    // its place among all sessions' requests stays behind
-                    // another such that still waits.
-                    let mut held = false;
-                    for waiting in std::mem::take(&mut settling) {
-                        let waits = (held && waiting.ordered)
-                            || service.must_settle(waiting.request.as_ref().ok().map(|r| &r.command), waiting.session, &waiting.output, waiting.bound);
-                        held |= waits && waiting.ordered;
-                        if waits { settling.push_back(waiting) } else { again.push_back(waiting) }
-                    }
+                    // Wake requests whose wait just ended, in O(1) amortized
+                    // time without scanning every still-blocked waiter.
+                    settling.wake_after_settled(&service, session);
                     service.chores.count("admission", chore);
                 }
                 // A command that made a call left its call's foreground:
@@ -4163,7 +4634,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                     if landed {
                         return Taken::Landed;
                     }
-                    match again.pop_front() {
+                    match settling.pop_again() {
                         Some(waited) => Taken::Again(waited),
                         None => Taken::Inbound(inbound.recv().await),
                     }
@@ -4231,6 +4702,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                             service.lent.remove(&id);
                             companion_sessions.remove(&id);
                             service.sessions = sessions.len();
+                            service.unpublished.remove_session(id);
                             service.hub.close_session(id);
                             service.handles.close_session(id);
                             service.abandon_steps(id);
@@ -4265,7 +4737,8 @@ pub async fn run(config: Configuration) -> Result<()> {
                             };
                             let bound = request.as_ref().map_or(Bound::default(), |r| service.admission_sends(&r.command, &r.id, id));
                             let ordered = !request.as_ref().is_ok_and(|r| own_admissions_only(&r.command));
-                            (Settling { session: id, output, request, refused, bound, credit, read, ordered }, false, false)
+                            let seq = settling.next_seq();
+                            (Settling { session: id, output, request, refused, bound, credit, read, ordered, seq }, false, false)
                         }
                     }
                         }
@@ -4275,7 +4748,7 @@ pub async fn run(config: Configuration) -> Result<()> {
                     // looks at the turns of work already set aside, is set
                     // aside too, its session parked, and the loop goes on
                     // with the rest.
-                    if !set_aside && waits_for_claims(&service, &landing, turns_seen(&waited.request).as_deref()) {
+                    if !set_aside && waits_for_claims(&service, &landing, turns_seen(&waited.request)) {
                         inbound.park(waited.session);
                         landing.push_back(Landing::Request(Box::new(waited), retaken));
                         continue;
@@ -4287,21 +4760,10 @@ pub async fn run(config: Configuration) -> Result<()> {
                     // among all sessions' requests waits behind any such
                     // already waiting, too.
                     let waits = service.must_settle(waited.request.as_ref().ok().map(|r| &r.command), waited.session, &waited.output, waited.bound)
-                        || (!retaken && waited.ordered && settling.iter().chain(&again).any(|w| w.ordered));
+                        || (!retaken && waited.ordered && settling.has_ordered());
                     if waits {
                         inbound.park(waited.session);
-                        if retaken {
-                            // Those taken again after it wait behind it.
-                            while let Some(behind) = again.pop_back() { settling.push_front(behind); }
-                            settling.push_front(waited);
-                        } else if service.admissions.is_empty() {
-                            // Only an answered admission takes up what
-                            // settles again: with none queued, one that
-                            // keeps its place goes behind those taken again.
-                            again.push_back(waited);
-                        } else {
-                            settling.push_back(waited);
-                        }
+                        settling.park(waited, retaken, service.admissions.is_empty());
                         continue;
                     }
                     if retaken || set_aside { inbound.unpark(waited.session); }
@@ -5155,15 +5617,9 @@ impl Service {
                 return true;
             }
             let room = output.room();
-            let queued = self
-                .admissions
-                .iter()
-                .filter(|admission| admission.session == session)
-                .map(|admission| admission.bound.total());
-            let answered = self.pending_events(session).map(|events| events.events);
-            let promised = queued
-                .chain(answered)
-                .fold(bound.total(), |sum, sends| sum + sends);
+            let queued = self.admissions.session_sends(session);
+            let (answered, _) = self.unpublished.pending_sends(&self.hub, session);
+            let promised = bound.total() + queued + answered;
             promised.cost() > room
         };
         match command {
@@ -5186,18 +5642,12 @@ impl Service {
             // is answered once it commits, and another session's admission
             // is no more answered than it.
             Some(command) if own_admissions_only(command) => {
-                (self.admissions.iter()).any(|admission| admission.session == session)
+                self.admissions.session_count(session) > 0
             }
             _ => true,
         }
     }
 
-    /// Events answered for `session` that the publisher has not delivered.
-    fn pending_events(&self, session: u64) -> impl Iterator<Item = &Unpublished> {
-        self.unpublished
-            .iter()
-            .filter(move |events| events.session == session && !delivered(&self.hub, events))
-    }
     /// For an admission that finds the window empty: the newest of its
     /// session's events answered but not yet delivered, when those events
     /// and the admission would not fit the session's queue together.
@@ -5223,13 +5673,9 @@ impl Service {
         {
             return None;
         }
-        let (promised, newest) = self
-            .pending_events(session)
-            .fold((bound.total(), None), |(sum, _), events| {
-                (sum + events.events, Some(events.cursor))
-            });
+        let (answered, newest) = self.unpublished.pending_sends(&self.hub, session);
         let newest = newest?;
-        (promised.cost() > output.room()).then_some(newest)
+        ((bound.total() + answered).cost() > output.room()).then_some(newest)
     }
 
     /// Answer the oldest queued admission once its commit is known.
@@ -5289,7 +5735,7 @@ impl Service {
             Pending::Settled(result) => (result, None, None),
         };
         let hub = &self.hub;
-        self.unpublished.retain(|events| !delivered(hub, events));
+        self.unpublished.prune(hub, session);
         if let (Some(cursor), Some(bot)) = (cursor, bot) {
             let events = Unpublished {
                 session,
@@ -5325,9 +5771,7 @@ impl Service {
         if started.fresh && started.status == "running" {
             // A steer queued behind it in the window is its steer once
             // committed: arm the turn's first round boundary for it.
-            let steered = started.attached || self.admissions.iter().any(|admission| {
-                matches!(&admission.pending, Pending::Submit { bot: queued, delivery: Delivery::Steer | Delivery::Attach, .. } if *queued == bot)
-            });
+            let steered = started.attached || self.admissions.has_steer(&bot);
             self.spawn(bot.clone(), started.turn, None, steered, false);
         }
         // The running turn may have started after the steer was queued, from
@@ -5989,14 +6433,15 @@ impl Service {
         Ok(())
     }
 
-    /// Whether a claim is on its way for a bot in `bots`, or for any bot
-    /// (`None`): work that may look at those bots' running turns is set
-    /// aside until it lands (`Landing`).
+    /// Whether a claim is on its way for a bot in `seen`: work that may look
+    /// at those bots' running turns is set aside until it lands (`Landing`).
+    fn claim_pending_seen(&self, seen: TurnsSeen<'_>) -> bool {
+        self.claims.pending_for(seen)
+    }
+
+    #[cfg(test)]
     fn claim_pending(&self, bots: Option<&[&str]>) -> bool {
-        match bots {
-            None => !self.claims.is_empty(),
-            Some(bots) => (self.claims.pending()).any(|(bot, _, _)| bots.contains(&bot.as_str())),
-        }
+        self.claims.pending_bots(bots)
     }
 
     /// Start every turn claimed so far, once its claim lands: as the
@@ -10683,7 +11128,7 @@ mod tests {
             stepping: HashMap::new(),
             called: Default::default(),
             writing: Writing::default(),
-            claims: writes::Ordered::default(),
+            claims: Claims::default(),
             lent: HashMap::new(),
             step_checks: JoinSet::new(),
             steps: Default::default(),
@@ -10743,8 +11188,8 @@ mod tests {
             draining: Arc::default(),
             paused: None,
             notices: Vec::new(),
-            admissions: std::collections::VecDeque::new(),
-            unpublished: std::collections::VecDeque::new(),
+            admissions: Admissions::default(),
+            unpublished: UnpublishedQueue::default(),
             expiry: None,
             lapses: None,
             holds: None,
@@ -10912,7 +11357,7 @@ mod tests {
             stepping: HashMap::new(),
             called: Default::default(),
             writing: Writing::default(),
-            claims: writes::Ordered::default(),
+            claims: Claims::default(),
             lent: HashMap::new(),
             step_checks: JoinSet::new(),
             steps: Default::default(),
@@ -10972,8 +11417,8 @@ mod tests {
             draining: Arc::default(),
             paused: None,
             notices: Vec::new(),
-            admissions: std::collections::VecDeque::new(),
-            unpublished: std::collections::VecDeque::new(),
+            admissions: Admissions::default(),
+            unpublished: UnpublishedQueue::default(),
             expiry: None,
             lapses: None,
             holds: None,
@@ -11238,7 +11683,7 @@ mod tests {
             stepping: HashMap::new(),
             called: Default::default(),
             writing: Writing::default(),
-            claims: writes::Ordered::default(),
+            claims: Claims::default(),
             lent: HashMap::new(),
             step_checks: JoinSet::new(),
             steps: Default::default(),
@@ -11299,8 +11744,8 @@ mod tests {
             draining: Arc::default(),
             paused: None,
             notices: Vec::new(),
-            admissions: std::collections::VecDeque::new(),
-            unpublished: std::collections::VecDeque::new(),
+            admissions: Admissions::default(),
+            unpublished: UnpublishedQueue::default(),
             expiry: None,
             lapses: None,
             holds: None,
@@ -11509,7 +11954,7 @@ mod tests {
             stepping: HashMap::new(),
             called: Default::default(),
             writing: Writing::default(),
-            claims: writes::Ordered::default(),
+            claims: Claims::default(),
             lent: HashMap::new(),
             step_checks: JoinSet::new(),
             steps: Default::default(),
@@ -11559,8 +12004,8 @@ mod tests {
             draining: Arc::default(),
             paused: None,
             notices: Vec::new(),
-            admissions: std::collections::VecDeque::new(),
-            unpublished: std::collections::VecDeque::new(),
+            admissions: Admissions::default(),
+            unpublished: UnpublishedQueue::default(),
             expiry: None,
             lapses: None,
             holds: None,
@@ -12327,21 +12772,36 @@ mod tests {
 
     #[test]
     fn work_set_aside_for_claims_holds_back_only_what_looks_at_the_same_turns() {
-        let any: Option<&[&str]> = None;
+        let mut landing = LandingQueue::default();
+        landing.push_back(Landing::Expire);
         // Reads, recorded writes and waits look at no running turn.
-        assert!(!overlaps(any, Some(&[])));
-        assert!(!overlaps(Some(&[]), any));
-        assert!(overlaps(any, any));
-        assert!(overlaps(any, Some(&["Bob"])));
-        assert!(overlaps(Some(&["Ann", "Bob"]), Some(&["Bob"])));
-        assert!(!overlaps(Some(&["Ann"]), Some(&["Bob"])));
+        assert!(!landing.overlaps(TurnsSeen::None));
+        assert!(landing.overlaps(TurnsSeen::Any));
+        assert!(landing.overlaps(TurnsSeen::One("Bob")));
+        landing.pop_front();
+        assert!(!landing.overlaps(TurnsSeen::Any));
+
+        landing.push_back(Landing::PoolWake("Bob".into(), 1));
+        assert!(!landing.overlaps(TurnsSeen::None));
+        assert!(landing.overlaps(TurnsSeen::Any));
+        assert!(landing.overlaps(TurnsSeen::Two("Ann", "Bob")));
+        assert!(!landing.overlaps(TurnsSeen::One("Ann")));
+        landing.pop_front();
+        assert!(!landing.overlaps(TurnsSeen::One("Bob")));
+
         // The loop's timers look at every turn; a pool's place at its bot's.
-        assert_eq!(Landing::Expire.bots(), None);
-        assert_eq!(Landing::Holds.bots(), None);
-        assert_eq!(Landing::Lapse.bots(), None);
-        assert_eq!(Landing::PoolWake("Bob".into(), 1).bots(), Some(vec!["Bob"]));
+        assert_eq!(Landing::Expire.bots(), TurnsSeen::Any);
+        assert_eq!(Landing::Holds.bots(), TurnsSeen::Any);
+        assert_eq!(Landing::Lapse.bots(), TurnsSeen::Any);
+        assert_eq!(
+            Landing::PoolWake("Bob".into(), 1).bots(),
+            TurnsSeen::One("Bob")
+        );
         // One that did not parse is answered after every claim on its way.
-        assert_eq!(turns_seen(&fail_with("invalid_request", "x")), None);
+        assert_eq!(
+            turns_seen(&fail_with("invalid_request", "x")),
+            TurnsSeen::Any
+        );
     }
 
     #[tokio::test]
@@ -12387,7 +12847,7 @@ mod tests {
             bot: "Bob".into(),
             bot_id: None,
         };
-        assert_eq!(inspect.turns_seen(), Some(Vec::new()));
+        assert_eq!(inspect.turns_seen(), TurnsSeen::None);
         let deferred = (service.dispatch(inspect, 1, &output, json!("r"), Bound::default()))
             .await
             .unwrap_err();
@@ -13402,7 +13862,12 @@ mod tests {
         // for one bot for that bot's, and a read or a wait for none.
         let seen = |line: &str| {
             let command = serde_json::from_str::<Command>(line).unwrap();
-            command.turns_seen().map(|bots| bots.join(","))
+            match command.turns_seen() {
+                TurnsSeen::Any => None,
+                TurnsSeen::None => Some(String::new()),
+                TurnsSeen::One(a) => Some(a.to_owned()),
+                TurnsSeen::Two(a, b) => Some(format!("{a},{b}")),
+            }
         };
         assert_eq!(seen(r#"{"op":"interrupt","bot":"a","turn":1}"#), None);
         assert_eq!(seen(r#"{"op":"pause","reason":"r"}"#), None);
@@ -13952,7 +14417,7 @@ mod tests {
         assert_eq!(deferred.unwrap_err().code, "deferred");
         let (_, _, _, result) = service.settle().await;
         result.unwrap();
-        let cursor = service.unpublished.back().unwrap().cursor;
+        let cursor = service.unpublished.back_cursor().unwrap();
         let publisher = tokio::spawn(publish(
             publications,
             service.hub.clone(),
@@ -13960,7 +14425,7 @@ mod tests {
         ));
         service.hub.published_through(cursor).await;
         assert_eq!(
-            service.pending_events(1).count(),
+            service.unpublished.pending_count(&service.hub, 1),
             1,
             "published, but the replay has not delivered it"
         );
@@ -13968,7 +14433,7 @@ mod tests {
         replay(store.clone(), service.hub.clone(), hub::ALL.to_owned(), sub)
             .await
             .unwrap();
-        assert_eq!(service.pending_events(1).count(), 0);
+        assert_eq!(service.unpublished.pending_count(&service.hub, 1), 0);
         publisher.abort();
         drop(service);
         drop(store);
@@ -14019,9 +14484,7 @@ mod tests {
             None,
             "the window's events and the next admission fit"
         );
-        let need = (service.pending_events(1))
-            .fold(bound.total(), |sum, events| sum + events.events)
-            .cost();
+        let need = (bound.total() + service.unpublished.pending_sends(&service.hub, 1).0).cost();
         while output.room() >= need {
             output.try_send(json!({"filler": true})).unwrap();
         }
@@ -14771,5 +15234,142 @@ mod tests {
         drop(service);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn settling_queue_wakes_only_settled_session_and_ready_ordered_prefix() {
+        let dir = scratch("settling-queue");
+        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let mut service = admitting(&store, 1024);
+        let output = Output::writer(tokio::io::sink());
+        let settled_admission = |session: u64| Admission {
+            session,
+            output: output.clone(),
+            id: json!(session),
+            bound: Bound::default(),
+            pending: Pending::Settled(Ok(json!({}))),
+        };
+        // Two sessions each have a queued admission; session 2 still has one after
+        // session 1's settles.
+        service.admissions.push_back(settled_admission(1));
+        service.admissions.push_back(settled_admission(2));
+        assert_eq!(service.admissions.session_count(1), 1);
+        assert_eq!(service.admissions.session_count(2), 1);
+
+        let mut queue = SettlingQueue::default();
+        let make = |queue: &mut SettlingQueue, session: u64, command: Command| {
+            let ordered = !own_admissions_only(&command);
+            let seq = queue.next_seq();
+            Settling {
+                session,
+                output: output.clone(),
+                request: Ok(Request {
+                    id: json!(seq),
+                    command,
+                    workspace_error: None,
+                }),
+                refused: None,
+                bound: Bound::default(),
+                credit: session::Credit::default(),
+                read: std::time::Instant::now(),
+                ordered,
+                seq,
+            }
+        };
+        // Park: session 2 own read (seq 1), session 1 own read (seq 2),
+        // session 3 ordered interrupt (seq 3), session 4 ordered create (seq 4).
+        let r2 = make(
+            &mut queue,
+            2,
+            Command::Inspect {
+                bot: "B".into(),
+                bot_id: None,
+            },
+        );
+        let r1 = make(
+            &mut queue,
+            1,
+            Command::Inspect {
+                bot: "B".into(),
+                bot_id: None,
+            },
+        );
+        let o3 = make(
+            &mut queue,
+            3,
+            Command::Interrupt {
+                bot: "B".into(),
+                turn: 1,
+            },
+        );
+        let o4 = make(&mut queue, 4, create("B4", &dir));
+        queue.park(r2, false, false);
+        queue.park(r1, false, false);
+        queue.park(o3, false, false);
+        queue.park(o4, false, false);
+        assert!(queue.has_ordered());
+
+        // Settle session 1's admission: only session 1's own read wakes; session 2's
+        // stays parked and ordered interrupt (still blocked while session 2's
+        // admission is queued) keeps o4 blocked behind it without scanning o4.
+        let (settled_session, _, _, _) = service.settled();
+        assert_eq!(settled_session, 1);
+        queue.wake_after_settled(&service, settled_session);
+        let first = queue.pop_again().unwrap();
+        assert_eq!((first.session, first.ordered), (1, false));
+        assert!(queue.pop_again().is_none());
+        assert!(queue.has_ordered());
+
+        // Settle session 2's admission: queue empties -> session 2's read (seq 1),
+        // then o3 (seq 3), then o4 (seq 4) wake in exact arrival `seq` order.
+        let (settled_session, _, _, _) = service.settled();
+        assert_eq!(settled_session, 2);
+        queue.wake_after_settled(&service, settled_session);
+        let mut order = Vec::new();
+        while let Some(w) = queue.pop_again() {
+            order.push((w.session, w.seq));
+        }
+        assert_eq!(order, [(2, 1), (3, 3), (4, 4)]);
+        assert!(!queue.has_ordered());
+
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn landing_queue_tracks_bot_refcounts_and_timer_deduplication() {
+        let mut landing = LandingQueue::default();
+        assert!(landing.is_empty());
+        landing.push_expire();
+        landing.push_expire();
+        landing.push_lapse();
+        landing.push_holds();
+        assert_eq!(landing.queue.len(), 3);
+        assert!(landing.overlaps(TurnsSeen::One("AnyBot")));
+        assert!(!landing.overlaps(TurnsSeen::None));
+        for _ in 0..3 {
+            landing.pop_front().unwrap();
+        }
+        assert!(landing.is_empty());
+        assert!(!landing.overlaps(TurnsSeen::Any));
+
+        landing.push_back(Landing::PoolWake("A".into(), 1));
+        landing.push_back(Landing::PoolWake("A".into(), 2));
+        landing.push_back(Landing::PoolWake("B".into(), 3));
+        assert!(landing.overlaps(TurnsSeen::One("A")));
+        assert!(landing.overlaps(TurnsSeen::Two("Z", "B")));
+        assert!(!landing.overlaps(TurnsSeen::One("Z")));
+        landing.pop_front();
+        assert!(
+            landing.overlaps(TurnsSeen::One("A")),
+            "second A still present"
+        );
+        landing.pop_front();
+        assert!(!landing.overlaps(TurnsSeen::One("A")));
+        assert!(landing.overlaps(TurnsSeen::One("B")));
+        landing.pop_front();
+        assert!(landing.is_empty());
+        assert!(!landing.overlaps(TurnsSeen::Any));
     }
 }

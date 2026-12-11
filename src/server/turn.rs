@@ -4839,11 +4839,10 @@ impl Turn {
             let provider = &*picked;
             if let Some(moved) = moved {
                 self.hub
-                    .live(
-                        &self.bot,
+                    .live_with(&self.bot, || {
                         json!({"event":"instance_changed","bot":self.bot,"turn":turn,
-                            "durable":false,"from":moved.from,"to":moved.to,"error":moved.error}),
-                    )
+                            "durable":false,"from":moved.from,"to":moved.to,"error":moved.error})
+                    })
                     .await?;
             }
             // A faster tier capacity refused lately is left alone until it
@@ -4936,6 +4935,15 @@ impl Turn {
                         };
                         let item = after + index as u64 + 1;
                         async move {
+                            if !self.hub.has_listeners() {
+                                let count = if text.len() <= DELTA_PIECE {
+                                    1
+                                } else {
+                                    pieces(&text, DELTA_PIECE).count() as u64
+                                };
+                                self.hub.note_live(count);
+                                return Ok(());
+                            }
                             for text in pieces(&text, DELTA_PIECE) {
                                 self.hub
                                     .live(
@@ -4994,11 +5002,10 @@ impl Turn {
                         // A classifier declined and the provider continued
                         // on another model; the usage event prices each.
                         self.hub
-                            .live(
-                                &self.bot,
+                            .live_with(&self.bot, || {
                                 json!({"event":"model_fallback","bot":self.bot,"turn":turn,
-                                    "durable":false,"from":from,"to":to}),
-                            )
+                                    "durable":false,"from":from,"to":to})
+                            })
                             .await?;
                     }
                     // The same body without the thinking was accepted, so
@@ -5020,11 +5027,10 @@ impl Turn {
                         // The provider found history edited under replayed
                         // thinking; the runtime should never cause this.
                         self.hub
-                            .live(
-                                &self.bot,
+                            .live_with(&self.bot, || {
                                 json!({"event":"thinking_dropped","bot":self.bot,"turn":turn,
-                                    "durable":false,"count":completion.thinking_dropped}),
-                            )
+                                    "durable":false,"count":completion.thinking_dropped})
+                            })
                             .await?;
                     }
                     // An answer ends a run of holds.
@@ -5363,11 +5369,10 @@ impl Turn {
             limit => limit.as_str(),
         };
         self.hub
-            .live(
-                &self.bot,
+            .live_with(&self.bot, || {
                 json!({"event":"tool_calls_withheld","bot":self.bot,"turn":turn,
-                    "durable":false,"reason":reason}),
-            )
+                    "durable":false,"reason":reason})
+            })
             .await
     }
 

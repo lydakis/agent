@@ -67,11 +67,6 @@ impl<T, D: Send + 'static> Ordered<T, D> {
         self.running.len()
     }
 
-    /// What was kept for each job on its way, oldest first.
-    pub fn pending(&self) -> impl Iterator<Item = &T> {
-        self.running.iter().map(|(then, _)| then)
-    }
-
     /// The oldest job if its task already ended, as `next` gives it,
     /// without waiting for one still on its way.
     pub async fn landed(&mut self) -> Option<(T, Option<D>)> {

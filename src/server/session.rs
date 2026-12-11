@@ -60,7 +60,6 @@ pub fn channel_with(capacity: usize, input_bytes: usize) -> (Sender, Receiver) {
         room: Semaphore::new(capacity),
         share: capacity.div_ceil(8),
         arrived: Notify::new(),
-        taken: Notify::new(),
     });
     shared.lock().senders = 1;
     (Sender(shared.clone()), Receiver(shared))
@@ -73,9 +72,6 @@ struct Shared {
     /// The most one session reads ahead.
     share: usize,
     arrived: Notify,
-    /// A message was taken or a session unparked: a reader held back may
-    /// read on.
-    taken: Notify,
 }
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, Queues> {
@@ -86,15 +82,57 @@ impl Shared {
 #[derive(Default)]
 struct Queues {
     sessions: HashMap<u64, VecDeque<Inbound>>,
-    /// The sessions with a message queued, each once, next first; a parked
-    /// one leaves until it is unparked.
-    turns: VecDeque<u64>,
+    /// The sessions with a message queued, each carrying the serial of its
+    /// current entry in `active_turn`: a parked session leaves `active_turn`
+    /// in O(1) and stale entries in `turns` are skipped on pop and tidied
+    /// once they outnumber live ones.
+    turns: VecDeque<(u64, u64)>,
+    active_turn: HashMap<u64, u64>,
+    turn_serial: u64,
     /// Sessions whose messages wait for one already taken to be answered.
     parked: HashSet<u64>,
     /// How many of a session's oldest queued messages the room no longer
     /// counts: those it read ahead before it was parked.
     uncharged: HashMap<u64, usize>,
+    /// Readers blocked on their own session's `share` limit; empty on the
+    /// fast path so `recv` wakes only the session whose queue opened up.
+    share_waiters: HashMap<u64, Vec<Arc<Notify>>>,
     senders: usize,
+}
+impl Queues {
+    fn push_turn(&mut self, session: u64) {
+        self.turn_serial += 1;
+        self.active_turn.insert(session, self.turn_serial);
+        self.turns.push_back((session, self.turn_serial));
+    }
+    fn tidy_turns(&mut self) {
+        if self.turns.len() > 2 * self.active_turn.len() + 64 {
+            let active = &self.active_turn;
+            self.turns
+                .retain(|(session, serial)| active.get(session) == Some(serial));
+        }
+    }
+}
+
+/// Removes a session's share waiter if its send future is dropped while waiting.
+struct ShareWait<'a> {
+    shared: &'a Shared,
+    session: u64,
+    notify: Option<Arc<Notify>>,
+}
+impl Drop for ShareWait<'_> {
+    fn drop(&mut self) {
+        let Some(notify) = self.notify.take() else {
+            return;
+        };
+        let mut guard = self.shared.lock();
+        if let Some(waiters) = guard.share_waiters.get_mut(&self.session) {
+            waiters.retain(|w| !Arc::ptr_eq(w, &notify));
+            if waiters.is_empty() {
+                guard.share_waiters.remove(&self.session);
+            }
+        }
+    }
 }
 
 /// How much of a request line is read on its first credit.
@@ -222,17 +260,26 @@ impl Sender {
     async fn enqueue(&self, message: Inbound) -> std::result::Result<(), Gone> {
         let session = message.session();
         let parked = loop {
-            let taken = self.0.taken.notified();
-            tokio::pin!(taken);
-            taken.as_mut().enable();
-            {
-                let queues = self.0.lock();
+            let wait = {
+                let mut queues = self.0.lock();
                 let queued = queues.sessions.get(&session).map_or(0, VecDeque::len);
                 if queued < self.0.share || self.0.room.is_closed() {
                     break queues.parked.contains(&session);
                 }
-            }
-            taken.await;
+                let notify = Arc::new(Notify::new());
+                queues
+                    .share_waiters
+                    .entry(session)
+                    .or_default()
+                    .push(notify.clone());
+                notify
+            };
+            let _guard = ShareWait {
+                shared: &self.0,
+                session,
+                notify: Some(wait.clone()),
+            };
+            wait.notified().await;
         };
         if self.0.room.is_closed() {
             return Err(Gone);
@@ -245,10 +292,11 @@ impl Sender {
         let queues = &mut *guard;
         let parked = queues.parked.contains(&session);
         let queue = queues.sessions.entry(session).or_default();
-        if queue.is_empty() && !parked {
-            queues.turns.push_back(session);
-        }
+        let was_empty = queue.is_empty();
         queue.push_back(message);
+        if was_empty && !parked {
+            queues.push_turn(session);
+        }
         // A session's messages come from its one reader, in order, so an
         // uncharged one never lands behind a charged one.
         let charged = !parked && permit.is_some();
@@ -357,7 +405,10 @@ impl Receiver {
             {
                 let mut guard = self.0.lock();
                 let queues = &mut *guard;
-                if let Some(session) = queues.turns.pop_front() {
+                while let Some((session, serial)) = queues.turns.pop_front() {
+                    if queues.active_turn.get(&session) != Some(&serial) {
+                        continue;
+                    }
                     let queue = queues
                         .sessions
                         .get_mut(&session)
@@ -365,10 +416,12 @@ impl Receiver {
                     let message = queue
                         .pop_front()
                         .expect("a queue with a turn has a message");
-                    if queue.is_empty() {
+                    let remaining = queue.len();
+                    if remaining == 0 {
                         queues.sessions.remove(&session);
+                        queues.active_turn.remove(&session);
                     } else {
-                        queues.turns.push_back(session);
+                        queues.turns.push_back((session, serial));
                     }
                     let charged = match queues.uncharged.get_mut(&session) {
                         Some(left) => {
@@ -380,11 +433,20 @@ impl Receiver {
                         }
                         None => true,
                     };
+                    let wake = if remaining < self.0.share && !queues.share_waiters.is_empty() {
+                        queues.share_waiters.remove(&session)
+                    } else {
+                        None
+                    };
                     drop(guard);
                     if charged {
                         self.0.room.add_permits(1);
                     }
-                    self.0.taken.notify_waiters();
+                    if let Some(waiters) = wake {
+                        for notify in waiters {
+                            notify.notify_one();
+                        }
+                    }
                     return Some(message);
                 }
                 if queues.senders == 0 {
@@ -407,7 +469,8 @@ impl Receiver {
         if !queues.parked.insert(session) {
             return;
         }
-        queues.turns.retain(|turn| *turn != session);
+        queues.active_turn.remove(&session);
+        queues.tidy_turns();
         let queued = queues.sessions.get(&session).map_or(0, VecDeque::len);
         let uncharged = queues.uncharged.entry(session).or_default();
         let freed = queued - *uncharged;
@@ -425,10 +488,9 @@ impl Receiver {
         if queues.parked.remove(&session) {
             let queued = queues.sessions.contains_key(&session);
             if queued {
-                queues.turns.push_back(session);
+                queues.push_turn(session);
             }
             drop(guard);
-            self.0.taken.notify_waiters();
             if queued {
                 self.0.arrived.notify_one();
             }
@@ -438,7 +500,10 @@ impl Receiver {
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.0.room.close();
-        self.0.taken.notify_waiters();
+        let waiters = std::mem::take(&mut self.0.lock().share_waiters);
+        for notify in waiters.into_values().flatten() {
+            notify.notify_one();
+        }
     }
 }
 
@@ -1078,5 +1143,59 @@ mod tests {
         let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(answer["id"], 3);
         drop(inbound);
+    }
+
+    #[tokio::test]
+    async fn park_and_unpark_keep_fair_order_and_tidy_stale_entries() {
+        let (sender, mut inbound) = channel(1024);
+        for session in 1..=6u64 {
+            sender.send(Inbound::Closed(session)).await.unwrap();
+            sender.send(Inbound::Closed(session)).await.unwrap();
+        }
+        // Park and unpark session 1 before recv pops it: it moves to the back,
+        // matching the exact fair order of removing and re-appending.
+        inbound.park(1);
+        inbound.unpark(1);
+        let mut got = Vec::new();
+        for _ in 0..6 {
+            got.push(inbound.recv().await.unwrap().session());
+        }
+        assert_eq!(got, [2, 3, 4, 5, 6, 1]);
+
+        // Repeated park/unpark cycles keep turns bounded via tidy_turns().
+        for _ in 0..200 {
+            inbound.park(2);
+            inbound.unpark(2);
+        }
+        let guard = sender.0.lock();
+        assert!(guard.turns.len() <= 2 * guard.active_turn.len() + 64);
+    }
+
+    #[tokio::test]
+    async fn share_waiter_wakes_only_its_own_session_and_unblocks_on_drop() {
+        // Room 16 -> share 2 per session.
+        let (sender, mut inbound) = channel(16);
+        for session in [1u64, 2] {
+            sender.send(Inbound::Closed(session)).await.unwrap();
+            sender.send(Inbound::Closed(session)).await.unwrap();
+        }
+        let s1 = sender.clone();
+        let blocked1 = tokio::spawn(async move { s1.send(Inbound::Closed(1)).await });
+        let s2 = sender.clone();
+        let blocked2 = tokio::spawn(async move { s2.send(Inbound::Closed(2)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!blocked1.is_finished());
+        assert!(!blocked2.is_finished());
+        assert_eq!(sender.0.lock().share_waiters.len(), 2);
+
+        // Taking session 1's message wakes session 1 while leaving session 2 parked.
+        assert_eq!(inbound.recv().await.unwrap().session(), 1);
+        assert!(blocked1.await.unwrap().is_ok());
+        assert!(!blocked2.is_finished());
+        assert_eq!(sender.0.lock().share_waiters.len(), 1);
+
+        // Dropping Receiver wakes remaining share waiter with Err(Gone).
+        drop(inbound);
+        assert!(blocked2.await.unwrap().is_err());
     }
 }
