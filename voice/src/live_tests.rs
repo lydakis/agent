@@ -588,3 +588,111 @@ async fn a_switch_while_the_session_starts_is_told_once_it_has() {
         "[window] reviewer\n\n<startup_context>Review the diff.</startup_context>"
     );
 }
+
+#[tokio::test]
+async fn barge_in_flushes_local_playback_and_meter_immediately() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (session, _) = started(&mut run, &mut taken).await;
+
+    // 1. GPT-Live full-duplex barge-in via `session.input_transcript.delta`
+    //    while 3 seconds of loud speech are queued locally.
+    let speech: Vec<u8> = std::iter::repeat_n(8192i16.to_le_bytes(), SPEAK_RATE as usize * 3)
+        .flatten()
+        .collect();
+    session.say(
+        json!({"type": "session.output_transcript.delta", "delta": "Starting a long answer."}),
+    );
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Speaking
+        }
+    );
+    assert!(matches!(run.heard_by_audio().await, ToAudio::Speak(_)));
+    // Advance one meter slice so the voice meter is active.
+    for _ in 0..(audio::MIC_RATE as usize / 10).div_ceil(MIC_FRAME) {
+        run.mic(0).await;
+    }
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Levels {
+            mic: 0,
+            voice: crate::levels::TOP
+        }
+    );
+
+    let cut = tokio::time::Instant::now();
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Wait, stop.", "start_ms": 100}),
+    );
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Said {
+            text: "Starting a long answer.".into()
+        }
+    );
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    // Cut happened immediately, not after the 3 s playback timer.
+    assert!(cut.elapsed() < Duration::from_secs(1));
+    // Voice meter dropped to 0 immediately on flush.
+    for _ in 0..(audio::MIC_RATE as usize / 10).div_ceil(MIC_FRAME) {
+        run.mic(0).await;
+    }
+    assert_eq!(run.seen().await, ToWindow::Levels { mic: 0, voice: 0 });
+
+    // 2. Explicit `input_audio_buffer.speech_started` also flushes playback.
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Speaking
+        }
+    );
+    assert!(matches!(run.heard_by_audio().await, ToAudio::Speak(_)));
+    let cut = tokio::time::Instant::now();
+    session.say(json!({"type": "input_audio_buffer.speech_started"}));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    assert_eq!(
+        run.seen().await,
+        ToWindow::State {
+            state: State::Listening
+        }
+    );
+    assert!(cut.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn split_send_and_recv_delivers_downlink_speech_during_large_uplink_burst() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (mut session, _) = started(&mut run, &mut taken).await;
+
+    // Queue a 20 KiB inject (40+ 500-byte commentary chunks) at the same time
+    // downlink speech arrives: split tasks let speech play immediately while
+    // every chunk still reaches the server in order.
+    let big = format!("[agent] {}", "x".repeat(20_000));
+    run.window
+        .send(FromWindow::Inject { text: big.clone() })
+        .unwrap();
+    let speech: Vec<u8> = std::iter::repeat_n(42i16.to_le_bytes(), 2400)
+        .flatten()
+        .collect();
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(vec![42; 2400]));
+
+    let mut received = String::new();
+    while received.len() < big.len() {
+        let ev = session.next_not_audio().await;
+        assert_eq!(ev["type"], "session.commentary.append");
+        received.push_str(ev["content"].as_str().unwrap());
+    }
+    assert_eq!(received, big);
+}

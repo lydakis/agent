@@ -74,6 +74,15 @@ pub const HISTORY_BYTES: usize = 200 * 1024;
 pub const TALK_HEADER: &str = "Voice conversation since the last request was sent to the agent:";
 /// The mic audio sent again into a new connection: three seconds.
 pub const REPLAY_FRAMES: usize = 3 * audio::MIC_RATE as usize / MIC_FRAME;
+/// Tail replayed on a quiet renewal or agent switch when no recent speech is
+/// present (4 frames = 128 ms), avoiding a 93-frame (3 s) silence burst.
+const QUIET_REPLAY_FRAMES: usize = 4;
+/// Recent window checked for speech onset before a quiet switch (~1 s).
+const RECENT_SPEECH_FRAMES: usize = 32;
+/// Pre-roll kept before detected speech onset (~320 ms).
+const SPEECH_PRE_ROLL_FRAMES: usize = 10;
+/// Peak sample threshold treated as speech, matching [`crate::levels`].
+const SPEECH_FLOOR: u16 = 512;
 
 /// One content block coming down, as its `contentStart` named it.
 struct Block {
@@ -316,6 +325,15 @@ impl Session {
     /// the answer then being said and the agent the window went to
     /// included: Sonic takes history only before audio starts.
     fn open(&mut self) -> oneshot::Receiver<Result<Opened, Failure>> {
+        self.open_with(None)
+    }
+
+    fn open_with(
+        &mut self,
+        prefetched: Option<
+            oneshot::Receiver<agent_client::aws::Result<Arc<agent_client::aws::Keys>>>,
+        >,
+    ) -> oneshot::Receiver<Result<Opened, Failure>> {
         let prompt = self.name("prompt");
         let audio = self.name("audio");
         let system = self.name("system");
@@ -344,7 +362,10 @@ impl Session {
         let model = self.start.model.clone();
         tokio::spawn(async move {
             let since = Instant::now();
-            let opened = tokio::time::timeout(crate::live::CONNECT, endpoint.open(&model, &setup));
+            let opened = tokio::time::timeout(
+                crate::live::CONNECT,
+                endpoint.open(&model, &setup, prefetched),
+            );
             let opened = (opened.await)
                 .unwrap_or_else(|_| Err(Failure::new("network", "connecting timed out")));
             match &opened {
@@ -458,8 +479,17 @@ impl Session {
     }
 
     async fn serve(&mut self, window: &mut mpsc::UnboundedReceiver<FromWindow>) -> Outcome {
-        // Sonic is asked for nothing until the mic is heard from, so a
-        // machine with no mic never opens a session there.
+        // Warm AWS credentials in the background while the audio device opens
+        // so CLI credential export overlaps with the first mic frame; keep the
+        // result so any failure is surfaced intact without re-running the CLI.
+        // Sonic itself is still asked for nothing until the mic is heard from,
+        // so a machine with no mic never opens a session there.
+        let (creds_tx, creds_rx) = oneshot::channel();
+        let aws = Arc::clone(&self.endpoint.aws);
+        tokio::spawn(async move {
+            let _ = creds_tx.send(aws.current().await);
+        });
+        let mut prefetched_keys = Some(creds_rx);
         let mut opening = None;
         let mut heard_mic = false;
         // The system asking the person for the mic: the voice waits on
@@ -490,7 +520,7 @@ impl Session {
                         // The first connection, or one for the agent the
                         // window went to with none in use, takes over at
                         // once.
-                        self.switched(&mut live);
+                        self.switched(&mut live, false);
                         current = Some(live);
                         self.show();
                     } else {
@@ -566,7 +596,7 @@ impl Session {
                     if current.is_none() && !self.background_due && let Some(mut live) = next.take() {
                         note!("connection {} takes over", live.number);
                         next_lost = false;
-                        self.switched(&mut live);
+                        self.switched(&mut live, false);
                         current = Some(live);
                         self.show();
                     }
@@ -579,7 +609,7 @@ impl Session {
                         }
                         if !heard_mic {
                             heard_mic = true;
-                            opening = Some(self.open());
+                            opening = Some(self.open_with(prefetched_keys.take()));
                         }
                         let frame = match self.muted {
                             // Sonic needs audio all along: silence while muted.
@@ -734,7 +764,7 @@ impl Session {
                         self.speaking = false;
                         next_lost = false;
                         note!("connection {} takes over from {} after {}", current.as_ref().unwrap().number, from, took(age));
-                        self.switched(current.as_mut().unwrap());
+                        self.switched(current.as_mut().unwrap(), quiet);
                         self.show();
                     }
                 }
@@ -750,16 +780,18 @@ impl Session {
     /// The background goes as the person's, not interactive, so nothing is
     /// asked of Sonic: in the system prompt, Sonic's content filter refuses
     /// words a conversation may well hold.
-    fn switched(&mut self, live: &mut Live) {
+    fn switched(&mut self, live: &mut Live, quiet_switch: bool) {
         let background =
             &self.start.context[..self.start.context.floor_char_boundary(HISTORY_BYTES)];
         let talk = self.talk_since_sent();
+        let replay_from = replay_start(&self.replay, live.number == 1, quiet_switch);
+        let replayed = self.replay.len() - replay_from;
         live.told.push_str(&format!(
             ", background {} bytes, talk {} lines ({} bytes), mic replay {} frames",
             background.len(),
             talk.as_ref().map_or(0, |_| self.talk.len()),
             talk.as_ref().map_or(0, String::len),
-            self.replay.len()
+            replayed
         ));
         let told: Vec<&str> = [Some(background), talk.as_deref()]
             .into_iter()
@@ -775,7 +807,7 @@ impl Session {
         }
         live.conn
             .send(&events::audio_start(&live.prompt, &live.audio));
-        for frame in &self.replay {
+        for frame in self.replay.iter().skip(replay_from) {
             Self::send_mic(live, frame);
         }
         self.hearing = false;
@@ -991,6 +1023,41 @@ fn interrupted(content: &str) -> bool {
             == Some(true)
 }
 
+/// First index in `replay` to send into a newly active connection.
+///
+/// - On the initial connection (`first == true`), everything captured while
+///   connecting goes in so opening words are never clipped.
+/// - On a quiet renewal or agent switch (`quiet_switch == true`), if the
+///   recent tail (~1 s) has no speech above [`SPEECH_FLOOR`], only the last
+///   [`QUIET_REPLAY_FRAMES`] frames (128 ms) are sent instead of bursting all
+///   93 frames (3 s) of old silence.
+/// - If speech is present, replay starts [`SPEECH_PRE_ROLL_FRAMES`] before the
+///   first speech frame so words spoken across the handover reach Sonic whole.
+fn replay_start(replay: &VecDeque<Vec<i16>>, first: bool, quiet_switch: bool) -> usize {
+    if first || replay.len() <= QUIET_REPLAY_FRAMES {
+        return 0;
+    }
+    let has_speech = |frame: &Vec<i16>| {
+        frame
+            .iter()
+            .any(|sample| sample.unsigned_abs() > SPEECH_FLOOR)
+    };
+    let search_from = if quiet_switch {
+        replay.len().saturating_sub(RECENT_SPEECH_FRAMES)
+    } else {
+        0
+    };
+    match replay
+        .iter()
+        .enumerate()
+        .skip(search_from)
+        .find(|(_, frame)| has_speech(frame))
+    {
+        Some((at, _)) => at.saturating_sub(SPEECH_PRE_ROLL_FRAMES),
+        None => replay.len().saturating_sub(QUIET_REPLAY_FRAMES),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1000,5 +1067,41 @@ mod tests {
         assert!(interrupted(r#"{ "interrupted" : true }"#));
         assert!(!interrupted("I was interrupted"));
         assert!(!interrupted(r#"{"interrupted": false}"#));
+    }
+
+    #[test]
+    fn quiet_switch_avoids_bursting_three_seconds_of_silent_replay() {
+        let silent = || vec![0i16; MIC_FRAME];
+        let loud = || vec![4000i16; MIC_FRAME];
+
+        // 93 frames of silence on a quiet switch: only the 4-frame tail goes.
+        let quiet_buf: VecDeque<Vec<i16>> = (0..REPLAY_FRAMES).map(|_| silent()).collect();
+        assert_eq!(
+            REPLAY_FRAMES - replay_start(&quiet_buf, false, true),
+            QUIET_REPLAY_FRAMES
+        );
+        // Initial connection keeps everything captured while opening.
+        assert_eq!(replay_start(&quiet_buf, true, false), 0);
+
+        // Old speech 2.5 s ago followed by > 1 s of silence: quiet switch
+        // skips the already-handled old speech and sends only the quiet tail.
+        let mut stale_buf: VecDeque<Vec<i16>> = (0..REPLAY_FRAMES).map(|_| silent()).collect();
+        for frame in stale_buf.iter_mut().take(15) {
+            *frame = loud();
+        }
+        assert_eq!(
+            REPLAY_FRAMES - replay_start(&stale_buf, false, true),
+            QUIET_REPLAY_FRAMES
+        );
+
+        // Recent speech onset right before the switch: replays with pre-roll.
+        let mut onset_buf: VecDeque<Vec<i16>> = (0..REPLAY_FRAMES).map(|_| silent()).collect();
+        for frame in onset_buf.iter_mut().skip(REPLAY_FRAMES - 3) {
+            *frame = loud();
+        }
+        assert_eq!(
+            replay_start(&onset_buf, false, true),
+            REPLAY_FRAMES - 3 - SPEECH_PRE_ROLL_FRAMES
+        );
     }
 }

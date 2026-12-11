@@ -84,6 +84,7 @@ struct Mock {
     port: u16,
     taken: mpsc::UnboundedReceiver<Taken>,
     bad_signatures: Arc<AtomicUsize>,
+    accepts: Arc<AtomicUsize>,
 }
 
 impl Mock {
@@ -103,9 +104,12 @@ async fn mock(refuse: Option<(u16, &'static str)>) -> Mock {
     let (taken_tx, taken) = mpsc::unbounded_channel();
     let bad = Arc::new(AtomicUsize::new(0));
     let bad_signatures = Arc::clone(&bad);
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
     tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
             let taken_tx = taken_tx.clone();
             let bad = Arc::clone(&bad);
             tokio::spawn(async move {
@@ -261,6 +265,7 @@ async fn mock(refuse: Option<(u16, &'static str)>) -> Mock {
         port,
         taken,
         bad_signatures,
+        accepts,
     }
 }
 
@@ -1684,4 +1689,53 @@ async fn text_waits_until_the_speech_received_has_played() {
     taken.next_not_audio().await;
     taken.next_not_audio().await;
     assert!(since.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn sonic_reuses_http2_connection_and_avoids_silent_replay_burst_on_quiet_switch() {
+    let mut mock = mock(None).await;
+    let timing = Timing {
+        switch_after: Duration::from_secs(60),
+        switch_by: Duration::from_secs(120),
+        quiet: Duration::from_millis(50),
+    };
+    let (run, mut first) = listening(&mut mock, timing).await;
+    // Fill the entire 3-second replay buffer (93 frames) with silence.
+    for _ in 0..crate::session::REPLAY_FRAMES {
+        run.mic(0).await;
+    }
+    // Wait until the first connection has consumed the 93 frames.
+    for _ in 0..crate::session::REPLAY_FRAMES {
+        first.next_audio().await;
+    }
+    // Trigger a quiet agent switch: the second stream reuses the warm HTTP/2
+    // TCP connection and replays only a short quiet tail instead of 93 frames.
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+            context: "<startup_context>Reviewing.</startup_context>".into(),
+        })
+        .unwrap();
+    let mut second = mock.take().await;
+    setup(&mut second).await;
+    // Send a distinctive live marker frame so we can count replayed silent frames before it.
+    run.mic(77).await;
+    let mut replayed_silent = 0usize;
+    loop {
+        let samples = crate::audio::from_bytes(&second.next_audio().await);
+        if samples[0] == 77 {
+            break;
+        }
+        replayed_silent += 1;
+    }
+    assert!(
+        replayed_silent <= 4,
+        "expected <= 4 quiet replay frames, got {replayed_silent}"
+    );
+    assert_eq!(
+        mock.accepts.load(Ordering::SeqCst),
+        1,
+        "expected HTTP/2 connection reuse across switches"
+    );
+    assert_eq!(mock.bad_signatures.load(Ordering::SeqCst), 0);
 }
