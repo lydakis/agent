@@ -224,9 +224,9 @@ pub fn ring() -> Result<(), String> {
     crate::scheduler::ring()
 }
 
-/// Wake the scheduler of `places` when it runs: a byte on its doorbell.
-/// Whether one was listening.
-pub(crate) fn poke(places: &Places) -> bool {
+/// Wake the scheduler of `places` when it runs, writing `bytes` on its
+/// doorbell. Whether one was listening.
+fn poke_bytes(places: &Places, bytes: &[u8]) -> bool {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     // No reader is ENXIO at once, never a wait.
@@ -234,12 +234,28 @@ pub(crate) fn poke(places: &Places) -> bool {
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(places.doorbell())
-        .and_then(|mut fifo| match fifo.write(&[1]) {
+        .and_then(|mut fifo| match fifo.write(bytes) {
             // A full pipe already has the scheduler's attention.
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(1),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(bytes.len()),
             done => done,
         })
         .is_ok()
+}
+
+/// Wake the scheduler of `places` when it runs: a byte on its doorbell.
+/// Whether one was listening.
+pub(crate) fn poke(places: &Places) -> bool {
+    poke_bytes(places, &[1])
+}
+
+/// Wake the scheduler of `places` for an ask queued on trigger `name`:
+/// atomic under `PIPE_BUF` (a valid name is at most 128 ASCII bytes).
+pub(crate) fn poke_ask(places: &Places, name: &str) -> bool {
+    let mut line = Vec::with_capacity(name.len() + 2);
+    line.push(b'?');
+    line.extend_from_slice(name.as_bytes());
+    line.push(b'\n');
+    poke_bytes(places, &line)
 }
 
 /// Which daemon a trigger reaches: its store, which a fire may start the
@@ -1725,25 +1741,31 @@ pub fn on_store(places: &Places, store_id: &str) -> Vec<(Value, Vec<String>)> {
 pub fn on_store_until(places: &Places, store_id: &str) -> (Vec<(Value, Vec<String>)>, Option<i64>) {
     let now = now();
     let mut until: Option<i64> = None;
-    let mut found: Vec<(Value, Vec<String>)> = triggers(places)
-        .into_iter()
-        .filter(|(t, _)| t.store_id == store_id)
-        .map(|(t, job)| {
-            let mut row = t.json(&state(places, &t));
-            t.say_gate_cannot_run(&job, &mut row);
-            match t.at.map(|at| at + SLACK) {
-                Some(missed) if now > missed => row["missed"] = json!(true),
-                Some(missed) => until = Some(until.map_or(missed + 1, |u| u.min(missed + 1))),
-                None => {}
-            }
-            // Whose it is: the agent it messages and the one that added it,
-            // as an ended one's row says too.
-            let bots = std::iter::once(t.bot.clone())
-                .chain(t.by.as_ref().map(|(by, _)| by.clone()))
-                .collect();
-            (row, bots)
-        })
-        .collect();
+    let mut live = std::collections::HashSet::new();
+    let mut found: Vec<(Value, Vec<String>)> = Vec::new();
+    for (name, read) in read_all(places) {
+        live.insert(name);
+        let Ok((t, job)) = read else {
+            continue;
+        };
+        if t.store_id != store_id {
+            continue;
+        }
+        live.insert(t.name.clone());
+        let mut row = t.json(&state(places, &t));
+        t.say_gate_cannot_run(&job, &mut row);
+        match t.at.map(|at| at + SLACK) {
+            Some(missed) if now > missed => row["missed"] = json!(true),
+            Some(missed) => until = Some(until.map_or(missed + 1, |u| u.min(missed + 1))),
+            None => {}
+        }
+        // Whose it is: the agent it messages and the one that added it,
+        // as an ended one's row says too.
+        let bots = std::iter::once(t.bot.clone())
+            .chain(t.by.as_ref().map(|(by, _)| by.clone()))
+            .collect();
+        found.push((row, bots));
+    }
     // One that ended keeps its row when it has something to say, as a
     // one-shot that did not deliver or one stopped by an error.
     for entry in std::fs::read_dir(&places.state)
@@ -1755,10 +1777,7 @@ pub fn on_store_until(places: &Places, store_id: &str) -> (Vec<(Value, Vec<Strin
         let Some(name) = file.to_str().and_then(|f| f.strip_suffix(".json")) else {
             continue;
         };
-        if valid_name(name).is_err()
-            || places.job(name).exists()
-            || found.iter().any(|(row, _)| row["name"] == name)
-        {
+        if valid_name(name).is_err() || live.contains(name) || places.job(name).exists() {
             continue;
         }
         let Some(mut row) = read_json(&places.last(name))
@@ -2191,7 +2210,7 @@ fn ask_as(places: &Places, name: &str, prefix: &str, body: &str) -> Result<Strin
             let _ = std::fs::remove_file(&beside);
             format!("{}: {e}", asks.display())
         })?;
-    poke(places);
+    poke_ask(places, name);
     Ok(file)
 }
 
@@ -2432,13 +2451,65 @@ fn its_files(places: &Places, name: &str) -> [PathBuf; 4] {
 /// Whether a file is there by this name as stored: a folder that ignores
 /// case finds `build`'s for `Build`.
 fn stored(file: &Path) -> bool {
-    let want = file.file_name();
-    file.parent()
-        .and_then(|dir| std::fs::read_dir(dir).ok())
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(file) else {
+        return false;
+    };
+    let (Some(dir), Some(want)) = (file.parent(), file.file_name()) else {
+        return false;
+    };
+    // Flip one ASCII letter in the name: on a case-sensitive folder the
+    // flipped name does not alias this entry, so `file` is stored as given
+    // without scanning the folder.
+    let bytes = want.as_bytes();
+    if let Some(pos) = bytes.iter().rposition(|b| b.is_ascii_alphabetic()) {
+        let mut flipped = bytes.to_vec();
+        flipped[pos] ^= 0x20;
+        let alt = dir.join(std::ffi::OsStr::from_bytes(&flipped));
+        match std::fs::symlink_metadata(&alt) {
+            Err(_) => return true,
+            Ok(other) if (other.dev(), other.ino()) != (meta.dev(), meta.ino()) => return true,
+            Ok(_) => {}
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(exact) = stored_exact_macos(file, want) {
+        return exact;
+    }
+    std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .any(|e| Some(e.file_name().as_os_str()) == want)
+        .any(|e| e.file_name().as_os_str() == want)
+}
+
+#[cfg(target_os = "macos")]
+fn stored_exact_macos(file: &Path, want: &std::ffi::OsStr) -> Option<bool> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(file.as_os_str().as_bytes()).ok()?;
+    // SAFETY: path is NUL-terminated; O_SYMLINK opens a link itself and
+    // O_EVTONLY needs no read permission.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_EVTONLY | libc::O_SYMLINK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: fd was just returned to this process and is owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes a NUL-terminated path into a PATH_MAX buffer.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0)?;
+    let stored = Path::new(std::ffi::OsStr::from_bytes(&buf[..len])).file_name()?;
+    Some(stored == want)
 }
 
 /// The scheduler's own files in the triggers' folder, which [`finish`]
@@ -3809,26 +3880,28 @@ fn gate(
     let end_group = || unsafe {
         libc::kill(-group, libc::SIGKILL);
     };
-    let until = std::time::Instant::now() + limit;
-    let said = loop {
-        match child.try_wait() {
-            Err(e) => break Err(format!("--if: {e}")),
-            Ok(Some(status)) if status.success() => break Ok(Ok(())),
-            Ok(Some(status)) if status.code() == Some(1) => {
-                break Ok(Err(format!("--if: {status}")));
-            }
-            Ok(Some(status)) => break Err(format!("--if: {status}")),
-            Ok(None) if std::time::Instant::now() > until => {
-                end_group();
-                let _ = child.wait();
-                break Err(format!("--if: ran past {}s", limit.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = done_tx.send(child.wait());
+    });
+    let said = match done_rx.recv_timeout(limit) {
+        Ok(Err(e)) => Err(format!("--if: {e}")),
+        Ok(Ok(status)) if status.success() => Ok(Ok(())),
+        Ok(Ok(status)) if status.code() == Some(1) => Ok(Err(format!("--if: {status}"))),
+        Ok(Ok(status)) => Err(format!("--if: {status}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            end_group();
+            Err(format!("--if: ran past {}s", limit.as_secs()))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            end_group();
+            Err("--if: wait ended".into())
         }
     };
     // With the group gone its stderr closes, unless something it started
     // left the group; what was read by then is what it said.
     end_group();
+    let _ = waiter.join();
     let _ = all_read.recv_timeout(Duration::from_millis(200));
     let wrote = wrote.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let wrote = String::from_utf8_lossy(&wrote);
@@ -4604,7 +4677,7 @@ fn again(
                 }
                 let to = places.asks(name).join(format!("{AGAIN}{}", ask.name()));
                 moved_ask(&ask.path, &to)?;
-                poke(places);
+                poke_ask(places, name);
                 Ok(())
             }
             None => {
@@ -7986,5 +8059,44 @@ pub(crate) mod tests {
         // No automations: the scheduler is not asked.
         let none = with_read(json!({"automations": []}), || panic!("asked"));
         assert!(none.get(NOT_RUNNING).is_none() && none.get(STATE_UNKNOWN).is_none());
+    }
+
+    #[test]
+    fn a_fast_if_check_completes_without_20ms_sleep_polling() {
+        let none = Daemon {
+            store: None,
+            socket: None,
+        };
+        // Warm up /bin/sh once, then run 10 fast checks: with 20ms try_wait
+        // polling 10 checks always took >= 200ms; blocking wait finishes well
+        // below that while still enforcing timeouts cleanly.
+        assert_eq!(gate("true", None, None, &none, GATE_TIMEOUT), Ok(Ok(())));
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            assert_eq!(gate("true", None, None, &none, GATE_TIMEOUT), Ok(Ok(())));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(180),
+            "10 fast --if checks took {elapsed:?}"
+        );
+        assert_eq!(
+            gate("sleep 2", None, None, &none, Duration::from_millis(100)),
+            Err("--if: ran past 0s".into())
+        );
+    }
+
+    #[test]
+    fn stored_checks_exact_name_and_missing_files() {
+        let dir = std::env::temp_dir().join(format!("sonny-stored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("build.json");
+        assert!(!stored(&file));
+        std::fs::write(&file, "{}").unwrap();
+        assert!(stored(&file));
+        assert!(!stored(&dir.join("Build.json")));
+        assert!(!stored(&dir.join("other.json")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,13 +20,16 @@
 //! ([`crate::away`]), and runs `sonny away` to tell the leads when they are.
 //!
 //! A write to its doorbell (`~/.agent/automations/.ring`, a FIFO) has it look
-//! again at once: Sonny rings it when a definition or a queue changes, and
-//! a fire's end wakes it for that trigger alone. Else it looks at least
-//! every minute, and at a watched path every two seconds. It sleeps until
-//! the next calendar time, and takes no process between fires. A wake
-//! looks only at the triggers it may start: calendar times are kept
-//! soonest first, a trigger waiting for room has its place in line, and
-//! one waiting a moment is kept by when its wait is over. When Sonny is upgraded it runs the
+//! again at once: Sonny rings it when a definition changes, names the trigger
+//! whose queue got an ask, and a fire's end wakes it for that trigger alone.
+//! The definitions folder and watched paths are watched by the kernel
+//! (inotify on Linux, kqueue on macOS), falling back to polling every two
+//! seconds only for paths that cannot be watched; else it looks at least
+//! every minute, sleeps until the next calendar time, and takes no process
+//! between fires. A wake looks only at the triggers it may start: calendar
+//! times are kept soonest first, a trigger waiting for room has its place in
+//! line, and one waiting a moment is kept by when its wait is over. When
+//! Sonny is upgraded it runs the
 //! new Sonny in place of itself; when its HOME is gone, as a test's is, it
 //! lets its own job go.
 use crate::trigger::{self, Entry, Job, Places, Scheduler};
@@ -552,17 +555,15 @@ pub fn at_start() {
     }
 }
 
-/// What a trigger's watched path looked like: changed when any of it is.
-type Look = Option<(u64, u64, i64, i64, i64, i64, u64)>;
+/// Metadata stamp of a file or folder: changed when any of it is.
+type Stamp = (u64, u64, i64, i64, i64, i64, u64);
 
-fn look(path: &Path) -> Look {
+/// What a trigger's watched path looked like: changed when any of it is.
+type Look = Option<Stamp>;
+
+fn stamp_of(meta: &std::fs::Metadata) -> Stamp {
     use std::os::unix::fs::MetadataExt;
-    // The path itself, a link included: launchd watched what it names, and
-    // a link pointed elsewhere changes too.
-    let meta = std::fs::metadata(path)
-        .or_else(|_| std::fs::symlink_metadata(path))
-        .ok()?;
-    Some((
+    (
         meta.dev(),
         meta.ino(),
         meta.mtime(),
@@ -570,7 +571,16 @@ fn look(path: &Path) -> Look {
         meta.ctime(),
         meta.ctime_nsec(),
         meta.size(),
-    ))
+    )
+}
+
+fn look(path: &Path) -> Look {
+    // The path itself, a link included: launchd watched what it names, and
+    // a link pointed elsewhere changes too.
+    let meta = std::fs::metadata(path)
+        .or_else(|_| std::fs::symlink_metadata(path))
+        .ok()?;
+    Some(stamp_of(&meta))
 }
 
 /// One trigger, as the scheduler follows it.
@@ -779,6 +789,13 @@ impl Ready {
     }
 }
 
+/// Which triggers a wake inspects for watched paths or queued asks.
+#[derive(Copy, Clone)]
+enum Targets<'a> {
+    All,
+    Only(&'a std::collections::HashSet<String>),
+}
+
 impl Schedule {
     /// `name` filed where it waits now, after its trigger changed.
     fn file(&mut self, name: &str, now: std::time::Instant) {
@@ -808,19 +825,19 @@ impl Schedule {
         };
     }
 
-    /// One wake: the calendar times that came by `now`, the watched paths
-    /// when `watch`, the queues of every trigger when `asks` and of those
-    /// whose fire `ended`, and those due again whose wait is over or that
-    /// now have room, then those [`Schedule::admit`] may start, started.
-    /// `fresh` are those read again. Whether `kept` changed.
+    /// One wake: the calendar times that came by `now`, the watched paths in
+    /// `watch`, the queues in `asks` and of those whose fire `ended`, and
+    /// those due again whose wait is over or that now have room, then those
+    /// [`Schedule::admit`] may start, started. `fresh` are those read again.
+    /// Whether `kept` changed.
     #[allow(clippy::too_many_arguments)]
     fn pass(
         &mut self,
         fleet: &mut Fleet,
         now: i64,
         instant: std::time::Instant,
-        watch: bool,
-        asks: bool,
+        watch: Targets<'_>,
+        asks: Targets<'_>,
         ended: &std::collections::HashSet<String>,
         fresh: &[String],
         asked: &mut dyn FnMut(&str) -> bool,
@@ -863,27 +880,33 @@ impl Schedule {
                 ready.again(name);
             }
         }
-        if watch {
-            for name in &self.watched {
-                visit();
-                let Some(f) = self.followed.get_mut(name) else {
-                    continue;
-                };
-                let Some(path) = f.job.watch.as_ref() else {
-                    continue;
-                };
-                let seen = look(path);
-                if seen != f.seen {
-                    f.seen = seen;
-                    ready.due(name);
-                }
+        let watching: Box<dyn Iterator<Item = &String>> = match watch {
+            Targets::All => Box::new(self.watched.iter()),
+            Targets::Only(names) => Box::new(names.iter()),
+        };
+        for name in watching {
+            visit();
+            let Some(f) = self.followed.get_mut(name) else {
+                continue;
+            };
+            let Some(path) = f.job.watch.as_ref() else {
+                continue;
+            };
+            let seen = look(path);
+            if seen != f.seen {
+                f.seen = seen;
+                ready.due(name);
             }
         }
         // An ask while its fire runs is looked at when that fire ends:
         // the one it is taking is no ask for another.
         let looked: Box<dyn Iterator<Item = &String>> = match asks {
-            true => Box::new(self.followed.keys()),
-            false => Box::new(ended.iter()),
+            Targets::All => Box::new(self.followed.keys()),
+            Targets::Only(names) => Box::new(
+                ended
+                    .iter()
+                    .chain(names.iter().filter(|name| !ended.contains(*name))),
+            ),
         };
         for name in looked {
             visit();
@@ -1001,10 +1024,11 @@ impl Schedule {
         }
     }
 
-    /// How long until the next calendar time, a watched path's next look,
-    /// or a wait over for one that may start then: one whose fire runs,
-    /// or that waits for room, is woken by a fire's end.
-    fn wake(&mut self, fleet: &Fleet, mut wake: Duration, watch_in: Duration) -> Duration {
+    /// How long until the next calendar time, a watched path's fallback look
+    /// (only when some path could not be kernel-watched), or a wait over for
+    /// one that may start then: one whose fire runs, or that waits for room,
+    /// is woken by a fire's end.
+    fn wake(&mut self, fleet: &Fleet, mut wake: Duration, watch_in: Option<Duration>) -> Duration {
         let now_exact = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -1021,7 +1045,9 @@ impl Schedule {
             }
             self.timed.pop_first();
         }
-        if !self.watched.is_empty() {
+        if let Some(watch_in) = watch_in
+            && !self.watched.is_empty()
+        {
             wake = wake.min(watch_in);
         }
         if fleet.full() {
@@ -1068,9 +1094,151 @@ fn back_off(f: &mut Followed, now: std::time::Instant, most: Duration) {
     f.again = true;
 }
 
+/// Kernel watcher for triggers' `--file` and `--commit` paths, falling back
+/// to periodic `stat` polling only for triggers whose path could not be
+/// watched (watch limit exhausted or unsupported platform).
+struct PathWatcher {
+    paths: Option<agent_client::watch::Paths>,
+    unwatched: std::collections::HashSet<String>,
+}
+
+impl PathWatcher {
+    fn new() -> Self {
+        Self {
+            paths: agent_client::watch::Paths::new().ok(),
+            unwatched: std::collections::HashSet::new(),
+        }
+    }
+
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        self.paths.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    fn has_unwatched(&self) -> bool {
+        !self.unwatched.is_empty()
+    }
+
+    fn sync(&mut self, name: &str, watch: Option<&Path>) {
+        let Some(path) = watch else {
+            if let Some(paths) = &mut self.paths {
+                paths.remove(name);
+            }
+            self.unwatched.remove(name);
+            return;
+        };
+        match self.paths.as_mut().map(|p| p.set(name, path)) {
+            Some(Ok(())) => {
+                self.unwatched.remove(name);
+            }
+            Some(Err(_)) | None => {
+                if let Some(paths) = &mut self.paths {
+                    paths.remove(name);
+                }
+                self.unwatched.insert(name.to_owned());
+            }
+        }
+    }
+
+    fn take(&mut self) -> agent_client::watch::PathEvents {
+        self.paths
+            .as_mut()
+            .map_or(agent_client::watch::PathEvents::None, |p| p.take())
+    }
+
+    fn reset(&mut self, followed: &HashMap<String, Followed>) {
+        self.paths = agent_client::watch::Paths::new().ok();
+        self.unwatched.clear();
+        for (name, f) in followed {
+            if let Some(path) = f.job.watch.as_deref() {
+                self.sync(name, Some(path));
+            }
+        }
+    }
+
+    fn retry_unwatched(&mut self, followed: &HashMap<String, Followed>) {
+        if self.unwatched.is_empty() {
+            return;
+        }
+        if self.paths.is_none() {
+            self.paths = agent_client::watch::Paths::new().ok();
+        }
+        let names: Vec<String> = self.unwatched.iter().cloned().collect();
+        for name in names {
+            let watch = followed.get(&name).and_then(|f| f.job.watch.as_deref());
+            self.sync(&name, watch);
+        }
+    }
+}
+
+/// Cached emptiness of each trigger's queue folders (`asks` and `taking`),
+/// keyed by the folder's metadata stamp so untouched queues cost no
+/// `read_dir` on periodic sweeps.
+#[derive(Default)]
+struct AskCache {
+    dirs: HashMap<PathBuf, (Stamp, bool)>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl AskCache {
+    fn nonempty(&mut self, dir: &Path, force: bool) -> bool {
+        let Ok(meta) = std::fs::metadata(dir) else {
+            self.dirs.remove(dir);
+            return false;
+        };
+        let stamp = stamp_of(&meta);
+        if !force
+            && let Some(&(cached, has)) = self.dirs.get(dir)
+            && cached == stamp
+        {
+            return has;
+        }
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        let has = std::fs::read_dir(dir)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+        // Only cache once the folder's mtime is strictly past filesystem
+        // timestamp granularity, so a write in the same tick cannot reuse
+        // the stamp and hide behind a cached `false`.
+        if settled(stamp.2, stamp.3) {
+            self.dirs.insert(dir.to_path_buf(), (stamp, has));
+        } else {
+            self.dirs.remove(dir);
+        }
+        has
+    }
+
+    fn asked(&mut self, places: &Places, name: &str, force: bool) -> bool {
+        self.nonempty(&places.asks(name), force) || self.nonempty(&places.taking(name), force)
+    }
+
+    fn remove(&mut self, places: &Places, name: &str) {
+        self.dirs.remove(&places.asks(name));
+        self.dirs.remove(&places.taking(name));
+    }
+}
+
+fn settled(mtime: i64, mtime_nsec: i64) -> bool {
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    let mtime_dur = Duration::new(mtime.max(0) as u64, mtime_nsec.max(0) as u32);
+    let margin = match mtime_nsec == 0 {
+        true => Duration::from_secs(2),
+        false => Duration::from_millis(50),
+    };
+    now.checked_sub(mtime_dur).is_some_and(|age| age >= margin)
+}
+
 /// `sonny scheduler`: fire every trigger of this HOME, until its HOME is
 /// gone or another scheduler runs for it.
 pub fn run() -> i32 {
+    use agent_client::watch::{Changed, Dir, PathEvents};
+    use std::os::fd::AsRawFd;
     let Ok(places) = Places::home() else {
         eprintln!("{}", trigger::error_json("no HOME for automations"));
         return 1;
@@ -1081,7 +1249,7 @@ pub fn run() -> i32 {
     if orphaned() {
         return let_job_go();
     }
-    let bell = match Doorbell::open(&places) {
+    let mut bell = match Doorbell::open(&places) {
         Ok(Some(bell)) => bell,
         // Another scheduler of this HOME has it.
         Ok(None) => return 0,
@@ -1109,10 +1277,17 @@ pub fn run() -> i32 {
     let mut schedule = Schedule::default();
     let mut kept = Kept::read(&places);
     let mut fleet = Fleet::new();
+    let mut jobs_watch = Dir::new(&places.jobs).ok();
+    let mut path_watch = PathWatcher::new();
+    let mut ask_cache = AskCache::default();
     let mut folder = None;
     let mut last_look: Option<std::time::Instant> = None;
     let mut last_watch: Option<std::time::Instant> = None;
-    let mut rang = true;
+    let mut ring = Ringed {
+        jobs: true,
+        all_asks: true,
+        asked: std::collections::HashSet::new(),
+    };
     let mut first = true;
     loop {
         if orphaned() {
@@ -1170,32 +1345,120 @@ pub fn run() -> i32 {
         {
             telling = run_own(me, &[crate::away::VERB]);
         }
-        let now_folder = modified(&places.jobs);
         let mut fired = false;
         let mut read = Vec::new();
-        if rang || every_minute || now_folder != folder {
-            folder = now_folder;
+        if first {
+            folder = modified(&places.jobs);
             fired = read_jobs(&places, &mut schedule.followed, &mut kept, &mut read);
+        } else if let Some(watch) = &jobs_watch {
+            match watch.take() {
+                Changed::None => {}
+                Changed::Names(names) => {
+                    fired = read_job_names(
+                        &places,
+                        &names,
+                        &mut schedule.followed,
+                        &mut kept,
+                        &mut read,
+                    );
+                }
+                Changed::Any => {
+                    fired = read_jobs(&places, &mut schedule.followed, &mut kept, &mut read);
+                }
+                Changed::Ended => {
+                    jobs_watch = Dir::new(&places.jobs).ok();
+                    folder = modified(&places.jobs);
+                    fired = read_jobs(&places, &mut schedule.followed, &mut kept, &mut read);
+                }
+            }
+        } else {
+            let now_folder = modified(&places.jobs);
+            if ring.jobs || every_minute || now_folder != folder {
+                jobs_watch = Dir::new(&places.jobs).ok();
+                folder = now_folder;
+                fired = read_jobs(&places, &mut schedule.followed, &mut kept, &mut read);
+            }
         }
         let now = trigger::now();
         let instant = std::time::Instant::now();
+        let mut watch_all = false;
+        let mut watch_names = std::collections::HashSet::new();
         for name in &read {
             schedule.file(name, instant);
+            let watch = schedule
+                .followed
+                .get(name)
+                .and_then(|f| f.job.watch.as_deref());
+            path_watch.sync(name, watch);
+            if watch.is_some() {
+                watch_names.insert(name.clone());
+            }
+            if schedule.followed.contains_key(name) {
+                ring.asked.insert(name.clone());
+            }
         }
-        // Watched paths every two seconds, however often it wakes.
-        let watch = due(last_watch, WATCH_EVERY);
-        if watch {
-            last_watch = Some(instant);
+        match path_watch.take() {
+            PathEvents::None => {}
+            PathEvents::Keys(keys) => {
+                for name in keys {
+                    if let Some(path) = schedule
+                        .followed
+                        .get(&name)
+                        .and_then(|f| f.job.watch.as_deref())
+                    {
+                        path_watch.sync(&name, Some(path));
+                        watch_names.insert(name);
+                    }
+                }
+            }
+            PathEvents::All => {
+                watch_all = true;
+                for name in &schedule.watched {
+                    if let Some(path) = schedule
+                        .followed
+                        .get(name)
+                        .and_then(|f| f.job.watch.as_deref())
+                    {
+                        path_watch.sync(name, Some(path));
+                    }
+                }
+            }
+            PathEvents::Ended => {
+                watch_all = true;
+                path_watch.reset(&schedule.followed);
+            }
         }
+        if path_watch.has_unwatched() {
+            if due(last_watch, WATCH_EVERY) {
+                last_watch = Some(instant);
+                watch_names.extend(path_watch.unwatched.iter().cloned());
+                if every_minute {
+                    path_watch.retry_unwatched(&schedule.followed);
+                }
+            }
+        } else {
+            last_watch = None;
+        }
+        let watch_targets = match watch_all {
+            true => Targets::All,
+            false => Targets::Only(&watch_names),
+        };
+        let asks_targets = match ring.all_asks || every_minute {
+            true => Targets::All,
+            false => Targets::Only(&ring.asked),
+        };
         fired |= schedule.pass(
             &mut fleet,
             now,
             instant,
-            watch,
-            rang || every_minute,
+            watch_targets,
+            asks_targets,
             &ended,
             &read,
-            &mut |name| asked(&places, name),
+            &mut |name| {
+                let force = ended.contains(name) || ring.asked.contains(name);
+                ask_cache.asked(&places, name, force)
+            },
             &mut kept,
             &mut |name, job| spawn(&places, name, job),
         );
@@ -1209,6 +1472,7 @@ pub fn run() -> i32 {
             .filter(|name| !schedule.followed.contains_key(*name))
         {
             kept.remove(name);
+            ask_cache.remove(&places, name);
         }
         if fired {
             kept.write(&places);
@@ -1216,14 +1480,27 @@ pub fn run() -> i32 {
         if every_minute {
             last_look = Some(std::time::Instant::now());
         }
-        // Asleep until the next time, a watched path's next look, a fire
-        // run again, or a ring.
+        // Asleep until the next time, a fallback watch look (when any path
+        // could not be kernel-watched), a fire run again, a kernel watch
+        // notice, or a ring.
         let minute = Duration::from_secs((60 - now.rem_euclid(60)) as u64).min(LOOK_EVERY);
-        let watch_in = last_watch.map_or(Duration::ZERO, |at| {
-            WATCH_EVERY.saturating_sub(at.elapsed())
+        let watch_in = path_watch.has_unwatched().then(|| {
+            last_watch.map_or(Duration::ZERO, |at| {
+                WATCH_EVERY.saturating_sub(at.elapsed())
+            })
         });
         let wake = schedule.wake(&fleet, minute, watch_in);
-        rang = bell.wait(wake.max(Duration::from_millis(50)));
+        let mut extra = [0; 2];
+        let mut extra_len = 0;
+        if let Some(watch) = &jobs_watch {
+            extra[extra_len] = watch.as_raw_fd();
+            extra_len += 1;
+        }
+        if let Some(fd) = path_watch.raw_fd() {
+            extra[extra_len] = fd;
+            extra_len += 1;
+        }
+        ring = bell.wait(wake.max(Duration::from_millis(50)), &extra[..extra_len]);
     }
 }
 
@@ -1232,6 +1509,121 @@ pub fn run() -> i32 {
 /// far back to start from.
 pub(crate) fn due(last: Option<std::time::Instant>, every: Duration) -> bool {
     last.is_none_or(|at| at.elapsed() >= every)
+}
+
+/// Load or reload one trigger definition `name` at `path` whose metadata is
+/// `meta`. Returns whether `kept` gained a trigger new to it.
+fn read_one_job(
+    name: &str,
+    path: &Path,
+    meta: &std::fs::Metadata,
+    followed: &mut HashMap<String, Followed>,
+    kept: &mut Kept,
+    read: &mut Vec<String>,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let stamp = (meta.mtime(), meta.mtime_nsec(), meta.size());
+    if followed.get(name).is_some_and(|f| f.file == stamp) {
+        return false;
+    }
+    let read_job = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| Job::read(&text))
+        .and_then(|job| {
+            let generation = match trigger::trigger_of(&job.program) {
+                Some((trigger, _)) => trigger.generation,
+                None => job.generation.clone()?,
+            };
+            Some((generation, job))
+        });
+    let Some((generation, job)) = read_job else {
+        if followed.remove(name).is_some() {
+            read.push(name.to_owned());
+        }
+        return false;
+    };
+    let mut new = false;
+    let known = followed
+        .get(name)
+        .is_some_and(|f| f.generation == generation)
+        || kept.get(name).is_some_and(|(kept, _)| *kept == generation);
+    let looked = match followed.get(name) {
+        Some(f) if f.generation == generation => f.looked,
+        _ => match kept.get(name) {
+            Some((kept, at)) if *kept == generation => *at,
+            _ => meta.mtime(),
+        },
+    };
+    if !known {
+        kept.insert(name.to_owned(), (generation.clone(), looked));
+        new = true;
+    }
+    let was = followed.remove(name);
+    let unkept = was
+        .as_ref()
+        .filter(|f| f.generation == generation)
+        .and_then(|f| f.unkept);
+    let queued = was.as_ref().and_then(|f| f.queued);
+    let (seen, again, started) = match was {
+        Some(f) if f.job.watch == job.watch => (f.seen, f.again, f.started),
+        _ => {
+            let seen = job.watch.as_deref().and_then(look);
+            // Changed (written, or its metadata) after the definition.
+            let after = |(_, _, m, mn, c, cn, _): Stamp| {
+                (m, mn).max((c, cn)) > (meta.mtime(), meta.mtime_nsec())
+            };
+            (seen, !known && seen.is_some_and(after), None)
+        }
+    };
+    followed.insert(
+        name.to_owned(),
+        Followed {
+            file: stamp,
+            next: next_after(&job.calendar, looked),
+            job,
+            generation,
+            looked,
+            seen,
+            again,
+            started,
+            failures: 0,
+            retry: None,
+            unkept,
+            queued,
+        },
+    );
+    read.push(name.to_owned());
+    new
+}
+
+/// Read only the definitions whose entry names changed in `places.jobs`.
+fn read_job_names(
+    places: &Places,
+    names: &std::collections::HashSet<std::ffi::OsString>,
+    followed: &mut HashMap<String, Followed>,
+    kept: &mut Kept,
+    read: &mut Vec<String>,
+) -> bool {
+    let mut new = false;
+    for file in names {
+        let file = file.to_string_lossy();
+        let Some(name) = file.strip_suffix(".json").filter(|n| !n.starts_with('.')) else {
+            continue;
+        };
+        let path = places.job(name);
+        match std::fs::metadata(&path) {
+            Ok(meta) => {
+                new |= read_one_job(name, &path, &meta, followed, kept, read);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if followed.remove(name).is_some() {
+                    read.push(name.to_owned());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    new
 }
 
 /// Read the definitions again: a new one is followed from the time kept
@@ -1248,7 +1640,6 @@ fn read_jobs(
     read: &mut Vec<String>,
 ) -> bool {
     let mut new = false;
-    use std::os::unix::fs::MetadataExt;
     let mut there = std::collections::HashSet::new();
     for entry in std::fs::read_dir(&places.jobs)
         .into_iter()
@@ -1263,76 +1654,7 @@ fn read_jobs(
             continue;
         };
         there.insert(name.to_owned());
-        let stamp = (meta.mtime(), meta.mtime_nsec(), meta.size());
-        if followed.get(name).is_some_and(|f| f.file == stamp) {
-            continue;
-        }
-        let read_job = std::fs::read_to_string(entry.path())
-            .ok()
-            .and_then(|text| Job::read(&text))
-            .and_then(|job| {
-                let generation = match trigger::trigger_of(&job.program) {
-                    Some((trigger, _)) => trigger.generation,
-                    None => job.generation.clone()?,
-                };
-                Some((generation, job))
-            });
-        let Some((generation, job)) = read_job else {
-            if followed.remove(name).is_some() {
-                read.push(name.to_owned());
-            }
-            continue;
-        };
-        let known = followed
-            .get(name)
-            .is_some_and(|f| f.generation == generation)
-            || kept.get(name).is_some_and(|(kept, _)| *kept == generation);
-        let looked = match followed.get(name) {
-            Some(f) if f.generation == generation => f.looked,
-            _ => match kept.get(name) {
-                Some((kept, at)) if *kept == generation => *at,
-                _ => meta.mtime(),
-            },
-        };
-        if !known {
-            kept.insert(name.to_owned(), (generation.clone(), looked));
-            new = true;
-        }
-        let was = followed.remove(name);
-        let unkept = was
-            .as_ref()
-            .filter(|f| f.generation == generation)
-            .and_then(|f| f.unkept);
-        let queued = was.as_ref().and_then(|f| f.queued);
-        let (seen, again, started) = match was {
-            Some(f) if f.job.watch == job.watch => (f.seen, f.again, f.started),
-            _ => {
-                let seen = job.watch.as_deref().and_then(look);
-                // Changed (written, or its metadata) after the definition.
-                let after = |(_, _, m, mn, c, cn, _): (u64, u64, i64, i64, i64, i64, u64)| {
-                    (m, mn).max((c, cn)) > (meta.mtime(), meta.mtime_nsec())
-                };
-                (seen, !known && seen.is_some_and(after), None)
-            }
-        };
-        followed.insert(
-            name.to_owned(),
-            Followed {
-                file: stamp,
-                next: next_after(&job.calendar, looked),
-                job,
-                generation,
-                looked,
-                seen,
-                again,
-                started,
-                failures: 0,
-                retry: None,
-                unkept,
-                queued,
-            },
-        );
-        read.push(name.to_owned());
+        new |= read_one_job(name, &entry.path(), &meta, followed, kept, read);
     }
     followed.retain(|name, _| {
         let stays = there.contains(name);
@@ -1361,6 +1683,7 @@ fn zone() -> Option<(PathBuf, u64, u64, i64, i64)> {
 
 /// Whether a trigger's queue holds an ask, or one a fire took and was cut
 /// short before it was done with.
+#[cfg(test)]
 fn asked(places: &Places, name: &str) -> bool {
     [places.asks(name), places.taking(name)].iter().any(|dir| {
         std::fs::read_dir(dir)
@@ -1767,6 +2090,53 @@ extern "C" fn rung(_: libc::c_int) {
     }
 }
 
+/// What arrived on the doorbell FIFO since the last wake.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Ringed {
+    /// A definition may have changed (or a generic ring arrived).
+    jobs: bool,
+    /// Check every trigger's queue (unknown ring or near-full pipe).
+    all_asks: bool,
+    /// Specific triggers whose ask queues were poked.
+    asked: std::collections::HashSet<String>,
+}
+
+/// Parse bytes read from the doorbell FIFO into `out`, carrying any
+/// incomplete `?name\n` line across chunk boundaries in `pending`.
+fn parse_bell(pending: &mut Vec<u8>, bytes: &[u8], out: &mut Ringed) {
+    for &b in bytes {
+        if !pending.is_empty() {
+            if b == b'\n' {
+                if let Ok(name) = std::str::from_utf8(&pending[1..])
+                    && trigger::valid_name(name).is_ok()
+                {
+                    out.asked.insert(name.to_owned());
+                } else {
+                    out.jobs = true;
+                    out.all_asks = true;
+                }
+                pending.clear();
+            } else if b == ENDED || pending.len() >= 132 {
+                out.jobs = true;
+                out.all_asks = true;
+                pending.clear();
+            } else {
+                pending.push(b);
+            }
+            continue;
+        }
+        match b {
+            ENDED => {}
+            1 => out.jobs = true,
+            b'?' => pending.push(b),
+            _ => {
+                out.jobs = true;
+                out.all_asks = true;
+            }
+        }
+    }
+}
+
 /// The doorbell: a FIFO the scheduler reads, holding a lock on it so one
 /// scheduler runs per HOME. It keeps a writer of its own open, so the FIFO
 /// never reads as closed between rings.
@@ -1775,6 +2145,7 @@ struct Doorbell {
     _write: std::fs::File,
     /// One scheduler per HOME.
     _lock: std::fs::File,
+    pending: Vec<u8>,
 }
 
 impl Doorbell {
@@ -1829,33 +2200,48 @@ impl Doorbell {
             read,
             _write: write,
             _lock: lock,
+            pending: Vec::new(),
         }))
     }
 
-    /// Wait up to `wait` for a ring or a fire's end; whether a ring came.
-    fn wait(&self, wait: Duration) -> bool {
+    /// Wait up to `wait` for a ring, a fire's end, or any kernel watch fd
+    /// in `extra` becoming readable; returns what arrived on the doorbell.
+    fn wait(&mut self, wait: Duration, extra: &[std::os::fd::RawFd]) -> Ringed {
         use std::io::Read;
         use std::os::fd::AsRawFd;
-        let mut poll = libc::pollfd {
-            fd: self.read.as_raw_fd(),
+        let mut fds = [libc::pollfd {
+            fd: -1,
             events: libc::POLLIN,
             revents: 0,
-        };
+        }; 3];
+        fds[0].fd = self.read.as_raw_fd();
+        let count = 1 + extra.len().min(fds.len() - 1);
+        for (i, &fd) in extra.iter().take(fds.len() - 1).enumerate() {
+            fds[i + 1].fd = fd;
+        }
         let ms = wait.as_millis().min(i32::MAX as u128) as libc::c_int;
-        // SAFETY: poll reads and writes the one pollfd it is given.
-        let ready = unsafe { libc::poll(&mut poll, 1, ms) };
-        if ready <= 0 {
-            return false;
+        // SAFETY: poll reads and writes the first `count` entries of `fds`.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, ms) };
+        if ready <= 0 || fds[0].revents & libc::POLLIN == 0 {
+            return Ringed::default();
         }
         let mut buffer = [0u8; 256];
-        let mut rang = false;
+        let mut out = Ringed::default();
+        let mut total = 0usize;
         while let Ok(n @ 1..) = (&self.read).read(&mut buffer) {
-            rang |= buffer[..n].iter().any(|byte| *byte != ENDED);
+            total += n;
+            parse_bell(&mut self.pending, &buffer[..n], &mut out);
             if n < buffer.len() {
                 break;
             }
         }
-        rang
+        // A burst large enough to approach a full pipe could have dropped a
+        // named poke (WouldBlock); fall back to checking every queue once.
+        if total >= 4096 {
+            out.jobs = true;
+            out.all_asks = true;
+        }
+        out
     }
 }
 
@@ -2619,12 +3005,16 @@ mod tests {
                 },
             );
             let mut pid = 0;
+            let empty = std::collections::HashSet::new();
             let new_fired = new.pass(
                 &mut new_fleet,
                 now,
                 instant,
-                false,
-                asks,
+                Targets::Only(&empty),
+                match asks {
+                    true => Targets::All,
+                    false => Targets::Only(&empty),
+                },
                 &ended,
                 &fresh,
                 &mut |name| asking.contains(name),
@@ -2690,7 +3080,16 @@ mod tests {
             let none = std::collections::HashSet::new();
             let mut asked = |_: &str| false;
             schedule.pass(
-                &mut fleet, 0, now, false, false, &none, &names, &mut asked, &mut kept, &mut spawn,
+                &mut fleet,
+                0,
+                now,
+                Targets::Only(&none),
+                Targets::Only(&none),
+                &none,
+                &names,
+                &mut asked,
+                &mut kept,
+                &mut spawn,
             );
             let (mut most, mut all) = (0, 0);
             let mut at = now;
@@ -2702,15 +3101,15 @@ mod tests {
                     &mut fleet,
                     0,
                     at,
-                    false,
-                    false,
+                    Targets::Only(&none),
+                    Targets::Only(&none),
                     &ended,
                     &[],
                     &mut asked,
                     &mut kept,
                     &mut spawn,
                 );
-                schedule.wake(&fleet, LOOK_EVERY, LOOK_EVERY);
+                schedule.wake(&fleet, LOOK_EVERY, None);
                 let wake = VISITED.with(|visited| visited.get());
                 (most, all) = (most.max(wake), all + wake);
             }
@@ -3004,8 +3403,8 @@ mod tests {
             &mut fleet,
             90,
             at,
-            false,
-            false,
+            Targets::Only(&none),
+            Targets::Only(&none),
             &none,
             &[],
             &mut look,
@@ -3025,8 +3424,8 @@ mod tests {
             &mut fleet,
             91,
             later,
-            false,
-            false,
+            Targets::Only(&none),
+            Targets::Only(&none),
             &ended,
             &[],
             &mut look,
@@ -3047,8 +3446,8 @@ mod tests {
             &mut fleet,
             91,
             later,
-            false,
-            true,
+            Targets::Only(&none),
+            Targets::All,
             &none,
             &[],
             &mut look,
@@ -3311,6 +3710,154 @@ mod tests {
             launchd_read(&launchctl, "gui/501", "sonny.scheduler.0a"),
             None
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_cache_skips_read_dir_for_unchanged_settled_queues() {
+        let root = std::env::temp_dir().join(format!("sonny-ask-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let places = Places::under(&root);
+        std::fs::create_dir_all(places.asks("t")).unwrap();
+        std::fs::create_dir_all(places.taking("t")).unwrap();
+        // Wait past the sub-second mtime settling margin so the empty dirs cache.
+        std::thread::sleep(Duration::from_millis(80));
+        let mut cache = AskCache::default();
+        assert!(!cache.asked(&places, "t", false));
+        let initial_reads = cache.reads;
+        assert_eq!(initial_reads, 2);
+        // Repeated checks with no changes perform zero read_dir calls.
+        for _ in 0..10 {
+            assert!(!cache.asked(&places, "t", false));
+        }
+        assert_eq!(cache.reads, initial_reads);
+        // Adding an ask changes the folder's mtime and is seen immediately.
+        let ask = places.asks("t").join("fire.1.1.0");
+        std::fs::write(&ask, "").unwrap();
+        assert!(cache.asked(&places, "t", false));
+        assert!(cache.reads > initial_reads);
+        // Removing it is also seen immediately.
+        std::fs::remove_file(&ask).unwrap();
+        assert!(!cache.asked(&places, "t", true));
+        cache.remove(&places, "t");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doorbell_parses_named_asks_and_ended_bytes_across_chunks() {
+        let mut pending = Vec::new();
+        let mut out = Ringed::default();
+        parse_bell(&mut pending, &[ENDED, b'?', b'f', b'o'], &mut out);
+        assert_eq!(out, Ringed::default());
+        parse_bell(&mut pending, b"o\n\x01?bar\n", &mut out);
+        assert!(out.jobs);
+        assert!(!out.all_asks);
+        assert_eq!(
+            out.asked,
+            ["foo".to_owned(), "bar".to_owned()].into_iter().collect()
+        );
+        // An unknown byte falls back to a full check.
+        let mut fallback = Ringed::default();
+        parse_bell(&mut pending, b"x", &mut fallback);
+        assert!(fallback.jobs && fallback.all_asks);
+    }
+
+    #[test]
+    fn read_job_names_loads_updates_and_removes_only_changed_definitions() {
+        let root = std::env::temp_dir().join(format!("sonny-inc-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let places = Places::under(&root);
+        std::fs::create_dir_all(&places.jobs).unwrap();
+        let job_json = |name: &str, generation: &str| {
+            serde_json::json!({
+                "program": ["/A/sonny", "--trigger-fire", "--name", name, "--bot", name, "--bot-id", "1", "--generation", generation, "--when", "manual", "--store", "/s", "--store-id", "x", "--", "hi"]
+            })
+            .to_string()
+        };
+        std::fs::write(places.job("a"), job_json("a", "g1")).unwrap();
+        std::fs::write(places.job("b"), job_json("b", "g1")).unwrap();
+        let (mut followed, mut kept, mut read) = (HashMap::new(), Kept::default(), Vec::new());
+        assert!(read_jobs(&places, &mut followed, &mut kept, &mut read));
+        assert_eq!(followed.len(), 2);
+
+        // Add "c", update "a", delete "b", plus ignore a dotfile temp name.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(places.job("c"), job_json("c", "g1")).unwrap();
+        std::fs::write(places.job("a"), job_json("a", "g2")).unwrap();
+        std::fs::remove_file(places.job("b")).unwrap();
+        let names = [".c.json.tmp", "c.json", "a.json", "b.json"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        read.clear();
+        assert!(read_job_names(
+            &places,
+            &names,
+            &mut followed,
+            &mut kept,
+            &mut read
+        ));
+        assert_eq!(followed.len(), 2);
+        assert_eq!(followed["a"].generation, "g2");
+        assert!(followed.contains_key("c") && !followed.contains_key("b"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn targeted_watch_and_ask_wakes_visit_only_the_changed_trigger() {
+        let dir = std::env::temp_dir().join(format!("sonny-targeted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let watched_path = dir.join("hit.txt");
+        std::fs::write(&watched_path, "v1").unwrap();
+
+        let mut schedule = Schedule::default();
+        let now = std::time::Instant::now();
+        for i in 0..1_000 {
+            let mut f = followed(false, None, 0);
+            if i == 500 {
+                f.job.watch = Some(watched_path.clone());
+                f.seen = look(&watched_path);
+            }
+            let name = format!("t{i:04}");
+            schedule.followed.insert(name.clone(), f);
+            schedule.file(&name, now);
+        }
+        let mut fleet = Fleet::new();
+        let mut kept = Kept::default();
+        // With kernel watching active (watch_in = None), wake does not clamp to 2s.
+        assert_eq!(schedule.wake(&fleet, LOOK_EVERY, None), LOOK_EVERY);
+        // With unwatched fallback (watch_in = Some(2s)), wake clamps to 2s.
+        assert_eq!(
+            schedule.wake(&fleet, LOOK_EVERY, Some(WATCH_EVERY)),
+            WATCH_EVERY
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&watched_path, "v2\n").unwrap();
+        let only: std::collections::HashSet<String> = ["t0500".to_owned()].into();
+        let empty = std::collections::HashSet::new();
+        let mut started = Vec::new();
+        let mut pid = 0;
+        VISITED.with(|v| v.set(0));
+        schedule.pass(
+            &mut fleet,
+            0,
+            now,
+            Targets::Only(&only),
+            Targets::Only(&empty),
+            &empty,
+            &[],
+            &mut |_| false,
+            &mut kept,
+            &mut |name, _| {
+                started.push(name.to_owned());
+                pid += 1;
+                Ok(Some(pid))
+            },
+        );
+        assert_eq!(started, ["t0500"]);
+        assert!(VISITED.with(|v| v.get()) <= 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
