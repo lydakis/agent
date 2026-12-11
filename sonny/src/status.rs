@@ -48,6 +48,9 @@ pub struct Row {
     /// The agent that made it, when one did.
     pub maker: String,
     pub group: Group,
+    /// The questions it has open, as [`needing`] counts it while it needs
+    /// the person.
+    pub questions: usize,
     /// The workflow run this row is, whose strip stands where an
     /// agent's state does.
     pub run: Option<Box<crate::workflow::view::Live>>,
@@ -691,8 +694,10 @@ fn listing<R: std::borrow::Borrow<Row>>(rows: &[R]) -> Listing<'_> {
     }
 }
 
-/// How many agents each of `/status`'s groups lists, as its head and its
-/// headings count them: the footer shows these same counts.
+/// What each of `/status`'s groups counts, as its head counts it: every
+/// question open of the agents that need the person ([`needing`]), and the
+/// agents of every other group. The footer, **Projects** and the sky show
+/// these same counts; a group's heading counts its rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counts {
     pub needs_you: usize,
@@ -714,6 +719,22 @@ impl Counts {
     }
 }
 
+/// What one agent that needs the person counts for, wherever a count of
+/// what needs them is shown: each question it has open, and one for a
+/// call held for their approval with none open.
+pub fn needing(questions: usize) -> usize {
+    questions.max(1)
+}
+
+/// Each agent of `rows` that needs the person, with the questions its row
+/// has open.
+pub fn open<R: std::borrow::Borrow<Row>>(rows: &[R]) -> HashMap<String, usize> {
+    (rows.iter().map(|row| row.borrow()))
+        .filter(|row| row.group == Group::NeedsYou)
+        .map(|row| (row.bot.clone(), row.questions))
+        .collect()
+}
+
 /// `/status`'s groups in the page's order.
 pub const GROUPS: [Group; 5] = [
     Group::NeedsYou,
@@ -731,7 +752,10 @@ pub fn counts(rows: &[Row]) -> Counts {
 fn tally(listed: &[&Row]) -> Counts {
     let n = |group| listed.iter().filter(|r| r.group == group).count();
     Counts {
-        needs_you: n(Group::NeedsYou),
+        needs_you: (listed.iter())
+            .filter(|r| r.group == Group::NeedsYou)
+            .map(|r| needing(r.questions))
+            .sum(),
         failed: n(Group::Failed),
         working: n(Group::Working),
         idle: n(Group::Idle),
@@ -3014,6 +3038,25 @@ mod tests {
         let alert = background_alert(2).unwrap();
         assert_eq!(alert.said, "2 failed in the background");
         assert_eq!(alert.opens, Some("background"));
+    }
+
+    #[test]
+    fn what_needs_you_counts_every_question_open_and_its_heading_the_agents() {
+        // A lead with two questions open, a task held on an approval alone.
+        let rows = [
+            Row {
+                questions: 2,
+                ..row("lead", "needs you", Group::NeedsYou)
+            },
+            row("deploy", "needs you", Group::NeedsYou),
+            row("halves", "working", Group::Working),
+        ];
+        let card = card("calc", &rows, 80, &[], Details::Quiet, &[]);
+        let text = text(&card);
+        assert_eq!(text[0], "calc · 3 need you · 1 working");
+        assert_eq!(text[2], "Needs you · 2");
+        assert_eq!((counts(&rows).needs_you, counts(&rows).working), (3, 1));
+        assert_eq!((needing(0), needing(1), needing(4)), (1, 1, 4));
     }
 
     #[test]
