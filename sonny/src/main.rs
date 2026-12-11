@@ -2189,14 +2189,15 @@ async fn read_status_of(
         let asking = (view.waiting).map(|waiting| waiting.get(name));
         // Every question it has open; this window's own agent waits on
         // what it shows open here too, its transcript read only so far
-        // back. Its row says the oldest.
+        // back, and where the store's one follow says what waits, on
+        // nothing more. Its row says the oldest.
         let mine: Vec<asks::Ask> = (view.asks.iter())
             .filter(|ask| ask.task.is_none() && name == view.bot)
             .cloned()
             .collect();
         let mut open = match (mine.is_empty(), asking) {
             (false, _) => mine,
-            (true, Some(None)) if name != view.bot => Vec::new(),
+            (true, Some(None)) => Vec::new(),
             (true, Some(Some(asks))) => asks.clone(),
             (true, _) => seen.asks,
         };
@@ -18368,8 +18369,10 @@ impl App {
         };
         let logs = tilde(&format!("{}.companions", self.store().display()));
         let temp_due = (self.temp_read.as_ref()).is_none_or(|(at, _)| at.elapsed() >= TEMP_READ);
-        // What waits on the person, as the footer counts it.
-        let (held, waiting) = self.followed_needs(&scope.glob).unzip();
+        // Who waits on the person, as the footer counts it; the calls held
+        // are listed here, whole, as the window's agents take them from
+        // this read.
+        let waiting = self.followed_needs(&scope.glob).map(|(_, waiting)| waiting);
         tokio::spawn(async move {
             let places = match places_now {
                 Some(now) => now.await,
@@ -18385,7 +18388,7 @@ impl App {
                 details: true,
                 fill: fill.is_some(),
                 readers: Some(&readers),
-                held: held.as_deref(),
+                held: None,
                 waiting: waiting.as_ref(),
             };
             let Some(fill) = fill else {
@@ -33674,6 +33677,12 @@ mod tests {
             ..Default::default()
         };
         tell.send_replace(told(vec![ask("a")]));
+        // A question of its own this window read before, answered since:
+        // that follow, not what it read, says nothing waits.
+        let seen = needs::Seen {
+            asks: vec![ask("old")],
+        };
+        app.asks_seen.insert("calc.lead".into(), (1, seen));
         async fn counted(app: &mut App) -> usize {
             app.counted_at = None;
             app.count_agents().await;
