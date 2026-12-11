@@ -365,10 +365,11 @@ pub fn name_agents(
     let mut lengths: Vec<usize> = set.iter().map(|name| name.len()).collect();
     lengths.sort_unstable_by(|a, b| b.cmp(a));
     lengths.dedup();
-    let mut before = String::new();
+    // What was said before, on this row and those before it: a card of
+    // thousands of rows adds to it, not copies it again for each row.
+    let mut said = String::new();
     let mut out = Vec::new();
     for row in rows {
-        let mut said = before.clone();
         let mut spans = Vec::new();
         let (style, alignment) = (row.style, row.alignment);
         for span in row.spans {
@@ -414,7 +415,8 @@ pub fn name_agents(
             said.push_str(&text);
         }
         // A row's last words may lead to a name the next row starts with.
-        before = format!("{} ", said.trim_end());
+        said.truncate(said.trim_end().len());
+        said.push(' ');
         let mut line = Line::from(spans).style(style);
         line.alignment = alignment;
         out.push(line);
@@ -426,6 +428,10 @@ pub fn name_agents(
 /// on `rows`.
 pub fn agents_on(rows: &[Line<'static>], names: &[(String, String)]) -> Agents {
     let mut links = Agents::new();
+    // Each name's bot, the first listed of a name taking it.
+    let bots: std::collections::HashMap<&str, &str> = (names.iter().rev())
+        .map(|(name, bot)| (name.as_str(), bot.as_str()))
+        .collect();
     for (y, row) in rows.iter().enumerate() {
         let mut column = 0;
         for span in &row.spans {
@@ -436,9 +442,9 @@ pub fn agents_on(rows: &[Line<'static>], names: &[(String, String)]) -> Agents {
             if span.style.fg == Some(Color::Blue)
                 && (!span.style.add_modifier.contains(Modifier::BOLD)
                     || span.style.sub_modifier.contains(Modifier::DIM))
-                && let Some((_, bot)) = names.iter().find(|(name, _)| *name == span.content)
+                && let Some(bot) = bots.get(span.content.as_ref())
             {
-                links.push((y, column as u16, (column + wide) as u16, bot.clone()));
+                links.push((y, column as u16, (column + wide) as u16, (*bot).to_owned()));
             }
             column += wide;
         }

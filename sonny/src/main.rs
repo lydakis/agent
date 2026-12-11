@@ -26149,7 +26149,7 @@ impl App {
     ) {
         let mut unread = HashMap::new();
         let mut open = Vec::new();
-        let shared = (self.other_projects.as_ref()).map(|(open, _)| open.waiting.borrow().clone());
+        let shared = (self.other_projects.as_ref()).map(|(open, _)| open.waiting.borrow());
         for (name, turn) in picker.ended() {
             // Closed, it is done: no question of its is open.
             if closed.contains(name) {
@@ -26172,9 +26172,7 @@ impl App {
                 None => _ = unread.insert(name.to_owned(), turn),
             }
         }
-        for (name, turn) in open {
-            picker.asks(&name, turn);
-        }
+        picker.asks(&open);
         // A part of the list marks what is known; the whole list reads
         // the rest.
         if !read_now {
@@ -26208,21 +26206,25 @@ impl App {
         let Some(told) = &mut self.agents_asked else {
             return;
         };
-        loop {
+        let mut open = Vec::new();
+        let done = loop {
             match told.try_recv() {
                 Ok((name, turn, Some(seen))) => {
-                    if let Some(picker) = &mut self.agents
-                        && !seen.open(false, false).is_empty()
-                    {
-                        picker.asks(&name, turn);
+                    if !seen.open(false, false).is_empty() {
+                        open.push((name, turn));
                     }
                 }
                 Ok((_, _, None)) => {}
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return,
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break false,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break true,
             }
+        };
+        if let Some(picker) = &mut self.agents {
+            picker.asks(&open);
         }
-        self.agents_asked = None;
+        if done {
+            self.agents_asked = None;
+        }
     }
 
     /// Takes the agent picked in `/switch`'s list: it opens in this window.

@@ -417,18 +417,26 @@ impl View {
     /// Each project's holder: the project whose folder is the nearest
     /// one its own folder is inside of. Another lead of a folder holds
     /// nothing and is held by nothing: it is listed in its own section.
+    /// Each folder is looked up among those it is inside of, the
+    /// nearest first, not tried against every project: thousands of
+    /// projects nest in a pass.
     fn holders(&self) -> Vec<Option<usize>> {
-        let projects: Vec<usize> = (0..self.projects.len())
-            .filter(|at| self.projects[*at].is_project())
+        // Of two projects of one folder, the later holds.
+        let by_folder: std::collections::HashMap<&str, usize> = (self.projects.iter().enumerate())
+            .filter(|(_, project)| project.is_project())
+            .map(|(at, project)| (project.folder.as_str(), at))
             .collect();
         (self.projects.iter())
             .map(|project| {
                 if !project.is_project() {
                     return None;
                 }
-                (projects.iter().copied())
-                    .filter(|at| inside(&project.folder, &self.projects[*at].folder))
-                    .max_by_key(|at| self.projects[*at].folder.len())
+                // A folder it is inside of ends where a `/` ends or starts.
+                let folder = project.folder.as_bytes();
+                (1..folder.len())
+                    .rev()
+                    .filter(|&end| folder[end - 1] == b'/' || folder[end] == b'/')
+                    .find_map(|end| by_folder.get(&project.folder[..end]).copied())
             })
             .collect()
     }
@@ -1123,14 +1131,6 @@ impl View {
     }
 }
 
-/// Whether `folder` is inside `other`, not `other` itself.
-fn inside(folder: &str, other: &str) -> bool {
-    !other.is_empty()
-        && folder.len() > other.len()
-        && folder.starts_with(other)
-        && (other.ends_with('/') || folder.as_bytes()[other.len()] == b'/')
-}
-
 /// The columns a project's row takes before its counts.
 fn label_width(project: &Project, depth: usize) -> usize {
     let tail = if project.superlead {
@@ -1477,9 +1477,27 @@ mod tests {
         projects[0].last = 0;
         view.set(projects, NOW);
         assert!(text(&mut view, 70).contains(&" ○ Bookkeeping  superlead".to_owned()));
-        assert!(!inside("/h/booksy", "/h/books"));
-        assert!(inside("/h/books/x", "/h/books"));
-        assert!(!inside("/h/books", "/h/books"));
+    }
+
+    #[test]
+    fn a_project_is_held_by_the_nearest_folder_it_is_inside_of() {
+        let mut view = View::new("books.lead");
+        view.set(
+            vec![
+                project("books.lead", "Books", "/h/books", (0, 0, 0)),
+                project("booksy.lead", "Booksy", "/h/booksy", (0, 0, 0)),
+                project("x.lead", "X", "/h/books/x", (0, 0, 0)),
+                project("again.lead", "Again", "/h/books", (0, 0, 0)),
+                project("root.lead", "Root", "/", (0, 0, 0)),
+                project("deep.lead", "Deep", "/h/books/x/", (0, 0, 0)),
+                project("books.review", "Review", "/h/books/y", (0, 0, 0)),
+            ],
+            NOW,
+        );
+        assert_eq!(
+            view.holders(),
+            [Some(4), Some(4), Some(3), Some(4), None, Some(2), None]
+        );
     }
 
     /// The Rulebook's screen with three pinned: a task that needs the
