@@ -212,21 +212,19 @@ pub struct Activity {
     /// Turns that closed their task.
     resolving: crate::resolved::Own,
     /// Margin calls under way: the note's id and whether it goes.
-    #[serde(with = "super::pairs")]
-    margin_calls: HashMap<(String, String), (String, bool)>,
+    margin_calls: super::BoundedMap<(String, String), (String, bool), CALLS>,
     /// Ask calls under way: what they asked.
-    #[serde(with = "super::pairs")]
-    ask_calls: HashMap<(String, String), crate::asks::Ask>,
+    ask_calls: super::BoundedMap<(String, String), crate::asks::Ask, CALLS>,
     /// Margin and ask calls under way whose arguments the daemon cut
     /// before they say what they are: the tool, its arguments read whole
     /// once the call ends.
-    #[serde(default, with = "super::pairs")]
-    cut_calls: HashMap<(String, String), String>,
+    #[serde(default)]
+    cut_calls: super::BoundedMap<(String, String), String, CALLS>,
     /// Calls told as waiting on the person, so one asked twice is one event.
-    approvals: HashSet<(String, String)>,
+    approvals: super::BoundedSet<(String, String), CALLS>,
 }
 
-/// The most calls of each kind kept under way: past it they are let go.
+/// The most calls of each kind kept under way: past it the oldest are let go.
 const CALLS: usize = 4096;
 
 impl Activity {
@@ -238,11 +236,23 @@ impl Activity {
             queued: HashSet::new(),
             briefs: HashMap::new(),
             resolving: Default::default(),
-            margin_calls: HashMap::new(),
-            ask_calls: HashMap::new(),
-            cut_calls: HashMap::new(),
-            approvals: HashSet::new(),
+            margin_calls: super::BoundedMap::new(),
+            ask_calls: super::BoundedMap::new(),
+            cut_calls: super::BoundedMap::new(),
+            approvals: super::BoundedSet::new(),
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.asked.is_empty()
+            && self.steers.is_empty()
+            && self.queued.is_empty()
+            && self.briefs.is_empty()
+            && self.resolving.is_empty()
+            && self.margin_calls.is_empty()
+            && self.ask_calls.is_empty()
+            && self.cut_calls.is_empty()
+            && self.approvals.is_empty()
     }
 
     /// What a lookout before this one kept for `lead`, taken up as its own.
@@ -400,9 +410,6 @@ impl Activity {
                 let key = (task.to_owned(), call.to_owned());
                 match crate::margin::called(data) {
                     Some(called) => {
-                        if self.margin_calls.len() >= CALLS {
-                            self.margin_calls.clear();
-                        }
                         self.margin_calls.insert(key, called);
                     }
                     None => self.cut(data, key),
@@ -418,9 +425,6 @@ impl Activity {
                     .and_then(|arguments| crate::asks::call("", &arguments));
                 match asked {
                     Some(asked) => {
-                        if self.ask_calls.len() >= CALLS {
-                            self.ask_calls.clear();
-                        }
                         self.ask_calls.insert(key, asked);
                     }
                     None => self.cut(data, key),
@@ -604,17 +608,11 @@ impl Activity {
         if data["arguments_truncated"] != true {
             return;
         }
-        if self.cut_calls.len() >= CALLS {
-            self.cut_calls.clear();
-        }
         self.cut_calls.insert(key, name.to_owned());
     }
 
     /// Whether a call waiting on the person is told now: once a turn.
     fn approval(&mut self, task: &str, call: &str) -> bool {
-        if self.approvals.len() >= CALLS {
-            self.approvals.clear();
-        }
         self.approvals.insert((task.to_owned(), call.to_owned()))
     }
 }
@@ -1866,5 +1864,95 @@ mod tests {
             Some("calc.docs replied, completed, closed itself")
         );
         assert_eq!(made.fields["done"], true);
+    }
+
+    #[test]
+    fn bounded_calls_evict_oldest_past_cap_without_wiping_active() {
+        let mut activity = Activity::new("calc.lead");
+        // Insert CALLS + 10 margin calls: oldest 10 are evicted, active ones remain.
+        for n in 0..(CALLS + 10) {
+            let call = json!({
+                "name": crate::margin::TOOL,
+                "call_id": format!("m-{n}"),
+                "arguments": format!(r#"{{"id":"note-{n}","text":"hi"}}"#),
+            });
+            activity.event(&ev("calc.docs", 1, "tool_started", call), None, n as i64);
+        }
+        assert_eq!(activity.margin_calls.len(), CALLS);
+        // Oldest entry (m-0) was evicted, while entry m-10 and newest entry survive.
+        let evicted = activity.event(
+            &ev("calc.docs", 1, "tool_completed", json!({"call_id": "m-0"})),
+            None,
+            (CALLS + 11) as i64,
+        );
+        assert!(evicted.is_empty());
+        for kept in [10, CALLS - 1, CALLS + 9] {
+            let out = activity.event(
+                &ev(
+                    "calc.docs",
+                    1,
+                    "tool_completed",
+                    json!({"call_id": format!("m-{kept}")}),
+                ),
+                None,
+                (CALLS + 20 + kept) as i64,
+            );
+            assert_eq!(out.len(), 1, "expected margin event for m-{kept}");
+        }
+
+        // Approvals past CALLS evict oldest without wiping recent dedup entries.
+        for n in 0..(CALLS + 5) {
+            assert!(activity.approval("calc.docs", &format!("a-{n}")));
+        }
+        assert_eq!(activity.approvals.len(), CALLS);
+        assert!(!activity.approval("calc.docs", &format!("a-{}", CALLS + 4)));
+        assert!(!activity.approval("calc.docs", "a-5"));
+        // Evicted oldest can be inserted again.
+        assert!(activity.approval("calc.docs", "a-0"));
+
+        // Reusing a key after remove never causes a stale queue entry to evict it later.
+        let mut reused = Activity::new("calc.lead");
+        let start = |id: &str| {
+            ev(
+                "calc.docs",
+                1,
+                "tool_started",
+                json!({
+                    "name": crate::margin::TOOL,
+                    "call_id": id,
+                    "arguments": r#"{"id":"n","text":"hi"}"#,
+                }),
+            )
+        };
+        reused.event(&start("reused"), None, 1);
+        reused.event(
+            &ev(
+                "calc.docs",
+                1,
+                "tool_completed",
+                json!({"call_id": "reused"}),
+            ),
+            None,
+            2,
+        );
+        reused.event(&start("reused"), None, 3);
+        for n in 0..(CALLS - 1) {
+            reused.event(&start(&format!("other-{n}")), None, (4 + n) as i64);
+        }
+        let out = reused.event(
+            &ev(
+                "calc.docs",
+                1,
+                "tool_completed",
+                json!({"call_id": "reused"}),
+            ),
+            None,
+            (CALLS + 10) as i64,
+        );
+        assert_eq!(
+            out.len(),
+            1,
+            "reinserted key must not be prematurely evicted"
+        );
     }
 }

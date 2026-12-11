@@ -88,6 +88,10 @@ impl Own {
     pub fn ended(&mut self, bot: &str, turn: i64) -> bool {
         self.turns.remove(&(bot.to_owned(), turn))
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty() && self.turns.is_empty()
+    }
 }
 
 #[cfg(test)]

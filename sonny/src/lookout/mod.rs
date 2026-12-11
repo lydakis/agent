@@ -25,7 +25,7 @@ pub(crate) mod subs;
 use agent_client::Client;
 use agent_client::watch;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -821,11 +821,12 @@ async fn serve(settings: Settings) -> Result<(), String> {
         replay_over: false,
         cursor: None,
         saved: None,
+        saved_steady: None,
         changed: false,
         restored: HashMap::new(),
         restored_bounces: None,
-        senders: HashMap::new(),
-        askers: HashMap::new(),
+        senders: BoundedMap::new(),
+        askers: BoundedMap::new(),
         resume,
         read: None,
         replay,
@@ -833,6 +834,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
         in_flight: HashMap::new(),
         bouncing: HashMap::new(),
         watchers: HashMap::new(),
+        source_watchers: HashMap::new(),
         rewriting: HashSet::new(),
         early: Vec::new(),
         agents_kept: Some(activity::Kept::read(&beside(&settings.store, ".sources"))),
@@ -846,6 +848,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
         tokio::spawn(async move {
             term.recv().await;
             sources::stop();
+            held::flush(Some(Duration::from_secs(2)));
             std::process::exit(0);
         });
     }
@@ -865,6 +868,7 @@ async fn serve(settings: Settings) -> Result<(), String> {
             if let Some(kept) = &mut service.agents_kept {
                 kept.flush(true);
             }
+            held::flush(Some(Duration::from_secs(5)));
             say(json!({"event": "daemon_gone"}));
             return Ok(());
         }
@@ -1067,6 +1071,9 @@ struct Service {
     cursor: Option<i64>,
     /// What was saved there last, its subscribers' own marks too.
     saved: Option<String>,
+    /// Steady-state `(cursor, replay)` saved when no subscriber had a mark past
+    /// `cursor`, so idle ticks skip formatting `text`.
+    saved_steady: Option<(i64, i64)>,
     /// What the checkpoint holds changed since it was last saved: an event
     /// was handled, a read ended, or the stream started again.
     changed: bool,
@@ -1081,9 +1088,9 @@ struct Service {
     kept: HashMap<String, i64>,
     /// The agents whose messages started or joined each turn, by bot and
     /// turn, for whom a turn that fails is a note (`bounced`).
-    senders: HashMap<(String, i64), Vec<Sender>>,
+    senders: BoundedMap<(String, i64), Vec<Sender>, TRACKED>,
     /// Who asked for each turn whose senders wait on its end.
-    askers: HashMap<(String, i64), Asked>,
+    askers: BoundedMap<(String, i64), Asked, TRACKED>,
     /// Bounces under way, by agent, turn and who is told: held so a restart
     /// or a reconnect before the daemon takes the note replays the turn and
     /// tells it again, not never.
@@ -1107,6 +1114,9 @@ struct Service {
     /// Which lookouts hear each bot's events, by bot: its own, and those
     /// that watch it.
     watchers: HashMap<String, Vec<String>>,
+    /// Which lookouts subscribe to each source, by source name (all-topic
+    /// subscriptions and per-topic subscriptions).
+    source_watchers: HashMap<String, SourceWatchers>,
     /// The `follows` and `commons` calls under way, by bot, turn and
     /// ID, whose end means the files the lookout reads changed.
     rewriting: HashSet<(String, i64, String)>,
@@ -1118,6 +1128,63 @@ struct Service {
     /// What the lookouts heard of agents lately, kept by the agent source
     /// to test a follow on; none keeps nothing.
     agents_kept: Option<activity::Kept>,
+}
+
+/// Which lookouts subscribe to one source: those subscribed to every topic of
+/// the source, and those subscribed to a specific topic.
+#[derive(Default)]
+struct SourceWatchers {
+    all: Vec<String>,
+    by_topic: HashMap<String, Vec<String>>,
+}
+
+fn index_sources(
+    source_watchers: &mut HashMap<String, SourceWatchers>,
+    name: &str,
+    subs: &[subs::Sub],
+) {
+    for sub in subs {
+        for named in &sub.sources {
+            let (source, topic) = sources::named(named);
+            let entry = source_watchers.entry(source.to_owned()).or_default();
+            let list = match topic {
+                Some(topic) => entry.by_topic.entry(topic.to_owned()).or_default(),
+                None => &mut entry.all,
+            };
+            if !list.iter().any(|watcher| watcher == name) {
+                list.push(name.to_owned());
+            }
+        }
+    }
+}
+
+fn unindex_sources(
+    source_watchers: &mut HashMap<String, SourceWatchers>,
+    name: &str,
+    subs: &[subs::Sub],
+) {
+    for sub in subs {
+        for named in &sub.sources {
+            let (source, topic) = sources::named(named);
+            let Some(entry) = source_watchers.get_mut(source) else {
+                continue;
+            };
+            match topic {
+                Some(topic) => {
+                    if let Some(list) = entry.by_topic.get_mut(topic) {
+                        list.retain(|watcher| watcher != name);
+                        if list.is_empty() {
+                            entry.by_topic.remove(topic);
+                        }
+                    }
+                }
+                None => entry.all.retain(|watcher| watcher != name),
+            }
+            if entry.all.is_empty() && entry.by_topic.is_empty() {
+                source_watchers.remove(source);
+            }
+        }
+    }
 }
 
 /// Who made whom among the bots the daemon lists, kept as the listing
@@ -1520,8 +1587,9 @@ impl Service {
                             self.made.remove(name, had);
                         }
                         if let Some(lookout) = self.lookouts.remove(name) {
+                            self.unindex(name, &lookout.watched);
+                            unindex_sources(&mut self.source_watchers, name, &lookout.subs);
                             lookout.unheld();
-                            self.index();
                         }
                         // Only as news: what the replay shows from before the
                         // lookout last watched it saw then.
@@ -1600,7 +1668,7 @@ impl Service {
                             // left off was told then, and is not again.
                             lookout.due.clear();
                             if self.resume.is_none() {
-                                lookout.activity.queued.clear();
+                                Arc::make_mut(&mut lookout.activity).queued.clear();
                             }
                         }
                         if event["event"] == "follow_live" {
@@ -1613,6 +1681,7 @@ impl Service {
                 }
                 Some(key) = bounce_taken.recv() => {
                     self.bouncing.remove(&key);
+                    touched = Some(Vec::new());
                 }
                 // What sources say is read whether or not the stream is
                 // live yet, so no source waits on a replay to say more or
@@ -1620,10 +1689,13 @@ impl Service {
                 // lookout keeps waiting (`sonny.lookout_waiting`, 0 for no
                 // limit), past which sources wait on the channel again.
                 Some(said) = from_sources.recv(), if self.reads_sources() => {
-                    match self.live {
+                    touched = Some(match self.live {
                         true => self.said(said),
-                        false => self.early.push(said),
-                    }
+                        false => {
+                            self.early.push(said);
+                            Vec::new()
+                        }
+                    });
                 }
                 Some((lead, id, started, pending, read)) = results.recv() => {
                     self.changed = true;
@@ -1866,11 +1938,6 @@ impl Service {
                     self.senders.remove(&(bot.to_owned(), message));
                     self.askers.remove(&(bot.to_owned(), message));
                 }
-                // Bounded: turns whose end was never seen are let go.
-                if self.senders.len() >= TRACKED || self.askers.len() >= TRACKED {
-                    self.senders.clear();
-                    self.askers.clear();
-                }
                 // The message that starts a turn names who asked for it.
                 if kind != "steered" {
                     let text = |value: &Value| value.as_str().map(str::to_owned);
@@ -1883,7 +1950,7 @@ impl Service {
                 let Some(from) = data["from"]["bot"].as_str().filter(|from| *from != bot) else {
                     return Vec::new();
                 };
-                let senders = self.senders.entry((bot.to_owned(), turn)).or_default();
+                let senders = self.senders.get_or_insert_default((bot.to_owned(), turn));
                 if !senders.iter().any(|(known, _)| known == from) {
                     senders.push((from.to_owned(), data["from"]["bot_id"].as_i64()));
                 }
@@ -1972,19 +2039,22 @@ impl Service {
         }
     }
 
-    /// Which lookouts hear each bot: those that watch it.
+    /// Which lookouts hear each bot and each source.
     fn index(&mut self) {
         let mut watchers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut source_watchers: HashMap<String, SourceWatchers> = HashMap::new();
         for (name, lookout) in &self.lookouts {
             for bot in &lookout.watched {
                 watchers.entry(bot.clone()).or_default().push(name.clone());
             }
+            index_sources(&mut source_watchers, name, &lookout.subs);
         }
         self.watchers = watchers;
+        self.source_watchers = source_watchers;
     }
 
-    /// One lookout added to the index, the bots it watches, without going
-    /// through every other lookout again.
+    /// One lookout added to the index, the bots and sources it watches, without
+    /// going through every other lookout again.
     fn index_lookout(&mut self, name: &str) {
         let Some(lookout) = self.lookouts.get(name) else {
             return;
@@ -1995,6 +2065,46 @@ impl Service {
                 watchers.push(name.to_owned());
             }
         }
+        index_sources(&mut self.source_watchers, name, &lookout.subs);
+    }
+
+    /// Which lookouts subscribe to `event`'s source (and topic, unless
+    /// `event.lookout` carries a source-wide status change).
+    fn source_hearing(&self, event: &sources::Event) -> Vec<String> {
+        let Some(watchers) = self.source_watchers.get(&event.source) else {
+            return Vec::new();
+        };
+        if !event.lookout {
+            let by_topic = event
+                .topic
+                .as_deref()
+                .and_then(|topic| watchers.by_topic.get(topic));
+            return match (watchers.all.is_empty(), by_topic) {
+                (true, None) => Vec::new(),
+                (true, Some(names)) => names.clone(),
+                (false, None) => watchers.all.clone(),
+                (false, Some(names)) => {
+                    let mut seen: HashSet<&str> = watchers.all.iter().map(String::as_str).collect();
+                    let mut hear = watchers.all.clone();
+                    for name in names {
+                        if seen.insert(name.as_str()) {
+                            hear.push(name.clone());
+                        }
+                    }
+                    hear
+                }
+            };
+        }
+        let mut seen: HashSet<&str> = watchers.all.iter().map(String::as_str).collect();
+        let mut hear = watchers.all.clone();
+        for names in watchers.by_topic.values() {
+            for name in names {
+                if seen.insert(name.as_str()) {
+                    hear.push(name.clone());
+                }
+            }
+        }
+        hear
     }
 
     /// Which lookouts hear one bot, after it was made or deleted.
@@ -2156,6 +2266,7 @@ impl Service {
                 // for it, so subscribing again does not bring it back.
                 if let Some(lookout) = self.lookouts.remove(name) {
                     self.unindex(name, &lookout.watched);
+                    unindex_sources(&mut self.source_watchers, name, &lookout.subs);
                     lookout.unheld();
                 }
                 continue;
@@ -2168,6 +2279,7 @@ impl Service {
                 continue;
             }
             let before = lookout.watched.clone();
+            unindex_sources(&mut self.source_watchers, name, &lookout.subs);
             lookout.resubscribed(subs);
             lookout.roots(&self.records, &self.made);
             lookout.rehear();
@@ -2318,16 +2430,23 @@ impl Service {
         }
     }
 
-    /// What a source said: an event each lookout holds if it hears it, or
-    /// a question answered once what every lookout holds is on disk. What
-    /// lookouts hold is written now for it, not on the next tick, so a
-    /// source that waits on the answer waits no longer than the writes.
-    fn said(&mut self, said: sources::Said) {
+    /// What a source said: an event each lookout subscribed to its source holds
+    /// if it hears it, or a question answered once what every lookout holds is
+    /// on disk. What lookouts hold is written now for it, not on the next tick,
+    /// so a source that waits on the answer waits no longer than the writes.
+    /// Returns the lookouts whose waiting events changed.
+    fn said(&mut self, said: sources::Said) -> Vec<String> {
         match said {
             sources::Said::Event(event) => {
-                for lookout in self.lookouts.values_mut() {
-                    lookout.heard_from(&event);
+                let mut heard = Vec::new();
+                for name in self.source_hearing(&event) {
+                    if let Some(lookout) = self.lookouts.get_mut(&name)
+                        && lookout.heard_from(&event)
+                    {
+                        heard.push(name);
+                    }
                 }
+                heard
             }
             sources::Said::Kept(kept) => {
                 for lookout in self.lookouts.values_mut() {
@@ -2336,6 +2455,7 @@ impl Service {
                 held::then(self.store.clone(), move |written| {
                     let _ = kept.send(written);
                 });
+                Vec::new()
             }
         }
     }
@@ -2355,6 +2475,8 @@ impl Service {
         if (self.lookouts.get(lead)).is_some_and(|had| replaced(&had.record, record))
             && let Some(had) = self.lookouts.remove(lead)
         {
+            self.unindex(lead, &had.watched);
+            unindex_sources(&mut self.source_watchers, lead, &had.subs);
             had.unheld();
         }
         if self.lookouts.contains_key(lead) {
@@ -2380,7 +2502,7 @@ impl Service {
         if let Some(seat) =
             (self.restored.remove(lead)).filter(|seat| seat.bot_id == lookout.lead_id)
         {
-            lookout.activity = seat.activity.seated(lead);
+            lookout.activity = Arc::new(Arc::unwrap_or_clone(seat.activity).seated(lead));
             lookout.cut_short = seat.reads;
         }
         lookout.counts = subs::counts(&self.store, lead);
@@ -2399,7 +2521,8 @@ impl Service {
         let Some(lead) = record["name"].as_str() else {
             return;
         };
-        let fresh = !self.lookouts.contains_key(lead);
+        let fresh = !self.lookouts.contains_key(lead)
+            || (self.lookouts.get(lead)).is_some_and(|had| replaced(&had.record, record));
         if !self.place(record) {
             return;
         }
@@ -2566,6 +2689,9 @@ impl Service {
     /// The newest event seen live, kept beside the store for the next
     /// lookout, written whole and moved in.
     fn save_cursor(&mut self) {
+        if self.cursor.is_none() {
+            return;
+        }
         let Some(cursor) = self.floor() else {
             return;
         };
@@ -2576,7 +2702,11 @@ impl Service {
             .filter_map(|(name, lookout)| Some((name, lookout.mark(self.cursor)?)))
             .filter(|(_, mark)| *mark > cursor)
             .collect();
+        if !self.changed && told.is_empty() && self.saved_steady == Some((cursor, replay)) {
+            return;
+        }
         told.sort_unstable();
+        let steady = told.is_empty().then_some((cursor, replay));
         let mut text = format!("{cursor} {replay}\n");
         for (name, mark) in told {
             text.push_str(&format!("{mark} {name}\n"));
@@ -2597,6 +2727,7 @@ impl Service {
         let path = cursor_path(&self.store);
         let partial = path.with_extension(format!("cursor.{}.partial", std::process::id()));
         self.saved = Some(text.clone());
+        self.saved_steady = steady;
         // Only the newest waits for a slow disk: each holds what the
         // lookout held then, written over by the next.
         held::then_newest(self.store.clone(), path.clone(), move |written| {
@@ -2615,6 +2746,7 @@ impl Service {
     /// `offset`.
     fn checkpoint(&self, offset: i64) -> Checkpoint {
         let lookouts = (self.lookouts.iter())
+            .filter(|(_, lookout)| !lookout.activity.is_empty() || lookout.untold())
             .map(|(name, lookout)| {
                 let mut reads: Vec<activity::Pending> = (lookout.reading.iter())
                     .map(|(_, pending)| pending)
@@ -2625,7 +2757,7 @@ impl Service {
                 reads.sort_by_key(|pending| pending.order);
                 let seat = Seat {
                     bot_id: lookout.lead_id,
-                    activity: lookout.activity.clone(),
+                    activity: Arc::clone(&lookout.activity),
                     reads,
                 };
                 (name.clone(), seat)
@@ -2700,10 +2832,8 @@ struct Checkpoint {
     bounces: Option<i64>,
     #[serde(with = "pairs")]
     in_flight: HashMap<(String, i64), i64>,
-    #[serde(with = "pairs")]
-    senders: HashMap<(String, i64), Vec<Sender>>,
-    #[serde(with = "pairs")]
-    askers: HashMap<(String, i64), Asked>,
+    senders: BoundedMap<(String, i64), Vec<Sender>, TRACKED>,
+    askers: BoundedMap<(String, i64), Asked, TRACKED>,
     /// By subscriber name.
     lookouts: HashMap<String, Seat>,
 }
@@ -2713,9 +2843,216 @@ struct Checkpoint {
 struct Seat {
     /// Its bot's ID: what was held for another bot of the name is no one's.
     bot_id: Option<i64>,
-    activity: activity::Activity,
+    #[serde(with = "shared")]
+    activity: Arc<activity::Activity>,
     /// The reads it owed, under way, cut short or not begun, oldest first.
     reads: Vec<activity::Pending>,
+}
+
+mod shared {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer, T: Serialize>(
+        value: &Arc<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        (**value).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Arc<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        T::deserialize(deserializer).map(Arc::new)
+    }
+}
+
+/// A map capped at `CAP` entries: inserting past `CAP` evicts only the oldest
+/// live entry instead of wiping the whole map. Serializes identically to
+/// `pairs` (a JSON list of `[key, value]` pairs).
+#[derive(Clone, Debug)]
+pub(super) struct BoundedMap<K, V, const CAP: usize> {
+    map: HashMap<K, (u64, V)>,
+    order: VecDeque<(u64, K)>,
+    next: u64,
+}
+
+impl<K, V, const CAP: usize> Default for BoundedMap<K, V, CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V, const CAP: usize> BoundedMap<K, V, CAP> {
+    pub(super) fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            next: 0,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V, const CAP: usize> BoundedMap<K, V, CAP> {
+    pub(super) fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn evict_for_one(&mut self) {
+        while self.map.len() >= CAP {
+            let Some((seq, old)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&old).is_some_and(|(cur, _)| *cur == seq) {
+                self.map.remove(&old);
+            }
+        }
+    }
+
+    pub(super) fn insert(&mut self, key: K, value: V) {
+        if let Some((_, had)) = self.map.get_mut(&key) {
+            *had = value;
+            return;
+        }
+        self.evict_for_one();
+        let seq = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.order.push_back((seq, key.clone()));
+        self.map.insert(key, (seq, value));
+        if self.order.len() >= CAP * 2 {
+            self.order
+                .retain(|(s, k)| self.map.get(k).is_some_and(|(cur, _)| cur == s));
+        }
+    }
+
+    pub(super) fn get_or_insert_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        if !self.map.contains_key(&key) {
+            self.insert(key.clone(), V::default());
+        }
+        &mut self.map.get_mut(&key).expect("just inserted").1
+    }
+
+    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
+        let out = self.map.remove(key).map(|(_, value)| value);
+        if self.map.is_empty() {
+            self.order.clear();
+        }
+        out
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        let before = self.map.len();
+        self.map.retain(|key, (_, value)| keep(key, value));
+        if self.map.is_empty() {
+            self.order.clear();
+        } else if self.map.len() < before {
+            self.order
+                .retain(|(s, k)| self.map.get(k).is_some_and(|(cur, _)| cur == s));
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V, const CAP: usize> std::ops::Index<&K> for BoundedMap<K, V, CAP> {
+    type Output = V;
+
+    fn index(&self, key: &K) -> &V {
+        &self.map[key].1
+    }
+}
+
+impl<K: serde::Serialize, V: serde::Serialize, const CAP: usize> serde::Serialize
+    for BoundedMap<K, V, CAP>
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.map.iter().map(|(key, (_, value))| (key, value)))
+    }
+}
+
+impl<'de, K, V, const CAP: usize> serde::Deserialize<'de> for BoundedMap<K, V, CAP>
+where
+    K: serde::Deserialize<'de> + Eq + std::hash::Hash + Clone,
+    V: serde::Deserialize<'de>,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut out = Self::new();
+        for (key, value) in Vec::<(K, V)>::deserialize(deserializer)? {
+            out.insert(key, value);
+        }
+        Ok(out)
+    }
+}
+
+/// A set capped at `CAP` entries with FIFO eviction of the oldest live entry.
+/// Serializes identically to `HashSet<K>`.
+#[derive(Clone, Debug)]
+pub(super) struct BoundedSet<K, const CAP: usize>(BoundedMap<K, (), CAP>);
+
+impl<K, const CAP: usize> Default for BoundedSet<K, CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, const CAP: usize> BoundedSet<K, CAP> {
+    pub(super) fn new() -> Self {
+        Self(BoundedMap::new())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, const CAP: usize> BoundedSet<K, CAP> {
+    pub(super) fn insert(&mut self, key: K) -> bool {
+        if self.0.contains_key(&key) {
+            return false;
+        }
+        self.0.insert(key, ());
+        true
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.0.retain(|key, _| keep(key));
+    }
+}
+
+impl<K: serde::Serialize, const CAP: usize> serde::Serialize for BoundedSet<K, CAP> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.map.keys())
+    }
+}
+
+impl<'de, K, const CAP: usize> serde::Deserialize<'de> for BoundedSet<K, CAP>
+where
+    K: serde::Deserialize<'de> + Eq + std::hash::Hash + Clone,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut out = Self::new();
+        for key in Vec::<K>::deserialize(deserializer)? {
+            out.insert(key);
+        }
+        Ok(out)
+    }
 }
 
 /// A map whose keys are not strings, as JSON holds one: a list of pairs.
@@ -2940,18 +3277,7 @@ pub(crate) async fn listed(client: &Client) -> (Vec<Value>, bool) {
 }
 
 fn append(path: &std::path::Path, line: &Value) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    // Owner-only when new, as the store it sits beside: it carries what
-    // bots said.
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-    {
-        let _ = writeln!(file, "{line}");
-    }
+    held::append(path.to_path_buf(), line.clone());
 }
 
 struct Lookout {
@@ -2968,7 +3294,7 @@ struct Lookout {
     /// kept on disk follow have begun, so those may go.
     replay_over: bool,
     /// The agent source, for the tasks it watches.
-    activity: activity::Activity,
+    activity: Arc<activity::Activity>,
     /// The subscriber's own tasks: every bot it or one of them made.
     lineage: HashSet<String>,
     /// What the lookout watches for it.
@@ -3070,9 +3396,9 @@ struct Lookout {
     /// `sourced_subs`.
     sourced_sources: Vec<String>,
     /// For each subscription with a `quiet`, by its identity: when it last
-    /// heard anything, its subscriber's own words too, and whether a note
-    /// has said it went quiet since.
-    quiet: HashMap<String, (Instant, bool)>,
+    /// heard anything, its subscriber's own words too, whether a note
+    /// has said it went quiet since, and its parsed quiet span.
+    quiet: HashMap<String, (Instant, bool, Duration)>,
     log: Option<PathBuf>,
 }
 
@@ -3085,7 +3411,7 @@ impl Lookout {
             lead_id: None,
             live: false,
             replay_over: false,
-            activity: activity::Activity::new(lead),
+            activity: Arc::new(activity::Activity::new(lead)),
             lineage: [lead.to_owned()].into(),
             subs: Vec::new(),
             others: HashMap::new(),
@@ -3193,7 +3519,7 @@ impl Lookout {
                         made.remove(bot);
                     }
                 }
-                self.activity.gone(bot);
+                Arc::make_mut(&mut self.activity).gone(bot);
             }
             _ => {}
         }
@@ -3424,16 +3750,21 @@ impl Lookout {
         // Only what it watches is kept: a task made is watched from its
         // `created`, one deleted until its `deleted`.
         if event["event"] == "deleted" {
-            self.activity.gone(bot);
+            Arc::make_mut(&mut self.activity).gone(bot);
             return;
         }
         let order = event["cursor"].as_i64().unwrap_or(0);
         let made = match self.watched.contains(bot) {
-            true => self.activity.event(event, maker, order),
+            true => Arc::make_mut(&mut self.activity).event(event, maker, order),
             false if above.is_empty() => return,
             false => {
                 let watched = &self.watched;
-                (self.activity).below(event, above, |bot| watched.contains(bot), order)
+                Arc::make_mut(&mut self.activity).below(
+                    event,
+                    above,
+                    |bot| watched.contains(bot),
+                    order,
+                )
             }
         };
         if !self.live {
@@ -3496,13 +3827,12 @@ impl Lookout {
             return;
         }
         let id = self.lead_id;
-        let heard: Vec<String> = (self.hearers(event).into_iter())
-            .filter(|sub| sub.quiet_span().is_some())
-            .map(|sub| sub.identity(id))
+        let heard: Vec<(String, Duration)> = (self.hearers(event).into_iter())
+            .filter_map(|sub| Some((sub.identity(id), sub.quiet_span()?)))
             .collect();
         let now = Instant::now();
-        for identity in heard {
-            self.quiet.insert(identity, (now, false));
+        for (identity, span) in heard {
+            self.quiet.insert(identity, (now, false, span));
         }
     }
 
@@ -3511,7 +3841,11 @@ impl Lookout {
     /// subscriber, once, as its steer would any event, with what it is
     /// `about`.
     fn quiet_check(&mut self, now: Instant) {
-        if self.quiet.is_empty() {
+        if !self
+            .quiet
+            .values()
+            .any(|&(at, told, span)| !told && now >= at + span)
+        {
             return;
         }
         let id = self.lead_id;
@@ -3521,10 +3855,10 @@ impl Lookout {
                 continue;
             };
             let identity = sub.identity(id);
-            let Some((at, told)) = self.quiet.get(&identity) else {
+            let Some(&(at, told, _)) = self.quiet.get(&identity) else {
                 continue;
             };
-            if *told || now < *at + span {
+            if told || now < at + span {
                 continue;
             }
             let quiet = sub.quiet.clone().unwrap_or_default();
@@ -3630,15 +3964,21 @@ impl Lookout {
     }
 
     /// A source's event, held for the next note when a subscription
-    /// hears that source.
-    fn heard_from(&mut self, event: &sources::Event) {
-        self.hear(event.clone(), 0);
+    /// hears that source: whether it was kept.
+    fn heard_from(&mut self, event: &sources::Event) -> bool {
+        self.not_quiet(event);
+        let subs = self.hearing(event);
+        if subs.is_empty() || self.holds(event) {
+            return false;
+        }
+        self.hear_checked(event.clone(), subs, 0);
+        true
     }
 
     /// An event held for the next note when a subscription hears it, at
     /// `order` in the stream for the agent source's: after what its task
     /// said before.
-    fn hear(&mut self, mut event: sources::Event, order: i64) {
+    fn hear(&mut self, event: sources::Event, order: i64) {
         if event.source == activity::SOURCE && !event.lookout {
             self.sampled.push(event.clone());
         }
@@ -3647,6 +3987,10 @@ impl Lookout {
         if subs.is_empty() || self.holds(&event) {
             return;
         }
+        self.hear_checked(event, subs, order);
+    }
+
+    fn hear_checked(&mut self, mut event: sources::Event, subs: Vec<String>, order: i64) {
         self.annotate(&mut event, &subs);
         // What a subscription that hears it marks as a steer is one, as if
         // its source had.
@@ -4036,14 +4380,14 @@ impl Lookout {
     /// did; one gone no longer does.
     fn watch_quiet(&mut self) {
         let id = self.lead_id;
-        let watched: Vec<String> = (self.subs.iter())
-            .filter(|sub| sub.quiet_span().is_some())
-            .map(|sub| sub.identity(id))
+        let watched: Vec<(String, Duration)> = (self.subs.iter())
+            .filter_map(|sub| Some((sub.identity(id), sub.quiet_span()?)))
             .collect();
-        self.quiet.retain(|identity, _| watched.contains(identity));
+        self.quiet
+            .retain(|identity, _| watched.iter().any(|(id, _)| id == identity));
         let now = Instant::now();
-        for identity in watched {
-            self.quiet.entry(identity).or_insert((now, false));
+        for (identity, span) in watched {
+            self.quiet.entry(identity).or_insert((now, false, span));
         }
     }
 
@@ -4479,11 +4823,13 @@ mod held {
         }
     }
 
-    /// What waits for the writer: each file's newest body, and what to call
-    /// once they are written, with the store each asks about.
+    /// What waits for the writer: each file's newest body, lines to append
+    /// to logs, and what to call once they are written, with the store each
+    /// asks about.
     #[derive(Default)]
     struct Mailbox {
         writes: HashMap<PathBuf, Body>,
+        appends: Vec<(PathBuf, serde_json::Value)>,
         done: Vec<(PathBuf, Then)>,
         /// What to call once the writes before it are done, only the newest
         /// for each key: by key, with its store.
@@ -4501,11 +4847,13 @@ mod held {
                 loop {
                     let Mailbox {
                         writes,
+                        appends,
                         done,
                         newest,
                     } = {
                         let mut waiting = mailbox.lock().unwrap_or_else(|e| e.into_inner());
                         while waiting.writes.is_empty()
+                            && waiting.appends.is_empty()
                             && waiting.done.is_empty()
                             && waiting.newest.is_empty()
                         {
@@ -4523,6 +4871,34 @@ mod held {
                     for (path, body) in writes {
                         if !lands(&path, body.as_deref()) {
                             failed.insert(path, body);
+                        }
+                    }
+                    if !appends.is_empty() {
+                        let mut batched: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+                        for (path, line) in appends {
+                            let buf = match batched.iter_mut().find(|(had, _)| *had == path) {
+                                Some((_, buf)) => buf,
+                                None => {
+                                    batched.push((path, Vec::new()));
+                                    &mut batched.last_mut().expect("pushed").1
+                                }
+                            };
+                            let _ = serde_json::to_writer(&mut *buf, &line);
+                            buf.push(b'\n');
+                        }
+                        for (path, bytes) in batched {
+                            use std::io::Write;
+                            use std::os::unix::fs::OpenOptionsExt;
+                            // Owner-only when new, as the store it sits
+                            // beside: it carries what bots said.
+                            if let Ok(mut file) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .mode(0o600)
+                                .open(&path)
+                            {
+                                let _ = file.write_all(&bytes);
+                            }
                         }
                     }
                     // Another store's write failing is not this one's: one
@@ -4570,6 +4946,17 @@ mod held {
         drop(replaced);
     }
 
+    /// Append one JSON line to `path` off the event loop, coalescing bursts
+    /// for the same file into a single write.
+    pub fn append(path: PathBuf, line: serde_json::Value) {
+        let (mailbox, wake) = mailbox();
+        {
+            let mut waiting = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            waiting.appends.push((path, line));
+        }
+        wake.notify_one();
+    }
+
     /// Calls `then` once every write handed over before it is done, with
     /// whether each file of `store`, named beside it, holds what it was
     /// last handed.
@@ -4592,6 +4979,23 @@ mod held {
         wake.notify_one();
         // Let go of outside the lock.
         drop(replaced);
+    }
+
+    /// Wait for every write and append handed over before it, bounded by
+    /// `timeout` when given.
+    pub fn flush(timeout: Option<std::time::Duration>) {
+        let (tell, told) = std::sync::mpsc::channel();
+        then(PathBuf::new(), move |_| {
+            let _ = tell.send(());
+        });
+        match timeout {
+            Some(limit) => {
+                let _ = told.recv_timeout(limit);
+            }
+            None => {
+                let _ = told.recv();
+            }
+        }
     }
 
     /// The bodies waiting for the writer, for a test to see they stay one
@@ -4617,11 +5021,7 @@ mod held {
     /// Waits for every write handed over before it.
     #[cfg(test)]
     pub fn written() {
-        let (tell, told) = std::sync::mpsc::channel();
-        then(PathBuf::new(), move |_| {
-            let _ = tell.send(());
-        });
-        let _ = told.recv();
+        flush(None);
     }
 }
 
@@ -5774,8 +6174,8 @@ mod tests {
             [480]
         );
         assert_eq!(
-            serde_json::to_value(&calc.activity).unwrap(),
-            serde_json::to_value(&kept.lookouts["calc.lead"].activity).unwrap()
+            serde_json::to_value(&*calc.activity).unwrap(),
+            serde_json::to_value(&*kept.lookouts["calc.lead"].activity).unwrap()
         );
         let mut other = service(store.clone(), &[]);
         other.resume = marks(&store).0;
@@ -6695,6 +7095,7 @@ mod tests {
             replay_over: true,
             cursor: None,
             saved: None,
+            saved_steady: None,
             changed: false,
             restored: HashMap::new(),
             restored_bounces: None,
@@ -6705,11 +7106,12 @@ mod tests {
             in_flight: HashMap::new(),
             bouncing: HashMap::new(),
             watchers: HashMap::new(),
+            source_watchers: HashMap::new(),
             rewriting: HashSet::new(),
             early: Vec::new(),
             agents_kept: None,
-            senders: HashMap::new(),
-            askers: HashMap::new(),
+            senders: BoundedMap::new(),
+            askers: BoundedMap::new(),
         }
     }
 
@@ -7671,6 +8073,7 @@ mod tests {
             &log,
             &json!({"at_ms": now, "lead": "calc.lead", "seated": true}),
         );
+        held::written();
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
@@ -7686,6 +8089,7 @@ mod tests {
             &log,
             &json!({"at_ms": now - 2 * 24 * 60 * 60 * 1000, "lead": "calc.lead", "woke": []}),
         );
+        held::written();
         assert_eq!(
             status(&store, "calc.lead"),
             "Lookout · watching · 1 update in the last day"
@@ -7699,6 +8103,7 @@ mod tests {
             &log,
             &json!({"at_ms": now, "lead": "calc.lead", "source": "chat", "skipped": "full"}),
         );
+        held::written();
         assert_eq!(
             status(&store, "calc.lead"),
             "Lookout · watching · 2 updates in the last day · 40 waiting · 1 not kept"
@@ -8378,6 +8783,7 @@ mod tests {
         assert!(service.listed_closed("shop.lead"));
         assert!(service.closed_unheard());
         assert!(names("shop.lead").is_empty());
+        held::written();
         let log = std::fs::read_to_string(&service.log).unwrap();
         assert!(log.contains("its subscriber was closed"), "{log}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -9236,6 +9642,7 @@ mod tests {
         fn service(&self) -> Service {
             let mut service = service(self.store.clone(), &[]);
             service.lookouts.insert("calc.lead".into(), self.lookout());
+            service.index();
             service
         }
     }
@@ -9282,7 +9689,9 @@ mod tests {
                     service.said(said);
                     std::process::abort();
                 }
-                (said @ sources::Said::Event(_), _) => service.said(said),
+                (said @ sources::Said::Event(_), _) => {
+                    service.said(said);
+                }
                 // Every event in the lookout's memory, none on disk.
                 (sources::Said::Kept(_), "kept") => std::process::abort(),
                 // On disk, the cursor not moved yet.
@@ -9433,5 +9842,218 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(crash.held()).unwrap()).unwrap();
         assert_eq!(written["events"].as_array().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_senders_and_askers_evict_oldest_without_wiping_active() {
+        let mut service = service(PathBuf::new(), &[]);
+        // Fill askers and senders past TRACKED with distinct turns.
+        for n in 0..(TRACKED + 10) {
+            let event = ev(
+                "worker",
+                n as i64,
+                "accepted",
+                json!({"from": {"bot": "caller", "bot_id": 7}}),
+            );
+            service.sent(&event, true);
+        }
+        assert_eq!(service.senders.len(), TRACKED);
+        assert_eq!(service.askers.len(), TRACKED);
+        // Oldest turns were evicted; active turns past TRACKED survive and bounce on failure.
+        assert!(!service.senders.contains_key(&("worker".into(), 0)));
+        assert!(service.senders.contains_key(&("worker".into(), 10)));
+        assert!(
+            service
+                .senders
+                .contains_key(&("worker".into(), (TRACKED + 9) as i64))
+        );
+        // Person-originated turns filling askers past TRACKED must NOT wipe active senders.
+        for n in 0..(TRACKED + 5) {
+            let event = ev("other", n as i64, "accepted", json!({}));
+            service.sent(&event, true);
+        }
+        assert_eq!(service.askers.len(), TRACKED);
+        assert!(
+            service
+                .senders
+                .contains_key(&("worker".into(), (TRACKED + 9) as i64))
+        );
+        let bounced = service.bounced(
+            &ev(
+                "worker",
+                (TRACKED + 9) as i64,
+                "turn_finished",
+                json!({"status": "failed", "error": "boom"}),
+            ),
+            true,
+        );
+        assert_eq!(bounced.len(), 1);
+        assert_eq!(bounced[0].0, "caller");
+    }
+
+    #[test]
+    fn source_routing_and_incremental_delete_match_full_rebuild() {
+        let mut service = service(
+            PathBuf::new(),
+            &[
+                json!({"name": "a.lead", "bot_id": 1}),
+                json!({"name": "b.lead", "bot_id": 2}),
+                json!({"name": "c.lead", "bot_id": 3}),
+                json!({"name": "a.task", "bot_id": 4, "created_by": "a.lead"}),
+                json!({"name": "b.task", "bot_id": 5, "created_by": "b.lead"}),
+            ],
+        );
+        let mut a = Lookout::new("a.lead");
+        a.subs = vec![
+            subs::Sub::lead("a.lead", "a"),
+            subs::Sub::commons("t1", Some(1)),
+            subs::Sub {
+                name: "all-slack".into(),
+                sources: vec!["slack".into(), "slack:ops".into()],
+                ..subs::Sub::lead("a.lead", "a")
+            },
+        ];
+        a.roots(&service.records, &service.made);
+        let mut b = Lookout::new("b.lead");
+        b.subs = vec![
+            subs::Sub::lead("b.lead", "b"),
+            subs::Sub::commons("t2", Some(2)),
+        ];
+        b.roots(&service.records, &service.made);
+        let mut c = Lookout::new("c.lead");
+        c.subs = vec![subs::Sub::lead("c.lead", "c")];
+        c.roots(&service.records, &service.made);
+        service.lookouts.insert("a.lead".into(), a);
+        service.lookouts.insert("b.lead".into(), b);
+        service.lookouts.insert("c.lead".into(), c);
+        service.index();
+
+        // Topic-specific commons event reaches only a.lead.
+        let t1 = sources::Event::parse(
+            "commons",
+            &json!({"id": "t1/1", "topic": "t1", "text": "hi"}).to_string(),
+            1,
+        )
+        .unwrap();
+        let heard = service.said(sources::Said::Event(Box::new(t1)));
+        assert_eq!(heard, ["a.lead"]);
+        assert_eq!(service.lookouts["a.lead"].heard.len(), 1);
+        assert!(service.lookouts["b.lead"].heard.is_empty());
+        assert!(service.lookouts["c.lead"].heard.is_empty());
+
+        // Event matching both all-topic and topic sub on a.lead is delivered once.
+        let ops = sources::Event::parse(
+            "slack",
+            &json!({"topic": "ops", "text": "alert"}).to_string(),
+            2,
+        )
+        .unwrap();
+        let heard = service.said(sources::Said::Event(Box::new(ops)));
+        assert_eq!(heard, ["a.lead"]);
+        assert_eq!(service.lookouts["a.lead"].heard.len(), 2);
+
+        // Source-wide lookout status event reaches both topic subscribers (a.lead & b.lead), not c.lead.
+        let mut down =
+            sources::Event::parse("commons", &json!({"text": "down"}).to_string(), 3).unwrap();
+        down.lookout = true;
+        let mut heard = service.said(sources::Said::Event(Box::new(down)));
+        heard.sort();
+        assert_eq!(heard, ["a.lead", "b.lead"]);
+
+        // Incrementally deleting a.lead produces the exact same watchers and source_watchers as full index().
+        let removed = service.lookouts.remove("a.lead").unwrap();
+        service.unindex("a.lead", &removed.watched);
+        unindex_sources(&mut service.source_watchers, "a.lead", &removed.subs);
+        let inc_watchers = service.watchers.clone();
+        let inc_t1 = service.source_hearing(
+            &sources::Event::parse(
+                "commons",
+                &json!({"topic": "t1", "text": "x"}).to_string(),
+                4,
+            )
+            .unwrap(),
+        );
+        let inc_t2 = service.source_hearing(
+            &sources::Event::parse(
+                "commons",
+                &json!({"topic": "t2", "text": "x"}).to_string(),
+                4,
+            )
+            .unwrap(),
+        );
+        service.index();
+        assert_eq!(inc_watchers, service.watchers);
+        assert!(inc_t1.is_empty());
+        assert_eq!(inc_t2, ["b.lead"]);
+    }
+
+    #[test]
+    fn cursor_steady_state_and_idle_seat_skipping_preserve_checkpoint_reload() {
+        let dir = std::env::temp_dir().join(format!("sonny-cursor-opt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        let mut svc = service(
+            store.clone(),
+            &[
+                json!({"name": "idle.lead", "bot_id": 1}),
+                json!({"name": "busy.lead", "bot_id": 2}),
+                json!({"name": "busy.task", "bot_id": 3, "created_by": "busy.lead"}),
+            ],
+        );
+        let mut idle = Lookout::new("idle.lead");
+        idle.lead_id = Some(1);
+        let mut busy = Lookout::new("busy.lead");
+        busy.lead_id = Some(2);
+        busy.subs = vec![subs::Sub::lead("busy.lead", "busy")];
+        busy.roots(&svc.records, &svc.made);
+        busy.event(
+            &at(
+                ev(
+                    "busy.task",
+                    4,
+                    "accepted",
+                    json!({"from": {"bot": "busy.lead"}}),
+                ),
+                100,
+            ),
+            Some("busy.lead"),
+        );
+        svc.lookouts.insert("idle.lead".into(), idle);
+        svc.lookouts.insert("busy.lead".into(), busy);
+        svc.cursor = Some(100);
+        svc.read = Some(100);
+        svc.changed = true;
+        svc.save_cursor();
+        held::written();
+
+        let kept = checkpoint(&store).unwrap();
+        assert_eq!(kept.offset, 100);
+        assert!(
+            !kept.lookouts.contains_key("idle.lead"),
+            "idle lookout should be omitted from checkpoint"
+        );
+        assert!(kept.lookouts.contains_key("busy.lead"));
+
+        // Steady-state save_cursor() with no changes does not rewrite the file.
+        let before = std::fs::metadata(cursor_path(&store))
+            .unwrap()
+            .modified()
+            .unwrap();
+        svc.save_cursor();
+        held::written();
+        let after = std::fs::metadata(cursor_path(&store))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(before, after);
+
+        // Reload via take_up() restores exact active state and idle defaults cleanly.
+        let mut reloaded = service(store.clone(), &[]);
+        reloaded.resume = marks(&store).0;
+        assert_eq!(reloaded.take_up(), Some(100));
+        assert!(reloaded.restored.contains_key("busy.lead"));
+        assert!(!reloaded.restored.contains_key("idle.lead"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

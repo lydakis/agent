@@ -130,8 +130,96 @@ impl Sub {
     /// Which subscription it is, for its counts: all it says, and the
     /// subscriber bot it is for.
     pub fn identity(&self, subscriber: Option<i64>) -> String {
-        let bot = subscriber.map_or(String::new(), |id| id.to_string());
-        format!("{bot}/{}", super::digest(&self.to_json().to_string()))
+        use serde::Serialize;
+        use serde::ser::SerializeMap;
+        use std::fmt::Write as _;
+
+        struct Fnv1a(u64);
+        impl std::io::Write for Fnv1a {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                for &byte in buf {
+                    self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Canonical<'a>(&'a Sub);
+        impl Serialize for Canonical<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let Sub {
+                    about,
+                    agents,
+                    owner,
+                    digest,
+                    filter,
+                    made,
+                    name,
+                    outlives_close,
+                    quiet,
+                    runs,
+                    sources,
+                    steer,
+                    tasks_of,
+                    until,
+                } = self.0;
+                // Keys in alphabetical order to match `Sub::to_json().to_string()`.
+                let mut map = serializer.serialize_map(None)?;
+                if let Some(about) = about {
+                    map.serialize_entry("about", about)?;
+                }
+                if !agents.is_empty() {
+                    map.serialize_entry("agents", agents)?;
+                }
+                if let Some(owner) = owner {
+                    map.serialize_entry("bot_id", owner)?;
+                }
+                if let Some(digest) = digest {
+                    map.serialize_entry("digest", digest)?;
+                }
+                if let Some(filter) = filter {
+                    map.serialize_entry("filter", filter)?;
+                }
+                if let Some(made) = made {
+                    map.serialize_entry("made", made)?;
+                }
+                map.serialize_entry("name", name)?;
+                if *outlives_close {
+                    map.serialize_entry("outlives_close", &true)?;
+                }
+                if let Some(quiet) = quiet {
+                    map.serialize_entry("quiet", quiet)?;
+                }
+                if let Some(runs) = runs {
+                    map.serialize_entry("runs", runs)?;
+                }
+                if !sources.is_empty() {
+                    map.serialize_entry("sources", sources)?;
+                }
+                if let Some(steer) = steer {
+                    map.serialize_entry("steer", steer)?;
+                }
+                if !tasks_of.is_empty() {
+                    map.serialize_entry("tasks_of", tasks_of)?;
+                }
+                if let Some(until) = until {
+                    map.serialize_entry("until", until)?;
+                }
+                map.end()
+            }
+        }
+
+        let mut hash = Fnv1a(0xcbf2_9ce4_8422_2325);
+        let _ = serde_json::to_writer(&mut hash, &Canonical(self));
+        let mut out = String::with_capacity(24);
+        if let Some(id) = subscriber {
+            let _ = write!(out, "{id}");
+        }
+        let _ = write!(out, "/{:016x}", hash.0);
+        out
     }
 
     /// Whether the bot of `record` holds it: one made for another bot of
@@ -3265,5 +3353,52 @@ mod tests {
         assert!(from > 0, "one page held them all");
         assert_eq!(all.len(), 1200);
         let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    #[test]
+    fn sub_identity_matches_json_digest_across_all_fields() {
+        let reference = |sub: &Sub, owner: Option<i64>| {
+            let bot = owner.map_or(String::new(), |id| id.to_string());
+            format!("{bot}/{}", super::super::digest(&sub.to_json().to_string()))
+        };
+        let cases = vec![
+            Sub::lead("calc.lead", "calc"),
+            Sub::lead("calc.lead.2", "calc"),
+            Sub::commons("thread-1", Some(7)),
+            Sub::commons("thread-2", None),
+            Sub {
+                name: "all-fields".into(),
+                tasks_of: vec!["calc.lead".into(), "shop.lead".into()],
+                agents: vec!["calc.*".into(), "ops.bot".into()],
+                sources: vec!["ci".into(), "slack:ops".into()],
+                filter: Some(json!({
+                    "type": ["turn.ended"],
+                    "$or": [{"status": ["failed"]}, {"text": [{"prefix": "err\"\\\n"}]}]
+                })),
+                digest: Some("5m".into()),
+                steer: Some(json!({"priority": [1, 2], "urgent": [true]})),
+                owner: Some(99),
+                until: Some("2099-12-31 23:59".into()),
+                runs: Some(3),
+                made: Some(1_700_000_000_000),
+                outlives_close: true,
+                quiet: Some("15m".into()),
+                about: Some("Escaped \"quote\" & unicode π".into()),
+            },
+        ];
+        for sub in &cases {
+            for owner in [None, Some(0), Some(42), Some(-1)] {
+                assert_eq!(
+                    sub.identity(owner),
+                    reference(sub, owner),
+                    "mismatch for {} owner={owner:?}",
+                    sub.name
+                );
+            }
+        }
+        // Changing any field changes the identity.
+        let mut modified = cases[4].clone();
+        modified.outlives_close = false;
+        assert_ne!(cases[4].identity(Some(1)), modified.identity(Some(1)));
     }
 }
