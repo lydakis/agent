@@ -17226,3 +17226,40 @@ grew with the work. The standard switch steps measured even.
 Bringing a store to 127 fills each bot's from its newest round still kept:
 29 ms for the 5,000-agent seed (5,020 bots), by `turns(bot,id)` and
 `events(turn,kind,id)`, newest turn first.
+
+## Messages in line by pattern from their own indexes, 2026-12-11
+
+`messages` with `waiting` and a GLOB pattern in `bot` (what Sonny's
+Projects page, sky and `/status` read for every agent's messages in line)
+filtered every message from `after` up by bot and status, by rowid: with
+fewer than `limit` in line, a walk of the whole table. It now reads their
+ids from the partial indexes of queued and ready messages
+(`messages_queued`, `messages_ready_bot`), as the one-bot form already did,
+and each message by its id. Same rows and the same paging; no schema or
+protocol change. `bench/query_plans.py` plans the pattern form, and
+`tests/test_query_plans.py` checks it reads those two indexes.
+
+`bench/waiting_by_pattern.py`, release builds of main ea114fc and the
+branch, in a 4-CPU cloud container, one seeded store a size, copied for
+each side: AGENTS agents in projects of a hundred, each with one turn
+done, the store grown to MESSAGES messages taken in long ago (about 300
+bytes of words each), and 20 agents, the first of each project, holding a
+turn running with two messages queued behind it. The read is Sonny's
+(`limit` 256), for every project (`*`) and for one (`p1.*`), ten times
+each. Cold drops the store file from the page cache before each read
+(the daemon's own SQLite cache stays). Median ms, and daemon CPU ms a
+read:
+
+| Agents, messages, store | Read | main warm | main cold | branch warm | branch cold | CPU main / branch |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 50, 100,000, 48 MB | `*` (40 rows) | 11.9 | 24.4 | 0.77 | 0.75 | 12 / 0 |
+| | `p1.*` (40 rows) | 12.2 | 23.3 | 0.66 | 0.68 | 12 / 0 |
+| 5,000, 1,000,000, 484 MB | `*` (40 rows) | 134.1 | 268.3 | 1.13 | 1.07 | 136 / 0 |
+| | `p1.*` (2 rows) | 112.6 | 249.8 | 0.24 | 0.20 | 111 / 0 |
+| 10,000, 2,000,000, 971 MB | `*` (40 rows) | 264.2 | 515.7 | 0.96 | 0.79 | 261 / 1 |
+| | `p1.*` (2 rows) | 226.6 | 509.8 | 0.17 | 0.17 | 225 / 0 |
+
+On main the read grows with every message the store ever took, whichever
+agents the pattern names; on the branch with the messages in line. The
+store in the Dec 10 report, about 50 GB, took 9 to 28 s a read on main.
+The one-bot form's statement is unchanged.
