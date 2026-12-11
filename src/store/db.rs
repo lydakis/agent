@@ -366,6 +366,16 @@ pub struct Bot {
     /// it: a fact about the bot, kept and listed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// What its next model call reads before anything new, in tokens: its
+    /// last round's input and what that round wrote, the last attempt's
+    /// after a fallback. A summary's own call is not its conversation's.
+    /// `None` until its first round; a fork's until its own first.
+    #[serde(rename = "context_tokens", skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    /// The context window of the model that served that round, when the
+    /// daemon knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 /// A bot's denials under one gate tag in the turn that gave the last: how
 /// many in a row, reset when a call every gate allowed starts, and which of
@@ -4799,7 +4809,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 126;
+    pub const SCHEMA: i32 = 127;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5152,7 +5162,8 @@ impl Database {
                 started_ms INTEGER, waiting_on TEXT, last_turn INTEGER, last_status TEXT,
                 last_started_ms INTEGER, last_finished_ms INTEGER, last_error TEXT,
                 configure_pending TEXT, refused_summary TEXT, closed_ms INTEGER, profile TEXT,
-                family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER);
+                family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER,
+                context_tokens INTEGER, context_window INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS bots_id ON bots(id);
             CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
                 text TEXT NOT NULL, events INTEGER NOT NULL DEFAULT 0);
@@ -6005,6 +6016,12 @@ impl Database {
             missing_sets: Vec::new(),
             sets: Arc::default(),
             profile: r.get(53)?,
+            context: r
+                .get::<_, Option<i64>>(55)?
+                .map(|tokens| tokens.max(0) as u64),
+            context_window: r
+                .get::<_, Option<i64>>(56)?
+                .map(|tokens| tokens.max(0) as u64),
         })
     }
     /// A bot's row and the digest of its declared tools.
@@ -6060,7 +6077,7 @@ impl Database {
         tool_list(&self.conn, digest)
     }
     /// A bot's row and its instructions, read from `texts`.
-    const COLUMNS: &str = "name,head,workspace,status,running_turn,provider,family,model,it.text,reasoning,budget_tokens,tokens_used,tools,input_tokens,cached_input_tokens,bots.id,created_by,created_by_id,compaction,ct.text,compaction_model,cache_bot,thinking_prefix,thinking_floor,fallback,elision,thinking_from,thinking_to,thinking_elided,gates,denials,allowed,closed,settings,expire_ms,expires_at,sent_bytes,sent_tokens,compact_asked,declared,work,work_read,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,last_started_ms,last_finished_ms,last_error,configure_pending,closed_ms,profile,tool_choice";
+    const COLUMNS: &str = "name,head,workspace,status,running_turn,provider,family,model,it.text,reasoning,budget_tokens,tokens_used,tools,input_tokens,cached_input_tokens,bots.id,created_by,created_by_id,compaction,ct.text,compaction_model,cache_bot,thinking_prefix,thinking_floor,fallback,elision,thinking_from,thinking_to,thinking_elided,gates,denials,allowed,closed,settings,expire_ms,expires_at,sent_bytes,sent_tokens,compact_asked,declared,work,work_read,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,last_started_ms,last_finished_ms,last_error,configure_pending,closed_ms,profile,tool_choice,context_tokens,context_window";
     /// Validate the caller's captured identity in the same transaction that
     /// creates the child. Never resolve a stale shell's name to a new bot.
     /// Its id and depth, read in the same query.
@@ -15726,7 +15743,7 @@ impl Database {
     /// `calls_more`, and `more` say older steers, calls, and earlier prompts
     /// were left out.
     pub fn prompts(&self, name: &str, turn: i64, bytes: usize) -> Result<Value> {
-        self.prompts_and_persons(name, turn, bytes, 0, 0)
+        self.prompts_and_persons(name, turn, bytes, 0, 0, true)
     }
     /// [`Self::prompts`], and with `persons` above 0 the person's own
     /// earlier words to the bot, as Codex's reviewer keeps every message
@@ -15739,7 +15756,10 @@ impl Database {
     /// words before the turn, such as notes a client sent, never crowd the
     /// person's out; those listed under `earlier` are listed again. At most
     /// `PROMPTS_SCANNED` of the person's messages are looked at, and one
-    /// whose length alone puts it past `each` is not read.
+    /// whose length alone puts it past `each` is not read. Without `calls`,
+    /// the turn's events are not read for its calls: `calls`, `written`
+    /// and each prompt's `refused` are left out, and what is read does not
+    /// grow with the turn.
     pub fn prompts_and_persons(
         &self,
         name: &str,
@@ -15747,6 +15767,7 @@ impl Database {
         bytes: usize,
         persons: usize,
         each: usize,
+        calls: bool,
     ) -> Result<Value> {
         if !(1..=Self::PROMPTS_BYTES).contains(&bytes)
             || persons > Self::PROMPTS_BYTES
@@ -15853,11 +15874,62 @@ impl Database {
         let mut prompts = Vec::with_capacity(kept.len() + 1);
         prompts.push(first);
         prompts.extend(kept.into_iter().rev());
+        if calls {
+            for (after, call) in self.refused(turn, &mut left)? {
+                attach(&mut prompts, after, call);
+            }
+        }
+        let mut earlier = Vec::new();
+        let mut more = false;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT m.id,m.turn<>m.id,{MESSAGE_TEXT},m.from_bot,m.from_turn,m.origin,m.person,m.quotes
+             FROM messages m {MESSAGE_NODE}
+             WHERE m.bot=? AND m.id<? AND m.status='taken'
+             ORDER BY m.id DESC"
+        ))?;
+        let mut rows = statement.query(params![name, turn])?;
+        while let Some(r) = rows.next()? {
+            if left < Self::PROMPTS_ENTRY {
+                more = true;
+                break;
+            }
+            left -= Self::PROMPTS_ENTRY;
+            let mut entry = self.prompt_entry(r.get(0)?, Words::read(r, 2)?, &mut left)?;
+            if r.get::<_, bool>(1)? {
+                entry["steer"] = json!(true);
+            }
+            let steer = entry["steer"] == true;
+            earlier.push(entry);
+            // Its steers, newer, are listed already.
+            if calls && !steer {
+                for (after, call) in self.refused(r.get(0)?, &mut left)? {
+                    attach(&mut earlier, after, call);
+                }
+            }
+        }
+        let mut read = json!({"bot":name,"turn":turn,"status":turn_status_name(&status),
+            "workspace":workspace,"prompts":prompts,"prompts_more":prompts_more,
+            "earlier":earlier,"more":more});
+        if calls {
+            let listed = self.prompted_calls(turn, bytes)?;
+            for (key, value) in listed.as_object().into_iter().flatten() {
+                read[key] = value.clone();
+            }
+        }
+        if persons > 0 {
+            let each = if each == 0 { persons } else { each };
+            let (said, more) = self.persons(name, turn, persons, each)?;
+            read["persons"] = json!(said);
+            read["persons_more"] = json!(more);
+        }
+        Ok(read)
+    }
+    /// The calls `turn` started, newest kept first within `bytes`, and the
+    /// files they wrote by name: what [`Self::prompts_and_persons`] lists
+    /// under `calls` and `written`.
+    fn prompted_calls(&self, turn: i64, bytes: usize) -> Result<Value> {
         let mut failed = std::collections::HashSet::new();
         let mut done = std::collections::HashSet::new();
-        for (after, call) in self.refused(turn, &mut left)? {
-            attach(&mut prompts, after, call);
-        }
         // A step its gates allowed is among the calls, done once its
         // client says it ran.
         let mut completed = self.conn.prepare_cached(
@@ -15991,45 +16063,10 @@ impl Database {
             calls.push(call);
         }
         calls.reverse();
-        let mut earlier = Vec::new();
-        let mut more = false;
-        let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT m.id,m.turn<>m.id,{MESSAGE_TEXT},m.from_bot,m.from_turn,m.origin,m.person,m.quotes
-             FROM messages m {MESSAGE_NODE}
-             WHERE m.bot=? AND m.id<? AND m.status='taken'
-             ORDER BY m.id DESC"
-        ))?;
-        let mut rows = statement.query(params![name, turn])?;
-        while let Some(r) = rows.next()? {
-            if left < Self::PROMPTS_ENTRY {
-                more = true;
-                break;
-            }
-            left -= Self::PROMPTS_ENTRY;
-            let mut entry = self.prompt_entry(r.get(0)?, Words::read(r, 2)?, &mut left)?;
-            if r.get::<_, bool>(1)? {
-                entry["steer"] = json!(true);
-            }
-            let steer = entry["steer"] == true;
-            earlier.push(entry);
-            // Its steers, newer, are listed already.
-            if !steer {
-                for (after, call) in self.refused(r.get(0)?, &mut left)? {
-                    attach(&mut earlier, after, call);
-                }
-            }
-        }
-        let mut read = json!({"bot":name,"turn":turn,"status":turn_status_name(&status),
-            "workspace":workspace,"prompts":prompts,"prompts_more":prompts_more,"calls":calls,
-            "calls_more":calls_more,"written":written,"written_more":written_more,
-            "earlier":earlier,"more":more});
-        if persons > 0 {
-            let each = if each == 0 { persons } else { each };
-            let (said, more) = self.persons(name, turn, persons, each)?;
-            read["persons"] = json!(said);
-            read["persons_more"] = json!(more);
-        }
-        Ok(read)
+        Ok(
+            json!({"calls":calls,"calls_more":calls_more,"written":written,
+            "written_more":written_more}),
+        )
     }
     /// The person's own words to `name` before `turn` that fit `left`,
     /// each within `each` bytes, newest first, and whether any were left
@@ -21725,6 +21762,19 @@ fn record_usage_for(
         read,
         bot.name
     ])?;
+    // The conversation's own round says how full its context is now, kept
+    // on the bot so a client reads it without its events.
+    if purpose.is_none() {
+        conn.prepare_cached(
+            "UPDATE bots SET context_tokens=?1,context_window=COALESCE(NULLIF(?2,0),context_window)
+             WHERE name=?3",
+        )?
+        .execute(params![
+            usage.context_after() as i64,
+            usage.context_window as i64,
+            bot.name
+        ])?;
+    }
     Ok(entry(cursor, &bot.name, Some(turn), "usage", data))
 }
 
@@ -23918,7 +23968,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -25697,7 +25747,50 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     if from < 126 {
         migrate_flags(conn)?;
     }
+    // 126 -> 127: each bot keeps how full its context is, as its last
+    // round left it, read here from that round's `usage` event where the
+    // store still has it. release/store_down.py takes it back.
+    if from < 127 {
+        migrate_context(conn)?;
+    }
 
+    Ok(())
+}
+
+/// 126 -> 127: see [`migrate_since_73`]. Each bot's newest turns are read
+/// newest first, by the turn's index of its events, until one holds a
+/// round of its conversation's own.
+fn migrate_context(conn: &Connection) -> Result<()> {
+    let has: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='context_tokens')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        conn.execute_batch(
+            "ALTER TABLE bots ADD COLUMN context_tokens INTEGER;
+             ALTER TABLE bots ADD COLUMN context_window INTEGER;",
+        )?;
+    }
+    // The window as the newest round that knew it said: a failed
+    // attempt's usage names none, and the window it was served in stands.
+    conn.execute_batch(
+        "UPDATE bots SET context_tokens=(
+             SELECT COALESCE(
+                     json_extract(e.data,'$.models[#-1].input_tokens')
+                         +json_extract(e.data,'$.models[#-1].output_tokens'),
+                     json_extract(e.data,'$.input_tokens')+json_extract(e.data,'$.output_tokens'))
+             FROM turns t CROSS JOIN events e ON e.turn=t.id AND e.kind='usage'
+             WHERE t.bot=bots.name AND json_extract(e.data,'$.purpose') IS NULL
+             ORDER BY t.id DESC,e.id DESC LIMIT 1),
+           context_window=(
+             SELECT json_extract(e.data,'$.context_window')
+             FROM turns t CROSS JOIN events e ON e.turn=t.id AND e.kind='usage'
+             WHERE t.bot=bots.name AND json_extract(e.data,'$.purpose') IS NULL
+               AND json_extract(e.data,'$.context_window')>0
+             ORDER BY t.id DESC,e.id DESC LIMIT 1)
+         WHERE context_tokens IS NULL;",
+    )?;
     Ok(())
 }
 

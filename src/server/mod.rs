@@ -880,6 +880,10 @@ enum Command {
         /// of `persons` when absent or 0.
         #[serde(default)]
         persons_each: usize,
+        /// The turn's calls, the files they wrote and the calls refused
+        /// after each prompt; when false, only the words are read.
+        #[serde(default = "reads_calls")]
+        calls: bool,
     },
     /// One page of a retained tool output stream, by byte offset.
     Artifact {
@@ -2439,6 +2443,10 @@ impl Configure {
 
 /// A set's followers pass it on unless it says otherwise.
 fn inherits() -> bool {
+    true
+}
+/// `prompts` reads a turn's calls unless asked not to.
+fn reads_calls() -> bool {
     true
 }
 /// A field given as `null` deserializes to `Some(None)`, apart from one
@@ -9278,6 +9286,7 @@ impl Service {
                 bytes,
                 persons,
                 persons_each,
+                calls,
             } => {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
@@ -9288,6 +9297,7 @@ impl Service {
                             bytes.unwrap_or(64 * 1024),
                             persons,
                             persons_each,
+                            calls,
                         )
                     }))
                     .await

@@ -17197,3 +17197,32 @@ on this host.
 Capture under `.local/audit-perf-20261210/`. Binary SHA-256 values were
 `c1f06a5d6d776bc072ee478b7cc2f6cc5b813306b139f33ef6b65f883c329a3e` (base)
 and `61ecf2c0755bce81be4da281a8d526b09fa0909be264d90988815aad4696b995` (head).
+
+## Each agent's context kept on its record (schema 127, protocol 125), 2026-12-10
+
+Each conversation round now also writes how full the bot's context is to its
+row, in the transaction that already writes the round's `usage` event and
+updates the bot's totals: one more `UPDATE bots` per round, no new read.
+
+The Perf workflow's matched screen on #1712 (base `b637d63` against
+`71b06de`, alternating rounds on one runner) counted the same store work per
+turn. Admission, completion and lifecycle came out within 3.5% (lifecycle CPU
+0.385 / 0.390 s, p95 turn 577.0 / 576.6 ms, peak RSS 29.7 / 29.6 MiB;
+completion p99 7.19 / 7.44 ms). Footprint: idle RSS 19.5 / 19.4 MiB, CPU per
+turn 0.729 / 0.751 ms, written to disk per turn 68.5 / 70.8 KiB (+3.5%, the
+two columns' write), RSS after a turn each 57.5 / 60.8 MiB (+5.8%, no
+warning). The one warning-sized step was Sonny's lookout CPU per 1k deltas at
+10x1, 18.75 / 25.0 ms, which this change does not touch; 10x10, 10x100 and
+100x10 measured even.
+
+What it buys, from `bench/lead_switch.py --long 240 --cold` (two leads busy
+for four minutes beside four busy tasks, the store dropped from the page
+cache before each switch; 0.12.10 `cda5b68` against this branch): the last
+fifth of the session's switches left Projects in 78.1 / 36.7 ms at 50 agents
+and 94.5 / 41.0 ms at 5,000 (first switches 40.9 / 39.1 and 51.0 / 45.8 ms).
+0.12.10 replayed the lead's newest two turns before its first frame, which
+grew with the work. The standard switch steps measured even.
+
+Bringing a store to 127 fills each bot's from its newest round still kept:
+29 ms for the 5,000-agent seed (5,020 bots), by `turns(bot,id)` and
+`events(turn,kind,id)`, newest turn first.

@@ -5079,6 +5079,14 @@ fn prompts_name_who_wrote_each_and_what_the_turn_ran() {
         (&read["prompts_more"], &read["calls_more"]),
         (&json!(false), &json!(false))
     );
+    // Asked for the words alone, the same words, and no calls read.
+    let words = db
+        .prompts_and_persons("Carol", turn, 64 * 1024, 0, 0, false)
+        .unwrap();
+    assert_eq!(words["prompts"], read["prompts"]);
+    for key in ["calls", "calls_more", "written", "written_more"] {
+        assert!(words.get(key).is_none(), "{key}: {words}");
+    }
     // The author's own turn is a person's words.
     let bob = db.prompts("Bob", person, 1024).unwrap();
     assert_eq!(bob["prompts"], json!([{"message":person,"text":"work"}]));
@@ -5211,7 +5219,7 @@ fn a_prompts_read_lists_the_persons_own_earlier_words_apart_from_notes() {
     // The notes fill `earlier`; the person's words have their own budget,
     // newest first, each whole or left out whole.
     let read = db
-        .prompts_and_persons("Ann", now, 1024, 64 * 1024, each)
+        .prompts_and_persons("Ann", now, 1024, 64 * 1024, each, true)
         .unwrap();
     assert_eq!(read["more"], true);
     assert_eq!(
@@ -5223,7 +5231,7 @@ fn a_prompts_read_lists_the_persons_own_earlier_words_apart_from_notes() {
     // How long one may be is the caller's: with no limit of its own, the
     // budget alone decides, and the long one is listed whole.
     let read = db
-        .prompts_and_persons("Ann", now, 1024, 64 * 1024, 0)
+        .prompts_and_persons("Ann", now, 1024, 64 * 1024, 0, true)
         .unwrap();
     assert_eq!(read["persons"][1]["message"], long_turn);
     assert_eq!(read["persons"][1]["text"].as_str().unwrap().len(), each + 1);
@@ -5231,13 +5239,13 @@ fn a_prompts_read_lists_the_persons_own_earlier_words_apart_from_notes() {
     // Past the budget the older ones are left out, never cut.
     let entry = Database::PROMPTS_ENTRY;
     let read = db
-        .prompts_and_persons("Ann", now, 1024, entry + 2, each)
+        .prompts_and_persons("Ann", now, 1024, entry + 2, each, true)
         .unwrap();
     assert_eq!(read["persons"], json!([{"message":ok,"text":"ok"}]));
     assert_eq!(read["persons_more"], true);
     // Only words from before the turn are listed.
     let read = db
-        .prompts_and_persons("Ann", rule, 1024, 1024, each)
+        .prompts_and_persons("Ann", rule, 1024, 1024, each, true)
         .unwrap();
     assert_eq!(
         (&read["persons"], &read["persons_more"]),
@@ -5254,7 +5262,7 @@ fn a_prompts_read_lists_the_persons_own_earlier_words_apart_from_notes() {
         .unwrap()
         .turn;
     let read = db
-        .prompts_and_persons("Ann", last, 1024, Database::PROMPTS_BYTES, 0)
+        .prompts_and_persons("Ann", last, 1024, Database::PROMPTS_BYTES, 0, true)
         .unwrap();
     assert_eq!(
         read["persons"].as_array().unwrap().len(),
@@ -5262,7 +5270,7 @@ fn a_prompts_read_lists_the_persons_own_earlier_words_apart_from_notes() {
     );
     assert_eq!(read["persons_more"], true);
     assert_eq!(
-        db.prompts_and_persons("Ann", now, 1024, Database::PROMPTS_BYTES + 1, 0)
+        db.prompts_and_persons("Ann", now, 1024, Database::PROMPTS_BYTES + 1, 0, true)
             .unwrap_err()
             .code,
         "invalid_limit"
@@ -12627,6 +12635,143 @@ fn strict_steers_are_for_one_running_turn_or_nobody() {
         .outcomes
         .is_empty()
     );
+}
+
+/// A bot keeps how full its context is as its conversation's last round
+/// left it: that round's input and output, the last attempt's after a
+/// fallback, with the window it was served in. A summary's call, or a
+/// round whose window is unknown, leaves what it says alone.
+#[test]
+fn a_bot_keeps_its_context_as_its_last_round_left_it() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    assert_eq!(db.inspect("Bob").unwrap().context, None);
+    let listed = serde_json::to_value(db.inspect("Bob").unwrap()).unwrap();
+    assert!(listed.get("context_tokens").is_none());
+    let turn = db
+        .begin(
+            "Bob",
+            "c1",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let served = |input, output, window| Usage {
+        input_tokens: input,
+        output_tokens: output,
+        context_window: window,
+        ..Usage::default()
+    };
+    db.append(
+        turn,
+        vec![assistant("one")],
+        &[],
+        Some(&served(1000, 50, 200_000)),
+    )
+    .unwrap();
+    let record = serde_json::to_value(db.inspect("Bob").unwrap()).unwrap();
+    assert_eq!(
+        (&record["context_tokens"], &record["context_window"]),
+        (&json!(1050), &json!(200_000))
+    );
+    // A summary is not the conversation's own round.
+    db.compaction_usage(turn, Some(&served(9000, 400, 400_000)))
+        .unwrap();
+    let bot = db.inspect("Bob").unwrap();
+    assert_eq!(
+        (bot.context, bot.context_window),
+        (Some(1050), Some(200_000))
+    );
+    // After a fallback the totals add up both attempts; the next call reads
+    // what the last one read and wrote. Its window unknown, the last stays.
+    let attempt = |input, output| ModelTokens {
+        model: "m".into(),
+        provider: None,
+        input_tokens: input,
+        output_tokens: output,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        cache_write_1h_tokens: 0,
+        tier: Default::default(),
+    };
+    let fell_back = Usage {
+        models: vec![attempt(1200, 0), attempt(1300, 70)],
+        ..served(2500, 70, 0)
+    };
+    db.append(turn, vec![assistant("two")], &[], Some(&fell_back))
+        .unwrap();
+    db.finish(turn, None).unwrap();
+    let bot = db.inspect("Bob").unwrap();
+    assert_eq!(
+        (bot.context, bot.context_window),
+        (Some(1370), Some(200_000))
+    );
+}
+
+/// Schema 127 keeps each bot's context on its row: a store from 126 comes
+/// forward with each bot's read from its newest round still kept, a
+/// summary's passed over, the window from the newest round that knew it,
+/// and none for a bot that never ran one.
+#[test]
+fn schema_127_reads_each_bot_s_context_from_its_newest_round() {
+    let path = std::env::temp_dir().join(format!("agent-schema127-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+        db.create("Carol", Some("/synthetic"), binding()).unwrap();
+        let round = |db: &mut Database, request: &str, input, output| {
+            let turn = (db.begin(
+                "Bob",
+                request,
+                "work",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            ))
+            .unwrap()
+            .turn;
+            let usage = Usage {
+                input_tokens: input,
+                output_tokens: output,
+                context_window: 128_000,
+                ..Usage::default()
+            };
+            db.append(turn, vec![assistant("done")], &[], Some(&usage))
+                .unwrap();
+            turn
+        };
+        let first = round(&mut db, "c1", 500, 20);
+        db.finish(first, None).unwrap();
+        let newest = round(&mut db, "c2", 800, 30);
+        db.compaction_usage(newest, Some(&usage(5000, 300, "m")))
+            .unwrap();
+        // A failed attempt is billed with no window: the one before stands.
+        db.failed_usage(newest, &usage(900, 0, "m"), 0, None)
+            .unwrap();
+        db.finish(newest, None).unwrap();
+    }
+    // As 126 wrote it: what release/store_down.py's step leaves.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE bots DROP COLUMN context_tokens; ALTER TABLE bots DROP COLUMN context_window;
+             PRAGMA user_version=126;",
+        )
+        .unwrap();
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let bob = db.inspect("Bob").unwrap();
+    assert_eq!(
+        (bob.context, bob.context_window),
+        (Some(900), Some(128_000))
+    );
+    let carol = db.inspect("Carol").unwrap();
+    assert_eq!((carol.context, carol.context_window), (None, None));
+    drop(db);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
